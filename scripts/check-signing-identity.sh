@@ -81,6 +81,16 @@ if [ -z "$previous" ]; then
   exit 0
 fi
 
+# The v0.0.x releases predate the first public one: no installed client
+# holds their pin, so the release after one has none to satisfy, as the
+# first release has none (release-tool's `predates_public_releases`).
+case "$previous" in
+  v0.0.*)
+    echo "$previous predates public releases: no installed client pins its signing identity."
+    exit 0
+    ;;
+esac
+
 if ! pins="$(git -C "$repo" show "$previous:$constants" 2>/dev/null)"; then
   echo "error: $previous has no $constants, so the identity its clients pin cannot be read" >&2
   exit 1

@@ -46,6 +46,16 @@ pub fn fetch_verified_manifest(workspace_root: &Path, repo: &str, tag: &str) -> 
     // (releases/README.md → Rotating the CI signing workflow).
     let (identity_pattern, issuer) =
         match crate::previous::previous_release_tag(workspace_root, tag)? {
+            Some(previous) if crate::previous::predates_public_releases(&previous) => {
+                println!(
+                    "  pins:     this tree's own ({previous} predates public releases, so no \
+                     client holds its pin)"
+                );
+                (
+                    eidola_app_core::trust_root::EXPECTED_CI_IDENTITY_PATTERN.to_string(),
+                    eidola_app_core::trust_root::EXPECTED_CI_ISSUER.to_string(),
+                )
+            }
             Some(previous) => {
                 let pins = crate::previous::ci_pins_at(workspace_root, &previous)?;
                 println!(

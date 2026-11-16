@@ -52,6 +52,17 @@ expect() {
 expect pass "the first release has no client to satisfy" \
   "$old@refs/tags/v0.1.0" v0.1.0
 
+# The v0.0.x releases predate the public ones: their pin binds nothing,
+# so the release after one may sign from any workflow, but still only for
+# its own tag.
+release "$old@refs/tags/v*" v0.0.8
+expect pass "a v0.0.x predecessor's pin binds nothing" \
+  "$new@refs/tags/v0.1.0" v0.1.0
+expect pass "nor does it bind a later v0.0.x" \
+  "$new@refs/tags/v0.0.9" v0.0.9
+expect fail "the tag binding still holds after a v0.0.x release" \
+  "$new@refs/tags/v0.0.9" v0.1.0
+
 release "$old@refs/tags/v*" v0.1.0
 # The release that moves the pin: its own tree names the new workflow, and
 # its clients will require it, but it is checked by v0.1.0's clients.
