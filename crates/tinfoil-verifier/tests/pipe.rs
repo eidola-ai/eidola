@@ -128,7 +128,7 @@ async fn over_pipe(
     let handshaken = pipe
         .handshake(&TcpDialer, "127.0.0.1", shim.local_addr.port())
         .await?;
-    let mut stream = handshaken.attest(now()).await?;
+    let (mut stream, _attestation) = handshaken.attest(now()).await?;
     stream
         .write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .await
@@ -247,4 +247,39 @@ async fn a_peer_outside_the_tls_roots_is_refused_at_the_handshake() {
         .expect("refused");
     assert!(matches!(err, Error::Connect(_)), "{err}");
     assert_eq!(shim.attestations(), 0);
+}
+
+/// A name with addresses of both families reaches the one that answers: on a
+/// listener bound to IPv4 loopback alone, `localhost` connects whichever
+/// family the system prefers.
+#[tokio::test]
+async fn the_direct_dialer_reaches_a_name_on_the_family_that_answers() {
+    use tinfoil_verifier::pipe::Dialer as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = tokio::spawn(async move { listener.accept().await.map(|(_, peer)| peer) });
+    let mut stream = TcpDialer.dial("localhost", port).await.expect("dialed");
+    stream.write_all(b"x").await.unwrap();
+    let peer = accepted.await.unwrap().expect("accepted");
+    assert!(peer.ip().is_loopback());
+}
+
+/// A refused connection is reported as refused, not as an opaque failure.
+#[tokio::test]
+async fn the_direct_dialer_reports_a_refused_connection_as_refused() {
+    use tinfoil_verifier::pipe::Dialer as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let error = match TcpDialer.dial("127.0.0.1", port).await {
+        Ok(_) => panic!("a closed port accepted a connection"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "{error}"
+    );
 }
