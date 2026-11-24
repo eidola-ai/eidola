@@ -133,8 +133,10 @@ eidola-app-core = { path = ".", default-features = false, features = ["test-supp
 eidola-server-gateway = { path = "../eidola-server-gateway", features = ["test-support"] }
 libc = "0.2"
 tempfile = "3"
-# The host-socket transport's end-to-end suite attests against in-process
-# shims (`tests/pipe_transport.rs`).
+# In-process attestation shims (real SEV-SNP-shaped reports under mock
+# roots): the host-socket transport's end-to-end suite
+# (`tests/pipe_transport.rs`), and the chat harness's attested core, which
+# tests connection reuse and the Record's connection rows.
 tinfoil-shim-mock = { path = "../tinfoil-shim-mock" }
 # Building the containers the install fixtures download. Same crate and
 # features the installer unpacks with, so a test never proves a shape the

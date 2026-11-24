@@ -2,16 +2,21 @@
 //!
 //! [`Client`] is one facade over two transports:
 //!
-//! - **native** (`reqwest`): the attested client the Eidola backend is reached
-//!   through (`tinfoil_verifier::attesting_client`), the plain client for
-//!   engines and external backends, and the updater's, all over rustls with
-//!   the OS trust store. What every desktop build uses.
-//! - **the host's socket** ([`pipe`]): when the embedding app supplies a
-//!   [`Dialer`] ([`HostNetwork`], given to `AppCore::with_host_network`), every
-//!   request is a stream that dialer opens, with TLS, and for the Eidola
-//!   backend the attestation check, run inside this process
-//!   (`tinfoil_verifier::pipe`). This is how the mobile app's wasm build
-//!   reaches the network: its shell moves ciphertext and decides nothing.
+//! - **dialed streams** ([`pipe`]): HTTP/1.1 over a stream a [`Dialer`]
+//!   opens, with TLS, and for the Eidola backend the attestation check, run
+//!   inside this process (`tinfoil_verifier::pipe`). **Every request to the
+//!   Eidola backend goes this way, on every build**: through the embedding
+//!   app's dialer when it supplies one ([`HostNetwork`], given to
+//!   `AppCore::with_host_network` — how the mobile app's wasm build reaches
+//!   the network: its shell moves ciphertext and decides nothing), and
+//!   natively through the direct one ([`TcpDialer`]) otherwise
+//!   ([`Transport::eidola_route`]). So the dialer the backend resolves to is
+//!   the only thing that opens a socket to the gateway, and there is no other
+//!   path for such a request to fall back to. With a host's dialer every
+//!   other request goes this way too.
+//! - **native** (`reqwest`): the plain client for engines and external
+//!   backends, and the updater's, over rustls with the OS trust store, on a
+//!   desktop build without a host's dialer.
 //!
 //! wasm32 has no native transport and links no `reqwest`, so nothing there can
 //! fall back to the browser's `fetch`: without a dialer every builder refuses
@@ -63,14 +68,79 @@ pub(crate) struct Transport {
     host: Option<HostNetwork>,
     /// The barrier every client built here awaits before a request leaves.
     durability: Durability,
+    /// TLS roots the direct route to the Eidola backend trusts beside the
+    /// platform's, so a test can reach an in-process attestation shim
+    /// (`AppCore::test_trust_tls_root`). Shared by every clone of the
+    /// transport, so a root added after the core is built reaches it.
+    #[cfg(feature = "test-support")]
+    test_roots: Arc<std::sync::Mutex<Vec<rustls::pki_types::CertificateDer<'static>>>>,
+}
+
+/// How the Eidola backend is reached: the dialer every connection to it is
+/// opened by, and the roots its TLS certificate is checked against.
+struct EidolaRoute {
+    dialer: Arc<dyn Dialer>,
+    roots: rustls::RootCertStore,
 }
 
 impl Transport {
     pub(crate) fn new(host: Option<HostNetwork>) -> Self {
         Self {
             host,
-            durability: Durability::default(),
+            ..Self::default()
         }
+    }
+
+    /// Which dialer the Eidola backend is reached through, as part of what a
+    /// client to it is built from (`EidolaResolved::client_identity`): a
+    /// client is never reused under another.
+    pub(crate) fn eidola_dialer_identity(&self) -> &'static str {
+        match &self.host {
+            Some(_) => "host",
+            None => "direct",
+        }
+    }
+
+    /// The one way a connection to the Eidola backend is opened: the host's
+    /// dialer and trust store when the core has a host, and natively the
+    /// direct dialer over the platform's roots otherwise. There is no third
+    /// route, and nothing here falls back from one to another.
+    fn eidola_route(&self) -> Result<EidolaRoute, AppError> {
+        match &self.host {
+            Some(host) => Ok(EidolaRoute {
+                dialer: host.dialer.clone(),
+                roots: roots_with(host),
+            }),
+            #[cfg(not(target_family = "wasm"))]
+            None => {
+                #[allow(unused_mut)]
+                let mut roots = native::root_store();
+                #[cfg(feature = "test-support")]
+                for cert in self
+                    .test_roots
+                    .lock()
+                    .expect("test roots lock poisoned")
+                    .iter()
+                {
+                    let _ = roots.add(cert.clone());
+                }
+                Ok(EidolaRoute {
+                    dialer: Arc::new(TcpDialer),
+                    roots,
+                })
+            }
+            #[cfg(target_family = "wasm")]
+            None => Err(AppError::NoTransport),
+        }
+    }
+
+    /// Trust `der` as a TLS root on the direct route to the Eidola backend.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_trust_tls_root(&self, der: Vec<u8>) {
+        self.test_roots
+            .lock()
+            .expect("test roots lock poisoned")
+            .push(rustls::pki_types::CertificateDer::from(der));
     }
 
     /// The same transport, its clients waiting on `durability`'s barrier.
@@ -99,8 +169,11 @@ const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const USER_AGENT: &str = concat!("eidola-app-core/", env!("CARGO_PKG_VERSION"));
 
-/// The client for the Eidola backend: every new connection attested against
-/// `allowed_measurements` (`tinfoil_verifier`), no redirect followed.
+/// The client for the Eidola backend, over its one route
+/// ([`Transport::eidola_route`]): every connection dialed by that route's
+/// dialer and attested against `allowed_measurements` before it carries a
+/// byte of a request, no redirect followed, and the client's connections kept
+/// for its own later requests ([`pipe::IdlePool`]).
 pub(crate) async fn attesting_client(
     transport: &Transport,
     allowed_measurements: &[tinfoil_verifier::AllowedMeasurement],
@@ -119,26 +192,18 @@ pub(crate) async fn attesting_client(
         attestation_observer,
         tls_roots,
     };
-    let built = match &transport.host {
-        Some(host) => {
-            tinfoil_verifier::pipe::AttestingPipe::new(config(roots_with(host))).map(|tls| {
-                Client::pipe(pipe::PipeClient {
-                    dialer: host.dialer.clone(),
-                    tls: pipe::PipeTls::Attesting(tls),
-                    user_agent: None,
-                    redirects: Redirects::Refuse,
-                    connect_timeout: Some(ATTESTED_CONNECT_TIMEOUT),
-                })
+    let route = transport.eidola_route()?;
+    tinfoil_verifier::pipe::AttestingPipe::new(config(route.roots))
+        .map(|tls| {
+            Client::pipe(pipe::PipeClient {
+                dialer: route.dialer,
+                tls: pipe::PipeTls::Attesting(tls),
+                user_agent: None,
+                redirects: Redirects::Refuse,
+                connect_timeout: Some(ATTESTED_CONNECT_TIMEOUT),
+                idle: Some(Arc::default()),
             })
-        }
-        #[cfg(not(target_family = "wasm"))]
-        None => tinfoil_verifier::attesting_client(config(native::root_store()))
-            .await
-            .map(Client::native),
-        #[cfg(target_family = "wasm")]
-        None => return Err(AppError::NoTransport),
-    };
-    built
+        })
         .map(|client| client.with_durability(transport.durability.clone()))
         .map_err(|e| AppError::Attestation {
             message: format!("attestation client build failed: {e}"),
@@ -651,8 +716,8 @@ impl Request {
     }
 }
 
-/// A request body: bytes known up front, or one chunk produced when the
-/// transport first asks for it ([`deferred_body`]).
+/// A request body: bytes known up front, or one chunk produced once the
+/// request's connection is open ([`deferred_body`]).
 pub(crate) struct Body {
     kind: BodyKind,
 }
@@ -684,6 +749,14 @@ impl Body {
 
     pub(super) fn empty() -> Self {
         Self::from(Bytes::new())
+    }
+
+    /// Its bytes: a deferred body's produced now.
+    async fn into_bytes(self) -> std::io::Result<Bytes> {
+        match self.kind {
+            BodyKind::Bytes(bytes) => Ok(bytes),
+            BodyKind::Deferred(chunk) => chunk.await,
+        }
     }
 
     /// The bytes again, for a redirect that resends them; a deferred body is
@@ -726,11 +799,14 @@ impl From<String> for Body {
     }
 }
 
-/// A body of one chunk that `chunk` produces when the transport first asks
-/// for it: after the connection is open (and, to the Eidola backend,
-/// attested). The sending client's durability barrier runs after `chunk` and
-/// before its bytes are written ([`RequestBuilder::body`]), so a commit
-/// `chunk` makes is durable before the request carries what it wrote.
+/// A body of one chunk that `chunk` produces once the request's connection is
+/// open (and, to the Eidola backend, attested), before anything of the
+/// request is written: the dialed transport awaits it there and hands its
+/// connection the bytes, so what a connection holds is `Send` on every target;
+/// reqwest asks for it as the body's one chunk. The sending client's
+/// durability barrier runs after `chunk` and before its bytes are written
+/// ([`RequestBuilder::body`]), so a commit `chunk` makes is durable before the
+/// request carries what it wrote.
 pub(crate) fn deferred_body<F>(chunk: F) -> Body
 where
     F: std::future::Future<Output = std::io::Result<Bytes>>
@@ -740,6 +816,17 @@ where
     Body {
         kind: BodyKind::Deferred(Box::pin(chunk)),
     }
+}
+
+/// The connection a response arrived on, as the client that dialed it
+/// identifies it: an identity unique in this process, and the attestation it
+/// passed when it was opened (`None` for a connection to an endpoint that
+/// carries none). Every response a connection carries names it, whichever
+/// dialer opened it.
+#[derive(Clone, Debug)]
+pub(crate) struct ConnectionInfo {
+    pub(crate) id: u64,
+    pub(crate) attestation: Option<Arc<tinfoil_verifier::VerifiedAttestation>>,
 }
 
 /// A response: its head, and a body read as it arrives.
@@ -775,6 +862,16 @@ impl Response {
     fn pipe(response: pipe::PipeResponse) -> Self {
         Self {
             kind: ResponseKind::Pipe(response),
+        }
+    }
+
+    /// The connection this response arrived on, where the transport names
+    /// one: every response of a dialed stream; none from reqwest.
+    pub(crate) fn connection(&self) -> Option<ConnectionInfo> {
+        match &self.kind {
+            #[cfg(not(target_family = "wasm"))]
+            ResponseKind::Native(_) => None,
+            ResponseKind::Pipe(response) => Some(response.connection.clone()),
         }
     }
 

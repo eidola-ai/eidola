@@ -109,6 +109,8 @@ fn redirect(status: &'static str, location: String) -> Answer {
 }
 
 fn pipe_client(redirects: Redirects) -> Client {
+    // What `AppCore::new` installs, so a test run alone has a provider too.
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
     let host = HostNetwork {
         dialer: Arc::new(TcpDialer),
         extra_tls_roots: Vec::new(),
@@ -205,6 +207,30 @@ async fn a_deferred_body_is_produced_after_the_connection_opens() {
         .expect("refused");
     assert!(!err.is_builder());
     assert!(!*asked.lock().unwrap());
+
+    // A body that fails to be produced, however long it takes to, leaves
+    // nothing of its request on the connection it was asked for on, not even
+    // the head.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let read = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        let _ = socket.read_to_end(&mut received).await;
+        received
+    });
+    let err = pipe_client(Redirects::Refuse)
+        .post(format!("http://127.0.0.1:{port}/x"))
+        .body(deferred_body(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Err(std::io::Error::other("the body failed"))
+        }))
+        .send()
+        .await
+        .err()
+        .expect("refused");
+    assert!(err.to_string().contains("the body failed"), "{err}");
+    assert!(read.await.unwrap().is_empty());
 }
 
 /// `303` (and a `POST` answered `301`/`302`) is followed with a `GET` and
@@ -420,5 +446,37 @@ async fn url_credentials_do_not_follow_a_cross_origin_redirect() {
     assert_eq!(
         elsewhere_seen.lock().unwrap()[0].header("authorization"),
         None
+    );
+}
+
+/// **The Eidola backend is reached through a dialer, natively too**: the
+/// attested client of a core with no host is the pipe client over the direct
+/// dialer, never reqwest's connector, so the one route's dialer is the only
+/// thing that opens a socket to the gateway; and which dialer it is is part
+/// of what the client is built from.
+#[tokio::test]
+async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let pins = [crate::trust_root::server_pin()];
+    let host = HostNetwork {
+        dialer: Arc::new(TcpDialer),
+        extra_tls_roots: Vec::new(),
+    };
+    for transport in [Transport::default(), Transport::new(Some(host))] {
+        let client = attesting_client(&transport, &pins, "https://127.0.0.1:1", None, None, None)
+            .await
+            .expect("an attested client");
+        assert!(
+            matches!(client.kind, ClientKind::Pipe(ref pipe) if pipe.idle.is_some()),
+            "a dialed client that keeps its own connections"
+        );
+    }
+    assert_ne!(
+        Transport::default().eidola_dialer_identity(),
+        Transport::new(Some(HostNetwork {
+            dialer: Arc::new(TcpDialer),
+            extra_tls_roots: Vec::new(),
+        }))
+        .eidola_dialer_identity(),
     );
 }

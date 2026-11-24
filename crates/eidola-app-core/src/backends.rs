@@ -465,8 +465,12 @@ impl Inner {
         }
         if !enabled {
             // A disabled backend cannot serve a turn, so nothing may keep
-            // running under its id.
+            // running under its id — and no client kept for one of its
+            // lineages may stay open.
             self.retire_engines_for(id).await;
+            if id == EIDOLA_BACKEND_ID {
+                self.client_pool.retire_all();
+            }
         }
         self.bus.emit(Change::Backends);
         Ok(())
@@ -642,6 +646,14 @@ impl Inner {
             return Err(AppError::NotConfigured {
                 message: format!("no backend named `{id}` is configured"),
             });
+        }
+        // **No pooled client outlives the configuration it was built under**
+        // (`crate::client_pool`): every client kept for a lineage was built
+        // from the eidola row's connection + trust bundle as it stood, so a
+        // write to that row retires all of them, and the next request of
+        // every lineage opens a fresh client under the row as written.
+        if kind == BackendKind::Eidola {
+            self.client_pool.retire_all();
         }
         if forgotten > 0 {
             db::truncate_log_after_forgetting_keys(&conn).await;

@@ -1,16 +1,29 @@
-//! HTTP/1.1 over a stream the host dials ([`super::HostNetwork`]).
+//! HTTP/1.1 over streams a [`Dialer`] opens: the host's
+//! ([`super::HostNetwork`]), or for the Eidola backend natively the direct
+//! one (`tinfoil_verifier::pipe::TcpDialer`).
 //!
-//! Each request dials a fresh stream, runs TLS over it — and for the Eidola
-//! backend the attestation check, before a byte of the request is written
+//! A request dials a stream, runs TLS over it — and for the Eidola backend
+//! the attestation check, before a byte of the request is written
 //! (`tinfoil_verifier::pipe`) — then speaks HTTP/1.1 through hyper's client
-//! connection, whose task runs on [`crate::rt`] until the response is read or
-//! dropped. Nothing is pooled, so every request is attested on its own
-//! connection.
+//! connection, whose task runs on [`crate::rt`] until the connection is
+//! closed. **A plain client keeps nothing**: its connection closes when the
+//! response is read or dropped, so every request is a connection of its own.
+//! **An attested client keeps its own connections for its own later
+//! requests** ([`IdlePool`]): one whose response was read to its end goes
+//! back to the client, and the client's next request to the same origin
+//! takes it rather than dialing, so it rides the connection, and the
+//! attestation, it was attested on. A client is built per operation, or kept
+//! for one lineage while its prefix-cache key holds (`crate::client_pool`),
+//! so no connection ever carries requests of two of those. Every connection
+//! has an identity this client assigns when it dials ([`ConnectionInfo`]),
+//! carried by every response it carries, with the attestation it passed: the
+//! Record names the connection behind a response from it, whatever the
+//! dialer is.
 //!
 //! What it carries matches the native client: methods, headers in the order
 //! given (with reqwest's defaults — `Accept: */*`, the client's `User-Agent` —
-//! added where absent), a body known up front or produced when first asked
-//! for, a streamed response, a whole-request timeout, and reqwest's redirect
+//! added where absent), a body known up front or produced once its connection
+//! is open, a streamed response, a whole-request timeout, and reqwest's redirect
 //! rules where the client follows redirects.
 
 use std::sync::Arc;
@@ -23,11 +36,23 @@ use http::{Method, StatusCode};
 use hyper::body::{Frame, SizeHint};
 use tinfoil_verifier::pipe::{ATTESTATION_DEADLINE, AttestingPipe, Dialer, PipeStream, TlsPipe};
 
-use super::{Body, BodyKind, BodyStream, Error, HostNetwork, Redirects};
+use super::{Body, BodyStream, ConnectionInfo, Error, HostNetwork, Redirects};
 use crate::rt;
 
 /// The most redirects a following client takes, as reqwest's default policy.
 const MAX_REDIRECTS: usize = 10;
+
+/// How long a kept connection may sit unused before the client closes it
+/// rather than send on it: reqwest's default.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long a kept connection is given to show it can carry another request
+/// (its previous exchange finished in its task) before the client dials
+/// instead.
+const READY_WAIT: Duration = Duration::from_secs(1);
+
+/// The identity the next dialed connection takes: unique in this process.
+static NEXT_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(super) struct PipeClient {
     pub(super) dialer: Arc<dyn Dialer>,
@@ -36,6 +61,35 @@ pub(super) struct PipeClient {
     pub(super) redirects: Redirects,
     /// Bounds dialing and the TLS handshake.
     pub(super) connect_timeout: Option<Duration>,
+    /// The connections this client keeps for its own later requests; `None`
+    /// for a client that keeps none.
+    pub(super) idle: Option<Arc<IdlePool>>,
+}
+
+/// An attested client's kept connections, each idle, whole, and of this
+/// client alone.
+#[derive(Default)]
+pub(super) struct IdlePool {
+    idle: std::sync::Mutex<Vec<IdleConn>>,
+}
+
+/// Where a connection goes: what a kept one may be reused for.
+type Origin = (bool, String, u16);
+
+struct IdleConn {
+    origin: Origin,
+    held: Held,
+    since: rt::Instant,
+}
+
+/// A live connection: the half that sends on it, the switch that closes it,
+/// and who it is. Its request body is bytes ([`OutBody`]), so a kept one is
+/// `Send` on every target.
+struct Held {
+    sender: hyper::client::conn::http1::SendRequest<OutBody>,
+    /// Dropped with this, which ends the connection's task.
+    _close: tokio::sync::oneshot::Sender<()>,
+    info: ConnectionInfo,
 }
 
 /// How a client's connections are secured.
@@ -60,6 +114,7 @@ impl PipeClient {
             user_agent,
             redirects,
             connect_timeout,
+            idle: None,
         }
     }
 
@@ -177,20 +232,21 @@ impl PipeClient {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| Error::builder("URL has no port"))?;
-        let stream = self.connect(url.scheme() == "https", &host, port).await?;
-
-        let (mut sender, connection) = hyper::client::conn::http1::handshake::<_, OutBody>(
-            hyper_util::rt::TokioIo::new(stream),
-        )
-        .await
-        .map_err(|e| Error::request(format!("HTTP handshake: {e}")))?;
-        // The connection runs until its response is read; dropping the
-        // response (or its stream) drops `close`, which ends it early.
-        let (close, closed) = tokio::sync::oneshot::channel::<()>();
-        rt::spawn(async move {
-            let connection = std::pin::pin!(connection);
-            let _ = futures_util::future::select(connection, closed).await;
-        });
+        let origin: Origin = (url.scheme() == "https", host.clone(), port);
+        let kept = self.checkout(&origin).await;
+        let reused = kept.is_some();
+        let mut held = match kept {
+            Some(held) => held,
+            None => self.open(&origin).await?,
+        };
+        // A deferred body is produced here, and only here: once the
+        // connection is open (and, to the Eidola backend, attested), before
+        // anything of the request is written. Its durability barrier runs
+        // inside it (`Body::behind`), so its bytes wait on that too.
+        let body = body
+            .into_bytes()
+            .await
+            .map_err(|e| Error::request(e.to_string()))?;
 
         // `Host` first, as a client writes it; then the request's own
         // headers in order; then the client's defaults where absent.
@@ -226,29 +282,105 @@ impl PipeClient {
             Some(query) => format!("{}?{query}", url.path()),
             None => url.path().to_string(),
         };
-        let mut outbound = http::Request::new(OutBody(Some(body.kind)));
+        let mut outbound = http::Request::new(OutBody(Some(body)));
         *outbound.method_mut() = method;
         *outbound.uri_mut() = path
             .parse()
             .map_err(|e| Error::builder(format!("request target: {e}")))?;
         *outbound.headers_mut() = head;
 
-        let response = sender
-            .send_request(outbound)
-            .await
-            .map_err(|e| Error::request(format!("{e}{}", source_text(&e))))?;
+        let failed = |e: hyper::Error| Error::request(format!("{e}{}", source_text(&e)));
+        let response = match held.sender.try_send_request(outbound).await {
+            Ok(response) => response,
+            // A kept connection its peer closed before anything of the
+            // request was written hands the request back untouched: it is
+            // sent once on a connection of its own, as reqwest resends a
+            // request its pool's connection dropped. Anything else is the
+            // request's failure.
+            Err(mut e) if reused => match e.take_message() {
+                Some(outbound) => {
+                    held = self.open(&origin).await?;
+                    held.sender.send_request(outbound).await.map_err(failed)?
+                }
+                None => return Err(failed(e.into_error())),
+            },
+            Err(e) => return Err(failed(e.into_error())),
+        };
         let (parts, body) = response.into_parts();
         Ok(PipeResponse {
             status: parts.status,
             headers: parts.headers,
             body,
-            _close: close,
+            connection: held.info.clone(),
+            held: Some(held),
+            keep: self
+                .idle
+                .as_ref()
+                .map(|idle| (Arc::downgrade(idle), origin)),
             deadline: None,
         })
     }
 
-    /// Dial `host:port` through the host and secure it as this client does.
-    async fn connect(&self, https: bool, host: &str, port: u16) -> Result<PipeStream, Error> {
+    /// A kept connection to `origin` that can carry a request now, most
+    /// recently used first; one idle past [`IDLE_TIMEOUT`], closed by its
+    /// peer, or not ready within [`READY_WAIT`] is closed instead.
+    async fn checkout(&self, origin: &Origin) -> Option<Held> {
+        let idle = self.idle.as_ref()?;
+        loop {
+            let candidate = {
+                let mut kept = idle.idle.lock().expect("idle connections lock poisoned");
+                let at = kept.iter().rposition(|c| &c.origin == origin)?;
+                kept.remove(at)
+            };
+            let IdleConn {
+                mut held, since, ..
+            } = candidate;
+            if since.elapsed() >= IDLE_TIMEOUT || held.sender.is_closed() {
+                continue;
+            }
+            if let Ok(Ok(())) = rt::timeout(READY_WAIT, held.sender.ready()).await {
+                return Some(held);
+            }
+        }
+    }
+
+    /// Dial a new connection to `origin`, secure it as this client does, and
+    /// start its HTTP/1.1 task.
+    async fn open(&self, origin: &Origin) -> Result<Held, Error> {
+        let (https, host, port) = origin;
+        let (stream, attestation) = self.connect(*https, host, *port).await?;
+        let (sender, connection) = hyper::client::conn::http1::handshake::<_, OutBody>(
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .map_err(|e| Error::request(format!("HTTP handshake: {e}")))?;
+        // The connection runs until `close` is dropped: with the response
+        // (or its stream) on a client that keeps nothing, or one read only
+        // in part; with the client, or when it is put aside, on one that
+        // keeps it.
+        let (close, closed) = tokio::sync::oneshot::channel::<()>();
+        rt::spawn(async move {
+            let connection = std::pin::pin!(connection);
+            let _ = futures_util::future::select(connection, closed).await;
+        });
+        Ok(Held {
+            sender,
+            _close: close,
+            info: ConnectionInfo {
+                id: NEXT_CONNECTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                attestation: attestation.map(Arc::new),
+            },
+        })
+    }
+
+    /// Dial `host:port` and secure it as this client does: the stream, and
+    /// for the Eidola backend the attestation it passed.
+    async fn connect(
+        &self,
+        https: bool,
+        host: &str,
+        port: u16,
+    ) -> Result<(PipeStream, Option<tinfoil_verifier::VerifiedAttestation>), Error> {
         match (&self.tls, https) {
             (PipeTls::Attesting(pipe), true) => {
                 let handshaken = self
@@ -260,7 +392,7 @@ impl PipeClient {
                     .map_err(|e| Error::request(format!("system clock: {e}")))?
                     .as_secs();
                 match rt::timeout(ATTESTATION_DEADLINE, handshaken.attest(now)).await {
-                    Ok(Ok(stream)) => Ok(Box::new(stream)),
+                    Ok(Ok((stream, attestation))) => Ok((Box::new(stream), Some(attestation))),
                     Ok(Err(e)) => Err(Error::request(format!("attestation failed: {e}"))),
                     Err(_) => Err(Error::request(format!(
                         "attestation failed: {}",
@@ -276,16 +408,16 @@ impl PipeClient {
             (PipeTls::Plain(tls), true) => self
                 .bounded(tls.connect(self.dialer.as_ref(), host, port))
                 .await
-                .map(|stream| Box::new(stream) as PipeStream),
-            (PipeTls::Plain(_), false) => {
-                self.bounded(async {
+                .map(|stream| (Box::new(stream) as PipeStream, None)),
+            (PipeTls::Plain(_), false) => self
+                .bounded(async {
                     self.dialer
                         .dial(host, port)
                         .await
                         .map_err(|e| tinfoil_verifier::Error::Connect(format!("dial: {e}")))
                 })
                 .await
-            }
+                .map(|stream| (stream, None)),
         }
     }
 
@@ -350,13 +482,37 @@ pub(super) struct PipeResponse {
     pub(super) status: StatusCode,
     pub(super) headers: HeaderMap,
     body: hyper::body::Incoming,
-    /// Dropped with the response, which ends its connection.
-    _close: tokio::sync::oneshot::Sender<()>,
+    /// The connection that carried it.
+    pub(super) connection: ConnectionInfo,
+    /// The connection itself, closed when this is dropped unless it is
+    /// handed back first.
+    held: Option<Held>,
+    /// Where it is handed back once the body has been read to its end, on a
+    /// client that keeps its connections.
+    keep: Option<(std::sync::Weak<IdlePool>, Origin)>,
     /// The request's timeout, which the body is read within.
     deadline: Option<rt::Instant>,
 }
 
 impl PipeResponse {
+    /// The body has been read to its end, so its connection can carry the
+    /// next request: back to the client that keeps it, or closed.
+    fn hand_back(&mut self) {
+        let (Some(held), Some((idle, origin))) = (self.held.take(), self.keep.take()) else {
+            return;
+        };
+        if let Some(idle) = idle.upgrade() {
+            idle.idle
+                .lock()
+                .expect("idle connections lock poisoned")
+                .push(IdleConn {
+                    origin,
+                    held,
+                    since: rt::Instant::now(),
+                });
+        }
+    }
+
     pub(super) fn content_length(&self) -> Option<u64> {
         hyper::body::Body::size_hint(&self.body).exact()
     }
@@ -380,7 +536,10 @@ impl PipeResponse {
                         None => next.await,
                     };
                     match frame {
-                        None => return None,
+                        None => {
+                            response.hand_back();
+                            return None;
+                        }
                         Some(Err(e)) => {
                             let error = Error::request(format!(
                                 "reading the response body: {e}{}",
@@ -403,9 +562,9 @@ impl PipeResponse {
     }
 }
 
-/// A request body as hyper reads it: the bytes, or the deferred chunk polled
-/// when hyper first asks — after the connection is open (and attested).
-struct OutBody(Option<BodyKind>);
+/// A request body as hyper reads it: its bytes, a deferred one's already
+/// produced ([`PipeClient::send_once`]).
+struct OutBody(Option<Bytes>);
 
 impl hyper::body::Body for OutBody {
     type Data = Bytes;
@@ -413,36 +572,21 @@ impl hyper::body::Body for OutBody {
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        _cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
-        match self.0.take() {
-            None => Poll::Ready(None),
-            Some(BodyKind::Bytes(bytes)) if bytes.is_empty() => Poll::Ready(None),
-            Some(BodyKind::Bytes(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
-            Some(BodyKind::Deferred(mut chunk)) => match chunk.as_mut().poll(cx) {
-                Poll::Ready(Ok(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
-                Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
-                Poll::Pending => {
-                    self.0 = Some(BodyKind::Deferred(chunk));
-                    Poll::Pending
-                }
-            },
-        }
+        Poll::Ready(
+            self.0
+                .take()
+                .filter(|bytes| !bytes.is_empty())
+                .map(|bytes| Ok(Frame::data(bytes))),
+        )
     }
 
     fn is_end_stream(&self) -> bool {
-        match &self.0 {
-            None => true,
-            Some(BodyKind::Bytes(bytes)) => bytes.is_empty(),
-            Some(BodyKind::Deferred(_)) => false,
-        }
+        self.0.as_ref().is_none_or(Bytes::is_empty)
     }
 
     fn size_hint(&self) -> SizeHint {
-        match &self.0 {
-            None => SizeHint::with_exact(0),
-            Some(BodyKind::Bytes(bytes)) => SizeHint::with_exact(bytes.len() as u64),
-            Some(BodyKind::Deferred(_)) => SizeHint::default(),
-        }
+        SizeHint::with_exact(self.0.as_ref().map_or(0, |bytes| bytes.len() as u64))
     }
 }

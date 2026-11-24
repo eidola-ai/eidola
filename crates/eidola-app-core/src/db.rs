@@ -1876,6 +1876,12 @@ pub(crate) enum ClaimOutcome {
     /// participant answers there with another model than the request's:
     /// nothing was stored, and the request carries no key of the lineage's.
     Unsendable,
+    /// The request goes out on a client that carries one of the lineage's
+    /// keys (`crate::client_pool`), and that key is no longer the one the
+    /// rotation rule would send: nothing was stored or stamped, and the
+    /// request carries no key of the lineage's. The lineage's next key is
+    /// minted on a fresh client, so no connection carries two keys.
+    Moved,
 }
 
 #[cfg(test)]
@@ -1883,7 +1889,7 @@ impl ClaimOutcome {
     fn claimed(self) -> Option<crate::prefix_cache::CacheKey> {
         match self {
             ClaimOutcome::Claimed(key, _) => Some(key),
-            ClaimOutcome::Unsendable => None,
+            ClaimOutcome::Unsendable | ClaimOutcome::Moved => None,
         }
     }
 }
@@ -1924,6 +1930,14 @@ impl ClaimOutcome {
 /// that model a fresh key after the change, for a return to it to find
 /// standing.
 ///
+/// **A request on a client that already carries one of the lineage's keys
+/// (`carrying`) is handed that key or none.** The client's connections have
+/// carried that key's requests, so a successor sent on them would link the
+/// two keys through the connection. If the stored key is still `carrying` and
+/// the rotation rule keeps it, it is reused as usual; otherwise the claim is
+/// [`ClaimOutcome::Moved`] and writes nothing, and the lineage's next key is
+/// minted by a request on a fresh client (`carrying` `None`).
+///
 /// Decided at the write, in one `BEGIN IMMEDIATE`: two turns of one lineage
 /// racing each other (a regeneration beside a reply, a driven turn beside a
 /// human's) both read the row the other wrote, so they share a key or one of
@@ -1931,6 +1945,7 @@ impl ClaimOutcome {
 /// different keys each believes current. An error only when the store fails
 /// or a fresh key was due and the OS could not supply randomness. Emits
 /// nothing: no surface reads a key.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn claim_prefix_cache_key(
     conn: &Connection,
     space_id: &str,
@@ -1938,6 +1953,7 @@ pub(crate) async fn claim_prefix_cache_key(
     selection: &str,
     weights: Option<&str>,
     scope: &crate::prefix_cache::CacheScope,
+    carrying: Option<crate::prefix_cache::KeyIdentity>,
     now: i64,
 ) -> Result<ClaimOutcome, AppError> {
     begin_write(conn).await?;
@@ -1948,6 +1964,7 @@ pub(crate) async fn claim_prefix_cache_key(
         selection,
         weights,
         scope,
+        carrying,
         now,
     )
     .await;
@@ -1967,6 +1984,7 @@ pub(crate) async fn claim_prefix_cache_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn claim_prefix_cache_key_body(
     conn: &Connection,
     space_id: &str,
@@ -1974,6 +1992,7 @@ async fn claim_prefix_cache_key_body(
     selection: &str,
     weights: Option<&str>,
     scope: &crate::prefix_cache::CacheScope,
+    carrying: Option<crate::prefix_cache::KeyIdentity>,
     now: i64,
 ) -> Result<(ClaimOutcome, bool), AppError> {
     use crate::prefix_cache::{CacheKey, Claim, StoredKeyAge, decide, key_model, mint};
@@ -2041,6 +2060,20 @@ async fn claim_prefix_cache_key_body(
         stored = Some((age, generation, bytes));
     }
     drop(rows);
+
+    if let Some(carrying) = carrying {
+        let still_carried = stored.as_ref().is_some_and(|(age, generation, _)| {
+            KeyIdentity {
+                generation: *generation,
+                created_at: age.created_at,
+            } == carrying
+                && decide(Some(age), &model, &scope.trust_domain, &scope.policy, now)
+                    == Claim::Reuse
+        });
+        if !still_carried {
+            return Ok((ClaimOutcome::Moved, false));
+        }
+    }
 
     if let Some((age, generation, bytes)) = &stored
         && decide(Some(age), &model, &scope.trust_domain, &scope.policy, now) == Claim::Reuse
@@ -10660,7 +10693,7 @@ mod tests {
         // back over where the old key lay.
         let selection = "a-model-with-a-long-name/".repeat(8);
         set_agent_model(&conn, &agent, &selection).await;
-        claim_prefix_cache_key(&conn, "s", &agent, &selection, None, &scope, 10_000)
+        claim_prefix_cache_key(&conn, "s", &agent, &selection, None, &scope, None, 10_000)
             .await
             .unwrap()
             .claimed()
@@ -10676,6 +10709,7 @@ mod tests {
             &selection,
             Some(&weights),
             &scope,
+            None,
             10_001,
         )
         .await
@@ -10728,7 +10762,7 @@ mod tests {
             .id
             .clone();
         set_agent_model(&conn, &agent, "m").await;
-        claim_prefix_cache_key(&conn, "p", &agent, "m", None, &cache_scope("d"), 10)
+        claim_prefix_cache_key(&conn, "p", &agent, "m", None, &cache_scope("d"), None, 10)
             .await
             .unwrap()
             .claimed()
@@ -10761,7 +10795,7 @@ mod tests {
         set_agent_model(&conn, &agent, "m").await;
         let scope = cache_scope("d");
         assert!(
-            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, 10)
+            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, None, 10)
                 .await
                 .unwrap()
                 .claimed()
@@ -10776,7 +10810,7 @@ mod tests {
             "the archival forgot the key"
         );
         assert!(matches!(
-            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, 30)
+            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, None, 30)
                 .await
                 .unwrap(),
             ClaimOutcome::Unsendable
@@ -10798,7 +10832,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(
-            claim_prefix_cache_key(&conn, "o", &agent, "m", None, &scope, 40)
+            claim_prefix_cache_key(&conn, "o", &agent, "m", None, &scope, None, 40)
                 .await
                 .unwrap(),
             ClaimOutcome::Unsendable
@@ -10832,7 +10866,7 @@ mod tests {
         let claim = |model: &'static str, now: i64| {
             let (conn, agent, scope) = (conn.clone(), agent.clone(), scope.clone());
             async move {
-                claim_prefix_cache_key(&conn, "s", &agent, model, None, &scope, now)
+                claim_prefix_cache_key(&conn, "s", &agent, model, None, &scope, None, now)
                     .await
                     .unwrap()
             }
@@ -10893,7 +10927,7 @@ mod tests {
         let claim_in = |space: &'static str, model: &'static str| {
             let (conn, agent, scope) = (conn.clone(), agent.clone(), scope.clone());
             async move {
-                claim_prefix_cache_key(&conn, space, &agent, model, None, &scope, 50)
+                claim_prefix_cache_key(&conn, space, &agent, model, None, &scope, None, 50)
                     .await
                     .unwrap()
             }
@@ -10930,12 +10964,30 @@ mod tests {
             .clone();
         set_agent_model(&conn, &agent_a, "m").await;
         set_agent_model(&conn, &agent_b, "m").await;
-        claim_prefix_cache_key(&conn, "a", &agent_a, "m", None, &cache_scope("old"), 10)
-            .await
-            .unwrap();
-        claim_prefix_cache_key(&conn, "b", &agent_b, "m", None, &cache_scope("new"), 10)
-            .await
-            .unwrap();
+        claim_prefix_cache_key(
+            &conn,
+            "a",
+            &agent_a,
+            "m",
+            None,
+            &cache_scope("old"),
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+        claim_prefix_cache_key(
+            &conn,
+            "b",
+            &agent_b,
+            "m",
+            None,
+            &cache_scope("new"),
+            None,
+            10,
+        )
+        .await
+        .unwrap();
         begin_write(&conn).await.unwrap();
         assert_eq!(forget_cache_keys_outside(&conn, "new").await.unwrap(), 1);
         conn.execute("COMMIT", ()).await.unwrap();

@@ -18,8 +18,10 @@
 //! split lives in `tests/participants_orchestration.rs`.
 //!
 //! Determinism: the mock is in-process over loopback HTTP with no real network
-//! and no attestation handshake (the `with_test_http_client` seam). The whole
-//! suite runs in well under a second.
+//! and, but for the connection-reuse tests at the end, no attestation handshake
+//! (the `with_test_http_client` seam). Those put an in-process attestation
+//! shim in front of the mock (`chat_harness::core_behind_shim`) and attest
+//! every connection with the production verifier.
 
 mod chat_harness;
 
@@ -14662,5 +14664,769 @@ fn a_resend_past_what_one_denomination_pays_is_refused_as_the_requests_problem()
             "the refused declaration cost its fee and nothing else"
         );
         assert_eq!(mock.hold_mismatches(), 0);
+    });
+}
+
+// ===========================================================================
+// Connection reuse within a key's life (`client_pool`)
+//
+// Requests of one lineage may share an attested client, and so its pooled
+// connections, only while they carry the same prefix-cache key: they are
+// linked by the key already. Everything else — a model with no prefix cache,
+// another participant, the chores, recovery, issuance, every account call —
+// gets a fresh client per operation, and a change to the eidola row's trust
+// retires every pooled client. The plain-HTTP override hands every build the
+// same transport, so these tests observe sharing by which client (its
+// serial) carried each request; the tests behind the attestation shim below
+// observe the connections themselves.
+// ===========================================================================
+
+/// The client serial each chat request went out on, in order, for `space`.
+fn serials_in(core: &AppCore, space: &str) -> Vec<u64> {
+    core.test_turn_client_sends()
+        .into_iter()
+        .filter(|(s, _, _)| s == space)
+        .map(|(_, _, serial)| serial)
+        .collect()
+}
+
+/// The client serial each chat request a participant sent went out on.
+fn serials_of(core: &AppCore, space: &str, participant: &str) -> Vec<u64> {
+    core.test_turn_client_sends()
+        .into_iter()
+        .filter(|(s, p, _)| s == space && p == participant)
+        .map(|(_, _, serial)| serial)
+        .collect()
+}
+
+/// Post `prompt` into `space` and have `participant` answer it.
+async fn answer_as(core: &AppCore, space: &str, participant: &str, prompt: &str) {
+    let post = core
+        .post_reply(prompt.into(), Some(space.to_string()), None)
+        .await
+        .expect("post");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+    core.respond_stream_as(
+        space.to_string(),
+        participant.to_string(),
+        post.action_id,
+        tx,
+    )
+    .await
+    .expect("the participant answers");
+}
+
+/// Add an agent answering with MODEL to `space`, notified by `policy`.
+fn add_model_agent(core: &AppCore, space: &str, label: &str, policy: &str) -> String {
+    core.runtime()
+        .block_on(core.add_space_participant(
+            space.to_string(),
+            eidola_app_core::NewParticipant {
+                label: label.into(),
+                model_ref: Some(MODEL.into()),
+                system_prompt: None,
+                notify_policy: policy.into(),
+            },
+        ))
+        .expect("add agent")
+        .id
+}
+
+/// Issue two credentials ahead of the turns, so two turns can each pay while
+/// the other is in flight rather than one waiting for the other's refund.
+fn fund_two_turns_at_once(core: &AppCore) {
+    for amount in [1_000_000, 1_000_000] {
+        core.runtime()
+            .block_on(core.account_allocate(amount))
+            .expect("an allocation");
+    }
+}
+
+/// Wait (bounded) until no lineage holds a pooled client: the pool's sweep
+/// runs on the change a forgetting write emits, off the caller's task.
+fn until_pool_empty(core: &AppCore) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !core.test_pooled_clients().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pooled client was never retired: {:?}",
+            core.test_pooled_clients()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// **A lineage's turns share one client while its key holds**, and the
+/// client is kept for the lineage between turns.
+#[test]
+fn a_lineages_turns_share_one_client_while_its_key_holds() {
+    run(|| {
+        let (mock, core, _dir) = cache_setup(ChatBehavior::OkStreaming);
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        let agent = agent_of(&core, &space);
+        turn(&core, "And why two a day?", Some(space.clone()), None);
+        turn(&core, "And spring tides?", Some(space.clone()), None);
+
+        let serials = serials_in(&core, &space);
+        assert_eq!(serials.len(), 3);
+        assert!(
+            serials.iter().all(|s| *s == serials[0]),
+            "one client carried every request under the key: {serials:?}"
+        );
+        let sent: Vec<String> = keys(&mock).into_iter().map(Option::unwrap).collect();
+        assert!(sent.iter().all(|k| *k == sent[0]), "under one key");
+        assert_eq!(
+            core.test_pooled_clients(),
+            vec![(space, agent, serials[0])],
+            "kept for the lineage's next turn"
+        );
+    });
+}
+
+/// **Different participants of one space never share a client**, one after
+/// the other or at the same time: each is its own lineage, with its own key.
+#[test]
+fn participants_of_one_space_never_share_a_client() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            declared_prompt_cache: Some(supported_prompt_cache()),
+            chat_delay_ms: 1_000,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        fund_two_turns_at_once(&core);
+        core.test_hold_cache_clock();
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        let default = agent_of(&core, &space);
+        let ada = add_model_agent(&core, &space, "Ada", "explicit");
+
+        core.runtime().block_on(async {
+            answer_as(&core, &space, &ada, "Ada?").await;
+            answer_as(&core, &space, &default, "And you?").await;
+            // At the same time, both of them: the second asks while the
+            // first is held at the upstream.
+            let hits = mock.chat_hits();
+            tokio::join!(answer_as(&core, &space, &ada, "Together, Ada?"), async {
+                until_upstream_reached(&mock, hits).await;
+                answer_as(&core, &space, &default, "Together, you?").await
+            });
+        });
+
+        let theirs = serials_of(&core, &space, &default);
+        let adas = serials_of(&core, &space, &ada);
+        assert_eq!((theirs.len(), adas.len()), (3, 2));
+        assert!(
+            theirs.iter().all(|s| *s == theirs[0]),
+            "the default agent's turns share its client: {theirs:?}"
+        );
+        assert!(
+            adas.iter().all(|s| *s == adas[0]),
+            "Ada's turns share hers: {adas:?}"
+        );
+        assert_ne!(theirs[0], adas[0], "and the two never share one");
+        let keys: Vec<Option<String>> = keys(&mock);
+        assert_eq!(keys.len(), 5);
+    });
+}
+
+/// **A key that rotates takes its client with it**: at the maximum age the
+/// lineage's next request opens a fresh client, which carries the new key.
+#[test]
+fn a_rotated_key_takes_a_fresh_client() {
+    run(|| {
+        let (mock, core, _dir) = cache_setup(ChatBehavior::OkStreaming);
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        let step = CACHE_IDLE_TTL_SECS * 1000 - 60_000;
+        let steps = (CACHE_MAX_AGE_SECS * 1000) / step + 1;
+        for i in 0..steps {
+            core.test_advance_cache_clock(step);
+            turn(&core, &format!("Turn {i}."), Some(space.clone()), None);
+        }
+
+        let sent: Vec<String> = keys(&mock).into_iter().map(Option::unwrap).collect();
+        let serials = serials_in(&core, &space);
+        let rotated_at = sent
+            .iter()
+            .position(|k| *k != sent[0])
+            .expect("rotated at the maximum age");
+        assert!(
+            serials[rotated_at..].iter().all(|s| *s != serials[0]),
+            "no request under the new key rode the old key's client: {serials:?}"
+        );
+        // One client per key, and one key per client.
+        for (serial, key) in serials.iter().zip(&sent) {
+            let carried: std::collections::BTreeSet<&String> = serials
+                .iter()
+                .zip(&sent)
+                .filter(|(s, _)| *s == serial)
+                .map(|(_, k)| k)
+                .collect();
+            assert_eq!(carried.len(), 1, "client {serial} carried {carried:?}");
+            assert!(carried.contains(key));
+        }
+    });
+}
+
+/// **A lineage idle past the declared limit takes a fresh client**, with its
+/// fresh key — and so does one whose key would reach the limit before the
+/// request could be written, while the key itself still holds.
+#[test]
+fn an_idle_lineage_takes_a_fresh_client() {
+    run(|| {
+        let (mock, core, _dir) = cache_setup(ChatBehavior::OkStreaming);
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        core.test_advance_cache_clock(CACHE_IDLE_TTL_SECS * 1000 - 60_000);
+        turn(&core, "Still there?", Some(space.clone()), None);
+        core.test_advance_cache_clock(CACHE_IDLE_TTL_SECS * 1000);
+        turn(&core, "After a long pause.", Some(space.clone()), None);
+        // A few seconds inside the limit: the key holds, but not by enough
+        // to open and attest a connection before it would be written.
+        core.test_advance_cache_clock(CACHE_IDLE_TTL_SECS * 1000 - 5_000);
+        turn(&core, "Just inside.", Some(space.clone()), None);
+
+        let sent: Vec<String> = keys(&mock).into_iter().map(Option::unwrap).collect();
+        let serials = serials_in(&core, &space);
+        assert_eq!(serials[0], serials[1], "inside the limit: kept");
+        assert_ne!(sent[1], sent[2], "idle for the whole limit: rotated");
+        assert_ne!(serials[1], serials[2], "and on a fresh client");
+        assert_eq!(sent[2], sent[3], "a key inside its limit is sent again");
+        assert_ne!(
+            serials[2], serials[3],
+            "but not on a client it might outlive"
+        );
+    });
+}
+
+/// **A forgotten key takes its client with it, at the write**: a model
+/// change forgets the lineage's key, the pool's sweep retires the client on
+/// the change that write emits, and the lineage's next turn opens a fresh one.
+#[test]
+fn a_forgotten_key_retires_its_client_at_the_write() {
+    run(|| {
+        let (_mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            declared_prompt_cache: Some(supported_prompt_cache()),
+            list_flat_model: true,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        let agent = agent_of(&core, &space);
+        assert_eq!(core.test_pooled_clients().len(), 1);
+        let set_model = |model: &str| {
+            core.runtime()
+                .block_on(core.update_space_participant(
+                    agent.clone(),
+                    eidola_app_core::ParticipantUpdate {
+                        label: None,
+                        model_ref: Some(Some(model.to_string())),
+                        system_prompt: None,
+                        notify_policy: None,
+                    },
+                    eidola_app_core::ExpectedScope::Any,
+                ))
+                .expect("set the model")
+        };
+        set_model(FLAT_MODEL);
+        until_pool_empty(&core);
+        set_model(MODEL);
+        core.runtime()
+            .block_on(answer_as(&core, &space, &agent, "Back again."));
+
+        let serials = serials_in(&core, &space);
+        assert_eq!(serials.len(), 2);
+        assert_ne!(serials[0], serials[1], "the forgotten key's client is gone");
+    });
+}
+
+/// **A model whose catalog row declares no prefix cache gets a fresh client
+/// for every turn**, exactly as every operation did before clients were kept:
+/// its requests carry no key, so nothing already links them.
+#[test]
+fn a_model_without_a_prefix_cache_takes_a_fresh_client_each_turn() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        turn(&core, "And why two a day?", Some(space.clone()), None);
+        turn(&core, "And spring tides?", Some(space.clone()), None);
+
+        assert!(keys(&mock).iter().all(Option::is_none));
+        let serials = serials_in(&core, &space);
+        assert_eq!(serials.len(), 3);
+        let distinct: std::collections::BTreeSet<_> = serials.iter().collect();
+        assert_eq!(distinct.len(), 3, "a fresh client per turn: {serials:?}");
+        assert!(core.test_pooled_clients().is_empty(), "and none kept");
+    });
+}
+
+/// **A pooled client never carries a second key.** A request checked well
+/// inside its key's limits but delayed past them before its body is written
+/// (here a minute, as a suspended process might) finds the lineage due a new
+/// key at its claim: on the pooled client it is sent a one-use key instead,
+/// the client is retired, and the lineage's next key is minted on a fresh one.
+#[test]
+fn a_pooled_client_never_carries_a_second_key() {
+    run(|| {
+        let (mock, core, _dir) = cache_setup(ChatBehavior::OkStreaming);
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        core.test_advance_cache_clock(CACHE_IDLE_TTL_SECS * 1000 - 40_000);
+        core.test_delay_cache_clock_at_each_send(60_000);
+        turn(&core, "After a stall.", Some(space.clone()), None);
+        core.test_delay_cache_clock_at_each_send(0);
+        turn(&core, "Right after.", Some(space.clone()), None);
+        turn(&core, "And again.", Some(space.clone()), None);
+
+        let sent: Vec<String> = keys(&mock).into_iter().map(Option::unwrap).collect();
+        let serials = serials_in(&core, &space);
+        assert_eq!(
+            serials[0], serials[1],
+            "the stalled request rode the pooled client"
+        );
+        assert_ne!(sent[1], sent[0], "but not with the key it carried before");
+        assert_ne!(sent[1], sent[2], "nor with the lineage's next key");
+        assert_ne!(serials[2], serials[0], "which went out on a fresh client");
+        assert_eq!(sent[2], sent[3]);
+        assert_eq!(serials[2], serials[3], "and is that client's from then on");
+        let (generation, ..) = lineage_times(&core, &space);
+        assert_eq!(
+            generation, 2,
+            "two keys were ever stored: the stalled request's was used once"
+        );
+    });
+}
+
+/// **A change to the eidola row's connection or trust settings retires every
+/// pooled client**, even one whose key the change keeps: no client carries a
+/// request under a configuration other than the one it was built with.
+#[test]
+fn a_trust_change_retires_every_pooled_client() {
+    run(|| {
+        let (mock, core, _dir) = cache_setup(ChatBehavior::OkStreaming);
+        let first = turn(&core, "How do tides work?", None, None);
+        let second = turn(&core, "Another conversation.", None, None);
+        assert_eq!(core.test_pooled_clients().len(), 2);
+
+        // Re-asserting the same base URL changes no trust domain, so every
+        // key is kept; the clients are retired anyway.
+        core.runtime()
+            .block_on(core.set_base_url(mock.base_url.clone()))
+            .expect("write the eidola row");
+        assert!(
+            core.test_pooled_clients().is_empty(),
+            "retired at the write"
+        );
+        turn(&core, "Again here.", Some(first.space_id.clone()), None);
+        turn(&core, "Again there.", Some(second.space_id.clone()), None);
+
+        for space in [&first.space_id, &second.space_id] {
+            let serials = serials_in(&core, space);
+            assert_ne!(serials[0], serials[1], "a fresh client after the write");
+        }
+        let sent: Vec<String> = keys(&mock).into_iter().map(Option::unwrap).collect();
+        assert_eq!(sent[0], sent[2], "while the key itself was kept");
+        assert_eq!(sent[1], sent[3]);
+    });
+}
+
+/// **The chores, stranded-spend recovery, issuance and account calls build a
+/// client of their own every time**, while a lineage's pooled client stands:
+/// none of them is ever handed one.
+#[test]
+fn chores_recovery_issuance_and_account_calls_build_their_own_clients() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkBlockingNoInlineRefund,
+            refund: RefundMode::ProvisionalFirst(1),
+            declared_prompt_cache: Some(supported_prompt_cache()),
+            router: chat_harness::RouterBehavior::Reply(r#"{"notify": []}"#.into()),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let first = core
+            .runtime()
+            .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+            .expect("a keyed turn");
+        let space = first.space_id.clone();
+        assert_eq!(core.test_pooled_clients().len(), 1);
+        let issued = mock.issuance_requests();
+        assert!(issued > 0, "the first turn's credential was issued for it");
+
+        let builds = core.test_client_builds();
+        core.runtime()
+            .block_on(core.account_balances())
+            .expect("an account call");
+        assert_eq!(core.test_client_builds(), builds + 1, "the account call");
+        let recovered = core
+            .runtime()
+            .block_on(core.recover_spending_credentials())
+            .expect("recovery");
+        assert_eq!(recovered.len(), 1, "the turn's stranded hold");
+        assert_eq!(core.test_client_builds(), builds + 2, "the recovery");
+        // A chore: the router, on Eidola's backend.
+        let routed = core
+            .runtime()
+            .block_on(core.create_space(None))
+            .expect("space")
+            .id;
+        add_model_agent(&core, &routed, "Other", "all");
+        let post = core
+            .runtime()
+            .block_on(core.post("Who answers?".into(), Some(routed.clone())))
+            .expect("post");
+        core.runtime()
+            .block_on(core.set_space_router_model(
+                routed.clone(),
+                Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+            ))
+            .expect("route on Eidola's backend");
+        core.runtime()
+            .block_on(core.plan_notifications(routed, post.action_id))
+            .expect("plan");
+        assert!(
+            mock.chat_bodies()
+                .iter()
+                .any(|b| b["model"] == chat_harness::ROUTER_REMOTE_MODEL),
+            "the router was asked"
+        );
+        assert_eq!(core.test_client_builds(), builds + 3, "the chore");
+
+        // The lineage's next turn still rides its own pooled client, and
+        // nothing else ever did.
+        core.runtime()
+            .block_on(core.chat(
+                "And why two a day?".into(),
+                MODEL.into(),
+                Some(space.clone()),
+            ))
+            .expect("the next turn");
+        assert_eq!(mock.issuance_requests(), issued, "no issuance this time");
+        assert_eq!(core.test_client_builds(), builds + 3, "no build for it");
+        let serials = serials_in(&core, &space);
+        assert_eq!(serials.len(), 2);
+        assert_eq!(serials[0], serials[1]);
+        assert_eq!(
+            core.test_turn_client_sends().len(),
+            2,
+            "every send through a turn's client was the lineage's own"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The same rules over real attestation: a core with no plain-HTTP override,
+// reaching the mock through an in-process attestation shim, so every
+// connection it opens is attested by the production verifier and counted by
+// the shim, and the Record holds the connection rows those attestations wrote.
+// ---------------------------------------------------------------------------
+
+/// The attestation each chat request's `connection` row names, oldest first.
+fn chat_request_attestations(core: &AppCore) -> Vec<Option<String>> {
+    let mut rows = core
+        .runtime()
+        .block_on(core.list_requests(1000, 0))
+        .expect("requests");
+    rows.retain(|r| r.path == "/v1/chat/completions");
+    rows.reverse();
+    rows.into_iter().map(|r| r.attestation_hash).collect()
+}
+
+/// How many `connection` rows present `hash`.
+fn connections_presenting(core: &AppCore, hash: &str) -> i64 {
+    core.runtime()
+        .block_on(core.list_attestations(1000, 0))
+        .expect("attestations")
+        .into_iter()
+        .find(|a| a.hash == hash)
+        .unwrap_or_else(|| panic!("attestation {hash} is recorded"))
+        .connection_count
+}
+
+/// A core behind the shim whose catalog declares MODEL's prefix cache.
+fn shim_cache_setup(
+    config: MockConfig,
+) -> (
+    MockServer,
+    tinfoil_shim_mock::RunningShim,
+    AppCore,
+    tempfile::TempDir,
+) {
+    let (mock, shim, core, dir) = chat_harness::core_behind_shim(MockConfig {
+        declared_prompt_cache: Some(supported_prompt_cache()),
+        ..config
+    });
+    with_account(&core);
+    core.test_hold_cache_clock();
+    (mock, shim, core, dir)
+}
+
+/// **A lineage's turns ride one attested connection while its key holds, and
+/// each request's Record names the connection that carried it.** The first
+/// turn opens and attests one connection, which carries its catalog fetch and
+/// its completion; every later turn under the key opens none, and its request
+/// row names the connection the first turn opened, whose attestation is
+/// recorded once however many turns rode it. Once the key is replaced, the
+/// next turn opens and attests a connection of its own and names that.
+#[test]
+fn a_lineages_turns_ride_one_attested_connection_and_name_it() {
+    run(|| {
+        let (mock, shim, core, _dir) = shim_cache_setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            ..MockConfig::default()
+        });
+        fund_two_turns_at_once(&core);
+        let before = shim.attestations();
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        assert_eq!(
+            shim.attestations(),
+            before + 1,
+            "the first turn opened one connection for everything it sent"
+        );
+        for prompt in ["And why two a day?", "And spring tides?"] {
+            turn(&core, prompt, Some(space.clone()), None);
+        }
+        assert_eq!(
+            shim.attestations(),
+            before + 1,
+            "later turns under the key opened no connection"
+        );
+        core.test_advance_cache_clock(CACHE_IDLE_TTL_SECS * 1000);
+        turn(&core, "After a long pause.", Some(space.clone()), None);
+        assert_eq!(
+            shim.attestations(),
+            before + 2,
+            "the fresh key's turn attested a connection of its own"
+        );
+
+        let sent: Vec<String> = keys(&mock).into_iter().map(Option::unwrap).collect();
+        assert!(sent[..3].iter().all(|k| *k == sent[0]));
+        assert_ne!(sent[2], sent[3]);
+        let named: Vec<String> = chat_request_attestations(&core)
+            .into_iter()
+            .map(|h| h.expect("every request names an attested connection"))
+            .collect();
+        assert_eq!(named.len(), 4);
+        assert!(
+            named[..3].iter().all(|h| *h == named[0]),
+            "the key's turns name the one connection they rode: {named:?}"
+        );
+        assert_ne!(named[3], named[0], "the new key's connection is another");
+        for hash in &named {
+            assert_eq!(
+                connections_presenting(&core, hash),
+                1,
+                "each attestation is recorded once, however many turns rode it"
+            );
+        }
+    });
+}
+
+/// **A request names the connection that carried it, not the one its client
+/// attested last.** Two turns of one lineage at once ride two connections of
+/// the lineage's client (an HTTP/1.1 connection carries one request at a
+/// time), and each request's Record names its own.
+#[test]
+fn a_request_names_the_connection_that_carried_it() {
+    run(|| {
+        let (mock, _shim, core, _dir) = shim_cache_setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            chat_delay_ms: 1_000,
+            ..MockConfig::default()
+        });
+        fund_two_turns_at_once(&core);
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        let agent = agent_of(&core, &space);
+        // The second asks while the first is held at the upstream.
+        core.runtime().block_on(async {
+            tokio::join!(answer_as(&core, &space, &agent, "One thing."), async {
+                until_upstream_reached(&mock, 1).await;
+                answer_as(&core, &space, &agent, "Another.").await
+            })
+        });
+        let serials = serials_in(&core, &space);
+        assert!(
+            serials.iter().all(|s| *s == serials[0]),
+            "one client: {serials:?}"
+        );
+
+        let named = chat_request_attestations(&core);
+        assert_eq!(named.len(), 3);
+        let concurrent: std::collections::BTreeSet<_> = named[1..].iter().collect();
+        assert_eq!(
+            concurrent.len(),
+            2,
+            "the two requests in flight together name two connections: {named:?}"
+        );
+    });
+}
+
+/// **Participants of one space never share a connection**: each lineage's
+/// turns ride its own attested connections, and the Record says so.
+#[test]
+fn participants_of_one_space_never_share_a_connection() {
+    run(|| {
+        let (_mock, shim, core, _dir) = shim_cache_setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            ..MockConfig::default()
+        });
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        let default = agent_of(&core, &space);
+        let ada = add_model_agent(&core, &space, "Ada", "explicit");
+        fund_two_turns_at_once(&core);
+        let round = |n: usize| {
+            core.runtime().block_on(async {
+                answer_as(&core, &space, &ada, &format!("Ada, {n}?")).await;
+                answer_as(&core, &space, &default, &format!("And you, {n}?")).await;
+            })
+        };
+        round(1);
+        let opened = shim.attestations();
+        round(2);
+        assert_eq!(
+            shim.attestations(),
+            opened,
+            "each rode the connection its own client already had"
+        );
+
+        // In order: the default agent, then Ada and the default agent by turns.
+        let named = chat_request_attestations(&core);
+        assert_eq!(named.len(), 5);
+        let theirs: std::collections::BTreeSet<_> =
+            [0, 2, 4].into_iter().map(|i| &named[i]).collect();
+        let adas: std::collections::BTreeSet<_> = [1, 3].into_iter().map(|i| &named[i]).collect();
+        assert_eq!(
+            (theirs.len(), adas.len()),
+            (1, 1),
+            "one connection each: {named:?}"
+        );
+        assert!(theirs.is_disjoint(&adas), "never one another's: {named:?}");
+    });
+}
+
+/// **A model without a prefix cache attests connections for every turn**,
+/// and each turn's Record names one of its own.
+#[test]
+fn a_model_without_a_prefix_cache_attests_a_connection_per_turn() {
+    run(|| {
+        let (_mock, shim, core, _dir) = chat_harness::core_behind_shim(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let first = turn(&core, "How do tides work?", None, None);
+        for prompt in ["And why two a day?", "And spring tides?"] {
+            let before = shim.attestations();
+            turn(&core, prompt, Some(first.space_id.clone()), None);
+            assert!(shim.attestations() > before, "a fresh connection");
+        }
+
+        let named = chat_request_attestations(&core);
+        let distinct: std::collections::BTreeSet<_> = named.iter().collect();
+        assert_eq!(distinct.len(), 3, "{named:?}");
+    });
+}
+
+/// **The chores, stranded-spend recovery, issuance and account calls each
+/// attest a connection of their own**, never riding the lineage's pooled ones,
+/// which carry the lineage's next turn as before.
+#[test]
+fn chores_recovery_issuance_and_account_calls_attest_connections_of_their_own() {
+    run(|| {
+        let (mock, shim, core, _dir) = shim_cache_setup(MockConfig {
+            chat: ChatBehavior::OkBlockingNoInlineRefund,
+            refund: RefundMode::ProvisionalFirst(1),
+            router: chat_harness::RouterBehavior::Reply(r#"{"notify": []}"#.into()),
+            ..MockConfig::default()
+        });
+        let first = core
+            .runtime()
+            .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+            .expect("a keyed turn");
+        let space = first.space_id.clone();
+        let issued = mock.issuance_requests();
+        assert!(issued > 0, "the first turn's credential was issued for it");
+
+        let opens = |what: &str, act: &dyn Fn()| {
+            let before = shim.attestations();
+            act();
+            assert!(
+                shim.attestations() > before,
+                "{what} attested a connection of its own"
+            );
+        };
+        opens("the account call", &|| {
+            core.runtime()
+                .block_on(core.account_balances())
+                .expect("an account call");
+        });
+        opens("the recovery", &|| {
+            let recovered = core
+                .runtime()
+                .block_on(core.recover_spending_credentials())
+                .expect("recovery");
+            assert_eq!(recovered.len(), 1, "the turn's stranded hold");
+        });
+        let routed = core
+            .runtime()
+            .block_on(core.create_space(None))
+            .expect("space")
+            .id;
+        add_model_agent(&core, &routed, "Other", "all");
+        let post = core
+            .runtime()
+            .block_on(core.post("Who answers?".into(), Some(routed.clone())))
+            .expect("post");
+        core.runtime()
+            .block_on(core.set_space_router_model(
+                routed.clone(),
+                Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+            ))
+            .expect("route on Eidola's backend");
+        opens("the chore", &|| {
+            core.runtime()
+                .block_on(core.plan_notifications(routed.clone(), post.action_id.clone()))
+                .expect("plan");
+        });
+        assert!(
+            mock.chat_bodies()
+                .iter()
+                .any(|b| b["model"] == chat_harness::ROUTER_REMOTE_MODEL),
+            "the router was asked"
+        );
+
+        core.runtime()
+            .block_on(core.chat(
+                "And why two a day?".into(),
+                MODEL.into(),
+                Some(space.clone()),
+            ))
+            .expect("the next turn");
+        assert_eq!(mock.issuance_requests(), issued, "no issuance this time");
+        let serials = serials_in(&core, &space);
+        assert_eq!(
+            serials,
+            vec![serials[0]; 2],
+            "the lineage's next turn rode its pooled client"
+        );
+        let named = chat_request_attestations(&core);
+        assert_eq!(
+            named.len(),
+            2,
+            "the two turns' requests (a chore records none)"
+        );
     });
 }

@@ -1,5 +1,6 @@
 pub mod backends;
 pub mod changes;
+mod client_pool;
 pub mod config;
 pub mod db;
 pub mod decline;
@@ -2598,6 +2599,15 @@ struct Inner {
     trust_declared_capabilities: std::sync::atomic::AtomicBool,
     /// The clock the prefix-cache rotation rule reads ([`CacheClock`]).
     cache_clock: CacheClock,
+    /// The attested clients kept for a lineage's later requests while its
+    /// prefix-cache key holds ([`client_pool`]).
+    client_pool: Arc<client_pool::ClientPool>,
+    /// The serial the next turn client takes.
+    client_serials: std::sync::atomic::AtomicU64,
+    /// How many clients [`Inner::build_client`] has built: the seam a test
+    /// observes a fresh client per operation through.
+    #[cfg(feature = "test-support")]
+    client_builds: std::sync::atomic::AtomicU64,
     /// Make the key cleanup inside an eidola configuration write fail, so a
     /// test can hold the write and its cleanup to one transaction.
     #[cfg(feature = "test-support")]
@@ -3173,11 +3183,21 @@ impl Inner {
             .await
     }
 
+    /// **The one constructor of every client that talks to the Eidola
+    /// gateway** — a turn's ([`Self::fresh_turn_client`]), a chore's, an
+    /// account call's, a recovery's, the proxy's — built from `eidola` and
+    /// nothing else, so anything that shapes how the gateway is reached
+    /// arrives through the resolved configuration and reaches every caller
+    /// here. Each call builds a new client; none is ever handed out twice
+    /// (the pool keeps turn clients, never this).
     async fn build_client(
         &self,
         eidola: &EidolaResolved,
         attestation_observer: Option<tinfoil_verifier::AttestationObserver>,
     ) -> Result<crate::transport::Client, AppError> {
+        #[cfg(feature = "test-support")]
+        self.client_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Test seam: a plain-HTTP client injected via
         // `AppCore::with_test_http_client` short-circuits attestation so
         // integration tests can drive the HTTP paths against a mock upstream.
@@ -3214,6 +3234,45 @@ impl Inner {
             attestation_observer,
         )
         .await
+    }
+
+    /// A fresh attested client for a turn's requests to the Eidola gateway
+    /// ([`client_pool::TurnClient`]). A turn takes one when its lineage has no
+    /// pooled client that may carry its requests, and whenever the one it
+    /// holds stops being able to. It needs no attestation observer: every
+    /// response names the connection that carried it and the attestation that
+    /// connection passed.
+    async fn fresh_turn_client(
+        &self,
+        eidola: &EidolaResolved,
+    ) -> Result<Arc<client_pool::TurnClient>, AppError> {
+        let client = self.build_client(eidola, None).await?;
+        Ok(client_pool::TurnClient::attested(
+            self.next_client_serial(),
+            client,
+            self.client_identity(eidola),
+        ))
+    }
+
+    /// What a client [`Self::build_client`] builds for `eidola` is built from,
+    /// as one value: a pooled client ([`client_pool`]) is handed out only
+    /// under the identity it was built under. **Everything `build_client`
+    /// reads belongs in it** — the endpoint and the trust bundle (exactly
+    /// [`EidolaResolved::cache_trust_domain`]) and the dialer its connections
+    /// are opened by ([`transport::Transport::eidola_dialer_identity`]) — so a
+    /// change to any of them never leaves a client built under the old one in
+    /// use.
+    fn client_identity(&self, eidola: &EidolaResolved) -> String {
+        format!(
+            "{}/{}",
+            eidola.cache_trust_domain(),
+            self.transport.eidola_dialer_identity()
+        )
+    }
+
+    fn next_client_serial(&self) -> u64 {
+        self.client_serials
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The plain-HTTP client used for local-engine and generic
@@ -3287,6 +3346,7 @@ impl Inner {
 /// from the eidola row; NULL columns fall back to the embedded trust-root
 /// pin. Built once per operation and shared by [`Inner::build_client`] and
 /// the request-URL construction so both agree on where they're talking.
+#[derive(Clone)]
 struct EidolaResolved {
     base_url: String,
     base_url_is_override: bool,
@@ -4941,14 +5001,15 @@ impl Inner {
     /// This is what keeps a plain model pick working while turns are
     /// participant-aware: an explicit participant never routes here (its config
     /// is read directly in `prepare_turn`); only `TurnSelector::Model` does.
-    async fn resolve_or_mint_agent_by_model(
+    /// The space's agent answering with `canonical_model`, without minting
+    /// one: the half of [`Self::resolve_or_mint_agent_by_model`] that only
+    /// reads.
+    async fn find_agent_by_model(
         &self,
         conn: &turso::Connection,
         space_id: &str,
         canonical_model: &str,
-        provider_id: &str,
-        now: i64,
-    ) -> Result<(String, String, Option<String>), AppError> {
+    ) -> Result<Option<(String, String, Option<String>)>, AppError> {
         for m in db::space_participants(conn, space_id).await? {
             if m.kind != "agent" {
                 continue;
@@ -4960,8 +5021,25 @@ impl Inner {
                 .as_deref()
                 == Some(canonical_model);
             if matches {
-                return Ok((m.participant_id, m.scope, m.system_prompt));
+                return Ok(Some((m.participant_id, m.scope, m.system_prompt)));
             }
+        }
+        Ok(None)
+    }
+
+    async fn resolve_or_mint_agent_by_model(
+        &self,
+        conn: &turso::Connection,
+        space_id: &str,
+        canonical_model: &str,
+        provider_id: &str,
+        now: i64,
+    ) -> Result<(String, String, Option<String>), AppError> {
+        if let Some(found) = self
+            .find_agent_by_model(conn, space_id, canonical_model)
+            .await?
+        {
+            return Ok(found);
         }
         // No matching member — mint a fresh SPACE-OWNED agent for the model.
         let pid = Uuid::now_v7().to_string();
@@ -7570,9 +7648,6 @@ impl Inner {
             });
         }
 
-        let attestation_log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>> =
-            Arc::new(Mutex::new(Vec::new()));
-
         // Resolve the turn's participant. An explicit participant supplies its
         // effective model + system prompt directly; a bare model string is the
         // compatibility path resolved (or minted) against the space's agents
@@ -7673,6 +7748,13 @@ impl Inner {
         }
 
         let mut engine_lease: Option<local_models::EngineLease> = None;
+        // An Eidola turn's connection + trust bundle, kept so a fresh client
+        // can be built for it mid-turn ([`TurnPrep::send`]).
+        let mut turn_eidola: Option<EidolaResolved> = None;
+        // The space's agent for a bare model selection, found before the
+        // catalog fetch so the turn knows its lineage — and so whether a
+        // pooled client may carry it — before its first request.
+        let mut found_agent: Option<(String, String, Option<String>)> = None;
         let (
             provider_id,
             client,
@@ -7725,7 +7807,10 @@ impl Inner {
                 engine_lease = Some(lease);
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                let client = self.completion_client()?;
+                let client = client_pool::TurnClient::plain(
+                    self.next_client_serial(),
+                    self.completion_client()?,
+                );
                 (
                     provider_id,
                     client,
@@ -7748,7 +7833,10 @@ impl Inner {
                     })?;
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                let client = self.completion_client()?;
+                let client = client_pool::TurnClient::plain(
+                    self.next_client_serial(),
+                    self.completion_client()?,
+                );
                 let auth = backend.api_key.as_ref().map(|k| format!("Bearer {k}"));
                 // Context length is unknown for a generic server — 0
                 // resolves to the fallback completion ceiling below.
@@ -7774,19 +7862,48 @@ impl Inner {
                 let base_url = eidola.base_url.clone();
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                let log_clone = attestation_log.clone();
-                let observer: Option<tinfoil_verifier::AttestationObserver> = Some(Arc::new(
-                    move |att: tinfoil_verifier::VerifiedAttestation| {
-                        log_clone.lock().unwrap().push(att);
-                    },
-                ));
 
-                let client = self.build_client(&eidola, observer).await?;
+                // **The client this turn's requests go out on** (see
+                // [`client_pool`]): its lineage's pooled one, if it has one
+                // whose prefix-cache key still holds under this trust
+                // configuration, and otherwise a fresh one. Whether the turn
+                // is keyed at all is known only from the catalog below; a
+                // turn that turns out not to be gives up a pooled client
+                // before its first completion request
+                // ([`client_pool::may_carry`] in [`TurnPrep::send`]), so only
+                // the catalog fetch of its own lineage rides it.
+                let lineage_participant = match &explicit_participant {
+                    Some(row) => Some(row.participant_id.clone()),
+                    None => {
+                        found_agent = self.find_agent_by_model(&db_conn, space_id, model).await?;
+                        found_agent.as_ref().map(|(pid, _, _)| pid.clone())
+                    }
+                };
+                let pooled = match lineage_participant {
+                    Some(participant_id) => {
+                        self.client_pool
+                            .checkout(
+                                &client_pool::Lineage {
+                                    space_id: space_id.to_string(),
+                                    participant_id,
+                                },
+                                &self.client_identity(&eidola),
+                                &db_conn,
+                            )
+                            .await
+                    }
+                    None => None,
+                };
+                let client = match pooled {
+                    Some(client) => client,
+                    None => self.fresh_turn_client(&eidola).await?,
+                };
 
-                let models = fetch_models(&client, &base_url).await?;
-                let connection_id =
-                    flush_attestations(&attestation_log, &db_conn, &provider_id, &base_url, now)
-                        .await?;
+                let (models, carried_by) = fetch_models_on(client.client(), &base_url).await?;
+                let connection_id = client
+                    .connection_of(carried_by, &db_conn, &provider_id, &base_url, now)
+                    .await?;
+                turn_eidola = Some(eidola.clone());
 
                 // The catalog is allowed to shrink, and removing a row does not
                 // un-pick the participant, router or recorded model that names
@@ -7909,16 +8026,19 @@ impl Inner {
                     row.scope.clone(),
                     row.system_prompt.clone(),
                 ),
-                None => {
-                    self.resolve_or_mint_agent_by_model(
-                        &db_conn,
-                        space_id,
-                        model,
-                        &provider_id,
-                        now,
-                    )
-                    .await?
-                }
+                None => match found_agent {
+                    Some(found) => found,
+                    None => {
+                        self.resolve_or_mint_agent_by_model(
+                            &db_conn,
+                            space_id,
+                            model,
+                            &provider_id,
+                            now,
+                        )
+                        .await?
+                    }
+                },
             };
         let space_id = space_id.to_string();
 
@@ -8580,8 +8700,14 @@ impl Inner {
             provider_id,
             backend_id: backend.id,
             engine_lease,
-            attestation_log,
-            client,
+            client_slot: Arc::new(Mutex::new(client)),
+            pool: Arc::clone(&self.client_pool),
+            lineage: client_pool::Lineage {
+                space_id: space_id.clone(),
+                participant_id: model_participant_id.clone(),
+            },
+            eidola: turn_eidola,
+            inner: self.self_ref.clone(),
             connection_id,
             base_url,
             now,
@@ -9244,7 +9370,7 @@ impl Inner {
         // propagating the error so the credential isn't abandoned. Local
         // turns carry no Authorization header — there is nothing to spend.
         let mut post = prep
-            .client
+            .client()
             .post(format!("{}/v1/chat/completions", prep.base_url));
         if prep.whole.streams() {
             post = post.header("Accept", "text/event-stream");
@@ -9256,7 +9382,7 @@ impl Inner {
 
         let (status, response_text, body, response_record) = match chat_result {
             Ok(resp) => {
-                prep.flush_new_attestations()
+                prep.flush_new_attestations(&resp)
                     .await
                     .inspect_err(|_| emit_user_turn())?;
 
@@ -9357,7 +9483,7 @@ impl Inner {
                 // Network error — the server may or may not have received the
                 // request. Try to recover the refund token; a written successor
                 // credential is a wallet change.
-                let original_err = AppError::from_request(e);
+                let original_err = e;
                 let _ = prep.try_refund_recovery().await;
                 // The user turn (space row + user-message, auto-title) is
                 // already committed — emit it so other windows see the persisted
@@ -10155,7 +10281,7 @@ impl Inner {
         let request_at = now_ms();
 
         let mut request = prep.with_body(
-            prep.client
+            prep.client()
                 .post(format!("{}/v1/chat/completions", prep.base_url))
                 .header("Accept", "text/event-stream"),
             &request_body_json,
@@ -10165,13 +10291,13 @@ impl Inner {
 
         let resp = match chat_result {
             Ok(resp) => {
-                prep.flush_new_attestations()
+                prep.flush_new_attestations(&resp)
                     .await
                     .inspect_err(|_| emit_user_turn())?;
                 resp
             }
             Err(e) => {
-                let original_err = AppError::from_request(e);
+                let original_err = e;
                 let _ = prep.try_refund_recovery().await;
                 // User turn is committed — emit it, then wrap with the space id.
                 emit_user_turn();
@@ -11833,6 +11959,48 @@ impl AppCore {
             .map_err(join_err)?
     }
 
+    /// **Test-only seam.** How many HTTP clients the core has built for the
+    /// Eidola gateway, every purpose counted: a turn's, a chore's, an account
+    /// call's, a recovery's. What an operation that gets a fresh client per
+    /// call is observed by.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_client_builds(&self) -> u64 {
+        self.inner
+            .client_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// **Test-only seam.** Every chat request a turn sent, in order, as
+    /// `(space, participant, client)`: which client carried it, by the serial
+    /// the core gave the client when it built it. Two requests with one
+    /// serial shared a client and its pooled connections.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_turn_client_sends(&self) -> Vec<(String, String, u64)> {
+        self.inner.client_pool.sends()
+    }
+
+    /// **Test-only seam.** The lineages holding a pooled client now, as
+    /// `(space, participant, client)`, sorted.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_pooled_clients(&self) -> Vec<(String, String, u64)> {
+        self.inner.client_pool.pooled()
+    }
+
+    /// **Test-only seam.** Trust `der` as a TLS root on the direct route to
+    /// the Eidola backend, beside the platform's, so a core built without the
+    /// plain-HTTP override can reach an in-process attestation shim through
+    /// the direct dialer and attest it for real. Only the TLS root is added:
+    /// the attestation itself is verified as in production, against the
+    /// eidola row's measurements and hardware roots.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_trust_tls_root(&self, der: Vec<u8>) {
+        self.inner.transport.test_trust_tls_root(der);
+    }
+
     /// **Test-only seam.** Stop the clock the prefix-cache rotation rule reads
     /// at its current reading: from then on it moves only by
     /// [`Self::test_advance_cache_clock`] and
@@ -11918,6 +12086,7 @@ impl AppCore {
             message: format!("failed to create tokio runtime: {e}"),
         })?;
         let bus = BroadcastSource::new();
+        let cache_clock = CacheClock::default();
         Ok(Self {
             runtime,
             bus: bus.clone(),
@@ -11931,7 +12100,7 @@ impl AppCore {
                 update_state: Mutex::new(UpdateStateCell::default()),
                 update_checks_started: std::sync::atomic::AtomicU64::new(0),
                 update_polling: std::sync::atomic::AtomicBool::new(false),
-                bus,
+                bus: bus.clone(),
                 local: Arc::new(local_models::LocalRuntime::default()),
                 spend_gate: tokio::sync::Mutex::new(()),
                 issuance_gate: tokio::sync::Mutex::new(()),
@@ -12001,7 +12170,15 @@ impl AppCore {
                 transport,
                 #[cfg(feature = "test-support")]
                 trust_declared_capabilities: std::sync::atomic::AtomicBool::new(false),
-                cache_clock: CacheClock::default(),
+                cache_clock: cache_clock.clone(),
+                client_pool: client_pool::ClientPool::new(
+                    bus.clone(),
+                    cache_clock,
+                    self_ref.clone(),
+                ),
+                client_serials: std::sync::atomic::AtomicU64::new(1),
+                #[cfg(feature = "test-support")]
+                client_builds: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "test-support")]
                 fail_cache_key_cleanup: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "test-support")]
@@ -15160,13 +15337,22 @@ const CACHE_KEY_PLACEHOLDER: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 /// lineage's idle clock where it was; one that asked may have been delivered,
 /// and is counted at that instant.
 ///
+/// **The claim is also what binds a client to a key** ([`client_pool`]). A
+/// request on a client that carries none yet claims as above, and the client
+/// is then bound to the key it was handed and kept for the lineage's later
+/// requests. A request on a client already bound may be handed only that key
+/// ([`db::ClaimOutcome::Moved`] otherwise), and a client whose key has moved,
+/// or whose lineage can no longer send, is retired, so the lineage's next key
+/// is claimed on a fresh client.
+///
 /// The body is one chunk of a length known up front ([`CACHE_KEY_PLACEHOLDER`]
 /// is a key's length), so it is sent with a `Content-Length` exactly as the
 /// unkeyed body is. If the lineage can no longer send
-/// ([`db::ClaimOutcome::Unsendable`]) or its key cannot be read or written,
-/// the body carries a fresh random key that is stored nowhere and used once —
-/// exactly as unlinkable as no key, and the same length. Only if the OS cannot
-/// supply randomness at all does the body fail, and the request with it.
+/// ([`db::ClaimOutcome::Unsendable`]), its key has moved past the client
+/// carrying the request, or its key cannot be read or written, the body
+/// carries a fresh random key that is stored nowhere and used once — exactly
+/// as unlinkable as no key, and the same length. Only if the OS cannot supply
+/// randomness at all does the body fail, and the request with it.
 fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::Body, usize) {
     // Padded before the key goes in, which is the placeholder's length: the
     // padding trails the value, so the member is found where it always was.
@@ -15193,7 +15379,14 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
     let clock = prep.cache_clock.clone();
     let claimed_key = Arc::clone(&prep.claimed_key);
     *claimed_key.lock().expect("claimed key lock poisoned") = None;
+    let client_slot = Arc::clone(&prep.client_slot);
+    let pool = Arc::clone(&prep.pool);
+    let lineage = prep.lineage.clone();
     let chunk = async move {
+        // The client sending this body: [`TurnPrep::send`] has chosen it by
+        // now, and the transport asks for the body only once it is executing.
+        let client = Arc::clone(&client_slot.lock().expect("turn client lock poisoned"));
+        let carrying = client.carrying();
         let claimed = db::claim_prefix_cache_key(
             &conn,
             &space_id,
@@ -15201,15 +15394,31 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
             &model,
             weights.as_deref(),
             &scope,
+            carrying,
             clock.now_ms(),
         )
         .await;
         let key = match claimed {
             Ok(db::ClaimOutcome::Claimed(key, identity)) => {
                 *claimed_key.lock().expect("claimed key lock poisoned") = Some(identity);
+                if carrying.is_none()
+                    && client.bind(client_pool::Binding {
+                        lineage,
+                        key: identity,
+                        key_model: prefix_cache::key_model(&model, weights.as_deref()),
+                        scope,
+                    })
+                {
+                    pool.adopt(&client);
+                }
                 key
             }
-            Ok(db::ClaimOutcome::Unsendable) => one_use_key()?,
+            Ok(db::ClaimOutcome::Unsendable | db::ClaimOutcome::Moved) => {
+                if carrying.is_some() {
+                    pool.evict(&client);
+                }
+                one_use_key()?
+            }
             Err(_) => {
                 eprintln!(
                     "warning: a turn's prefix-cache key could not be claimed; sending a one-use key"
@@ -15315,11 +15524,27 @@ struct TurnPrep {
     /// never auto-unloaded mid-request; dropping releases it.
     #[allow(dead_code)]
     engine_lease: Option<local_models::EngineLease>,
-    attestation_log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>>,
-    client: crate::transport::Client,
-    /// The `connection` row the request rows record: adopted from the most
-    /// recent attestation flush on an attested route, or written once before
-    /// the first send on a plain one ([`Self::attach_plain_connection`]).
+    /// The client the turn's next request goes out on
+    /// ([`client_pool::TurnClient`]): its lineage's pooled one, or one of its
+    /// own. Replaced by a fresh one in [`Self::send`] whenever it may no
+    /// longer carry the turn's requests, and read by [`keyed_body`] at the
+    /// claim, so the key a request claims is judged against the client that
+    /// is actually sending it.
+    client_slot: Arc<Mutex<Arc<client_pool::TurnClient>>>,
+    /// Where pooled clients are kept and retired.
+    pool: Arc<client_pool::ClientPool>,
+    /// The lineage this turn answers in: the scope its key, and so any
+    /// client it shares, belongs to.
+    lineage: client_pool::Lineage,
+    /// An Eidola turn's connection + trust bundle, which a fresh client for
+    /// it is built from; `None` on a plain route.
+    eidola: Option<EidolaResolved>,
+    /// What builds that fresh client ([`Inner::fresh_turn_client`]).
+    inner: std::sync::Weak<Inner>,
+    /// The `connection` row the request rows record: on an attested route,
+    /// the row of the connection that carried the latest response
+    /// ([`client_pool::TurnClient::connection_of`]); on a plain one, written
+    /// once before the first send ([`Self::attach_plain_connection`]).
     connection_id: Option<String>,
     /// Whether this turn's route is one **no enclave vouches for** — an
     /// engine or an external backend — so its destination is recorded by a
@@ -16149,20 +16374,27 @@ impl TurnPrep {
             .body(stream)
     }
 
-    /// Flush attestations captured since the last flush (a fresh handshake
-    /// during the request), adopting the new connection id if one was
-    /// recorded.
-    async fn flush_new_attestations(&mut self) -> Result<(), AppError> {
-        if let Some(new_cid) = flush_attestations(
-            &self.attestation_log,
-            &self.db_conn,
-            &self.provider_id,
-            &self.base_url,
-            self.now,
-        )
-        .await?
+    /// Record the attestations the turn's client observed since the last
+    /// recording, and adopt the `connection` row of the connection that
+    /// carried `response` — which may be one an earlier turn of the lineage
+    /// opened, when the client is pooled. Leaves a plain route's row as it
+    /// is.
+    async fn flush_new_attestations(
+        &mut self,
+        response: &crate::transport::Response,
+    ) -> Result<(), AppError> {
+        if let Some(cid) = self
+            .turn_client()
+            .connection_of(
+                response.connection(),
+                &self.db_conn,
+                &self.provider_id,
+                &self.base_url,
+                self.now,
+            )
+            .await?
         {
-            self.connection_id = Some(new_cid);
+            self.connection_id = Some(cid);
         }
         Ok(())
     }
@@ -16202,12 +16434,13 @@ impl TurnPrep {
     /// `Change::Wallet` at each successor it writes. `Ok` once every input is
     /// settled.
     async fn settle_spend(&mut self, inline: Option<&serde_json::Value>) -> Result<(), AppError> {
+        let client = self.client();
         let Some(spend) = self.spend.as_mut() else {
             return Ok(());
         };
         let (_, error) = spend
             .settle(
-                &self.client,
+                &client,
                 &self.base_url,
                 &self.db_conn,
                 &self.bus,
@@ -16228,14 +16461,71 @@ impl TurnPrep {
     /// the one door both transports send a round through, so the destination
     /// row is written exactly between a build that succeeded and a send that
     /// was attempted ([`Self::attach_plain_connection`]).
+    ///
+    /// **It is also where the turn's client is chosen for the request**
+    /// ([`Self::ready_client`]), so no request of a turn goes out on a client
+    /// that may not carry it, whichever round or continuation sends it.
     async fn send(
         &mut self,
         request: crate::transport::RequestBuilder,
-    ) -> Result<crate::transport::Response, crate::transport::Error> {
-        let request = request.build()?;
+    ) -> Result<crate::transport::Response, AppError> {
+        let request = request.build().map_err(AppError::from_request)?;
+        self.ready_client().await?;
         self.attach_plain_connection().await;
         self.cache_clock.at_send();
-        self.client.execute(request).await
+        let client = self.turn_client();
+        #[cfg(feature = "test-support")]
+        self.pool.note_send(&self.lineage, &client);
+        client
+            .client()
+            .execute(request)
+            .await
+            .map_err(AppError::from_request)
+    }
+
+    /// The client the turn's next request goes out on.
+    fn turn_client(&self) -> Arc<client_pool::TurnClient> {
+        Arc::clone(&self.client_slot.lock().expect("turn client lock poisoned"))
+    }
+
+    /// The HTTP client the turn's next request goes out on.
+    fn client(&self) -> crate::transport::Client {
+        self.turn_client().client().clone()
+    }
+
+    /// Make sure the turn's client may carry its next request, and give the
+    /// turn a fresh one when it may not ([`client_pool::may_carry`]): a pooled
+    /// client whose key was replaced, has gone idle past its limit or is due
+    /// to rotate, one retired by a trust change, one bound to another
+    /// lineage's key or to another model's, and any pooled client at all on a
+    /// turn that sends no key. A pooled client of this lineage that fails is
+    /// retired, so the lineage's next turn opens a fresh one too. A plain
+    /// route's client is never pooled and is always the turn's own.
+    async fn ready_client(&mut self) -> Result<(), AppError> {
+        let Some(eidola) = &self.eidola else {
+            return Ok(());
+        };
+        let current = self.turn_client();
+        let key_model = prefix_cache::key_model(&self.model, self.resolved_sha256.as_deref());
+        if client_pool::may_carry(
+            &current,
+            &self.db_conn,
+            &self.lineage,
+            self.cache_scope.as_ref(),
+            &key_model,
+            self.cache_clock.now_ms(),
+        )
+        .await
+        {
+            return Ok(());
+        }
+        self.pool.evict(&current);
+        let inner = self.inner.upgrade().ok_or_else(|| AppError::Internal {
+            message: "the core closed while a turn was sending".into(),
+        })?;
+        let fresh = inner.fresh_turn_client(eidola).await?;
+        *self.client_slot.lock().expect("turn client lock poisoned") = fresh;
+        Ok(())
     }
 
     /// Settle this round's hold: **the refund the server handed us first, and
@@ -21369,18 +21659,33 @@ async fn fetch_models(
     client: &crate::transport::Client,
     base_url: &str,
 ) -> Result<ModelsResponseInfo, AppError> {
+    fetch_models_on(client, base_url)
+        .await
+        .map(|(models, _)| models)
+}
+
+/// [`fetch_models`], and the connection that carried the answer.
+async fn fetch_models_on(
+    client: &crate::transport::Client,
+    base_url: &str,
+) -> Result<(ModelsResponseInfo, Option<transport::ConnectionInfo>), AppError> {
     let resp = client
         .get(format!("{base_url}/v1/models"))
         .send()
         .await
         .map_err(AppError::from_request)?;
+    let connection = resp.connection();
     let (status, body) = read_response(resp).await?;
     check_status(status, &body)?;
-    serde_json::from_str(&body).map_err(|e| AppError::Network {
+    let models = serde_json::from_str(&body).map_err(|e| AppError::Network {
         message: format!("failed to parse models response: {e}"),
-    })
+    })?;
+    Ok((models, connection))
 }
 
+/// Record the attestations a client's observer captured as `connection`
+/// rows: the proxy's record of its one request's handshakes.
+#[cfg(feature = "desktop")]
 async fn flush_attestations(
     attestation_log: &Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>,
     db_conn: &turso::Connection,
@@ -22262,6 +22567,7 @@ mod tests {
                     &model,
                     None,
                     &scope,
+                    None,
                     now_ms(),
                 )
                 .await

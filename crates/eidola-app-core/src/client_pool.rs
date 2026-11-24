@@ -1,0 +1,602 @@
+//! The attested clients a chat turn's requests go out on, and which of them
+//! are kept for the lineage's next turn.
+//!
+//! Every new connection to the Eidola gateway costs a TCP and TLS handshake
+//! and an inline attestation, so reusing one across requests is worth having.
+//! But requests that share a connection are linkable to anyone who can see the
+//! connection, so a connection may carry only requests that are already linked
+//! by something else. **The prefix-cache key is that something**: requests
+//! under one lineage's key are linked through the key itself, and through the
+//! engine affinity it creates ([`crate::prefix_cache`]). So:
+//!
+//! - **A client is shared only within one key's life.** Requests of one
+//!   lineage (one participant answering in one space) may share a client, and
+//!   its pooled connections, while they carry the same key. The client is
+//!   *bound* to the key its first keyed request claims ([`Binding`]), and from
+//!   then on every request it sends must carry that key or none of the
+//!   lineage's: when the key is replaced (rotation, the idle limit, the maximum
+//!   age, a forget), the client is retired, and the lineage's next request
+//!   opens a fresh one, which binds to the next key. No client outlives or
+//!   straddles two keys ([`crate::db::ClaimOutcome::Moved`] is the claim's half
+//!   of that).
+//! - **Everything else gets a fresh client per operation**: a turn on a model
+//!   with no prefix cache, the chores, stranded-spend recovery, credential
+//!   issuance, the local inference proxy and every account call build their
+//!   own and never see this pool. A turn's public requests (its catalog fetch,
+//!   its refund recovery) go out on that turn's client.
+//! - **A client never outlives the configuration it was built with**: each
+//!   carries the identity of the eidola backend's configuration it was built
+//!   under ([`crate::Inner::client_identity`]: everything a client is built
+//!   from — the endpoint, the trust bundle and the dialer its connections are
+//!   opened by), a checkout under another one finds nothing,
+//!   and any write to the eidola backend's row retires every pooled client
+//!   ([`ClientPool::retire_all`]).
+//!
+//! The connections themselves are kept by the client's transport
+//! (`crate::transport`'s pipe client keeps an attested client's connections
+//! for that client's own later requests), so sharing a client is what shares
+//! its connections, and nothing else can.
+//!
+//! The Record stays exact through the sharing: every response names the
+//! connection that carried it, by the identity the transport gave the
+//! connection when it dialed it and the attestation it passed then
+//! (`crate::transport::ConnectionInfo`). A [`TurnClient`] writes each
+//! connection's `connection` row once, the first time a response of it is
+//! read, and names that row for every later response of it
+//! ([`TurnClient::connection_of`]). A turn that reuses a connection an
+//! earlier turn opened therefore names that earlier turn's connection row,
+//! which is where the attestation its request relied on is recorded. Nothing
+//! is guessed: a response that names no attested connection names no row.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
+use crate::transport::ConnectionInfo;
+
+use crate::changes::{BroadcastSource, ChangeSource};
+use crate::error::AppError;
+use crate::prefix_cache::{CacheScope, Claim, KeyIdentity, decide};
+use crate::{CacheClock, db};
+
+/// How far ahead of now a pooled client's key must still hold before a
+/// request is sent on it: longer than the attesting client allows for opening
+/// and attesting a connection (a ten-second connect timeout and a ten-second
+/// attestation deadline), so a key that holds at the check still holds when
+/// the request's body is written and its key claimed. A key due to rotate
+/// within this margin is sent on a fresh client instead, which costs one
+/// connection and never a straddle; a request delayed past it anyway (a
+/// process suspended mid-send) meets the claim's own guard.
+const SEND_MARGIN_MS: i64 = 30_000;
+
+/// How often the pool looks for clients whose key has gone stale with no
+/// request to notice it: the idle limit passing is not a write, so no change
+/// event announces it.
+const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One participant answering in one space: the scope a prefix-cache key, and
+/// so a pooled client, belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Lineage {
+    pub space_id: String,
+    pub participant_id: String,
+}
+
+/// The key a pooled client's requests carry, fixed when its first keyed
+/// request claims one.
+#[derive(Clone, Debug)]
+pub(crate) struct Binding {
+    pub lineage: Lineage,
+    pub key: KeyIdentity,
+    /// The model the key is bound to ([`crate::prefix_cache::key_model`]).
+    pub key_model: String,
+    pub scope: CacheScope,
+}
+
+enum State {
+    /// Built for one operation and not (yet) carrying a lineage's key.
+    Unbound,
+    /// Carrying this key; shared with the lineage's later requests while the
+    /// key holds.
+    Bound(Binding),
+    /// Its key is gone, or its trust configuration was changed: no new
+    /// request is sent on it. It still remembers the key it carried, if any,
+    /// because a request already in its transport when it was retired claims
+    /// its key after, and must be held to that key like any other request on
+    /// it.
+    Retired(Option<Binding>),
+}
+
+/// A client a turn's requests go out on, and the `connection` rows its
+/// connections were recorded as.
+pub(crate) struct TurnClient {
+    /// Which client this is, for the test seam that observes sharing.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    serial: u64,
+    client: crate::transport::Client,
+    /// The configuration it was built under ([`crate::Inner::client_identity`]);
+    /// `None` for a plain route's client, which is never pooled.
+    built_under: Option<String>,
+    /// Each recorded connection's row, by the identity the transport gave the
+    /// connection. Held across a recording so two turns sharing the client
+    /// never write one connection twice.
+    recorded: tokio::sync::Mutex<HashMap<u64, String>>,
+    state: Mutex<State>,
+}
+
+impl TurnClient {
+    /// An attested client built under `built_under`.
+    pub(crate) fn attested(
+        serial: u64,
+        client: crate::transport::Client,
+        built_under: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            serial,
+            client,
+            built_under: Some(built_under),
+            recorded: tokio::sync::Mutex::new(HashMap::new()),
+            state: Mutex::new(State::Unbound),
+        })
+    }
+
+    /// A plain route's client (an engine, an external backend): no enclave,
+    /// never pooled.
+    pub(crate) fn plain(serial: u64, client: crate::transport::Client) -> Arc<Self> {
+        Arc::new(Self {
+            serial,
+            client,
+            built_under: None,
+            recorded: tokio::sync::Mutex::new(HashMap::new()),
+            state: Mutex::new(State::Unbound),
+        })
+    }
+
+    pub(crate) fn client(&self) -> &crate::transport::Client {
+        &self.client
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().expect("client state lock poisoned")
+    }
+
+    /// The key this client's requests carry, once one has been claimed on it
+    /// — retired or not: a client that has carried a key never carries
+    /// another.
+    pub(crate) fn carrying(&self) -> Option<KeyIdentity> {
+        match &*self.state() {
+            State::Bound(binding) | State::Retired(Some(binding)) => Some(binding.key),
+            State::Unbound | State::Retired(None) => None,
+        }
+    }
+
+    /// The key a live client is bound to; `None` for an unbound or retired
+    /// one.
+    fn binding(&self) -> Option<Binding> {
+        match &*self.state() {
+            State::Bound(binding) => Some(binding.clone()),
+            State::Unbound | State::Retired(_) => None,
+        }
+    }
+
+    /// Bind an unbound client to the key its first keyed request claimed.
+    /// Returns whether it was bound (a retired or already bound client is
+    /// left as it is).
+    pub(crate) fn bind(&self, binding: Binding) -> bool {
+        let mut state = self.state();
+        if matches!(*state, State::Unbound) {
+            *state = State::Bound(binding);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retire(&self) {
+        let mut state = self.state();
+        let carried = match std::mem::replace(&mut *state, State::Retired(None)) {
+            State::Bound(binding) => Some(binding),
+            State::Retired(carried) => carried,
+            State::Unbound => None,
+        };
+        *state = State::Retired(carried);
+    }
+
+    /// The `connection` row of the connection that carried a response,
+    /// written the first time a response of that connection is read: its
+    /// attestation upserted, and a row naming it, transport `clearnet`.
+    ///
+    /// **Exact, and never a guess**: the transport names the connection behind
+    /// every response it dials for (`crate::transport::Response::connection`),
+    /// with the attestation it passed, so a response is attributed to the
+    /// attestation it relied on even when an earlier turn opened the
+    /// connection or the client holds several. `None` for a response that
+    /// names no attested connection (a plain route, or the test seam's
+    /// unattested client).
+    pub(crate) async fn connection_of(
+        &self,
+        connection: Option<ConnectionInfo>,
+        conn: &turso::Connection,
+        provider_id: &str,
+        base_url: &str,
+        now: i64,
+    ) -> Result<Option<String>, AppError> {
+        let Some(ConnectionInfo {
+            id,
+            attestation: Some(attestation),
+        }) = connection
+        else {
+            return Ok(None);
+        };
+        let mut recorded = self.recorded.lock().await;
+        if let Some(row) = recorded.get(&id) {
+            return Ok(Some(row.clone()));
+        }
+        db::upsert_attestation(
+            conn,
+            &attestation.attestation_hash,
+            &attestation.attestation_doc,
+            Some(&attestation.pcr_digest),
+            now,
+        )
+        .await?;
+        let row = uuid::Uuid::now_v7().to_string();
+        db::insert_connection(
+            conn,
+            &row,
+            provider_id,
+            base_url,
+            "clearnet",
+            Some(&attestation.attestation_hash),
+            now,
+            now,
+        )
+        .await?;
+        recorded.insert(id, row.clone());
+        Ok(Some(row))
+    }
+}
+
+/// Whether `client` may carry the next request of a turn of `lineage` keyed
+/// under `scope` and `key_model` (`scope` is `None` for a turn that sends no
+/// key).
+///
+/// An unbound client is the turn's own and always may. A bound one may only
+/// for its own lineage, model and scope, and only while its key is still the
+/// lineage's stored key and the rotation rule would keep it a
+/// [`SEND_MARGIN_MS`] from now. A retired one never may. A read that fails is
+/// a no: every doubt resolves to a fresh client.
+pub(crate) async fn may_carry(
+    client: &TurnClient,
+    conn: &turso::Connection,
+    lineage: &Lineage,
+    scope: Option<&CacheScope>,
+    key_model: &str,
+    now: i64,
+) -> bool {
+    let binding = match &*client.state() {
+        State::Unbound => return true,
+        State::Retired(_) => return false,
+        State::Bound(binding) => binding.clone(),
+    };
+    binding.lineage == *lineage
+        && scope == Some(&binding.scope)
+        && binding.key_model == key_model
+        && key_holds(conn, &binding, now).await
+}
+
+/// Whether a binding's key is still its lineage's stored key and would be
+/// kept for a request a [`SEND_MARGIN_MS`] from `now`.
+async fn key_holds(conn: &turso::Connection, binding: &Binding, now: i64) -> bool {
+    let Ok(Some((age, identity, _))) = db::prefix_cache_resume(
+        conn,
+        &binding.lineage.space_id,
+        &binding.lineage.participant_id,
+    )
+    .await
+    else {
+        return false;
+    };
+    identity == binding.key
+        && decide(
+            Some(&age),
+            &binding.key_model,
+            &binding.scope.trust_domain,
+            &binding.scope.policy,
+            now.saturating_add(SEND_MARGIN_MS),
+        ) == Claim::Reuse
+}
+
+#[derive(Default)]
+struct Entries {
+    by_lineage: HashMap<Lineage, Arc<TurnClient>>,
+    /// Whether a sweep task is running; it ends when the pool empties.
+    sweeping: bool,
+}
+
+/// The pooled clients, one per lineage at most.
+pub(crate) struct ClientPool {
+    entries: Mutex<Entries>,
+    bus: BroadcastSource,
+    clock: CacheClock,
+    /// Where the sweep opens a database connection of its own: a turn's
+    /// connection is the turn's, and a read on it while the turn holds a
+    /// write transaction there is refused.
+    core: Weak<crate::Inner>,
+    /// Every request a turn sent, as `(lineage, client serial)`: the seam a
+    /// test observes sharing through.
+    #[cfg(feature = "test-support")]
+    sends: Mutex<Vec<(Lineage, u64)>>,
+}
+
+impl ClientPool {
+    pub(crate) fn new(
+        bus: BroadcastSource,
+        clock: CacheClock,
+        core: Weak<crate::Inner>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(Entries::default()),
+            bus,
+            clock,
+            core,
+            #[cfg(feature = "test-support")]
+            sends: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
+        self.entries.lock().expect("client pool lock poisoned")
+    }
+
+    /// The lineage's pooled client, if it has one built under the
+    /// configuration `client_identity` names
+    /// ([`crate::EidolaResolved::client_identity`]) whose key still holds. A
+    /// pooled client that fails either is retired and removed.
+    pub(crate) async fn checkout(
+        &self,
+        lineage: &Lineage,
+        client_identity: &str,
+        conn: &turso::Connection,
+    ) -> Option<Arc<TurnClient>> {
+        let pooled = self.entries().by_lineage.get(lineage).cloned()?;
+        let holds = match pooled.binding() {
+            Some(binding) => {
+                pooled.built_under.as_deref() == Some(client_identity)
+                    && key_holds(conn, &binding, self.clock.now_ms()).await
+            }
+            None => false,
+        };
+        if holds {
+            Some(pooled)
+        } else {
+            self.evict(&pooled);
+            None
+        }
+    }
+
+    /// Keep a client that has just been bound for its lineage's later
+    /// requests. Its key is the one just claimed, so it is the lineage's
+    /// current key: a pooled client carrying the same key is kept instead (two
+    /// turns of the lineage that each opened a client, and the first kept
+    /// serves the rest), and one carrying any other key is retired.
+    pub(crate) fn adopt(self: &Arc<Self>, client: &Arc<TurnClient>) {
+        let Some(binding) = client.binding() else {
+            return;
+        };
+        if client.built_under.is_none() {
+            return;
+        }
+        let mut entries = self.entries();
+        let kept = entries
+            .by_lineage
+            .get(&binding.lineage)
+            .is_some_and(|pooled| pooled.carrying() == Some(binding.key));
+        if !kept
+            && let Some(stale) = entries
+                .by_lineage
+                .insert(binding.lineage.clone(), Arc::clone(client))
+        {
+            stale.retire();
+        }
+        if !entries.sweeping {
+            entries.sweeping = true;
+            let pool = Arc::downgrade(self);
+            let changes = self.bus.subscribe();
+            crate::rt::spawn(sweep(pool, changes));
+        }
+    }
+
+    /// Retire `client` and remove it from the pool if it is the lineage's
+    /// pooled client. No new request is sent on it; a turn holding it opens a
+    /// fresh one before its next send.
+    pub(crate) fn evict(&self, client: &Arc<TurnClient>) {
+        client.retire();
+        let mut entries = self.entries();
+        entries
+            .by_lineage
+            .retain(|_, pooled| !Arc::ptr_eq(pooled, client));
+    }
+
+    /// Retire every pooled client: the eidola backend's row was written (its
+    /// endpoint, trust bundle, or anything else a client is built from), and
+    /// no client may carry a request under a configuration other than the one
+    /// it was built with.
+    pub(crate) fn retire_all(&self) {
+        let mut entries = self.entries();
+        for client in entries.by_lineage.values() {
+            client.retire();
+        }
+        entries.by_lineage.clear();
+    }
+
+    /// Note that a turn of `lineage` sent a request on `client`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn note_send(&self, lineage: &Lineage, client: &TurnClient) {
+        self.sends
+            .lock()
+            .expect("send log lock poisoned")
+            .push((lineage.clone(), client.serial));
+    }
+
+    /// Every request a turn sent, as `(space, participant, client serial)`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn sends(&self) -> Vec<(String, String, u64)> {
+        self.sends
+            .lock()
+            .expect("send log lock poisoned")
+            .iter()
+            .map(|(l, serial)| (l.space_id.clone(), l.participant_id.clone(), *serial))
+            .collect()
+    }
+
+    /// The lineages that hold a pooled client now.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn pooled(&self) -> Vec<(String, String, u64)> {
+        let mut out: Vec<_> = self
+            .entries()
+            .by_lineage
+            .iter()
+            .map(|(l, c)| (l.space_id.clone(), l.participant_id.clone(), c.serial))
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+/// Retire pooled clients whose key no longer holds, as soon as that is
+/// knowable: after any change (every write that forgets a key — an archival,
+/// a departure, a retirement, a model change — emits one) and on a timer (the
+/// idle limit passing is no write). Ends when the pool is empty or gone.
+async fn sweep(
+    pool: Weak<ClientPool>,
+    mut changes: tokio::sync::broadcast::Receiver<crate::changes::ChangeEvent>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        tokio::select! {
+            received = changes.recv() => {
+                if matches!(received, Err(RecvError::Closed)) {
+                    return;
+                }
+                // A burst of changes is one sweep.
+                while changes.try_recv().is_ok() {}
+            }
+            _ = crate::rt::sleep(SWEEP_INTERVAL) => {}
+        }
+        let Some(pool) = pool.upgrade() else {
+            return;
+        };
+        let Some(core) = pool.core.upgrade() else {
+            return;
+        };
+        let conn = core.db_conn().await;
+        drop(core);
+        let pooled: Vec<_> = pool.entries().by_lineage.values().cloned().collect();
+        for client in pooled {
+            // A sweep that cannot read retires nothing: the checks at checkout
+            // and at each send still hold every request to its key.
+            let holds = match (&conn, client.binding()) {
+                (Ok(conn), Some(binding)) => key_holds(conn, &binding, pool.clock.now_ms()).await,
+                (Err(_), Some(_)) => true,
+                (_, None) => false,
+            };
+            if !holds {
+                pool.evict(&client);
+            }
+        }
+        let mut entries = pool.entries();
+        if entries.by_lineage.is_empty() {
+            entries.sweeping = false;
+            return;
+        }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::prefix_cache::PromptCachePolicy;
+
+    fn lineage() -> Lineage {
+        Lineage {
+            space_id: "s".into(),
+            participant_id: "p".into(),
+        }
+    }
+
+    /// **A pooled client is never handed out under another configuration**:
+    /// one built over the direct dialer, whose key holds, is handed out under
+    /// its own configuration and retired at a checkout whose configuration
+    /// names another dialer — or another endpoint or trust bundle.
+    #[tokio::test]
+    async fn a_client_built_under_another_dialer_is_retired_at_checkout() {
+        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let db = turso::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        // The lineage's stored key, as a claim leaves it (the table's own
+        // columns; nothing else of the schema is read here).
+        conn.execute(
+            "CREATE TABLE prefix_cache_key (space_id TEXT, participant_id TEXT, model TEXT, \
+             trust_domain TEXT, generation INTEGER, key_bytes BLOB, created_at INTEGER, \
+             last_used_at INTEGER, resume_prompt_digest BLOB, resume_message_count INTEGER, \
+             resume_prompt_tokens INTEGER)",
+            (),
+        )
+        .await
+        .unwrap();
+        let now = crate::now_ms();
+        conn.execute(
+            "INSERT INTO prefix_cache_key VALUES ('s', 'p', 'm', 'domain', 1, zeroblob(32), ?1, ?1, \
+             NULL, NULL, NULL)",
+            [now],
+        )
+        .await
+        .unwrap();
+        let pool = ClientPool::new(BroadcastSource::new(), CacheClock::default(), Weak::new());
+        let pooled = || {
+            let client = TurnClient::attested(
+                1,
+                crate::transport::Client::from(reqwest::Client::new()),
+                "domain/direct".into(),
+            );
+            assert!(client.bind(Binding {
+                lineage: lineage(),
+                key: KeyIdentity {
+                    generation: 1,
+                    created_at: now,
+                },
+                key_model: "m".into(),
+                scope: CacheScope {
+                    policy: PromptCachePolicy {
+                        idle_ttl_ms: 900_000,
+                        max_age_ms: 7_200_000,
+                    },
+                    trust_domain: "domain".into(),
+                },
+            }));
+            pool.entries()
+                .by_lineage
+                .insert(lineage(), Arc::clone(&client));
+            client
+        };
+
+        let client = pooled();
+        assert!(
+            pool.checkout(&lineage(), "domain/direct", &conn)
+                .await
+                .is_some(),
+            "its own configuration, its key holding: handed out"
+        );
+        assert!(
+            pool.checkout(&lineage(), "domain/host", &conn)
+                .await
+                .is_none(),
+            "another dialer's configuration is another client"
+        );
+        assert!(pool.entries().by_lineage.is_empty(), "and it left the pool");
+        assert!(
+            client.carrying().is_some() && client.binding().is_none(),
+            "retired, still holding the key it carried"
+        );
+    }
+}

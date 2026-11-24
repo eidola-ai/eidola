@@ -4950,6 +4950,97 @@ fn seat_default_agent_on_mock(core: &AppCore) {
         .expect("seat the default agent on the mock's model");
 }
 
+/// A mock and a core that reaches it **through real attestation**: no
+/// plain-HTTP override, an in-process attestation shim
+/// (`tinfoil_shim_mock`) in front of the mock, and the eidola row's trust
+/// overrides set to the shim's launch identity and mock AMD roots, exactly as
+/// a developer points the client at the local stack. Every connection the
+/// core opens to it is attested by the production verifier, the shim counts
+/// each attestation it serves, and the Record holds the connection rows those
+/// attestations wrote. Only the shim's TLS root is added by a test seam
+/// ([`AppCore::test_trust_tls_root`]); the platform's trust store is never
+/// touched.
+#[allow(dead_code)]
+pub fn core_behind_shim(
+    config: MockConfig,
+) -> (
+    MockServer,
+    tinfoil_shim_mock::RunningShim,
+    AppCore,
+    tempfile::TempDir,
+) {
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core");
+    if let Some(calendar) = config.issuer_calendar {
+        core.test_set_issuer_calendar(calendar);
+    }
+    let mock = core.runtime().block_on(async { start(config).await });
+    let measurement = [0x5au8; 48];
+    let host_data = [0x6bu8; 32];
+    let shim = core
+        .runtime()
+        .block_on(tinfoil_shim_mock::start(tinfoil_shim_mock::ShimConfig {
+            upstream_url: mock.base_url.clone(),
+            listen_addr: "127.0.0.1:0".parse().expect("listen address"),
+            measurement: measurement.to_vec(),
+            host_data,
+            cert_dir: shim_roots(),
+            gpus: 0,
+            extra_tls_names: Vec::new(),
+            misbind: None,
+        }))
+        .expect("start the attestation shim");
+    core.test_trust_tls_root(shim.tls_ca_der.clone());
+    core.runtime()
+        .block_on(core.set_base_url(format!("https://127.0.0.1:{}", shim.local_addr.port())))
+        .expect("point the client at the shim");
+    core.runtime()
+        .block_on(core.trust_measurement(
+            hex::encode(measurement),
+            hex::encode(host_data),
+            format!("{:#x}", tinfoil_shim_mock::MOCK_GUEST_POLICY),
+        ))
+        .expect("trust the shim's launch identity");
+    core.runtime()
+        .block_on(core.set_hardware_root_ca(pem_certificate(&shim.ark_der)))
+        .expect("trust the mock ARK");
+    core.runtime()
+        .block_on(core.set_hardware_intermediate_ca(pem_certificate(&shim.ask_der)))
+        .expect("trust the mock ASK");
+    seat_default_agent_on_mock(&core);
+    (mock, shim, core, dir)
+}
+
+/// The one directory every shim's persistent roots live in, created once so
+/// shims started by concurrent tests never race to create it (and the RSA
+/// roots are generated once per test process).
+fn shim_roots() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let dir = tempfile::tempdir().expect("shim roots dir");
+        tinfoil_shim_mock::ensure_persistent_material(dir.path()).expect("shim roots");
+        dir
+    });
+    dir.path().to_path_buf()
+}
+
+/// A DER certificate as PEM.
+fn pem_certificate(der: &[u8]) -> String {
+    use base64::Engine as _;
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).expect("base64 is ASCII"))
+        .collect();
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        lines.join("\n")
+    )
+}
+
 /// The generic prompt the seeded default agent carries
 /// (`db::DEFAULT_AGENT_SYSTEM_PROMPT`), kept on the re-seated agent.
 const SEEDED_AGENT_SYSTEM_PROMPT: &str =
