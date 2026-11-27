@@ -269,7 +269,10 @@ async fn tls_connect(
     let tcp = dialer
         .dial(host, port)
         .await
-        .map_err(|e| Error::Connect(format!("dial {host}:{port}: {e}")))?;
+        .map_err(|source| Error::Dial {
+            target: format!("{host}:{port}"),
+            source,
+        })?;
     let stream = tokio_rustls::TlsConnector::from(config.clone())
         .connect(server_name, tcp)
         .await

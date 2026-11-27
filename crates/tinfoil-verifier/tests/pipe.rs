@@ -249,6 +249,58 @@ async fn a_peer_outside_the_tls_roots_is_refused_at_the_handshake() {
     assert_eq!(shim.attestations(), 0);
 }
 
+/// A dialer's failure reaches the caller with the dialer's own error as its
+/// source, so a typed reason (a Tor dialer's, say) survives the pipe.
+#[tokio::test]
+async fn a_dial_failure_keeps_the_dialers_error() {
+    #[derive(Debug)]
+    struct Reason;
+    impl std::fmt::Display for Reason {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the dialer's reason")
+        }
+    }
+    impl std::error::Error for Reason {}
+    struct Failing;
+    impl tinfoil_verifier::pipe::Dialer for Failing {
+        fn dial<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> tinfoil_verifier::pipe::BoxFuture<
+            'a,
+            std::io::Result<tinfoil_verifier::pipe::PipeStream>,
+        > {
+            Box::pin(async { Err(std::io::Error::new(std::io::ErrorKind::TimedOut, Reason)) })
+        }
+    }
+    let shim = shim(None).await;
+    let pins = [pin(MEASUREMENT)];
+    let base_url = base_url(&shim);
+    let config = config(&shim, &pins, &base_url, Arc::new(Mutex::new(0)));
+    let err = AttestingPipe::new(config)
+        .unwrap()
+        .handshake(&Failing, "127.0.0.1", shim.local_addr.port())
+        .await
+        .err()
+        .expect("refused");
+    match &err {
+        Error::Dial { target, source } => {
+            assert_eq!(target, &format!("127.0.0.1:{}", shim.local_addr.port()));
+            assert_eq!(source.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                source
+                    .get_ref()
+                    .is_some_and(|inner| inner.downcast_ref::<Reason>().is_some()),
+                "the dialer's error is the source"
+            );
+        }
+        other => panic!("expected a dial failure, got {other}"),
+    }
+    assert!(err.to_string().contains("the dialer's reason"), "{err}");
+    assert_eq!(shim.attestations(), 0);
+}
+
 /// A name with addresses of both families reaches the one that answers: on a
 /// listener bound to IPv4 loopback alone, `localhost` connects whichever
 /// family the system prefers.
