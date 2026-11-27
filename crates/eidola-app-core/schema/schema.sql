@@ -194,9 +194,17 @@ CREATE TABLE backend (
     trusted_measurements     TEXT,             -- eidola: JSON array of measurement overrides
     hardware_root_ca         TEXT,             -- eidola: PEM ARK override
     hardware_intermediate_ca TEXT,             -- eidola: PEM ASK override
+    -- eidola: what every request to the backend is carried over. `direct`
+    -- is a connection from this machine; `tor` is Tor, every request on a
+    -- circuit of its own isolation group, with no fallback. Every other
+    -- kind is `direct`.
+    transport       TEXT NOT NULL DEFAULT 'direct' CHECK (transport IN (
+                        'direct', 'tor'
+                    )),
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL,
-    removed_at      INTEGER
+    removed_at      INTEGER,
+    CHECK (kind = 'eidola' OR transport = 'direct')
 );
 
 -- The eidola and local backends are singletons; externally

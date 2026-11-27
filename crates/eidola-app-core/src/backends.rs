@@ -103,6 +103,83 @@ impl BackendKind {
     }
 }
 
+/// What every request to an Eidola backend is carried over: its row's
+/// `transport`. Every other kind of backend is reached directly, whatever
+/// this says, and its row says `direct`.
+///
+/// **A transport is all or nothing for its backend.** With [`Self::Tor`],
+/// every request to the backend — a turn's, the catalog's, the account's,
+/// issuance, provisioning, recovery, a chore's, the local proxy's — and the
+/// updater's (it follows the `eidola` backend's transport) goes over Tor, and
+/// a backend whose transport is Tor can only be reached through Tor dialers:
+/// a dial Tor cannot complete fails the request, and nothing falls back to a
+/// direct connection.
+///
+/// **Serialized by the local control protocol** ([`crate::ipc`]) and stored
+/// in the row by [`Self::as_str`]. A transport that needs its own settings (a
+/// SOCKS proxy's address and credentials) is a variant carrying them, with
+/// columns of its own beside `transport`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BackendTransport {
+    /// A connection from this machine (or, on a core with a host's network,
+    /// the host's socket).
+    #[default]
+    Direct,
+    /// Tor: every request on a circuit of its own isolation group, names
+    /// resolved by the exit, no fallback. Desktop builds only: a core on a
+    /// host's network, and the wasm32 build, refuse it
+    /// ([`AppError::TransportUnsupported`]).
+    Tor,
+}
+
+impl BackendTransport {
+    /// The row's spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BackendTransport::Direct => "direct",
+            BackendTransport::Tor => "tor",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "direct" => Some(BackendTransport::Direct),
+            "tor" => Some(BackendTransport::Tor),
+            _ => None,
+        }
+    }
+
+    /// The Record's name for a connection carried this way
+    /// (`connection.transport`), for a door that records connections from
+    /// its observer (the local proxy's).
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn record_name(&self) -> &'static str {
+        match self {
+            BackendTransport::Direct => "clearnet",
+            BackendTransport::Tor => "tor",
+        }
+    }
+
+    /// A row's transport, read strictly: a value this build does not know is
+    /// a database error, never read as some other transport.
+    pub(crate) fn of_row(row: &db::BackendRow) -> Result<Self, AppError> {
+        Self::parse(&row.transport).ok_or_else(|| AppError::Database {
+            message: format!(
+                "unknown transport `{}` for backend `{}`",
+                row.transport, row.id
+            ),
+        })
+    }
+}
+
+impl std::fmt::Display for BackendTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One configured backend, as surfaced to the CLI/GUI. The api key itself
 /// is never carried — only whether one is set (replacing it is write-only).
 /// **Serialized by the local control protocol** ([`crate::ipc`]): a field
@@ -123,6 +200,11 @@ pub struct BackendInfo {
     /// `llamacpp` only: may a request auto-start an engine on demand? The
     /// `local` backend always auto-starts (it's Eidola's own engine).
     pub auto_start: bool,
+    /// What its requests are carried over (`eidola` only; `Direct`
+    /// elsewhere). Absent on the wire from a build without it, which reached
+    /// every backend directly.
+    #[serde(default)]
+    pub transport: BackendTransport,
     pub created_at: i64,
 }
 
@@ -142,6 +224,7 @@ impl BackendInfo {
             model_overrides: parse_overrides(row.model_overrides.as_deref())?,
             engine_path: row.engine_path.clone(),
             auto_start: row.auto_start,
+            transport: BackendTransport::of_row(row)?,
             created_at: row.created_at,
         })
     }
@@ -278,6 +361,10 @@ pub struct BackendUpdate {
     pub trusted_measurements: Option<Option<String>>,
     /// `eidola` only: set/clear the PEM ARK certificate override.
     pub hardware_root_ca: Option<Option<String>>,
+    /// `eidola` only: what its requests are carried over. Changing it
+    /// retires every pooled client and every prefix-cache key of the
+    /// backend: the transport is part of a key's trust domain.
+    pub transport: Option<BackendTransport>,
     /// `eidola` only: set/clear the PEM ASK certificate override.
     pub hardware_intermediate_ca: Option<Option<String>>,
 }
@@ -439,6 +526,7 @@ impl Inner {
             trusted_measurements: None,
             hardware_root_ca: None,
             hardware_intermediate_ca: None,
+            transport: BackendTransport::Direct.as_str().to_string(),
             created_at: now,
             updated_at: now,
             removed_at: None,
@@ -535,8 +623,19 @@ impl Inner {
                         });
                     }
                 }
+                // Refused before anything is written where this core has no
+                // way to carry it, so a row never says a transport its core
+                // cannot honour.
+                if let Some(transport) = update.transport.as_ref() {
+                    self.check_transport_supported(transport)?;
+                }
             }
             BackendKind::OpenAi | BackendKind::LlamaCpp => {
+                if update.transport.is_some() {
+                    return Err(AppError::Config {
+                        message: "a transport applies only to an Eidola backend".into(),
+                    });
+                }
                 // The trust bundle is the eidola row's alone.
                 if touches_trust {
                     return Err(AppError::Config {
@@ -612,6 +711,7 @@ impl Inner {
                     .hardware_intermediate_ca
                     .as_ref()
                     .map(|o| o.as_deref()),
+                update.transport.as_ref().map(BackendTransport::as_str),
                 now_ms(),
             )
             .await?;
@@ -654,6 +754,9 @@ impl Inner {
         // every lineage opens a fresh client under the row as written.
         if kind == BackendKind::Eidola {
             self.client_pool.retire_all();
+            if update.transport.is_some() {
+                self.transport_changed().await;
+            }
         }
         if forgotten > 0 {
             db::truncate_log_after_forgetting_keys(&conn).await;

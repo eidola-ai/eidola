@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 23;
+const LATEST_VERSION: i64 = 24;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -898,6 +898,43 @@ pub async fn list_pending_issuances(
     Ok(out)
 }
 
+/// Release the holds of a request that **never left**: delete each input's
+/// spend row (`pre_credential`, type `refund`) that has no successor yet, so
+/// its credential reads `active` again. Only for a request the transport
+/// proved was never written to any connection — then no server saw its spend
+/// proof or the nullifier it reveals, and the credential is as it was before
+/// the spend began. All inputs in one transaction. Returns how many were
+/// released.
+pub async fn release_unsent_spend(conn: &Connection, ids: &[String]) -> Result<usize, AppError> {
+    begin_write(conn).await?;
+    let released = async {
+        let mut n = 0;
+        for id in ids {
+            n += conn
+                .execute(
+                    "DELETE FROM pre_credential WHERE id = ?1 AND type = 'refund' \
+                     AND NOT EXISTS (SELECT 1 FROM credential c \
+                                     WHERE c.pre_credential_id = pre_credential.id)",
+                    (Value::Text(id.clone()),),
+                )
+                .await
+                .map_err(AppError::db)? as usize;
+        }
+        Ok::<usize, AppError>(n)
+    }
+    .await;
+    match released {
+        Ok(n) => {
+            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
+}
+
 /// Mark an issuance the server answered as debiting nothing, so recovery
 /// stops asking for it. Idempotent.
 pub async fn abandon_pre_credential_issuance(
@@ -1333,6 +1370,9 @@ pub struct BackendRow {
     pub hardware_root_ca: Option<String>,
     /// `eidola` only: PEM ASK certificate override; `None` = vendor chain.
     pub hardware_intermediate_ca: Option<String>,
+    /// `eidola` only: what its requests are carried over, as the column
+    /// spells it (`crate::backends::BackendTransport`); `direct` elsewhere.
+    pub transport: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub removed_at: Option<i64>,
@@ -1356,12 +1396,13 @@ fn backend_row_from(row: &turso::Row) -> Result<BackendRow, AppError> {
         created_at: row.get::<i64>(13).map_err(AppError::db)?,
         updated_at: row.get::<i64>(14).map_err(AppError::db)?,
         removed_at: row.get::<Option<i64>>(15).map_err(AppError::db)?,
+        transport: row.get::<String>(16).map_err(AppError::db)?,
     })
 }
 
 const BACKEND_COLUMNS: &str = "id, kind, display_name, enabled, base_url, api_key, \
      models_dir, model_overrides, engine_path, auto_start, trusted_measurements, \
-     hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, removed_at";
+     hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, removed_at, transport";
 
 /// List backends, soft-removed rows excluded. Singletons first (eidola,
 /// then local), then externals in creation order — the stable presentation
@@ -1418,7 +1459,8 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
             "UPDATE backend SET kind = ?2, display_name = ?3, enabled = ?4, base_url = ?5, \
              api_key = ?6, models_dir = ?7, model_overrides = ?8, engine_path = ?9, \
              auto_start = ?10, trusted_measurements = ?11, hardware_root_ca = ?12, \
-             hardware_intermediate_ca = ?13, updated_at = ?14, removed_at = NULL WHERE id = ?1",
+             hardware_intermediate_ca = ?13, updated_at = ?14, transport = ?15, \
+             removed_at = NULL WHERE id = ?1",
             (
                 Value::Text(row.id.clone()),
                 Value::Text(row.kind.clone()),
@@ -1434,6 +1476,7 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
                 opt_text(&row.hardware_root_ca),
                 opt_text(&row.hardware_intermediate_ca),
                 Value::Integer(row.updated_at),
+                Value::Text(row.transport.clone()),
             ),
         )
         .await
@@ -1443,8 +1486,8 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
     conn.execute(
         "INSERT INTO backend (id, kind, display_name, enabled, base_url, api_key, \
          models_dir, model_overrides, engine_path, auto_start, trusted_measurements, \
-         hardware_root_ca, hardware_intermediate_ca, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+         hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, transport) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         (
             Value::Text(row.id.clone()),
             Value::Text(row.kind.clone()),
@@ -1461,6 +1504,7 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
             opt_text(&row.hardware_intermediate_ca),
             Value::Integer(row.created_at),
             Value::Integer(row.updated_at),
+            Value::Text(row.transport.clone()),
         ),
     )
     .await
@@ -1507,6 +1551,7 @@ pub async fn update_backend_config(
     trusted_measurements: Option<Option<&str>>,
     hardware_root_ca: Option<Option<&str>>,
     hardware_intermediate_ca: Option<Option<&str>>,
+    transport: Option<&str>,
     now: i64,
 ) -> Result<bool, AppError> {
     // Build the SET list dynamically; every branch binds positionally.
@@ -1616,6 +1661,14 @@ pub async fn update_backend_config(
                 Some(c) => Value::Text(c.to_string()),
                 None => Value::Null,
             },
+            &mut params,
+            &mut sets,
+        );
+    }
+    if let Some(transport) = transport {
+        bind(
+            "transport",
+            Value::Text(transport.to_string()),
             &mut params,
             &mut sets,
         );
@@ -10513,6 +10566,7 @@ mod tests {
                 trusted_measurements: None,
                 hardware_root_ca: None,
                 hardware_intermediate_ca: None,
+                transport: "direct".into(),
                 created_at: 1,
                 updated_at: 1,
                 removed_at: None,

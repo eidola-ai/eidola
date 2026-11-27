@@ -3132,6 +3132,7 @@ dependencies = [
  "eidola-attestation",
  "eidola-common",
  "eidola-server-gateway",
+ "eidola-tor",
  "fs4",
  "futures-util",
  "getrandom 0.2.17",

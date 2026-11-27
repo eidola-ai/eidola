@@ -664,6 +664,8 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
         Change::Proxy => {
             stores.proxy.update(cx, |s, cx| s.refresh(cx));
         }
+        // The Tor client's status moved. No surface shows it yet.
+        Change::Tor => {}
     }
 }
 

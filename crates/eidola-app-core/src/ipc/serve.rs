@@ -775,6 +775,16 @@ async fn answer(
                 .map_err(failed)?;
             ok(super::Done {})
         }
+        Call::BackendSetTransport { id, transport } => {
+            core.set_backend_transport(id, transport)
+                .await
+                .map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::TorStatus => {
+            let state = core.tor_status().await.map_err(failed)?;
+            ok(super::TorStatusResult { state })
+        }
         Call::BackendModels { id } => {
             let models = core.backend_models(id).await.map_err(failed)?;
             ok(super::BackendModelsResult { models })

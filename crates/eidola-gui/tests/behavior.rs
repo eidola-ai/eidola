@@ -1595,6 +1595,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
                 model_overrides: None,
                 engine_path: None,
                 auto_start: true,
+                transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 0,
             },
             eidola_app_core::BackendInfo {
@@ -1608,6 +1609,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
                 model_overrides: None,
                 engine_path: None,
                 auto_start: true,
+                transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 1,
             },
         ];
@@ -1798,6 +1800,7 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         }];
     });
@@ -1856,6 +1859,7 @@ fn settings_backends_pane_auto_start_toggle(cx: &mut TestAppContext) {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         }];
     });
@@ -2822,6 +2826,7 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
         BackendInfo {
@@ -2835,6 +2840,7 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
     ]
@@ -7841,6 +7847,7 @@ fn onboarding_skip_account_disables_eidola_and_hands_off_to_a_space(cx: &mut Tes
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         }];
     });

@@ -59,7 +59,10 @@
 //! reached. Trust-bundle mutation (base URL, hardware roots, trusted
 //! measurements) is deliberately absent — it is the one surface that rewrites
 //! what the client will believe about an enclave, and it stays a same-process
-//! operation until there is a per-client consent layer to gate it.
+//! operation until there is a per-client consent layer to gate it. A
+//! backend's transport (`backend.set_transport`) is not part of that bundle:
+//! it changes the path a request takes, never what is believed about the
+//! enclave at its end, so it is a verb like `backend.set_enabled`.
 //!
 //! [`AppCore`]: crate::AppCore
 //! [`AppError::DatabaseInUse`]: crate::error::AppError::DatabaseInUse
@@ -262,6 +265,14 @@ pub enum Call {
     BackendList,
     /// `AppCore::set_backend_enabled`.
     BackendSetEnabled { id: String, enabled: bool },
+    /// `AppCore::set_backend_transport` — what every request to an Eidola
+    /// backend is carried over. A privacy setting, not part of the trust
+    /// bundle: it changes the path a request takes to the enclave, never what
+    /// the client believes about the enclave.
+    BackendSetTransport {
+        id: String,
+        transport: crate::backends::BackendTransport,
+    },
     /// `AppCore::backend_models`.
     BackendModels { id: String },
     /// `AppCore::local_models_state`, beside `AppCore::running_engines`.
@@ -306,6 +317,9 @@ pub enum Call {
     /// first, then what the model adds, with the finished
     /// [`crate::ChatResult`] as its `end`.
     ChatContinue { action_id: String },
+    /// `AppCore::tor_status` — what the answering process's Tor client is
+    /// doing; the client belongs to the process that holds the profile.
+    TorStatus,
 }
 
 /// Every verb this build serves, in the order they appear in [`Call`].
@@ -327,6 +341,7 @@ pub const VERBS: &[&str] = &[
     "wallet.recover",
     "backend.list",
     "backend.set_enabled",
+    "backend.set_transport",
     "backend.models",
     "model.list",
     "model.download",
@@ -338,6 +353,7 @@ pub const VERBS: &[&str] = &[
     "chat.default_model",
     "chat.stream",
     "chat.continue",
+    "tor.status",
 ];
 
 /// Parameters of `spaces.list`.
@@ -390,6 +406,19 @@ pub struct BackendSetEnabledParams {
     pub enabled: bool,
 }
 
+/// Parameters of `backend.set_transport`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackendSetTransportParams {
+    pub id: String,
+    pub transport: crate::backends::BackendTransport,
+}
+
+/// The result of `tor.status`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TorStatusResult {
+    pub state: crate::tor::TorState,
+}
+
 /// Parameters of the verbs that name one backend (`backend.models`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackendIdParams {
@@ -438,6 +467,7 @@ impl Call {
             Call::WalletRecover => "wallet.recover",
             Call::BackendList => "backend.list",
             Call::BackendSetEnabled { .. } => "backend.set_enabled",
+            Call::BackendSetTransport { .. } => "backend.set_transport",
             Call::BackendModels { .. } => "backend.models",
             Call::ModelList => "model.list",
             Call::ModelDownload { .. } => "model.download",
@@ -449,6 +479,7 @@ impl Call {
             Call::ChatDefaultModel => "chat.default_model",
             Call::ChatStream { .. } => "chat.stream",
             Call::ChatContinue { .. } => "chat.continue",
+            Call::TorStatus => "tor.status",
         }
     }
 
@@ -466,6 +497,7 @@ impl Call {
             | Call::BackendList
             | Call::ModelList
             | Call::UpdateCheck
+            | Call::TorStatus
             | Call::ChatDefaultModel => serde_json::json!({}),
             Call::SpacesList { include_archived } => {
                 serde_json::json!({ "include_archived": include_archived })
@@ -477,6 +509,9 @@ impl Call {
             Call::AccountCheckout { price_id } => serde_json::json!({ "price_id": price_id }),
             Call::BackendSetEnabled { id, enabled } => {
                 serde_json::json!({ "id": id, "enabled": enabled })
+            }
+            Call::BackendSetTransport { id, transport } => {
+                serde_json::json!({ "id": id, "transport": transport })
             }
             Call::BackendModels { id }
             | Call::ModelDelete { id }
@@ -623,9 +658,20 @@ impl Call {
                     enabled: p.enabled,
                 })
             }
+            "backend.set_transport" => {
+                let p: BackendSetTransportParams = of(verb, params)?;
+                Ok(Call::BackendSetTransport {
+                    id: p.id,
+                    transport: p.transport,
+                })
+            }
             "backend.models" => {
                 let p: BackendIdParams = of(verb, params)?;
                 Ok(Call::BackendModels { id: p.id })
+            }
+            "tor.status" => {
+                none(verb, params)?;
+                Ok(Call::TorStatus)
             }
             "model.list" => {
                 none(verb, params)?;
@@ -1089,6 +1135,10 @@ impl WireError {
             AppError::ProxyRefused { .. } => ("ProxyRefused", json!({})),
             AppError::Network { message } => ("Network", json!({ "message": message })),
             AppError::Attestation { message } => ("Attestation", json!({ "message": message })),
+            AppError::Tor { failure } => ("Tor", json!({ "failure": failure })),
+            AppError::TransportUnsupported { transport } => {
+                ("TransportUnsupported", json!({ "transport": transport }))
+            }
             AppError::Server { status, message } => {
                 ("Server", json!({ "status": status, "message": message }))
             }
@@ -1211,6 +1261,12 @@ impl WireError {
             "WrongPostKind" => AppError::WrongPostKind { message: msg() },
             "Network" => AppError::Network { message: msg() },
             "Attestation" => AppError::Attestation { message: msg() },
+            "Tor" => AppError::Tor {
+                failure: serde_json::from_value(f.get("failure")?.clone()).ok()?,
+            },
+            "TransportUnsupported" => AppError::TransportUnsupported {
+                transport: serde_json::from_value(f.get("transport")?.clone()).ok()?,
+            },
             "Server" => AppError::Server {
                 status: u16::try_from(i("status")?).ok()?,
                 message: msg(),
@@ -1810,6 +1866,10 @@ mod tests {
                 id: "eidola".into(),
                 enabled: false,
             },
+            Call::BackendSetTransport {
+                id: "eidola".into(),
+                transport: crate::backends::BackendTransport::Tor,
+            },
             Call::BackendModels {
                 id: "eidola".into(),
             },
@@ -1840,6 +1900,7 @@ mod tests {
             Call::ChatContinue {
                 action_id: "a".into(),
             },
+            Call::TorStatus,
         ];
         for call in &calls {
             let req = Request::new(1, call);

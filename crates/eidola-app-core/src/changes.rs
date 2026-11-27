@@ -116,6 +116,11 @@ pub enum Change {
     /// listener re-reads its whole configuration whenever any part of it
     /// moves.
     Proxy,
+    /// The Tor client's status changed in a way a surface would show (its
+    /// state, a blockage's reason, or its progress by ten points).
+    /// Subscribers re-read `AppCore::tor_status`. Not a durable write: like
+    /// a download's progress, it announces state the core holds in memory.
+    Tor,
 }
 
 /// Identifies a single conversation space.  String form matches the UUIDs

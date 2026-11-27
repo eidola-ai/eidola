@@ -8,15 +8,18 @@
 //!   Eidola backend goes this way, on every build**: through the embedding
 //!   app's dialer when it supplies one ([`HostNetwork`], given to
 //!   `AppCore::with_host_network` — how the mobile app's wasm build reaches
-//!   the network: its shell moves ciphertext and decides nothing), and
-//!   natively through the direct one ([`TcpDialer`]) otherwise
-//!   ([`Transport::eidola_route`]). So the dialer the backend resolves to is
-//!   the only thing that opens a socket to the gateway, and there is no other
-//!   path for such a request to fall back to. With a host's dialer every
-//!   other request goes this way too.
+//!   the network: its shell moves ciphertext and decides nothing), natively
+//!   through the direct one ([`TcpDialer`]), and over Tor when the backend's
+//!   transport is Tor: a dialer of its own isolation group for every client
+//!   ([`EidolaVia::Tor`], from `crate::tor`) ([`Transport::eidola_route`]).
+//!   So the dialer the backend resolves to is the only thing that opens a
+//!   socket to the gateway, and there is no other path for such a request to
+//!   fall back to. With a host's dialer every other request goes this way
+//!   too, and with Tor so does the updater's ([`update_client`]).
 //! - **native** (`reqwest`): the plain client for engines and external
-//!   backends, and the updater's, over rustls with the OS trust store, on a
-//!   desktop build without a host's dialer.
+//!   backends, and the updater's when the Eidola backend is reached
+//!   directly, over rustls with the OS trust store, on a desktop build
+//!   without a host's dialer.
 //!
 //! wasm32 has no native transport and links no `reqwest`, so nothing there can
 //! fall back to the browser's `fetch`: without a dialer every builder refuses
@@ -68,19 +71,111 @@ pub(crate) struct Transport {
     host: Option<HostNetwork>,
     /// The barrier every client built here awaits before a request leaves.
     durability: Durability,
-    /// TLS roots the direct route to the Eidola backend trusts beside the
+    /// TLS roots the native routes to the Eidola backend trust beside the
     /// platform's, so a test can reach an in-process attestation shim
     /// (`AppCore::test_trust_tls_root`). Shared by every clone of the
     /// transport, so a root added after the core is built reaches it.
     #[cfg(feature = "test-support")]
     test_roots: Arc<std::sync::Mutex<Vec<rustls::pki_types::CertificateDer<'static>>>>,
+    /// The dialer the direct route opens connections with instead of
+    /// [`TcpDialer`] (`AppCore::test_set_direct_dialer`): how a test proves
+    /// a Tor backend never dials directly. Shared by every clone.
+    #[cfg(feature = "test-support")]
+    test_direct: Arc<std::sync::Mutex<Option<Arc<dyn Dialer>>>>,
+}
+
+/// What the Eidola backend's connections are opened by, as its row's
+/// transport resolves it (`Inner::eidola_via`).
+pub(crate) enum EidolaVia {
+    /// The core's own route: its host's dialer when it has one, natively the
+    /// direct one.
+    Native,
+    /// Tor: this dialer, a new isolation group of the core's Tor client, for
+    /// this one client's connections.
+    #[cfg(not(target_family = "wasm"))]
+    Tor(Arc<dyn Dialer>),
+}
+
+/// Which way a client's connections go: what its timeouts are sized for and
+/// what the Record names its connections' transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) enum Route {
+    /// The host's socket.
+    Host,
+    /// A connection from this machine.
+    Direct,
+    /// Tor.
+    Tor,
+}
+
+impl Route {
+    /// The Record's name for a connection of this route
+    /// (`connection.transport`).
+    pub(crate) fn record_name(self) -> &'static str {
+        match self {
+            Route::Host | Route::Direct => "clearnet",
+            Route::Tor => "tor",
+        }
+    }
+
+    /// Whether this route's far end is a party of its own (Tor's exit),
+    /// which reads whatever TLS does not hide: such a route carries `https`
+    /// URLs only, every redirect hop's included ([`pipe::PipeClient`]).
+    pub(crate) fn is_relay(self) -> bool {
+        match self {
+            Route::Host | Route::Direct => false,
+            Route::Tor => true,
+        }
+    }
+
+    /// Bounds dialing and the TLS handshake of an attested connection.
+    fn attested_connect_timeout(self) -> Duration {
+        match self {
+            Route::Host | Route::Direct => ATTESTED_CONNECT_TIMEOUT,
+            Route::Tor => crate::tor::TOR_CONNECT_TIMEOUT,
+        }
+    }
+
+    /// Bounds the inline attestation of a connection.
+    fn attestation_deadline(self) -> Duration {
+        match self {
+            Route::Host | Route::Direct => tinfoil_verifier::pipe::ATTESTATION_DEADLINE,
+            Route::Tor => crate::tor::TOR_ATTESTATION_DEADLINE,
+        }
+    }
+
+    /// What a request's own timeout is extended by on this route: how much
+    /// longer than the direct route it allows for opening and attesting a
+    /// connection. A caller's timeout is sized for the exchange over a
+    /// direct connection (an issuance's thirty seconds, a recovery's), and a
+    /// cold Tor connection alone can take most of that.
+    pub(crate) fn timeout_extension(self) -> Duration {
+        match self {
+            Route::Host | Route::Direct => Duration::ZERO,
+            Route::Tor => {
+                (crate::tor::TOR_CONNECT_TIMEOUT - ATTESTED_CONNECT_TIMEOUT)
+                    + (crate::tor::TOR_ATTESTATION_DEADLINE
+                        - tinfoil_verifier::pipe::ATTESTATION_DEADLINE)
+            }
+        }
+    }
+
+    /// How long opening and attesting one connection of this route may
+    /// take, at most: what a pooled client's key must still hold for beyond
+    /// a request's send (`client_pool`).
+    pub(crate) fn connection_budget(self) -> Duration {
+        self.attested_connect_timeout() + self.attestation_deadline()
+    }
 }
 
 /// How the Eidola backend is reached: the dialer every connection to it is
-/// opened by, and the roots its TLS certificate is checked against.
+/// opened by, the roots its TLS certificate is checked against, and which
+/// way that is.
 struct EidolaRoute {
     dialer: Arc<dyn Dialer>,
     roots: rustls::RootCertStore,
+    route: Route,
 }
 
 impl Transport {
@@ -91,47 +186,98 @@ impl Transport {
         }
     }
 
-    /// Which dialer the Eidola backend is reached through, as part of what a
-    /// client to it is built from (`EidolaResolved::client_identity`): a
-    /// client is never reused under another.
-    pub(crate) fn eidola_dialer_identity(&self) -> &'static str {
-        match &self.host {
-            Some(_) => "host",
-            None => "direct",
+    /// Whether this core's network is its host's.
+    pub(crate) fn has_host(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// Which dialer the Eidola backend is reached through under
+    /// `transport`, as part of what a client to it is built from
+    /// (`Inner::client_identity`): a client is never reused under another.
+    pub(crate) fn eidola_dialer_identity(
+        &self,
+        transport: &crate::backends::BackendTransport,
+    ) -> &'static str {
+        match (&self.host, transport) {
+            (_, crate::backends::BackendTransport::Tor) => "tor",
+            (Some(_), _) => "host",
+            (None, _) => "direct",
         }
     }
 
-    /// The one way a connection to the Eidola backend is opened: the host's
-    /// dialer and trust store when the core has a host, and natively the
-    /// direct dialer over the platform's roots otherwise. There is no third
-    /// route, and nothing here falls back from one to another.
-    fn eidola_route(&self) -> Result<EidolaRoute, AppError> {
-        match &self.host {
-            Some(host) => Ok(EidolaRoute {
-                dialer: host.dialer.clone(),
-                roots: roots_with(host),
+    /// The one way a connection to the Eidola backend is opened: over Tor
+    /// through the dialer `via` carries when the backend's transport is Tor,
+    /// and otherwise the host's dialer and trust store when the core has a
+    /// host, and natively the direct dialer over the platform's roots. A Tor
+    /// route has only its Tor dialer, and nothing here falls back from one
+    /// route to another.
+    fn eidola_route(&self, via: EidolaVia) -> Result<EidolaRoute, AppError> {
+        match (via, &self.host) {
+            #[cfg(not(target_family = "wasm"))]
+            (EidolaVia::Tor(_), Some(_)) => Err(AppError::TransportUnsupported {
+                transport: crate::backends::BackendTransport::Tor,
             }),
             #[cfg(not(target_family = "wasm"))]
-            None => {
-                #[allow(unused_mut)]
-                let mut roots = native::root_store();
-                #[cfg(feature = "test-support")]
-                for cert in self
-                    .test_roots
-                    .lock()
-                    .expect("test roots lock poisoned")
-                    .iter()
-                {
-                    let _ = roots.add(cert.clone());
-                }
-                Ok(EidolaRoute {
-                    dialer: Arc::new(TcpDialer),
-                    roots,
-                })
-            }
+            (EidolaVia::Tor(dialer), None) => Ok(EidolaRoute {
+                dialer,
+                roots: self.native_roots(),
+                route: Route::Tor,
+            }),
+            (EidolaVia::Native, Some(host)) => Ok(EidolaRoute {
+                dialer: host.dialer.clone(),
+                roots: roots_with(host),
+                route: Route::Host,
+            }),
+            #[cfg(not(target_family = "wasm"))]
+            (EidolaVia::Native, None) => Ok(EidolaRoute {
+                dialer: self.direct_dialer(),
+                roots: self.native_roots(),
+                route: Route::Direct,
+            }),
             #[cfg(target_family = "wasm")]
-            None => Err(AppError::NoTransport),
+            (EidolaVia::Native, None) => Err(AppError::NoTransport),
         }
+    }
+
+    /// The direct dialer.
+    #[cfg(not(target_family = "wasm"))]
+    fn direct_dialer(&self) -> Arc<dyn Dialer> {
+        #[cfg(feature = "test-support")]
+        if let Some(dialer) = self
+            .test_direct
+            .lock()
+            .expect("test direct dialer lock poisoned")
+            .clone()
+        {
+            return dialer;
+        }
+        Arc::new(TcpDialer)
+    }
+
+    /// The platform's roots (and a test's, under `test-support`).
+    #[cfg(not(target_family = "wasm"))]
+    fn native_roots(&self) -> rustls::RootCertStore {
+        #[allow(unused_mut)]
+        let mut roots = native::root_store();
+        #[cfg(feature = "test-support")]
+        for cert in self
+            .test_roots
+            .lock()
+            .expect("test roots lock poisoned")
+            .iter()
+        {
+            let _ = roots.add(cert.clone());
+        }
+        roots
+    }
+
+    /// Open the direct route's connections with `dialer`.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_set_direct_dialer(&self, dialer: Arc<dyn Dialer>) {
+        *self
+            .test_direct
+            .lock()
+            .expect("test direct dialer lock poisoned") = Some(dialer);
     }
 
     /// Trust `der` as a TLS root on the direct route to the Eidola backend.
@@ -173,15 +319,17 @@ const USER_AGENT: &str = concat!("eidola-app-core/", env!("CARGO_PKG_VERSION"));
 /// ([`Transport::eidola_route`]): every connection dialed by that route's
 /// dialer and attested against `allowed_measurements` before it carries a
 /// byte of a request, no redirect followed, and the client's connections kept
-/// for its own later requests ([`pipe::IdlePool`]).
+/// for its own later requests ([`pipe::IdlePool`]). Returns the route too,
+/// which the Record and the client pool read.
 pub(crate) async fn attesting_client(
     transport: &Transport,
+    via: EidolaVia,
     allowed_measurements: &[tinfoil_verifier::AllowedMeasurement],
     base_url: &str,
     hardware_root_der: Option<&[u8]>,
     hardware_intermediate_der: Option<&[u8]>,
     attestation_observer: Option<tinfoil_verifier::AttestationObserver>,
-) -> Result<Client, AppError> {
+) -> Result<(Client, Route), AppError> {
     let config = |tls_roots| tinfoil_verifier::AttestingClientConfig {
         allowed_measurements,
         inference_base_url: base_url,
@@ -192,19 +340,26 @@ pub(crate) async fn attesting_client(
         attestation_observer,
         tls_roots,
     };
-    let route = transport.eidola_route()?;
-    tinfoil_verifier::pipe::AttestingPipe::new(config(route.roots))
+    let EidolaRoute {
+        dialer,
+        roots,
+        route,
+    } = transport.eidola_route(via)?;
+    tinfoil_verifier::pipe::AttestingPipe::new(config(roots))
         .map(|tls| {
             Client::pipe(pipe::PipeClient {
-                dialer: route.dialer,
+                dialer,
                 tls: pipe::PipeTls::Attesting(tls),
                 user_agent: None,
                 redirects: Redirects::Refuse,
-                connect_timeout: Some(ATTESTED_CONNECT_TIMEOUT),
+                connect_timeout: Some(route.attested_connect_timeout()),
+                attestation_deadline: route.attestation_deadline(),
+                timeout_extension: route.timeout_extension(),
+                route,
                 idle: Some(Arc::default()),
             })
         })
-        .map(|client| client.with_durability(transport.durability.clone()))
+        .map(|client| (client.with_durability(transport.durability.clone()), route))
         .map_err(|e| AppError::Attestation {
             message: format!("attestation client build failed: {e}"),
         })
@@ -234,8 +389,37 @@ pub(crate) fn plain_client(
 }
 
 /// The updater's client (`updater::build_http_client`): follows redirects
-/// (release assets are served from a CDN), with a bounded handshake.
-pub(crate) fn update_client(transport: &Transport) -> Result<Client, AppError> {
+/// (release assets are served from a CDN), with a bounded handshake. Over
+/// `via`: **the `eidola` backend's transport**, so with Tor on every release
+/// check, download and signature fetch goes over Tor too, through the one
+/// dialer `via` carries (an isolation group of the updater's own), its
+/// handshake bounded for Tor, and to `https` URLs only, every redirect hop
+/// included ([`Route::is_relay`]); and otherwise as every other plain client.
+pub(crate) fn update_client(transport: &Transport, via: EidolaVia) -> Result<Client, AppError> {
+    #[cfg(not(target_family = "wasm"))]
+    if let EidolaVia::Tor(dialer) = via {
+        if transport.host.is_some() {
+            return Err(AppError::TransportUnsupported {
+                transport: crate::backends::BackendTransport::Tor,
+            });
+        }
+        let client = Client::pipe(pipe::PipeClient {
+            dialer,
+            tls: pipe::PipeTls::Plain(tinfoil_verifier::pipe::TlsPipe::new(
+                transport.native_roots(),
+            )),
+            user_agent: Some(USER_AGENT),
+            redirects: Redirects::Follow,
+            connect_timeout: Some(crate::tor::TOR_CONNECT_TIMEOUT.max(UPDATE_CONNECT_TIMEOUT)),
+            attestation_deadline: Route::Tor.attestation_deadline(),
+            timeout_extension: Duration::ZERO,
+            route: Route::Tor,
+            idle: None,
+        });
+        return Ok(client.with_durability(transport.durability.clone()));
+    }
+    #[cfg(target_family = "wasm")]
+    let EidolaVia::Native = via;
     let client = match &transport.host {
         Some(host) => Ok(Client::pipe(pipe::PipeClient::plain(
             host,
@@ -376,6 +560,17 @@ impl From<reqwest::Client> for Client {
 }
 
 impl Client {
+    /// How much longer than a direct connection one of this client's may
+    /// take to open and attest ([`Route::timeout_extension`]): what a
+    /// caller's own bound around a whole exchange on it adds.
+    pub(crate) fn connection_allowance(&self) -> Duration {
+        match &self.kind {
+            #[cfg(not(target_family = "wasm"))]
+            ClientKind::Native(_) => Duration::ZERO,
+            ClientKind::Pipe(pipe) => pipe.route.timeout_extension(),
+        }
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn native(client: reqwest::Client) -> Self {
         Self {
@@ -827,6 +1022,8 @@ where
 pub(crate) struct ConnectionInfo {
     pub(crate) id: u64,
     pub(crate) attestation: Option<Arc<tinfoil_verifier::VerifiedAttestation>>,
+    /// The Record's name for the way it went ([`Route::record_name`]).
+    pub(crate) transport: &'static str,
 }
 
 /// A response: its head, and a body read as it arrives.
@@ -920,7 +1117,7 @@ async fn barrier(durability: &Durability) -> Result<(), Error> {
     durability
         .barrier()
         .await
-        .map_err(|e| Error::request(format!("not sent: {e}")))
+        .map_err(|e| Error::request(format!("not sent: {e}")).before_sending())
 }
 
 /// A transport failure.
@@ -931,6 +1128,24 @@ async fn barrier(durability: &Durability) -> Result<(), Error> {
 #[derive(Debug)]
 pub struct Error {
     kind: ErrorKind,
+    /// Why Tor could not carry the request, when a Tor dialer said so or a
+    /// Tor connection ran out of time opening.
+    tor: Option<crate::tor::TorFailure>,
+    /// The URL a relayed route refused to carry, before dialing anything
+    /// for it.
+    target: Option<TargetRefusal>,
+    /// The request certainly never left: it failed before any byte of it
+    /// was written on any connection (no connection opened, a barrier or
+    /// its body refused it first). Nothing of it reached a server.
+    unsent: bool,
+}
+
+/// Why a relayed route ([`Route::is_relay`]) refused a URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetRefusal {
+    /// It is not `https`: the relay's far end would read the request and
+    /// could rewrite its answer.
+    NotHttps,
 }
 
 #[derive(Debug)]
@@ -948,6 +1163,9 @@ impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
         Self {
             kind: ErrorKind::Native(error),
+            tor: None,
+            target: None,
+            unsent: false,
         }
     }
 }
@@ -956,13 +1174,71 @@ impl Error {
     fn builder(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Builder(message.into()),
+            tor: None,
+            target: None,
+            // A request that could not be built was never sent.
+            unsent: true,
         }
     }
 
     fn request(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Request(message.into()),
+            tor: None,
+            target: None,
+            unsent: false,
         }
+    }
+
+    /// `route` refused to carry the request to its URL: nothing was dialed
+    /// for it.
+    fn refused_target(refusal: TargetRefusal, route: Route) -> Self {
+        let message = match refusal {
+            TargetRefusal::NotHttps => format!(
+                "refused: over {}, only https URLs are sent, and this one is not",
+                route.record_name()
+            ),
+        };
+        Self {
+            target: Some(refusal),
+            ..Self::request(message).before_sending()
+        }
+    }
+
+    /// The URL a relayed route refused to carry, if that is what failed.
+    pub(crate) fn target_refusal(&self) -> Option<TargetRefusal> {
+        self.target
+    }
+
+    /// The same failure, known to have happened before any byte of the
+    /// request was written.
+    fn before_sending(mut self) -> Self {
+        self.unsent = true;
+        self
+    }
+
+    /// The same failure, known to be one of the request having left: a
+    /// redirect hop after the first was sent.
+    fn after_sending(mut self) -> Self {
+        self.unsent = false;
+        self
+    }
+
+    fn with_tor(mut self, failure: Option<crate::tor::TorFailure>) -> Self {
+        self.tor = failure;
+        self
+    }
+
+    /// Why Tor could not carry the request, if that is what failed.
+    pub(crate) fn tor_failure(&self) -> Option<crate::tor::TorFailure> {
+        self.tor.clone()
+    }
+
+    /// Whether the request certainly never left this process: it failed
+    /// before any byte of it was written on any connection, so no server can
+    /// have seen any of it — a spend it carried included.
+    pub(crate) fn never_left(&self) -> bool {
+        self.unsent
     }
 
     /// The request could not be built (a malformed URL, header or body).

@@ -567,6 +567,9 @@ struct AttestationSink {
     log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>>,
     provider_id: String,
     base_url: String,
+    /// The Record's name for the transport the route's connections went
+    /// over.
+    transport: &'static str,
 }
 
 impl ProxyRoute {
@@ -593,6 +596,7 @@ impl ProxyRoute {
             db_conn,
             &sink.provider_id,
             &sink.base_url,
+            sink.transport,
             now_ms(),
         )
         .await
@@ -708,10 +712,21 @@ impl Inner {
         // [`MODEL_LIST_TIMEOUT`] is the per-backend bound; a timeout reads as
         // an unavailable backend, which is exactly what it is.
         let scans = futures_util::future::join_all(plans.iter().map(|(row, _, _, _)| async {
-            tokio::time::timeout(model_list_timeout(), self.backend_models_for_row(row))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
+            // A backend reached over Tor is given the longer time a Tor
+            // connection may take to open, on top of the bound.
+            let allowance = match crate::BackendTransport::of_row(row) {
+                Ok(crate::BackendTransport::Tor) => {
+                    crate::transport::Route::Tor.timeout_extension()
+                }
+                _ => std::time::Duration::ZERO,
+            };
+            tokio::time::timeout(
+                model_list_timeout() + allowance,
+                self.backend_models_for_row(row),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
         }))
         .await;
 
@@ -969,7 +984,7 @@ impl Inner {
                 // ever without the chat request ever being made. One deadline
                 // per catalog read, wherever the read happens.
                 let models = match tokio::time::timeout(
-                    model_list_timeout(),
+                    model_list_timeout() + eidola.connection_allowance(),
                     fetch_models(&client, &eidola.base_url),
                 )
                 .await
@@ -984,8 +999,15 @@ impl Inner {
                         });
                     }
                 };
-                let connection_id =
-                    flush_attestations(&log, &db_conn, &provider_id, &eidola.base_url, now).await?;
+                let connection_id = flush_attestations(
+                    &log,
+                    &db_conn,
+                    &provider_id,
+                    &eidola.base_url,
+                    eidola.transport.record_name(),
+                    now,
+                )
+                .await?;
                 if connection_id.is_some() {
                     self.bus.emit(Change::Record);
                 }
@@ -1036,6 +1058,7 @@ impl Inner {
                         log,
                         provider_id,
                         base_url: eidola.base_url.clone(),
+                        transport: eidola.transport.record_name(),
                     }),
                     declared_max_output: entry.max_output_tokens,
                     engine_lease: None,
@@ -1448,6 +1471,10 @@ impl Inner {
         let response = match route.client.execute(outbound).await {
             Ok(response) => response,
             Err(e) => {
+                // A request that never left releases its hold at no cost.
+                if e.never_left() {
+                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
+                }
                 let error = AppError::from_request(e);
                 // **A send that failed may still have opened a connection.** The
                 // handshake completes before a byte of the request is written,
@@ -1690,6 +1717,10 @@ impl Inner {
         let response = match route.client.execute(outbound).await {
             Ok(response) => response,
             Err(e) => {
+                // A request that never left releases its hold at no cost.
+                if e.never_left() {
+                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
+                }
                 let error = AppError::from_request(e);
                 // **A send that failed may still have opened a connection.** The
                 // handshake completes before a byte of the request is written,
@@ -3212,6 +3243,7 @@ mod tests {
                 log,
                 provider_id: provider_id.to_string(),
                 base_url: base_url.to_string(),
+                transport: "clearnet",
             }),
             declared_max_output: None,
             engine_lease: None,

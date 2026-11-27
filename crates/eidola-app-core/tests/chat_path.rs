@@ -11859,6 +11859,142 @@ fn a_request_that_never_left_does_not_count_as_a_use() {
     });
 }
 
+/// A dialer over TCP that, once armed, lets `allow` more dials through and
+/// fails every one after it as Tor would.
+struct DialSwitch {
+    armed: std::sync::atomic::AtomicBool,
+    allow: std::sync::atomic::AtomicI64,
+}
+
+impl eidola_app_core::transport::Dialer for DialSwitch {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> eidola_app_core::transport::BoxFuture<
+        'a,
+        std::io::Result<eidola_app_core::transport::PipeStream>,
+    > {
+        Box::pin(async move {
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst)
+                && self.allow.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) <= 0
+            {
+                return Err(eidola_app_core::tor::test_tor_dial_error(
+                    eidola_app_core::TorFailure::Refused,
+                ));
+            }
+            eidola_app_core::transport::TcpDialer.dial(host, port).await
+        })
+    }
+}
+
+/// **A request that never left costs nothing.** A paid turn whose catalog
+/// fetch went through and whose completion's dial then failed was never
+/// written to any connection: its hold is released — the credential is
+/// `active` again with its whole balance — and nothing is asked of the
+/// gateway, not even the recovery that would record the spend as one that
+/// never arrived and charge its fee. Over the pipe client the harness runs
+/// on, which dials for every request.
+#[test]
+fn a_request_that_never_left_releases_its_hold() {
+    for streaming in [false, true] {
+        run(move || never_left_releases_its_hold(streaming));
+    }
+}
+
+fn never_left_releases_its_hold(streaming: bool) {
+    {
+        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let switch = std::sync::Arc::new(DialSwitch {
+            armed: false.into(),
+            allow: std::sync::atomic::AtomicI64::new(0),
+        });
+        let core = AppCore::with_test_http_client(
+            dir.path().to_path_buf(),
+            dir.path().join("data"),
+            eidola_app_core::transport::Client::test_plain_over(switch.clone()),
+        )
+        .expect("core");
+        let mock = core
+            .runtime()
+            .block_on(chat_harness::start(MockConfig::default()));
+        core.runtime()
+            .block_on(core.set_base_url(mock.base_url.clone()))
+            .expect("base url");
+        with_account(&core);
+        core.runtime()
+            .block_on(core.account_allocate(1_000_000))
+            .expect("funded");
+        let before = core
+            .runtime()
+            .block_on(core.wallet_credentials())
+            .expect("wallet");
+        let refunds = mock.refund_hits();
+
+        // The catalog fetch dials once and goes through; the completion's dial
+        // is refused.
+        switch.allow.store(1, std::sync::atomic::Ordering::SeqCst);
+        switch
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = if streaming {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+            core.runtime()
+                .block_on(core.chat_stream("How do tides work?".into(), MODEL.into(), None, tx))
+                .expect_err("the completion never left")
+        } else {
+            core.runtime()
+                .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+                .expect_err("the completion never left")
+        };
+        assert!(
+            matches!(
+                err,
+                AppError::Tor {
+                    failure: eidola_app_core::TorFailure::Refused
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(mock.models_hits(), 1, "the catalog fetch went through");
+        assert_eq!(mock.chat_hits(), 0, "the completion did not");
+        assert_eq!(
+            mock.refund_hits(),
+            refunds,
+            "nothing was asked to recover it"
+        );
+        assert!(
+            core.runtime()
+                .block_on(core.wallet_spending_credentials())
+                .expect("wallet")
+                .is_empty(),
+            "no hold is left in flight"
+        );
+        let after = core
+            .runtime()
+            .block_on(core.wallet_credentials())
+            .expect("wallet");
+        let total =
+            |c: &[eidola_app_core::CredentialInfo]| c.iter().map(|c| c.credits).sum::<i64>();
+        assert_eq!(total(&after), total(&before), "and nothing was spent");
+        assert_eq!(
+            after.iter().map(|c| &c.nonce).collect::<Vec<_>>(),
+            before.iter().map(|c| &c.nonce).collect::<Vec<_>>(),
+            "the same credential, active again"
+        );
+
+        // The same credential pays the next turn once Tor is back.
+        switch
+            .armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        core.runtime()
+            .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+            .expect("the next turn");
+        assert_eq!(mock.chat_hits(), 1);
+    }
+}
+
 /// A connection that drops after the request was written may have delivered
 /// it: counted as used, at the attempt time.
 #[test]

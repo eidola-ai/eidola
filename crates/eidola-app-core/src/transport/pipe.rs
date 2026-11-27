@@ -36,7 +36,7 @@ use http::{Method, StatusCode};
 use hyper::body::{Frame, SizeHint};
 use tinfoil_verifier::pipe::{ATTESTATION_DEADLINE, AttestingPipe, Dialer, PipeStream, TlsPipe};
 
-use super::{Body, BodyStream, ConnectionInfo, Error, HostNetwork, Redirects};
+use super::{Body, BodyStream, ConnectionInfo, Error, HostNetwork, Redirects, Route};
 use crate::rt;
 
 /// The most redirects a following client takes, as reqwest's default policy.
@@ -61,6 +61,14 @@ pub(super) struct PipeClient {
     pub(super) redirects: Redirects,
     /// Bounds dialing and the TLS handshake.
     pub(super) connect_timeout: Option<Duration>,
+    /// Bounds an attested connection's inline attestation.
+    pub(super) attestation_deadline: Duration,
+    /// Added to a request's own timeout: how much longer than a direct one
+    /// this client's connections may take to open ([`Route`]).
+    pub(super) timeout_extension: Duration,
+    /// Which way its connections go: what the Record names their transport,
+    /// and whether a failure to open one is Tor's to explain.
+    pub(super) route: Route,
     /// The connections this client keeps for its own later requests; `None`
     /// for a client that keeps none.
     pub(super) idle: Option<Arc<IdlePool>>,
@@ -114,6 +122,9 @@ impl PipeClient {
             user_agent,
             redirects,
             connect_timeout,
+            attestation_deadline: ATTESTATION_DEADLINE,
+            timeout_extension: Duration::ZERO,
+            route: Route::Host,
             idle: None,
         }
     }
@@ -121,7 +132,9 @@ impl PipeClient {
     /// Send `request`, following redirects if this client does, bounded by
     /// its timeout from here until its body has been read.
     pub(super) async fn execute(&self, request: PipeRequest) -> Result<PipeResponse, Error> {
-        let deadline = request.timeout.map(|timeout| rt::Instant::now() + timeout);
+        let deadline = request
+            .timeout
+            .map(|timeout| rt::Instant::now() + timeout + self.timeout_extension);
         let sent = self.follow(request);
         let mut response = match deadline {
             Some(deadline) => rt::timeout_at(deadline, sent)
@@ -152,7 +165,13 @@ impl PipeClient {
                 request.headers.clone(),
                 request.timeout,
             );
-            let response = self.send_once(request).await?;
+            // Only the first hop's request can be one that never left: once
+            // a hop has been answered, the request has been sent.
+            let response = match self.send_once(request).await {
+                Ok(response) => response,
+                Err(e) if hops > 0 => return Err(e.after_sending()),
+                Err(e) => return Err(e),
+            };
             if self.redirects == Redirects::Refuse || !response.status.is_redirection() {
                 return Ok(response);
             }
@@ -216,7 +235,10 @@ impl PipeClient {
         }
     }
 
-    /// One request on its own connection.
+    /// One request on its own connection. A relayed route sends nothing
+    /// that is not `https` ([`Route::is_relay`]): this is every hop's door,
+    /// so a redirect to a plain URL is refused before anything is dialed for
+    /// it.
     async fn send_once(&self, request: PipeRequest) -> Result<PipeResponse, Error> {
         let PipeRequest {
             method,
@@ -225,6 +247,12 @@ impl PipeClient {
             body,
             ..
         } = request;
+        if self.route.is_relay() && url.scheme() != "https" {
+            return Err(Error::refused_target(
+                super::TargetRefusal::NotHttps,
+                self.route,
+            ));
+        }
         let host = url
             .host_str()
             .ok_or_else(|| Error::builder("URL has no host"))?
@@ -235,9 +263,11 @@ impl PipeClient {
         let origin: Origin = (url.scheme() == "https", host.clone(), port);
         let kept = self.checkout(&origin).await;
         let reused = kept.is_some();
+        // Everything up to `try_send_request` fails before a byte of the
+        // request is written, so such a failure is one that never left.
         let mut held = match kept {
             Some(held) => held,
-            None => self.open(&origin).await?,
+            None => self.open(&origin).await.map_err(Error::before_sending)?,
         };
         // A deferred body is produced here, and only here: once the
         // connection is open (and, to the Eidola backend, attested), before
@@ -246,7 +276,7 @@ impl PipeClient {
         let body = body
             .into_bytes()
             .await
-            .map_err(|e| Error::request(e.to_string()))?;
+            .map_err(|e| Error::request(e.to_string()).before_sending())?;
 
         // `Host` first, as a client writes it; then the request's own
         // headers in order; then the client's defaults where absent.
@@ -299,7 +329,7 @@ impl PipeClient {
             // request's failure.
             Err(mut e) if reused => match e.take_message() {
                 Some(outbound) => {
-                    held = self.open(&origin).await?;
+                    held = self.open(&origin).await.map_err(Error::before_sending)?;
                     held.sender.send_request(outbound).await.map_err(failed)?
                 }
                 None => return Err(failed(e.into_error())),
@@ -369,6 +399,7 @@ impl PipeClient {
             info: ConnectionInfo {
                 id: NEXT_CONNECTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 attestation: attestation.map(Arc::new),
+                transport: self.route.record_name(),
             },
         })
     }
@@ -391,13 +422,13 @@ impl PipeClient {
                     .duration_since(rt::UNIX_EPOCH)
                     .map_err(|e| Error::request(format!("system clock: {e}")))?
                     .as_secs();
-                match rt::timeout(ATTESTATION_DEADLINE, handshaken.attest(now)).await {
+                match rt::timeout(self.attestation_deadline, handshaken.attest(now)).await {
                     Ok(Ok((stream, attestation))) => Ok((Box::new(stream), Some(attestation))),
                     Ok(Err(e)) => Err(Error::request(format!("attestation failed: {e}"))),
                     Err(_) => Err(Error::request(format!(
                         "attestation failed: {}",
                         tinfoil_verifier::Error::AttestationTimeout {
-                            seconds: ATTESTATION_DEADLINE.as_secs(),
+                            seconds: self.attestation_deadline.as_secs(),
                         }
                     ))),
                 }
@@ -411,28 +442,42 @@ impl PipeClient {
                 .map(|stream| (Box::new(stream) as PipeStream, None)),
             (PipeTls::Plain(_), false) => self
                 .bounded(async {
-                    self.dialer
-                        .dial(host, port)
-                        .await
-                        .map_err(|e| tinfoil_verifier::Error::Connect(format!("dial: {e}")))
+                    self.dialer.dial(host, port).await.map_err(|source| {
+                        tinfoil_verifier::Error::Dial {
+                            target: format!("{host}:{port}"),
+                            source,
+                        }
+                    })
                 })
                 .await
                 .map(|stream| (stream, None)),
         }
     }
 
-    /// `step` within the connect timeout, its error as this transport's.
+    /// `step` within the connect timeout, its error as this transport's: a
+    /// Tor dialer's reason kept ([`crate::tor::TorDialFailure`]), and a Tor
+    /// connection that ran out of time opening reported as Tor's timeout.
     async fn bounded<T>(
         &self,
         step: impl Future<Output = Result<T, tinfoil_verifier::Error>>,
     ) -> Result<T, Error> {
         let done = match self.connect_timeout {
-            Some(timeout) => rt::timeout(timeout, step)
-                .await
-                .map_err(|_| Error::request("connection timed out"))?,
+            Some(timeout) => rt::timeout(timeout, step).await.map_err(|_| {
+                Error::request("connection timed out").with_tor(
+                    (self.route == Route::Tor).then_some(crate::tor::TorFailure::TimedOut),
+                )
+            })?,
             None => step.await,
         };
-        done.map_err(|e| Error::request(e.to_string()))
+        done.map_err(|e| {
+            let tor = match &e {
+                tinfoil_verifier::Error::Dial { source, .. } => {
+                    crate::tor::TorDialFailure::of(source)
+                }
+                _ => None,
+            };
+            Error::request(e.to_string()).with_tor(tor)
+        })
     }
 }
 

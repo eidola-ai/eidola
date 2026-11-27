@@ -327,8 +327,12 @@ impl Inner {
         let response = match request.send().await {
             Ok(resp) => resp,
             Err(e) => {
-                // The server may have received the request: recover the refund
-                // rather than abandoning the credential.
+                // A request that never left releases its hold at no cost; one
+                // the server may have received is recovered rather than
+                // abandoned.
+                if e.never_left() {
+                    spend = Box::pin(self.release_unsent_spend(db_conn, spend)).await;
+                }
                 self.settle_utility_refund(db_conn, &mut spend, &route, None, now)
                     .await;
                 return Err(AppError::from_request(e));

@@ -58,15 +58,19 @@ use crate::error::AppError;
 use crate::prefix_cache::{CacheScope, Claim, KeyIdentity, decide};
 use crate::{CacheClock, db};
 
-/// How far ahead of now a pooled client's key must still hold before a
-/// request is sent on it: longer than the attesting client allows for opening
-/// and attesting a connection (a ten-second connect timeout and a ten-second
-/// attestation deadline), so a key that holds at the check still holds when
-/// the request's body is written and its key claimed. A key due to rotate
-/// within this margin is sent on a fresh client instead, which costs one
+/// How much longer than its client's connection budget a pooled client's key
+/// must still hold before a request is sent on it.
+///
+/// The margin a key must hold for is the client's own: longer than its route
+/// allows for opening and attesting a connection
+/// (`crate::transport::Route::connection_budget`: a ten-second connect
+/// timeout and a ten-second attestation deadline directly, a minute and half
+/// a minute over Tor), plus this, so a key that holds at the check still holds
+/// when the request's body is written and its key claimed. A key due to
+/// rotate within the margin is sent on a fresh client instead, which costs one
 /// connection and never a straddle; a request delayed past it anyway (a
 /// process suspended mid-send) meets the claim's own guard.
-const SEND_MARGIN_MS: i64 = 30_000;
+const SEND_SLACK_MS: i64 = 10_000;
 
 /// How often the pool looks for clients whose key has gone stale with no
 /// request to notice it: the idle limit passing is not a write, so no change
@@ -116,6 +120,8 @@ pub(crate) struct TurnClient {
     /// The configuration it was built under ([`crate::Inner::client_identity`]);
     /// `None` for a plain route's client, which is never pooled.
     built_under: Option<String>,
+    /// How far ahead of a send its key must hold ([`SEND_SLACK_MS`]).
+    send_margin_ms: i64,
     /// Each recorded connection's row, by the identity the transport gave the
     /// connection. Held across a recording so two turns sharing the client
     /// never write one connection twice.
@@ -124,16 +130,20 @@ pub(crate) struct TurnClient {
 }
 
 impl TurnClient {
-    /// An attested client built under `built_under`.
+    /// An attested client built under `built_under`, whose route may take
+    /// up to `connection_budget` to open and attest a connection.
     pub(crate) fn attested(
         serial: u64,
         client: crate::transport::Client,
         built_under: String,
+        connection_budget: std::time::Duration,
     ) -> Arc<Self> {
+        let budget_ms = i64::try_from(connection_budget.as_millis()).unwrap_or(i64::MAX);
         Arc::new(Self {
             serial,
             client,
             built_under: Some(built_under),
+            send_margin_ms: budget_ms.saturating_add(SEND_SLACK_MS),
             recorded: tokio::sync::Mutex::new(HashMap::new()),
             state: Mutex::new(State::Unbound),
         })
@@ -146,6 +156,7 @@ impl TurnClient {
             serial,
             client,
             built_under: None,
+            send_margin_ms: SEND_SLACK_MS,
             recorded: tokio::sync::Mutex::new(HashMap::new()),
             state: Mutex::new(State::Unbound),
         })
@@ -203,7 +214,8 @@ impl TurnClient {
 
     /// The `connection` row of the connection that carried a response,
     /// written the first time a response of that connection is read: its
-    /// attestation upserted, and a row naming it, transport `clearnet`.
+    /// attestation upserted, and a row naming it and the transport it went
+    /// over (`clearnet` or `tor`, as the transport named the connection).
     ///
     /// **Exact, and never a guess**: the transport names the connection behind
     /// every response it dials for (`crate::transport::Response::connection`),
@@ -223,6 +235,7 @@ impl TurnClient {
         let Some(ConnectionInfo {
             id,
             attestation: Some(attestation),
+            transport,
         }) = connection
         else {
             return Ok(None);
@@ -245,7 +258,7 @@ impl TurnClient {
             &row,
             provider_id,
             base_url,
-            "clearnet",
+            transport,
             Some(&attestation.attestation_hash),
             now,
             now,
@@ -262,8 +275,8 @@ impl TurnClient {
 ///
 /// An unbound client is the turn's own and always may. A bound one may only
 /// for its own lineage, model and scope, and only while its key is still the
-/// lineage's stored key and the rotation rule would keep it a
-/// [`SEND_MARGIN_MS`] from now. A retired one never may. A read that fails is
+/// lineage's stored key and the rotation rule would keep it its send margin
+/// ([`SEND_SLACK_MS`]) from now. A retired one never may. A read that fails is
 /// a no: every doubt resolves to a fresh client.
 pub(crate) async fn may_carry(
     client: &TurnClient,
@@ -281,12 +294,12 @@ pub(crate) async fn may_carry(
     binding.lineage == *lineage
         && scope == Some(&binding.scope)
         && binding.key_model == key_model
-        && key_holds(conn, &binding, now).await
+        && key_holds(conn, &binding, now, client.send_margin_ms).await
 }
 
 /// Whether a binding's key is still its lineage's stored key and would be
-/// kept for a request a [`SEND_MARGIN_MS`] from `now`.
-async fn key_holds(conn: &turso::Connection, binding: &Binding, now: i64) -> bool {
+/// kept for a request `margin_ms` from `now`.
+async fn key_holds(conn: &turso::Connection, binding: &Binding, now: i64, margin_ms: i64) -> bool {
     let Ok(Some((age, identity, _))) = db::prefix_cache_resume(
         conn,
         &binding.lineage.space_id,
@@ -302,7 +315,7 @@ async fn key_holds(conn: &turso::Connection, binding: &Binding, now: i64) -> boo
             &binding.key_model,
             &binding.scope.trust_domain,
             &binding.scope.policy,
-            now.saturating_add(SEND_MARGIN_MS),
+            now.saturating_add(margin_ms),
         ) == Claim::Reuse
 }
 
@@ -362,7 +375,7 @@ impl ClientPool {
         let holds = match pooled.binding() {
             Some(binding) => {
                 pooled.built_under.as_deref() == Some(client_identity)
-                    && key_holds(conn, &binding, self.clock.now_ms()).await
+                    && key_holds(conn, &binding, self.clock.now_ms(), pooled.send_margin_ms).await
             }
             None => false,
         };
@@ -496,7 +509,9 @@ async fn sweep(
             // A sweep that cannot read retires nothing: the checks at checkout
             // and at each send still hold every request to its key.
             let holds = match (&conn, client.binding()) {
-                (Ok(conn), Some(binding)) => key_holds(conn, &binding, pool.clock.now_ms()).await,
+                (Ok(conn), Some(binding)) => {
+                    key_holds(conn, &binding, pool.clock.now_ms(), client.send_margin_ms).await
+                }
                 (Err(_), Some(_)) => true,
                 (_, None) => false,
             };
@@ -558,6 +573,7 @@ mod tests {
                 1,
                 crate::transport::Client::from(reqwest::Client::new()),
                 "domain/direct".into(),
+                std::time::Duration::from_secs(20),
             );
             assert!(client.bind(Binding {
                 lineage: lineage(),

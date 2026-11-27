@@ -97,6 +97,22 @@ pub enum AppError {
     #[error("attestation failed: {message}")]
     Attestation { message: String },
 
+    /// A request to a backend whose transport is Tor could not be carried by
+    /// Tor, for the reason given. Nothing of the request was sent, and
+    /// nothing fell back to another transport. Typed so a surface can say
+    /// what is wrong (an update required, Tor still starting or blocked, a
+    /// refusal at the exit) in its own words.
+    #[error("{failure}")]
+    Tor { failure: crate::tor::TorFailure },
+
+    /// A transport this core cannot carry was asked of a backend: Tor on a
+    /// core whose network or files its host owns (the mobile app), or on
+    /// the wasm32 build. Refused before anything was written.
+    #[error("this build of Eidola cannot reach a backend over {transport}")]
+    TransportUnsupported {
+        transport: crate::backends::BackendTransport,
+    },
+
     /// This wasm32 core was built without a host's dialer
     /// (`AppCore::with_host_network`), the only transport that target has, so
     /// no client could be built and nothing was sent.
@@ -415,6 +431,9 @@ impl std::fmt::Display for IssuerKeyRefusal {
 impl AppError {
     /// Classify a transport error, surfacing attestation failures explicitly.
     pub(crate) fn from_request(e: crate::transport::Error) -> Self {
+        if let Some(failure) = e.tor_failure() {
+            return AppError::Tor { failure };
+        }
         let chain = request_error_text(e);
         if chain.contains("measurement") && chain.contains("allowed") {
             return AppError::Attestation {

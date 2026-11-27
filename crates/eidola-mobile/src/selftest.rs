@@ -488,7 +488,7 @@ async fn relaunch<T: Transport>(
 
 /// The pins the captured release verifies under, and the fixtures.
 async fn update_fixtures(core: &AppCore, url: &str) -> Result<(Fetcher, UpdateFixtures), String> {
-    let fetcher = core.update_fetcher().map_err(|e| e.to_string())?;
+    let fetcher = core.update_fetcher().await.map_err(|e| e.to_string())?;
     let bytes = fetcher
         .fetch_url_bounded(url, "the self-update fixtures", 1 << 20)
         .await

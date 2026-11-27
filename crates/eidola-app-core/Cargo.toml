@@ -94,6 +94,10 @@ fs4 = { version = "1", default-features = false, features = ["sync"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rustls-native-certs = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "process", "fs"] }
+# Tor as a transport for an Eidola backend whose row says so (`tor`). Nothing
+# of it is constructed, and no Arti code runs, until such a backend's first
+# request.
+eidola-tor = { path = "../eidola-tor" }
 
 # What wasm32 needs in their place: randomness and the clock from the browser
 # (wasm32-unknown-unknown has no OS for either), and its event loop for the

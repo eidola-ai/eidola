@@ -49,6 +49,7 @@ pub fn eidola_backend_stub() -> BackendInfo {
         model_overrides: None,
         engine_path: None,
         auto_start: true,
+        transport: eidola_app_core::BackendTransport::Direct,
         created_at: 0,
     }
 }
