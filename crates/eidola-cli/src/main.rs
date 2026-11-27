@@ -31,6 +31,22 @@ struct Cli {
     lock_wait: u64,
 }
 
+/// `eidola configure --transport`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TransportArg {
+    Direct,
+    Tor,
+}
+
+impl TransportArg {
+    fn transport(self) -> eidola_app_core::BackendTransport {
+        match self {
+            TransportArg::Direct => eidola_app_core::BackendTransport::Direct,
+            TransportArg::Tor => eidola_app_core::BackendTransport::Tor,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Set the server base URL
@@ -67,6 +83,11 @@ enum Command {
         /// Remove the ASK override (revert to the production AMD chain)
         #[arg(long, conflicts_with = "hardware_intermediate_ca")]
         clear_hardware_intermediate_ca: bool,
+        /// What every request to the Eidola backend (and the updater's) is
+        /// carried over: `direct`, or `tor` (each client on a Tor circuit of
+        /// its own, with no fallback)
+        #[arg(long, value_enum)]
+        transport: Option<TransportArg>,
     },
     /// Manage account
     Account {
@@ -844,101 +865,59 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             clear_base_url,
             clear_hardware_root_ca,
             clear_hardware_intermediate_ca,
+            transport,
         }) => {
-            let core = session.local("`eidola configure`")?;
-            if base_url.is_none()
-                && hardware_root_ca.is_none()
-                && hardware_intermediate_ca.is_none()
-                && trust_measurement.is_none()
-                && untrust_measurement.is_none()
-                && !clear_trusted_measurements
-                && !clear_base_url
-                && !clear_hardware_root_ca
-                && !clear_hardware_intermediate_ca
-            {
+            let touches_trust = base_url.is_some()
+                || hardware_root_ca.is_some()
+                || hardware_intermediate_ca.is_some()
+                || trust_measurement.is_some()
+                || untrust_measurement.is_some()
+                || clear_trusted_measurements
+                || clear_base_url
+                || clear_hardware_root_ca
+                || clear_hardware_intermediate_ca;
+            if !touches_trust && transport.is_none() {
                 return Err(AppError::Config {
                     message: "specify at least one option (see --help)".into(),
                 }
                 .into());
             }
-            // ── Resolve and validate every input before applying any of
-            // them. `configure` writes the trust bundle one column at a
-            // time, so a late parse failure used to leave the client
-            // half-redirected — base URL committed, measurement rejected,
-            // exit 1. Every input-shaped failure now happens here, before
-            // the first write. (`--base-url` is validated by its own setter,
-            // which is the first write, so an invalid URL still commits
-            // nothing.) What this does not cover is a *write* failing
-            // mid-sequence — a local DB error, not an input shape.
-            let root_ca_pem = read_ca_pem(hardware_root_ca.as_deref(), "hardware_root_ca")?;
-            let intermediate_ca_pem = read_ca_pem(
-                hardware_intermediate_ca.as_deref(),
-                "hardware_intermediate_ca",
-            )?;
-            let trust_entry = match trust_measurement.as_deref() {
-                Some(spec) => Some(config::parse_trust_measurement(spec)?),
-                None => None,
-            };
-            let untrust_key = match untrust_measurement.as_deref() {
-                Some(spec) => Some(config::parse_untrust_key(spec)?),
-                None => None,
-            };
-
-            if let Some(url) = base_url {
-                core.set_base_url(url.clone()).await?;
-                println!("base_url set to {url}");
+            // The trust bundle is written only by the process holding the
+            // profile. The transport is a setting the running app takes over
+            // the control socket like any other, so `--transport` alone works
+            // in both modes.
+            if touches_trust {
+                let core = session.local("`eidola configure` (the trust bundle)")?;
+                configure_trust(
+                    core,
+                    ConfigureTrust {
+                        base_url,
+                        hardware_root_ca,
+                        hardware_intermediate_ca,
+                        trust_measurement,
+                        untrust_measurement,
+                        clear_trusted_measurements,
+                        clear_base_url,
+                        clear_hardware_root_ca,
+                        clear_hardware_intermediate_ca,
+                    },
+                )
+                .await?;
             }
-            if clear_base_url {
-                core.clear_base_url_override().await?;
-                println!("base_url override removed (using the trust-root pin)");
-            }
-            if clear_hardware_root_ca {
-                core.clear_hardware_root_ca().await?;
-                println!("hardware_root_ca override removed (production AMD chain)");
-            }
-            if clear_hardware_intermediate_ca {
-                core.clear_hardware_intermediate_ca().await?;
-                println!("hardware_intermediate_ca override removed (production AMD chain)");
-            }
-            if let Some(pem) = root_ca_pem {
-                core.set_hardware_root_ca(pem).await?;
-                println!(
-                    "hardware_root_ca set from {}",
-                    hardware_root_ca.unwrap_or_default()
-                );
-            }
-            if let Some(pem) = intermediate_ca_pem {
-                core.set_hardware_intermediate_ca(pem).await?;
-                println!(
-                    "hardware_intermediate_ca set from {}",
-                    hardware_intermediate_ca.unwrap_or_default()
-                );
-            }
-            if let (Some(m), Some(spec)) = (trust_entry, trust_measurement.as_deref()) {
-                let added = core.trust_measurement_spec(spec.to_string()).await?;
-                let (measurement, config_hash) = m.identity();
-                if added {
+            if let Some(transport) = transport {
+                let transport = transport.transport();
+                session
+                    .set_backend_transport(
+                        eidola_app_core::EIDOLA_BACKEND_ID.into(),
+                        transport.clone(),
+                    )
+                    .await?;
+                println!("transport set to {transport}");
+                if transport == eidola_app_core::BackendTransport::Tor {
                     println!(
-                        "added trusted measurement: measurement={measurement}, \
-                         config_hash={config_hash}"
+                        "every request to Eidola, and the updater's, now goes over Tor; \
+                         `eidola backend list` shows Tor's status"
                     );
-                } else {
-                    println!(
-                        "measurement already trusted (measurement={measurement}, \
-                         config_hash={config_hash})"
-                    );
-                }
-            }
-            if clear_trusted_measurements {
-                core.clear_trusted_measurements().await?;
-                println!("trusted_measurements override removed (using the trust-root pin)");
-            }
-            if let Some(key) = untrust_key {
-                let removed = core.untrust_measurement(key.clone()).await?;
-                if removed {
-                    println!("removed trusted measurement ({key})");
-                } else {
-                    println!("measurement not found ({key})");
                 }
             }
             Ok(())
@@ -1536,6 +1515,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                             if b.has_api_key { "  (api key set)" } else { "" }
                         );
                     }
+                    if b.kind == eidola_app_core::BackendKind::Eidola {
+                        println!("    transport: {}", b.transport);
+                    }
                     if let Some(dir) = &b.models_dir {
                         println!("    models dir: {dir}");
                     }
@@ -1552,6 +1534,15 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     if let Some(pinned) = &b.model_overrides {
                         println!("    pinned models: {}", pinned.join(", "));
                     }
+                }
+                // Tor's status, from the process that holds the profile (and
+                // so the Tor client), whenever a backend uses it.
+                if backends
+                    .iter()
+                    .any(|b| b.transport == eidola_app_core::BackendTransport::Tor)
+                {
+                    let state = session.tor_status().await?;
+                    println!("tor: {}", tor_state_line(&state));
                 }
                 Ok(())
             }
@@ -1710,9 +1701,31 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             }
             eprintln!();
 
+            // The updater follows the Eidola backend's transport. With the
+            // profile here, its own fetcher does; a direct fetch from beside
+            // a running app is made only while Tor is off, because only the
+            // process holding the profile may run its Tor client.
             let fetcher = match fixtures_dir.as_deref() {
                 Some(dir) => eidola_app_core::updater::Fetcher::fixtures(dir),
-                None => eidola_app_core::updater::Fetcher::network()?,
+                None if session.is_embedded() => {
+                    session
+                        .local("`eidola update verify`")?
+                        .update_fetcher()
+                        .await?
+                }
+                None => {
+                    let on_tor = session
+                        .list_backends()
+                        .await?
+                        .iter()
+                        .any(|b| b.transport == eidola_app_core::BackendTransport::Tor);
+                    if on_tor {
+                        return Err(Failure::EmbeddedOnly {
+                            what: "`eidola update verify` while Tor is on",
+                        });
+                    }
+                    eidola_app_core::updater::Fetcher::network()?
+                }
             };
             let opts = eidola_app_core::updater::VerifyOptions { verbose };
             let summary = eidola_app_core::updater::check_for_update_with(
@@ -2410,6 +2423,139 @@ impl CreateConsent {
     fn creates(self) -> bool {
         matches!(self, Self::Nothing | Self::ShowThenCreate)
     }
+}
+
+/// One line of Tor's status, for `eidola backend list`.
+fn tor_state_line(state: &eidola_app_core::TorState) -> String {
+    use eidola_app_core::TorState as S;
+    match state {
+        S::Off => "off".into(),
+        S::NotStarted => "not started (it starts with the first request)".into(),
+        S::Bootstrapping { percent } => format!("starting ({percent}%)"),
+        S::Ready => "ready".into(),
+        S::Blocked {
+            reason,
+            percent,
+            message,
+        } => format!("blocked at {percent}% ({reason:?}): {message}"),
+        S::Failed { message } => format!("failed to start: {message}"),
+        S::UpdateRequired => {
+            "the Tor network no longer supports this version; update Eidola to use Tor".into()
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// `eidola configure`'s trust-bundle options.
+struct ConfigureTrust {
+    base_url: Option<String>,
+    hardware_root_ca: Option<String>,
+    hardware_intermediate_ca: Option<String>,
+    trust_measurement: Option<String>,
+    untrust_measurement: Option<String>,
+    clear_trusted_measurements: bool,
+    clear_base_url: bool,
+    clear_hardware_root_ca: bool,
+    clear_hardware_intermediate_ca: bool,
+}
+
+/// Write `eidola configure`'s trust-bundle options to the eidola row.
+async fn configure_trust(
+    core: &eidola_app_core::AppCore,
+    options: ConfigureTrust,
+) -> Result<(), Failure> {
+    let ConfigureTrust {
+        base_url,
+        hardware_root_ca,
+        hardware_intermediate_ca,
+        trust_measurement,
+        untrust_measurement,
+        clear_trusted_measurements,
+        clear_base_url,
+        clear_hardware_root_ca,
+        clear_hardware_intermediate_ca,
+    } = options;
+    // ── Resolve and validate every input before applying any of
+    // them. `configure` writes the trust bundle one column at a
+    // time, so a late parse failure used to leave the client
+    // half-redirected — base URL committed, measurement rejected,
+    // exit 1. Every input-shaped failure now happens here, before
+    // the first write. (`--base-url` is validated by its own setter,
+    // which is the first write, so an invalid URL still commits
+    // nothing.) What this does not cover is a *write* failing
+    // mid-sequence — a local DB error, not an input shape.
+    let root_ca_pem = read_ca_pem(hardware_root_ca.as_deref(), "hardware_root_ca")?;
+    let intermediate_ca_pem = read_ca_pem(
+        hardware_intermediate_ca.as_deref(),
+        "hardware_intermediate_ca",
+    )?;
+    let trust_entry = match trust_measurement.as_deref() {
+        Some(spec) => Some(config::parse_trust_measurement(spec)?),
+        None => None,
+    };
+    let untrust_key = match untrust_measurement.as_deref() {
+        Some(spec) => Some(config::parse_untrust_key(spec)?),
+        None => None,
+    };
+
+    if let Some(url) = base_url {
+        core.set_base_url(url.clone()).await?;
+        println!("base_url set to {url}");
+    }
+    if clear_base_url {
+        core.clear_base_url_override().await?;
+        println!("base_url override removed (using the trust-root pin)");
+    }
+    if clear_hardware_root_ca {
+        core.clear_hardware_root_ca().await?;
+        println!("hardware_root_ca override removed (production AMD chain)");
+    }
+    if clear_hardware_intermediate_ca {
+        core.clear_hardware_intermediate_ca().await?;
+        println!("hardware_intermediate_ca override removed (production AMD chain)");
+    }
+    if let Some(pem) = root_ca_pem {
+        core.set_hardware_root_ca(pem).await?;
+        println!(
+            "hardware_root_ca set from {}",
+            hardware_root_ca.unwrap_or_default()
+        );
+    }
+    if let Some(pem) = intermediate_ca_pem {
+        core.set_hardware_intermediate_ca(pem).await?;
+        println!(
+            "hardware_intermediate_ca set from {}",
+            hardware_intermediate_ca.unwrap_or_default()
+        );
+    }
+    if let (Some(m), Some(spec)) = (trust_entry, trust_measurement.as_deref()) {
+        let added = core.trust_measurement_spec(spec.to_string()).await?;
+        let (measurement, config_hash) = m.identity();
+        if added {
+            println!(
+                "added trusted measurement: measurement={measurement}, \
+                     config_hash={config_hash}"
+            );
+        } else {
+            println!(
+                "measurement already trusted (measurement={measurement}, \
+                     config_hash={config_hash})"
+            );
+        }
+    }
+    if clear_trusted_measurements {
+        core.clear_trusted_measurements().await?;
+        println!("trusted_measurements override removed (using the trust-root pin)");
+    }
+    if let Some(key) = untrust_key {
+        let removed = core.untrust_measurement(key.clone()).await?;
+        if removed {
+            println!("removed trusted measurement ({key})");
+        } else {
+            println!("measurement not found ({key})");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3365,6 +3511,132 @@ mod tests {
             format!("account_id = \"{id}\"\naccount_secret = \"{secret}\"\n"),
         )
         .expect("write config");
+    }
+
+    fn run_cli(session: &Session, args: &[&str]) -> Result<(), Failure> {
+        let cli = Cli::parse_from(args);
+        session.runtime().block_on(run(session, cli))
+    }
+
+    /// `configure --transport` beside a running app is the app's to apply:
+    /// it travels as `backend.set_transport` and nothing else.
+    #[test]
+    fn configure_transport_goes_to_the_running_app() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (server, seen) = scripted_app(dir.path(), |request| {
+            vec![Response::end(request.id, &eidola_app_core::ipc::Done {})]
+        });
+        let session = client_session(dir.path());
+        run_cli(&session, &["eidola", "configure", "--transport", "tor"]).expect("configured");
+        assert_eq!(verbs(&seen), vec!["hello", "backend.set_transport"]);
+        assert_eq!(
+            params_of(&seen, "backend.set_transport"),
+            serde_json::json!({ "id": "eidola", "transport": { "kind": "tor" } })
+        );
+        drop(session);
+        server.join().expect("the server ends with the connection");
+    }
+
+    /// The trust bundle still needs the profile in this process: beside a
+    /// running app a `configure` that touches it is refused by name before
+    /// anything is sent, the transport beside it included.
+    #[test]
+    fn configure_with_the_trust_bundle_beside_a_running_app_sends_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (server, seen) = scripted_app(dir.path(), |request| {
+            vec![Response::end(request.id, &eidola_app_core::ipc::Done {})]
+        });
+        let session = client_session(dir.path());
+        match run_cli(
+            &session,
+            &[
+                "eidola",
+                "configure",
+                "--transport",
+                "tor",
+                "--base-url",
+                "https://gateway.example",
+            ],
+        ) {
+            Err(Failure::EmbeddedOnly { what }) => {
+                assert!(what.contains("trust bundle"), "{what}")
+            }
+            other => panic!("refused by name: {:?}", other.map(|_| ())),
+        }
+        assert_eq!(verbs(&seen), vec!["hello"], "nothing was sent");
+        drop(session);
+        server.join().expect("the server ends with the connection");
+    }
+
+    /// `backend list` asks the app holding the profile what its Tor client is
+    /// doing, whenever a backend uses Tor, and only then.
+    #[test]
+    fn backend_list_shows_tors_status_when_a_backend_uses_it() {
+        for transport in [
+            eidola_app_core::BackendTransport::Direct,
+            eidola_app_core::BackendTransport::Tor,
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let row = eidola_app_core::BackendInfo {
+                id: "eidola".into(),
+                kind: eidola_app_core::BackendKind::Eidola,
+                display_name: "Eidola".into(),
+                enabled: true,
+                base_url: None,
+                has_api_key: false,
+                models_dir: None,
+                model_overrides: None,
+                engine_path: None,
+                auto_start: true,
+                transport: transport.clone(),
+                created_at: 0,
+            };
+            let (server, seen) =
+                scripted_app(dir.path(), move |request| match request.verb.as_str() {
+                    "backend.list" => vec![Response::end(
+                        request.id,
+                        &eidola_app_core::ipc::BackendListResult {
+                            backends: vec![row.clone()],
+                        },
+                    )],
+                    _ => vec![Response::end(
+                        request.id,
+                        &eidola_app_core::ipc::TorStatusResult {
+                            state: eidola_app_core::TorState::Ready,
+                        },
+                    )],
+                });
+            let session = client_session(dir.path());
+            run_cli(&session, &["eidola", "backend", "list"]).expect("listed");
+            let expected = match transport {
+                eidola_app_core::BackendTransport::Tor => {
+                    vec!["hello", "backend.list", "tor.status"]
+                }
+                _ => vec!["hello", "backend.list"],
+            };
+            assert_eq!(verbs(&seen), expected);
+            drop(session);
+            server.join().expect("the server ends with the connection");
+        }
+    }
+
+    #[test]
+    fn tors_status_reads_as_a_line() {
+        use eidola_app_core::{TorBlockReason, TorState};
+        assert_eq!(tor_state_line(&TorState::Ready), "ready");
+        assert_eq!(
+            tor_state_line(&TorState::Bootstrapping { percent: 40 }),
+            "starting (40%)"
+        );
+        assert!(
+            tor_state_line(&TorState::Blocked {
+                reason: TorBlockReason::Filtered,
+                percent: 10,
+                message: "filtered".into(),
+            })
+            .starts_with("blocked at 10%")
+        );
+        assert!(tor_state_line(&TorState::UpdateRequired).contains("update Eidola"));
     }
 
     fn checkout(session: &Session) -> Result<(), Failure> {
