@@ -141,6 +141,12 @@ Without recovery, a single dropped connection would wipe out the token's *entire
 
 *(What still cannot be recovered: if the gateway process itself crashes between recording a nullifier and settling the request, the provisional refund becomes final and you recover the rest of your token minus that one request's hold; see [Known gaps](gaps.md#expiring-tokens-and-mid-spend-crashes).)*
 
+### A request that never left
+
+**The problem.** Sometimes a request fails before it leaves your device at all: Tor cannot build a circuit, the connection cannot be opened, or the server fails attestation. Recovery would treat the spend as a request that never arrived and charge you the request fee, for a request that was never made.
+
+**How Eidola solves it.** Your app writes a request only once its connection is open and attested, so it knows for certain when a failure happened before any byte was sent. In that case it simply releases the hold: the token is spendable again with its whole balance, and nothing is asked of the gateway. No server saw the spend proof, so the token's next spend is, as far as any server can tell, its first. Every other failed request goes through recovery, because it may have arrived.
+
 ### When a key expires
 
 **The problem.** Nullifiers cannot be kept in the database forever, and purchased credits carry their own legal expiry (a billing period for subscriptions, one year for one-time purchases). If change from a spend were signed under *today's* newest key instead of the spent token's key, someone could keep value alive indefinitely by spending one tiny fraction of a cent every week.

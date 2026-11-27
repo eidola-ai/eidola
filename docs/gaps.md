@@ -46,17 +46,31 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 **Why it matters.** Even with strong encryption, network observers (ISPs, Wi-Fi operators, transit providers, or the hosting network) can infer a lot from packet sizes and timing — when you are active, roughly how long conversations run, and how much text you send.
 
-**Where things stand today.** Eidola's [traffic shaping](architecture.md#traffic-shaping) hides individual token sizes and inter-token rhythm on both network hops by sending fixed-size frames on a fixed clock tick and padding non-streaming responses to size buckets. On the client-to-gateway hop, Eidola's own clients also pad every chat request with trailing spaces to power-of-two size buckets (at least 4 KiB, capped at the gateway's request limit), hiding exact per-turn byte growth — including automatic continuations and tool loops — except when a conversation crosses into a larger bucket. However, connection patterns, total response duration, coarse bucket climbs on long conversations, and **unpadded requests on the gateway-to-engine hop** remain visible (and third-party clients calling the gateway's OpenAI-compatible endpoint directly are padded only if they pad themselves). Users who need stronger metadata protection today can route Eidola through Tor.
+**Where things stand today.** Eidola's [traffic shaping](architecture.md#traffic-shaping) hides individual token sizes and inter-token rhythm on both network hops by sending fixed-size frames on a fixed clock tick and padding non-streaming responses to size buckets. On the client-to-gateway hop, Eidola's own clients also pad every chat request with trailing spaces to power-of-two size buckets (at least 4 KiB, capped at the gateway's request limit), hiding exact per-turn byte growth — including automatic continuations and tool loops — except when a conversation crosses into a larger bucket. However, connection patterns, total response duration, coarse bucket climbs on long conversations, and **unpadded requests on the gateway-to-engine hop** remain visible (and third-party clients calling the gateway's OpenAI-compatible endpoint directly are padded only if they pad themselves). The desktop app's [Tor transport](#the-tor-transport) changes who can observe this, not what they see.
 
-**Direction.** Extending request-body padding to the gateway-to-engine hop (tracked in issue [#620](https://github.com/eidola-ai/eidola/issues/620)) is the most straightforward next step for closing the remaining request-size leak between enclaves. Over the longer term, we are considering transport options such as a Tor hidden service or independent oblivious HTTP (oHTTP) relays to obscure broader traffic patterns.
+**Direction.** Extending request-body padding to the gateway-to-engine hop (tracked in issue [#620](https://github.com/eidola-ai/eidola/issues/620)) is the most straightforward next step for closing the remaining request-size leak between enclaves. Over the longer term, we are considering transport options such as a Tor onion service or independent oblivious HTTP (oHTTP) relays to obscure broader traffic patterns.
 
 ### Network identity
 
 **Why it matters.** Your IP address is itself an identifier. Even if Eidola's servers never log IP addresses, a network observer watching traffic into our infrastructure could see the same IP address authenticate to the linked account surface (or visit Stripe checkout) and shortly afterward make anonymous inference requests — undermining application-layer unlinkability at the network layer.
 
-**Where things stand today.** Eidola never persists or logs client IP addresses in application code, but cannot hide your IP from the internet path between you and our servers. Users who want network-identity separation today should connect through Tor or a reputable, high-traffic VPN.
+**Where things stand today.** Eidola never persists or logs client IP addresses in application code, but cannot hide your IP from the internet path between you and our servers on its own. The desktop app can reach Eidola over [Tor](#the-tor-transport), which hides your address from Eidola on every request, your account's included; a reputable, high-traffic VPN separates it too.
 
 **Direction.** We are interested in partnering with independent organizations to operate network-terminating relays — such as oHTTP or MASQUE — so that no single party, Eidola included, sees both your network identity and your requests.
+
+### The Tor transport
+
+**Why it matters.** With Tor turned on for the Eidola service, the desktop app sends every request to Eidola over Tor, on circuits that follow what is already linked: one conversation's requests may share a circuit while they share a prefix-cache key, and everything else — every account request, issuance and recovery included — gets a circuit of its own ([Architecture](architecture.md#reaching-eidola-over-tor)). Tor hides where you are, but not everything about what you do.
+
+**Where things stand today.** Several things remain visible:
+
+- **Timing and sizes.** When requests happen, their size buckets, and how long answers run are visible at the Tor exit and at the gateway, just as they are directly. Anyone who can watch both your traffic into Tor and requests arriving at Eidola can correlate them.
+- **A small crowd.** Your anonymity is that of the Tor users of Eidola active at the same time, which may be few.
+- **Just-in-time conversion.** A token converted immediately before the request it pays for is paired with that request by timing, whatever the transport ([Just-in-time issuance timing](#just-in-time-issuance-timing)).
+- **Your own network** can see that you use Tor, and the app offers no bridges for networks that block it.
+- **Desktop only.** The mobile app's network belongs to its native shell, and it does not offer Tor.
+
+**Direction.** An onion service for the gateway would keep requests inside Tor end to end. Support for a VPN provider's SOCKS proxies is planned, as an alternative for people who already pay for one.
 
 ## Anonymous credits
 

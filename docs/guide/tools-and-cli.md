@@ -101,6 +101,8 @@ eidola wallet credentials recover     # Recover any stranded refunds
 eidola backend list
 eidola backend disable eidola         # Switch to local-only, no-account mode
 eidola backend enable eidola
+eidola configure --transport tor      # Reach Eidola over Tor (desktop only)
+eidola configure --transport direct   # Connect directly again
 ```
 
 **Check for verified updates:**
