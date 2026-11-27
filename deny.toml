@@ -239,6 +239,15 @@ allow-workspace = false
 # List of crates to deny
 deny = [
     { crate = "ring", reason = "RustCrypto is the crypto backend; ring refuses the Nix checks' `-C target-cpu=generic` on aarch64-darwin" },
+    # TLS is rustls on RustCrypto everywhere. Arti's `native-tls` feature is
+    # also what would switch eidola-tor's runtime off rustls (its `rustls`
+    # feature is non-additive), so banning the crate keeps that structural.
+    { crate = "native-tls", reason = "TLS is rustls on RustCrypto; in Arti, native-tls would also replace the rustls runtime eidola-tor builds on" },
+    { crate = "openssl-sys", reason = "TLS and crypto are pure-Rust RustCrypto; OpenSSL is C and a system dependency" },
+    # Arti's default directory store is SQLite through rusqlite; eidola-tor
+    # keeps the directory in Turso instead, with Arti's `sqlite` feature off.
+    { crate = "libsqlite3-sys", reason = "the local databases are Turso (pure Rust); SQLite is C, reached through Arti's default `sqlite` store" },
+    { crate = "rusqlite", reason = "the local databases are Turso; eidola-tor implements Arti's directory store on it so Arti's `sqlite` feature stays off" },
     #"ansi_term@0.11.0",
     #{ crate = "ansi_term@0.11.0", reason = "you can specify a reason it is banned" },
     # Wrapper crates can optionally be specified to allow the crate when it
@@ -301,7 +310,7 @@ allow-git = []
 
 [sources.allow-org]
 # github.com organizations to allow git sources for:
-#   - eidola-ai: our own pinned forks (gpui-component, gpui-pre, pulldown-cmark, turso)
+#   - eidola-ai: our own pinned forks (gpui-component, gpui-pre, pulldown-cmark, turso, arti)
 github = ["eidola-ai"]
 # gitlab.com organizations to allow git sources for
 gitlab = []
