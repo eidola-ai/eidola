@@ -36,6 +36,8 @@ struct Cli {
 enum TransportArg {
     Direct,
     Tor,
+    /// The SOCKS5 proxy pool (`eidola transport socks`)
+    Socks5h,
 }
 
 impl TransportArg {
@@ -43,6 +45,7 @@ impl TransportArg {
         match self {
             TransportArg::Direct => eidola_app_core::BackendTransport::Direct,
             TransportArg::Tor => eidola_app_core::BackendTransport::Tor,
+            TransportArg::Socks5h => eidola_app_core::BackendTransport::Socks5h,
         }
     }
 }
@@ -54,6 +57,8 @@ enum TransportSettingArg {
     Default,
     Direct,
     Tor,
+    /// The SOCKS5 proxy pool (`eidola transport socks`)
+    Socks5h,
 }
 
 impl TransportSettingArg {
@@ -63,8 +68,67 @@ impl TransportSettingArg {
             TransportSettingArg::Default => TransportSetting::Default,
             TransportSettingArg::Direct => TransportSetting::DIRECT,
             TransportSettingArg::Tor => TransportSetting::TOR,
+            TransportSettingArg::Socks5h => TransportSetting::SOCKS5H,
         }
     }
+}
+
+/// `eidola transport socks preset`: the provider whose list fills the pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SocksPresetArg {
+    /// Mullvad's servers' SOCKS5 proxies (reachable inside a Mullvad tunnel)
+    Mullvad,
+    /// No provider's list: remove the proxies one put in the pool
+    None,
+}
+
+#[derive(Subcommand)]
+enum TransportCommand {
+    /// The SOCKS5 proxy pool the `socks5h` transport draws from: each
+    /// isolation group goes through one proxy of it, and names are resolved
+    /// by the proxy
+    Socks {
+        #[command(subcommand)]
+        command: SocksCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SocksCommand {
+    /// List the pool's proxies and the provider list that fills it
+    List,
+    /// Add a proxy (host:port), or replace the credentials of the one at
+    /// that address. Without credentials, each isolation group offers fresh
+    /// random ones beside no authentication (a Tor daemon's SOCKS port
+    /// isolates circuits by them; a VPN's proxy ignores them)
+    Add {
+        /// host:port, or [v6]:port
+        endpoint: String,
+        /// Username (RFC 1929), with --password
+        #[arg(long, requires = "password")]
+        username: Option<String>,
+        /// Password (RFC 1929), with --username
+        #[arg(long, requires = "username")]
+        password: Option<String>,
+    },
+    /// Remove a proxy (host:port)
+    Remove {
+        /// host:port, or [v6]:port
+        endpoint: String,
+    },
+    /// Fill the pool from a provider's server list, fetched now and again
+    /// at most daily while something uses the pool (`none` stops, removing
+    /// the proxies the list put there). IVPN publishes no list of its
+    /// proxies: add its servers' (`socks5.<server>.wg.ivpn.net:1080`) by hand
+    Preset {
+        #[arg(value_enum)]
+        provider: SocksPresetArg,
+        /// Only these countries' servers (two-letter codes, comma-separated)
+        #[arg(long = "country", value_delimiter = ',')]
+        countries: Vec<String>,
+    },
+    /// Fetch the provider's list again now
+    Refresh,
 }
 
 #[derive(Subcommand)]
@@ -105,8 +169,9 @@ enum Command {
         clear_hardware_intermediate_ca: bool,
         /// The default transport: what the Eidola backend (unless
         /// `eidola backend transport eidola` gives it its own), every backend
-        /// set to `default`, and the updater are carried over: `direct`, or
-        /// `tor` (with no fallback)
+        /// set to `default`, and the updater are carried over: `direct`,
+        /// `tor`, or `socks5h` (the pool of `eidola transport socks`), the
+        /// last two with no fallback
         #[arg(long, value_enum)]
         transport: Option<TransportArg>,
     },
@@ -156,6 +221,11 @@ enum Command {
     Backend {
         #[command(subcommand)]
         command: BackendCommand,
+    },
+    /// Configure the transports requests are carried over
+    Transport {
+        #[command(subcommand)]
+        command: TransportCommand,
     },
     /// Check for and verify newer releases
     Update {
@@ -1577,6 +1647,14 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     let state = session.tor_status().await?;
                     println!("tor: {}", tor_state_line(&state));
                 }
+                if profile == eidola_app_core::BackendTransport::Socks5h
+                    || backends
+                        .iter()
+                        .any(|b| b.resolved_transport == eidola_app_core::BackendTransport::Socks5h)
+                {
+                    let pool = session.socks_pool().await?;
+                    println!("socks5h: {}", socks_pool_line(&pool));
+                }
                 Ok(())
             }
             BackendCommand::Add { kind } => {
@@ -1753,7 +1831,8 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             // The updater follows the profile's transport. With the profile
             // here, its own fetcher does; a direct fetch from beside a running
             // app is made only while the profile is direct, because only the
-            // process holding the profile may run its Tor client.
+            // process holding the profile may run its Tor client or draw on
+            // its SOCKS pool.
             let fetcher = match fixtures_dir.as_deref() {
                 Some(dir) => eidola_app_core::updater::Fetcher::fixtures(dir),
                 None if session.is_embedded() => {
@@ -1763,11 +1842,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         .await?
                 }
                 None => {
-                    let on_tor = session.transport_default().await?
-                        == eidola_app_core::BackendTransport::Tor;
-                    if on_tor {
+                    if !session.transport_default().await?.is_direct() {
                         return Err(Failure::EmbeddedOnly {
-                            what: "`eidola update verify` while Tor is on",
+                            what: "`eidola update verify` while the default transport is not direct",
                         });
                     }
                     eidola_app_core::updater::Fetcher::network()?
@@ -1792,6 +1869,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         }
         // Handled in `main` before the core is built — `service stop` has to
         // work while the running service holds the database lock.
+        Some(Command::Transport {
+            command: TransportCommand::Socks { command },
+        }) => socks_command(session, command).await,
         Some(Command::Service { .. }) => Ok(()),
     }
 }
@@ -1929,6 +2009,21 @@ fn format_expiry(expires_at_ms: i64) -> String {
         "expires tomorrow".to_string()
     } else {
         format!("expires in {days}d")
+    }
+}
+
+/// How long ago `at_ms` (epoch milliseconds) was, roughly.
+fn fetched_ago(at_ms: i64) -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let minutes = (now_ms - at_ms).max(0) / 60_000;
+    match minutes {
+        0 => "just now".to_string(),
+        m if m < 60 => format!("{m} min ago"),
+        m if m < 48 * 60 => format!("{} h ago", m / 60),
+        m => format!("{} days ago", m / (24 * 60)),
     }
 }
 
@@ -2479,6 +2574,110 @@ fn transport_line(b: &eidola_app_core::BackendInfo) -> String {
             format!("default ({})", b.resolved_transport)
         }
         setting => setting.to_string(),
+    }
+}
+
+/// The SOCKS pool in one line, for `eidola backend list`.
+fn socks_pool_line(pool: &eidola_app_core::SocksPoolInfo) -> String {
+    let count = match pool.proxies.len() {
+        0 => "no proxies: every request over it fails (see `eidola transport socks`)".to_string(),
+        1 => "1 proxy".to_string(),
+        n => format!("{n} proxies"),
+    };
+    match &pool.preset {
+        Some(preset) => format!("{count}, from {}", preset_line(preset)),
+        None => count,
+    }
+}
+
+/// A provider list as `mullvad (se, nl)`.
+fn preset_line(preset: &eidola_app_core::SocksPreset) -> String {
+    if preset.countries.is_empty() {
+        format!("{}'s list", preset.provider)
+    } else {
+        format!(
+            "{}'s list ({})",
+            preset.provider,
+            preset.countries.join(", ")
+        )
+    }
+}
+
+/// `eidola transport socks …`.
+async fn socks_command(session: &Session, command: SocksCommand) -> Result<(), Failure> {
+    let endpoint = |s: &str| eidola_app_core::SocksEndpoint::parse(s);
+    match command {
+        SocksCommand::List => {
+            let pool = session.socks_pool().await?;
+            if pool.proxies.is_empty() {
+                println!("The SOCKS pool has no proxies.");
+            }
+            for proxy in &pool.proxies {
+                let auth = match &proxy.username {
+                    Some(user) => format!("credentials of its own ({user})"),
+                    None => "fresh credentials per isolation group, or none".to_string(),
+                };
+                let from = match proxy.provider {
+                    Some(provider) => format!(", from {provider}'s list"),
+                    None => String::new(),
+                };
+                println!("  {}  {auth}{from}", proxy.endpoint);
+            }
+            if let Some(preset) = &pool.preset {
+                let when = pool
+                    .refreshed_at
+                    .map(|ms| format!(", fetched {}", fetched_ago(ms)))
+                    .unwrap_or_default();
+                println!("filled from {}{when}", preset_line(preset));
+            }
+            Ok(())
+        }
+        SocksCommand::Add {
+            endpoint: spec,
+            username,
+            password,
+        } => {
+            let endpoint = endpoint(&spec)?;
+            let credentials = match (username, password) {
+                (Some(username), Some(password)) => {
+                    Some(eidola_app_core::SocksCredentials { username, password })
+                }
+                _ => None,
+            };
+            session
+                .add_socks_proxy(endpoint.clone(), credentials)
+                .await?;
+            println!("added {endpoint} to the SOCKS pool");
+            Ok(())
+        }
+        SocksCommand::Remove { endpoint: spec } => {
+            let endpoint = endpoint(&spec)?;
+            session.remove_socks_proxy(endpoint.clone()).await?;
+            println!("removed {endpoint} from the SOCKS pool");
+            Ok(())
+        }
+        SocksCommand::Preset {
+            provider,
+            countries,
+        } => {
+            let preset = match provider {
+                SocksPresetArg::Mullvad => Some(eidola_app_core::SocksPreset {
+                    provider: eidola_app_core::SocksProvider::Mullvad,
+                    countries,
+                }),
+                SocksPresetArg::None => None,
+            };
+            session.set_socks_preset(preset).await?;
+            let pool = session.socks_pool().await?;
+            println!("SOCKS pool: {}", socks_pool_line(&pool));
+            Ok(())
+        }
+        SocksCommand::Refresh => {
+            session.refresh_socks_preset().await?;
+            let pool = session.socks_pool().await?;
+            println!("SOCKS pool: {}", socks_pool_line(&pool));
+            Ok(())
+        }
     }
 }
 

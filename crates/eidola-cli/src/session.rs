@@ -691,6 +691,84 @@ impl Session {
         }
     }
 
+    /// The SOCKS pool.
+    pub async fn socks_pool(&self) -> Result<eidola_app_core::SocksPoolInfo, Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.socks_pool().await?),
+            Mode::Client { client, .. } => Ok(client.lock().await.call(&Call::SocksPool).await?),
+        }
+    }
+
+    /// Add a proxy to the SOCKS pool, which the app applies in client mode.
+    pub async fn add_socks_proxy(
+        &self,
+        endpoint: eidola_app_core::SocksEndpoint,
+        credentials: Option<eidola_app_core::SocksCredentials>,
+    ) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.add_socks_proxy(endpoint, credentials).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::SocksAdd {
+                        endpoint,
+                        credentials,
+                    })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove a proxy from the SOCKS pool.
+    pub async fn remove_socks_proxy(
+        &self,
+        endpoint: eidola_app_core::SocksEndpoint,
+    ) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.remove_socks_proxy(endpoint).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::SocksRemove { endpoint })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Fill the SOCKS pool from a provider's list, or stop; in client mode
+    /// the app fetches it.
+    pub async fn set_socks_preset(
+        &self,
+        preset: Option<eidola_app_core::SocksPreset>,
+    ) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.set_socks_preset(preset).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::SocksSetPreset { preset })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Fetch the SOCKS pool's provider list again.
+    pub async fn refresh_socks_preset(&self) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.refresh_socks_preset().await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client.lock().await.call(&Call::SocksRefresh).await?;
+                Ok(())
+            }
+        }
+    }
+
     /// Whether this process holds the profile itself.
     pub fn is_embedded(&self) -> bool {
         matches!(self.mode, Mode::Embedded(_))
