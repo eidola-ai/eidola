@@ -781,6 +781,16 @@ async fn answer(
                 .map_err(failed)?;
             ok(super::Done {})
         }
+        Call::TransportDefault => {
+            let transport = core.transport_default().await.map_err(failed)?;
+            ok(super::TransportDefaultParams { transport })
+        }
+        Call::TransportSetDefault { transport } => {
+            core.set_transport_default(transport)
+                .await
+                .map_err(failed)?;
+            ok(super::Done {})
+        }
         Call::TorStatus => {
             let state = core.tor_status().await.map_err(failed)?;
             ok(super::TorStatusResult { state })

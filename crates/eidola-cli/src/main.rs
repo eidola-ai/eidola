@@ -909,7 +909,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 session
                     .set_backend_transport(
                         eidola_app_core::EIDOLA_BACKEND_ID.into(),
-                        transport.clone(),
+                        eidola_app_core::TransportSetting::Fixed(transport.clone()),
                     )
                     .await?;
                 println!("transport set to {transport}");
@@ -1539,7 +1539,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 // so the Tor client), whenever a backend uses it.
                 if backends
                     .iter()
-                    .any(|b| b.transport == eidola_app_core::BackendTransport::Tor)
+                    .any(|b| b.resolved_transport == eidola_app_core::BackendTransport::Tor)
                 {
                     let state = session.tor_status().await?;
                     println!("tor: {}", tor_state_line(&state));
@@ -1714,11 +1714,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         .await?
                 }
                 None => {
-                    let on_tor = session
-                        .list_backends()
-                        .await?
-                        .iter()
-                        .any(|b| b.transport == eidola_app_core::BackendTransport::Tor);
+                    let on_tor =
+                        session.list_backends().await?.iter().any(|b| {
+                            b.resolved_transport == eidola_app_core::BackendTransport::Tor
+                        });
                     if on_tor {
                         return Err(Failure::EmbeddedOnly {
                             what: "`eidola update verify` while Tor is on",
@@ -3531,7 +3530,10 @@ mod tests {
         assert_eq!(verbs(&seen), vec!["hello", "backend.set_transport"]);
         assert_eq!(
             params_of(&seen, "backend.set_transport"),
-            serde_json::json!({ "id": "eidola", "transport": { "kind": "tor" } })
+            serde_json::json!({
+                "id": "eidola",
+                "transport": { "setting": "fixed", "transport": { "kind": "tor" } }
+            })
         );
         drop(session);
         server.join().expect("the server ends with the connection");
@@ -3588,7 +3590,8 @@ mod tests {
                 model_overrides: None,
                 engine_path: None,
                 auto_start: true,
-                transport: transport.clone(),
+                transport: eidola_app_core::TransportSetting::Fixed(transport.clone()),
+                resolved_transport: transport.clone(),
                 created_at: 0,
             };
             let (server, seen) =

@@ -194,17 +194,40 @@ CREATE TABLE backend (
     trusted_measurements     TEXT,             -- eidola: JSON array of measurement overrides
     hardware_root_ca         TEXT,             -- eidola: PEM ARK override
     hardware_intermediate_ca TEXT,             -- eidola: PEM ASK override
-    -- eidola: what every request to the backend is carried over. `direct`
-    -- is a connection from this machine; `tor` is Tor, every request on a
-    -- circuit of its own isolation group, with no fallback. Every other
-    -- kind is `direct`.
+    -- What every request to the backend is carried over. `default`
+    -- follows the profile's transport (`network_settings.transport`);
+    -- `direct` is a connection from this machine; `tor` is Tor, with no
+    -- fallback. The eidola row starts at `default` and an openai row at
+    -- `direct`; local engines (`local`, `llamacpp`) run on this machine
+    -- and are always `direct`.
     transport       TEXT NOT NULL DEFAULT 'direct' CHECK (transport IN (
-                        'direct', 'tor'
+                        'default', 'direct', 'tor'
                     )),
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL,
     removed_at      INTEGER,
-    CHECK (kind = 'eidola' OR transport = 'direct')
+    CHECK (kind IN ('eidola', 'openai') OR transport = 'direct')
+);
+
+-- ============================================================
+-- Network settings: the profile's transport, the singleton row
+-- every backend whose own `transport` is `default` follows, and
+-- the updater with them.
+--
+-- It lives here rather than in config.toml for the proxy
+-- settings' reason: it is configuration about how destinations
+-- are reached, and changing it forgets the prefix-cache keys of
+-- the trust domain it leaves in the same transaction.
+--
+-- No row reads as `direct`. `tor` is written only by a core that
+-- can carry it (never the mobile app's).
+-- ============================================================
+CREATE TABLE network_settings (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),  -- singleton
+    transport   TEXT NOT NULL DEFAULT 'direct' CHECK (transport IN (
+                    'direct', 'tor'
+                )),
+    updated_at  INTEGER NOT NULL
 );
 
 -- The eidola and local backends are singletons; externally

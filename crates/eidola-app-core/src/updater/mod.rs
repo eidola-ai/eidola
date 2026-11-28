@@ -94,12 +94,11 @@ pub enum Fetcher {
 impl Fetcher {
     /// Construct a network fetcher outside any core: a direct connection
     /// from this machine (rustls + native roots). It reads no profile, so it
-    /// does not follow the `eidola` backend's transport; a core's own
-    /// fetcher does ([`crate::AppCore::update_fetcher`]).
+    /// does not follow the profile's transport; a core's own fetcher does ([`crate::AppCore::update_fetcher`]).
     pub fn network() -> Result<Self, AppError> {
         Ok(Fetcher::Network(build_http_client(
             &crate::transport::Transport::default(),
-            crate::transport::EidolaVia::Native,
+            crate::transport::Via::Native,
         )?))
     }
 
@@ -1470,7 +1469,7 @@ async fn fetch_url_network_with(
 
 pub(crate) fn build_http_client(
     transport: &crate::transport::Transport,
-    via: crate::transport::EidolaVia,
+    via: crate::transport::Via,
 ) -> Result<crate::transport::Client, AppError> {
     crate::transport::update_client(transport, via)
 }
@@ -1567,7 +1566,7 @@ mod tests {
 
             let client = build_http_client(
                 &crate::transport::Transport::default(),
-                crate::transport::EidolaVia::Native,
+                crate::transport::Via::Native,
             )
             .unwrap();
             let err = fetch_url_network(&client, &format!("{}/big", server.uri()), "a payload", 64)
@@ -1592,7 +1591,7 @@ mod tests {
 
             let client = build_http_client(
                 &crate::transport::Transport::default(),
-                crate::transport::EidolaVia::Native,
+                crate::transport::Via::Native,
             )
             .unwrap();
             let err =
@@ -1778,7 +1777,7 @@ mod tests {
         fn client_for_test() -> crate::transport::Client {
             build_http_client(
                 &crate::transport::Transport::default(),
-                crate::transport::EidolaVia::Native,
+                crate::transport::Via::Native,
             )
             .unwrap()
         }

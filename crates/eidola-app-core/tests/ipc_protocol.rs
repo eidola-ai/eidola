@@ -288,7 +288,12 @@ fn an_unknown_verb_costs_one_request_and_not_the_connection() {
             let mut client = Client::connect(&core);
             client.hello().await;
             client
-                .send_raw(br#"{"v":1,"id":8,"verb":"db.query","params":{"sql":"select 1"}}"#)
+                .send_raw(
+                    format!(
+                        r#"{{"v":{PROTOCOL_VERSION},"id":8,"verb":"db.query","params":{{"sql":"select 1"}}}}"#
+                    )
+                    .as_bytes(),
+                )
                 .await;
             client.send_raw(b"\n").await;
             let frame = client.expect_frame().await;
@@ -321,7 +326,10 @@ fn parameters_of_the_wrong_shape_cost_one_request() {
             client.hello().await;
             client
                 .send_raw(
-                    b"{\"v\":1,\"id\":9,\"verb\":\"chat.stream\",\"params\":{\"prompt\":[]}}\n",
+                    format!(
+                        "{{\"v\":{PROTOCOL_VERSION},\"id\":9,\"verb\":\"chat.stream\",\"params\":{{\"prompt\":[]}}}}\n"
+                    )
+                    .as_bytes(),
                 )
                 .await;
             let frame = client.expect_frame().await;
@@ -743,7 +751,10 @@ fn the_reserved_request_id_is_refused_before_anything_is_dispatched() {
             // it would put a legitimate answer and an uncorrelated refusal on
             // the same id, and nothing downstream could tell them apart.
             client
-                .send_raw(br#"{"v":1,"id":0,"verb":"hello","params":{}}"#)
+                .send_raw(
+                    format!(r#"{{"v":{PROTOCOL_VERSION},"id":0,"verb":"hello","params":{{}}}}"#)
+                        .as_bytes(),
+                )
                 .await;
             client.send_raw(b"\n").await;
             let frame = client.expect_frame().await;
@@ -1550,8 +1561,10 @@ fn no_refusal_ever_wears_an_id_a_live_request_holds() {
                     r#"{{"v":{},"id":5,"verb":"hello","params":{{}}}}"#,
                     PROTOCOL_VERSION + 1
                 ),
-                r#"{"v":1,"id":5,"verb":"chat.stream","params":{"prompt":5}}"#.to_string(),
-                r#"{"v":1,"id":5,"verb":"db.query","params":{}}"#.to_string(),
+                format!(
+                    r#"{{"v":{PROTOCOL_VERSION},"id":5,"verb":"chat.stream","params":{{"prompt":5}}}}"#
+                ),
+                format!(r#"{{"v":{PROTOCOL_VERSION},"id":5,"verb":"db.query","params":{{}}}}"#),
             ];
             for frame in &offending {
                 client.send_raw(format!("{frame}\n").as_bytes()).await;

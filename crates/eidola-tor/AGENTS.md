@@ -1,6 +1,6 @@
 # eidola-tor — Agent Development Guide
 
-Tor as a transport for Eidola's client→gateway requests. TLS and per-handshake enclave attestation stay in Eidola's own code (`tinfoil_verifier::pipe`), over whatever byte stream a `Dialer` opens; this crate supplies the Tor `Dialer`, built on an Arti client whose directory cache is kept in Turso. App-core uses it as the transport of an Eidola backend whose transport is `tor`, constructing one `Tor` per core at that backend's first request and a dialer per client (`crates/eidola-app-core/AGENTS.md` → Tor transport). Native only (macOS and Linux): on wasm32 it compiles to an empty crate. License: MIT OR Apache-2.0 (the repository default). Workspace context: root `AGENTS.md`.
+Tor as a transport for Eidola's client→gateway requests. TLS and per-handshake enclave attestation stay in Eidola's own code (`tinfoil_verifier::pipe`), over whatever byte stream a `Dialer` opens; this crate supplies the Tor `Dialer`, built on an Arti client whose directory cache is kept in Turso. App-core uses it for every backend (and the updater) whose transport resolves to `tor`, constructing one `Tor` per core at the first request that needs it, a dialer per client of the Eidola backend and one per external backend (`crates/eidola-app-core/AGENTS.md` → Tor transport). Native only (macOS and Linux): on wasm32 it compiles to an empty crate. License: MIT OR Apache-2.0 (the repository default). Workspace context: root `AGENTS.md`.
 
 ## API
 

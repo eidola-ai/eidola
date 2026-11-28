@@ -466,7 +466,7 @@ async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
         extra_tls_roots: Vec::new(),
     };
     let pins = &pins;
-    let build = |transport: Transport, via: EidolaVia| async move {
+    let build = |transport: Transport, via: Via| async move {
         attesting_client(
             &transport,
             via,
@@ -482,7 +482,7 @@ async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
         (Transport::default(), Route::Direct),
         (Transport::new(Some(host())), Route::Host),
     ] {
-        let (client, built) = build(transport, EidolaVia::Native)
+        let (client, built) = build(transport, Via::Native)
             .await
             .expect("an attested client");
         assert_eq!(built, route);
@@ -491,7 +491,7 @@ async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
             "a dialed client that keeps its own connections"
         );
     }
-    let (client, built) = build(Transport::default(), EidolaVia::Tor(Arc::new(TcpDialer)))
+    let (client, built) = build(Transport::default(), Via::Tor(Arc::new(TcpDialer)))
         .await
         .expect("a Tor client");
     assert_eq!(built, Route::Tor);
@@ -510,11 +510,7 @@ async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
     }
     assert!(
         matches!(
-            build(
-                Transport::new(Some(host())),
-                EidolaVia::Tor(Arc::new(TcpDialer))
-            )
-            .await,
+            build(Transport::new(Some(host())), Via::Tor(Arc::new(TcpDialer))).await,
             Err(AppError::TransportUnsupported { .. })
         ),
         "a host's core never carries Tor"
@@ -575,11 +571,7 @@ async fn a_relayed_client_sends_nothing_but_https() {
     let transport = Transport::default();
     transport.test_trust_tls_root(front.tls_ca_der.clone());
     let dials = Arc::new(Mutex::new(Vec::new()));
-    let client = update_client(
-        &transport,
-        EidolaVia::Tor(Arc::new(Recording(dials.clone()))),
-    )
-    .unwrap();
+    let client = update_client(&transport, Via::Tor(Arc::new(Recording(dials.clone())))).unwrap();
 
     let err = client
         .get(plain.clone())
@@ -587,7 +579,13 @@ async fn a_relayed_client_sends_nothing_but_https() {
         .await
         .err()
         .expect("a plain URL over Tor is refused");
-    assert_eq!(err.target_refusal(), Some(TargetRefusal::NotHttps));
+    assert_eq!(
+        err.target_refusal(),
+        Some((
+            crate::backends::BackendTransport::Tor,
+            crate::backends::TransportTargetRefusal::NotHttps
+        ))
+    );
     assert!(err.never_left());
     assert!(dials.lock().unwrap().is_empty(), "nothing dialed for it");
 
@@ -600,7 +598,13 @@ async fn a_relayed_client_sends_nothing_but_https() {
         .await
         .err()
         .expect("a redirect to a plain URL over Tor is refused");
-    assert_eq!(err.target_refusal(), Some(TargetRefusal::NotHttps));
+    assert_eq!(
+        err.target_refusal(),
+        Some((
+            crate::backends::BackendTransport::Tor,
+            crate::backends::TransportTargetRefusal::NotHttps
+        ))
+    );
     assert!(!err.never_left(), "its first hop was sent");
     assert_eq!(
         *dials.lock().unwrap(),

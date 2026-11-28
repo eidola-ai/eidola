@@ -1007,7 +1007,8 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
-            transport: eidola_app_core::BackendTransport::Direct,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
         BackendInfo {
@@ -1021,7 +1022,8 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
-            transport: eidola_app_core::BackendTransport::Direct,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
         BackendInfo {
@@ -1035,7 +1037,8 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: false,
-            transport: eidola_app_core::BackendTransport::Direct,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 1,
         },
     ]
@@ -1210,7 +1213,8 @@ fn register_settings(s: &mut Snapshots) {
                         model_overrides: None,
                         engine_path: None,
                         auto_start: true,
-                        transport: eidola_app_core::BackendTransport::Direct,
+                        transport: eidola_app_core::TransportSetting::DIRECT,
+                        resolved_transport: eidola_app_core::BackendTransport::Direct,
                         created_at: 0,
                     },
                     BackendInfo {
@@ -1224,7 +1228,8 @@ fn register_settings(s: &mut Snapshots) {
                         model_overrides: None,
                         engine_path: None,
                         auto_start: true,
-                        transport: eidola_app_core::BackendTransport::Direct,
+                        transport: eidola_app_core::TransportSetting::DIRECT,
+                        resolved_transport: eidola_app_core::BackendTransport::Direct,
                         created_at: 0,
                     },
                 ];
@@ -1430,7 +1435,8 @@ fn register_settings(s: &mut Snapshots) {
                     model_overrides: None,
                     engine_path: None,
                     auto_start: true,
-                    transport: eidola_app_core::BackendTransport::Direct,
+                    transport: eidola_app_core::TransportSetting::DIRECT,
+                    resolved_transport: eidola_app_core::BackendTransport::Direct,
                     created_at: 0,
                 },
                 BackendInfo {
@@ -1444,7 +1450,8 @@ fn register_settings(s: &mut Snapshots) {
                     model_overrides: None,
                     engine_path: None,
                     auto_start: true,
-                    transport: eidola_app_core::BackendTransport::Direct,
+                    transport: eidola_app_core::TransportSetting::DIRECT,
+                    resolved_transport: eidola_app_core::BackendTransport::Direct,
                     created_at: 0,
                 },
             ];

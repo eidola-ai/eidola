@@ -5555,6 +5555,77 @@ fn blocking_setup_failure_leaves_the_saved_post() {
     });
 }
 
+/// **A turn to an external backend its transport cannot reach is refused
+/// before anything leaves**: a backend that follows the profile's transport
+/// from a plain URL (accepted while the profile was direct) is refused with
+/// the typed reason once the profile is on Tor — at client choice in
+/// `prepare_turn`, both doors — with the post saved, nothing sent, no Tor
+/// client made, and only the post's emissions.
+#[test]
+fn a_turn_its_transport_cannot_carry_to_an_external_backend_is_refused_unsent() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        external_backend(&core, &mock.base_url);
+        core.runtime()
+            .block_on(
+                core.set_backend_transport(
+                    "ext".into(),
+                    eidola_app_core::TransportSetting::Default,
+                ),
+            )
+            .expect("follows a direct profile");
+        core.runtime()
+            .block_on(core.set_transport_default(eidola_app_core::BackendTransport::Tor))
+            .expect("the profile over Tor");
+        let refused = |e: AppError| {
+            assert!(
+                matches!(
+                    e,
+                    AppError::TransportTargetRefused {
+                        transport: eidola_app_core::BackendTransport::Tor,
+                        refusal: eidola_app_core::TransportTargetRefusal::NotHttps,
+                    }
+                ),
+                "{e:?}"
+            )
+        };
+
+        let mut rx = core.subscribe_changes();
+        refused(
+            core.runtime()
+                .block_on(core.chat("How do tides work?".into(), "qwen3-8b@ext".into(), None))
+                .expect_err("a plain URL is not carried over Tor"),
+        );
+        let space = only_space(&core);
+        let changes = drain(&mut rx);
+        assert!(changes.contains(&Change::Space(space.clone())));
+        assert!(changes.contains(&Change::SpaceIndex));
+        assert!(
+            !changes.contains(&Change::Record) && !changes.contains(&Change::Wallet),
+            "no request row, no spend: {changes:?}"
+        );
+
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        refused(
+            core.runtime()
+                .block_on(core.chat_stream(
+                    "And why two a day?".into(),
+                    "qwen3-8b@ext".into(),
+                    Some(space.clone()),
+                    tx,
+                ))
+                .expect_err("the streaming door refuses alike"),
+        );
+        let messages = core
+            .runtime()
+            .block_on(core.get_space_messages(space))
+            .expect("messages");
+        assert_eq!(messages.len(), 2, "both posts saved, no answer");
+        assert_eq!(mock.chat_hits(), 0, "nothing was sent");
+        assert_eq!(core.test_tor_constructions(), 0, "no Tor client was made");
+    });
+}
+
 // ===========================================================================
 // A stale selection: the catalog stopped listing a model something still
 // names. Removing a row does not un-pick the participant that chose it, so the

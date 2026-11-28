@@ -5012,6 +5012,40 @@ pub fn core_behind_shim(
     (mock, shim, core, dir)
 }
 
+/// A TLS front for `mock` serving the names `names` (beside `localhost`), its
+/// certificate issued by the same test root [`core_behind_shim`] has `core`
+/// trust: what an external OpenAI-compatible backend at `https://<name>` is
+/// played by in a test that reaches one over a dialer. It answers every path
+/// by forwarding it to `mock`, streams included.
+pub fn tls_front(
+    core: &AppCore,
+    mock: &MockServer,
+    names: &[&str],
+) -> tinfoil_shim_mock::RunningShim {
+    tls_front_over(core, &mock.base_url, names)
+}
+
+/// [`tls_front`] over any plain HTTP server at `upstream_url`, whose answers
+/// (a redirect's included: the front follows none) it passes on unchanged.
+pub fn tls_front_over(
+    core: &AppCore,
+    upstream_url: &str,
+    names: &[&str],
+) -> tinfoil_shim_mock::RunningShim {
+    core.runtime()
+        .block_on(tinfoil_shim_mock::start(tinfoil_shim_mock::ShimConfig {
+            upstream_url: upstream_url.to_string(),
+            listen_addr: "127.0.0.1:0".parse().expect("listen address"),
+            measurement: vec![0x11; 48],
+            host_data: [0x22; 32],
+            cert_dir: shim_roots(),
+            gpus: 0,
+            extra_tls_names: names.iter().map(|n| n.to_string()).collect(),
+            misbind: None,
+        }))
+        .expect("start a TLS front")
+}
+
 /// The one directory every shim's persistent roots live in, created once so
 /// shims started by concurrent tests never race to create it (and the RSA
 /// roots are generated once per test process).

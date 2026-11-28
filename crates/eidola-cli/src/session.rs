@@ -634,7 +634,7 @@ impl Session {
     pub async fn set_backend_transport(
         &self,
         id: String,
-        transport: eidola_app_core::BackendTransport,
+        transport: eidola_app_core::TransportSetting,
     ) -> Result<(), Failure> {
         match &self.mode {
             Mode::Embedded(core) => Ok(core.set_backend_transport(id, transport).await?),

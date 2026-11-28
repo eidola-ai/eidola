@@ -1,33 +1,35 @@
-//! Tor as the transport of an Eidola backend whose row says so
-//! ([`crate::BackendTransport::Tor`]).
+//! Tor as the transport of every backend, and of the updater, whose
+//! transport resolves to [`crate::BackendTransport::Tor`]
+//! ([`crate::TransportSetting::resolve`]).
 //!
-//! **Nothing here runs unless a backend's transport is Tor.** The Tor client
+//! **Nothing here runs unless something resolves to Tor.** The Tor client
 //! (`eidola_tor::Tor`, an Arti client) is constructed at most once per core,
-//! and only when a request to such a backend first asks for a dialer, or a
-//! caller warms it ([`crate::AppCore::tor_bootstrap`]) while one is
-//! configured. A profile that never turns Tor on runs no Arti code: no
+//! and only when a request that resolves to Tor first asks for a dialer, or a
+//! caller warms it ([`crate::AppCore::tor_bootstrap`]) while something
+//! resolves to Tor. A profile that never turns Tor on runs no Arti code: no
 //! directory fetch, no background task, no state directory. Its state and
 //! directory cache live under the profile's data directory (`tor/state`,
 //! `tor/cache`), private to the user, as Arti's permission checks require.
 //!
 //! **One dialer per client, and a client per isolation group.** Every client
-//! the core builds for a Tor backend is given a dialer of its own
-//! ([`TorSlot::dialer`]), and each dialer is its own Arti isolation group: its
-//! streams may share circuits with each other and never with another
+//! the core builds for the Eidola backend over Tor is given a dialer of its
+//! own ([`TorSlot::dialer`]), and each dialer is its own Arti isolation group:
+//! its streams may share circuits with each other and never with another
 //! dialer's. A lineage's pooled client therefore shares circuits only among
 //! the requests its prefix-cache key already links, and every other operation —
 //! an account call, an issuance, a recovery, a chore, an unkeyed turn, a
-//! proxied request, an update check — rides a circuit of its own.
+//! proxied request, an update check — rides a circuit of its own. An external
+//! backend over Tor keeps one dialer for all of its requests, which its API
+//! key links anyway.
 //!
-//! **No fallback.** A Tor backend's clients are built over these dialers and
-//! nothing else (`crate::transport::EidolaVia::Tor`); a dial Tor cannot
+//! **No fallback.** The clients of anything resolving to Tor are built over
+//! these dialers and nothing else (`crate::transport::Via::Tor`); a dial Tor cannot
 //! complete fails the request with [`crate::AppError::Tor`], whose
 //! [`TorFailure`] says why.
 //!
 //! **Dormancy.** A client unused for [`TOR_IDLE_BEFORE_DORMANT`] is put in
 //! Arti's soft dormancy (its background work suspended), and woken by the
-//! next dial; one whose last Tor backend is switched to `direct` is put there
-//! at once.
+//! next dial; one that nothing resolves to any longer is put there at once.
 //!
 //! The types a consumer reads ([`TorState`], [`TorFailure`],
 //! [`TorBlockReason`]) are in every build; the client itself is native only.
@@ -80,9 +82,9 @@ pub const TOR_IDLE_BEFORE_DORMANT: std::time::Duration = std::time::Duration::fr
 #[serde(tag = "state", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TorState {
-    /// No backend's transport is Tor.
+    /// Nothing resolves to Tor.
     Off,
-    /// A backend's transport is Tor, and nothing has used it yet.
+    /// Something resolves to Tor, and nothing has used it yet.
     NotStarted,
     /// Connecting to the Tor network and fetching its directory.
     Bootstrapping {
@@ -147,7 +149,7 @@ pub enum TorBlockReason {
     Other,
 }
 
-/// Why a request to a Tor backend could not be carried by Tor. Nothing of
+/// Why a request that resolves to Tor could not be carried by Tor. Nothing of
 /// the request was sent.
 ///
 /// **Data, not prose**, like [`TorState`]: the variant says what is wrong, and
@@ -290,7 +292,7 @@ mod native {
         bus: BroadcastSource,
         running: Mutex<Option<Arc<Running>>>,
         /// How many Tor clients this core has constructed: never more than
-        /// one, and none while no backend's transport is Tor.
+        /// one, and none while nothing resolves to Tor.
         constructions: AtomicU64,
         #[cfg(feature = "test-support")]
         test_network: Mutex<Option<Arc<dyn super::TestTorNetwork>>>,
@@ -330,7 +332,7 @@ mod native {
         }
 
         /// A dialer of a new isolation group, constructing the client if this
-        /// is its first use. Only a backend whose transport is Tor asks.
+        /// is its first use. Only something that resolves to Tor asks.
         pub(crate) fn dialer(&self) -> Result<Arc<dyn Dialer>, AppError> {
             let running = self.ensure()?;
             let inner: Box<dyn Dialer> = match &running.handle {
@@ -374,7 +376,7 @@ mod native {
             }
         }
 
-        /// No backend's transport is Tor any longer: put the client, if there
+        /// Nothing resolves to Tor any longer: put the client, if there
         /// is one, to sleep now rather than at its idle limit.
         pub(crate) fn sleep(&self) {
             if let Some(running) = lock(&self.running).clone() {

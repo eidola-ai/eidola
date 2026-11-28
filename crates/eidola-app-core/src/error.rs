@@ -97,7 +97,8 @@ pub enum AppError {
     #[error("attestation failed: {message}")]
     Attestation { message: String },
 
-    /// A request to a backend whose transport is Tor could not be carried by
+    /// A request to a backend whose transport resolves to Tor (or the
+    /// updater's, under the profile's transport) could not be carried by
     /// Tor, for the reason given. Nothing of the request was sent, and
     /// nothing fell back to another transport. Typed so a surface can say
     /// what is wrong (an update required, Tor still starting or blocked, a
@@ -111,6 +112,18 @@ pub enum AppError {
     #[error("this build of Eidola cannot reach a backend over {transport}")]
     TransportUnsupported {
         transport: crate::backends::BackendTransport,
+    },
+
+    /// An external backend cannot be reached over `transport`, for the
+    /// reason given: anything but a direct connection needs an `https` URL
+    /// whose host is neither this machine nor its local network. Refused when
+    /// the setting or the URL is written, and at every request while the row
+    /// resolves to such a transport (the profile's transport can change
+    /// under it); nothing was sent.
+    #[error("this backend cannot be reached over {transport}: {refusal}")]
+    TransportTargetRefused {
+        transport: crate::backends::BackendTransport,
+        refusal: crate::backends::TransportTargetRefusal,
     },
 
     /// This wasm32 core was built without a host's dialer
@@ -433,6 +446,9 @@ impl AppError {
     pub(crate) fn from_request(e: crate::transport::Error) -> Self {
         if let Some(failure) = e.tor_failure() {
             return AppError::Tor { failure };
+        }
+        if let Some((transport, refusal)) = e.target_refusal() {
+            return AppError::TransportTargetRefused { transport, refusal };
         }
         let chain = request_error_text(e);
         if chain.contains("measurement") && chain.contains("allowed") {

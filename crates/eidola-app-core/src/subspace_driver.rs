@@ -372,6 +372,8 @@ impl DelegationFailure {
             // Unreachable from a driven turn (only a transport setting raises
             // it); a transport this build cannot carry is a setup matter.
             | AppError::TransportUnsupported { .. }
+            // An external backend whose URL its transport cannot reach.
+            | AppError::TransportTargetRefused { .. }
             | AppError::SpaceArchived { .. } => Self::Configuration,
             // Unreachable from a driven turn (no turn writes proxy settings).
             #[cfg(feature = "desktop")]

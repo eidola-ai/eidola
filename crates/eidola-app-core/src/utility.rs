@@ -214,7 +214,10 @@ impl Inner {
                         message: format!("backend `{}` has no base URL", backend.id),
                     })?;
                 Ok(UtilityRoute {
-                    client: self.completion_client()?,
+                    client: self
+                        .external_client(backend, crate::ExternalPurpose::Completion)
+                        .await?
+                        .client,
                     base_url,
                     wire_model: target.model.clone(),
                     pricing: None,
@@ -223,7 +226,11 @@ impl Inner {
                 })
             }
             backends::BackendKind::Eidola => {
-                let eidola = EidolaResolved::from_row(Some(backend))?;
+                let conn = self.db_conn().await?;
+                let eidola = EidolaResolved::from_row(
+                    Some(backend),
+                    &backends::transport_default(&conn).await?,
+                )?;
                 // No attestation observer: the handshake is still verified,
                 // but a chore call writes no rows to hang a record from.
                 let client = self.build_client(&eidola, None).await?;

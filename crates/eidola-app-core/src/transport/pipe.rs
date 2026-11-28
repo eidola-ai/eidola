@@ -72,6 +72,10 @@ pub(super) struct PipeClient {
     /// The connections this client keeps for its own later requests; `None`
     /// for a client that keeps none.
     pub(super) idle: Option<Arc<IdlePool>>,
+    /// On a relayed route, refuse every URL whose host is this machine or
+    /// its local network, a redirect's included: an external backend's
+    /// rule ([`crate::backends::check_external_target`]).
+    pub(super) public_hosts_only: bool,
 }
 
 /// An attested client's kept connections, each idle, whole, and of this
@@ -126,6 +130,7 @@ impl PipeClient {
             timeout_extension: Duration::ZERO,
             route: Route::Host,
             idle: None,
+            public_hosts_only: false,
         }
     }
 
@@ -236,9 +241,9 @@ impl PipeClient {
     }
 
     /// One request on its own connection. A relayed route sends nothing
-    /// that is not `https` ([`Route::is_relay`]): this is every hop's door,
-    /// so a redirect to a plain URL is refused before anything is dialed for
-    /// it.
+    /// that is not `https` ([`Route::is_relay`]), and nothing to a local host
+    /// for a client that asks for public hosts only: this is every hop's
+    /// door, so such a redirect is refused before anything is dialed for it.
     async fn send_once(&self, request: PipeRequest) -> Result<PipeResponse, Error> {
         let PipeRequest {
             method,
@@ -247,11 +252,20 @@ impl PipeClient {
             body,
             ..
         } = request;
-        if self.route.is_relay() && url.scheme() != "https" {
-            return Err(Error::refused_target(
-                super::TargetRefusal::NotHttps,
-                self.route,
-            ));
+        if self.route.is_relay() {
+            use crate::backends::TransportTargetRefusal;
+            let refusal = if url.scheme() != "https" {
+                Some(TransportTargetRefusal::NotHttps)
+            } else if self.public_hosts_only
+                && url.host().is_none_or(crate::backends::host_is_local)
+            {
+                Some(TransportTargetRefusal::LocalHost)
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                return Err(Error::refused_target(refusal, self.route));
+            }
         }
         let host = url
             .host_str()

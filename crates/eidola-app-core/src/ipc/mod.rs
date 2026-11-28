@@ -14,10 +14,10 @@
 //! streaming is first-class here rather than a contortion:
 //!
 //! ```text
-//! → {"v":1,"id":7,"verb":"chat.stream","params":{…}}
-//! ← {"v":1,"id":7,"kind":"chunk","data":{…}}   (0..n)
-//! ← {"v":1,"id":7,"kind":"end","data":{…}}     (terminal)
-//! ← {"v":1,"id":7,"kind":"err","error":{"type":"InsufficientBalance",…}}  (terminal)
+//! → {"v":2,"id":7,"verb":"chat.stream","params":{…}}
+//! ← {"v":2,"id":7,"kind":"chunk","data":{…}}   (0..n)
+//! ← {"v":2,"id":7,"kind":"end","data":{…}}     (terminal)
+//! ← {"v":2,"id":7,"kind":"err","error":{"type":"InsufficientBalance",…}}  (terminal)
 //! ```
 //!
 //! Exactly one terminal frame per request id. `id` is the caller's, echoed
@@ -60,9 +60,10 @@
 //! measurements) is deliberately absent — it is the one surface that rewrites
 //! what the client will believe about an enclave, and it stays a same-process
 //! operation until there is a per-client consent layer to gate it. A
-//! backend's transport (`backend.set_transport`) is not part of that bundle:
-//! it changes the path a request takes, never what is believed about the
-//! enclave at its end, so it is a verb like `backend.set_enabled`.
+//! backend's transport (`backend.set_transport`) and the profile's
+//! (`transport.set_default`) are not part of that bundle: they change the
+//! path a request takes, never what is believed about the enclave at its
+//! end, so they are verbs like `backend.set_enabled`.
 //!
 //! [`AppCore`]: crate::AppCore
 //! [`AppError::DatabaseInUse`]: crate::error::AppError::DatabaseInUse
@@ -77,7 +78,7 @@ pub use serve::{Shutdown, serve_connection, serve_connection_with_shutdown};
 
 /// The protocol this build speaks. Bumped only for a breaking change to the
 /// frames or to an existing verb's shape; new verbs are additive.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The largest **request** line the app will read, in bytes.
 ///
@@ -265,12 +266,19 @@ pub enum Call {
     BackendList,
     /// `AppCore::set_backend_enabled`.
     BackendSetEnabled { id: String, enabled: bool },
-    /// `AppCore::set_backend_transport` — what every request to an Eidola
-    /// backend is carried over. A privacy setting, not part of the trust
-    /// bundle: it changes the path a request takes to the enclave, never what
-    /// the client believes about the enclave.
+    /// `AppCore::set_backend_transport` — what a backend's requests are
+    /// carried over: the profile's transport, or one of its own. A privacy
+    /// setting, not part of the trust bundle: it changes the path a request
+    /// takes, never what the client believes about the enclave.
     BackendSetTransport {
         id: String,
+        transport: crate::backends::TransportSetting,
+    },
+    /// `AppCore::transport_default` — the profile's transport.
+    TransportDefault,
+    /// `AppCore::set_transport_default` — set the profile's transport, which
+    /// every backend set to follow it, and the updater, are reached over.
+    TransportSetDefault {
         transport: crate::backends::BackendTransport,
     },
     /// `AppCore::backend_models`.
@@ -342,6 +350,8 @@ pub const VERBS: &[&str] = &[
     "backend.list",
     "backend.set_enabled",
     "backend.set_transport",
+    "transport.default",
+    "transport.set_default",
     "backend.models",
     "model.list",
     "model.download",
@@ -410,6 +420,13 @@ pub struct BackendSetEnabledParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackendSetTransportParams {
     pub id: String,
+    pub transport: crate::backends::TransportSetting,
+}
+
+/// Parameters of `transport.set_default`, and the result of
+/// `transport.default`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransportDefaultParams {
     pub transport: crate::backends::BackendTransport,
 }
 
@@ -468,6 +485,8 @@ impl Call {
             Call::BackendList => "backend.list",
             Call::BackendSetEnabled { .. } => "backend.set_enabled",
             Call::BackendSetTransport { .. } => "backend.set_transport",
+            Call::TransportDefault => "transport.default",
+            Call::TransportSetDefault { .. } => "transport.set_default",
             Call::BackendModels { .. } => "backend.models",
             Call::ModelList => "model.list",
             Call::ModelDownload { .. } => "model.download",
@@ -498,6 +517,7 @@ impl Call {
             | Call::ModelList
             | Call::UpdateCheck
             | Call::TorStatus
+            | Call::TransportDefault
             | Call::ChatDefaultModel => serde_json::json!({}),
             Call::SpacesList { include_archived } => {
                 serde_json::json!({ "include_archived": include_archived })
@@ -512,6 +532,9 @@ impl Call {
             }
             Call::BackendSetTransport { id, transport } => {
                 serde_json::json!({ "id": id, "transport": transport })
+            }
+            Call::TransportSetDefault { transport } => {
+                serde_json::json!({ "transport": transport })
             }
             Call::BackendModels { id }
             | Call::ModelDelete { id }
@@ -662,6 +685,16 @@ impl Call {
                 let p: BackendSetTransportParams = of(verb, params)?;
                 Ok(Call::BackendSetTransport {
                     id: p.id,
+                    transport: p.transport,
+                })
+            }
+            "transport.default" => {
+                none(verb, params)?;
+                Ok(Call::TransportDefault)
+            }
+            "transport.set_default" => {
+                let p: TransportDefaultParams = of(verb, params)?;
+                Ok(Call::TransportSetDefault {
                     transport: p.transport,
                 })
             }
@@ -1139,6 +1172,10 @@ impl WireError {
             AppError::TransportUnsupported { transport } => {
                 ("TransportUnsupported", json!({ "transport": transport }))
             }
+            AppError::TransportTargetRefused { transport, refusal } => (
+                "TransportTargetRefused",
+                json!({ "transport": transport, "refusal": refusal }),
+            ),
             AppError::Server { status, message } => {
                 ("Server", json!({ "status": status, "message": message }))
             }
@@ -1266,6 +1303,10 @@ impl WireError {
             },
             "TransportUnsupported" => AppError::TransportUnsupported {
                 transport: serde_json::from_value(f.get("transport")?.clone()).ok()?,
+            },
+            "TransportTargetRefused" => AppError::TransportTargetRefused {
+                transport: serde_json::from_value(f.get("transport")?.clone()).ok()?,
+                refusal: serde_json::from_value(f.get("refusal")?.clone()).ok()?,
             },
             "Server" => AppError::Server {
                 status: u16::try_from(i("status")?).ok()?,
@@ -1776,7 +1817,7 @@ mod tests {
         );
         let line = String::from_utf8(encode_line(&req)).unwrap();
         let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
-        assert_eq!(value["v"], 1);
+        assert_eq!(value["v"], 2);
         assert_eq!(value["id"], 7);
         assert_eq!(value["verb"], "chat.stream");
         assert_eq!(value["params"]["prompt"], "hi");
@@ -1868,6 +1909,10 @@ mod tests {
             },
             Call::BackendSetTransport {
                 id: "eidola".into(),
+                transport: crate::backends::TransportSetting::TOR,
+            },
+            Call::TransportDefault,
+            Call::TransportSetDefault {
                 transport: crate::backends::BackendTransport::Tor,
             },
             Call::BackendModels {

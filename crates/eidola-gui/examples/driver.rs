@@ -1599,7 +1599,8 @@ mod driver {
                 model_overrides: None,
                 engine_path: None,
                 auto_start: true,
-                transport: eidola_app_core::BackendTransport::Direct,
+                transport: eidola_app_core::TransportSetting::DIRECT,
+                resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 0,
             },
             BackendInfo {
@@ -1613,7 +1614,8 @@ mod driver {
                 model_overrides: None,
                 engine_path: None,
                 auto_start: true,
-                transport: eidola_app_core::BackendTransport::Direct,
+                transport: eidola_app_core::TransportSetting::DIRECT,
+                resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 0,
             },
             BackendInfo {
@@ -1627,7 +1629,8 @@ mod driver {
                 model_overrides: Some(vec!["qwen3-8b".into()]),
                 engine_path: None,
                 auto_start: true,
-                transport: eidola_app_core::BackendTransport::Direct,
+                transport: eidola_app_core::TransportSetting::DIRECT,
+                resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 1,
             },
         ]

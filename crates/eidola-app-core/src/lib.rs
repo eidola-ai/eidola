@@ -53,7 +53,8 @@ use uuid::Uuid;
 
 pub use backends::{
     BackendInfo, BackendKind, BackendTransport, BackendUpdate, EIDOLA_BACKEND_ID, LOCAL_BACKEND_ID,
-    ModelRef, NewBackend, parse_model_ref, qualified_model_id,
+    ModelRef, NewBackend, TransportSetting, TransportTargetRefusal, parse_model_ref,
+    qualified_model_id,
 };
 use changes::{BroadcastSource, Change, ChangeSource};
 use config::Config;
@@ -2586,10 +2587,15 @@ struct Inner {
     /// How this core's requests reach the network: natively, or through the
     /// embedding app's dialer ([`AppCore::with_host_network`]).
     transport: transport::Transport,
-    /// The Tor client a backend whose transport is Tor is reached through,
+    /// The Tor client anything resolving to Tor is reached through,
     /// constructed at its first use and never otherwise ([`tor`]).
     #[cfg(not(target_family = "wasm"))]
     tor: tor::TorSlot,
+    /// The dialer each external backend reached over Tor sends on, by
+    /// backend id, with what it was made for: its transport and URL
+    /// ([`Inner::external_dialer`]).
+    #[cfg(not(target_family = "wasm"))]
+    external_dialers: Mutex<std::collections::HashMap<String, KeptDialer>>,
     /// **Test-only seam.** Makes the eidola backend's declarations count as
     /// authoritative even though the harness reaches it through a base-URL
     /// override.
@@ -3007,7 +3013,8 @@ impl Inner {
         let forgotten = async {
             let conn = db::connect(database).await?;
             let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID).await?;
-            let domain = EidolaResolved::from_row(row.as_ref())?.cache_trust_domain();
+            let default = backends::transport_default(&conn).await?;
+            let domain = EidolaResolved::from_row(row.as_ref(), &default)?.cache_trust_domain();
             db::begin_write(&conn).await?;
             let forgotten = match db::forget_cache_keys_outside(&conn, &domain).await {
                 Ok(n) => {
@@ -3065,7 +3072,7 @@ impl Inner {
     async fn eidola_resolved(&self) -> Result<EidolaResolved, AppError> {
         let conn = self.db_conn().await?;
         let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID).await?;
-        EidolaResolved::from_row(row.as_ref())
+        EidolaResolved::from_row(row.as_ref(), &backends::transport_default(&conn).await?)
     }
 
     /// The public [`EidolaTrust`] DTO: the resolved bundle plus the
@@ -3233,7 +3240,7 @@ impl Inner {
             .collect();
         transport::attesting_client(
             &self.transport,
-            self.eidola_via(&eidola.transport)?,
+            self.via(&eidola.transport)?,
             &allowed,
             &eidola.base_url,
             hardware_root_der.as_deref(),
@@ -3245,21 +3252,18 @@ impl Inner {
     }
 
     /// What a client of a backend reached over `transport` opens its
-    /// connections with. **A Tor backend gets a Tor dialer, and only a Tor
-    /// dialer**: a new isolation group of the core's Tor client for every
-    /// client built (the client is constructed here, at its first use), or a
-    /// refusal where this core cannot carry Tor. There is no arm that hands a
-    /// Tor backend the direct route.
-    fn eidola_via(
-        &self,
-        transport: &backends::BackendTransport,
-    ) -> Result<transport::EidolaVia, AppError> {
+    /// connections with. **A backend that resolves to Tor gets a Tor dialer,
+    /// and only a Tor dialer**: an isolation group of the core's Tor client
+    /// (the client is constructed here, at its first use), or a refusal where
+    /// this core cannot carry Tor. There is no arm that hands Tor the direct
+    /// route. Every call is a new isolation group.
+    fn via(&self, transport: &backends::BackendTransport) -> Result<transport::Via, AppError> {
         match transport {
-            backends::BackendTransport::Direct => Ok(transport::EidolaVia::Native),
+            backends::BackendTransport::Direct => Ok(transport::Via::Native),
             backends::BackendTransport::Tor => {
                 self.check_transport_supported(transport)?;
                 #[cfg(not(target_family = "wasm"))]
-                return Ok(transport::EidolaVia::Tor(self.tor.dialer()?));
+                return Ok(transport::Via::Tor(self.tor.dialer()?));
                 #[cfg(target_family = "wasm")]
                 Err(AppError::TransportUnsupported {
                     transport: transport.clone(),
@@ -3291,36 +3295,51 @@ impl Inner {
         }
     }
 
-    /// The updater's client, over the `eidola` backend's transport: with Tor
-    /// on, every request the updater makes goes over Tor, on a circuit of
-    /// its own.
-    pub(crate) async fn update_client(&self) -> Result<crate::transport::Client, AppError> {
-        let eidola = self.eidola_resolved().await?;
-        updater::build_http_client(&self.transport, self.eidola_via(&eidola.transport)?)
+    /// The profile's transport: what every backend set to follow it, and the
+    /// updater, are reached over.
+    pub(crate) async fn transport_default(&self) -> Result<backends::BackendTransport, AppError> {
+        let conn = self.db_conn().await?;
+        backends::transport_default(&conn).await
     }
 
-    /// The eidola backend's transport moved: with no backend on Tor any
-    /// longer, the Tor client (if one was constructed) is put to sleep now.
+    /// The updater's client, over the profile's transport: with Tor on, every
+    /// request the updater makes goes over Tor, on a circuit of its own.
+    pub(crate) async fn update_client(&self) -> Result<crate::transport::Client, AppError> {
+        let transport = self.transport_default().await?;
+        updater::build_http_client(&self.transport, self.via(&transport)?)
+    }
+
+    /// What some backend, or the profile, resolves to moved: an external
+    /// backend's kept dialer whose transport or URL is no longer its row's is
+    /// dropped at its next use, and with nothing resolving to Tor any longer
+    /// the Tor client (if one was constructed) is put to sleep now.
     pub(crate) async fn transport_changed(&self) {
         #[cfg(not(target_family = "wasm"))]
-        if !self.any_backend_on_tor().await.unwrap_or(true) {
+        if !self.tor_in_use().await.unwrap_or(true) {
             self.tor.sleep();
         }
     }
 
-    /// Whether any backend's transport is Tor.
-    async fn any_backend_on_tor(&self) -> Result<bool, AppError> {
+    /// Whether anything resolves to Tor: the profile's transport (the updater
+    /// follows it), or any backend's.
+    async fn tor_in_use(&self) -> Result<bool, AppError> {
         let conn = self.db_conn().await?;
-        Ok(db::list_backends(&conn)
-            .await?
-            .iter()
-            .any(|row| row.transport == backends::BackendTransport::Tor.as_str()))
+        let default = backends::transport_default(&conn).await?;
+        if default == backends::BackendTransport::Tor {
+            return Ok(true);
+        }
+        for row in db::list_backends(&conn).await? {
+            if backends::resolved_transport(&row, &default)? == backends::BackendTransport::Tor {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// The Tor client's state: [`TorState::Off`] while no backend's
-    /// transport is Tor.
+    /// The Tor client's state: [`TorState::Off`] while nothing resolves to
+    /// Tor.
     async fn tor_state(&self) -> Result<TorState, AppError> {
-        if !self.any_backend_on_tor().await? {
+        if !self.tor_in_use().await? {
             return Ok(TorState::Off);
         }
         #[cfg(not(target_family = "wasm"))]
@@ -3329,12 +3348,12 @@ impl Inner {
         Ok(TorState::Off)
     }
 
-    /// Start the Tor client ahead of use, when a backend's transport is
-    /// Tor, and wait (bounded) for it to bootstrap.
+    /// Start the Tor client ahead of use, when something resolves to Tor,
+    /// and wait (bounded) for it to bootstrap.
     async fn tor_bootstrap(&self) -> Result<TorState, AppError> {
-        if !self.any_backend_on_tor().await? {
+        if !self.tor_in_use().await? {
             return Err(AppError::NotConfigured {
-                message: "no backend's transport is Tor".into(),
+                message: "nothing is set to go over Tor".into(),
             });
         }
         self.check_transport_supported(&backends::BackendTransport::Tor)?;
@@ -3430,6 +3449,124 @@ impl Inner {
         local_models::proxy_http_client(&self.transport)
     }
 
+    /// **The one place an external (OpenAI-compatible) backend's client is
+    /// chosen**, from the transport its row resolves to now
+    /// ([`backends::resolved_transport`]) — a turn's, a chore's, its catalog's
+    /// and a proxied request's alike.
+    ///
+    /// Reached directly, it is the plain client of `purpose` (and a test's
+    /// injected client under `test-support`). Reached any other way, its URL
+    /// must be `https` on a public host ([`backends::check_external_target`],
+    /// checked here because the profile's transport can move under the row),
+    /// and the client is the pipe client over the backend's own dialer
+    /// ([`Self::external_dialer`]), so nothing it sends can leave any other
+    /// way: there is no arm that hands a backend resolving to Tor a direct
+    /// client.
+    pub(crate) async fn external_client(
+        &self,
+        row: &db::BackendRow,
+        purpose: ExternalPurpose,
+    ) -> Result<ExternalClient, AppError> {
+        let default = self.transport_default().await?;
+        let transport = backends::resolved_transport(row, &default)?;
+        if transport.is_direct() {
+            let client = match purpose {
+                ExternalPurpose::Catalog => self.plain_client()?,
+                ExternalPurpose::Completion => self.completion_client()?,
+                #[cfg(feature = "desktop")]
+                ExternalPurpose::Proxy => self.proxy_client()?,
+            };
+            return Ok(ExternalClient { client, transport });
+        }
+        self.check_transport_supported(&transport)?;
+        backends::check_external_target(&transport, row.base_url.as_deref())?;
+        let client = self.external_client_over(row, &transport, purpose)?;
+        Ok(ExternalClient { client, transport })
+    }
+
+    /// An external backend's client over a transport that is not direct.
+    #[cfg(not(target_family = "wasm"))]
+    fn external_client_over(
+        &self,
+        row: &db::BackendRow,
+        transport: &backends::BackendTransport,
+        purpose: ExternalPurpose,
+    ) -> Result<crate::transport::Client, AppError> {
+        let dialer = self.external_dialer(row, transport)?;
+        let (user_agent, redirects) = purpose.shape();
+        transport::external_tor_client(&self.transport, dialer, user_agent, redirects)
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn external_client_over(
+        &self,
+        _row: &db::BackendRow,
+        transport: &backends::BackendTransport,
+        _purpose: ExternalPurpose,
+    ) -> Result<crate::transport::Client, AppError> {
+        Err(AppError::TransportUnsupported {
+            transport: transport.clone(),
+        })
+    }
+
+    /// **One isolation group per external backend**: the dialer its every
+    /// request goes out on, kept until what it is reached over or its URL
+    /// changes. An external backend's API key already links its requests to
+    /// one another, so a circuit per request would hide nothing, while one
+    /// group keeps them off every other backend's circuits.
+    #[cfg(not(target_family = "wasm"))]
+    fn external_dialer(
+        &self,
+        row: &db::BackendRow,
+        transport: &backends::BackendTransport,
+    ) -> Result<Arc<dyn transport::Dialer>, AppError> {
+        let identity = format!(
+            "{}/{}",
+            transport.as_str(),
+            row.base_url.as_deref().unwrap_or_default()
+        );
+        let mut kept = self
+            .external_dialers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((held, dialer)) = kept.get(&row.id)
+            && *held == identity
+        {
+            return Ok(Arc::clone(dialer));
+        }
+        let dialer = match self.via(transport)? {
+            transport::Via::Tor(dialer) => dialer,
+            transport::Via::Native => {
+                return Err(AppError::Internal {
+                    message: format!("backend `{}` resolved to no dialer of its own", row.id),
+                });
+            }
+        };
+        kept.insert(row.id.clone(), (identity, Arc::clone(&dialer)));
+        Ok(dialer)
+    }
+
+    /// Forget the dialer kept for external backend `id` (every one, for
+    /// `None`): its transport, its URL or the profile's transport moved, or
+    /// it was removed.
+    pub(crate) fn forget_external_dialers(&self, id: Option<&str>) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut kept = self
+                .external_dialers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match id {
+                Some(id) => {
+                    kept.remove(id);
+                }
+                None => kept.clear(),
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = id;
+    }
+
     /// Is what this eidola connection says about its models a fact this
     /// client may act on, or merely a hint?
     ///
@@ -3456,6 +3593,45 @@ impl Inner {
     }
 }
 
+/// An external backend's kept dialer, with what it was made for: its
+/// transport and URL ([`Inner::external_dialer`]).
+#[cfg(not(target_family = "wasm"))]
+type KeptDialer = (String, Arc<dyn transport::Dialer>);
+
+/// What an external backend's client is for: the `User-Agent` and redirect
+/// rule of the plain client a direct connection uses for it, which a client
+/// over another transport keeps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExternalPurpose {
+    /// Its catalog ([`local_models::plain_http_client`]).
+    Catalog,
+    /// A turn's or a chore's completion
+    /// ([`local_models::completion_http_client`]).
+    Completion,
+    /// A proxied request ([`local_models::proxy_http_client`]).
+    #[cfg(feature = "desktop")]
+    Proxy,
+}
+
+impl ExternalPurpose {
+    #[cfg(not(target_family = "wasm"))]
+    fn shape(self) -> (Option<&'static str>, transport::Redirects) {
+        let agent = Some(concat!("eidola-app-core/", env!("CARGO_PKG_VERSION")));
+        match self {
+            ExternalPurpose::Catalog => (agent, transport::Redirects::Follow),
+            ExternalPurpose::Completion => (agent, transport::Redirects::Refuse),
+            #[cfg(feature = "desktop")]
+            ExternalPurpose::Proxy => (None, transport::Redirects::Refuse),
+        }
+    }
+}
+
+/// An external backend's client, and the transport it was built for.
+pub(crate) struct ExternalClient {
+    pub(crate) client: crate::transport::Client,
+    pub(crate) transport: backends::BackendTransport,
+}
+
 /// The `eidola` backend's resolved connection + trust bundle. Overrides come
 /// from the eidola row; NULL columns fall back to the embedded trust-root
 /// pin. Built once per operation and shared by [`Inner::build_client`] and
@@ -3468,7 +3644,8 @@ struct EidolaResolved {
     measurements_are_override: bool,
     hardware_root_ca: Option<String>,
     hardware_intermediate_ca: Option<String>,
-    /// What every request to the backend is carried over.
+    /// What every request to the backend is carried over: its row's
+    /// setting, resolved against the profile's transport.
     transport: backends::BackendTransport,
 }
 
@@ -3508,7 +3685,12 @@ impl EidolaResolved {
         }
     }
 
-    fn from_row(row: Option<&db::BackendRow>) -> Result<Self, AppError> {
+    /// The row's bundle, its transport resolved against the profile's
+    /// (`default`): a missing row follows the profile's.
+    fn from_row(
+        row: Option<&db::BackendRow>,
+        default: &backends::BackendTransport,
+    ) -> Result<Self, AppError> {
         let base_url_override = row.and_then(|r| r.base_url.clone());
         let base_url_is_override = base_url_override.is_some();
         let base_url = base_url_override.unwrap_or_else(|| trust_root::SERVER_URL.to_string());
@@ -3539,8 +3721,8 @@ impl EidolaResolved {
             hardware_root_ca: row.and_then(|r| r.hardware_root_ca.clone()),
             hardware_intermediate_ca: row.and_then(|r| r.hardware_intermediate_ca.clone()),
             transport: match row {
-                Some(row) => backends::BackendTransport::of_row(row)?,
-                None => backends::BackendTransport::Direct,
+                Some(row) => backends::resolved_transport(row, default)?,
+                None => backends::TransportSetting::Default.resolve(default),
             },
         })
     }
@@ -7902,6 +8084,9 @@ impl Inner {
         // catalog fetch so the turn knows its lineage — and so whether a
         // pooled client may carry it — before its first request.
         let mut found_agent: Option<(String, String, Option<String>)> = None;
+        // What the turn's requests are carried over, for the Record of a
+        // route no enclave vouches for; an engine is always reached directly.
+        let mut route_transport = backends::BackendTransport::Direct;
         let (
             provider_id,
             client,
@@ -7980,10 +8165,12 @@ impl Inner {
                     })?;
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                let client = client_pool::TurnClient::plain(
-                    self.next_client_serial(),
-                    self.completion_client()?,
-                );
+                let external = self
+                    .external_client(&backend, ExternalPurpose::Completion)
+                    .await?;
+                route_transport = external.transport;
+                let client =
+                    client_pool::TurnClient::plain(self.next_client_serial(), external.client);
                 let auth = backend.api_key.as_ref().map(|k| format!("Bearer {k}"));
                 // Context length is unknown for a generic server — 0
                 // resolves to the fallback completion ceiling below.
@@ -8005,7 +8192,10 @@ impl Inner {
                 // above — resolve its connection + trust bundle straight from
                 // it (base URL / measurements / hardware CAs, falling back to
                 // the embedded pin per column).
-                let eidola = EidolaResolved::from_row(Some(&backend))?;
+                let eidola = EidolaResolved::from_row(
+                    Some(&backend),
+                    &backends::transport_default(&db_conn).await?,
+                )?;
                 let base_url = eidola.base_url.clone();
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
@@ -8899,6 +9089,7 @@ impl Inner {
             spend: None,
             external_auth: auth_value,
             plain_route: backend_kind != BackendKind::Eidola,
+            route_transport,
             whole: whole_answer::WholeAnswer::for_backend(backend_kind),
             bus: self.bus.clone(),
         };
@@ -12152,15 +12343,15 @@ impl AppCore {
 
     /// **Test-only seam.** Open the direct route's connections to the Eidola
     /// backend with `dialer` instead of a TCP connection from this machine —
-    /// a dialer that fails loudly is how a test proves a Tor backend never
-    /// dials directly.
+    /// a dialer that fails loudly is how a test proves an Eidola backend
+    /// resolving to Tor never dials directly.
     #[doc(hidden)]
     #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     pub fn test_set_direct_dialer(&self, dialer: Arc<dyn transport::Dialer>) {
         self.inner.transport.test_set_direct_dialer(dialer);
     }
 
-    /// **Test-only seam.** Build a Tor backend's dialers from `network`
+    /// **Test-only seam.** Build every Tor dialer from `network`
     /// instead of an Arti client, so a test sees every isolation group the
     /// core asks for, and every dial each makes, without the Tor network.
     /// Set before the first Tor request.
@@ -12171,8 +12362,8 @@ impl AppCore {
     }
 
     /// **Test-only seam.** How many Tor clients this core has constructed
-    /// (real or the test network's): at most one, and none while no
-    /// backend's transport is Tor.
+    /// (real or the test network's): at most one, and none while nothing
+    /// resolves to Tor.
     #[doc(hidden)]
     #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     pub fn test_tor_constructions(&self) -> u64 {
@@ -12359,6 +12550,8 @@ impl AppCore {
                 transport,
                 #[cfg(not(target_family = "wasm"))]
                 tor,
+                #[cfg(not(target_family = "wasm"))]
+                external_dialers: Mutex::new(std::collections::HashMap::new()),
                 #[cfg(feature = "test-support")]
                 trust_declared_capabilities: std::sync::atomic::AtomicBool::new(false),
                 cache_clock: cache_clock.clone(),
@@ -12896,8 +13089,8 @@ impl AppCore {
 
     /// The updater's byte source over this core's transport: plain WebPKI
     /// TLS, natively through reqwest and on a host through its socket, and
-    /// over Tor when the `eidola` backend's transport is Tor (the updater
-    /// follows it).
+    /// over Tor when the profile's transport is Tor (the updater follows
+    /// it, whatever the `eidola` backend's own setting).
     pub async fn update_fetcher(&self) -> Result<updater::Fetcher, AppError> {
         let inner = self.inner.clone();
         self.runtime
@@ -13366,23 +13559,31 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Set what every request to an Eidola backend is carried over
-    /// ([`BackendTransport`]). **With Tor, every request to it goes over
-    /// Tor** — turns, its catalog, the account, issuance, provisioning,
-    /// recovery, chores, the local proxy's turns, and (for the `eidola`
-    /// backend) the updater's — each client on a circuit of its own, with no
-    /// fallback. Changing it retires every pooled client and every
-    /// prefix-cache key of the backend (the transport is part of a key's
-    /// trust domain), and emits [`Change::Backends`]. Refused with
-    /// [`AppError::TransportUnsupported`], before anything is written, where
-    /// this core cannot carry it (Tor on a host's network or files, or on
-    /// wasm32), and with [`AppError::Config`] for a backend that is not an
-    /// Eidola one. The Tor client is not started by this: the first request
-    /// starts it, or [`Self::tor_bootstrap`] ahead of one.
+    /// Set what a backend's requests are carried over ([`TransportSetting`]):
+    /// the profile's transport ([`TransportSetting::Default`], the Eidola
+    /// backend's own default), or a transport of its own. **Over Tor, every
+    /// request to the backend goes over Tor** — for the Eidola backend its
+    /// turns, catalog, account, issuance, provisioning, recovery, chores and
+    /// the local proxy's turns; for an external one its turns, chores,
+    /// catalog and proxied requests, on one Tor circuit group of its own —
+    /// with no fallback. A change to what the Eidola backend resolves to
+    /// retires every pooled client and every prefix-cache key of it (the
+    /// transport is part of a key's trust domain); an external backend's kept
+    /// dialer is dropped. Emits [`Change::Backends`].
+    ///
+    /// Refused before anything is written: with
+    /// [`AppError::TransportUnsupported`] where this core cannot carry what
+    /// the setting resolves to (Tor on a host's network or files, or on
+    /// wasm32); with [`AppError::TransportTargetRefused`] for an external
+    /// backend that would be reached other than directly at an `http` URL or
+    /// a local host; and with [`AppError::Config`] for a local engine
+    /// (`llamacpp`, `local`), which is always reached directly. The Tor
+    /// client is not started by this: the first request starts it, or
+    /// [`Self::tor_bootstrap`] ahead of one.
     pub async fn set_backend_transport(
         &self,
         id: String,
-        transport: BackendTransport,
+        transport: TransportSetting,
     ) -> Result<(), AppError> {
         let inner = self.inner.clone();
         self.runtime
@@ -13401,8 +13602,40 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// What the Tor client is doing: [`TorState::Off`] while no backend's
-    /// transport is Tor, [`TorState::NotStarted`] until something uses it.
+    /// The profile's transport: what the Eidola backend (unless its row
+    /// names its own), every external backend set to follow it, and the
+    /// updater are reached over. [`BackendTransport::Direct`] until it is
+    /// set.
+    pub async fn transport_default(&self) -> Result<BackendTransport, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.transport_default().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Set the profile's transport. A change moves every backend that
+    /// follows it as a write of each one's row would — pooled clients
+    /// retired, prefix-cache keys of the trust domain left forgotten, an
+    /// external backend's kept dialer dropped, Tor put to sleep once nothing
+    /// resolves to it — and emits [`Change::Backends`]. Refused with
+    /// [`AppError::TransportUnsupported`], before anything is written, where
+    /// this core cannot carry `transport` (Tor on a host's network or files,
+    /// or on wasm32). An external backend that follows the setting and
+    /// cannot be reached over it (an `http` or local URL) is not a refusal
+    /// here: its requests fail with [`AppError::TransportTargetRefused`]
+    /// until it is reached directly again. The Tor client is not started by
+    /// this.
+    pub async fn set_transport_default(&self, transport: BackendTransport) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.set_transport_default(transport).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// What the Tor client is doing: [`TorState::Off`] while nothing
+    /// resolves to Tor, [`TorState::NotStarted`] until something uses it.
     /// [`Change::Tor`] announces every change a surface would show.
     pub async fn tor_status(&self) -> Result<TorState, AppError> {
         let inner = self.inner.clone();
@@ -13412,12 +13645,12 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Start the Tor client ahead of a request, when a backend's transport
-    /// is Tor, and wait for it to bootstrap — at most
+    /// Start the Tor client ahead of a request, when something resolves to
+    /// Tor, and wait for it to bootstrap — at most
     /// [`tor::TOR_BOOTSTRAP_WAIT`]; the bootstrap carries on after that. For
     /// a surface that has just turned Tor on and wants to show its progress.
     /// [`AppError::Tor`] says why it could not; [`AppError::NotConfigured`]
-    /// that no backend's transport is Tor.
+    /// that nothing resolves to Tor.
     pub async fn tor_bootstrap(&self) -> Result<TorState, AppError> {
         let inner = self.inner.clone();
         self.runtime
@@ -15808,6 +16041,9 @@ struct TurnPrep {
     /// engine or an external backend — so its destination is recorded by a
     /// plain `connection` row rather than by a handshake.
     plain_route: bool,
+    /// What a plain route's requests are carried over, as its `connection`
+    /// row records it.
+    route_transport: backends::BackendTransport,
     /// How this turn's blocking rounds get one whole answer from its backend
     /// (`whole_answer`): the completion itself, or a stream assembled into
     /// one.
@@ -16929,8 +17165,14 @@ impl TurnPrep {
         if !self.plain_route || self.connection_id.is_some() {
             return;
         }
-        match insert_plain_connection(&self.db_conn, &self.provider_id, &self.base_url, now_ms())
-            .await
+        match insert_plain_connection(
+            &self.db_conn,
+            &self.provider_id,
+            &self.base_url,
+            &self.route_transport,
+            now_ms(),
+        )
+        .await
         {
             Ok(id) => self.connection_id = Some(id),
             Err(e) => eprintln!("warning: a turn's destination was not recorded: {e}"),
@@ -22071,7 +22313,8 @@ async fn flush_attestations(
 
 /// Record the destination of a route **no enclave vouches for** — an engine or
 /// an external backend: a `connection` row naming the URL a request is about to
-/// be sent to, transport `clearnet`, and **no** `attestation_hash`.
+/// be sent to, the transport it goes over (`clearnet` for a direct connection,
+/// `tor`), and **no** `attestation_hash`.
 ///
 /// The schema already admits the honest shape, so nothing is claimed that did
 /// not happen: a row with no attestation is the statement that nothing was
@@ -22082,6 +22325,7 @@ async fn insert_plain_connection(
     db_conn: &turso::Connection,
     provider_id: &str,
     base_url: &str,
+    transport: &backends::BackendTransport,
     now: i64,
 ) -> Result<String, AppError> {
     let id = Uuid::now_v7().to_string();
@@ -22090,7 +22334,7 @@ async fn insert_plain_connection(
         &id,
         provider_id,
         base_url,
-        "clearnet",
+        transport.record_name(),
         None,
         now,
         now,
@@ -22884,7 +23128,7 @@ mod tests {
             let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID)
                 .await
                 .unwrap();
-            let here = EidolaResolved::from_row(row.as_ref())
+            let here = EidolaResolved::from_row(row.as_ref(), &backends::BackendTransport::Direct)
                 .unwrap()
                 .cache_trust_domain();
             let mut keys = Vec::new();

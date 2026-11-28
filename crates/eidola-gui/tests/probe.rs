@@ -3373,7 +3373,8 @@ fn backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
-            transport: eidola_app_core::BackendTransport::Direct,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
         BackendInfo {
@@ -3387,7 +3388,8 @@ fn backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
-            transport: eidola_app_core::BackendTransport::Direct,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
         BackendInfo {
@@ -3401,7 +3403,8 @@ fn backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
-            transport: eidola_app_core::BackendTransport::Direct,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 1,
         },
     ]

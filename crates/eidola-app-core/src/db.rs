@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 24;
+const LATEST_VERSION: i64 = 25;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -612,8 +612,9 @@ async fn ensure_default_template_tx_body(conn: &Connection, now: i64) -> Result<
 async fn ensure_default_backends(conn: &Connection) -> Result<(), AppError> {
     let now = crate::now_ms();
     conn.execute(
-        "INSERT OR IGNORE INTO backend (id, kind, display_name, enabled, created_at, updated_at) \
-         VALUES ('eidola', 'eidola', 'Eidola', 1, ?1, ?1)",
+        "INSERT OR IGNORE INTO backend \
+         (id, kind, display_name, enabled, transport, created_at, updated_at) \
+         VALUES ('eidola', 'eidola', 'Eidola', 1, 'default', ?1, ?1)",
         (Value::Integer(now),),
     )
     .await
@@ -1370,8 +1371,9 @@ pub struct BackendRow {
     pub hardware_root_ca: Option<String>,
     /// `eidola` only: PEM ASK certificate override; `None` = vendor chain.
     pub hardware_intermediate_ca: Option<String>,
-    /// `eidola` only: what its requests are carried over, as the column
-    /// spells it (`crate::backends::BackendTransport`); `direct` elsewhere.
+    /// What its requests are carried over, as the column spells it
+    /// (`crate::backends::TransportSetting`): `default`, `direct` or `tor`;
+    /// always `direct` for a local engine.
     pub transport: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -10142,6 +10144,41 @@ pub async fn list_credential_lifecycle(
         });
     }
     Ok(results)
+}
+
+// ---------------------------------------------------------------------------
+// Network settings
+// ---------------------------------------------------------------------------
+
+/// The profile's transport (`network_settings.transport`), as the column
+/// spells it, or `None` when the singleton has never been written (which
+/// reads as `direct`).
+pub async fn get_network_transport(conn: &Connection) -> Result<Option<String>, AppError> {
+    let mut stmt = conn
+        .prepare("SELECT transport FROM network_settings WHERE id = 1")
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    match rows.next().await.map_err(AppError::db)? {
+        Some(row) => Ok(Some(row.get::<String>(0).map_err(AppError::db)?)),
+        None => Ok(None),
+    }
+}
+
+/// Write the profile's transport.
+pub async fn set_network_transport(
+    conn: &Connection,
+    transport: &str,
+    now: i64,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO network_settings (id, transport, updated_at) VALUES (1, ?1, ?2) \
+         ON CONFLICT(id) DO UPDATE SET transport = ?1, updated_at = ?2",
+        (Value::Text(transport.to_string()), Value::Integer(now)),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
