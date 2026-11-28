@@ -143,7 +143,7 @@ Without recovery, a single dropped connection would wipe out the token's *entire
 
 ### A request that never left
 
-**The problem.** Sometimes a request fails before it leaves your device at all: Tor cannot build a circuit, the connection cannot be opened, or the server fails attestation. Recovery would treat the spend as a request that never arrived and charge you the request fee, for a request that was never made.
+**The problem.** Sometimes a request fails before it leaves your device at all: Tor cannot build a circuit, a SOCKS proxy cannot be reached, the connection cannot be opened, or the server fails attestation. Recovery would treat the spend as a request that never arrived and charge you the request fee, for a request that was never made.
 
 **How Eidola solves it.** Your app writes a request only once its connection is open and attested, so it knows for certain when a failure happened before any byte was sent. In that case it simply releases the hold: the token is spendable again with its whole balance, and nothing is asked of the gateway. No server saw the spend proof, so the token's next spend is, as far as any server can tell, its first. Every other failed request goes through recovery, because it may have arrived.
 

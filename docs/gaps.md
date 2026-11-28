@@ -70,7 +70,22 @@ No privacy system is finished on day one. This page catalogues every known gap o
 - **Your own network** can see that you use Tor, and the app offers no bridges for networks that block it.
 - **Desktop only.** The mobile app's network belongs to its native shell, and it does not offer Tor.
 
-**Direction.** An onion service for the gateway would keep requests inside Tor end to end. Support for a VPN provider's SOCKS proxies is planned, as an alternative for people who already pay for one.
+**Direction.** An onion service for the gateway would keep requests inside Tor end to end. A VPN provider's SOCKS proxies are supported as an alternative for people who already pay for one ([SOCKS proxies](#socks-proxies)).
+
+### SOCKS proxies
+
+**Why it matters.** With the SOCKS transport, the desktop app sends Eidola's traffic through a pool of SOCKS5 proxies, usually your VPN provider's in-tunnel proxies, one proxy per isolation group ([Architecture](architecture.md#reaching-eidola-through-socks-proxies)). Eidola sees the proxies' exit addresses instead of yours, but your provider is in a position Tor spreads across several relays.
+
+**Where things stand today.** What Tor leaves visible stays visible here too: timing, size buckets, and a small crowd of people using the same exits. Beyond that:
+
+- **Your provider sees everything around the traffic.** It knows your account, your real address, and every connection you make through its proxies: when, to where, and how much. It cannot read your requests, which TLS protects end to end with the gateway's enclave, but it can link all your groups to you.
+- **Exits vary only by server.** Each proxy has one exit address. Your requests leave from different addresses only because their groups were given different servers' proxies, so a small pool gives Eidola few addresses to tell your groups apart by, and a pool of one gives it one.
+- **Groups can share an exit.** When more groups are active than the pool has proxies, some share a proxy, and Eidola sees their requests come from one address at the same time.
+- **The proxy is not authenticated.** The app reaches a proxy by its address and checks nothing about it. Turning your VPN off makes in-tunnel proxies unreachable, so requests fail rather than leave from your address, but something on your local network that answers at a proxy's address would carry your traffic and see where it goes.
+- **No retry.** A request whose proxy fails is not moved to another; it fails, and the next group may be given another proxy.
+- **Desktop only**, as for Tor.
+
+**Direction.** Retrying a failed connection through another proxy, and a pool that learns which proxies are down, would make the transport less brittle without sending anything another way.
 
 ## Anonymous credits
 

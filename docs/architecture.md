@@ -111,6 +111,18 @@ The desktop app can reach the Eidola service over Tor instead of directly (`eido
 
 Tor hides your IP address, not when you make requests or their size buckets ([Known gaps](gaps.md#the-tor-transport)). The mobile app does not offer Tor: its network belongs to its native shell.
 
+### Reaching Eidola through SOCKS proxies
+
+If you already pay for a VPN, the desktop app can send Eidola's traffic through your provider's SOCKS5 proxies instead (`eidola configure --transport socks5h`). Providers such as Mullvad and IVPN run a proxy on each of their servers, reachable only from inside their tunnel, and each proxy has one exit address. You give the app a pool of them, and it spreads your requests across their exits.
+
+- **A pool, filled by hand or from a list.** `eidola transport socks add <host:port>` adds a proxy. `eidola transport socks preset mullvad --country se,nl` fills the pool from Mullvad's published server list, which the app fetches again about once a day while you use it. IVPN publishes no list of its proxies, so you add its servers' proxies by hand (`socks5.<server>.wg.ivpn.net:1080`). The proxy of the server your VPN is connected to is never used: its exit is the address everything else you send leaves from.
+- **One proxy per isolation group.** Requests are grouped as they are over Tor: one conversation's requests form one group while they share a prefix-cache key, every other request, including every request made on your account, is a group of its own, and each external backend is one. Each group is given a proxy at random, preferring one no other active group is using, and keeps it until it ends.
+- **Credentials per group.** A proxy you add without a username and password is offered fresh random ones for each group. A Tor daemon's SOCKS port uses them to put each group on its own circuit; a VPN's proxy ignores them.
+- **Everything else is as over Tor.** TLS and attestation run inside your app over the proxy's stream. Names are resolved by the proxy, so no lookup of Eidola's address leaves your machine. Update checks follow the default transport, external backends need an `https://` address on the public internet, and local models and model downloads always connect directly. Changing the pool discards every prefix-cache key and kept connection made through it.
+- **Nothing falls back.** If a proxy cannot carry a request, the request fails and says why; it is not retried through another proxy or sent another way. If you forget to turn your VPN on, its in-tunnel proxies cannot be reached and requests fail instead of leaving from your own address. This protects you from that mistake, not from someone on your local network who answers at a proxy's address.
+
+Your VPN provider sees your account, your real address and every connection ([Known gaps](gaps.md#socks-proxies)). The mobile app does not offer SOCKS proxies either.
+
 > [!NOTE]
 > **Configuration overrides.** Developers and self-hosters can override where the client connects (the server URL, accepted enclave measurements, and hardware root CAs) through Settings or `eidola configure`. Overrides never disable attestation — they only change which enclave identity is expected — and release-verification rules cannot be overridden at all. Eidola's [privacy guarantees](privacy-guarantees.md) apply only to official releases running under the built-in trust root with no overrides set.
 

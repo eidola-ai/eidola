@@ -108,6 +108,22 @@ eidola backend transport <id> tor     # Always use Tor for this backend
 eidola backend transport <id> direct  # Always connect directly to it
 ```
 
+**Use your VPN's SOCKS5 proxies (desktop only):**
+
+```sh
+eidola transport socks preset mullvad --country se,nl   # Fill the pool from Mullvad's server list
+eidola transport socks add socks5.nl1.wg.ivpn.net:1080  # Add a proxy by hand (IVPN's, for example)
+eidola transport socks add 127.0.0.1:9050               # A local Tor daemon's SOCKS port works too
+eidola transport socks list                             # See the pool
+eidola transport socks remove <host:port>
+eidola transport socks refresh                          # Fetch the provider's list again now
+eidola transport socks preset none                      # Stop using the provider's list
+eidola configure --transport socks5h                    # Send everything through the pool by default
+eidola backend transport <id> socks5h                   # Or only this backend
+```
+
+Keep your VPN connected while you use its proxies: with it off they cannot be reached, and requests fail instead of going out directly.
+
 **Check for verified updates:**
 
 ```sh
