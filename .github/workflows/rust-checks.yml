@@ -137,12 +137,14 @@ jobs:
     name: Rust checks (workspace)
     needs: scope
     runs-on: ubuntu-24.04
-    # 90 rather than 30: dev builds compile dependencies at opt-level 2 (see
+    # 180 rather than 30: dev builds compile dependencies at opt-level 2 (see
     # the root Cargo.toml profile block), so a run with nothing to restore —
     # the first after a toolchain move — compiles the whole dependency graph
-    # and takes over an hour on this runner. A run that restores an older
-    # key's cache rebuilds only what the change touched.
-    timeout-minutes: 90
+    # and took about 95 minutes on this runner (the tests' build and run
+    # alone about 55). Only a run that finishes saves the cache, so this
+    # limit must leave a cold run room to reach the save. A run that
+    # restores an older key's cache rebuilds only what the change touched.
+    timeout-minutes: 180
     env:
       # Nothing here is debugged interactively, and full debuginfo for every
       # gpui-linked test binary overflows the runner's disk at link time.
