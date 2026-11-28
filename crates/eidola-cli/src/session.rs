@@ -628,9 +628,9 @@ impl Session {
         }
     }
 
-    /// What every request to an Eidola backend is carried over. In client
-    /// mode the app sets it, since the Tor client belongs to the process that
-    /// holds the profile.
+    /// What a backend's requests are carried over: the profile's transport,
+    /// or one of its own. In client mode the app sets it, since the Tor
+    /// client belongs to the process that holds the profile.
     pub async fn set_backend_transport(
         &self,
         id: String,
@@ -643,6 +643,36 @@ impl Session {
                     .lock()
                     .await
                     .call(&Call::BackendSetTransport { id, transport })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The profile's transport.
+    pub async fn transport_default(&self) -> Result<eidola_app_core::BackendTransport, Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.transport_default().await?),
+            Mode::Client { client, .. } => {
+                let r: eidola_app_core::ipc::TransportDefaultParams =
+                    client.lock().await.call(&Call::TransportDefault).await?;
+                Ok(r.transport)
+            }
+        }
+    }
+
+    /// Set the profile's transport, which the app applies in client mode.
+    pub async fn set_transport_default(
+        &self,
+        transport: eidola_app_core::BackendTransport,
+    ) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.set_transport_default(transport).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::TransportSetDefault { transport })
                     .await?;
                 Ok(())
             }

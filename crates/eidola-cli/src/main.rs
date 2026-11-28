@@ -31,7 +31,7 @@ struct Cli {
     lock_wait: u64,
 }
 
-/// `eidola configure --transport`.
+/// `eidola configure --transport`: the default transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum TransportArg {
     Direct,
@@ -43,6 +43,26 @@ impl TransportArg {
         match self {
             TransportArg::Direct => eidola_app_core::BackendTransport::Direct,
             TransportArg::Tor => eidola_app_core::BackendTransport::Tor,
+        }
+    }
+}
+
+/// `eidola backend transport`: a backend's own setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TransportSettingArg {
+    /// Follow the default transport (`eidola configure --transport`)
+    Default,
+    Direct,
+    Tor,
+}
+
+impl TransportSettingArg {
+    fn setting(self) -> eidola_app_core::TransportSetting {
+        use eidola_app_core::TransportSetting;
+        match self {
+            TransportSettingArg::Default => TransportSetting::Default,
+            TransportSettingArg::Direct => TransportSetting::DIRECT,
+            TransportSettingArg::Tor => TransportSetting::TOR,
         }
     }
 }
@@ -83,9 +103,10 @@ enum Command {
         /// Remove the ASK override (revert to the production AMD chain)
         #[arg(long, conflicts_with = "hardware_intermediate_ca")]
         clear_hardware_intermediate_ca: bool,
-        /// What every request to the Eidola backend (and the updater's) is
-        /// carried over: `direct`, or `tor` (each client on a Tor circuit of
-        /// its own, with no fallback)
+        /// The default transport: what the Eidola backend (unless
+        /// `eidola backend transport eidola` gives it its own), every backend
+        /// set to `default`, and the updater are carried over: `direct`, or
+        /// `tor` (with no fallback)
         #[arg(long, value_enum)]
         transport: Option<TransportArg>,
     },
@@ -344,6 +365,17 @@ enum BackendCommand {
     Models {
         /// Backend id
         id: String,
+    },
+    /// Set what a backend's requests are carried over: `default` follows the
+    /// default transport (`eidola configure --transport`), as the Eidola
+    /// backend does unless set otherwise; an OpenAI-compatible backend is
+    /// `direct` until set otherwise, and needs an https URL on a public host
+    /// for anything else
+    Transport {
+        /// Backend id
+        id: String,
+        #[arg(value_enum)]
+        setting: TransportSettingArg,
     },
 }
 
@@ -906,19 +938,13 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             }
             if let Some(transport) = transport {
                 let transport = transport.transport();
-                session
-                    .set_backend_transport(
-                        eidola_app_core::EIDOLA_BACKEND_ID.into(),
-                        eidola_app_core::TransportSetting::Fixed(transport.clone()),
-                    )
-                    .await?;
-                println!("transport set to {transport}");
-                if transport == eidola_app_core::BackendTransport::Tor {
-                    println!(
-                        "every request to Eidola, and the updater's, now goes over Tor; \
-                         `eidola backend list` shows Tor's status"
-                    );
-                }
+                session.set_transport_default(transport.clone()).await?;
+                println!("default transport set to {transport}");
+                println!(
+                    "the Eidola backend (unless it has its own), every backend set to \
+                     `default`, and the updater follow it; `eidola backend list` shows what \
+                     each is reached over"
+                );
             }
             Ok(())
         }
@@ -1515,8 +1541,11 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                             if b.has_api_key { "  (api key set)" } else { "" }
                         );
                     }
-                    if b.kind == eidola_app_core::BackendKind::Eidola {
-                        println!("    transport: {}", b.transport);
+                    if matches!(
+                        b.kind,
+                        eidola_app_core::BackendKind::Eidola | eidola_app_core::BackendKind::OpenAi
+                    ) {
+                        println!("    transport: {}", transport_line(b));
                     }
                     if let Some(dir) = &b.models_dir {
                         println!("    models dir: {dir}");
@@ -1535,11 +1564,15 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         println!("    pinned models: {}", pinned.join(", "));
                     }
                 }
+                let profile = session.transport_default().await?;
+                println!("default transport: {profile}");
                 // Tor's status, from the process that holds the profile (and
-                // so the Tor client), whenever a backend uses it.
-                if backends
-                    .iter()
-                    .any(|b| b.resolved_transport == eidola_app_core::BackendTransport::Tor)
+                // so the Tor client), whenever anything resolves to Tor: a
+                // backend, or the profile (the updater follows it).
+                if profile == eidola_app_core::BackendTransport::Tor
+                    || backends
+                        .iter()
+                        .any(|b| b.resolved_transport == eidola_app_core::BackendTransport::Tor)
                 {
                     let state = session.tor_status().await?;
                     println!("tor: {}", tor_state_line(&state));
@@ -1608,6 +1641,22 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     println!(
                         "asks now route only to local / configured backends (no account needed)"
                     );
+                }
+                Ok(())
+            }
+            BackendCommand::Transport { id, setting } => {
+                session
+                    .set_backend_transport(id.clone(), setting.setting())
+                    .await?;
+                let resolved = session
+                    .list_backends()
+                    .await?
+                    .into_iter()
+                    .find(|b| b.id == id)
+                    .map(|b| transport_line(&b));
+                match resolved {
+                    Some(line) => println!("backend `{id}` transport: {line}"),
+                    None => println!("backend `{id}` transport set"),
                 }
                 Ok(())
             }
@@ -1701,9 +1750,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             }
             eprintln!();
 
-            // The updater follows the Eidola backend's transport. With the
-            // profile here, its own fetcher does; a direct fetch from beside
-            // a running app is made only while Tor is off, because only the
+            // The updater follows the profile's transport. With the profile
+            // here, its own fetcher does; a direct fetch from beside a running
+            // app is made only while the profile is direct, because only the
             // process holding the profile may run its Tor client.
             let fetcher = match fixtures_dir.as_deref() {
                 Some(dir) => eidola_app_core::updater::Fetcher::fixtures(dir),
@@ -1714,10 +1763,8 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         .await?
                 }
                 None => {
-                    let on_tor =
-                        session.list_backends().await?.iter().any(|b| {
-                            b.resolved_transport == eidola_app_core::BackendTransport::Tor
-                        });
+                    let on_tor = session.transport_default().await?
+                        == eidola_app_core::BackendTransport::Tor;
                     if on_tor {
                         return Err(Failure::EmbeddedOnly {
                             what: "`eidola update verify` while Tor is on",
@@ -2421,6 +2468,17 @@ impl CreateConsent {
     /// submitted as accepted.
     fn creates(self) -> bool {
         matches!(self, Self::Nothing | Self::ShowThenCreate)
+    }
+}
+
+/// A backend's transport for `eidola backend list`: its setting, and what a
+/// `default` resolves to now.
+fn transport_line(b: &eidola_app_core::BackendInfo) -> String {
+    match &b.transport {
+        eidola_app_core::TransportSetting::Default => {
+            format!("default ({})", b.resolved_transport)
+        }
+        setting => setting.to_string(),
     }
 }
 
@@ -3518,7 +3576,8 @@ mod tests {
     }
 
     /// `configure --transport` beside a running app is the app's to apply:
-    /// it travels as `backend.set_transport` and nothing else.
+    /// it sets the profile's transport, as `transport.set_default` and
+    /// nothing else.
     #[test]
     fn configure_transport_goes_to_the_running_app() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3527,16 +3586,54 @@ mod tests {
         });
         let session = client_session(dir.path());
         run_cli(&session, &["eidola", "configure", "--transport", "tor"]).expect("configured");
-        assert_eq!(verbs(&seen), vec!["hello", "backend.set_transport"]);
+        assert_eq!(verbs(&seen), vec!["hello", "transport.set_default"]);
         assert_eq!(
-            params_of(&seen, "backend.set_transport"),
-            serde_json::json!({
-                "id": "eidola",
-                "transport": { "setting": "fixed", "transport": { "kind": "tor" } }
-            })
+            params_of(&seen, "transport.set_default"),
+            serde_json::json!({ "transport": { "kind": "tor" } })
         );
         drop(session);
         server.join().expect("the server ends with the connection");
+    }
+
+    /// `backend transport` beside a running app is the app's to apply, as
+    /// `backend.set_transport` with the backend's setting.
+    #[test]
+    fn backend_transport_goes_to_the_running_app() {
+        for (arg, wire) in [
+            ("default", serde_json::json!({ "setting": "default" })),
+            (
+                "direct",
+                serde_json::json!({ "setting": "fixed", "transport": { "kind": "direct" } }),
+            ),
+            (
+                "tor",
+                serde_json::json!({ "setting": "fixed", "transport": { "kind": "tor" } }),
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (server, seen) =
+                scripted_app(dir.path(), move |request| match request.verb.as_str() {
+                    "backend.list" => vec![Response::end(
+                        request.id,
+                        &eidola_app_core::ipc::BackendListResult {
+                            backends: Vec::new(),
+                        },
+                    )],
+                    _ => vec![Response::end(request.id, &eidola_app_core::ipc::Done {})],
+                });
+            let session = client_session(dir.path());
+            run_cli(&session, &["eidola", "backend", "transport", "ext", arg]).expect("set");
+            assert_eq!(
+                verbs(&seen),
+                vec!["hello", "backend.set_transport", "backend.list"]
+            );
+            assert_eq!(
+                params_of(&seen, "backend.set_transport"),
+                serde_json::json!({ "id": "ext", "transport": wire })
+            );
+            drop(session);
+            server.join().expect("the server ends with the connection");
+        }
     }
 
     /// The trust bundle still needs the profile in this process: beside a
@@ -3570,13 +3667,18 @@ mod tests {
         server.join().expect("the server ends with the connection");
     }
 
-    /// `backend list` asks the app holding the profile what its Tor client is
-    /// doing, whenever a backend uses Tor, and only then.
+    /// `backend list` shows each row's setting and what it resolves to, and
+    /// the profile's transport; it asks the app holding the profile what its
+    /// Tor client is doing whenever anything resolves to Tor (a backend, or
+    /// the profile), and only then.
     #[test]
-    fn backend_list_shows_tors_status_when_a_backend_uses_it() {
-        for transport in [
-            eidola_app_core::BackendTransport::Direct,
-            eidola_app_core::BackendTransport::Tor,
+    fn backend_list_shows_tors_status_when_anything_resolves_to_it() {
+        use eidola_app_core::{BackendTransport as T, TransportSetting as S};
+        for (setting, profile, resolved, asks) in [
+            (S::Default, T::Direct, T::Direct, false),
+            (S::Default, T::Tor, T::Tor, true),
+            (S::DIRECT, T::Tor, T::Direct, true),
+            (S::TOR, T::Direct, T::Tor, true),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let row = eidola_app_core::BackendInfo {
@@ -3590,16 +3692,23 @@ mod tests {
                 model_overrides: None,
                 engine_path: None,
                 auto_start: true,
-                transport: eidola_app_core::TransportSetting::Fixed(transport.clone()),
-                resolved_transport: transport.clone(),
+                transport: setting.clone(),
+                resolved_transport: resolved.clone(),
                 created_at: 0,
             };
+            let answered = profile.clone();
             let (server, seen) =
                 scripted_app(dir.path(), move |request| match request.verb.as_str() {
                     "backend.list" => vec![Response::end(
                         request.id,
                         &eidola_app_core::ipc::BackendListResult {
                             backends: vec![row.clone()],
+                        },
+                    )],
+                    "transport.default" => vec![Response::end(
+                        request.id,
+                        &eidola_app_core::ipc::TransportDefaultParams {
+                            transport: answered.clone(),
                         },
                     )],
                     _ => vec![Response::end(
@@ -3611,16 +3720,37 @@ mod tests {
                 });
             let session = client_session(dir.path());
             run_cli(&session, &["eidola", "backend", "list"]).expect("listed");
-            let expected = match transport {
-                eidola_app_core::BackendTransport::Tor => {
-                    vec!["hello", "backend.list", "tor.status"]
-                }
-                _ => vec!["hello", "backend.list"],
-            };
-            assert_eq!(verbs(&seen), expected);
+            let mut expected = vec!["hello", "backend.list", "transport.default"];
+            if asks {
+                expected.push("tor.status");
+            }
+            assert_eq!(verbs(&seen), expected, "{setting} under {profile}");
             drop(session);
             server.join().expect("the server ends with the connection");
         }
+    }
+
+    #[test]
+    fn a_backends_transport_line_says_what_a_default_resolves_to() {
+        let mut row = eidola_app_core::BackendInfo {
+            id: "ext".into(),
+            kind: eidola_app_core::BackendKind::OpenAi,
+            display_name: "ext".into(),
+            enabled: true,
+            base_url: Some("https://api.example".into()),
+            has_api_key: false,
+            models_dir: None,
+            model_overrides: None,
+            engine_path: None,
+            auto_start: true,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Tor,
+            created_at: 0,
+        };
+        assert_eq!(transport_line(&row), "default (tor)");
+        row.transport = eidola_app_core::TransportSetting::DIRECT;
+        row.resolved_transport = eidola_app_core::BackendTransport::Direct;
+        assert_eq!(transport_line(&row), "direct");
     }
 
     #[test]
