@@ -101,11 +101,13 @@ Eidola keeps everything personal on your machine, never in a cloud profile:
 
 The desktop app can reach the Eidola service over Tor instead of directly (`eidola configure --transport tor`). TLS and attestation still run inside your app, over the stream Tor carries, so the gateway is verified exactly as it is over a direct connection.
 
-- **Everything to Eidola goes over Tor.** Conversations, the account and its payments, credit issuance and recovery, background work, and the local inference proxy's requests all travel over Tor, and so do update checks and downloads. Local models and external backends you configured are reached as before.
+- **One default, and a choice per backend.** `eidola configure --transport` sets the app's default transport. The Eidola service follows it unless you give it one of its own (`eidola backend transport eidola tor`), and update checks and downloads always follow it.
+- **Everything to Eidola goes over Tor.** When Eidola is reached over Tor, conversations, the account and its payments, credit issuance and recovery, background work, and the local inference proxy's requests all travel over Tor. Local models and model downloads always connect directly.
+- **External backends stay direct unless you choose otherwise.** Turning Tor on by default does not move a backend you added. You can set one to follow the default or to always use Tor (`eidola backend transport <id> default` or `tor`); it then needs an `https://` address on the public internet, because nothing but TLS keeps your prompts and its API key from the Tor exit. Its requests share circuits with each other and with nothing else: its API key links them anyway.
 - **Circuits follow what is already linked.** One conversation's requests may share a circuit while they share a prefix-cache key. Every other request, including every request made on your account, gets a circuit of its own.
 - **Nothing falls back.** If Tor cannot carry a request, it fails and says why; it is never sent another way. A request that failed before any of it was sent costs nothing ([Anonymous credits](anonymous-credits.md#a-request-that-never-left)).
 - **Names are resolved by the Tor exit**, so no lookup of Eidola's address leaves your machine.
-- **Tor runs only when it is used,** and rests after a while without requests.
+- **Tor runs only when something uses it,** and rests after a while without requests.
 
 Tor hides your IP address, not when you make requests or their size buckets ([Known gaps](gaps.md#the-tor-transport)). The mobile app does not offer Tor: its network belongs to its native shell.
 
