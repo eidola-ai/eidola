@@ -9,14 +9,15 @@
 //!   app's dialer when it supplies one ([`HostNetwork`], given to
 //!   `AppCore::with_host_network` — how the mobile app's wasm build reaches
 //!   the network: its shell moves ciphertext and decides nothing), natively
-//!   through the direct one ([`TcpDialer`]), and over Tor when the backend's
-//!   transport resolves to Tor: a dialer of its own isolation group for every
-//!   client ([`Via::Tor`], from `crate::tor`) ([`Transport::eidola_route`]).
-//!   So the dialer the backend resolves to is the only thing that opens a
-//!   socket to the gateway, and there is no other path for such a request to
-//!   fall back to. With a host's dialer every other request goes this way
-//!   too; over Tor so do the updater's ([`update_client`]) and an external
-//!   backend's ([`external_tor_client`]).
+//!   through the direct one ([`TcpDialer`]), and over Tor or the SOCKS pool
+//!   when the backend's transport resolves to one: a dialer of its own
+//!   isolation group for every client ([`Via::Tor`], from `crate::tor`;
+//!   [`Via::Socks`], from `crate::socks`) ([`Transport::eidola_route`]). So
+//!   the dialer the backend resolves to is the only thing that opens a socket
+//!   to the gateway, and there is no other path for such a request to fall
+//!   back to. With a host's dialer every other request goes this way too;
+//!   over Tor or the SOCKS pool so do the updater's ([`update_client`]) and
+//!   an external backend's ([`external_dialed_client`]).
 //! - **native** (`reqwest`): the plain client for engines, model downloads
 //!   and external backends reached directly, and the updater's while the
 //!   profile's transport is direct, over rustls with the OS trust store, on
@@ -95,6 +96,10 @@ pub(crate) enum Via {
     /// this client's connections.
     #[cfg(not(target_family = "wasm"))]
     Tor(Arc<dyn Dialer>),
+    /// The SOCKS pool: this dialer, an isolation group through one proxy of
+    /// the pool, for this client's connections.
+    #[cfg(not(target_family = "wasm"))]
+    Socks(Arc<dyn Dialer>),
 }
 
 /// Which way a client's connections go: what its timeouts are sized for and
@@ -108,25 +113,40 @@ pub(crate) enum Route {
     Direct,
     /// Tor.
     Tor,
+    /// A proxy of the SOCKS pool.
+    Socks,
 }
 
 impl Route {
+    /// The route a client of a backend carried over `transport` takes, on a
+    /// core whose network is its host's (`on_host`) or its own.
+    pub(crate) fn of(transport: &crate::backends::BackendTransport, on_host: bool) -> Self {
+        match (transport, on_host) {
+            (crate::backends::BackendTransport::Tor, _) => Route::Tor,
+            (crate::backends::BackendTransport::Socks5h, _) => Route::Socks,
+            (_, true) => Route::Host,
+            (_, false) => Route::Direct,
+        }
+    }
+
     /// The Record's name for a connection of this route
     /// (`connection.transport`).
     pub(crate) fn record_name(self) -> &'static str {
         match self {
             Route::Host | Route::Direct => "clearnet",
             Route::Tor => "tor",
+            Route::Socks => "socks5h",
         }
     }
 
-    /// Whether this route's far end is a party of its own (Tor's exit),
-    /// which reads whatever TLS does not hide: such a route carries `https`
-    /// URLs only, every redirect hop's included ([`pipe::PipeClient`]).
+    /// Whether this route's far end is a party of its own (Tor's exit, a
+    /// SOCKS proxy), which reads whatever TLS does not hide: such a route
+    /// carries `https` URLs only, every redirect hop's included
+    /// ([`pipe::PipeClient`]).
     pub(crate) fn is_relay(self) -> bool {
         match self {
             Route::Host | Route::Direct => false,
-            Route::Tor => true,
+            Route::Tor | Route::Socks => true,
         }
     }
 
@@ -135,6 +155,7 @@ impl Route {
         match self {
             Route::Host | Route::Direct => crate::backends::BackendTransport::Direct,
             Route::Tor => crate::backends::BackendTransport::Tor,
+            Route::Socks => crate::backends::BackendTransport::Socks5h,
         }
     }
 
@@ -143,6 +164,7 @@ impl Route {
         match self {
             Route::Host | Route::Direct => ATTESTED_CONNECT_TIMEOUT,
             Route::Tor => crate::tor::TOR_CONNECT_TIMEOUT,
+            Route::Socks => crate::socks::SOCKS_CONNECT_TIMEOUT,
         }
     }
 
@@ -151,6 +173,7 @@ impl Route {
         match self {
             Route::Host | Route::Direct => tinfoil_verifier::pipe::ATTESTATION_DEADLINE,
             Route::Tor => crate::tor::TOR_ATTESTATION_DEADLINE,
+            Route::Socks => crate::socks::SOCKS_ATTESTATION_DEADLINE,
         }
     }
 
@@ -162,10 +185,9 @@ impl Route {
     pub(crate) fn timeout_extension(self) -> Duration {
         match self {
             Route::Host | Route::Direct => Duration::ZERO,
-            Route::Tor => {
-                (crate::tor::TOR_CONNECT_TIMEOUT - ATTESTED_CONNECT_TIMEOUT)
-                    + (crate::tor::TOR_ATTESTATION_DEADLINE
-                        - tinfoil_verifier::pipe::ATTESTATION_DEADLINE)
+            Route::Tor | Route::Socks => {
+                (self.attested_connect_timeout() - ATTESTED_CONNECT_TIMEOUT)
+                    + (self.attestation_deadline() - tinfoil_verifier::pipe::ATTESTATION_DEADLINE)
             }
         }
     }
@@ -209,17 +231,18 @@ impl Transport {
     ) -> &'static str {
         match (&self.host, transport) {
             (_, crate::backends::BackendTransport::Tor) => "tor",
+            (_, crate::backends::BackendTransport::Socks5h) => "socks5h",
             (Some(_), _) => "host",
             (None, _) => "direct",
         }
     }
 
-    /// The one way a connection to the Eidola backend is opened: over Tor
-    /// through the dialer `via` carries when the backend's transport resolves
-    /// to Tor, and otherwise the host's dialer and trust store when the core
-    /// has a host, and natively the direct dialer over the platform's roots. A Tor
-    /// route has only its Tor dialer, and nothing here falls back from one
-    /// route to another.
+    /// The one way a connection to the Eidola backend is opened: over Tor or
+    /// the SOCKS pool through the dialer `via` carries when the backend's
+    /// transport resolves to one, and otherwise the host's dialer and trust
+    /// store when the core has a host, and natively the direct dialer over
+    /// the platform's roots. A Tor or SOCKS route has only its own dialer,
+    /// and nothing here falls back from one route to another.
     fn eidola_route(&self, via: Via) -> Result<EidolaRoute, AppError> {
         match (via, &self.host) {
             #[cfg(not(target_family = "wasm"))]
@@ -227,10 +250,20 @@ impl Transport {
                 transport: crate::backends::BackendTransport::Tor,
             }),
             #[cfg(not(target_family = "wasm"))]
+            (Via::Socks(_), Some(_)) => Err(AppError::TransportUnsupported {
+                transport: crate::backends::BackendTransport::Socks5h,
+            }),
+            #[cfg(not(target_family = "wasm"))]
             (Via::Tor(dialer), None) => Ok(EidolaRoute {
                 dialer,
                 roots: self.native_roots(),
                 route: Route::Tor,
+            }),
+            #[cfg(not(target_family = "wasm"))]
+            (Via::Socks(dialer), None) => Ok(EidolaRoute {
+                dialer,
+                roots: self.native_roots(),
+                route: Route::Socks,
             }),
             (Via::Native, Some(host)) => Ok(EidolaRoute {
                 dialer: host.dialer.clone(),
@@ -400,22 +433,28 @@ pub(crate) fn plain_client(
 
 /// The updater's client (`updater::build_http_client`): follows redirects
 /// (release assets are served from a CDN), with a bounded handshake. Over
-/// `via`: **the profile's transport**, so with Tor on every release check,
-/// download and signature fetch goes over Tor too, through the one dialer
-/// `via` carries (an isolation group of the updater's own), its handshake
-/// bounded for Tor, and to `https` URLs only, every redirect hop included
-/// ([`Route::is_relay`]); and otherwise as every other plain client.
+/// `via`: **the profile's transport**, so with Tor or the SOCKS pool on every
+/// release check, download and signature fetch goes that way too, through
+/// the one dialer `via` carries (an isolation group of the updater's own),
+/// its handshake bounded for its route, and to `https` URLs only, every
+/// redirect hop included ([`Route::is_relay`]); and otherwise as every other
+/// plain client.
 pub(crate) fn update_client(transport: &Transport, via: Via) -> Result<Client, AppError> {
     #[cfg(not(target_family = "wasm"))]
-    if let Via::Tor(dialer) = via {
+    let dialed = match via {
+        Via::Tor(dialer) => Some((dialer, Route::Tor)),
+        Via::Socks(dialer) => Some((dialer, Route::Socks)),
+        Via::Native => None,
+    };
+    #[cfg(not(target_family = "wasm"))]
+    if let Some((dialer, route)) = dialed {
         return dialed_plain_client(
             transport,
             dialer,
+            route,
             Some(USER_AGENT),
             Redirects::Follow,
-            crate::tor::TOR_CONNECT_TIMEOUT.max(UPDATE_CONNECT_TIMEOUT),
-            Duration::ZERO,
-            false,
+            DialedFor::Updater,
         );
     }
     #[cfg(target_family = "wasm")]
@@ -439,48 +478,75 @@ pub(crate) fn update_client(transport: &Transport, via: Via) -> Result<Client, A
     client.map(|client| client.with_durability(transport.durability.clone()))
 }
 
-/// The plain client of an external backend reached over Tor
-/// (`Inner::external_client`): TLS to the platform's roots over `dialer`, the
-/// backend's own isolation group, with the purpose's `User-Agent` and
-/// redirect rule, and the Tor route's connection bounds. Nothing about it can
-/// reach the backend except through `dialer`, and every redirect hop it
-/// follows is held to the backend's own rule
+/// The plain client of an external backend reached over Tor or the SOCKS
+/// pool (`Inner::external_client`): TLS to the platform's roots over
+/// `dialer`, the backend's own isolation group, with the purpose's
+/// `User-Agent` and redirect rule, and `route`'s connection bounds. Nothing
+/// about it can reach the backend except through `dialer`, and every
+/// redirect hop it follows is held to the backend's own rule
 /// ([`crate::backends::check_external_target`]): `https`, on a public host.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn external_tor_client(
+pub(crate) fn external_dialed_client(
     transport: &Transport,
     dialer: Arc<dyn Dialer>,
+    route: Route,
     user_agent: Option<&'static str>,
     redirects: Redirects,
 ) -> Result<Client, AppError> {
     dialed_plain_client(
         transport,
         dialer,
+        route,
         user_agent,
         redirects,
-        crate::tor::TOR_CONNECT_TIMEOUT,
-        Route::Tor.timeout_extension(),
-        true,
+        DialedFor::ExternalBackend,
     )
 }
 
+/// Whose dialed plain client one is, which sets its bounds and its host rule.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy)]
+enum DialedFor {
+    /// The updater's: its handshake given at least the updater's own bound,
+    /// and no request timeout to extend (each read is bounded instead).
+    Updater,
+    /// An external backend's: the route's bounds, its request timeouts
+    /// extended as the Eidola backend's are, and every local host refused.
+    ExternalBackend,
+}
+
 /// A plain (unattested) client whose every connection `dialer` opens, over
-/// Tor, with TLS to the platform's roots: the updater's and an external
-/// backend's on Tor, the second refusing every local host
-/// (`public_hosts_only`). Refused on a host's network, which carries no Tor.
+/// Tor or a proxy of the SOCKS pool (`route`), with TLS to the platform's
+/// roots: the updater's and an external backend's on either ([`DialedFor`]),
+/// the second refusing every local host (`public_hosts_only`). Refused on a
+/// host's network, which carries neither.
 #[cfg(not(target_family = "wasm"))]
 fn dialed_plain_client(
     transport: &Transport,
     dialer: Arc<dyn Dialer>,
+    route: Route,
     user_agent: Option<&'static str>,
     redirects: Redirects,
-    connect_timeout: Duration,
-    timeout_extension: Duration,
-    public_hosts_only: bool,
+    purpose: DialedFor,
 ) -> Result<Client, AppError> {
+    let (connect_timeout, timeout_extension, public_hosts_only) = match purpose {
+        DialedFor::Updater => (
+            route.attested_connect_timeout().max(UPDATE_CONNECT_TIMEOUT),
+            Duration::ZERO,
+            false,
+        ),
+        DialedFor::ExternalBackend => (
+            route.attested_connect_timeout(),
+            route.timeout_extension(),
+            true,
+        ),
+    };
     if transport.host.is_some() {
         return Err(AppError::TransportUnsupported {
-            transport: crate::backends::BackendTransport::Tor,
+            transport: match route {
+                Route::Socks => crate::backends::BackendTransport::Socks5h,
+                _ => crate::backends::BackendTransport::Tor,
+            },
         });
     }
     let client = Client::pipe(pipe::PipeClient {
@@ -491,9 +557,9 @@ fn dialed_plain_client(
         user_agent,
         redirects,
         connect_timeout: Some(connect_timeout),
-        attestation_deadline: Route::Tor.attestation_deadline(),
+        attestation_deadline: route.attestation_deadline(),
         timeout_extension,
-        route: Route::Tor,
+        route,
         idle: None,
         public_hosts_only,
     });
@@ -1189,19 +1255,28 @@ async fn barrier(durability: &Durability) -> Result<(), Error> {
 #[derive(Debug)]
 pub struct Error {
     kind: ErrorKind,
-    /// Why Tor could not carry the request, when a Tor dialer said so or a
-    /// Tor connection ran out of time opening.
-    tor: Option<crate::tor::TorFailure>,
-    /// The URL a relayed route refused to carry, before dialing anything
-    /// for it: the route's transport, and why.
-    target: Option<(
-        crate::backends::BackendTransport,
-        crate::backends::TransportTargetRefusal,
-    )>,
+    /// Why Tor or the SOCKS pool could not carry the request, when its
+    /// dialer said so or a connection over it ran out of time opening.
+    /// Boxed: the common case is none, and the error stays small.
+    relay: Option<Box<RelayFailure>>,
     /// The request certainly never left: it failed before any byte of it
     /// was written on any connection (no connection opened, a barrier or
     /// its body refused it first). Nothing of it reached a server.
     unsent: bool,
+}
+
+/// Why a relay (Tor, or a proxy of the SOCKS pool) could not carry a
+/// request.
+#[derive(Debug)]
+enum RelayFailure {
+    Tor(crate::tor::TorFailure),
+    Socks(crate::socks::SocksFailure),
+    /// The relayed route refused the request's URL before dialing anything
+    /// for it: the route's transport, and why.
+    Refused(
+        crate::backends::BackendTransport,
+        crate::backends::TransportTargetRefusal,
+    ),
 }
 
 #[derive(Debug)]
@@ -1219,8 +1294,7 @@ impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
         Self {
             kind: ErrorKind::Native(error),
-            tor: None,
-            target: None,
+            relay: None,
             unsent: false,
         }
     }
@@ -1230,8 +1304,7 @@ impl Error {
     fn builder(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Builder(message.into()),
-            tor: None,
-            target: None,
+            relay: None,
             // A request that could not be built was never sent.
             unsent: true,
         }
@@ -1240,8 +1313,7 @@ impl Error {
     fn request(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Request(message.into()),
-            tor: None,
-            target: None,
+            relay: None,
             unsent: false,
         }
     }
@@ -1258,7 +1330,10 @@ impl Error {
             TransportTargetRefusal::NoUrl => "this URL names no host",
         };
         Self {
-            target: Some((route.backend_transport(), refusal)),
+            relay: Some(Box::new(RelayFailure::Refused(
+                route.backend_transport(),
+                refusal,
+            ))),
             ..Self::request(format!("refused: over {}, {why}", route.record_name()))
                 .before_sending()
         }
@@ -1272,7 +1347,10 @@ impl Error {
         crate::backends::BackendTransport,
         crate::backends::TransportTargetRefusal,
     )> {
-        self.target.clone()
+        match self.relay.as_deref() {
+            Some(RelayFailure::Refused(transport, refusal)) => Some((transport.clone(), *refusal)),
+            _ => None,
+        }
     }
 
     /// The same failure, known to have happened before any byte of the
@@ -1290,13 +1368,34 @@ impl Error {
     }
 
     fn with_tor(mut self, failure: Option<crate::tor::TorFailure>) -> Self {
-        self.tor = failure;
+        if let Some(failure) = failure {
+            self.relay = Some(Box::new(RelayFailure::Tor(failure)));
+        }
         self
     }
 
     /// Why Tor could not carry the request, if that is what failed.
     pub(crate) fn tor_failure(&self) -> Option<crate::tor::TorFailure> {
-        self.tor.clone()
+        match self.relay.as_deref() {
+            Some(RelayFailure::Tor(failure)) => Some(failure.clone()),
+            _ => None,
+        }
+    }
+
+    fn with_socks(mut self, failure: Option<crate::socks::SocksFailure>) -> Self {
+        if let Some(failure) = failure {
+            self.relay = Some(Box::new(RelayFailure::Socks(failure)));
+        }
+        self
+    }
+
+    /// Why the SOCKS pool could not carry the request, if that is what
+    /// failed.
+    pub(crate) fn socks_failure(&self) -> Option<crate::socks::SocksFailure> {
+        match self.relay.as_deref() {
+            Some(RelayFailure::Socks(failure)) => Some(failure.clone()),
+            _ => None,
+        }
     }
 
     /// Whether the request certainly never left this process: it failed

@@ -109,18 +109,19 @@ impl BackendKind {
 /// is.
 ///
 /// **A transport is all or nothing for its backend, with no fallback.** With
-/// [`Self::Tor`], every request to a backend that resolves to it goes over
-/// Tor: for the Eidola backend a turn's, the catalog's, the account's,
-/// issuance, provisioning, recovery, a chore's and the local proxy's; for an
-/// external one its turns, chores, catalog and proxied requests. The updater
-/// follows the profile's transport. A request whose backend resolves to Tor
-/// can only be carried by a Tor dialer: a dial Tor cannot complete fails the
-/// request, and nothing falls back to a direct connection.
+/// [`Self::Tor`] or [`Self::Socks5h`], every request to a backend that
+/// resolves to it goes that way: for the Eidola backend a turn's, the
+/// catalog's, the account's, issuance, provisioning, recovery, a chore's and
+/// the local proxy's; for an external one its turns, chores, catalog and
+/// proxied requests. The updater follows the profile's transport. A request
+/// whose backend resolves to one can only be carried by that transport's
+/// dialer: a dial it cannot complete fails the request, and nothing falls
+/// back to a direct connection.
 ///
 /// **Serialized by the local control protocol** ([`crate::ipc`]) and stored
-/// by [`Self::as_str`]. A transport that needs its own settings (a SOCKS
-/// proxy's address and credentials) is a variant carrying them, with columns
-/// of its own beside `transport`.
+/// by [`Self::as_str`]. [`Self::Socks5h`] carries no settings: its pool is
+/// the profile's ([`crate::socks`]), one for every backend that resolves to
+/// it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -134,6 +135,10 @@ pub enum BackendTransport {
     /// on a host's network, and the wasm32 build, refuse it
     /// ([`AppError::TransportUnsupported`]).
     Tor,
+    /// The profile's pool of SOCKS5 proxies ([`crate::socks`]): each
+    /// isolation group through one proxy of the pool, names resolved by the
+    /// proxy, no fallback. Desktop builds only, as Tor.
+    Socks5h,
 }
 
 impl BackendTransport {
@@ -142,6 +147,7 @@ impl BackendTransport {
         match self {
             BackendTransport::Direct => "direct",
             BackendTransport::Tor => "tor",
+            BackendTransport::Socks5h => "socks5h",
         }
     }
 
@@ -149,6 +155,7 @@ impl BackendTransport {
         match s {
             "direct" => Some(BackendTransport::Direct),
             "tor" => Some(BackendTransport::Tor),
+            "socks5h" => Some(BackendTransport::Socks5h),
             _ => None,
         }
     }
@@ -165,6 +172,7 @@ impl BackendTransport {
         match self {
             BackendTransport::Direct => "clearnet",
             BackendTransport::Tor => "tor",
+            BackendTransport::Socks5h => "socks5h",
         }
     }
 
@@ -215,6 +223,8 @@ impl TransportSetting {
     pub const DIRECT: TransportSetting = TransportSetting::Fixed(BackendTransport::Direct);
     /// Over Tor, whatever the profile's transport.
     pub const TOR: TransportSetting = TransportSetting::Fixed(BackendTransport::Tor);
+    /// Through the profile's SOCKS pool, whatever the profile's transport.
+    pub const SOCKS5H: TransportSetting = TransportSetting::Fixed(BackendTransport::Socks5h);
 
     /// **The one resolution rule**: what a backend with this setting is
     /// reached over while the profile's transport is `default`.
@@ -354,6 +364,83 @@ pub(crate) async fn transport_default(
     conn: &turso::Connection,
 ) -> Result<BackendTransport, AppError> {
     BackendTransport::of_setting(db::get_network_transport(conn).await?.as_deref())
+}
+
+/// How the profile reaches the network: its transport, and the SOCKS pool a
+/// `socks5h` resolution draws its proxies from. Read in one place
+/// ([`network`]), so a client's dialer is drawn from the pool its identity
+/// names.
+#[derive(Clone)]
+pub(crate) struct Network {
+    /// The profile's transport ([`transport_default`]).
+    pub(crate) transport: BackendTransport,
+    /// The SOCKS pool.
+    pub(crate) socks: crate::socks::SocksPool,
+}
+
+impl Network {
+    /// What a connection carried over `transport` is, as one value: the
+    /// transport's name, and for `socks5h` the pool's digest — part of a
+    /// prefix-cache key's trust domain and of a client's identity, so a key
+    /// never travels two ways or through two pools, and a client or a kept
+    /// dialer made for one pool is never used for another.
+    pub(crate) fn identity(&self, transport: &BackendTransport) -> String {
+        match transport {
+            BackendTransport::Socks5h => format!("socks5h:{}", self.socks.digest()),
+            other => other.as_str().to_string(),
+        }
+    }
+}
+
+/// The profile's transport and SOCKS pool, as stored.
+pub(crate) async fn network(conn: &turso::Connection) -> Result<Network, AppError> {
+    Ok(Network {
+        transport: transport_default(conn).await?,
+        socks: socks_pool(conn).await?,
+    })
+}
+
+/// The SOCKS pool, as stored: a value this build does not know is a
+/// database error, never read as something else.
+pub(crate) async fn socks_pool(
+    conn: &turso::Connection,
+) -> Result<crate::socks::SocksPool, AppError> {
+    use crate::socks::{SocksCredentials, SocksEndpoint, SocksPreset, SocksProvider, SocksProxy};
+    let bad = |what: String| AppError::Database {
+        message: format!("the SOCKS pool holds {what}"),
+    };
+    let mut proxies = Vec::new();
+    for row in db::list_socks_proxies(conn).await? {
+        let port = u16::try_from(row.port).map_err(|_| bad(format!("port {}", row.port)))?;
+        proxies.push(SocksProxy {
+            endpoint: SocksEndpoint {
+                host: row.host,
+                port,
+            },
+            credentials: match (row.username, row.password) {
+                (Some(username), Some(password)) => Some(SocksCredentials { username, password }),
+                _ => None,
+            },
+        });
+    }
+    let stored = db::get_socks_preset(conn).await?;
+    let preset = match stored.provider.as_deref() {
+        None => None,
+        Some(name) => Some(SocksPreset {
+            provider: SocksProvider::parse(name)
+                .ok_or_else(|| bad(format!("an unknown provider `{name}`")))?,
+            countries: match stored.countries.as_deref() {
+                Some(json) => serde_json::from_str(json)
+                    .map_err(|e| bad(format!("unreadable countries: {e}")))?,
+                None => Vec::new(),
+            },
+        }),
+    };
+    Ok(crate::socks::SocksPool::new(
+        proxies,
+        preset,
+        stored.refreshed_at,
+    ))
 }
 
 /// **What `row`'s requests are carried over**: its setting, resolved against
@@ -612,7 +699,7 @@ impl Inner {
     /// filesystem and no subprocess, and the gate is per backend. Loads do not
     /// take it at all — a load that read a stale row is a different axis,
     /// closed by [`crate::local_models::BackendEpoch`].
-    async fn lock_backend_config(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock_backend_config(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut gates = self
                 .backend_config_gates
@@ -974,8 +1061,9 @@ impl Inner {
                 });
             }
             let current = db::get_backend(&conn, id).await?;
+            let network = network(&conn).await?;
             let domain =
-                crate::EidolaResolved::from_row(current.as_ref(), &default)?.cache_trust_domain();
+                crate::EidolaResolved::from_row(current.as_ref(), &network)?.cache_trust_domain();
             Ok((true, db::forget_cache_keys_outside(&conn, &domain).await?))
         }
         .await;
@@ -1054,8 +1142,8 @@ impl Inner {
             }
             db::set_network_transport(&conn, transport.as_str(), now_ms()).await?;
             let eidola = db::get_backend(&conn, EIDOLA_BACKEND_ID).await?;
-            let domain =
-                crate::EidolaResolved::from_row(eidola.as_ref(), &transport)?.cache_trust_domain();
+            let domain = crate::EidolaResolved::from_row(eidola.as_ref(), &network(&conn).await?)?
+                .cache_trust_domain();
             Ok(Some(db::forget_cache_keys_outside(&conn, &domain).await?))
         }
         .await;
@@ -1185,7 +1273,7 @@ impl Inner {
                 let conn = self.db_conn().await?;
                 self.eidola_models(&crate::EidolaResolved::from_row(
                     Some(row),
-                    &transport_default(&conn).await?,
+                    &network(&conn).await?,
                 )?)
                 .await
             }
@@ -1345,7 +1433,11 @@ mod tests {
     /// every spelling round-trips through the row and the wire.
     #[test]
     fn a_setting_resolves_to_its_own_transport_or_the_profiles() {
-        for default in [BackendTransport::Direct, BackendTransport::Tor] {
+        for default in [
+            BackendTransport::Direct,
+            BackendTransport::Tor,
+            BackendTransport::Socks5h,
+        ] {
             assert_eq!(TransportSetting::Default.resolve(&default), default);
             assert_eq!(
                 TransportSetting::DIRECT.resolve(&default),
@@ -1355,11 +1447,16 @@ mod tests {
                 TransportSetting::TOR.resolve(&default),
                 BackendTransport::Tor
             );
+            assert_eq!(
+                TransportSetting::SOCKS5H.resolve(&default),
+                BackendTransport::Socks5h
+            );
         }
         for setting in [
             TransportSetting::Default,
             TransportSetting::DIRECT,
             TransportSetting::TOR,
+            TransportSetting::SOCKS5H,
         ] {
             assert_eq!(
                 TransportSetting::parse(setting.as_str()),
@@ -1375,12 +1472,50 @@ mod tests {
             serde_json::to_value(TransportSetting::TOR).unwrap(),
             serde_json::json!({ "setting": "fixed", "transport": { "kind": "tor" } })
         );
+        assert_eq!(
+            serde_json::to_value(TransportSetting::SOCKS5H).unwrap(),
+            serde_json::json!({ "setting": "fixed", "transport": { "kind": "socks5h" } })
+        );
         assert_eq!(TransportSetting::parse("socks"), None);
         assert_eq!(
             BackendTransport::of_setting(None).unwrap(),
             BackendTransport::Direct
         );
         assert!(BackendTransport::of_setting(Some("default")).is_err());
+    }
+
+    /// **What a connection is carried over names the SOCKS pool**: a
+    /// `socks5h` identity changes with the pool's digest, and no other
+    /// transport's does.
+    #[test]
+    fn a_socks_identity_names_the_pool() {
+        use crate::socks::{SocksEndpoint, SocksPool, SocksProxy};
+        let network = |hosts: &[&str]| Network {
+            transport: BackendTransport::Direct,
+            socks: SocksPool::new(
+                hosts
+                    .iter()
+                    .map(|h| SocksProxy {
+                        endpoint: SocksEndpoint {
+                            host: (*h).into(),
+                            port: 1080,
+                        },
+                        credentials: None,
+                    })
+                    .collect(),
+                None,
+                None,
+            ),
+        };
+        let (one, two) = (network(&["a"]), network(&["a", "b"]));
+        assert_ne!(
+            one.identity(&BackendTransport::Socks5h),
+            two.identity(&BackendTransport::Socks5h)
+        );
+        for other in [BackendTransport::Direct, BackendTransport::Tor] {
+            assert_eq!(one.identity(&other), two.identity(&other));
+            assert_eq!(one.identity(&other), other.as_str());
+        }
     }
 
     /// **Any target may be reached directly; any other way needs https on a

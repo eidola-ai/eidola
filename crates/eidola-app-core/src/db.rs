@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 25;
+const LATEST_VERSION: i64 = 26;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -10175,6 +10175,151 @@ pub async fn set_network_transport(
         "INSERT INTO network_settings (id, transport, updated_at) VALUES (1, ?1, ?2) \
          ON CONFLICT(id) DO UPDATE SET transport = ?1, updated_at = ?2",
         (Value::Text(transport.to_string()), Value::Integer(now)),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+/// The SOCKS pool's preset, as stored: the provider, its countries (a JSON
+/// array) and when its list was last fetched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SocksPresetRow {
+    pub provider: Option<String>,
+    pub countries: Option<String>,
+    pub refreshed_at: Option<i64>,
+}
+
+/// The SOCKS pool's preset (all `None` when none was ever set).
+pub async fn get_socks_preset(conn: &Connection) -> Result<SocksPresetRow, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT socks_preset, socks_preset_countries, socks_refreshed_at \
+             FROM network_settings WHERE id = 1",
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    match rows.next().await.map_err(AppError::db)? {
+        Some(row) => Ok(SocksPresetRow {
+            provider: row.get::<Option<String>>(0).map_err(AppError::db)?,
+            countries: row.get::<Option<String>>(1).map_err(AppError::db)?,
+            refreshed_at: row.get::<Option<i64>>(2).map_err(AppError::db)?,
+        }),
+        None => Ok(SocksPresetRow::default()),
+    }
+}
+
+/// Write the SOCKS pool's preset.
+pub async fn set_socks_preset(
+    conn: &Connection,
+    preset: &SocksPresetRow,
+    now: i64,
+) -> Result<(), AppError> {
+    let text = |v: &Option<String>| v.clone().map(Value::Text).unwrap_or(Value::Null);
+    conn.execute(
+        "INSERT INTO network_settings \
+           (id, socks_preset, socks_preset_countries, socks_refreshed_at, updated_at) \
+         VALUES (1, ?1, ?2, ?3, ?4) \
+         ON CONFLICT(id) DO UPDATE SET socks_preset = ?1, socks_preset_countries = ?2, \
+           socks_refreshed_at = ?3, updated_at = ?4",
+        (
+            text(&preset.provider),
+            text(&preset.countries),
+            preset
+                .refreshed_at
+                .map(Value::Integer)
+                .unwrap_or(Value::Null),
+            Value::Integer(now),
+        ),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+/// One `socks_proxy` row.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SocksProxyRow {
+    pub host: String,
+    pub port: i64,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub provider: Option<String>,
+}
+
+/// Every proxy of the SOCKS pool, by address.
+pub async fn list_socks_proxies(conn: &Connection) -> Result<Vec<SocksProxyRow>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT host, port, username, password, provider FROM socks_proxy \
+             ORDER BY host, port",
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        out.push(SocksProxyRow {
+            host: row.get::<String>(0).map_err(AppError::db)?,
+            port: row.get::<i64>(1).map_err(AppError::db)?,
+            username: row.get::<Option<String>>(2).map_err(AppError::db)?,
+            password: row.get::<Option<String>>(3).map_err(AppError::db)?,
+            provider: row.get::<Option<String>>(4).map_err(AppError::db)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Add a proxy, or replace the one at its address.
+pub async fn put_socks_proxy(
+    conn: &Connection,
+    proxy: &SocksProxyRow,
+    now: i64,
+) -> Result<(), AppError> {
+    let text = |v: &Option<String>| v.clone().map(Value::Text).unwrap_or(Value::Null);
+    conn.execute(
+        "INSERT INTO socks_proxy (host, port, username, password, provider, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(host, port) DO UPDATE SET username = ?3, password = ?4, provider = ?5",
+        (
+            Value::Text(proxy.host.clone()),
+            Value::Integer(proxy.port),
+            text(&proxy.username),
+            text(&proxy.password),
+            text(&proxy.provider),
+            Value::Integer(now),
+        ),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+/// Remove the proxy at `host:port`; whether there was one.
+pub async fn remove_socks_proxy(
+    conn: &Connection,
+    host: &str,
+    port: i64,
+) -> Result<bool, AppError> {
+    let removed = conn
+        .execute(
+            "DELETE FROM socks_proxy WHERE host = ?1 AND port = ?2",
+            (Value::Text(host.to_string()), Value::Integer(port)),
+        )
+        .await
+        .map_err(AppError::db)?;
+    Ok(removed > 0)
+}
+
+/// Remove every proxy that came from `provider`'s list.
+pub async fn remove_provider_socks_proxies(
+    conn: &Connection,
+    provider: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "DELETE FROM socks_proxy WHERE provider = ?1",
+        (Value::Text(provider.to_string()),),
     )
     .await
     .map_err(AppError::db)?;

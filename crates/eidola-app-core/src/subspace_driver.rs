@@ -342,6 +342,8 @@ impl DelegationFailure {
             | AppError::Attestation { .. }
             // Tor could not carry the request to the model's endpoint.
             | AppError::Tor { .. }
+            // Nor could the SOCKS pool.
+            | AppError::Socks { .. }
             | AppError::Server { .. }
             | AppError::Credential { .. } => Self::Upstream,
             AppError::NoAccount

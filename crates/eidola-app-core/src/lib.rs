@@ -20,6 +20,7 @@ mod recorded;
 pub mod router;
 mod rt;
 pub mod search;
+pub mod socks;
 pub mod storage;
 pub mod subspace_driver;
 pub mod subspaces;
@@ -68,6 +69,10 @@ pub use local_models::{
     ExternalEngineBackend, LOCAL_MODEL_CATALOG, LocalCatalogEntry, LocalModelInfo,
     LocalModelStatus, LocalModelsState, ModelDownloadTarget, RunningEngine,
     catalog_entry_for_model_ref, resolve_model_download,
+};
+pub use socks::{
+    SocksCredentials, SocksEndpoint, SocksFailure, SocksPoolInfo, SocksPreset, SocksProvider,
+    SocksProxyInfo,
 };
 pub use subspace_driver::{
     ANCHOR_WAIT_GRACE, DelegationEnd, DelegationFailure, MAX_ATTEMPTS_PER_TAIL,
@@ -2591,11 +2596,18 @@ struct Inner {
     /// constructed at its first use and never otherwise ([`tor`]).
     #[cfg(not(target_family = "wasm"))]
     tor: tor::TorSlot,
-    /// The dialer each external backend reached over Tor sends on, by
-    /// backend id, with what it was made for: its transport and URL
-    /// ([`Inner::external_dialer`]).
+    /// The dialer each external backend reached over Tor or the SOCKS pool
+    /// sends on, by backend id, with what it was made for: what it is
+    /// reached over and its URL ([`Inner::external_dialer`]).
     #[cfg(not(target_family = "wasm"))]
     external_dialers: Mutex<std::collections::HashMap<String, KeptDialer>>,
+    /// The SOCKS pool's live isolation groups ([`socks`]).
+    #[cfg(not(target_family = "wasm"))]
+    socks: socks::SocksSlot,
+    /// **Test-only seam.** Where a provider's list is fetched from instead
+    /// of the provider (`AppCore::test_set_socks_list_url`).
+    #[cfg(feature = "test-support")]
+    socks_list_url: Mutex<Option<String>>,
     /// **Test-only seam.** Makes the eidola backend's declarations count as
     /// authoritative even though the harness reaches it through a base-URL
     /// override.
@@ -3013,8 +3025,8 @@ impl Inner {
         let forgotten = async {
             let conn = db::connect(database).await?;
             let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID).await?;
-            let default = backends::transport_default(&conn).await?;
-            let domain = EidolaResolved::from_row(row.as_ref(), &default)?.cache_trust_domain();
+            let network = backends::network(&conn).await?;
+            let domain = EidolaResolved::from_row(row.as_ref(), &network)?.cache_trust_domain();
             db::begin_write(&conn).await?;
             let forgotten = match db::forget_cache_keys_outside(&conn, &domain).await {
                 Ok(n) => {
@@ -3072,7 +3084,7 @@ impl Inner {
     async fn eidola_resolved(&self) -> Result<EidolaResolved, AppError> {
         let conn = self.db_conn().await?;
         let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID).await?;
-        EidolaResolved::from_row(row.as_ref(), &backends::transport_default(&conn).await?)
+        EidolaResolved::from_row(row.as_ref(), &backends::network(&conn).await?)
     }
 
     /// The public [`EidolaTrust`] DTO: the resolved bundle plus the
@@ -3240,7 +3252,7 @@ impl Inner {
             .collect();
         transport::attesting_client(
             &self.transport,
-            self.via(&eidola.transport)?,
+            self.via(&eidola.transport, &eidola.network)?,
             &allowed,
             &eidola.base_url,
             hardware_root_der.as_deref(),
@@ -3255,9 +3267,17 @@ impl Inner {
     /// connections with. **A backend that resolves to Tor gets a Tor dialer,
     /// and only a Tor dialer**: an isolation group of the core's Tor client
     /// (the client is constructed here, at its first use), or a refusal where
-    /// this core cannot carry Tor. There is no arm that hands Tor the direct
-    /// route. Every call is a new isolation group.
-    fn via(&self, transport: &backends::BackendTransport) -> Result<transport::Via, AppError> {
+    /// this core cannot carry Tor. **One that resolves to `socks5h` gets a
+    /// dialer through one proxy of `network`'s pool**, and only that: an
+    /// isolation group of its own ([`socks::SocksSlot::dialer`]), or a
+    /// refusal where this core cannot carry it or the pool is empty. There is
+    /// no arm that hands either the direct route. Every call is a new
+    /// isolation group.
+    fn via(
+        &self,
+        transport: &backends::BackendTransport,
+        network: &backends::Network,
+    ) -> Result<transport::Via, AppError> {
         match transport {
             backends::BackendTransport::Direct => Ok(transport::Via::Native),
             backends::BackendTransport::Tor => {
@@ -3269,19 +3289,34 @@ impl Inner {
                     transport: transport.clone(),
                 })
             }
+            backends::BackendTransport::Socks5h => {
+                self.check_transport_supported(transport)?;
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.refresh_socks_preset_if_stale(&network.socks);
+                    Ok(transport::Via::Socks(self.socks.dialer(&network.socks)?))
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    let _ = network;
+                    Err(AppError::TransportUnsupported {
+                        transport: transport.clone(),
+                    })
+                }
+            }
         }
     }
 
-    /// Whether this core can carry `transport`: Tor needs a desktop build
-    /// whose network and files are its own (not a host's, as the mobile
-    /// app's are).
+    /// Whether this core can carry `transport`: Tor and a SOCKS pool need a
+    /// desktop build whose network and files are its own (not a host's, as
+    /// the mobile app's are).
     pub(crate) fn check_transport_supported(
         &self,
         transport: &backends::BackendTransport,
     ) -> Result<(), AppError> {
         match transport {
             backends::BackendTransport::Direct => Ok(()),
-            backends::BackendTransport::Tor => {
+            backends::BackendTransport::Tor | backends::BackendTransport::Socks5h => {
                 let on_host = self.transport.has_host()
                     || matches!(self.files, storage::ProfileFiles::Host(_));
                 if cfg!(target_family = "wasm") || on_host {
@@ -3305,8 +3340,14 @@ impl Inner {
     /// The updater's client, over the profile's transport: with Tor on, every
     /// request the updater makes goes over Tor, on a circuit of its own.
     pub(crate) async fn update_client(&self) -> Result<crate::transport::Client, AppError> {
-        let transport = self.transport_default().await?;
-        updater::build_http_client(&self.transport, self.via(&transport)?)
+        let network = self.network().await?;
+        updater::build_http_client(&self.transport, self.via(&network.transport, &network)?)
+    }
+
+    /// The profile's transport and SOCKS pool.
+    pub(crate) async fn network(&self) -> Result<backends::Network, AppError> {
+        let conn = self.db_conn().await?;
+        backends::network(&conn).await
     }
 
     /// What some backend, or the profile, resolves to moved: an external
@@ -3467,8 +3508,8 @@ impl Inner {
         row: &db::BackendRow,
         purpose: ExternalPurpose,
     ) -> Result<ExternalClient, AppError> {
-        let default = self.transport_default().await?;
-        let transport = backends::resolved_transport(row, &default)?;
+        let network = self.network().await?;
+        let transport = backends::resolved_transport(row, &network.transport)?;
         if transport.is_direct() {
             let client = match purpose {
                 ExternalPurpose::Catalog => self.plain_client()?,
@@ -3480,7 +3521,7 @@ impl Inner {
         }
         self.check_transport_supported(&transport)?;
         backends::check_external_target(&transport, row.base_url.as_deref())?;
-        let client = self.external_client_over(row, &transport, purpose)?;
+        let client = self.external_client_over(row, &transport, &network, purpose)?;
         Ok(ExternalClient { client, transport })
     }
 
@@ -3490,11 +3531,12 @@ impl Inner {
         &self,
         row: &db::BackendRow,
         transport: &backends::BackendTransport,
+        network: &backends::Network,
         purpose: ExternalPurpose,
     ) -> Result<crate::transport::Client, AppError> {
-        let dialer = self.external_dialer(row, transport)?;
+        let (dialer, route) = self.external_dialer(row, transport, network)?;
         let (user_agent, redirects) = purpose.shape();
-        transport::external_tor_client(&self.transport, dialer, user_agent, redirects)
+        transport::external_dialed_client(&self.transport, dialer, route, user_agent, redirects)
     }
 
     #[cfg(target_family = "wasm")]
@@ -3502,6 +3544,7 @@ impl Inner {
         &self,
         _row: &db::BackendRow,
         transport: &backends::BackendTransport,
+        _network: &backends::Network,
         _purpose: ExternalPurpose,
     ) -> Result<crate::transport::Client, AppError> {
         Err(AppError::TransportUnsupported {
@@ -3510,40 +3553,56 @@ impl Inner {
     }
 
     /// **One isolation group per external backend**: the dialer its every
-    /// request goes out on, kept until what it is reached over or its URL
-    /// changes. An external backend's API key already links its requests to
-    /// one another, so a circuit per request would hide nothing, while one
-    /// group keeps them off every other backend's circuits.
+    /// request goes out on, kept until what it is reached over (the
+    /// transport, and for `socks5h` the pool) or its URL changes. An external
+    /// backend's API key already links its requests to one another, so a
+    /// circuit or a proxy per request would hide nothing, while one group
+    /// keeps them off every other backend's circuits and proxies.
     #[cfg(not(target_family = "wasm"))]
     fn external_dialer(
         &self,
         row: &db::BackendRow,
         transport: &backends::BackendTransport,
-    ) -> Result<Arc<dyn transport::Dialer>, AppError> {
+        network: &backends::Network,
+    ) -> Result<(Arc<dyn transport::Dialer>, transport::Route), AppError> {
         let identity = format!(
             "{}/{}",
-            transport.as_str(),
+            network.identity(transport),
             row.base_url.as_deref().unwrap_or_default()
         );
         let mut kept = self
             .external_dialers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((held, dialer)) = kept.get(&row.id)
-            && *held == identity
+        if let Some(held) = kept.get(&row.id)
+            && held.identity == identity
         {
-            return Ok(Arc::clone(dialer));
+            // A kept group is drawn from the pool no more, so the pool's
+            // list is checked for its age here, as `via` checks it for a
+            // new group: an external backend may be all that uses the pool.
+            if held.route == transport::Route::Socks {
+                self.refresh_socks_preset_if_stale(&network.socks);
+            }
+            return Ok((Arc::clone(&held.dialer), held.route));
         }
-        let dialer = match self.via(transport)? {
-            transport::Via::Tor(dialer) => dialer,
+        let (dialer, route) = match self.via(transport, network)? {
+            transport::Via::Tor(dialer) => (dialer, transport::Route::Tor),
+            transport::Via::Socks(dialer) => (dialer, transport::Route::Socks),
             transport::Via::Native => {
                 return Err(AppError::Internal {
                     message: format!("backend `{}` resolved to no dialer of its own", row.id),
                 });
             }
         };
-        kept.insert(row.id.clone(), (identity, Arc::clone(&dialer)));
-        Ok(dialer)
+        kept.insert(
+            row.id.clone(),
+            KeptDialer {
+                identity,
+                route,
+                dialer: Arc::clone(&dialer),
+            },
+        );
+        Ok((dialer, route))
     }
 
     /// Forget the dialer kept for external backend `id` (every one, for
@@ -3565,6 +3624,16 @@ impl Inner {
         }
         #[cfg(target_family = "wasm")]
         let _ = id;
+    }
+
+    /// Forget every external backend's dialer through the SOCKS pool: the
+    /// pool changed, and a group holds its proxy only while it lives.
+    pub(crate) fn forget_socks_external_dialers(&self) {
+        #[cfg(not(target_family = "wasm"))]
+        self.external_dialers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, held| held.route != transport::Route::Socks);
     }
 
     /// Is what this eidola connection says about its models a fact this
@@ -3593,10 +3662,14 @@ impl Inner {
     }
 }
 
-/// An external backend's kept dialer, with what it was made for: its
-/// transport and URL ([`Inner::external_dialer`]).
+/// An external backend's kept dialer, with what it was made for: what it is
+/// reached over and its URL ([`Inner::external_dialer`]), and its route.
 #[cfg(not(target_family = "wasm"))]
-type KeptDialer = (String, Arc<dyn transport::Dialer>);
+struct KeptDialer {
+    identity: String,
+    route: transport::Route,
+    dialer: Arc<dyn transport::Dialer>,
+}
 
 /// What an external backend's client is for: the `User-Agent` and redirect
 /// rule of the plain client a direct connection uses for it, which a client
@@ -3647,13 +3720,19 @@ struct EidolaResolved {
     /// What every request to the backend is carried over: its row's
     /// setting, resolved against the profile's transport.
     transport: backends::BackendTransport,
+    /// The profile's network as it was read with the row: the SOCKS pool a
+    /// `socks5h` resolution draws its dialer from, the pool its trust domain
+    /// names.
+    network: backends::Network,
 }
 
 impl EidolaResolved {
     /// The trust domain a prefix-cache key minted for this connection belongs
     /// to ([`prefix_cache::trust_domain`]): the resolved base URL, every
-    /// member of the trust bundle, pinned or overridden alike, and the
-    /// transport, so no key travels both over Tor and directly.
+    /// member of the trust bundle, pinned or overridden alike, and what the
+    /// connection is carried over ([`backends::Network::identity`]: the
+    /// transport, and the SOCKS pool's digest), so no key travels both over
+    /// Tor and directly, or through two pools.
     fn cache_trust_domain(&self) -> String {
         let measurements =
             serde_json::to_string(&self.measurements).unwrap_or_else(|_| String::new());
@@ -3662,35 +3741,29 @@ impl EidolaResolved {
             &measurements,
             self.hardware_root_ca.as_deref(),
             self.hardware_intermediate_ca.as_deref(),
-            self.transport.as_str(),
+            &self.network.identity(&self.transport),
         )
     }
 
     /// How much longer than a direct connection one to this backend may take
     /// to open and attest: what a caller's own bound on an exchange adds.
     fn connection_allowance(&self) -> std::time::Duration {
-        match self.transport {
-            backends::BackendTransport::Tor => transport::Route::Tor.timeout_extension(),
-            backends::BackendTransport::Direct => std::time::Duration::ZERO,
-        }
+        transport::Route::of(&self.transport, false).timeout_extension()
     }
 
     /// Which way a client of this backend on a core reaching the network
     /// through `core` goes.
     fn route(&self, core: &transport::Transport) -> transport::Route {
-        match (&self.transport, core.has_host()) {
-            (backends::BackendTransport::Tor, _) => transport::Route::Tor,
-            (_, true) => transport::Route::Host,
-            (_, false) => transport::Route::Direct,
-        }
+        transport::Route::of(&self.transport, core.has_host())
     }
 
     /// The row's bundle, its transport resolved against the profile's
-    /// (`default`): a missing row follows the profile's.
+    /// (`network.transport`): a missing row follows the profile's.
     fn from_row(
         row: Option<&db::BackendRow>,
-        default: &backends::BackendTransport,
+        network: &backends::Network,
     ) -> Result<Self, AppError> {
+        let default = &network.transport;
         let base_url_override = row.and_then(|r| r.base_url.clone());
         let base_url_is_override = base_url_override.is_some();
         let base_url = base_url_override.unwrap_or_else(|| trust_root::SERVER_URL.to_string());
@@ -3724,6 +3797,7 @@ impl EidolaResolved {
                 Some(row) => backends::resolved_transport(row, default)?,
                 None => backends::TransportSetting::Default.resolve(default),
             },
+            network: network.clone(),
         })
     }
 }
@@ -8192,10 +8266,8 @@ impl Inner {
                 // above — resolve its connection + trust bundle straight from
                 // it (base URL / measurements / hardware CAs, falling back to
                 // the embedded pin per column).
-                let eidola = EidolaResolved::from_row(
-                    Some(&backend),
-                    &backends::transport_default(&db_conn).await?,
-                )?;
+                let eidola =
+                    EidolaResolved::from_row(Some(&backend), &backends::network(&db_conn).await?)?;
                 let base_url = eidola.base_url.clone();
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
@@ -12370,6 +12442,54 @@ impl AppCore {
         self.inner.tor.constructions()
     }
 
+    /// **Test-only seam.** Fetch a provider's list from `url` instead of
+    /// the provider's own.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_set_socks_list_url(&self, url: String) {
+        *self
+            .inner
+            .socks_list_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(url);
+    }
+
+    /// **Test-only seam.** Make the SOCKS preset's list `age` old, as if it
+    /// were last fetched that long ago; nothing else about the pool moves.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_age_socks_list(&self, age: std::time::Duration) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                let conn = inner.db_conn().await?;
+                let at =
+                    now_ms().saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
+                conn.execute(
+                    "UPDATE network_settings SET socks_refreshed_at = ?1 WHERE id = 1",
+                    (at,),
+                )
+                .await
+                .map_err(AppError::db)?;
+                Ok(())
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// **Test-only seam.** How many live isolation groups hold each proxy of
+    /// the SOCKS pool, by its `host:port`.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    pub fn test_socks_live_groups(&self) -> std::collections::BTreeMap<String, usize> {
+        self.inner
+            .socks
+            .live()
+            .into_iter()
+            .map(|(endpoint, n)| (endpoint.to_string(), n))
+            .collect()
+    }
+
     /// **Test-only seam.** Put the Tor client to sleep after `idle` unused
     /// instead of [`tor::TOR_IDLE_BEFORE_DORMANT`]. Set before the first Tor
     /// request.
@@ -12552,6 +12672,10 @@ impl AppCore {
                 tor,
                 #[cfg(not(target_family = "wasm"))]
                 external_dialers: Mutex::new(std::collections::HashMap::new()),
+                #[cfg(not(target_family = "wasm"))]
+                socks: socks::SocksSlot::default(),
+                #[cfg(feature = "test-support")]
+                socks_list_url: Mutex::new(None),
                 #[cfg(feature = "test-support")]
                 trust_declared_capabilities: std::sync::atomic::AtomicBool::new(false),
                 cache_clock: cache_clock.clone(),
@@ -13655,6 +13779,92 @@ impl AppCore {
         let inner = self.inner.clone();
         self.runtime
             .spawn(async move { inner.tor_bootstrap().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// The SOCKS pool a `socks5h` resolution draws its proxies from: every
+    /// proxy (its username, never its password), and the provider whose list
+    /// fills it.
+    pub async fn socks_pool(&self) -> Result<SocksPoolInfo, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.socks_pool_info().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Add a proxy to the SOCKS pool, or replace the credentials of the one
+    /// at its address. Without credentials, each isolation group offers fresh
+    /// ones of its own beside no authentication; with them, they are used as
+    /// given. A change of the pool is a change of the transport for
+    /// everything resolving to `socks5h`: every prefix-cache key outside the
+    /// trust domain it leaves is forgotten, and every pooled client and kept
+    /// dialer through the pool is retired. Refused ([`AppError::Config`]) for
+    /// the proxy of the VPN server this machine is connected to, and with
+    /// [`AppError::TransportUnsupported`] where this core cannot carry the
+    /// transport. Emits [`Change::Backends`].
+    pub async fn add_socks_proxy(
+        &self,
+        endpoint: SocksEndpoint,
+        credentials: Option<SocksCredentials>,
+    ) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                inner
+                    .write_socks_pool(socks::PoolWrite::Put {
+                        endpoint,
+                        credentials,
+                    })
+                    .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Remove a proxy from the SOCKS pool, as [`Self::add_socks_proxy`]
+    /// changes it. [`AppError::NotConfigured`] when it is not there. A proxy
+    /// a provider's list put there comes back with the list's next fetch.
+    pub async fn remove_socks_proxy(&self, endpoint: SocksEndpoint) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                inner
+                    .write_socks_pool(socks::PoolWrite::Remove(endpoint))
+                    .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Fill the SOCKS pool from a provider's list (`Some`): fetched now by
+    /// the plain client, then again at most daily while something uses the
+    /// pool, or on demand ([`Self::refresh_socks_preset`]); the proxy of the
+    /// server a VPN is connected to is never among them. Nothing is written
+    /// when the fetch fails or names no proxies. `None` removes the preset
+    /// and every proxy its list put there; proxies entered by hand stay. A
+    /// change of the pool's membership is a change of the transport, as for
+    /// [`Self::add_socks_proxy`].
+    pub async fn set_socks_preset(&self, preset: Option<SocksPreset>) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                match preset {
+                    Some(preset) => inner.set_socks_preset(preset).await,
+                    None => inner.write_socks_pool(socks::PoolWrite::ClearPreset).await,
+                }
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Fetch the preset's list again now. [`AppError::NotConfigured`] when no
+    /// provider's list fills the pool.
+    pub async fn refresh_socks_preset(&self) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.refresh_socks_preset().await })
             .await
             .map_err(join_err)?
     }
@@ -23128,9 +23338,10 @@ mod tests {
             let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID)
                 .await
                 .unwrap();
-            let here = EidolaResolved::from_row(row.as_ref(), &backends::BackendTransport::Direct)
-                .unwrap()
-                .cache_trust_domain();
+            let here =
+                EidolaResolved::from_row(row.as_ref(), &backends::network(&conn).await.unwrap())
+                    .unwrap()
+                    .cache_trust_domain();
             let mut keys = Vec::new();
             // A lineage keyed by a build that resolved another domain, never
             // used since; and one keyed under this build's.

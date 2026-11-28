@@ -720,13 +720,11 @@ impl Inner {
         }
         .unwrap_or_default();
         let scans = futures_util::future::join_all(plans.iter().map(|(row, _, _, _)| async {
-            // A backend reached over Tor is given the longer time a Tor
-            // connection may take to open, on top of the bound.
+            // A backend reached over Tor or a SOCKS proxy is given the longer
+            // time such a connection may take to open, on top of the bound.
             let allowance = match crate::backends::resolved_transport(row, &default) {
-                Ok(crate::BackendTransport::Tor) => {
-                    crate::transport::Route::Tor.timeout_extension()
-                }
-                _ => std::time::Duration::ZERO,
+                Ok(transport) => crate::transport::Route::of(&transport, false).timeout_extension(),
+                Err(_) => std::time::Duration::ZERO,
             };
             tokio::time::timeout(
                 model_list_timeout() + allowance,
@@ -974,7 +972,7 @@ impl Inner {
                 let db_conn = self.db_conn().await?;
                 let eidola = EidolaResolved::from_row(
                     Some(backend),
-                    &crate::backends::transport_default(&db_conn).await?,
+                    &crate::backends::network(&db_conn).await?,
                 )?;
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;

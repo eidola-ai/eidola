@@ -11931,10 +11931,12 @@ fn a_request_that_never_left_does_not_count_as_a_use() {
 }
 
 /// A dialer over TCP that, once armed, lets `allow` more dials through and
-/// fails every one after it as Tor would.
+/// fails every one after it as Tor would, or (`socks`) as the SOCKS pool's
+/// dialer would.
 struct DialSwitch {
     armed: std::sync::atomic::AtomicBool,
     allow: std::sync::atomic::AtomicI64,
+    socks: bool,
 }
 
 impl eidola_app_core::transport::Dialer for DialSwitch {
@@ -11950,9 +11952,16 @@ impl eidola_app_core::transport::Dialer for DialSwitch {
             if self.armed.load(std::sync::atomic::Ordering::SeqCst)
                 && self.allow.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) <= 0
             {
-                return Err(eidola_app_core::tor::test_tor_dial_error(
-                    eidola_app_core::TorFailure::Refused,
-                ));
+                return Err(if self.socks {
+                    eidola_app_core::socks::test_socks_dial_error(
+                        eidola_app_core::SocksFailure::Refused {
+                            proxy: "127.0.0.1:1080".into(),
+                            code: 5,
+                        },
+                    )
+                } else {
+                    eidola_app_core::tor::test_tor_dial_error(eidola_app_core::TorFailure::Refused)
+                });
             }
             eidola_app_core::transport::TcpDialer.dial(host, port).await
         })
@@ -11965,21 +11974,25 @@ impl eidola_app_core::transport::Dialer for DialSwitch {
 /// `active` again with its whole balance — and nothing is asked of the
 /// gateway, not even the recovery that would record the spend as one that
 /// never arrived and charge its fee. Over the pipe client the harness runs
-/// on, which dials for every request.
+/// on, which dials for every request, with a dial failing as Tor's does and
+/// as the SOCKS pool's does.
 #[test]
 fn a_request_that_never_left_releases_its_hold() {
     for streaming in [false, true] {
-        run(move || never_left_releases_its_hold(streaming));
+        for socks in [false, true] {
+            run(move || never_left_releases_its_hold(streaming, socks));
+        }
     }
 }
 
-fn never_left_releases_its_hold(streaming: bool) {
+fn never_left_releases_its_hold(streaming: bool, socks: bool) {
     {
         let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
         let dir = tempfile::tempdir().expect("tempdir");
         let switch = std::sync::Arc::new(DialSwitch {
             armed: false.into(),
             allow: std::sync::atomic::AtomicI64::new(0),
+            socks,
         });
         let core = AppCore::with_test_http_client(
             dir.path().to_path_buf(),
@@ -12019,15 +12032,27 @@ fn never_left_releases_its_hold(streaming: bool) {
                 .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
                 .expect_err("the completion never left")
         };
-        assert!(
-            matches!(
-                err,
-                AppError::Tor {
-                    failure: eidola_app_core::TorFailure::Refused
-                }
-            ),
-            "{err:?}"
-        );
+        if socks {
+            assert!(
+                matches!(
+                    err,
+                    AppError::Socks {
+                        failure: eidola_app_core::SocksFailure::Refused { code: 5, .. }
+                    }
+                ),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    err,
+                    AppError::Tor {
+                        failure: eidola_app_core::TorFailure::Refused
+                    }
+                ),
+                "{err:?}"
+            );
+        }
         assert_eq!(mock.models_hits(), 1, "the catalog fetch went through");
         assert_eq!(mock.chat_hits(), 0, "the completion did not");
         assert_eq!(
@@ -12055,7 +12080,7 @@ fn never_left_releases_its_hold(streaming: bool) {
             "the same credential, active again"
         );
 
-        // The same credential pays the next turn once Tor is back.
+        // The same credential pays the next turn once the transport is back.
         switch
             .armed
             .store(false, std::sync::atomic::Ordering::SeqCst);

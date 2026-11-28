@@ -67,7 +67,8 @@ pub(super) struct PipeClient {
     /// this client's connections may take to open ([`Route`]).
     pub(super) timeout_extension: Duration,
     /// Which way its connections go: what the Record names their transport,
-    /// and whether a failure to open one is Tor's to explain.
+    /// and whether a failure to open one is Tor's or the SOCKS pool's to
+    /// explain.
     pub(super) route: Route,
     /// The connections this client keeps for its own later requests; `None`
     /// for a client that keeps none.
@@ -469,28 +470,38 @@ impl PipeClient {
     }
 
     /// `step` within the connect timeout, its error as this transport's: a
-    /// Tor dialer's reason kept ([`crate::tor::TorDialFailure`]), and a Tor
-    /// connection that ran out of time opening reported as Tor's timeout.
+    /// Tor dialer's reason kept ([`crate::tor::TorDialFailure`]), and the
+    /// SOCKS dialer's ([`crate::socks::SocksDialFailure`]), and a Tor or SOCKS
+    /// connection that ran out of time opening reported as its route's
+    /// timeout.
     async fn bounded<T>(
         &self,
         step: impl Future<Output = Result<T, tinfoil_verifier::Error>>,
     ) -> Result<T, Error> {
         let done = match self.connect_timeout {
             Some(timeout) => rt::timeout(timeout, step).await.map_err(|_| {
-                Error::request("connection timed out").with_tor(
-                    (self.route == Route::Tor).then_some(crate::tor::TorFailure::TimedOut),
-                )
+                Error::request("connection timed out")
+                    .with_tor(
+                        (self.route == Route::Tor).then_some(crate::tor::TorFailure::TimedOut),
+                    )
+                    .with_socks(
+                        (self.route == Route::Socks)
+                            .then_some(crate::socks::SocksFailure::TimedOut),
+                    )
             })?,
             None => step.await,
         };
         done.map_err(|e| {
-            let tor = match &e {
-                tinfoil_verifier::Error::Dial { source, .. } => {
-                    crate::tor::TorDialFailure::of(source)
-                }
-                _ => None,
+            let (tor, socks) = match &e {
+                tinfoil_verifier::Error::Dial { source, .. } => (
+                    crate::tor::TorDialFailure::of(source),
+                    crate::socks::SocksDialFailure::of(source),
+                ),
+                _ => (None, None),
             };
-            Error::request(e.to_string()).with_tor(tor)
+            Error::request(e.to_string())
+                .with_tor(tor)
+                .with_socks(socks)
         })
     }
 }

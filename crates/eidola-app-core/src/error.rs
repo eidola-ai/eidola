@@ -106,9 +106,19 @@ pub enum AppError {
     #[error("{failure}")]
     Tor { failure: crate::tor::TorFailure },
 
-    /// A transport this core cannot carry was asked of a backend: Tor on a
-    /// core whose network or files its host owns (the mobile app), or on
-    /// the wasm32 build. Refused before anything was written.
+    /// A request to a backend whose transport resolves to `socks5h` (or the
+    /// updater's, under the profile's transport) could not be carried by the
+    /// SOCKS pool, for the reason given: no proxies, a proxy unreachable (as
+    /// a VPN's in-tunnel proxies are with the VPN off), its authentication
+    /// or the connection refused, or a timeout. Nothing of the request was
+    /// sent, nothing was retried through another proxy, and nothing fell back
+    /// to another transport.
+    #[error("{failure}")]
+    Socks { failure: crate::socks::SocksFailure },
+
+    /// A transport this core cannot carry was asked of a backend: Tor or the
+    /// SOCKS pool on a core whose network or files its host owns (the mobile
+    /// app), or on the wasm32 build. Refused before anything was written.
     #[error("this build of Eidola cannot reach a backend over {transport}")]
     TransportUnsupported {
         transport: crate::backends::BackendTransport,
@@ -446,6 +456,9 @@ impl AppError {
     pub(crate) fn from_request(e: crate::transport::Error) -> Self {
         if let Some(failure) = e.tor_failure() {
             return AppError::Tor { failure };
+        }
+        if let Some(failure) = e.socks_failure() {
+            return AppError::Socks { failure };
         }
         if let Some((transport, refusal)) = e.target_refusal() {
             return AppError::TransportTargetRefused { transport, refusal };

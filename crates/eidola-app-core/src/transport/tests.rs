@@ -515,14 +515,52 @@ async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
         ),
         "a host's core never carries Tor"
     );
+    let (client, built) = build(Transport::default(), Via::Socks(Arc::new(TcpDialer)))
+        .await
+        .expect("a SOCKS client");
+    assert_eq!(built, Route::Socks);
+    assert_eq!(built.record_name(), "socks5h");
+    match client.kind {
+        ClientKind::Pipe(pipe) => {
+            assert_eq!(pipe.route, Route::Socks);
+            assert_eq!(
+                pipe.connect_timeout,
+                Some(crate::socks::SOCKS_CONNECT_TIMEOUT)
+            );
+            assert_eq!(
+                pipe.attestation_deadline,
+                crate::socks::SOCKS_ATTESTATION_DEADLINE
+            );
+            assert!(pipe.timeout_extension > Duration::ZERO);
+            assert!(pipe.timeout_extension < Route::Tor.timeout_extension());
+        }
+        #[allow(unreachable_patterns)]
+        _ => panic!("a dialed client"),
+    }
+    assert!(
+        matches!(
+            build(
+                Transport::new(Some(host())),
+                Via::Socks(Arc::new(TcpDialer))
+            )
+            .await,
+            Err(AppError::TransportUnsupported {
+                transport: BackendTransport::Socks5h
+            })
+        ),
+        "a host's core never carries the SOCKS pool"
+    );
     let identities = [
         Transport::default().eidola_dialer_identity(&BackendTransport::Direct),
         Transport::new(Some(host())).eidola_dialer_identity(&BackendTransport::Direct),
         Transport::default().eidola_dialer_identity(&BackendTransport::Tor),
+        Transport::default().eidola_dialer_identity(&BackendTransport::Socks5h),
     ];
-    assert_ne!(identities[0], identities[1]);
-    assert_ne!(identities[0], identities[2]);
-    assert_ne!(identities[1], identities[2]);
+    for (i, a) in identities.iter().enumerate() {
+        for b in &identities[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
 }
 
 /// A dialer that records the port of every dial it makes over TCP.
@@ -536,10 +574,10 @@ impl Dialer for Recording {
 }
 
 /// **A relayed route sends nothing that is not `https`**: the updater's
-/// client over Tor, which follows redirects, refuses a plain URL before
+/// client over Tor or the SOCKS pool, which follows redirects, refuses a plain URL before
 /// dialing anything, and a hop from an `https` URL to a plain one before
-/// dialing it — the exit would read that request and could rewrite its
-/// answer.
+/// dialing it — the exit or the proxy would read that request and could
+/// rewrite its answer.
 #[tokio::test]
 async fn a_relayed_client_sends_nothing_but_https() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
@@ -570,53 +608,50 @@ async fn a_relayed_client_sends_nothing_but_https() {
     .unwrap();
     let transport = Transport::default();
     transport.test_trust_tls_root(front.tls_ca_der.clone());
-    let dials = Arc::new(Mutex::new(Vec::new()));
-    let client = update_client(&transport, Via::Tor(Arc::new(Recording(dials.clone())))).unwrap();
+    type Relay = fn(Arc<dyn Dialer>) -> Via;
+    let relays: [(Relay, crate::backends::BackendTransport); 2] = [
+        (Via::Tor, crate::backends::BackendTransport::Tor),
+        (Via::Socks, crate::backends::BackendTransport::Socks5h),
+    ];
+    for (via, expected) in relays {
+        let dials = Arc::new(Mutex::new(Vec::new()));
+        let client = update_client(&transport, via(Arc::new(Recording(dials.clone())))).unwrap();
+        let refused = Some((
+            expected.clone(),
+            crate::backends::TransportTargetRefusal::NotHttps,
+        ));
 
-    let err = client
-        .get(plain.clone())
-        .send()
-        .await
-        .err()
-        .expect("a plain URL over Tor is refused");
-    assert_eq!(
-        err.target_refusal(),
-        Some((
-            crate::backends::BackendTransport::Tor,
-            crate::backends::TransportTargetRefusal::NotHttps
-        ))
-    );
-    assert!(err.never_left());
-    assert!(dials.lock().unwrap().is_empty(), "nothing dialed for it");
+        let err = client
+            .get(plain.clone())
+            .send()
+            .await
+            .err()
+            .expect("a plain URL over a relay is refused");
+        assert_eq!(err.target_refusal(), refused, "{expected:?}");
+        assert!(err.never_left());
+        assert!(dials.lock().unwrap().is_empty(), "nothing dialed for it");
 
-    let err = client
-        .get(format!(
-            "https://127.0.0.1:{}/release",
-            front.local_addr.port()
-        ))
-        .send()
-        .await
-        .err()
-        .expect("a redirect to a plain URL over Tor is refused");
-    assert_eq!(
-        err.target_refusal(),
-        Some((
-            crate::backends::BackendTransport::Tor,
-            crate::backends::TransportTargetRefusal::NotHttps
-        ))
-    );
-    assert!(!err.never_left(), "its first hop was sent");
-    assert_eq!(
-        *dials.lock().unwrap(),
-        vec![front.local_addr.port()],
-        "only the https hop was dialed"
-    );
-    let asked: Vec<String> = upstream
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.url.path().to_string())
-        .collect();
-    assert_eq!(asked, vec!["/release"], "the plain URL was never asked for");
+        let before = upstream.received_requests().await.unwrap().len();
+        let err = client
+            .get(format!(
+                "https://127.0.0.1:{}/release",
+                front.local_addr.port()
+            ))
+            .send()
+            .await
+            .err()
+            .expect("a redirect to a plain URL over a relay is refused");
+        assert_eq!(err.target_refusal(), refused, "{expected:?}");
+        assert!(!err.never_left(), "its first hop was sent");
+        assert_eq!(
+            *dials.lock().unwrap(),
+            vec![front.local_addr.port()],
+            "only the https hop was dialed"
+        );
+        let asked: Vec<String> = upstream.received_requests().await.unwrap()[before..]
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(asked, vec!["/release"], "the plain URL was never asked for");
+    }
 }
