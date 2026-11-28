@@ -16,9 +16,9 @@ No privacy claim is meaningful without stating *who* you are defending against �
 
 **Capability.** Watches all encrypted packets between your device and Eidola's servers (your ISP, Wi-Fi operator, or transit carriers).
 
-**What stops them.** TLS terminated directly inside the gateway enclave protects message confidentiality and integrity. Response shaping — fixed-size frames on a fixed clock tick for streamed answers, and size-bucketed non-streaming responses — hides individual token sizes and timing ([Response shaping](architecture.md#response-shaping)).
+**What stops them.** TLS terminated directly inside the gateway enclave protects message confidentiality and integrity. [Traffic shaping](architecture.md#traffic-shaping) — fixed-size frames on a fixed clock tick for streamed answers, size-bucketed non-streaming responses, and power-of-two size bucketing on every chat request sent by Eidola's own clients — hides individual token sizes, inter-token timing, and exact per-turn conversation growth on your connection to the gateway.
 
-**Residual exposure.** Network metadata remains visible: your IP address, when connections happen, the size of each outgoing request (requests are not padded yet), and how long each response runs. Users who need network-layer anonymity should connect through Tor or a trusted VPN with a large userbase ([Network and metadata](gaps.md#network-and-metadata)).
+**Residual exposure.** Network metadata remains visible: your IP address, when connections happen, coarse request size buckets as a long conversation grows (and exact request sizes on the gateway-to-engine hop, which is not padded yet), and how long each response runs. Users who need network-layer anonymity should connect through Tor or a trusted VPN with a large userbase ([Network and metadata](gaps.md#network-and-metadata)).
 
 ### An active network attacker (MITM)
 
@@ -80,7 +80,7 @@ Confidential-compute hardware isolates enclave memory from the host OS, but does
 
 ### Traffic analysis
 
-Beyond hiding individual token sizes and timing via response shaping, Eidola does not defend against network traffic analysis. Connection timing, IP addresses, request sizes, and total response durations remain visible to network observers; users needing metadata anonymity should layer Eidola over Tor or a trusted VPN with a large userbase ([Network and metadata](gaps.md#network-and-metadata)).
+Beyond hiding individual token sizes, inter-token timing, and exact per-turn request sizes on the client hop via [traffic shaping](architecture.md#traffic-shaping), Eidola does not defend against network traffic analysis. Connection timing, IP addresses, coarse request buckets (and unpadded request sizes between the gateway and engines), and total response durations remain visible to network observers; users needing metadata anonymity should layer Eidola over Tor or a trusted VPN with a large userbase ([Network and metadata](gaps.md#network-and-metadata)).
 
 ### Voluntary user disclosure
 

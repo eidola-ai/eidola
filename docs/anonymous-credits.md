@@ -113,7 +113,7 @@ But ordinary "automatic cache discounts" break anonymous billing in two ways:
 
 If the model is still writing when it hits that ceiling, your app automatically sends a follow-up continuation request under the same prefix-cache key — declaring the original prompt as cached so it is cheap to resume — and stitches the answer together seamlessly. If a continuation fails or runs out of wallet funds, everything generated so far is kept in your conversation with a button to continue later.
 
-*(Trade-off: a very long answer becomes a short sequence of back-to-back requests, which is visible as sequential database writes and growing request sizes; see [Known gaps](gaps.md#database-spend-timing).)*
+*(Trade-off: a very long answer becomes a short sequence of back-to-back requests, which is visible as sequential database writes and — on the unpadded engine hop or when a continuation crosses a bucket boundary — growing request sizes; see [Known gaps](gaps.md#database-spend-timing).)*
 
 ## Surviving crashes and dropped connections
 

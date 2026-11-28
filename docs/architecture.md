@@ -120,13 +120,15 @@ With full access to the database, nobody at Eidola can connect an inference requ
 
 Account billing reconciliation — receiving Stripe webhooks, handling refunds, disputes, and account closures — runs in separate billing processes sharing Postgres. Those processes never touch the inference path or anonymous spend records, and cannot identify or recall tokens that have already been issued.
 
-### Response shaping
+### Traffic shaping
 
-Even over encrypted TLS, a streamed AI answer can leak information through packet sizes and timing: each token arrives as its own encrypted chunk, and published attacks can recover topics and phrases from token lengths and pacing alone.
+Even over encrypted TLS, AI chat traffic can leak information through packet sizes and timing: a streamed answer puts one encrypted chunk on the wire per token (and published attacks can recover topics and phrases from token lengths and pacing alone), while each follow-up request carries the conversation so far — meaning an unpadded request's size growth would otherwise reveal the previous answer's exact byte length one turn later.
 
 To hide token-level shape on **both** network hops — between your device and the gateway, and between the gateway and the inference engine — every streamed chat answer is re-framed into fixed-size frames sent on a fixed clock tick (padding any spare space in each frame with whitespace ignored by standard stream readers). Every non-streaming response, including errors and refusals, is padded to a fixed power-of-two size bucket, and refusals never echo back what your request contained.
 
-Response shaping hides individual token sizes and inter-token rhythm. It does **not** hide that a connection happened, when it started, how long the whole answer took, the size of your outgoing request (requests are not padded yet; see issue [#620](https://github.com/eidola-ai/eidola/issues/620)), or the engine's own hardware activity as observed by its host. See [Known gaps](gaps.md#network-and-metadata).
+On the client-to-gateway hop, Eidola's own clients (desktop, CLI, mobile, and the local proxy) also pad every chat request with trailing spaces to a power-of-two size bucket (at least 4 KiB, up to the gateway's request body limit). Because the gateway parses JSON ignoring trailing whitespace and prices only the parsed content, padding costs zero credits, and your local Record stores the unpadded body. Requests forwarded from the gateway to an engine are not padded yet (tracked in issue [#620](https://github.com/eidola-ai/eidola/issues/620)), and third-party callers talking directly to the gateway's OpenAI-compatible endpoint are padded only if they pad themselves.
+
+Traffic shaping hides individual token sizes, inter-token rhythm, and exact per-turn conversation growth on your connection to the gateway. It does **not** hide that a connection happened, when it started, how long the whole answer took, coarse bucket transitions as a long conversation grows, unpadded request sizes between the gateway and the engine, or the engine's own hardware activity as observed by its host. See [Known gaps](gaps.md#network-and-metadata).
 
 ### Telemetry and logs
 
@@ -182,8 +184,8 @@ Every labelled arrow in the [System map](#system-map) links directly to its entr
 The app sends each inference request to the gateway, paid for with anonymous credit, and receives the streamed answer.
 
 - **Who can see it:** Your network, internet transit providers, the hosting provider's network, and — inside its enclave — the gateway's measured code.
-- **What they see:** On the wire, encrypted traffic: your IP address, when requests happen, request sizes (requests are not padded), and how long each response runs. Inside the gateway enclave: the prompt, the answer, and the anonymous spend paying for it (but never which account funded that spend).
-- **What protects it:** Per-handshake attested TLS terminated inside the gateway enclave; anonymous credit tokens with no account credentials allowed; fixed-frame, fixed-tick response shaping hiding token sizes and rhythm.
+- **What they see:** On the wire, encrypted traffic: your IP address, when requests happen, each chat request's coarse size bucket (not exact byte length), and how long each response runs. Inside the gateway enclave: the prompt, the answer, and the anonymous spend paying for it (but never which account funded that spend).
+- **What protects it:** Per-handshake attested TLS terminated inside the gateway enclave; anonymous credit tokens with no account credentials allowed; client-side request size bucketing; fixed-frame, fixed-tick response shaping hiding token sizes and rhythm.
 
 #### Account
 
@@ -198,7 +200,7 @@ The app creates an account, records terms acceptance, converts purchased balance
 The gateway forwards each inference request to an attested engine serving the requested model weights and relays the answer back.
 
 - **Who can see it:** The hosting provider (which operates the machines and the network between enclaves), Eidola as operator (network metadata only), and — inside its confidential VM — the engine's measured code.
-- **What they see:** On the wire, encrypted traffic timing and request sizes. Because requests carrying the same prefix-cache key route to the same engine for cache locality, network observers between enclaves can correlate turns sharing a key by destination as well as timing. Inside the engine: the prompt, the answer, the requested weights hash, and the cache key — never a credit, an account, or a trace.
+- **What they see:** On the wire, encrypted traffic timing and exact request sizes (gateway-to-engine requests are not padded yet). Because requests carrying the same prefix-cache key route to the same engine for cache locality, network observers between enclaves can correlate turns sharing a key by destination as well as timing. Inside the engine: the prompt, the answer, the requested weights hash, and the cache key — never a credit, an account, or a trace.
 - **What protects it:** Per-handshake attested TLS terminated inside the engine's confidential VM against pins compiled into the gateway; weights-hash verification on every request; fixed-frame response shaping between enclaves; encrypted idle prefix caching.
 
 ### Database and telemetry
