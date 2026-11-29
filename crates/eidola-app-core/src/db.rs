@@ -162,19 +162,15 @@ impl DbLock {
     pub fn acquire(data_dir: &Path, holder: LockHolder) -> Result<Self, AppError> {
         use fs4::{FileExt, TryLockError};
 
-        std::fs::create_dir_all(data_dir).map_err(|e| AppError::Database {
-            message: format!("failed to create data directory: {e}"),
-        })?;
+        owner_only_data_dir(data_dir)?;
         let path = data_dir.join(LOCK_FILE_NAME);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| AppError::Database {
-                message: format!("failed to open database lockfile {}: {e}", path.display()),
-            })?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY_FILE);
+        let file = options.open(&path).map_err(|e| AppError::Database {
+            message: format!("failed to open database lockfile {}: {e}", path.display()),
+        })?;
 
         match FileExt::try_lock(&file) {
             Ok(()) => {}
@@ -299,15 +295,90 @@ pub fn lock_holder(data_dir: &Path) -> Option<LockHolder> {
     read_lock_record(&data_dir.join(LOCK_FILE_NAME)).1
 }
 
+/// The mode of a profile's data directory: its owner's alone.
+#[cfg(unix)]
+const OWNER_ONLY_DIR: u32 = 0o700;
+
+/// The mode of the database, its log and the lockfile: their owner's alone.
+#[cfg(unix)]
+const OWNER_ONLY_FILE: u32 = 0o600;
+
+/// Create `data_dir` if it is missing and make it its owner's alone,
+/// tightening one an earlier build or another tool left wider. **The data
+/// directory is the profile's protection on disk**: the database in it holds
+/// the account secret and the wallet, and a file created inside it later —
+/// a log or journal the database engine makes with the process's umask, a
+/// model, the update state — is unreachable to anyone else through it. A
+/// profile directory shared with other users is not a supported
+/// configuration, so a wider one is tightened rather than refused: refusing
+/// would leave the reader no way into their own profile but a `chmod`.
+/// Nothing on a platform without Unix modes.
+pub(crate) fn owner_only_data_dir(data_dir: &Path) -> Result<(), AppError> {
+    std::fs::create_dir_all(data_dir).map_err(|e| AppError::Database {
+        message: format!("failed to create data directory: {e}"),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(data_dir).map_err(|e| AppError::Database {
+            message: format!("failed to read the data directory: {e}"),
+        })?;
+        if meta.permissions().mode() & 0o777 != OWNER_ONLY_DIR {
+            std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(OWNER_ONLY_DIR))
+                .map_err(|e| AppError::Database {
+                    message: format!("failed to make the data directory private: {e}"),
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// Make the database and every file beside it named for it (its log, shared
+/// memory, journal, the lockfile) its owner's alone, creating the database
+/// file owner-only when it does not exist yet, so the engine opens a file
+/// whose mode is already set. A file the engine creates afterwards takes the
+/// process's umask, and the owner-only directory is what protects it until
+/// the next open tightens it too.
+fn owner_only_database_files(data_dir: &Path) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let failed = |e: std::io::Error| AppError::Database {
+            message: format!("failed to make the database private: {e}"),
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(OWNER_ONLY_FILE)
+            .open(data_dir.join("eidola.db"))
+            .map_err(failed)?;
+        for entry in std::fs::read_dir(data_dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let named_for_it = entry.file_name().to_string_lossy().starts_with("eidola.db");
+            let meta = entry.metadata().map_err(failed)?;
+            if named_for_it && meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(
+                    entry.path(),
+                    std::fs::Permissions::from_mode(OWNER_ONLY_FILE),
+                )
+                .map_err(failed)?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = data_dir;
+    Ok(())
+}
+
 /// Opens (or creates) the local database at `data_dir/eidola.db` and runs any
-/// pending migrations.
+/// pending migrations. The data directory and the database's files are made
+/// their owner's alone first ([`owner_only_data_dir`]), and the files once
+/// more after the first write has made the log.
 pub async fn open(data_dir: &Path) -> Result<Database, AppError> {
     let path = data_dir.join("eidola.db");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| AppError::Database {
-            message: format!("failed to create data directory: {e}"),
-        })?;
-    }
+    owner_only_data_dir(data_dir)?;
+    owner_only_database_files(data_dir)?;
 
     let db = Builder::new_local(path.to_string_lossy().as_ref())
         .build()
@@ -318,6 +389,7 @@ pub async fn open(data_dir: &Path) -> Result<Database, AppError> {
 
     let conn = connect(&db).await?;
     initialize(&conn, false).await?;
+    owner_only_database_files(data_dir)?;
 
     Ok(db)
 }
