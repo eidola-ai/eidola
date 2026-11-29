@@ -2137,6 +2137,16 @@ After the math, a claim[^n].
 fn main() {}
 ```
 
+> | Quoted | Table |
+> | --- | --- |
+> | one | two |
+
+- A table in an item:
+
+  | Item | Table |
+  | --- | ---: |
+  | three | four |
+
 After the fence.
 ",
     ),

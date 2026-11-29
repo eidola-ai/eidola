@@ -881,15 +881,19 @@ fn render_table(
     let trimmed_end = block_content_end_excl(bytes, &node.range).max(node.range.start);
     let block_range = node.range.start..trimmed_end;
 
-    if !containers.is_empty() {
-        // Nested fallback: raw source lines, standard chain hiding.
+    // A table inside a quote or a list item is a grid while the caret is
+    // elsewhere, as the website shows it; with the caret inside it is its
+    // raw source lines, since the table editing rules are top-level only
+    // (`crate::table::table_at`) — so what edits as a table is exactly
+    // what renders as one while edited.
+    if !containers.is_empty() && cursor.overlaps(&block_range) {
         let mut block = RenderBlock::new(block_range, BlockKind::Paragraph);
         block.containers = containers.to_vec();
         out.push(block);
         return;
     }
 
-    let geometry = crate::table::geometry_from_range(source, node.range.clone(), alignments);
+    let geometry = crate::table::geometry_in(source, node.range.clone(), alignments, containers);
     // Inclusive overlap on the trimmed range — a cursor touching
     // either end of the construct flips to edit mode (the shared
     // click-to-edit rule; see `emit_display_math_block`).
@@ -907,6 +911,7 @@ fn render_table(
             cursor_row,
         },
     );
+    block.containers = containers.to_vec();
 
     // Chrome visibility: every byte of a row's line that is not cell
     // content is chrome — the leading `| `, each ` | `, the trailing
@@ -1970,6 +1975,8 @@ fn is_block_level(kind: &NodeKind) -> bool {
             | NodeKind::BlockQuote { .. }
             | NodeKind::List { .. }
             | NodeKind::DisplayMath { .. }
+            | NodeKind::Table { .. }
+            | NodeKind::HtmlBlock { .. }
     )
 }
 

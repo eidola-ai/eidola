@@ -300,11 +300,30 @@ pub fn geometry_from_range(
     range: Range<usize>,
     parsed_alignments: &[TableAlignment],
 ) -> TableGeometry {
+    geometry_in(source, range, parsed_alignments, &[])
+}
+
+/// [`geometry_from_range`] for a table inside `containers` (a quote, a
+/// list item): every line after the first opens with the containers'
+/// continuation prefix, which is not part of the row and must not read as
+/// a first cell. Each prefix is skipped as written — a quote's `>` with
+/// the space after it, an item's indent — rather than matched against one
+/// canonical spelling. The first line starts past it already (pulldown
+/// ranges the table from its first pipe).
+pub fn geometry_in(
+    source: &str,
+    range: Range<usize>,
+    parsed_alignments: &[TableAlignment],
+    containers: &[crate::render_spec::Container],
+) -> TableGeometry {
     let mut rows = Vec::new();
     let end = range.end.min(source.len());
     let mut pos = range.start.min(end);
     let mut idx = 0usize;
     while pos < end {
+        if idx > 0 {
+            pos = skip_chain_prefix(source, pos, end, containers);
+        }
         let line_end = source[pos..end].find('\n').map(|i| pos + i).unwrap_or(end);
         let line_str = &source[pos..line_end];
         let kind = match idx {
@@ -348,6 +367,43 @@ pub fn geometry_from_range(
         alignments,
         rows,
     }
+}
+
+/// Past the continuation prefix `containers` put at the start of a line.
+fn skip_chain_prefix(
+    source: &str,
+    mut pos: usize,
+    end: usize,
+    containers: &[crate::render_spec::Container],
+) -> usize {
+    let bytes = source.as_bytes();
+    for container in containers {
+        match container {
+            crate::render_spec::Container::BlockQuote { .. } => {
+                let mut p = pos;
+                while p < end && p - pos < 3 && bytes[p] == b' ' {
+                    p += 1;
+                }
+                if p < end && bytes[p] == b'>' {
+                    p += 1;
+                    if p < end && bytes[p] == b' ' {
+                        p += 1;
+                    }
+                    pos = p;
+                }
+            }
+            crate::render_spec::Container::ListItem {
+                marker_byte_len, ..
+            } => {
+                let mut n = 0;
+                while pos < end && n < *marker_byte_len && bytes[pos] == b' ' {
+                    pos += 1;
+                    n += 1;
+                }
+            }
+        }
+    }
+    pos
 }
 
 /// Find the **top-level** `Table` node containing `pos` (inclusive of
