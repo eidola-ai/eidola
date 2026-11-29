@@ -320,6 +320,14 @@ CREATE TABLE local_model (
     CHECK (seen_sha256 IS NULL OR seen_sha256 <> sha256)
 );
 
+-- A model is added once by what it was added as: one row per spec. A single
+-- file has no root, and NULLs never collide in a unique index, so its spec
+-- is its locator alone.
+CREATE UNIQUE INDEX idx_local_model_spec ON local_model (source, root, locator)
+    WHERE root IS NOT NULL;
+CREATE UNIQUE INDEX idx_local_model_file ON local_model (locator)
+    WHERE root IS NULL;
+
 -- Folders the reader asked detection to look in, beside the
 -- well-known places. Removing one forgets no model added from it.
 CREATE TABLE local_model_folder (

@@ -625,6 +625,64 @@ fn delete_removes_files_and_emits() {
     });
 }
 
+/// Two adds of one file running together leave one row, whether they name
+/// it by the same spec or by two: the file is claimed before the rows are
+/// read and held until the row is written.
+#[test]
+fn concurrent_adds_of_one_file_add_it_once() {
+    run(|| {
+        let (core, dir) = bare_core();
+        let core = std::sync::Arc::new(core);
+        let models_dir = dir.path().join("data").join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        // Large enough that each add is still hashing when the other starts.
+        let mut weights = gguf(b"big");
+        weights.resize(64 << 20, 0);
+        std::fs::write(models_dir.join("big.gguf"), &weights).unwrap();
+        let store = LocalModelSpec {
+            source: LocalModelSource::Store,
+            root: Some(models_dir.display().to_string()),
+            locator: "big.gguf".into(),
+        };
+        let file = LocalModelSpec {
+            source: LocalModelSource::File,
+            root: None,
+            locator: models_dir.join("big.gguf").display().to_string(),
+        };
+
+        for (first, second) in [(store.clone(), store.clone()), (store.clone(), file)] {
+            let add = |spec: LocalModelSpec| {
+                let adding = core.clone();
+                core.runtime()
+                    .spawn(async move { adding.add_local_model(spec).await })
+            };
+            let (a, b) = (add(first), add(second));
+            let outcomes = core
+                .runtime()
+                .block_on(async { [a.await.expect("join"), b.await.expect("join")] });
+            assert_eq!(
+                outcomes.iter().filter(|o| o.is_ok()).count(),
+                1,
+                "one add wins: {outcomes:?}"
+            );
+            let added: Vec<String> = core
+                .runtime()
+                .block_on(core.local_models_state())
+                .expect("state")
+                .models
+                .into_iter()
+                .filter(|m| m.on_disk)
+                .map(|m| m.id)
+                .collect();
+            assert_eq!(added.len(), 1, "one row for the file: {added:?}");
+            let id = added[0].clone();
+            core.runtime()
+                .block_on(core.forget_local_model(id))
+                .expect("forget");
+        }
+    });
+}
+
 /// Deleting a downloaded split set with a part gone removes the parts still
 /// there: a set that cannot load is still the store's to clear.
 #[test]

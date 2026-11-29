@@ -69,15 +69,46 @@ fn missing(row: &LocalModelRow) -> AppError {
     }
 }
 
-/// Removes a hash's progress entry when the hash ends, however it ends.
+/// Removes a hash's progress entry when the hash ends, however it ends, and
+/// says so: the snapshot shows the entry as a hashing row, and an exit that
+/// left no emission behind would leave that row standing on every surface.
 struct Hashing<'a> {
     map: &'a std::sync::Mutex<HashMap<String, Arc<HashEntry>>>,
     slug: String,
+    bus: &'a crate::changes::BroadcastSource,
 }
 
 impl Drop for Hashing<'_> {
     fn drop(&mut self) {
         self.map.lock().expect("hashing lock").remove(&self.slug);
+        self.bus.emit(Change::LocalModels);
+    }
+}
+
+/// An add's hold on the file it is adding, by the canonical path of its
+/// first part, from before it reads the added rows until its own row is
+/// written: a second add of that file waits for nothing and is refused,
+/// whatever spec or slug it came by.
+struct Adding<'a> {
+    files: &'a std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    file: PathBuf,
+}
+
+impl<'a> Adding<'a> {
+    fn claim(
+        files: &'a std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+        file: PathBuf,
+    ) -> Option<Self> {
+        // The guard exists only for a claim this call made: one built for a
+        // refused claim would drop another add's.
+        let claimed = files.lock().expect("adding lock").insert(file.clone());
+        claimed.then(|| Adding { files, file })
+    }
+}
+
+impl Drop for Adding<'_> {
+    fn drop(&mut self) {
+        self.files.lock().expect("adding lock").remove(&self.file);
     }
 }
 
@@ -393,9 +424,18 @@ impl Inner {
             message: format!("could not read `{}`: {e}", candidate.parts[0].display()),
         })?;
 
+        let file = std::fs::canonicalize(&candidate.parts[0]).unwrap_or(candidate.parts[0].clone());
+        // Claimed before the rows are read, and held until this add's row is
+        // written: an add that reads the rows after another add of the file
+        // has written its row finds it, and one that runs alongside it finds
+        // the claim.
+        let Some(_adding) = Adding::claim(&self.local.adding, file.clone()) else {
+            return Err(AppError::LocalModel {
+                message: format!("`{}` is already being added", candidate.parts[0].display()),
+            });
+        };
         let conn = self.db_conn().await?;
         let added = rows::list_local_models(&conn).await?;
-        let file = std::fs::canonicalize(&candidate.parts[0]).unwrap_or(candidate.parts[0].clone());
         if let Some(row) = added.iter().find(|r| {
             r.spec == spec || std::fs::canonicalize(&r.accepted.stat.path).is_ok_and(|p| p == file)
         }) {
@@ -439,6 +479,7 @@ impl Inner {
         let _claim = Hashing {
             map: &self.local.hashing,
             slug: slug.clone(),
+            bus: &self.bus,
         };
         self.bus.emit(Change::LocalModels);
 
@@ -449,7 +490,6 @@ impl Inner {
             message: format!("could not read `{}`: {e}", candidate.parts[0].display()),
         })?;
         if after != before {
-            self.bus.emit(Change::LocalModels);
             return Err(AppError::LocalModel {
                 message: format!(
                     "`{}` changed while it was being read — add it again once it is finished",
@@ -476,7 +516,6 @@ impl Inner {
         )
         .await;
         drop(_claim);
-        self.bus.emit(Change::LocalModels);
         inserted?;
         Ok(engine_model_id(LOCAL_BACKEND_ID, &slug))
     }
@@ -589,17 +628,12 @@ impl Inner {
         let hashing = Hashing {
             map: &self.local.hashing,
             slug: slug.to_string(),
+            bus: &self.bus,
         };
         self.bus.emit(Change::LocalModels);
         let hashed = self.hash_file(entry, parts.clone()).await;
         drop(hashing);
-        let sha256 = match hashed {
-            Ok(sha256) => sha256,
-            Err(e) => {
-                self.bus.emit(Change::LocalModels);
-                return Err(e);
-            }
-        };
+        let sha256 = hashed?;
 
         if sha256 == row.accepted.sha256 {
             self.record(&conn, &row, &stat, None).await?;
@@ -832,5 +866,40 @@ fn unadded(slug: &str, display_name: &str, origin: LocalModelOrigin) -> LocalMod
         path: None,
         sha256: None,
         integrity: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::changes::ChangeSource;
+
+    /// A hash's entry goes with an emission on every exit, an error's
+    /// included: the guard's drop is the one place either happens.
+    #[test]
+    fn a_hash_ending_however_it_ends_is_announced() {
+        let bus = crate::changes::BroadcastSource::new();
+        let mut rx = bus.subscribe();
+        let map = std::sync::Mutex::new(HashMap::new());
+        map.lock().unwrap().insert(
+            "m".to_string(),
+            Arc::new(HashEntry {
+                display_name: "m".into(),
+                hashed: AtomicU64::new(0),
+                total: 1,
+            }),
+        );
+        let failing = || -> Result<(), ()> {
+            let _hashing = Hashing {
+                map: &map,
+                slug: "m".into(),
+                bus: &bus,
+            };
+            Err(())
+        };
+        assert!(failing().is_err());
+        assert!(map.lock().unwrap().is_empty(), "the entry went");
+        let event = rx.try_recv().expect("the end was announced");
+        assert_eq!(event.change, Change::LocalModels);
     }
 }

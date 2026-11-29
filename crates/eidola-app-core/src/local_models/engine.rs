@@ -258,6 +258,9 @@ pub(crate) struct LocalRuntime {
     /// Hashes in flight, keyed by slug: an add's (its claim on the slug) or
     /// a check's.
     hashing: StdMutex<HashMap<String, Arc<HashEntry>>>,
+    /// Files an add is adding, by the canonical path of the first part
+    /// (`Adding`): one add of a file at a time, whatever it was found as.
+    adding: StdMutex<std::collections::HashSet<PathBuf>>,
     /// One check of a model's file at a time, per slug: the gate, verify,
     /// accept, forget and delete each hold it across their read and write of
     /// the model's row, so none of them writes over another's finding.

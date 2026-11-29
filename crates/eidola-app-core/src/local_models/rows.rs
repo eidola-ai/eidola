@@ -302,3 +302,66 @@ pub(crate) async fn delete_local_model_folder(
         .map_err(AppError::db)?;
     Ok(n > 0)
 }
+
+#[cfg(all(test, feature = "desktop"))]
+mod tests {
+    use super::*;
+
+    fn row(
+        slug: &str,
+        source: LocalModelSource,
+        root: Option<&str>,
+        locator: &str,
+    ) -> LocalModelRow {
+        LocalModelRow {
+            slug: slug.into(),
+            display_name: slug.into(),
+            spec: LocalModelSpec {
+                source,
+                root: root.map(str::to_string),
+                locator: locator.into(),
+            },
+            accepted: Observation {
+                stat: FileStat {
+                    path: "/models/m.gguf".into(),
+                    size_bytes: 1,
+                    mtime_ms: 0,
+                },
+                sha256: "0".repeat(64),
+            },
+            seen: None,
+            source_url: None,
+            added_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// A spec is added once, a single file's (which has no root) included:
+    /// the schema refuses a second row for it under any slug.
+    #[tokio::test]
+    async fn a_spec_has_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(dir.path()).await.unwrap();
+        let conn = crate::db::connect(&db).await.unwrap();
+        let folder = |slug| row(slug, LocalModelSource::Folder, Some("/models"), "m.gguf");
+        let file = |slug| row(slug, LocalModelSource::File, None, "/models/m.gguf");
+
+        insert_local_model(&conn, &folder("a")).await.unwrap();
+        assert!(insert_local_model(&conn, &folder("b")).await.is_err());
+        insert_local_model(&conn, &file("c")).await.unwrap();
+        assert!(insert_local_model(&conn, &file("d")).await.is_err());
+        // Another spec of the same root or locator is another row.
+        insert_local_model(
+            &conn,
+            &row("e", LocalModelSource::Folder, Some("/other"), "m.gguf"),
+        )
+        .await
+        .unwrap();
+        insert_local_model(
+            &conn,
+            &row("f", LocalModelSource::File, None, "/other/m.gguf"),
+        )
+        .await
+        .unwrap();
+    }
+}
