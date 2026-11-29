@@ -18,10 +18,15 @@ name: Rust Checks
 # path-skipped), and any changed file we don't recognize as clearly-irrelevant
 # triggers a full run.
 #
-# Jobs: `workspace` runs the workspace-wide gates and `targets` the builds
-# with their own feature resolution (wasm32 without `desktop`, and app-core's
-# native suite without it), in parallel; `rust-checks` ("Rust checks", the
-# required check) passes only when both, and `scope`, succeeded.
+# Jobs: `workspace` runs the workspace-wide gates, and `targets`, beside it,
+# the builds with their own feature resolution (wasm32 without `desktop`,
+# app-core's native suite without it, the release tool the Apple archive
+# verifier runs) and the images' stub-source rehearsal, which builds nothing
+# on the host; `rust-checks` ("Rust checks", the required check) passes only
+# when both, and `scope`, succeeded. On a pull request into `next`, the
+# workspace job runs the inference engine's tests only when a change can
+# reach them (`.github/scripts/engine-test-scope.py`); every push and every
+# pull request into `main` runs them.
 #
 # Build cache: each build job restores its own cargo target directory with
 # actions/cache (key: the job, the toolchain, and every cargo input file and
@@ -153,6 +158,11 @@ jobs:
       # Incremental state is rebuilt from a fresh checkout's mtimes anyway and
       # would only enlarge the cache.
       CARGO_INCREMENTAL: "0"
+      # The inference engine's packages, whose tests (numerics on the CPU,
+      # most of the test run's time) run only when a change can reach them.
+      ENGINE_PACKAGES: >-
+        eidola-engine eidola-engine-model eidola-engine-chat eidola-engine-cpu
+        eidola-engine-kernels eidola-engine-cuda eidola-server-engine
     permissions:
       contents: read
 
@@ -161,6 +171,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Fetch the pull request's base
+        # The checkout is shallow; the legal-document check and the engine
+        # test scope diff against the base. Retried around the git 2.54
+        # shallow-fetch regression described on the scope job's fetch.
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2> /dev/null; then
+            for attempt in 1 2 3; do
+              git fetch --no-tags --depth=1 origin "$BASE_SHA" && break
+              [ "$attempt" -lt 3 ] || exit 1
+              echo "git fetch attempt $attempt failed; retrying..." >&2
+              sleep 2
+            done
+          fi
 
       - name: Check artifact-manifest determinism
         # Deliberately ungated: jq over two files, and the invariant it
@@ -193,6 +220,12 @@ jobs:
         # a mistake in it either empties the cache every PR restores or keeps
         # what no build uses. Bash and python3, no toolchain.
         run: .github/scripts/test-prune-cargo-target.sh
+
+      - name: Test the engine test scope
+        # Deliberately ungated: the scope decides, on every pull request into
+        # `next`, whether the engine's tests run at all, so a mistake in it
+        # skips them silently. Bash and python3, no toolchain.
+        run: .github/scripts/test-engine-test-scope.sh
 
       - name: Check artifact-manifest completeness
         # The committed manifest must carry exactly the artifact set the
@@ -253,19 +286,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          # The checkout is shallow, so the PR base is fetched here, retried
-          # around the git 2.54 shallow-fetch regression described on the
-          # scope job's fetch.
-          if ! git cat-file -e "$BASE_SHA^{commit}" 2> /dev/null; then
-            for attempt in 1 2 3; do
-              git fetch --no-tags --depth=1 origin "$BASE_SHA" && break
-              [ "$attempt" -lt 3 ] || exit 1
-              echo "git fetch attempt $attempt failed; retrying..." >&2
-              sleep 2
-            done
-          fi
-          ./scripts/check-legal-doc-versions.sh "$BASE_SHA"
+        run: ./scripts/check-legal-doc-versions.sh "$BASE_SHA"
 
       - name: Free up disk space
         # gpui is a very large dep tree, and the debug + `--all-targets` build
@@ -319,8 +340,8 @@ jobs:
 
       - name: Install Rust toolchain
         # Needed for the cargo gates and for building rumdl; skip only when
-        # none of these scopes is active (e.g. an unrelated scripts-only PR).
-        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.apple == 'true' || needs.scope.outputs.markdown == 'true'
+        # neither scope is active (e.g. an unrelated scripts-only PR).
+        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.markdown == 'true'
         run: rustup show
 
       - name: Cache the cargo registry and git checkouts # zizmor: ignore[cache-poisoning]
@@ -330,7 +351,7 @@ jobs:
         # target directory, each entry older than a week, so it runs before
         # the target directories are restored, while they do not exist yet.
         # Saved from pushes to the trunks, including by a failed job.
-        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.apple == 'true' || needs.scope.outputs.markdown == 'true'
+        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.markdown == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
@@ -349,7 +370,7 @@ jobs:
         # trunk's latest build of the job and rebuilds only what changed.
         # Nothing is cached across a toolchain move: no unit would be reused.
         id: target-cache
-        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.apple == 'true' || needs.scope.outputs.markdown == 'true'
+        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.markdown == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -389,13 +410,17 @@ jobs:
           export PATH="$PWD/crates/devtools/target/debug:$PATH"
           rumdl check .
 
-      - name: Run tests
+      - name: Build the workspace tests
+        # Everything `cargo test` builds, the engine's tests included
+        # whether or not they run: a build of fewer packages resolves
+        # features over those alone and compiles its own variant of the
+        # shared dependencies.
         if: needs.scope.outputs.rust == 'true'
-        run: cargo test
+        run: cargo test --no-run
 
       - name: List the workspace test build
-        # The steps after this one run the test executables "Run tests"
-        # built, from this listing, rather than `cargo test -p <crate>` or
+        # The steps after this one run the test executables the build above
+        # made, from this listing, rather than `cargo test -p <crate>` or
         # `cargo test --test <name>`: cargo resolves features over the
         # targets it is asked to build, so each of those compiled its own
         # variant of hundreds of shared dependencies (tokio, serde, hyper,
@@ -412,10 +437,89 @@ jobs:
           cargo test --no-run --message-format=json > "$artifacts"
           rebuilt="$(jq -r 'select(.reason == "compiler-artifact" and .fresh == false) | .target.name' "$artifacts")"
           if [ -n "$rebuilt" ]; then
-            echo "::error::listing the workspace test build compiled units \"Run tests\" should already have built; its cargo arguments and this step's have drifted apart:"
+            echo "::error::listing the workspace test build compiled units the build step should already have built; its cargo arguments and this step's have drifted apart:"
             echo "$rebuilt"
             exit 1
           fi
+
+      - name: Decide whether the engine's tests run
+        # On a pull request into `next`, only when a changed file can reach
+        # them: one in an engine package or in a workspace package one
+        # depends on, or a Rust-scope file in no package's directory (the
+        # lockfile, the toolchain, `deploy/engine/`, this workflow). Every
+        # push and every pull request into `main` runs them, so a promotion
+        # catches what a skip let through.
+        id: engine
+        if: needs.scope.outputs.rust == 'true'
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != pull_request ] || [ "$BASE_REF" = main ]; then
+            echo "Every push and every pull request into main runs the engine's tests."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          metadata="$RUNNER_TEMP/cargo-metadata"
+          mkdir -p "$metadata"
+          cargo metadata --no-deps --format-version 1 > "$metadata/workspace.json"
+          cargo metadata --no-deps --format-version 1 --manifest-path crates/devtools/Cargo.toml \
+            > "$metadata/devtools.json"
+          packages=()
+          for package in $ENGINE_PACKAGES; do
+            packages+=(--package "$package")
+          done
+          run="$(git diff --name-only "$BASE_SHA" HEAD \
+            | python3 -I .github/scripts/engine-test-scope.py \
+                --workspace "$metadata/workspace.json" --workspace "$metadata/devtools.json" "${packages[@]}")"
+          echo "The engine's tests run: $run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Run the workspace tests
+        # The test executables the build made, from the listing, each from
+        # its package's directory as cargo runs it, and the doc tests, which
+        # compile nothing more. The engine packages' executables are skipped
+        # when the step above found no change that reaches them. Every
+        # executable runs even after one fails; the step then fails, naming
+        # each that did.
+        if: needs.scope.outputs.rust == 'true'
+        env:
+          RUN_ENGINE: ${{ steps.engine.outputs.run }}
+        run: |
+          set -euo pipefail
+          skip='[]'
+          if [ "$RUN_ENGINE" != true ]; then
+            echo "The engine's tests are skipped: no change here reaches them."
+            skip="$(cargo metadata --no-deps --format-version 1 \
+              | jq -c --arg names "$ENGINE_PACKAGES" \
+                  '($names | split(" ") | map(select(length > 0))) as $names
+                   | [.packages[] | select(.name | IN($names[])) | .id]')"
+          fi
+          tests="$RUNNER_TEMP/workspace-tests.tsv"
+          jq -r --argjson skip "$skip" \
+            'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
+             | select(.package_id as $id | any($skip[]; . == $id) | not)
+             | "\(.manifest_path | rtrimstr("/Cargo.toml"))\t\(.executable)"' \
+            "$RUNNER_TEMP/cargo-units/test.json" > "$tests"
+          if [ ! -s "$tests" ]; then
+            echo "::error::the workspace test build produced no test executable to run"
+            exit 1
+          fi
+          failed=()
+          while IFS=$'\t' read -r dir executable; do
+            echo "::group::${dir#"$PWD"/}: $(basename "$executable")"
+            (cd "$dir" && "$executable" < /dev/null) || failed+=("$executable")
+            echo "::endgroup::"
+          done < "$tests"
+          doc=0
+          cargo test --doc || doc=$?
+          for executable in "${failed[@]}"; do
+            echo "::error::test executable failed: $executable"
+          done
+          [ "$doc" -eq 0 ] || echo "::error::the doc tests failed"
+          [ "${#failed[@]}" -eq 0 ] && [ "$doc" -eq 0 ]
 
       - name: Run the chat path over the host-socket transport
         # The chat harness's cases again, with every request on the
@@ -442,7 +546,7 @@ jobs:
 
       - name: Test billing transactions and recovery with PostgreSQL
         if: needs.scope.outputs.rust == 'true'
-        # Runs the test executables "Run tests" already built, from the
+        # Runs the test executables the workspace test build made, from the
         # listing above, rather than `cargo test -p <crate>`, which would
         # compile its own variant of the shared dependencies. The database
         # environment is exported after that listing, so it cannot reach a
@@ -510,35 +614,6 @@ jobs:
             (cd "$dir" && "$executable" --ignored --test-threads=1 < /dev/null)
             echo "::endgroup::"
           done < "$tests"
-
-      - name: Check OCI stub-source resolution
-        # The image builds resolve the workspace from manifests plus stub
-        # sources before copying real code; a target whose path cargo infers
-        # from disk breaks that stage, which otherwise first runs on `main`.
-        # Runs cargo inside each Containerfile's own base image (Docker), so
-        # it needs no host toolchain and covers checker-only changes too.
-        if: needs.scope.outputs.oci == 'true'
-        run: scripts/check-oci-stub-workspace.sh
-
-      # The committed Apple fixtures are the crate's golden, so an
-      # Apple-only change (fixture tree, harness, instruments) must still run
-      # the placement regressions. A full `cargo test` above already covers
-      # them when the Rust scope is selected.
-      - name: Run Apple placement regressions
-        if: needs.scope.outputs.rust != 'true' && needs.scope.outputs.apple == 'true'
-        run: cargo test -p eidola-apple
-
-      - name: Test Apple archive verifier (tar + zip, read-only directories)
-        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.apple == 'true'
-        # The harness runs its body under the host userland and again under GNU
-        # tar + mawk, because bsdtar and BSD awk on a developer's Mac hide
-        # differences that bite on the GNU/Linux userland most people verifying
-        # a download run. This runner is that userland, so the second pass needs
-        # no Nix here — but it may only ever be skipped on a developer machine,
-        # never in CI, which is what this variable enforces.
-        env:
-          EIDOLA_TEST_REQUIRE_GNU_USERLAND: "1"
-        run: ./scripts/test-verify-apple.sh
 
       - name: Check OpenAPI spec freshness
         if: needs.scope.outputs.rust == 'true'
@@ -619,13 +694,15 @@ jobs:
           key: ${{ steps.target-cache.outputs.cache-primary-key }}
 
   targets:
-    name: Rust checks (wasm32 and no desktop)
+    name: Rust checks (per-package builds and image stubs)
     needs: scope
     runs-on: ubuntu-24.04
     # Each build here resolves features for its own packages and target, so
     # it compiles its own variant of the shared dependencies: with nothing to
-    # restore, about a quarter of an hour of building on this runner.
-    timeout-minutes: 45
+    # restore, about a quarter of an hour of building on this runner for the
+    # wasm32 and no-desktop builds alone. The image rehearsal adds about
+    # seven minutes and the Apple verifier about five, restored or not.
+    timeout-minutes: 75
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
@@ -643,7 +720,7 @@ jobs:
         # links large test executables, and the restored cache shares the
         # root disk. This job is not the workflow's critical path, so the
         # reclaim costs no wall-clock time.
-        if: needs.scope.outputs.rust == 'true'
+        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.apple == 'true'
         run: |
           before=$(df --output=avail -BG / | tail -1)
           sudo rm -rf \
@@ -660,10 +737,20 @@ jobs:
             /opt/az
           echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
 
+      - name: Check OCI stub-source resolution
+        # The image builds resolve the workspace from manifests plus stub
+        # sources before copying real code; a target whose path cargo infers
+        # from disk breaks that stage, which otherwise first runs on `main`.
+        # Runs cargo inside each Containerfile's own base image (Docker), so
+        # it needs no host toolchain or cache and covers checker-only changes
+        # too.
+        if: needs.scope.outputs.oci == 'true'
+        run: scripts/check-oci-stub-workspace.sh
+
       - name: Install Rust toolchain
         # The wasm32 target is added here rather than in rust-toolchain.toml,
         # whose hash the Nix toolchain pins.
-        if: needs.scope.outputs.rust == 'true'
+        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.apple == 'true'
         run: |
           rustup show
           rustup target add wasm32-unknown-unknown
@@ -671,7 +758,7 @@ jobs:
       - name: Cache the cargo registry and git checkouts # zizmor: ignore[cache-poisoning]
         # As the workspace job's: before the target directory is restored,
         # whose old entries rust-cache would otherwise delete.
-        if: needs.scope.outputs.rust == 'true'
+        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.apple == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
@@ -681,7 +768,7 @@ jobs:
       - name: Restore the cargo build cache
         # As the workspace job's, under this job's own prefix.
         id: target-cache
-        if: needs.scope.outputs.rust == 'true'
+        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.apple == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
@@ -725,6 +812,33 @@ jobs:
           cargo test -p eidola-app-core --no-default-features --no-run \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/cargo-units/app-core-no-desktop.json"
           cargo test -p eidola-app-core --no-default-features
+
+      # The committed Apple fixtures are the crate's golden, so an
+      # Apple-only change (fixture tree, harness, instruments) must still run
+      # the placement regressions. The workspace job's tests already cover
+      # them when the Rust scope is selected.
+      - name: Run Apple placement regressions
+        if: needs.scope.outputs.rust != 'true' && needs.scope.outputs.apple == 'true'
+        run: cargo test -p eidola-apple
+
+      - name: Test Apple archive verifier (tar + zip, read-only directories)
+        if: needs.scope.outputs.rust == 'true' || needs.scope.outputs.apple == 'true'
+        # The harness runs its body under the host userland and again under GNU
+        # tar + mawk, because bsdtar and BSD awk on a developer's Mac hide
+        # differences that bite on the GNU/Linux userland most people verifying
+        # a download run. This runner is that userland, so the second pass needs
+        # no Nix here — but it may only ever be skipped on a developer machine,
+        # never in CI, which is what this variable enforces. The verifier runs
+        # `cargo run -p release-tool`, a build with its own feature
+        # resolution; it is built first with the same selection, so its
+        # messages reach the cache pruning.
+        env:
+          EIDOLA_TEST_REQUIRE_GNU_USERLAND: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-units"
+          cargo build -q -p release-tool --message-format=json-render-diagnostics \
+            > "$RUNNER_TEMP/cargo-units/release-tool.json"
+          ./scripts/test-verify-apple.sh
 
       - name: Prune the cargo build cache to this run's dependencies
         # As the workspace job's.
