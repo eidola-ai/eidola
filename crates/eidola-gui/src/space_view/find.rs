@@ -2620,6 +2620,63 @@ impl SpaceView {
         }
     }
 
+    /// Follow a link clicked in a post's body (`MarkdownEditor::on_link_click`).
+    ///
+    /// **A URL opens in the reader's browser only for `http`, `https` and
+    /// `mailto`.** A post's links are its author's, which for an answer means
+    /// the model's: any other scheme hands the destination to whatever
+    /// application claims it (`file:`, a custom handler), which is not a
+    /// thing a click on prose should do. A link the app will not open stays
+    /// readable and selectable, as before.
+    ///
+    /// **An offset in the post** (a heading its `#fragment` names, a
+    /// footnote's note) is brought into view by the minimal-motion reveal
+    /// find uses. The post was just clicked, so it is on the selected path
+    /// and laid out, and its editor answers for the offset exactly.
+    pub(crate) fn follow_link(
+        &mut self,
+        node: Option<SharedString>,
+        target: &gpui_markdown_editor::LinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            gpui_markdown_editor::LinkTarget::Url(url) => {
+                if opens_in_browser(url) {
+                    cx.open_url(url);
+                }
+            }
+            gpui_markdown_editor::LinkTarget::Offset(offset) => {
+                let Some(node) = node else {
+                    return;
+                };
+                let page_width = self.page_size(window).width;
+                let window_h = self.page_size(window).height;
+                let turns = self.stream_overlays(cx);
+                let tree = self.effective_tree(page_width, &turns);
+                let Some(top) = self.selected_path_doc_top(&tree, &node, page_width, window_h)
+                else {
+                    return;
+                };
+                let Some((t, b)) = self
+                    .node_editor(&node)
+                    .and_then(|e| e.read(cx).content_y_for_offset(*offset))
+                else {
+                    return;
+                };
+                let stacked = page_layout(page_width).gutters == GutterPlacement::Stacked;
+                let metadata = if stacked {
+                    compact_gutter_occupancy(window.rem_size())
+                } else {
+                    0.0
+                };
+                let base = top + POST_PAD_Y.as_f32() + metadata;
+                let y = self.find_reveal_offset(base + t.as_f32(), base + b.as_f32(), window_h);
+                self.glide_page_to(y, window, cx);
+            }
+        }
+    }
+
     /// The editor whose buffer a node's source offsets address — a post's body
     /// or a draft's composer.
     fn node_editor(
@@ -2741,6 +2798,15 @@ impl SpaceView {
             }
         }
     }
+}
+
+/// Whether a post's link is one a click hands to the reader's browser:
+/// `http`, `https` or `mailto`, and nothing else (see `follow_link`).
+fn opens_in_browser(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
 }
 
 /// Post-order accumulation over the render tree: a node's own matches plus
@@ -3342,6 +3408,17 @@ mod tests {
         let source = "Tom &amp; Jerry";
         assert_eq!(project(source).text(), "Tom & Jerry");
         assert_eq!(find(source, "m & j"), vec!["m &amp; J".to_string()]);
+    }
+
+    #[test]
+    fn only_web_and_mail_links_open() {
+        assert!(opens_in_browser("https://example.com"));
+        assert!(opens_in_browser("HTTP://example.com"));
+        assert!(opens_in_browser("mailto:a@b.c"));
+        assert!(!opens_in_browser("file:///etc/passwd"));
+        assert!(!opens_in_browser("javascript:alert(1)"));
+        assert!(!opens_in_browser("x-custom-handler://run"));
+        assert!(!opens_in_browser("relative/path"));
     }
 
     #[test]

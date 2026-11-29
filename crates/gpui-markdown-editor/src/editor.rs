@@ -40,6 +40,11 @@ use crate::update;
 /// shared key into the host's own bookkeeping.
 pub type EmbedClickHandler = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 
+/// Host callback for a plain click on a link (see [`crate::link`]):
+/// receives where it goes — a URL for the host to open or not, or an
+/// offset in this document for the host to bring into view.
+pub type LinkClickHandler = Rc<dyn Fn(&crate::link::LinkTarget, &mut Window, &mut App)>;
+
 /// Host callback for a click on host-supplied highlighted text (see
 /// [`crate::highlight`]): receives the keys of every highlight range
 /// containing the clicked offset. The editor never interprets the keys.
@@ -355,6 +360,18 @@ pub struct MarkdownEditorState {
     /// Host callback for a plain click on highlighted text. Synced from the
     /// element's `.on_highlight_click(..)` prop each frame.
     pub(crate) on_highlight_click: Option<HighlightClickHandler>,
+    /// Host callback for a plain click on a link. Synced from the element's
+    /// `.on_link_click(..)` prop each frame; without it links are inert.
+    pub(crate) on_link_click: Option<LinkClickHandler>,
+    /// Where an in-progress press on a link goes, consumed on mouse-up as
+    /// `highlight_press` is: only a plain click (no drag range) follows it.
+    link_press: Option<crate::link::LinkTarget>,
+    /// The pointer is over a link that will follow a click, so the editor
+    /// shows a pointing hand there rather than its text cursor.
+    hovering_link: bool,
+    /// The document's links, computed from the text they were found in and
+    /// kept until it changes, so a pointer move costs no parse.
+    link_spans: std::cell::RefCell<Option<(String, Vec<crate::link::LinkSpan>)>>,
     /// Host callback for a right mouse-down (the context-menu gesture).
     /// Synced from the element's `.on_context_menu(..)` prop each frame.
     pub(crate) on_context_menu: Option<ContextMenuHandler>,
@@ -511,6 +528,10 @@ impl MarkdownEditorState {
             on_embed_click: None,
             highlights: crate::highlight::HighlightLayers::default(),
             on_highlight_click: None,
+            on_link_click: None,
+            link_press: None,
+            hovering_link: false,
+            link_spans: std::cell::RefCell::new(None),
             on_context_menu: None,
             highlight_press: None,
             is_selecting: false,
@@ -2062,6 +2083,12 @@ impl MarkdownEditorState {
                 .keys_at(offset)
                 .is_empty())
         .then_some(offset);
+        // A single unmodified press on a link arms it the same way.
+        self.link_press = if event.click_count == 1 && !event.modifiers.shift {
+            self.link_at(offset)
+        } else {
+            None
+        };
         self.begin_selection(offset, event.click_count, event.modifiers.shift, cx);
     }
 
@@ -2163,6 +2190,13 @@ impl MarkdownEditorState {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = false;
+        // A plain click on a link (no drag range) follows it.
+        if let Some(target) = self.link_press.take()
+            && self.state.selection.is_collapsed()
+            && let Some(cb) = self.on_link_click.clone()
+        {
+            cb(&target, window, cx);
+        }
         // Resolve an armed highlight press: a plain click (no drag range)
         // reports the keys of every range containing the pressed offset.
         if let Some(offset) = self.highlight_press.take()
@@ -2178,7 +2212,32 @@ impl MarkdownEditorState {
         }
     }
 
+    /// Where a click at `offset` would go, if a link handler is set and a
+    /// link is there.
+    fn link_at(&self, offset: usize) -> Option<crate::link::LinkTarget> {
+        self.on_link_click.as_ref()?;
+        let mut cache = self.link_spans.borrow_mut();
+        let fresh = matches!(&*cache, Some((text, _)) if *text == self.state.markdown);
+        if !fresh {
+            let tree = parse(&self.state.markdown);
+            let spans = crate::link::link_spans(&self.state.markdown, &tree);
+            *cache = Some((self.state.markdown.clone(), spans));
+        }
+        let (_, spans) = cache.as_ref()?;
+        crate::link::span_at(spans, offset).map(|s| s.target.clone())
+    }
+
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Over a link that follows a click, the pointer says so.
+        if self.on_link_click.is_some() && !self.is_selecting {
+            let over = self
+                .link_at(self.offset_for_position(event.position))
+                .is_some();
+            if over != self.hovering_link {
+                self.hovering_link = over;
+                cx.notify();
+            }
+        }
         if !self.is_selecting {
             return;
         }
@@ -2530,6 +2589,7 @@ pub struct MarkdownEditor {
     fragment: Option<Range<usize>>,
     on_embed_click: Option<EmbedClickHandler>,
     on_highlight_click: Option<HighlightClickHandler>,
+    on_link_click: Option<LinkClickHandler>,
     on_context_menu: Option<ContextMenuHandler>,
 }
 
@@ -2544,6 +2604,7 @@ impl MarkdownEditor {
             fragment: None,
             on_embed_click: None,
             on_highlight_click: None,
+            on_link_click: None,
             on_context_menu: None,
         }
     }
@@ -2639,6 +2700,22 @@ impl MarkdownEditor {
         self
     }
 
+    /// Make links follow a plain click, reporting where each goes (see
+    /// [`crate::link`]): a URL, which the host opens or not, or an offset in
+    /// this document — a heading a `#fragment` names, a footnote's note —
+    /// which the host brings into view. Over such a link the pointer is a
+    /// pointing hand. A drag across a link selects as usual and follows
+    /// nothing. Without this prop a link is styled and inert, the editable
+    /// surface's usual wish (a click there places the caret); the editor
+    /// works the same either way, so a host decides per instance.
+    pub fn on_link_click(
+        mut self,
+        callback: impl Fn(&crate::link::LinkTarget, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_link_click = Some(Rc::new(callback));
+        self
+    }
+
     /// Host callback for the context-menu gesture (right mouse-down):
     /// receives the window-coordinate position a menu should open at. The
     /// editor places the caret first (a press outside the selection collapses
@@ -2661,12 +2738,17 @@ impl RenderOnce for MarkdownEditor {
         // during paint; `frame_input_handler_set` re-arms IME registration.
         let embed_cb = self.on_embed_click.clone();
         let highlight_cb = self.on_highlight_click.clone();
+        let link_cb = self.on_link_click.clone();
         let context_menu_cb = self.on_context_menu.clone();
         self.state.update(cx, |st, cx| {
             st.sync_disabled(self.disabled, cx);
             st.sync_fragment(self.fragment.clone(), cx);
             st.on_embed_click = embed_cb;
             st.on_highlight_click = highlight_cb;
+            if link_cb.is_none() {
+                st.hovering_link = false;
+            }
+            st.on_link_click = link_cb;
             st.on_context_menu = context_menu_cb;
             st.last_blocks.clear();
             st.frame_input_handler_set = false;
@@ -2702,7 +2784,11 @@ impl RenderOnce for MarkdownEditor {
             // The IBeam cursor shows even when disabled: a read-only editor
             // still supports selecting text (for copy), so the affordance
             // should advertise that.
-            .cursor(CursorStyle::IBeam)
+            .cursor(if state.read(cx).hovering_link {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .w_full()
             .flex()
             .flex_col()

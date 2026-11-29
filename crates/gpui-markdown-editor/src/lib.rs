@@ -23,6 +23,7 @@ pub mod event;
 pub mod formatting;
 pub mod highlight;
 pub mod image;
+pub mod link;
 pub mod math;
 pub mod parser;
 pub mod render;
@@ -46,6 +47,7 @@ pub use embed::{EmbedMap, embed_marker, parse_embed_text};
 pub use event::{EditorEvent, MarkdownEditorEvent};
 pub use formatting::InlineFormat;
 pub use highlight::{HighlightLayer, HighlightLayers, HighlightSet};
+pub use link::LinkTarget;
 pub use parser::parse;
 
 /// Whether a [`Substitution`] showing `display` over `source` is smart

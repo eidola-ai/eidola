@@ -373,25 +373,37 @@ impl SpaceView {
             // selection to this post's generation + block.
             let menu_node = node.id.clone();
             let menu_editor = editor.clone();
+            // A settled post's links follow a click; while it is being
+            // edited they are text to edit, as in the composer.
+            let link_node = node.id.clone();
+            let body = MarkdownEditor::new(editor)
+                .style(prose_style(cx))
+                .disabled(!editing);
+            let body = if editing {
+                body
+            } else {
+                body.on_link_click(cx.listener(
+                    move |this, target: &gpui_markdown_editor::LinkTarget, window, cx| {
+                        this.follow_link(Some(link_node.clone()), target, window, cx);
+                    },
+                ))
+            };
             col = col.child(
-                MarkdownEditor::new(editor)
-                    .style(prose_style(cx))
-                    .disabled(!editing)
-                    .on_highlight_click(cx.listener(move |this, keys: &[u64], window, cx| {
-                        this.on_highlight_click(node_id.clone(), keys, window, cx);
-                    }))
-                    .on_context_menu(cx.listener(
-                        move |this, at: &gpui::Point<gpui::Pixels>, _, cx| {
-                            let target = if editing {
-                                ContextTarget::Editable
-                            } else {
-                                ContextTarget::Post {
-                                    node_id: Some(menu_node.clone()),
-                                }
-                            };
-                            this.open_context_menu(*at, menu_editor.clone(), target, cx);
-                        },
-                    )),
+                body.on_highlight_click(cx.listener(move |this, keys: &[u64], window, cx| {
+                    this.on_highlight_click(node_id.clone(), keys, window, cx);
+                }))
+                .on_context_menu(cx.listener(
+                    move |this, at: &gpui::Point<gpui::Pixels>, _, cx| {
+                        let target = if editing {
+                            ContextTarget::Editable
+                        } else {
+                            ContextTarget::Post {
+                                node_id: Some(menu_node.clone()),
+                            }
+                        };
+                        this.open_context_menu(*at, menu_editor.clone(), target, cx);
+                    },
+                )),
             );
         }
         // The answer stopped where its length allowance ran out, not where the
@@ -1241,6 +1253,14 @@ impl SpaceView {
                 MarkdownEditor::new(editor)
                     .style(prose_style(cx))
                     .disabled(true)
+                    // A streaming reply's links open as a settled post's do;
+                    // with no post behind it yet there is nothing to scroll
+                    // within, so an in-post target waits for the post.
+                    .on_link_click(cx.listener(
+                        move |this, target: &gpui_markdown_editor::LinkTarget, window, cx| {
+                            this.follow_link(None, target, window, cx);
+                        },
+                    ))
                     .on_context_menu(cx.listener(
                         move |this, at: &gpui::Point<gpui::Pixels>, _, cx| {
                             this.open_context_menu(
