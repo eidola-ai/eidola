@@ -79,7 +79,15 @@ pub use serve::{Shutdown, serve_connection, serve_connection_with_shutdown};
 
 /// The protocol this build speaks. Bumped only for a breaking change to the
 /// frames or to an existing verb's shape; new verbs are additive.
-pub const PROTOCOL_VERSION: u32 = 3;
+///
+/// 4: the account and wallet verbs name the Eidola backend they are about
+/// (`backend`). A peer speaking 3 reads any parameter object for those verbs
+/// and ignores the field, so a request naming one backend would run against
+/// the default one's account or wallet: a destination selector an older peer
+/// would ignore is a breaking change. Those parameters are read strictly
+/// ([`AccountBackendParams`], [`AccountCheckoutParams`]), so a field added to
+/// them later is refused by this build rather than ignored.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The largest **request** line the app will read, in bytes.
 ///
@@ -466,8 +474,10 @@ pub struct SpacesRenameParams {
     pub title: String,
 }
 
-/// Parameters of `account.checkout`.
+/// Parameters of `account.checkout`. Strict: a field this build does not
+/// read may select something it would ignore, so it is refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccountCheckoutParams {
     pub price_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -476,7 +486,9 @@ pub struct AccountCheckoutParams {
 
 /// Parameters of the account and wallet verbs that name nothing but the
 /// Eidola backend they are about: absent (or `None`) is the default one.
+/// Strict, like [`AccountCheckoutParams`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccountBackendParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -2055,7 +2067,7 @@ mod tests {
         );
         let line = String::from_utf8(encode_line(&req)).unwrap();
         let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
-        assert_eq!(value["v"], 3);
+        assert_eq!(value["v"], 4);
         assert_eq!(value["id"], 7);
         assert_eq!(value["verb"], "chat.stream");
         assert_eq!(value["params"]["prompt"], "hi");
@@ -2156,6 +2168,30 @@ mod tests {
                 "{shape} read as parameters"
             );
         }
+        // A field these verbs do not read is refused, not ignored: it may
+        // select something this build would otherwise act on the default of.
+        for verb in [
+            "account.show",
+            "account.prices",
+            "account.balances",
+            "account.fingerprint",
+            "wallet.credentials",
+            "wallet.spending",
+            "wallet.lifecycle",
+            "wallet.recover",
+        ] {
+            assert!(
+                Call::parse(verb, &serde_json::json!({ "backend": "b", "account": "a" })).is_err(),
+                "{verb} ignored a field it does not read"
+            );
+        }
+        assert!(
+            Call::parse(
+                "account.checkout",
+                &serde_json::json!({ "price_id": "p", "wallet": "w" })
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2727,15 +2763,10 @@ mod tests {
         // looking at `params` at all, so anything whatsoever rode through. `hello` is the sharp one: a malformed frame completed
         // the handshake, which is the exchange whose entire job is agreeing on
         // the protocol.
+        // The account and wallet verbs read one field strictly (see
+        // `an_account_verb_names_its_backend_or_none`).
         for verb in [
             "hello",
-            "account.show",
-            "account.prices",
-            "account.balances",
-            "wallet.credentials",
-            "wallet.spending",
-            "wallet.lifecycle",
-            "wallet.recover",
             "backend.list",
             "model.list",
             "update.check",

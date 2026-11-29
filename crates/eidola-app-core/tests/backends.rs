@@ -218,7 +218,9 @@ fn eidola_row_owns_connection_and_trust_bundle() {
             ))
             .unwrap();
         assert!(added);
-        assert_eq!(drain(&mut rx), vec![Change::Backends]);
+        // The row leaves the build's own measurements: what the catalog says
+        // of its models stops applying, and the roster's surfaces are told.
+        assert_eq!(drain(&mut rx), vec![Change::Backends, Change::Participants]);
         let again = core
             .runtime()
             .block_on(core.trust_measurement(
@@ -256,7 +258,11 @@ fn eidola_row_owns_connection_and_trust_bundle() {
             .block_on(core.untrust_measurement("eidola", format!("{measurement}:{host_data}")))
             .unwrap();
         assert!(removed);
-        assert_eq!(drain(&mut rx), vec![Change::Backends]);
+        assert_eq!(
+            drain(&mut rx),
+            vec![Change::Backends, Change::Participants],
+            "back on the build's own measurements: the catalog applies again"
+        );
         let trust = core
             .runtime()
             .block_on(core.eidola_trust("eidola"))

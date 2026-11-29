@@ -398,3 +398,35 @@ fn a_removed_backend_is_sent_nothing() {
         );
     });
 }
+
+/// **Removing a backend the catalog describes tells the roster's surfaces**,
+/// since the notices of a participant on it stop applying; a backend write
+/// that leaves which backends the catalog describes as it was does not.
+#[test]
+fn removing_a_described_backend_tells_the_roster() {
+    use eidola_app_core::changes::Change;
+    run(|| {
+        let (_mock_a, mock_b, core, _dir) = two_backends(mid_epoch(), mid_epoch());
+        let mut rx = core.subscribe_changes();
+        let drain =
+            |rx: &mut tokio::sync::broadcast::Receiver<eidola_app_core::changes::ChangeEvent>| {
+                let mut out = Vec::new();
+                while let Ok(event) = rx.try_recv() {
+                    out.push(event.change);
+                }
+                out
+            };
+        core.runtime()
+            .block_on(core.set_base_url(OTHER, mock_b.base_url.replace("127.0.0.1", "localhost")))
+            .expect("a write that leaves it described");
+        assert_eq!(drain(&mut rx), vec![Change::Backends]);
+        core.runtime()
+            .block_on(core.remove_backend(OTHER.into()))
+            .expect("removed");
+        let changes = drain(&mut rx);
+        assert!(
+            changes.contains(&Change::Participants),
+            "a removal the catalog's notices depend on went unannounced: {changes:?}"
+        );
+    });
+}

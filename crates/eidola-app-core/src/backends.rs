@@ -811,8 +811,7 @@ impl Inner {
         db::insert_backend(&conn, &row).await?;
         // A revived row may have been reached over Tor before its removal.
         self.forget_external_dialers(Some(&row.id));
-        self.refresh_registry(&conn).await;
-        self.bus.emit(Change::Backends);
+        self.announce_backend_write(&conn).await;
         BackendInfo::from_row(&row, &transport_default(&conn).await?)
     }
 
@@ -837,8 +836,7 @@ impl Inner {
             self.retire_engines_for(id).await;
             self.client_pool.retire_backend(id);
         }
-        self.refresh_registry(&conn).await;
-        self.bus.emit(Change::Backends);
+        self.announce_backend_write(&conn).await;
         Ok(())
     }
 
@@ -1032,8 +1030,7 @@ impl Inner {
         if forgotten > 0 {
             db::truncate_log_after_forgetting_keys(&conn).await;
         }
-        self.refresh_registry(&conn).await;
-        self.bus.emit(Change::Backends);
+        self.announce_backend_write(&conn).await;
         Ok(())
     }
 
@@ -1119,8 +1116,7 @@ impl Inner {
         self.retire_engines_for(id).await;
         self.forget_external_dialers(Some(id));
         self.transport_changed().await;
-        self.refresh_registry(&conn).await;
-        self.bus.emit(Change::Backends);
+        self.announce_backend_write(&conn).await;
         // The removal took any proxy exposure with it (`db::remove_backend`),
         // so the stored proxy settings moved and every reader of them is stale.
         self.bus.emit(Change::Proxy);

@@ -124,18 +124,35 @@ impl Inner {
     /// Called with the database's first open and after every commit that
     /// writes a backend row; an account write refreshes through
     /// [`Self::refresh_registry_holding`] with the lock it already holds.
-    pub(crate) async fn refresh_registry(&self, conn: &turso::Connection) {
+    /// Returns whether the set of backends the catalog describes moved.
+    pub(crate) async fn refresh_registry(&self, conn: &turso::Connection) -> bool {
         let held = self.registry_write.lock().await;
-        self.refresh_registry_holding(&held, conn).await;
+        self.refresh_registry_holding(&held, conn).await
+    }
+
+    /// After a committed write to a backend row: refresh the registry and
+    /// announce it — [`Change::Backends`], and [`Change::Participants`] when
+    /// the write moved which backends the compiled catalog describes
+    /// ([`catalog_describes`]), since that is what decides whether a
+    /// participant's model notices, identity and pins are shown, and the
+    /// roster's surfaces refresh on that variant alone. A write that leaves
+    /// the set as it was announces only `Backends`.
+    pub(crate) async fn announce_backend_write(&self, conn: &turso::Connection) {
+        let catalog_moved = self.refresh_registry(conn).await;
+        self.bus.emit(Change::Backends);
+        if catalog_moved {
+            self.bus.emit(Change::Participants);
+        }
     }
 
     /// [`Self::refresh_registry`] for a caller holding [`RegistryLock`]. A
-    /// read that fails leaves the copy as it was and is warned about.
+    /// read that fails leaves the copy as it was, is warned about, and moves
+    /// nothing.
     async fn refresh_registry_holding(
         &self,
         _held: &tokio::sync::MutexGuard<'_, RegistryLock>,
         conn: &turso::Connection,
-    ) {
+    ) -> bool {
         let read = async {
             let accounts = db::list_accounts(conn).await?;
             #[cfg(feature = "test-support")]
@@ -154,13 +171,19 @@ impl Inner {
                     .into_iter()
                     .map(|a| (a.backend_id.clone(), a))
                     .collect();
-                mirror.catalog_backends = backends
+                let catalog_backends: BTreeSet<String> = backends
                     .iter()
                     .filter(|r| r.removed_at.is_none() && catalog_describes(r))
                     .map(|r| r.id.clone())
                     .collect();
+                let moved = catalog_backends != mirror.catalog_backends;
+                mirror.catalog_backends = catalog_backends;
+                moved
             }
-            Err(e) => eprintln!("warning: could not re-read the backend registry: {e}"),
+            Err(e) => {
+                eprintln!("warning: could not re-read the backend registry: {e}");
+                false
+            }
         }
     }
 
