@@ -25,6 +25,7 @@ use eidola_app_core::{
     AppCore, BackendKind, DEFAULT_ALLOCATION_CREDITS, ModelRef, NewBackend, ProvisionOutcome,
     TransportSetting, parse_model_ref, qualified_model_id,
 };
+use eidola_common::issuer_calendar::IssuerCalendar;
 
 const OTHER: &str = "gateway-2";
 const WEEK_SECS: i64 = 7 * 86_400;
@@ -36,14 +37,23 @@ where
     std::thread::spawn(f).join().unwrap();
 }
 
-/// A config whose current issuer key is halfway through its issuing window,
-/// shared by both mocks so the core's one calendar is each one's.
+/// A config whose current issuer key is halfway through its issuing window.
+///
+/// **One calendar for every mock in this binary**, drawn once: the core checks
+/// every gateway's keys against the one calendar it was given (its first
+/// mock's), and a calendar drawn from the clock at each call is anchored a
+/// second later for every second between two calls, so a second mock started
+/// across a second boundary listed keys off the core's calendar. Half an epoch
+/// from either edge, it stays mid-epoch for the life of any run.
 fn mid_epoch() -> MockConfig {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let (_, calendar) = KeyWindow::epoch_ending_at(now + WEEK_SECS / 2, WEEK_SECS as u64);
+    static CALENDAR: std::sync::OnceLock<IssuerCalendar> = std::sync::OnceLock::new();
+    let calendar = *CALENDAR.get_or_init(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        KeyWindow::epoch_ending_at(now + WEEK_SECS / 2, WEEK_SECS as u64).1
+    });
     MockConfig {
         issuer_calendar: Some(calendar),
         ..MockConfig::default()
