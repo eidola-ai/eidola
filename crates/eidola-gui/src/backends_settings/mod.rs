@@ -750,7 +750,13 @@ impl BackendsSettingsView {
     /// and a chevron — the whole row opens its detail.
     fn list_row(&self, backend: &BackendInfo, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
-        let (summary, attention) = self.row_summary(backend, cx);
+        let RowSummary { line, attention } = self.row_summary(backend, cx);
+        // The row is one control, so what it paints is what it says: the
+        // note that asks a sighted reader to open it is in the value too.
+        let spoken = match &attention {
+            Some((note, _)) => SharedString::from(format!("{line} · {note}")),
+            None => line.clone(),
+        };
         let id = backend.id.clone();
         h_flex()
             .id(SharedString::from(format!("backend-row-{}", backend.id)))
@@ -759,7 +765,7 @@ impl BackendsSettingsView {
                 format!("settings/backends/row/{}", backend.id),
                 gpui::Role::Button,
                 msg::backends_row_name(cx, backend.display_name.clone()),
-                summary.clone(),
+                spoken,
             )
             .w_full()
             .py_2()
@@ -790,7 +796,7 @@ impl BackendsSettingsView {
                             .flex_wrap()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(summary)
+                            .child(line)
                             .when_some(attention, |row, (text, danger)| {
                                 row.child(
                                     div()
@@ -820,11 +826,7 @@ impl BackendsSettingsView {
     /// reader's attention (its words, and whether it is a danger rather than a
     /// warning). The line is settled text — counts, never a progress figure —
     /// because it is the row's accessible value.
-    fn row_summary(
-        &self,
-        backend: &BackendInfo,
-        cx: &App,
-    ) -> (SharedString, Option<(SharedString, bool)>) {
+    fn row_summary(&self, backend: &BackendInfo, cx: &App) -> RowSummary {
         let kind = kind_label(backend, cx);
         let state: SharedString = if !backend.enabled {
             msg::backends_state_off(cx)
@@ -883,7 +885,10 @@ impl BackendsSettingsView {
                 _ => None,
             }
         };
-        (SharedString::from(format!("{kind} · {state}")), attention)
+        RowSummary {
+            line: SharedString::from(format!("{kind} · {state}")),
+            attention,
+        }
     }
 
     /// The open page's frame: the back verb, then whatever the page is.
@@ -1455,6 +1460,14 @@ impl Render for BackendsSettingsView {
 }
 
 // --- Local helpers (the settings voice — mirrors general.rs) --------------
+
+/// What a list row says about its backend: the kind-and-state line, and the
+/// note asking for the reader's attention (its words, and whether it is a
+/// danger rather than a warning). The row paints both and speaks both.
+struct RowSummary {
+    line: SharedString,
+    attention: Option<(SharedString, bool)>,
+}
 
 /// The focus key of the list row for `id`.
 fn list_row_key(id: &str) -> String {

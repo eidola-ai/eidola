@@ -79,6 +79,7 @@ backends-eidola-warning-name = { $summary } Este cliente ya no verifica contra l
 backends-eidola-url = URL base
 backends-eidola-url-override = Anulación — el valor fijado integrado es { $pin }.
 backends-eidola-url-pin = Valor fijado integrado — verificado contra la raíz de confianza de esta compilación.
+backends-eidola-row-status = { $row }: { $status }
 backends-eidola-revert = Volver al valor fijado
 backends-eidola-url-revert-name = Volver la URL base al valor fijado
 backends-eidola-change = Cambiar…

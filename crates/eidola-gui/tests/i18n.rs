@@ -437,6 +437,8 @@ fn every_message_formats_in_every_shipped_locale(cx: &mut TestAppContext) {
                 args.set("accepted", "sha256:4f2b9c0e1d7a…");
                 args.set("models", "qwen3-8b, llama3:latest");
                 args.set("error", "permission denied");
+                args.set("row", "Base URL");
+                args.set("status", "Built-in pin");
                 let formatted = i18n::format(cx, id, Some(&args));
                 assert!(
                     !formatted.is_empty() && !formatted.contains('{'),

@@ -103,6 +103,9 @@ backends-eidola-url = Base URL
 # TRANSLATORS: $pin is the built-in URL.
 backends-eidola-url-override = Override — the built-in pin is { $pin }.
 backends-eidola-url-pin = Built-in pin — verified against this build's trust root.
+# A trust row's state, as one spoken line: the row it belongs to, then its
+# state. $row is the row's label (e.g. "Base URL"), $status its state.
+backends-eidola-row-status = { $row }: { $status }
 backends-eidola-revert = Revert to pin
 backends-eidola-url-revert-name = Revert the base URL to the pin
 backends-eidola-change = Change…

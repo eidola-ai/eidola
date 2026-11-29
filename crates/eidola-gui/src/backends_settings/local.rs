@@ -830,11 +830,18 @@ impl BackendsSettingsView {
             facts.push(a.clone());
         }
         let action: gpui::AnyElement = if let Some(added) = &found.added_as {
+            let said = msg::backends_local_added_as(cx, added.clone());
             div()
+                .id(("detected-added", idx))
+                .probe(
+                    format!("settings/backends/local/found/{idx}/added"),
+                    gpui::Role::Label,
+                    said.clone(),
+                )
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .flex_none()
-                .child(msg::backends_local_added_as(cx, added.clone()))
+                .child(said)
                 .into_any_element()
         } else if store.add_pending(&found.spec) {
             div()
@@ -879,13 +886,24 @@ impl BackendsSettingsView {
                     )
                     .child(action),
             )
-            .child(
+            .child({
+                // What the file is (size, quantization, architecture, path)
+                // is said by this line alone — Add's name is only the
+                // model's — so it is a node of its own, named for the file.
+                let facts = SharedString::from(facts.join(" · "));
                 div()
+                    .id(("detected-facts", idx))
+                    .probe_value(
+                        format!("settings/backends/local/found/{idx}/file"),
+                        gpui::Role::Label,
+                        found.display_name.clone(),
+                        facts.clone(),
+                    )
                     .text_xs()
                     .truncate()
                     .text_color(theme.muted_foreground.opacity(0.8))
-                    .child(SharedString::from(facts.join(" · "))),
-            );
+                    .child(facts)
+            });
         if let Some(band) = self.local_band(
             &LocalOp::Add(LocalModelsStore::add_key(&found.spec)),
             &format!("settings/backends/local/found/{idx}/refused"),
@@ -1070,11 +1088,14 @@ impl BackendsSettingsView {
             .download_refusals()
             .into_iter()
             .filter(|key| !claimed.contains(key));
+        // Each is named for what was pasted, so two standing together are
+        // two things a reader can tell apart, in the band and on its ×.
         for (i, key) in unclaimed.enumerate() {
+            let subject = SharedString::from(LocalModelsStore::download_subject(&key).to_string());
             if let Some(band) = self.local_band(
                 &LocalOp::Download(key),
                 &format!("settings/backends/local/url/refused/{i}"),
-                msg::backends_local_url_heading(cx),
+                subject,
                 cx,
             ) {
                 out.push(band);

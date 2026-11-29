@@ -300,6 +300,15 @@ impl LocalModelsStore {
         }
     }
 
+    /// What a transfer identity names, for a reader: the model's slug for a
+    /// URL app-core resolves, the pasted text for one it does not. Two keys
+    /// are two transfers, so two subjects are two things a reader can tell
+    /// apart.
+    pub fn download_subject(key: &str) -> &str {
+        let rest = key.strip_prefix("download:").unwrap_or(key);
+        rest.strip_prefix('?').unwrap_or(rest)
+    }
+
     /// Start a model download (a pasted URL, or a failed row's Retry). The transfer
     /// itself is core-owned; progress arrives via `Change::LocalModels`.
     ///

@@ -452,8 +452,22 @@ impl BackendsSettingsView {
             } else {
                 msg::backends_eidola_url_pin(cx)
             };
+            // The row's state is a node of its own: it is what tells the
+            // reader this value is not the build's, and no verb's name says
+            // so. The value it speaks is the URL in use.
             base_value = base_value.child(
                 div()
+                    .id("eidola-url-status")
+                    .probe_value(
+                        "settings/backends/eidola/url/status",
+                        gpui::Role::Label,
+                        msg::backends_eidola_row_status(
+                            cx,
+                            msg::backends_eidola_url(cx).to_string(),
+                            status.to_string(),
+                        ),
+                        trust.base_url.clone(),
+                    )
                     .w_full()
                     .text_xs()
                     .text_color(if trust.base_url_is_override {
@@ -582,6 +596,16 @@ impl BackendsSettingsView {
         };
         value = value.child(
             div()
+                .id("eidola-measurements-status")
+                .probe(
+                    "settings/backends/eidola/measurements/status",
+                    gpui::Role::Label,
+                    msg::backends_eidola_row_status(
+                        cx,
+                        msg::backends_eidola_measurements(cx).to_string(),
+                        summary.to_string(),
+                    ),
+                )
                 .text_color(if is_override {
                     theme.danger
                 } else {
@@ -853,8 +877,20 @@ impl BackendsSettingsView {
                     .child(SharedString::from(measurement_summary(m))),
             )
             .when_some(tag, |line, tag| {
+                // That the build's own pin is no longer trusted is a state
+                // only this tag says; Copy's and Trust's names do not.
                 line.child(
                     div()
+                        .id("eidola-measurement-pin-status")
+                        .probe(
+                            "settings/backends/eidola/measurements/pin/status",
+                            gpui::Role::Label,
+                            msg::backends_eidola_row_status(
+                                cx,
+                                measurement_summary(m),
+                                tag.to_string(),
+                            ),
+                        )
                         .min_w_0()
                         .truncate()
                         .text_xs()
@@ -891,19 +927,26 @@ impl BackendsSettingsView {
             .track_focus(&self.row_focus(ca_row_key(kind), cx))
             .flex_1()
             .gap_1()
-            .child(
+            .child({
+                let status = if is_override {
+                    msg::backends_eidola_ca_override(cx)
+                } else {
+                    msg::backends_eidola_ca_pin(cx)
+                };
                 div()
+                    .id(SharedString::from(format!("eidola-ca-{slug}-status")))
+                    .probe(
+                        format!("settings/backends/eidola/ca/{slug}/status"),
+                        gpui::Role::Label,
+                        msg::backends_eidola_row_status(cx, subject.clone(), status.to_string()),
+                    )
                     .text_color(if is_override {
                         theme.danger
                     } else {
                         theme.muted_foreground
                     })
-                    .child(if is_override {
-                        msg::backends_eidola_ca_override(cx)
-                    } else {
-                        msg::backends_eidola_ca_pin(cx)
-                    }),
-            );
+                    .child(status)
+            });
 
         if editing {
             let state = match kind {

@@ -3791,6 +3791,25 @@ fn local_refusals_that_stand_together_each_have_a_name_of_their_own(cx: &mut Tes
         .filter(|(n, _)| n.contains("/refused") && n.ends_with("/dismiss"))
         .count();
     assert_eq!(dismissals, 4, "and so does each band's ×");
+    // Two refused downloads stand under one heading, so each says which
+    // paste it was for — in the band and on its ×.
+    for (i, pasted) in ["nor this", "not a url"].iter().enumerate() {
+        assert_probe(
+            &entries,
+            &format!("settings/backends/local/url/refused/{i}/dismiss"),
+            gpui::Role::Button,
+            &format!("Dismiss the message about {pasted}"),
+        );
+        let (_, band) = entries
+            .iter()
+            .find(|(n, _)| *n == format!("settings/backends/local/url/refused/{i}"))
+            .expect("the band");
+        assert!(
+            band.label.starts_with(&format!("{pasted}: ")),
+            "the band is named for its paste: {:?}",
+            band.label
+        );
+    }
 
     // Each × dismisses its own band, and only its own.
     click_probe(cx, window, "settings/backends/local/url/refused/1/dismiss");
@@ -3824,6 +3843,236 @@ fn local_refusals_that_stand_together_each_have_a_name_of_their_own(cx: &mut Tes
             "and its verb's band stands"
         );
     });
+}
+
+/// **What a backends surface paints as a warning or a state, it also says.**
+/// A list row is one control, so its accessible value carries the note that
+/// asks a sighted reader to open it (trust overrides on Eidola, models that
+/// need attention on Local). And a state painted beside controls whose names
+/// do not carry it is a node of its own: each Eidola trust row's status (the
+/// base URL's naming the URL in use), the dropped build pin's "not trusted",
+/// and a detected file's facts and what it was added as.
+#[gpui::test]
+fn what_the_backends_pane_paints_as_a_warning_it_also_says(cx: &mut TestAppContext) {
+    use eidola_app_core::{
+        DetectedLocalModel, LocalModelIntegrity, LocalModelSource, LocalModelSpec,
+    };
+    use eidola_gui::backends_settings::BackendsSettingsView;
+
+    let _guard = probes_on();
+    let mut trust = probe_eidola_trust();
+    trust.base_url = "https://staging.eidola.example/v1".into();
+    trust.base_url_is_override = true;
+    trust.trusted_measurements = vec![eidola_app_core::MeasurementInfo {
+        platform: eidola_app_core::MeasurementPlatform::SevSnp,
+        measurement: "9".repeat(96),
+        host_data: "0".repeat(64),
+        guest_policy: "0x30133".into(),
+    }];
+    trust.trusted_measurements_are_override = true;
+    trust.has_hardware_root_ca = true;
+    trust.hardware_root_ca_pem =
+        Some("-----BEGIN CERTIFICATE-----\nMIIBcustomroot\n-----END CERTIFICATE-----".into());
+    let pin_summary = {
+        // The line's own short form: launch digest and HOST_DATA, each
+        // middle-truncated.
+        let m = &trust.pinned_measurement;
+        let short = |h: &str| format!("{}…{}", &h[..6], &h[h.len() - 6..]);
+        format!("{} · {}", short(&m.measurement), short(&m.host_data))
+    };
+    let mut state = local_models_fixture();
+    state.models[0].sha256 = Some("a".repeat(64));
+    state.models[0].integrity = Some(LocalModelIntegrity::Changed {
+        found_sha256: "b".repeat(64),
+    });
+    let detected = vec![
+        DetectedLocalModel {
+            spec: LocalModelSpec {
+                source: LocalModelSource::Folder,
+                root: Some("/Users/reader/models".into()),
+                locator: "f.gguf".into(),
+            },
+            path: "/Users/reader/models/f.gguf".into(),
+            parts: 1,
+            size_bytes: 1_000_000_000,
+            display_name: "In a folder".into(),
+            architecture: Some("llama".into()),
+            quantization: Some("Q4_K_M".into()),
+            added_as: None,
+        },
+        DetectedLocalModel {
+            spec: LocalModelSpec {
+                source: LocalModelSource::File,
+                root: None,
+                locator: "/tmp/g.gguf".into(),
+            },
+            path: "/tmp/g.gguf".into(),
+            parts: 1,
+            size_bytes: 2_000_000_000,
+            display_name: "A file".into(),
+            architecture: None,
+            quantization: None,
+            added_as: Some("g@local".into()),
+        },
+    ];
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.eidola_trust = Some(trust);
+        s.backends = backends_fixture();
+        s.local_models = Some(state);
+        s.detected_local_models = Some(detected);
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores, window, cx))
+    });
+
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/backends/row/eidola",
+        gpui::Role::Button,
+        "Eidola",
+        "Eidola service · On · Trust overrides active",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/backends/row/local",
+        gpui::Role::Button,
+        "Local",
+        "On this computer · 2 models, 1 loaded · 1 needs attention",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/backends/row/my-box",
+        gpui::Role::Button,
+        "My box",
+        "OpenAI-compatible server · http://192.168.1.20:8000",
+    );
+
+    view.update(cx, |v, cx| v.open_backend("eidola", cx));
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/backends/eidola/url/status",
+        gpui::Role::Label,
+        "Base URL: Override — the built-in pin is https://eidola.example/v1.",
+        "https://staging.eidola.example/v1",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/eidola/measurements/status",
+        gpui::Role::Label,
+        "Trusted measurements: 1 user-trusted measurement — overriding the pin.",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/eidola/measurements/pin/status",
+        gpui::Role::Label,
+        &format!("{pin_summary}: pin — not trusted"),
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/eidola/ca/root/status",
+        gpui::Role::Label,
+        "Hardware root CA: Custom certificate — overriding the AMD/Intel vendor chain.",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/eidola/ca/intermediate/status",
+        gpui::Role::Label,
+        "Intermediate CA: Built-in AMD/Intel vendor chain.",
+    );
+
+    view.update(cx, |v, cx| v.open_backend("local", cx));
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/backends/local/found/0/file",
+        gpui::Role::Label,
+        "In a folder",
+        "1.00 GB · Q4_K_M · llama · /Users/reader/models/f.gguf",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/backends/local/found/1/file",
+        gpui::Role::Label,
+        "A file",
+        "2.00 GB · /tmp/g.gguf",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/local/found/1/added",
+        gpui::Role::Label,
+        "Added as g@local",
+    );
+}
+
+/// **A detected file's add is keyed by the whole spec, its root included.**
+/// The same relative file in two of the reader's folders is two files: each
+/// keeps its own Add, and a refusal of one stands under that one alone.
+#[gpui::test]
+fn the_same_file_name_in_two_folders_is_two_adds(cx: &mut TestAppContext) {
+    use eidola_app_core::error::AppError;
+    use eidola_app_core::{DetectedLocalModel, LocalModelSource, LocalModelSpec};
+    use eidola_gui::backends_settings::BackendsSettingsView;
+    use eidola_gui::stores::{LocalModelsStore, LocalOp};
+
+    let _guard = probes_on();
+    let in_folder = |root: &str| DetectedLocalModel {
+        spec: LocalModelSpec {
+            source: LocalModelSource::Folder,
+            root: Some(root.into()),
+            locator: "model.gguf".into(),
+        },
+        path: format!("{root}/model.gguf"),
+        parts: 1,
+        size_bytes: 1_000_000_000,
+        display_name: "Model".into(),
+        architecture: None,
+        quantization: None,
+        added_as: None,
+    };
+    let detected = vec![in_folder("/Users/reader/a"), in_folder("/Users/reader/b")];
+    let (first, second) = (detected[0].spec.clone(), detected[1].spec.clone());
+    assert_ne!(
+        LocalModelsStore::add_key(&first),
+        LocalModelsStore::add_key(&second),
+        "two roots, two operations"
+    );
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = backends_fixture();
+        s.local_models = Some(local_models_fixture());
+        s.detected_local_models = Some(detected);
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| v.open_backend("local", cx));
+    cx.update(|cx| {
+        stores.local_models.update(cx, |s, cx| {
+            s.set_op_error_for_test(
+                LocalOp::Add(LocalModelsStore::add_key(&second)),
+                AppError::LocalModel {
+                    message: "unreadable".into(),
+                },
+                cx,
+            )
+        })
+    });
+    let names = fresh_names(cx, window);
+    for (present, name) in [
+        (true, "settings/backends/local/found/0/add"),
+        (true, "settings/backends/local/found/1/add"),
+        (false, "settings/backends/local/found/0/refused"),
+        (true, "settings/backends/local/found/1/refused"),
+    ] {
+        assert_eq!(
+            names.iter().any(|n| n == name),
+            present,
+            "{name}: {names:?}"
+        );
+    }
 }
 
 /// **Nothing added is said, not shown as a blank**, and the Local detail

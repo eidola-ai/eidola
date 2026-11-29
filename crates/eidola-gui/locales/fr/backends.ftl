@@ -79,6 +79,7 @@ backends-eidola-warning-name = { $summary } Ce client ne vérifie plus par rappo
 backends-eidola-url = URL de base
 backends-eidola-url-override = Remplacement — la valeur épinglée intégrée est { $pin }.
 backends-eidola-url-pin = Valeur épinglée intégrée — vérifiée par rapport à la racine de confiance de cette version.
+backends-eidola-row-status = { $row } : { $status }
 backends-eidola-revert = Revenir à la valeur épinglée
 backends-eidola-url-revert-name = Remettre l'URL de base à la valeur épinglée
 backends-eidola-change = Modifier…

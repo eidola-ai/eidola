@@ -74,6 +74,7 @@ backends-eidola-warning-name = { $summary } 此用戶端不再以內建於此程
 backends-eidola-url = 基礎 URL
 backends-eidola-url-override = 已覆寫——內建固定值為 { $pin }。
 backends-eidola-url-pin = 內建固定值——已依此版本的信任根驗證。
+backends-eidola-row-status = { $row }：{ $status }
 backends-eidola-revert = 還原為固定值
 backends-eidola-url-revert-name = 將基礎 URL 還原為固定值
 backends-eidola-change = 變更…
