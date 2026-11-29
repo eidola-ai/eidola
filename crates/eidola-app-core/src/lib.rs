@@ -8181,34 +8181,37 @@ impl Inner {
             BackendKind::Local => {
                 // **The change gate first** (`local_models`): the model must be
                 // added, its file present, and its bytes the hash the reader
-                // accepted — which is the hash this turn's actions record
-                // (`action.model_sha256`), as an Eidola turn records the
-                // weights its tag resolved to. A changed or missing file
-                // refuses here, before anything is sent, whether or not an
-                // engine is already serving it.
-                resolved_sha256 = Some(self.local_model_for_turn(&mref.model).await?);
+                // accepted. A changed or missing file refuses here, before
+                // anything is sent, whether or not an engine is already
+                // serving it.
+                self.gate_local_model_for_turn(&mref.model).await?;
                 // A request *is* the load trigger: an unloaded engine is
                 // loaded on demand (the eviction planner makes room by
                 // unloading LRU idle, unpinned engines first) and a warming
                 // one is awaited. The turn then holds a lease on the engine
                 // — bumping the LRU clock and shielding it from auto-unload
                 // until the turn ends (`TurnPrep` carries the lease; its
-                // drop releases).
-                let (engine_url, context_tokens, lease) =
-                    match self.local.lease_engine(&backend.id, &mref.model) {
-                        Some(leased) => leased,
-                        None => {
-                            self.load_local_model(model).await?;
-                            self.local
-                                .lease_engine(&backend.id, &mref.model)
-                                .ok_or_else(|| AppError::LocalModel {
-                                    message: format!(
-                                        "`{model}` was unloaded while the request was starting"
-                                    ),
-                                })?
-                        }
-                    };
-                engine_lease = Some(lease);
+                // drop releases). The hash this turn's actions record
+                // (`action.model_sha256`) is the leased engine's — the weights
+                // it was loaded from, as an Eidola turn records the weights its
+                // tag resolved to — never a second read of the row, which an
+                // accept can move after the gate.
+                let leased = match self.local.lease_engine(&backend.id, &mref.model) {
+                    Some(leased) => leased,
+                    None => {
+                        self.load_local_model(model).await?;
+                        self.local
+                            .lease_engine(&backend.id, &mref.model)
+                            .ok_or_else(|| AppError::LocalModel {
+                                message: format!(
+                                    "`{model}` was unloaded while the request was starting"
+                                ),
+                            })?
+                    }
+                };
+                resolved_sha256 = Some(leased.sha256);
+                engine_lease = Some(leased.lease);
+                let (engine_url, context_tokens) = (leased.url, leased.context_tokens);
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
                 let client = client_pool::TurnClient::plain(
@@ -14142,13 +14145,22 @@ impl AppCore {
     }
 
     /// Test-only seam: mark `slug` as a loaded engine model for
-    /// `backend_id` served at `127.0.0.1:<port>`, so integration tests can
-    /// drive engine-backed chat turns against a mock upstream without
+    /// `backend_id` served at `127.0.0.1:<port>`, loaded from weights of
+    /// `sha256` (the hash a turn leasing it records), so integration tests
+    /// can drive engine-backed chat turns against a mock upstream without
     /// spawning a real `llama-server`.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub fn test_register_loaded_local_model(&self, backend_id: &str, slug: &str, port: u16) {
-        self.inner.local.register_for_test(backend_id, slug, port);
+    pub fn test_register_loaded_local_model(
+        &self,
+        backend_id: &str,
+        slug: &str,
+        port: u16,
+        sha256: &str,
+    ) {
+        self.inner
+            .local
+            .register_for_test(backend_id, slug, port, sha256);
     }
 
     /// Test-only seam: add `slug` as a local model whose file is a small GGUF

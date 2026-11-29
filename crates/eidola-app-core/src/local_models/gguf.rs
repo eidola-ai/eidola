@@ -222,6 +222,12 @@ impl<R: Read> Bounded<R> {
                     U16 | I16 => self.skip(count.saturating_mul(2)),
                     U32 | I32 | F32 => self.skip(count.saturating_mul(4)),
                     U64 | I64 | F64 => self.skip(count.saturating_mul(8)),
+                    // An array of arrays is no GGUF llama.cpp reads, and
+                    // refusing it keeps the walk one level deep.
+                    ARRAY => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "nested metadata arrays",
+                    )),
                     _ => {
                         for _ in 0..count {
                             self.skip_value(item)?;
@@ -318,6 +324,29 @@ mod tests {
         assert_eq!(info.name, None);
         // Cut inside the second key: what was read stands.
         bytes.truncate(75);
+        assert_eq!(
+            read_info(&bytes[..]).unwrap().architecture.as_deref(),
+            Some("llama")
+        );
+    }
+
+    /// Arrays nested as deep as the byte bound allows end the walk instead
+    /// of the stack: what was read before them stands.
+    #[test]
+    fn nested_arrays_end_the_walk() {
+        let mut bytes = header_for_test(&[("general.architecture", TestValue::Str("llama"))]);
+        // One more key than the helper wrote: the nested one.
+        bytes[16..24].copy_from_slice(&2u64.to_le_bytes());
+        bytes.extend_from_slice(&4u64.to_le_bytes());
+        bytes.extend_from_slice(b"deep");
+        bytes.extend_from_slice(&ARRAY.to_le_bytes());
+        for _ in 0..300_000 {
+            bytes.extend_from_slice(&ARRAY.to_le_bytes());
+            bytes.extend_from_slice(&1u64.to_le_bytes());
+        }
+        bytes.extend_from_slice(&U8.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        assert!(bytes.len() as u64 <= MAX_HEADER_BYTES);
         assert_eq!(
             read_info(&bytes[..]).unwrap().architecture.as_deref(),
             Some("llama")

@@ -616,12 +616,57 @@ fn delete_removes_files_and_emits() {
 
         // Deleting a loaded model is refused.
         store_model(&core, &models_dir, "held.gguf");
-        core.test_register_loaded_local_model("local", "held", 1);
+        core.test_register_loaded_local_model("local", "held", 1, chat_harness::ANY_WEIGHTS);
         let err = core
             .runtime()
             .block_on(core.delete_local_model("held".into()))
             .expect_err("refuse while loaded");
         assert!(err.to_string().contains("unload"), "got {err}");
+    });
+}
+
+/// Deleting a downloaded split set with a part gone removes the parts still
+/// there: a set that cannot load is still the store's to clear.
+#[test]
+fn delete_removes_the_surviving_parts_of_a_broken_split_set() {
+    run(|| {
+        let (core, dir) = bare_core();
+        let models_dir = dir.path().join("data").join("models");
+        let first = models_dir.join("big-00001-of-00003.gguf");
+        let second = models_dir.join("big-00002-of-00003.gguf");
+        let third = models_dir.join("big-00003-of-00003.gguf");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::write(&first, gguf(b"part one")).unwrap();
+        std::fs::write(&second, b"part two").unwrap();
+        std::fs::write(&third, b"part three").unwrap();
+        core.runtime()
+            .block_on(core.add_local_model(LocalModelSpec {
+                source: LocalModelSource::Store,
+                root: Some(models_dir.display().to_string()),
+                locator: "big-00001-of-00003.gguf".into(),
+            }))
+            .expect("add the split set");
+        std::fs::remove_file(&second).unwrap();
+        assert_eq!(
+            model_row(&core, "big").integrity,
+            Some(LocalModelIntegrity::Missing)
+        );
+
+        core.runtime()
+            .block_on(core.delete_local_model("big@local".into()))
+            .expect("delete");
+        assert!(!first.exists(), "the first part was removed");
+        assert!(!third.exists(), "the last part was removed");
+        assert!(
+            !core
+                .runtime()
+                .block_on(core.local_models_state())
+                .expect("state")
+                .models
+                .iter()
+                .any(|m| m.slug == "big"),
+            "the row went"
+        );
     });
 }
 
@@ -668,7 +713,7 @@ fn pin_state_round_trips_and_requires_a_loaded_engine() {
         let models_dir = _dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         store_model(&core, &models_dir, "tiny.gguf");
-        core.test_register_loaded_local_model("local", "tiny", 1);
+        core.test_register_loaded_local_model("local", "tiny", 1, chat_harness::ANY_WEIGHTS);
         let mut rx = core.subscribe_changes();
 
         core.runtime()
@@ -1464,6 +1509,80 @@ fn a_retired_backend_never_starts_a_process() {
     });
 }
 
+/// A load's engine is registered under the hash its gate passed, and nothing
+/// may move the model's file state in between: a change found while a load
+/// is between its gate and its reservation is recorded after the
+/// reservation, and retires it. Otherwise the load registers an engine named
+/// for the accepted hash that starts from bytes the reader never accepted.
+#[test]
+fn a_change_found_while_a_load_is_in_flight_retires_that_load() {
+    run(|| {
+        let (core, dir) = bare_core();
+        let core = std::sync::Arc::new(core);
+        let models_dir = dir.path().join("data").join("models");
+        let id = store_model(&core, &models_dir, "sleeper.gguf");
+        core.set_llama_server_path(Some(write_sleeping_engine(dir.path())))
+            .unwrap();
+        core.test_set_engine_ready_timeout(std::time::Duration::from_millis(1500));
+        core.test_pause_at_load_checkpoints(std::time::Duration::from_millis(800));
+
+        let handle = core.runtime().spawn({
+            let core = core.clone();
+            let id = id.clone();
+            async move { core.load_local_model(id).await }
+        });
+        // The load has passed its gate and is inside the pause.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::write(models_dir.join("sleeper.gguf"), gguf(b"other weights")).unwrap();
+        let err = core
+            .runtime()
+            .block_on(core.verify_local_model(id))
+            .expect_err("the bytes changed");
+        assert!(
+            matches!(err, AppError::LocalModelChanged { .. }),
+            "got {err:?}"
+        );
+
+        // From the moment the change is recorded, nothing serves the model.
+        for _ in 0..50 {
+            let running = core.running_engines();
+            assert!(
+                running.is_empty(),
+                "a changed model must not acquire an engine: {running:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let outcome = core
+            .runtime()
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), handle).await
+            })
+            .expect("the load must settle")
+            .expect("join");
+        outcome.expect_err("the load must be refused, not registered");
+        assert_eq!(core.test_engine_spawn_count(), 0, "no engine started");
+    });
+}
+
+/// Accepting a change retires whatever engine serves the model: the accepted
+/// hash moved, and an engine answers to the hash it was loaded under.
+#[test]
+fn accepting_a_change_retires_the_engine_serving_the_model() {
+    run(|| {
+        let (core, dir) = detecting_core();
+        let models_dir = dir.path().join("data/models");
+        let id = store_model(&core, &models_dir, "m.gguf");
+        std::fs::write(models_dir.join("m.gguf"), gguf(b"replaced")).unwrap();
+        let _ = core.runtime().block_on(core.verify_local_model(id.clone()));
+        // An engine under the old hash, however it came to be registered.
+        core.test_register_loaded_local_model("local", "m", 1, chat_harness::ANY_WEIGHTS);
+        core.runtime()
+            .block_on(core.accept_local_model_change(id))
+            .expect("accept");
+        assert!(core.running_engines().is_empty(), "the engine was retired");
+    });
+}
+
 // ===========================================================================
 // Added models: detection, adding, the change gate
 // ===========================================================================
@@ -1850,11 +1969,45 @@ fn verify_catches_a_rewrite_that_keeps_size_and_mtime() {
         );
         let err = core
             .runtime()
-            .block_on(core.verify_local_model(id))
+            .block_on(core.verify_local_model(id.clone()))
             .expect_err("verify hashes the bytes");
         assert!(
             matches!(err, AppError::LocalModelChanged { .. }),
             "got {err:?}"
+        );
+
+        // What verify found holds, though the file's stat is the accepted
+        // one's: the snapshot and the gate both answer changed.
+        let found = sha256_hex(&bytes);
+        assert_eq!(
+            model_row(&core, "m").integrity,
+            Some(LocalModelIntegrity::Changed {
+                found_sha256: found.clone()
+            }),
+        );
+        let err = core
+            .runtime()
+            .block_on(core.load_local_model(id.clone()))
+            .expect_err("the gate refuses the unaccepted bytes");
+        assert!(
+            matches!(&err, AppError::LocalModelChanged { found_sha256, .. } if *found_sha256 == found),
+            "got {err:?}"
+        );
+        assert_eq!(
+            model_row(&core, "m").integrity,
+            Some(LocalModelIntegrity::Changed {
+                found_sha256: found.clone()
+            }),
+            "the gate did not clear the change"
+        );
+
+        // Accepting them makes them the model's.
+        core.runtime()
+            .block_on(core.accept_local_model_change(id))
+            .expect("accept");
+        assert_eq!(
+            model_row(&core, "m").integrity,
+            Some(LocalModelIntegrity::Intact)
         );
     });
 }
@@ -1867,7 +2020,7 @@ fn a_change_found_stops_the_engine_serving_it() {
         let (core, dir) = detecting_core();
         let models_dir = dir.path().join("data/models");
         let id = store_model(&core, &models_dir, "m.gguf");
-        core.test_register_loaded_local_model("local", "m", 1);
+        core.test_register_loaded_local_model("local", "m", 1, chat_harness::ANY_WEIGHTS);
         std::fs::write(models_dir.join("m.gguf"), gguf(b"replaced")).unwrap();
         let _ = core.runtime().block_on(core.verify_local_model(id));
         assert!(core.running_engines().is_empty(), "the engine was stopped");
@@ -1941,7 +2094,7 @@ fn a_local_answer_records_its_hash_and_an_accepted_change_is_an_update() {
             .runtime()
             .block_on(core.test_add_local_model("tiny"))
             .expect("add");
-        core.test_register_loaded_local_model("local", "tiny", mock.port());
+        core.test_register_loaded_local_model("local", "tiny", mock.port(), &first);
 
         let result = core
             .runtime()
@@ -2016,9 +2169,9 @@ fn a_local_answer_records_its_hash_and_an_accepted_change_is_an_update() {
             .expect("dismiss");
         assert!(agent().model_notices.is_empty(), "dismissed");
 
-        // The accept stopped nothing that served the old bytes here (the
-        // gate's refusal already had), so the next answer loads afresh.
-        core.test_register_loaded_local_model("local", "tiny", mock.port());
+        // Nothing loaded from the old bytes serves on (the gate's refusal
+        // stopped it), so the next answer loads afresh, from the new ones.
+        core.test_register_loaded_local_model("local", "tiny", mock.port(), &second);
         core.runtime()
             .block_on(core.chat("three".into(), "tiny@local".into(), Some(space.clone())))
             .expect("turn after accepting");

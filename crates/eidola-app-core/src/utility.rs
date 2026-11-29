@@ -173,29 +173,28 @@ impl Inner {
             backends::BackendKind::Local => {
                 // The change gate, as a turn passes it: an unadded, missing or
                 // changed model refuses before anything is sent.
-                self.local_model_for_turn(&target.model).await?;
-                let (engine_url, _ctx, lease) =
-                    match self.local.lease_engine(&backend.id, &target.model) {
-                        Some(leased) => leased,
-                        None => {
-                            self.load_local_model(&target.canonical).await?;
-                            self.local
-                                .lease_engine(&backend.id, &target.model)
-                                .ok_or_else(|| AppError::LocalModel {
-                                    message: format!(
-                                        "{} model `{}` was unloaded while starting",
-                                        target.chore, target.canonical
-                                    ),
-                                })?
-                        }
-                    };
+                self.gate_local_model_for_turn(&target.model).await?;
+                let leased = match self.local.lease_engine(&backend.id, &target.model) {
+                    Some(leased) => leased,
+                    None => {
+                        self.load_local_model(&target.canonical).await?;
+                        self.local
+                            .lease_engine(&backend.id, &target.model)
+                            .ok_or_else(|| AppError::LocalModel {
+                                message: format!(
+                                    "{} model `{}` was unloaded while starting",
+                                    target.chore, target.canonical
+                                ),
+                            })?
+                    }
+                };
                 Ok(UtilityRoute {
                     client: self.completion_client()?,
-                    base_url: engine_url,
+                    base_url: leased.url,
                     wire_model: target.canonical.clone(),
                     pricing: None,
                     external_auth: None,
-                    engine_lease: Some(lease),
+                    engine_lease: Some(leased.lease),
                 })
             }
             backends::BackendKind::OpenAi => {

@@ -1489,7 +1489,7 @@ fn an_oversized_answer_is_recorded_as_the_truncation_it_is() {
 /// route serves only what the change gate passes.**
 ///
 /// A running engine is not enough: the lease reads the model's row first
-/// (`local_model_for_turn`), so an engine whose model is not added — forgotten
+/// (`gate_local_model_for_turn`), so an engine whose model is not added — forgotten
 /// while it ran, or never added — is refused there, and a listing that offered
 /// it would promise a model every request for it is refused. Under `Loaded`
 /// the listing is the leasable engines whose model is selectable: the same
@@ -1508,7 +1508,7 @@ fn a_ready_engine_offers_only_a_model_the_route_would_serve() {
                 .key
         });
         // One ready engine with no model behind it, one with an added model.
-        core.test_register_loaded_local_model("local", "orphaned", 5199);
+        core.test_register_loaded_local_model("local", "orphaned", 5199, chat_harness::ANY_WEIGHTS);
         chat_harness::local_engine(&core, "added", mock.port());
         let core = Arc::new(core);
         let runtime = core.runtime();
@@ -3241,7 +3241,7 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
                 .expect("mint")
                 .key
         });
-        core.test_register_loaded_local_model("local", "m", mock.port());
+        core.test_register_loaded_local_model("local", "m", mock.port(), chat_harness::ANY_WEIGHTS);
         let core = Arc::new(core);
         let runtime = core.runtime();
 
@@ -3264,7 +3264,12 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
             retire_and_re_enable_local(&core).await;
             // The new incarnation loads the same slug: a ready engine under the
             // same key, belonging to an incarnation this listing never read.
-            core.test_register_loaded_local_model("local", "m", mock.port());
+            core.test_register_loaded_local_model(
+                "local",
+                "m",
+                mock.port(),
+                chat_harness::ANY_WEIGHTS,
+            );
             let _ = resume.send(());
             listing.await.expect("the listing finishes")
         });
@@ -3526,7 +3531,7 @@ fn a_replacement_engine_under_the_same_slug(
 fn a_ready_engine_of_the_replacement_is_never_leased() {
     run(|| {
         let (status, body, _, hits) = a_replacement_engine_under_the_same_slug(|core, port| {
-            core.test_register_loaded_local_model("local", "m", port);
+            core.test_register_loaded_local_model("local", "m", port, chat_harness::ANY_WEIGHTS);
         });
         assert_ne!(status, 200, "the request cannot be served: {body}");
         assert_eq!(

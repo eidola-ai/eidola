@@ -159,15 +159,14 @@ impl Inner {
 
         let mut models = Vec::new();
         for (row, stat) in added.iter().zip(stats) {
-            let integrity = match &stat {
-                None => LocalModelIntegrity::Missing,
-                Some(stat) if *stat == row.accepted.stat => LocalModelIntegrity::Intact,
-                Some(stat) => match &row.seen {
-                    Some(seen) if seen.stat == *stat => LocalModelIntegrity::Changed {
-                        found_sha256: seen.sha256.clone(),
-                    },
-                    _ => LocalModelIntegrity::Unverified,
+            // A changed observation first, as the gate reads it.
+            let integrity = match (&stat, &row.seen) {
+                (None, _) => LocalModelIntegrity::Missing,
+                (Some(stat), Some(seen)) if seen.stat == *stat => LocalModelIntegrity::Changed {
+                    found_sha256: seen.sha256.clone(),
                 },
+                (Some(stat), _) if *stat == row.accepted.stat => LocalModelIntegrity::Intact,
+                (Some(_), _) => LocalModelIntegrity::Unverified,
             };
             let key = (LOCAL_BACKEND_ID.to_string(), row.slug.clone());
             let status = self.engine_status(&key).unwrap_or_else(|| {
@@ -528,10 +527,23 @@ impl Inner {
         self.check_locked(slug, false).await
     }
 
-    /// The weights hash a local turn answers from: the gate's, its accepted
-    /// SHA-256.
-    pub(crate) async fn local_model_for_turn(&self, slug: &str) -> Result<String, AppError> {
-        Ok(self.gate_local_model(slug).await?.row.accepted.sha256)
+    /// The gate, its lock still held: a load keeps it until its engine is
+    /// reserved, so no change can be recorded or accepted between the check
+    /// and the engine registered under the hash it passed.
+    pub(super) async fn gate_local_model_held(
+        &self,
+        slug: &str,
+    ) -> Result<(Gated, tokio::sync::OwnedMutexGuard<()>), AppError> {
+        let checking = self.local.gate_lock(slug).lock_owned().await;
+        let gated = self.check_locked(slug, false).await?;
+        Ok((gated, checking))
+    }
+
+    /// The change gate a local turn passes before it leases an engine. The
+    /// hash it records is the leased engine's ([`super::LeasedEngine`]), not
+    /// this check's: an accept can land between the two.
+    pub(crate) async fn gate_local_model_for_turn(&self, slug: &str) -> Result<(), AppError> {
+        self.gate_local_model(slug).await.map(|_| ())
     }
 
     /// The gate's body; the caller holds `slug`'s gate lock. `rehash` reads
@@ -546,6 +558,14 @@ impl Inner {
         let Found::Present(parts, stat) = find(&row.spec).await? else {
             return Err(missing(&row));
         };
+        // A changed observation answers first: one a verify recorded can
+        // share the accepted file's stat, and only a rehash tells them apart.
+        if !rehash
+            && let Some(seen) = &row.seen
+            && seen.stat == stat
+        {
+            return Err(changed(&row, seen));
+        }
         if !rehash && stat == row.accepted.stat {
             if row.seen.is_some() {
                 // The file is the accepted one again.
@@ -554,12 +574,6 @@ impl Inner {
                 self.bus.emit(Change::LocalModels);
             }
             return Ok(Gated { row, parts });
-        }
-        if !rehash
-            && let Some(seen) = &row.seen
-            && seen.stat == stat
-        {
-            return Err(changed(&row, seen));
         }
 
         let entry = Arc::new(HashEntry {
@@ -670,6 +684,8 @@ impl Inner {
                 ),
             });
         }
+        // The accepted hash moved: nothing loaded under the old one serves on.
+        self.retire_local_engine(&slug);
         self.bus.emit(Change::LocalModels);
         self.bus.emit(Change::Participants);
         Ok(())

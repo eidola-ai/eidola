@@ -10829,7 +10829,7 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
             .runtime()
             .block_on(core.test_add_local_model("engine"))
             .expect("add the model");
-        core.test_register_loaded_local_model("local", "engine", mock.port());
+        core.test_register_loaded_local_model("local", "engine", mock.port(), &sha256);
         let result = core
             .runtime()
             .block_on(core.chat("hi".into(), "engine@local".into(), None))
@@ -10844,7 +10844,35 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
             .collect();
         assert_eq!(recorded, [Some(sha256)]);
 
-        core.test_register_loaded_local_model("local", "unadded", mock.port());
+        // The hash recorded is the leased engine's, the weights it was loaded
+        // from, not a second read of the row: an accept can move the row
+        // between the gate and the lease.
+        core.test_register_loaded_local_model(
+            "local",
+            "engine",
+            mock.port(),
+            chat_harness::ANY_WEIGHTS,
+        );
+        let result = core
+            .runtime()
+            .block_on(core.chat("hi".into(), "engine@local".into(), None))
+            .expect("the turn completes");
+        let recorded: Vec<Option<String>> = core
+            .runtime()
+            .block_on(core.test_space_actions(result.space_id))
+            .expect("actions")
+            .into_iter()
+            .filter(|a| a.action_type == "inference")
+            .map(|a| a.model_sha256)
+            .collect();
+        assert_eq!(recorded, [Some(chat_harness::ANY_WEIGHTS.to_string())]);
+
+        core.test_register_loaded_local_model(
+            "local",
+            "unadded",
+            mock.port(),
+            chat_harness::ANY_WEIGHTS,
+        );
         let err = core
             .runtime()
             .block_on(core.chat("hi".into(), "unadded@local".into(), None))
@@ -10855,7 +10883,7 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
         );
         assert_eq!(
             mock.chat_hits(),
-            1,
+            2,
             "nothing was sent for the unadded model"
         );
     });

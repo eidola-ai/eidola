@@ -341,6 +341,21 @@ pub(crate) fn file(path: &Path) -> Result<Candidate, String> {
 /// locator names no file (or a split set with a part missing); `Err` for a
 /// spec no source could have written.
 pub(crate) fn resolve(spec: &LocalModelSpec) -> Result<Option<Vec<PathBuf>>, String> {
+    Ok(locate(spec)?.as_deref().and_then(parts_of))
+}
+
+/// Every path a spec's file is made of, whether or not each is there now:
+/// the parts a split set names, in order, when some are gone. Empty when
+/// the locator names nothing to look for.
+pub(crate) fn expected_parts(spec: &LocalModelSpec) -> Result<Vec<PathBuf>, String> {
+    Ok(locate(spec)?
+        .and_then(|first| expected_parts_of(&first))
+        .unwrap_or_default())
+}
+
+/// The path a spec's locator names (a split set's first part); `None` when
+/// the source's own records name no file now.
+fn locate(spec: &LocalModelSpec) -> Result<Option<PathBuf>, String> {
     let root = || {
         spec.root
             .as_deref()
@@ -400,7 +415,7 @@ pub(crate) fn resolve(spec: &LocalModelSpec) -> Result<Option<Vec<PathBuf>>, Str
             root()?.join(&spec.locator)
         }
     };
-    Ok(parts_of(&first))
+    Ok(Some(first))
 }
 
 /// The digest of an Ollama manifest's model layer.
@@ -507,15 +522,23 @@ fn model_header(path: &Path) -> Option<GgufInfo> {
 /// The file, or every part of the split set it is the first of; `None` when
 /// a part is not a file.
 fn parts_of(first: &Path) -> Option<Vec<PathBuf>> {
-    let name = file_name(first);
-    let parts = match split_part(&name) {
-        Some((prefix, 1, count, ext)) => (1..=count)
-            .map(|k| first.with_file_name(format!("{prefix}-{k:05}-of-{count:05}{ext}")))
-            .collect(),
-        Some(_) => return None,
-        None => vec![first.to_path_buf()],
-    };
+    let parts = expected_parts_of(first)?;
     parts.iter().all(|p| p.is_file()).then_some(parts)
+}
+
+/// The paths of the file or of the split set it is the first of, there or
+/// not; `None` for a split part that is not the first.
+fn expected_parts_of(first: &Path) -> Option<Vec<PathBuf>> {
+    let name = file_name(first);
+    match split_part(&name) {
+        Some((prefix, 1, count, ext)) => Some(
+            (1..=count)
+                .map(|k| first.with_file_name(format!("{prefix}-{k:05}-of-{count:05}{ext}")))
+                .collect(),
+        ),
+        Some(_) => None,
+        None => Some(vec![first.to_path_buf()]),
+    }
 }
 
 /// A split GGUF part's name: `(prefix, index, count, extension)` for

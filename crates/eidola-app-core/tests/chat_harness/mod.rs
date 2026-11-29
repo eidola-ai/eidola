@@ -472,11 +472,17 @@ pub const ROUTER_SLUG: &str = "router";
 /// `test_add_local_model` and register the engine directly.
 #[allow(dead_code)]
 pub fn local_engine(core: &AppCore, slug: &str, port: u16) {
-    core.runtime()
+    let (_, sha256) = core
+        .runtime()
         .block_on(core.test_add_local_model(slug))
         .expect("add the local model");
-    core.test_register_loaded_local_model("local", slug, port);
+    core.test_register_loaded_local_model("local", slug, port, &sha256);
 }
+
+/// The weights a test-registered engine names when its test does not care
+/// which: a hash no file has.
+#[allow(dead_code)]
+pub const ANY_WEIGHTS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The qualified model reference a space's `router_model` is set to in the
 /// router tests. Engine-backed backends send the canonical qualified id as the

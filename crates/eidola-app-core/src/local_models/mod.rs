@@ -88,6 +88,20 @@ mod unavailable;
 #[cfg(not(feature = "desktop"))]
 pub(crate) use unavailable::{EngineLease, LocalRuntime};
 
+/// A ready engine leased for one turn: where it answers, its context, the
+/// weights hash of the file it was loaded from, and the hold that keeps it
+/// loaded until the turn ends.
+pub(crate) struct LeasedEngine {
+    pub(crate) url: String,
+    pub(crate) context_tokens: u32,
+    /// The accepted SHA-256 the load's change gate passed. An engine is
+    /// registered under it and retired whenever the accepted hash moves, so
+    /// it is the hash of what this engine serves, whatever the row says by
+    /// the time the turn records it.
+    pub(crate) sha256: String,
+    pub(crate) lease: EngineLease,
+}
+
 // ============================================================================
 // What was added
 // ============================================================================

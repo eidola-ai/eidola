@@ -149,6 +149,28 @@ struct EngineEntry {
     /// one a caller was authorized against. See
     /// [`LocalRuntime::lease_authorized_engine`].
     epoch: u64,
+    /// The accepted SHA-256 of the file this engine was loaded from, read by
+    /// the change gate under the slug's gate lock and held across the
+    /// reservation. Every move of the accepted hash retires the engine, so
+    /// a lease hands a turn the hash of the bytes it is served from.
+    sha256: String,
+}
+
+impl EngineEntry {
+    /// Lease this ready engine: bump the LRU clock and the in-flight count.
+    /// The caller holds the engines lock.
+    fn lease(&mut self) -> LeasedEngine {
+        self.last_used_ms = crate::now_ms();
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        LeasedEngine {
+            url: format!("http://127.0.0.1:{}", self.port),
+            context_tokens: self.context_tokens,
+            sha256: self.sha256.clone(),
+            lease: EngineLease {
+                in_flight: self.in_flight.clone(),
+            },
+        }
+    }
 }
 
 /// An in-flight-turn hold on an engine: taken when a turn routes to it,
@@ -303,25 +325,13 @@ impl LocalRuntime {
     /// Lease a ready engine for one turn: bumps the LRU clock and the
     /// in-flight count (released when the returned [`EngineLease`] drops).
     /// `None` while absent or still warming up.
-    pub(crate) fn lease_engine(
-        &self,
-        backend_id: &str,
-        slug: &str,
-    ) -> Option<(String, u32, EngineLease)> {
+    pub(crate) fn lease_engine(&self, backend_id: &str, slug: &str) -> Option<LeasedEngine> {
         let mut engines = self.engines.lock().expect("engines lock");
         let entry = engines.get_mut(&(backend_id.to_string(), slug.to_string()))?;
         if !entry.ready {
             return None;
         }
-        entry.last_used_ms = crate::now_ms();
-        entry.in_flight.fetch_add(1, Ordering::SeqCst);
-        Some((
-            format!("http://127.0.0.1:{}", entry.port),
-            entry.context_tokens,
-            EngineLease {
-                in_flight: entry.in_flight.clone(),
-            },
-        ))
+        Some(entry.lease())
     }
 
     /// Lease a ready engine **only if it belongs to the incarnation the caller
@@ -343,7 +353,7 @@ impl LocalRuntime {
         backend_id: &str,
         slug: &str,
         epoch: BackendEpoch,
-    ) -> Option<(String, u32, EngineLease)> {
+    ) -> Option<LeasedEngine> {
         let mut engines = self.engines.lock().expect("engines lock");
         if self.epoch_locked(backend_id) != epoch.0 {
             return None;
@@ -352,15 +362,7 @@ impl LocalRuntime {
         if !entry.ready || entry.epoch != epoch.0 {
             return None;
         }
-        entry.last_used_ms = crate::now_ms();
-        entry.in_flight.fetch_add(1, Ordering::SeqCst);
-        Some((
-            format!("http://127.0.0.1:{}", entry.port),
-            entry.context_tokens,
-            EngineLease {
-                in_flight: entry.in_flight.clone(),
-            },
-        ))
+        Some(entry.lease())
     }
 
     /// The engines [`Self::lease_authorized_engine`] would lease for this
@@ -458,6 +460,7 @@ impl LocalRuntime {
         footprint: u64,
         shutdown: tokio::sync::oneshot::Sender<()>,
         epoch: BackendEpoch,
+        sha256: &str,
     ) -> Result<Option<(EngineInstance, Vec<EngineKey>)>, String> {
         let mut engines = self.engines.lock().expect("engines lock");
         // The shutdown authority is checked *here*, inside the reservation's
@@ -508,6 +511,7 @@ impl LocalRuntime {
                 last_used_ms: crate::now_ms(),
                 in_flight: Arc::new(AtomicU64::new(0)),
                 epoch: epoch.0,
+                sha256: sha256.to_string(),
             },
         );
         Ok(Some((instance, victims)))
@@ -782,13 +786,22 @@ impl LocalRuntime {
             .expect("ready timeout lock") = Some(timeout);
     }
 
-    /// Test seam: register a fake "ready" engine at an arbitrary port so
-    /// integration tests can route local turns at a mock upstream without
-    /// spawning a real llama-server.
+    /// Test seam: register a fake "ready" engine at an arbitrary port, loaded
+    /// from weights of `sha256`, so integration tests can route local turns
+    /// at a mock upstream without spawning a real llama-server.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub(crate) fn register_for_test(&self, backend_id: &str, slug: &str, port: u16) {
-        self.register_engine_for_test(backend_id, slug, port, ENGINE_OVERHEAD_BYTES, false, 0);
+    pub(crate) fn register_for_test(&self, backend_id: &str, slug: &str, port: u16, sha256: &str) {
+        self.insert_engine_for_test(
+            backend_id,
+            slug,
+            port,
+            ENGINE_OVERHEAD_BYTES,
+            false,
+            0,
+            true,
+            sha256,
+        );
     }
 
     /// Test seam: like [`register_for_test`] but with explicit footprint,
@@ -812,6 +825,7 @@ impl LocalRuntime {
             pinned,
             last_used_ms,
             true,
+            UNNAMED_TEST_WEIGHTS,
         );
     }
 
@@ -829,6 +843,7 @@ impl LocalRuntime {
             false,
             0,
             false,
+            UNNAMED_TEST_WEIGHTS,
         );
     }
 
@@ -845,6 +860,7 @@ impl LocalRuntime {
         pinned: bool,
         last_used_ms: i64,
         ready: bool,
+        sha256: &str,
     ) {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let mut engines = self.engines.lock().expect("engines lock");
@@ -862,10 +878,17 @@ impl LocalRuntime {
                 last_used_ms,
                 in_flight: Arc::new(AtomicU64::new(0)),
                 epoch,
+                sha256: sha256.to_string(),
             },
         );
     }
 }
+
+/// The hash a test-registered engine names when its test does not say which
+/// weights it serves: one no file hashes to.
+#[cfg(any(test, feature = "test-support"))]
+const UNNAMED_TEST_WEIGHTS: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 // ============================================================================
 // Memory budget + the eviction planner
@@ -1414,20 +1437,25 @@ impl Inner {
                 });
             }
             let store = models_dir(&self.data_dir);
-            let parts = detect::resolve(&row.spec)
-                .map_err(|message| AppError::LocalModel { message })?
-                .unwrap_or_default();
+            // Every part the row names, there or not: a split set with a
+            // part gone still has its others removed.
+            let parts = detect::expected_parts(&row.spec)
+                .map_err(|message| AppError::LocalModel { message })?;
             for part in parts {
                 // A managed row's root is the store (`add_local_model` holds
                 // it there), and nothing outside the store is removed.
                 if !part.starts_with(&store) {
                     continue;
                 }
-                tokio::fs::remove_file(&part)
-                    .await
-                    .map_err(|e| AppError::LocalModel {
-                        message: format!("failed to delete `{slug}`: {e}"),
-                    })?;
+                match tokio::fs::remove_file(&part).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(AppError::LocalModel {
+                            message: format!("failed to delete `{slug}`: {e}"),
+                        });
+                    }
+                }
             }
             rows::delete_local_model_row(&conn, &slug).await?;
         }
@@ -1542,8 +1570,11 @@ impl Inner {
         // **The change gate is where a load reads its configuration**: the
         // model's row, its locator followed to the file it names now, and
         // that file's hash when its stat moved. A changed or missing file
-        // refuses here, before an engine is joined or reserved.
-        let gated = self.gate_local_model(&slug).await?;
+        // refuses here, before an engine is joined or reserved. The gate's
+        // lock is held until the reservation is in place, so the engine is
+        // registered under the hash this check passed: a change recorded or
+        // accepted after it finds the reservation and retires it.
+        let (gated, checking) = self.gate_local_model_held(&slug).await?;
 
         // Already present: ready → done; warming → join the in-flight load —
         // **but only a load of the incarnation this caller acts for**
@@ -1555,6 +1586,7 @@ impl Inner {
             .engine_joinable(&key, epoch)
             .map_err(|message| AppError::LocalModel { message })?
         {
+            drop(checking);
             if self.local.ready_engine(&backend_id, &slug).is_some() {
                 return Ok(());
             }
@@ -1593,10 +1625,18 @@ impl Inner {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let reserved = self
             .local
-            .reserve_engine(&key, port, footprint, shutdown_tx, epoch)
+            .reserve_engine(
+                &key,
+                port,
+                footprint,
+                shutdown_tx,
+                epoch,
+                &gated.row.accepted.sha256,
+            )
             .map_err(|message| AppError::LocalModel {
                 message: format!("cannot load `{model_id}`: {message}"),
             })?;
+        drop(checking);
         let Some((instance, victims)) = reserved else {
             // Raced another load between the presence check and here — join
             // that load instead of double-spawning.
@@ -2342,7 +2382,14 @@ mod tests {
         let key_a = ("local".to_string(), "a".to_string());
         let (tx_a, _rx_a) = tokio::sync::oneshot::channel();
         let (_instance, victims) = runtime
-            .reserve_engine(&key_a, 4001, 6 * GIB, tx_a, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key_a,
+                4001,
+                6 * GIB,
+                tx_a,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap()
             .expect("the first load fits with no evictions");
         assert_eq!(victims, Vec::<EngineKey>::new());
@@ -2350,7 +2397,14 @@ mod tests {
         let key_b = ("local".to_string(), "b".to_string());
         let (tx_b, _rx_b) = tokio::sync::oneshot::channel();
         let err = runtime
-            .reserve_engine(&key_b, 4002, 6 * GIB, tx_b, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key_b,
+                4002,
+                6 * GIB,
+                tx_b,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap_err();
         assert!(err.contains("held"), "got {err}");
         assert!(
@@ -2362,7 +2416,14 @@ mod tests {
         let (tx_a2, _rx_a2) = tokio::sync::oneshot::channel();
         assert_eq!(
             runtime
-                .reserve_engine(&key_a, 4003, 6 * GIB, tx_a2, runtime.backend_epoch("local"))
+                .reserve_engine(
+                    &key_a,
+                    4003,
+                    6 * GIB,
+                    tx_a2,
+                    runtime.backend_epoch("local"),
+                    UNNAMED_TEST_WEIGHTS
+                )
                 .unwrap(),
             None
         );
@@ -2383,7 +2444,14 @@ mod tests {
         let key = ("local".to_string(), "late".to_string());
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let err = runtime
-            .reserve_engine(&key, 4004, GIB, tx, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key,
+                4004,
+                GIB,
+                tx,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap_err();
         assert!(err.contains("shutting down"), "got {err}");
         assert!(
@@ -2410,7 +2478,14 @@ mod tests {
         let reserve = |port| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let (instance, _) = runtime
-                .reserve_engine(&key, port, GIB, tx, runtime.backend_epoch("my-box"))
+                .reserve_engine(
+                    &key,
+                    port,
+                    GIB,
+                    tx,
+                    runtime.backend_epoch("my-box"),
+                    UNNAMED_TEST_WEIGHTS,
+                )
                 .unwrap()
                 .expect("reserved");
             (instance, rx)
@@ -2482,7 +2557,14 @@ mod tests {
 
         let (tx1, _rx1) = tokio::sync::oneshot::channel();
         let (first, _) = runtime
-            .reserve_engine(&key, 5001, GIB, tx1, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key,
+                5001,
+                GIB,
+                tx1,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap()
             .expect("reserved");
         // The user unloads (by key — that verb means "whatever is loaded
@@ -2490,7 +2572,14 @@ mod tests {
         assert!(runtime.take_engine(&key).is_some());
         let (tx2, _rx2) = tokio::sync::oneshot::channel();
         let (second, _) = runtime
-            .reserve_engine(&key, 5002, GIB, tx2, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key,
+                5002,
+                GIB,
+                tx2,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap()
             .expect("reserved again");
         assert_ne!(first, second, "instances are never reused");
@@ -2568,7 +2657,7 @@ mod tests {
         // ...and its reservation is refused when it finally arrives.
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let err = runtime
-            .reserve_engine(&key, 6001, GIB, tx, epoch)
+            .reserve_engine(&key, 6001, GIB, tx, epoch, UNNAMED_TEST_WEIGHTS)
             .unwrap_err();
         assert!(err.contains("changed while"), "got {err}");
         assert!(
@@ -2581,7 +2670,14 @@ mod tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert!(
             runtime
-                .reserve_engine(&key, 6002, GIB, tx, runtime.backend_epoch("my-box"))
+                .reserve_engine(
+                    &key,
+                    6002,
+                    GIB,
+                    tx,
+                    runtime.backend_epoch("my-box"),
+                    UNNAMED_TEST_WEIGHTS
+                )
                 .unwrap()
                 .is_some()
         );
@@ -2594,7 +2690,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert!(
             runtime
-                .reserve_engine(&other, 6003, GIB, tx, other_epoch)
+                .reserve_engine(&other, 6003, GIB, tx, other_epoch, UNNAMED_TEST_WEIGHTS)
                 .unwrap()
                 .is_some(),
             "another backend's retirement is not this load's business"
@@ -2623,7 +2719,14 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let (instance, _) = runtime
-            .reserve_engine(&key, 9001, GIB, tx, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key,
+                9001,
+                GIB,
+                tx,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap()
             .expect("reserved");
         // The user unloads: the entry goes, and nothing takes its place.
@@ -2691,9 +2794,9 @@ mod tests {
     #[test]
     fn retiring_a_backend_takes_its_engines_and_only_its_engines() {
         let runtime = LocalRuntime::default();
-        runtime.register_for_test("my-box", "tiny", 5101);
-        runtime.register_for_test("my-box", "other", 5102);
-        runtime.register_for_test("local", "tiny", 5103);
+        runtime.register_for_test("my-box", "tiny", 5101, UNNAMED_TEST_WEIGHTS);
+        runtime.register_for_test("my-box", "other", 5102, UNNAMED_TEST_WEIGHTS);
+        runtime.register_for_test("local", "tiny", 5103, UNNAMED_TEST_WEIGHTS);
 
         let (taken, _reports) = runtime.take_backend_engines("my-box");
         assert_eq!(taken.len(), 2);

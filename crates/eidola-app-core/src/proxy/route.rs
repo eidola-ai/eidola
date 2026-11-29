@@ -857,7 +857,7 @@ impl Inner {
             if engine_backed && loaded_only {
                 // The running engines the lease would take **and** whose model
                 // the change gate would pass: the lease reads the model's row
-                // before it hands over an engine (`local_model_for_turn`), so
+                // before it hands over an engine (`gate_local_model_for_turn`), so
                 // an engine whose model was forgotten, went missing or changed
                 // is refused there and is not offered here. The selectable
                 // models are that row-side half; a read that failed vouches
@@ -970,9 +970,9 @@ impl Inner {
                     // went missing or changed refuses before anything is sent,
                     // although an engine is serving it. (A load passes the
                     // gate itself.)
-                    Some((url, _ctx, lease)) => {
-                        self.local_model_for_turn(&target.model).await?;
-                        (url, lease)
+                    Some(leased) => {
+                        self.gate_local_model_for_turn(&target.model).await?;
+                        (leased.url, leased.lease)
                     }
                     None => {
                         // The exposure setting is a *permission to start an
@@ -1021,7 +1021,7 @@ impl Inner {
                             .await?;
                         self.local
                             .lease_authorized_engine(&backend.id, &target.model, epoch)
-                            .map(|(url, _ctx, lease)| (url, lease))
+                            .map(|leased| (leased.url, leased.lease))
                             .ok_or_else(|| AppError::LocalModel {
                                 message: format!(
                                     "`{}` was unloaded while starting",

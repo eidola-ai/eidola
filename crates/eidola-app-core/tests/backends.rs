@@ -493,7 +493,7 @@ fn disabling_a_backend_retires_its_engines_so_a_re_enable_cannot_inherit_them() 
         // engine fails on the engine's own terms.
         core.set_llama_server_path(Some("/usr/bin/false".into()))
             .unwrap();
-        core.test_register_loaded_local_model("local", "tiny", 51234);
+        core.test_register_loaded_local_model("local", "tiny", 51234, chat_harness::ANY_WEIGHTS);
 
         let mut rx = core.subscribe_changes();
         core.runtime()
@@ -705,7 +705,7 @@ fn an_older_disables_cleanup_cannot_retire_an_enabled_backends_engine() {
             .block_on(core.set_backend_enabled("local".into(), true))
             .expect("enable");
         // ...and a load registers the engine that configuration authorises.
-        core.test_register_loaded_local_model("local", "tiny", 51999);
+        core.test_register_loaded_local_model("local", "tiny", 51999, chat_harness::ANY_WEIGHTS);
 
         core.runtime()
             .block_on(async {
