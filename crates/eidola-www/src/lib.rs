@@ -25,6 +25,13 @@
 //! timestamps are embedded beyond content dates.
 
 pub mod circadian;
+/// Which characters are CJK and which take an emphasis dot: the editor's
+/// own module, compiled here from its one source file rather than copied,
+/// so the website marks exactly the characters the app marks. The editor
+/// crate itself is out of reach (it brings gpui); this file is std alone.
+#[allow(dead_code)]
+#[path = "../../gpui-markdown-editor/src/cjk.rs"]
+mod cjk;
 pub mod content;
 pub mod diagram;
 pub mod markdown;

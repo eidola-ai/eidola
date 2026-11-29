@@ -2110,7 +2110,7 @@ Tasks:
 > [!NOTE]
 > An alert's body.
 
-After the quotes.
+After the quotes, *emphasis with 中文强调 inside*.
 ",
     ),
     (

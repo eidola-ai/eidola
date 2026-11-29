@@ -297,6 +297,15 @@ main.prose {
   font-weight: 500;
 }
 
+/* Emphasized CJK, as the app sets it: upright, a dot under each character
+ * (着重号), while Latin in the same emphasis stays italic. The generator
+ * wraps the CJK runs, by the app's own rule. */
+.prose .cjk-em {
+  font-style: normal;
+  text-emphasis: filled dot;
+  text-emphasis-position: under right;
+}
+
 .prose a {
   color: var(--link);
   text-decoration: underline;

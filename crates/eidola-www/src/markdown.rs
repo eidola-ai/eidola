@@ -301,6 +301,48 @@ fn mark_task_lists(events: &mut [Event]) {
     }
 }
 
+/// Set emphasized CJK as the app does: upright with a 着重号 dot under each
+/// character, since slanted Han reads as an artifact, while Latin text in
+/// the same emphasis stays italic. Each CJK run of an emphasized text
+/// event is wrapped in a `.cjk-em` span `site.css` styles, split by the
+/// app's own rule (`cjk::cjk_segments`).
+fn mark_cjk_emphasis(events: &mut Vec<Event>) {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < events.len() {
+        match &events[i] {
+            Event::Start(Tag::Emphasis) => depth += 1,
+            Event::End(TagEnd::Emphasis) => depth = depth.saturating_sub(1),
+            Event::Text(text) if depth > 0 => {
+                let segments = crate::cjk::cjk_segments(text);
+                if !segments.is_empty() {
+                    let text = text.to_string();
+                    let mut pieces: Vec<Event> = Vec::new();
+                    let mut at = 0;
+                    for seg in segments {
+                        if seg.start > at {
+                            pieces.push(Event::Text(CowStr::from(text[at..seg.start].to_string())));
+                        }
+                        pieces.push(Event::Html(CowStr::from("<span class=\"cjk-em\">")));
+                        pieces.push(Event::Text(CowStr::from(text[seg.clone()].to_string())));
+                        pieces.push(Event::Html(CowStr::from("</span>")));
+                        at = seg.end;
+                    }
+                    if at < text.len() {
+                        pieces.push(Event::Text(CowStr::from(text[at..].to_string())));
+                    }
+                    let n = pieces.len();
+                    events.splice(i..=i, pieces);
+                    i += n;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 /// Write each code block as the app draws one: a label row naming the
 /// language (the whole info string, as the editor shows it), the code,
 /// and an empty closing row. `site.css` styles `.code-block`.
@@ -486,6 +528,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
 
     mark_ordered_list_widths(&mut events);
     mark_task_lists(&mut events);
+    mark_cjk_emphasis(&mut events);
     frame_code_blocks(&mut events);
 
     let mut out = String::new();
@@ -689,6 +732,19 @@ mod tests {
         assert!(r.html.contains("<ul class=\"tasks\">"), "{}", r.html);
         assert!(r.html.contains("<li class=\"task\">"), "{}", r.html);
         assert!(r.html.contains("<li class=\"task done\">"), "{}", r.html);
+    }
+
+    #[test]
+    fn emphasized_cjk_is_marked_and_latin_stays_italic() {
+        let r = render("*Latin 中文 more*\n", "").unwrap();
+        assert!(
+            r.html
+                .contains("<em>Latin <span class=\"cjk-em\">中文</span> more</em>"),
+            "{}",
+            r.html
+        );
+        let r = render("中文 plain\n", "").unwrap();
+        assert!(!r.html.contains("cjk-em"));
     }
 
     #[test]
