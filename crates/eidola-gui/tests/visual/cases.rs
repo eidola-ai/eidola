@@ -2116,7 +2116,9 @@ Inline $x^2 + y^2$ in a sentence.
 
 $$\\frac{a}{b}$$
 
-After the math.
+After the math, a claim[^n].
+
+[^n]: The note that backs it.
 ",
     ),
     (

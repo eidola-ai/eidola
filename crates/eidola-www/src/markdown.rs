@@ -418,6 +418,79 @@ fn typeset_math(events: &mut Vec<Event>) {
     }
 }
 
+/// Draw footnotes as the app does: a reference is its note's number in
+/// superscript digits, a link to the note; a note opens with its number
+/// where the `[^label]:` was. Numbers follow first appearance, a reference
+/// or a note — pulldown-cmark's order, and the app's.
+fn number_footnotes(events: &mut Vec<Event>) {
+    let mut labels: Vec<String> = Vec::new();
+    let mut number = |label: &str| match labels.iter().position(|l| l == label) {
+        Some(i) => i + 1,
+        None => {
+            labels.push(label.to_string());
+            labels.len()
+        }
+    };
+    let id = |label: &str| format!("fn-{}", slugify(label));
+    let mut pending_label: Option<String> = None;
+    let mut i = 0;
+    while i < events.len() {
+        match &events[i] {
+            Event::FootnoteReference(label) => {
+                let html = format!(
+                    "<a class=\"footnote-ref\" href=\"#{}\">{}</a>",
+                    id(label),
+                    superscript(number(label))
+                );
+                events[i] = Event::InlineHtml(CowStr::from(html));
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let n = number(label);
+                events[i] = Event::Html(CowStr::from(format!(
+                    "<div class=\"footnote-definition\" id=\"{}\">",
+                    id(label)
+                )));
+                pending_label = Some(format!("{} ", superscript(n)));
+            }
+            Event::Start(Tag::Paragraph) if pending_label.is_some() => {
+                let label = pending_label.take().unwrap_or_default();
+                events.insert(i + 1, Event::InlineHtml(CowStr::from(label)));
+                i += 1;
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                if let Some(label) = pending_label.take() {
+                    events.insert(i, Event::Html(CowStr::from(format!("<p>{label}</p>"))));
+                    i += 1;
+                }
+                events[i] = Event::Html(CowStr::from("</div>\n"));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// The app's superscript digits for a footnote's number
+/// (`gpui_markdown_editor::render::superscript`).
+fn superscript(number: usize) -> String {
+    number
+        .to_string()
+        .chars()
+        .map(|d| match d {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            _ => '⁹',
+        })
+        .collect()
+}
+
 /// Write each code block as the app draws one: a label row naming the
 /// language (the whole info string, as the editor shows it), the code,
 /// and an empty closing row. `site.css` styles `.code-block`.
@@ -610,6 +683,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
     mark_task_lists(&mut events);
     mark_cjk_emphasis(&mut events);
     typeset_math(&mut events);
+    number_footnotes(&mut events);
     frame_code_blocks(&mut events);
 
     let mut out = String::new();
@@ -863,6 +937,24 @@ mod tests {
         assert!(r.html.contains("$5 and $10"), "{}", r.html);
         let r = render("Broken $\\frac{a}$ here.\n", "").unwrap();
         assert!(r.html.contains("class=\"math-source\""), "{}", r.html);
+    }
+
+    #[test]
+    fn footnotes_are_numbered_as_the_app_numbers_them() {
+        let r = render("Text[^b] and[^a].\n\n[^a]: Alpha.\n[^b]: Beta.\n", "").unwrap();
+        assert!(
+            r.html
+                .contains("Text<a class=\"footnote-ref\" href=\"#fn-b\">¹</a> and<a class=\"footnote-ref\" href=\"#fn-a\">²</a>."),
+            "{}",
+            r.html
+        );
+        assert!(
+            r.html
+                .contains("<div class=\"footnote-definition\" id=\"fn-a\">\n<p>² Alpha.</p>"),
+            "{}",
+            r.html
+        );
+        assert!(r.html.contains("<p>¹ Beta.</p>"), "{}", r.html);
     }
 
     #[test]

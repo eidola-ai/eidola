@@ -73,6 +73,9 @@ pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     // them: the walker hides the attribute block with the `#`s
     // (`mark_heading_attributes`).
     opts.insert(Options::ENABLE_HEADING_ATTRIBUTES);
+    // Footnotes (`[^label]` and `[^label]: note`), as the website renders
+    // them, numbered in the same order (`Walker::footnote_number`).
+    opts.insert(Options::ENABLE_FOOTNOTES);
 
     let mut walker = Walker::new(markdown);
     let frontmatter = frontmatter(markdown, opts);
@@ -139,6 +142,9 @@ struct Walker<'a> {
     source: &'a str,
     stack: Vec<Frame>,
     output: Vec<SyntaxNode>,
+    /// Footnote labels in the order they first appeared; a label's number
+    /// is its position plus one.
+    footnotes: Vec<String>,
 }
 
 impl<'a> Walker<'a> {
@@ -147,6 +153,19 @@ impl<'a> Walker<'a> {
             source,
             stack: Vec::new(),
             output: Vec::new(),
+            footnotes: Vec::new(),
+        }
+    }
+
+    /// The number of the footnote `label`, numbering a new label next —
+    /// pulldown's own order, so the website numbers it the same.
+    fn footnote_number(&mut self, label: &str) -> usize {
+        match self.footnotes.iter().position(|l| l == label) {
+            Some(i) => i + 1,
+            None => {
+                self.footnotes.push(label.to_string());
+                self.footnotes.len()
+            }
         }
     }
 
@@ -181,6 +200,13 @@ impl<'a> Walker<'a> {
             }
             Event::Rule => self.commit_leaf(SyntaxNode::new(NodeKind::ThematicBreak, range)),
             Event::TaskListMarker(checked) => self.set_task_marker(checked, &range),
+            Event::FootnoteReference(label) => {
+                let number = self.footnote_number(&label);
+                self.commit_leaf(SyntaxNode::new(
+                    NodeKind::FootnoteReference { number },
+                    range,
+                ));
+            }
             // For now, anything we don't model becomes plain text so cursor
             // geometry on the source bytes still works.
             _ => self.commit_leaf(SyntaxNode::new(NodeKind::Text, range)),
@@ -317,6 +343,26 @@ impl<'a> Walker<'a> {
                     NodeKind::Strikethrough {
                         delimiter_ranges: delim,
                         content_range: content,
+                    },
+                    range,
+                ));
+            }
+            Tag::FootnoteDefinition(label) => {
+                let number = self.footnote_number(&label);
+                // `[^label]:` and the spaces after it, up to the note.
+                let bytes = self.source.as_bytes();
+                let mut end = range.start;
+                while end < range.end && bytes[end] != b':' {
+                    end += 1;
+                }
+                end = (end + 1).min(range.end);
+                while end < range.end && (bytes[end] == b' ' || bytes[end] == b'\t') {
+                    end += 1;
+                }
+                self.push_frame(SyntaxNode::new(
+                    NodeKind::FootnoteDefinition {
+                        number,
+                        marker_range: range.start..end,
                     },
                     range,
                 ));

@@ -681,8 +681,82 @@ fn render_node(
         NodeKind::Table { alignments } => {
             render_table(node, alignments, source, cursor, containers, out)
         }
+        NodeKind::FootnoteDefinition {
+            number,
+            marker_range,
+        } => render_footnote_definition(
+            node,
+            *number,
+            marker_range,
+            tree,
+            source,
+            cursor,
+            containers,
+            out,
+        ),
         // Anything else at top level — nothing to do yet.
         _ => {}
+    }
+}
+
+/// The superscript digits a footnote's number is shown in (`¹²³`), in
+/// the app as on the website, which writes the same characters.
+pub fn superscript(number: usize) -> String {
+    number
+        .to_string()
+        .chars()
+        .map(|d| match d {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            _ => '⁹',
+        })
+        .collect()
+}
+
+/// A footnote definition: its blocks as any others, the first taking the
+/// `[^label]:` marker, shown as the note's superscript number while the
+/// caret is outside the note and dimmed while it is inside.
+#[allow(clippy::too_many_arguments)]
+fn render_footnote_definition(
+    node: &SyntaxNode,
+    number: usize,
+    marker_range: &Range<usize>,
+    tree: &[SyntaxNode],
+    source: &str,
+    cursor: CursorRange,
+    containers: &[Container],
+    out: &mut Vec<RenderBlock>,
+) {
+    let first = out.len();
+    for child in &node.children {
+        render_node(child, tree, source, cursor, containers, out);
+    }
+    if out.len() == first {
+        // A note with nothing in it: the marker alone, as a paragraph.
+        let mut block = RenderBlock::new(node.range.clone(), BlockKind::Paragraph);
+        block.containers = containers.to_vec();
+        out.push(block);
+    }
+    let block = &mut out[first];
+    block.source_range.start = block.source_range.start.min(marker_range.start);
+    if cursor.overlaps(&node.range) {
+        block.inlines.push(InlineRun {
+            source_range: marker_range.clone(),
+            style: InlineStyle::dimmed(),
+        });
+    } else {
+        block.hidden_ranges.push(marker_range.clone());
+        block.substitutions.push(crate::render_spec::Substitution {
+            source_range: marker_range.clone(),
+            display: format!("{} ", superscript(number)),
+        });
     }
 }
 
@@ -2285,6 +2359,28 @@ fn walk_inline(node: &SyntaxNode, cursor: CursorRange, base: InlineStyle, block:
                 block.inlines.push(InlineRun {
                     source_range: node.range.clone(),
                     style: base,
+                });
+            }
+        }
+        NodeKind::FootnoteReference { number } => {
+            // The reference reads as its note's number, a link, as the
+            // website shows it; the raw `[^label]` dims under the caret.
+            if cursor.overlaps(&node.range) {
+                block.inlines.push(InlineRun {
+                    source_range: node.range.clone(),
+                    style: InlineStyle::dimmed(),
+                });
+            } else {
+                let mut style = base.clone();
+                style.link = true;
+                block.inlines.push(InlineRun {
+                    source_range: node.range.clone(),
+                    style,
+                });
+                block.hidden_ranges.push(node.range.clone());
+                block.substitutions.push(crate::render_spec::Substitution {
+                    source_range: node.range.clone(),
+                    display: superscript(*number),
                 });
             }
         }
@@ -4957,6 +5053,33 @@ mod tests {
         assert!(spec.blocks[0].has_hidden_range(open..open + 1));
         assert!(spec.blocks[0].has_hidden_range(close..close + 1));
         assert!(!spec.blocks[0].has_hidden_range(open + 1..close));
+    }
+
+    #[test]
+    fn footnotes_read_as_their_numbers() {
+        let src = "Text[^b] and[^a].\n\n[^a]: Alpha.\n\n[^b]: Beta.\n\nend";
+        let spec = render_with_cursor(src, src.len());
+        let shown = |b: &RenderBlock| {
+            b.substitutions
+                .iter()
+                .map(|s| (src[s.source_range.clone()].to_string(), s.display.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(&spec.blocks[0]),
+            vec![("[^b]".into(), "¹".into()), ("[^a]".into(), "²".into())]
+        );
+        let alpha = find_block(&spec, |b| src[b.source_range.clone()].contains("Alpha"));
+        assert_eq!(shown(alpha), vec![("[^a]: ".into(), "² ".into())]);
+        // Under the caret the reference is its source, dimmed.
+        let at = src.find("[^a]").unwrap() + 1;
+        let spec = render_with_cursor(src, at);
+        assert!(
+            spec.blocks[0]
+                .inlines
+                .iter()
+                .any(|r| r.source_range == (at - 1..at + 3) && r.style.dimmed)
+        );
     }
 
     #[test]

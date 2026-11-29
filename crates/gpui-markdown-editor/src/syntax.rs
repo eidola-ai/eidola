@@ -221,6 +221,19 @@ pub enum NodeKind {
     Typographic {
         display: String,
     },
+    /// A footnote reference (`[^label]`): `number` is the footnote's
+    /// number, in the order footnotes first appear (a reference or a
+    /// definition), as the website numbers them.
+    FootnoteReference {
+        number: usize,
+    },
+    /// A footnote definition (`[^label]: text`), its children the blocks
+    /// of the note. `marker_range` is the `[^label]:` and the whitespace
+    /// after it, which no child covers.
+    FootnoteDefinition {
+        number: usize,
+        marker_range: ByteRange,
+    },
 }
 
 /// A GFM alert blockquote: which kind, and where its `[!KIND]` tag is.
