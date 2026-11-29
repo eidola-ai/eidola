@@ -96,7 +96,9 @@ A retained **state entity** plus an ephemeral **render element**, not one `Rende
 - GFM pipe tables — see [Tables](#tables--gfm-pipe-tables).
 - Embed blocks (`{{ embed N }}`) — see [Embed blocks](#embed-blocks--the-block-plugin-mechanism).
 
-Explicitly *out*: setext normalization, HTML, IME marked-text, reference-style images, image titles/data-URIs/links, rich-content paste from HTML/RTF (needs a gpui clipboard-mime extension — see [Clipboard pipeline](#clipboard-pipeline)).
+- **Raw HTML is text; its comments are hidden** — the website's policy too, so the two agree. A block of HTML (`NodeKind::HtmlBlock { comments }`) is a paragraph of its source lines; an inline comment (`NodeKind::HtmlComment`) or a block's comments hide like delimiters (dimmed under the caret). Read-only, a block of nothing but comments takes no room: `render_with_cursor` drops it *after* `inject_empty_paragraphs`, which would otherwise read its newlines as a blank row.
+
+Explicitly *out*: setext normalization, HTML rendering (raw HTML is text, above), IME marked-text, reference-style images, image titles/data-URIs/links, rich-content paste from HTML/RTF (needs a gpui clipboard-mime extension — see [Clipboard pipeline](#clipboard-pipeline)).
 
 ### Tables — GFM pipe tables
 

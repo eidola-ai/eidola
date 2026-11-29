@@ -252,6 +252,78 @@ fn slugify(text: &str) -> String {
     slug
 }
 
+/// Raw HTML is text, as the app shows it (it renders no HTML): a block of
+/// it is a paragraph of its source, an inline tag its own characters, and
+/// only comments go unshown — a block of nothing but comments goes
+/// entirely. This runs first, on pulldown-cmark's own events, so the HTML
+/// the generator writes itself afterwards is untouched.
+fn raw_html_as_text(events: &mut Vec<Event>) {
+    let is_comment = |html: &str| html.trim_start().starts_with("<!--");
+    let mut i = 0;
+    while i < events.len() {
+        if matches!(events[i], Event::Start(Tag::HtmlBlock)) {
+            let end = events[i..]
+                .iter()
+                .position(|e| matches!(e, Event::End(TagEnd::HtmlBlock)))
+                .map(|off| i + off)
+                .unwrap_or(events.len() - 1);
+            let text: String = events[i + 1..end]
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Html(t) | Event::Text(t) => Some(t.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            let shown = strip_comments(&text);
+            // Line by line, as the app shapes the block's source lines.
+            let replacement: Vec<Event> = if shown.trim().is_empty() {
+                Vec::new()
+            } else {
+                let mut events = vec![Event::Start(Tag::Paragraph)];
+                for (n, line) in shown.trim_end().lines().enumerate() {
+                    if n > 0 {
+                        events.push(Event::HardBreak);
+                    }
+                    events.push(Event::Text(CowStr::from(line.to_string())));
+                }
+                events.push(Event::End(TagEnd::Paragraph));
+                events
+            };
+            let n = replacement.len();
+            events.splice(i..=end, replacement);
+            i += n;
+            continue;
+        }
+        match &events[i] {
+            Event::InlineHtml(html) if is_comment(html) => {
+                events.remove(i);
+                continue;
+            }
+            Event::InlineHtml(html) | Event::Html(html) => {
+                events[i] = Event::Text(html.clone());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// `text` without its `<!-- … -->` comments (an unclosed one runs to the
+/// end, as HTML reads it).
+fn strip_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("<!--") {
+        out.push_str(&rest[..open]);
+        match rest[open + 4..].find("-->") {
+            Some(close) => rest = &rest[open + 4 + close + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Give each ordered list the digit count of its widest number, as a
 /// `digits-N` class `site.css` indents the list by, as the app does: the
 /// app reserves room for the widest marker in the list, so `9.` and `10.`
@@ -559,6 +631,7 @@ fn plain_text(events: &[Event]) -> String {
 /// cannot be drawn (see [`diagram`]).
 pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
     let mut events: Vec<Event> = Parser::new_ext(body, options()).collect();
+    raw_html_as_text(&mut events);
 
     // Rewrite link and image destinations.
     let mut images: Vec<String> = Vec::new();
@@ -955,6 +1028,28 @@ mod tests {
             r.html
         );
         assert!(r.html.contains("<p>¹ Beta.</p>"), "{}", r.html);
+    }
+
+    #[test]
+    fn raw_html_is_text_and_comments_are_gone() {
+        let r = render(
+            "a <!-- note --> b <kbd>K</kbd>\n\n<!-- alone -->\n\n<div>\nx <!-- y -->\n</div>\n",
+            "",
+        )
+        .unwrap();
+        assert!(
+            r.html.contains("<p>a  b &lt;kbd&gt;K&lt;/kbd&gt;</p>"),
+            "{}",
+            r.html
+        );
+        assert!(!r.html.contains("alone"), "{}", r.html);
+        assert!(!r.html.contains("<div>"), "{}", r.html);
+        assert!(
+            r.html
+                .contains("<p>&lt;div&gt;<br />\nx <br />\n&lt;/div&gt;</p>"),
+            "{}",
+            r.html
+        );
     }
 
     #[test]

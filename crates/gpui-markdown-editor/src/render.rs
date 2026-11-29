@@ -132,6 +132,22 @@ fn render_with_cursor(state: &EditorState, tree: &[SyntaxNode], cursor: CursorRa
     }
     promote_embeds(&mut real_blocks, &state.markdown, &state.embeds);
     let mut blocks = inject_empty_paragraphs(&state.markdown, tree, cursor, real_blocks);
+    // Read-only, a block of nothing but HTML comments takes no room, as
+    // the website prints nothing for it. It is dropped only now, after
+    // the empty-paragraph pass has counted it as a block: dropped earlier,
+    // the newlines around it read as a blank row.
+    if cursor == CursorRange::nowhere() {
+        let mut silent = Vec::new();
+        comment_only_html_blocks(tree, &state.markdown, &mut silent);
+        if !silent.is_empty() {
+            // By containment: the pass above trims a block to its content.
+            blocks.retain(|b| {
+                !silent
+                    .iter()
+                    .any(|r| r.start <= b.source_range.start && b.source_range.end <= r.end)
+            });
+        }
+    }
     let bytes = state.markdown.as_bytes();
     merge_hard_break_continuations(&mut blocks, bytes);
     let verbatim = collect_verbatim_ranges(tree);
@@ -582,7 +598,7 @@ fn merge_hidden_ranges(ranges: &mut Vec<Range<usize>>) {
     *ranges = merged;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CursorRange {
     start: usize,
     end: usize,
@@ -681,6 +697,9 @@ fn render_node(
         NodeKind::Table { alignments } => {
             render_table(node, alignments, source, cursor, containers, out)
         }
+        NodeKind::HtmlBlock { comments } => {
+            render_html_block(node, comments, cursor, containers, out)
+        }
         NodeKind::FootnoteDefinition {
             number,
             marker_range,
@@ -696,6 +715,59 @@ fn render_node(
         ),
         // Anything else at top level — nothing to do yet.
         _ => {}
+    }
+}
+
+/// A block of raw HTML: its text as written, as a paragraph — the editor
+/// renders no HTML, and neither does the website — with its comments
+/// hidden while the caret is outside them and dimmed while it is inside.
+/// Read-only, a block of nothing but comments takes no room at all, as the
+/// website prints nothing for it (`comment_only_html_blocks`).
+fn render_html_block(
+    node: &SyntaxNode,
+    comments: &[Range<usize>],
+    cursor: CursorRange,
+    containers: &[Container],
+    out: &mut Vec<RenderBlock>,
+) {
+    let mut block = RenderBlock::new(node.range.clone(), BlockKind::Paragraph);
+    block.containers = containers.to_vec();
+    for comment in comments {
+        hide_html_comment(comment, cursor, &mut block);
+    }
+    out.push(block);
+}
+
+/// The ranges of the HTML blocks in `tree` that hold nothing but comments.
+fn comment_only_html_blocks(tree: &[SyntaxNode], source: &str, out: &mut Vec<Range<usize>>) {
+    for node in tree {
+        if let NodeKind::HtmlBlock { comments } = &node.kind {
+            let mut at = node.range.start;
+            let mut only_comments = true;
+            for c in comments {
+                only_comments &= source[at..c.start].trim().is_empty();
+                at = c.end;
+            }
+            only_comments &= source[at.min(node.range.end)..node.range.end]
+                .trim()
+                .is_empty();
+            if only_comments {
+                out.push(node.range.clone());
+            }
+        }
+        comment_only_html_blocks(&node.children, source, out);
+    }
+}
+
+/// An HTML comment: hidden, or dimmed under the caret.
+fn hide_html_comment(range: &Range<usize>, cursor: CursorRange, block: &mut RenderBlock) {
+    if cursor.overlaps(range) {
+        block.inlines.push(InlineRun {
+            source_range: range.clone(),
+            style: InlineStyle::dimmed(),
+        });
+    } else {
+        block.hidden_ranges.push(range.clone());
     }
 }
 
@@ -2362,6 +2434,7 @@ fn walk_inline(node: &SyntaxNode, cursor: CursorRange, base: InlineStyle, block:
                 });
             }
         }
+        NodeKind::HtmlComment => hide_html_comment(&node.range, cursor, block),
         NodeKind::FootnoteReference { number } => {
             // The reference reads as its note's number, a link, as the
             // website shows it; the raw `[^label]` dims under the caret.
@@ -5079,6 +5152,41 @@ mod tests {
                 .inlines
                 .iter()
                 .any(|r| r.source_range == (at - 1..at + 3) && r.style.dimmed)
+        );
+    }
+
+    #[test]
+    fn html_shows_as_written_and_its_comments_hide() {
+        let src = "a <!-- note --> b <kbd>K</kbd>\n\n<!-- alone -->\n\n<div>\nx <!-- y -->\n</div>\n\nend";
+        // Read-only: inline and block comments hide; a block of nothing but
+        // a comment takes no room; other HTML is text.
+        let tree = crate::parser::parse(src);
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let spec = render_readonly(&state, &tree);
+        let first = &spec.blocks[0];
+        let note = src.find("<!-- note -->").unwrap();
+        assert!(first.has_hidden_range(note..note + "<!-- note -->".len()));
+        let kbd = src.find("<kbd>").unwrap();
+        assert!(!first.has_hidden_range(kbd..kbd + 5));
+        let alone = src.find("<!-- alone").unwrap();
+        assert!(
+            !spec.blocks.iter().any(|b| b.source_range.contains(&alone)),
+            "{:?}",
+            spec.blocks
+        );
+        let div = find_block(&spec, |b| src[b.source_range.clone()].contains("<div>"));
+        let y = src.find("<!-- y -->").unwrap();
+        assert!(div.has_hidden_range(y..y + "<!-- y -->".len()));
+        // Editable, the caret on a comment shows it, dimmed.
+        let spec = render_with_cursor(src, note + 3);
+        assert!(
+            spec.blocks[0]
+                .inlines
+                .iter()
+                .any(|r| r.source_range.start == note && r.style.dimmed)
         );
     }
 

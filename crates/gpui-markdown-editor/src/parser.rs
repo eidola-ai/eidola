@@ -16,6 +16,24 @@ use pulldown_cmark::{
 
 use crate::syntax::{Alert, AlertKind, ListKind, NodeKind, SyntaxNode, TableAlignment};
 
+/// The `<!-- … -->` comments in an HTML block's source (an unclosed one
+/// runs to the block's end, as HTML reads it). Raw HTML holds no markdown,
+/// so a plain scan is the whole rule.
+fn html_comments(source: &str, range: &Range<usize>) -> Vec<Range<usize>> {
+    let text = &source[range.clone()];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(open) = text[at..].find("<!--") {
+        let start = at + open;
+        let end = text[start + 4..]
+            .find("-->")
+            .map_or(text.len(), |close| start + 4 + close + 3);
+        out.push(range.start + start..range.start + end);
+        at = end;
+    }
+    out
+}
+
 /// What smart punctuation printed for `source`, when it printed something
 /// else: text made only of the characters it produces, over source made
 /// only of the characters it reads. An escape or an entity also prints
@@ -200,6 +218,9 @@ impl<'a> Walker<'a> {
             }
             Event::Rule => self.commit_leaf(SyntaxNode::new(NodeKind::ThematicBreak, range)),
             Event::TaskListMarker(checked) => self.set_task_marker(checked, &range),
+            Event::InlineHtml(html) if html.starts_with("<!--") => {
+                self.commit_leaf(SyntaxNode::new(NodeKind::HtmlComment, range));
+            }
             Event::FootnoteReference(label) => {
                 let number = self.footnote_number(&label);
                 self.commit_leaf(SyntaxNode::new(
@@ -346,6 +367,10 @@ impl<'a> Walker<'a> {
                     },
                     range,
                 ));
+            }
+            Tag::HtmlBlock => {
+                let comments = html_comments(self.source, &range);
+                self.push_frame(SyntaxNode::new(NodeKind::HtmlBlock { comments }, range));
             }
             Tag::FootnoteDefinition(label) => {
                 let number = self.footnote_number(&label);

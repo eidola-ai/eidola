@@ -221,6 +221,14 @@ pub enum NodeKind {
     Typographic {
         display: String,
     },
+    /// A block of raw HTML. Its text shows as written — the editor renders
+    /// no HTML, and neither does the website — except its comments
+    /// (`<!-- … -->`), which are hidden as the website hides them.
+    HtmlBlock {
+        comments: Vec<ByteRange>,
+    },
+    /// An inline HTML comment, hidden as the website hides it.
+    HtmlComment,
     /// A footnote reference (`[^label]`): `number` is the footnote's
     /// number, in the order footnotes first appear (a reference or a
     /// definition), as the website numbers them.
