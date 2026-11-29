@@ -277,6 +277,7 @@ fn is_inline_node(kind: &NodeKind) -> bool {
     matches!(
         kind,
         NodeKind::Text
+            | NodeKind::Typographic { .. }
             | NodeKind::Strong { .. }
             | NodeKind::Emphasis { .. }
             | NodeKind::Strikethrough { .. }
@@ -385,7 +386,7 @@ fn push_inline_groups(
 
 fn collect_text_ranges(node: &SyntaxNode, out: &mut Vec<Range<usize>>) {
     match node.kind {
-        NodeKind::Text => out.push(node.range.clone()),
+        NodeKind::Text | NodeKind::Typographic { .. } => out.push(node.range.clone()),
         NodeKind::InlineCode { .. }
         | NodeKind::InlineMath { .. }
         | NodeKind::DisplayMath { .. }
@@ -434,7 +435,9 @@ fn collect_inline(
     }
 
     match &node.kind {
-        NodeKind::Text => collect_text_atoms(node, resolved, styled, context, atoms),
+        NodeKind::Text | NodeKind::Typographic { .. } => {
+            collect_text_atoms(node, resolved, styled, context, atoms)
+        }
         NodeKind::InlineCode { .. } | NodeKind::InlineMath { .. } => atoms.push(Atom {
             range: node.range.clone(),
             semantic_range: node.range.clone(),
@@ -956,6 +959,7 @@ fn opposite_styles_hold(
             if matches!(
                 node.kind,
                 NodeKind::Text
+                    | NodeKind::Typographic { .. }
                     | NodeKind::InlineCode { .. }
                     | NodeKind::InlineMath { .. }
                     | NodeKind::Image { .. }
@@ -1019,6 +1023,7 @@ fn inline_styles_at(
         if matches!(
             node.kind,
             NodeKind::Text
+                | NodeKind::Typographic { .. }
                 | NodeKind::InlineCode { .. }
                 | NodeKind::InlineMath { .. }
                 | NodeKind::Image { .. }

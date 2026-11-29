@@ -228,7 +228,19 @@ fn append_block(
         let r = clamp(&sub.source_range, content.len());
         if r.start < r.end {
             sub_starts.push(r.start);
-            marks.push((r, Mark::Substitute(sub.display.as_str())));
+            // **Smart punctuation projects as its source.** The page shows
+            // `don’t` where the post says `don't`, and a reader types the
+            // straight quote into a search field: projecting the curled one
+            // would make every apostrophe unmatchable. The highlight still
+            // lands on the glyph, which maps back to the same bytes.
+            let source = &content[r.clone()];
+            let display = if gpui_markdown_editor::is_typographic_substitution(source, &sub.display)
+            {
+                source
+            } else {
+                sub.display.as_str()
+            };
+            marks.push((r, Mark::Substitute(display)));
         }
     }
     sub_starts.sort_unstable();
@@ -3330,6 +3342,15 @@ mod tests {
         let source = "Tom &amp; Jerry";
         assert_eq!(project(source).text(), "Tom & Jerry");
         assert_eq!(find(source, "m & j"), vec!["m &amp; J".to_string()]);
+    }
+
+    #[test]
+    fn smart_punctuation_matches_as_it_was_typed() {
+        // The post shows `don’t` and `–`; the reader types ASCII.
+        let source = "I don't know -- \"maybe\".";
+        assert_eq!(project(source).text(), source);
+        assert_eq!(find(source, "don't"), vec!["don't".to_string()]);
+        assert_eq!(find(source, "know -- \"m"), vec!["know -- \"m".to_string()]);
     }
 
     #[test]

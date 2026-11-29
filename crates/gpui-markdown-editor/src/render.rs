@@ -2286,6 +2286,25 @@ fn walk_inline(node: &SyntaxNode, cursor: CursorRange, base: InlineStyle, block:
                 });
             }
         }
+        NodeKind::Typographic { display } => {
+            if !base.is_default() {
+                block.inlines.push(InlineRun {
+                    source_range: node.range.clone(),
+                    style: base,
+                });
+            }
+            // The typographic character the website prints, unless the
+            // caret touches the source: then the bytes being typed show
+            // as typed, so `--` can grow into `---` and a quote can be
+            // retyped. No dimming: these bytes are text, not markup.
+            if !cursor.overlaps(&node.range) {
+                block.hidden_ranges.push(node.range.clone());
+                block.substitutions.push(crate::render_spec::Substitution {
+                    source_range: node.range.clone(),
+                    display: display.clone(),
+                });
+            }
+        }
         NodeKind::SoftBreak | NodeKind::HardBreak => {
             // Nothing to emit.
         }
@@ -4818,6 +4837,43 @@ mod tests {
                     Container::BlockQuote { alert: None, .. } | Container::ListItem { .. }
                 )))
         );
+    }
+
+    #[test]
+    fn smart_punctuation_shows_typographic_and_stays_ascii_under_the_caret() {
+        let src = "He said \"don't\" -- twice... ok";
+        let sub = |spec: &RenderSpec, text: &str| {
+            let start = src.find(text).unwrap();
+            spec.blocks[0]
+                .substitutions
+                .iter()
+                .find(|s| s.source_range == (start..start + text.len()))
+                .map(|s| s.display.clone())
+        };
+        let spec = render_with_cursor(src, src.len());
+        assert_eq!(sub(&spec, "\"d").as_deref(), None);
+        let open = src.find('"').unwrap();
+        let open_sub = spec.blocks[0]
+            .substitutions
+            .iter()
+            .find(|s| s.source_range == (open..open + 1));
+        assert_eq!(open_sub.map(|s| s.display.as_str()), Some("“"));
+        assert_eq!(sub(&spec, "'").as_deref(), Some("’"));
+        assert_eq!(sub(&spec, "--").as_deref(), Some("–"));
+        assert_eq!(sub(&spec, "...").as_deref(), Some("…"));
+        // The caret beside the dashes shows them as typed, so the run
+        // can be edited; the rest stays typographic.
+        let dashes = src.find("--").unwrap();
+        let spec = render_with_cursor(src, dashes + 2);
+        assert_eq!(sub(&spec, "--"), None);
+        assert_eq!(sub(&spec, "'").as_deref(), Some("’"));
+    }
+
+    #[test]
+    fn code_keeps_its_straight_quotes() {
+        let src = "Run `echo \"hi\" -- x` now";
+        let spec = render_with_cursor(src, src.len());
+        assert!(spec.blocks[0].substitutions.is_empty());
     }
 
     #[test]

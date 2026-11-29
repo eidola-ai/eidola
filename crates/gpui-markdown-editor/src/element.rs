@@ -5434,10 +5434,14 @@ fn build_runs_for_line(
         // Inline link: single underline beneath the link text. No
         // underline on the bracket / url delimiters (those are
         // hidden when the cursor is outside, dimmed when inside).
+        // The underline is the link's color at 40%, as the website
+        // draws it: the words carry the link, the rule only marks it.
         let underline = if merged.link && !merged.dimmed {
+            let mut rule = color;
+            rule.a *= 0.4;
             Some(gpui::UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(color),
+                color: Some(rule),
                 wavy: false,
             })
         } else {

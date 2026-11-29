@@ -213,6 +213,14 @@ pub enum NodeKind {
     SoftBreak,
     HardBreak,
     Text,
+    /// Text pulldown's smart punctuation sets differently from its
+    /// source: a straight quote curled (`'` → `’`), a dash run joined
+    /// (`--` → `–`, `---` → `—`) or three dots made an ellipsis. The
+    /// source stays ASCII; `display` is what the website prints for it,
+    /// and what the editor shows while the caret is not touching it.
+    Typographic {
+        display: String,
+    },
 }
 
 /// A GFM alert blockquote: which kind, and where its `[!KIND]` tag is.

@@ -16,6 +16,18 @@ use pulldown_cmark::{
 
 use crate::syntax::{Alert, AlertKind, ListKind, NodeKind, SyntaxNode, TableAlignment};
 
+/// What smart punctuation printed for `source`, when it printed something
+/// else: text made only of the characters it produces, over source made
+/// only of the characters it reads. An escape or an entity also prints
+/// text unlike its source, but never one of these characters from these
+/// bytes (`\"` prints a straight `"`), so the two cannot be confused.
+pub(crate) fn typographic_display(source: &str, text: &str) -> Option<String> {
+    let produced = |c: char| matches!(c, '‘' | '’' | '“' | '”' | '–' | '—' | '…');
+    let read = |c: char| matches!(c, '\'' | '"' | '-' | '.');
+    (source != text && !text.is_empty() && text.chars().all(produced) && source.chars().all(read))
+        .then(|| text.to_string())
+}
+
 pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -52,6 +64,11 @@ pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     // the walker records where the tag sits (`NodeKind::BlockQuote`'s
     // `alert`). Today the option enables nothing else.
     opts.insert(Options::ENABLE_GFM);
+    // Smart punctuation, as the website renders it: pulldown reports
+    // each curled quote, joined dash run and ellipsis as a text event of
+    // its own over the source bytes it replaces, which the walker keeps
+    // as `NodeKind::Typographic` (`typographic_display`).
+    opts.insert(Options::ENABLE_SMART_PUNCTUATION);
 
     let mut walker = Walker::new(markdown);
     let frontmatter = frontmatter(markdown, opts);
@@ -137,7 +154,13 @@ impl<'a> Walker<'a> {
         match event {
             Event::Start(tag) => self.start(tag, range),
             Event::End(end) => self.end(end),
-            Event::Text(_) => self.commit_leaf(SyntaxNode::new(NodeKind::Text, range)),
+            Event::Text(text) => {
+                let kind = match typographic_display(&self.source[range.clone()], &text) {
+                    Some(display) => NodeKind::Typographic { display },
+                    None => NodeKind::Text,
+                };
+                self.commit_leaf(SyntaxNode::new(kind, range));
+            }
             Event::SoftBreak => self.commit_leaf(SyntaxNode::new(NodeKind::SoftBreak, range)),
             Event::HardBreak => self.commit_leaf(SyntaxNode::new(NodeKind::HardBreak, range)),
             Event::Code(_) => {
@@ -1581,5 +1604,22 @@ mod tests {
         let alert = alert_of(inner).expect("an alert");
         assert_eq!(alert.kind, AlertKind::Tip);
         assert_eq!(&src[alert.tag_range.clone()], "[!TIP]");
+    }
+
+    #[test]
+    fn smart_punctuation_is_typographic_and_escapes_are_not() {
+        assert_eq!(typographic_display("'", "’").as_deref(), Some("’"));
+        assert_eq!(typographic_display("----", "––").as_deref(), Some("––"));
+        // An escape prints a straight quote, an entity a character of its
+        // own: neither is smart punctuation.
+        assert_eq!(typographic_display("\\\"", "\""), None);
+        assert_eq!(typographic_display("&quot;", "\""), None);
+        assert_eq!(typographic_display("'", "'"), None);
+        let tree = parse("it's");
+        let para = &tree[0];
+        assert!(para.children.iter().any(|n| matches!(
+            &n.kind,
+            NodeKind::Typographic { display } if display == "’" && n.range == (2..3)
+        )));
     }
 }
