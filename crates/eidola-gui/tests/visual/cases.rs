@@ -2076,8 +2076,15 @@ A paragraph with `inline code`, a [link](https://example.com) and \"quotes\".
     - deepest
 - outer two
 
-1. first
-2. second
+8. eight
+9. nine
+10. ten
+
+- a loose item
+
+  with a second paragraph
+
+- and another
 
 > quoted line one
 > quoted line two

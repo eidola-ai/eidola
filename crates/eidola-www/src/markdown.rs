@@ -218,6 +218,44 @@ fn slugify(text: &str) -> String {
     slug
 }
 
+/// Give each ordered list the digit count of its widest number, as a
+/// `digits-N` class `site.css` indents the list by, as the app does: the
+/// app reserves room for the widest marker in the list, so `9.` and `10.`
+/// items share one text edge. A class rather than a `style` attribute,
+/// which the page's content security policy refuses. One digit is the
+/// stylesheet's default, so it carries no class.
+fn mark_ordered_list_widths(events: &mut [Event]) {
+    for i in 0..events.len() {
+        let Event::Start(Tag::List(Some(start))) = events[i] else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let mut items = 0u64;
+        for ev in &events[i + 1..] {
+            match ev {
+                Event::Start(Tag::List(_)) => depth += 1,
+                Event::End(TagEnd::List(_)) if depth == 0 => break,
+                Event::End(TagEnd::List(_)) => depth -= 1,
+                Event::Start(Tag::Item) if depth == 0 => items += 1,
+                _ => {}
+            }
+        }
+        let widest = start + items.saturating_sub(1);
+        let digits = widest.to_string().len();
+        if digits == 1 {
+            continue;
+        }
+        let start_attr = if start == 1 {
+            String::new()
+        } else {
+            format!(" start=\"{start}\"")
+        };
+        events[i] = Event::Html(CowStr::from(format!(
+            "<ol{start_attr} class=\"digits-{digits}\">\n"
+        )));
+    }
+}
+
 fn plain_text(events: &[Event]) -> String {
     let mut out = String::new();
     for ev in events {
@@ -348,6 +386,8 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
         drawn += 1;
         i += 1;
     }
+
+    mark_ordered_list_widths(&mut events);
 
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
@@ -480,6 +520,21 @@ mod tests {
         );
         assert!(r.html.contains("Markers become classes."));
         assert!(!r.html.contains("[!NOTE]"));
+    }
+
+    #[test]
+    fn an_ordered_list_names_its_widest_numbers_digits() {
+        let r = render("8. eight\n9. nine\n10. ten\n", "").unwrap();
+        assert!(
+            r.html.contains("<ol start=\"8\" class=\"digits-2\">"),
+            "{}",
+            r.html
+        );
+        assert!(r.html.contains("<li>ten</li>"));
+        // A nested list's items are its own, not the outer list's.
+        let r = render("9. a\n   1. x\n   2. y\n", "").unwrap();
+        assert!(r.html.contains("<ol start=\"9\">"), "{}", r.html);
+        assert!(r.html.contains("<ol>"), "{}", r.html);
     }
 
     #[test]

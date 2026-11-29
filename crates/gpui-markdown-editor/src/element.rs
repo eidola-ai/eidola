@@ -4492,6 +4492,14 @@ fn spacing_below_for_block(
 /// whenever the cursor moved between them, injecting / removing a
 /// `container_boundary_gap` half on the boundary and shifting the
 /// list's vertical spacing every keystroke.
+///
+/// Two list items are in the same list when the list's kind (ordered,
+/// or unordered with one bullet character — CommonMark starts a new list
+/// when either changes) and its widest marker agree. What belongs to the
+/// item alone — its number, its own marker's width, whether its checkbox
+/// is ticked — is not structure: comparing it put a boundary gap between
+/// every pair of ordered items, between `9.` and `10.`, and between a
+/// ticked and an unticked task.
 fn containers_match_structurally(a: &Container, b: &Container) -> bool {
     match (a, b) {
         // Two quotes side by side are different quotes, so each keeps
@@ -4500,17 +4508,22 @@ fn containers_match_structurally(a: &Container, b: &Container) -> bool {
         (
             Container::ListItem {
                 kind: ka,
-                marker_byte_len: ma,
                 list_max_marker_text: la,
                 ..
             },
             Container::ListItem {
                 kind: kb,
-                marker_byte_len: mb,
                 list_max_marker_text: lb,
                 ..
             },
-        ) => ka == kb && ma == mb && la == lb,
+        ) => {
+            let same_kind = match (ka, kb) {
+                (ListItemKind::Ordered { .. }, ListItemKind::Ordered { .. }) => true,
+                (ListItemKind::Unordered(x, _), ListItemKind::Unordered(y, _)) => x == y,
+                _ => false,
+            };
+            same_kind && la == lb
+        }
         _ => false,
     }
 }
@@ -5884,6 +5897,35 @@ fn sanitize_latex<'a>(latex: &'a str, containers: &[Container]) -> std::borrow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_of_one_list_match_whatever_their_own_marker() {
+        let item = |kind, marker_byte_len, max: &str| Container::ListItem {
+            cursor_inside: false,
+            kind,
+            marker_byte_len,
+            list_max_marker_text: max.to_string(),
+        };
+        // `9.` and `10.` in one list: different numbers, different widths.
+        assert!(containers_match_structurally(
+            &item(ListItemKind::Ordered { number: 9 }, 3, "10. "),
+            &item(ListItemKind::Ordered { number: 10 }, 4, "10. "),
+        ));
+        // A ticked and an unticked task in one list.
+        assert!(containers_match_structurally(
+            &item(ListItemKind::Unordered(b'-', Some(true)), 2, "- [ ] "),
+            &item(ListItemKind::Unordered(b'-', Some(false)), 2, "- [ ] "),
+        ));
+        // A new bullet character is a new list.
+        assert!(!containers_match_structurally(
+            &item(ListItemKind::Unordered(b'-', None), 2, "- "),
+            &item(ListItemKind::Unordered(b'*', None), 2, "- "),
+        ));
+        assert!(!containers_match_structurally(
+            &item(ListItemKind::Unordered(b'-', None), 2, "- "),
+            &item(ListItemKind::Ordered { number: 1 }, 3, "1. "),
+        ));
+    }
     use crate::parser::parse;
     use crate::render::render;
     use crate::state::{EditorState, Selection};

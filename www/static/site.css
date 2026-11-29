@@ -167,24 +167,74 @@ main.prose {
   padding: 24px 24px 96px;
   font-family: "Newsreader", Georgia, serif;
   font-optical-sizing: auto;
-  font-size: 17px;
+  font-size: var(--prose-size);
   line-height: 1.65;
 }
 
-/* Block rhythm: the app's 1.5rem paragraph gap, split half above and
- * half below each block. Headings get extra space above — the one
- * deliberate deviation, for scannable docs. */
+/* The app's vertical rhythm (crates/gpui-markdown-editor, `MarkdownStyle`
+ * and the prose style in crates/eidola-theme/src/prose.rs), in its own
+ * units: every gap is a multiple of the 17px body size, never of the
+ * page's rem.
+ *   --block-gap  between blocks: 1.5 × the body size.
+ *   --item-gap   between a list's items, and between blocks inside an
+ *                item: the block gap × 0.35 (`list_item_gap_factor`).
+ *   --nest-gap   where a list or quote begins or ends inside an item: the
+ *                item gap plus half the body size (`container_boundary_gap`).
+ * Headings get extra space above — the one deliberate deviation, for
+ * scannable docs. */
+.prose {
+  --prose-size: 17px;
+  --block-gap: calc(var(--prose-size) * 1.5);
+  --item-gap: calc(var(--block-gap) * 0.35);
+  --nest-gap: calc(var(--item-gap) + var(--prose-size) * 0.5);
+}
+
 .prose p,
 .prose ul,
 .prose ol,
 .prose pre,
 .prose blockquote,
 .prose table {
-  margin: 1.5rem 0;
+  margin: var(--block-gap) 0;
+}
+
+/* Lists: an item's text starts 8px plus its list's widest marker in, as
+ * the app's marker strip does (`list_indent` + the shaped marker). The
+ * widths are Newsreader's advances at 17px, in em so they scale with it:
+ * "- " is 0.5645em, each tabular digit 0.55em and ". " 0.442em; the
+ * generator classes an ordered list by its widest number's digit count
+ * (a class: the page's content security policy refuses inline styles). The
+ * marker sits in that strip against the text, muted, a bullet at every
+ * depth, as the app paints it. */
+.prose ul {
+  padding-left: calc(8px + 0.5645em);
+  list-style-type: "• ";
+}
+
+.prose ol {
+  --marker-digits: 1;
+  padding-left: calc(8px + var(--marker-digits) * 0.55em + 0.442em);
+}
+
+.prose ol.digits-2 { --marker-digits: 2; }
+.prose ol.digits-3 { --marker-digits: 3; }
+.prose ol.digits-4 { --marker-digits: 4; }
+.prose ol.digits-5 { --marker-digits: 5; }
+
+.prose li::marker {
+  color: var(--muted-foreground);
 }
 
 .prose li {
-    margin: 0.75rem 0;
+  margin: var(--item-gap) 0;
+}
+
+.prose li :where(p, pre, table) {
+  margin: var(--item-gap) 0;
+}
+
+.prose li :where(ul, ol, blockquote) {
+  margin: var(--nest-gap) 0;
 }
 
 .prose h1,
@@ -669,6 +719,7 @@ main.prose {
 }
 
 .post-list li {
+  margin: 0.75rem 0;
   padding: 1.25rem 0;
 }
 
