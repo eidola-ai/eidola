@@ -135,7 +135,12 @@ impl Render for WalletView {
         let theme = cx.theme();
         let store = self.wallet.read(cx);
         let busy = store.is_loading();
-        let error = store.lifecycle().error().map(|e| e.to_string());
+        // A recovery over Tor or the SOCKS pool fails in their terms; the page
+        // is English, so their words are pinned to English with it.
+        let error = store.lifecycle().error().map(|e| {
+            crate::network_copy::error_or_display(e, crate::network_copy::Voice::english(), cx)
+                .to_string()
+        });
         let rows = store.lifecycle_rows().to_vec();
         let any_spending = rows.iter().any(|r| r.state == "spending");
 

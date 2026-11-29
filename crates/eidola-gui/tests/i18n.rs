@@ -404,6 +404,24 @@ fn every_message_formats_in_every_shipped_locale(cx: &mut TestAppContext) {
                     "path",
                     "/home/reader/.config/eidola/account-recovery-1.toml",
                 );
+                // The network pane's: tokens a message selects on (`$kind`,
+                // `$transport`, `$route`, `$refusal`, `$credentials`, `$unit` —
+                // a value no variant names selects the default, which is
+                // what a token this build does not know must do) and the
+                // phrases and figures worded into them.
+                args.set("via", "Tor");
+                args.set("transport", "tor");
+                args.set("route", "socks5h");
+                args.set("how", "over Tor");
+                args.set("kind", "starting");
+                args.set("progress", 40);
+                args.set("why", "Tor was still starting");
+                args.set("proxy", "se-sto-wg-socks5-001.relays.mullvad.net:1080");
+                args.set("code", 5);
+                args.set("refusal", "not-https");
+                args.set("credentials", "set");
+                args.set("username", "reader");
+                args.set("unit", "minutes");
                 let formatted = i18n::format(cx, id, Some(&args));
                 assert!(
                     !formatted.is_empty() && !formatted.contains('{'),

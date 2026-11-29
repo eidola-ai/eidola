@@ -17759,6 +17759,79 @@ async fn a_refused_issuer_key_says_so_in_the_readers_language(cx: &mut gpui::Tes
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
 
+/// **A request its transport could not carry says why, in the reader's
+/// language — and that it was sent no other way.**
+///
+/// app-core hands over `AppError::Tor`, `AppError::Socks` and
+/// `AppError::TransportTargetRefused` as data (`TorFailure`, `SocksFailure`,
+/// `TransportTargetRefusal`); their `Display` is an English log line. The
+/// conversation's notice words each through `network_copy` at render, so a
+/// locale change repaints it without the failure being emitted again, and the
+/// no-fallback promise is part of every sentence.
+#[gpui::test]
+async fn a_request_its_transport_could_not_carry_says_why_in_the_readers_language(
+    cx: &mut gpui::TestAppContext,
+) {
+    use eidola_app_core::{BackendTransport, SocksFailure, TorFailure, TransportTargetRefusal};
+    for (error, english, french) in [
+        (
+            AppError::Tor {
+                failure: TorFailure::Bootstrapping { percent: 40 },
+            },
+            "Tor couldn't carry this request: Tor was still starting (40%) — try again in a moment. It wasn't sent, over Tor or any other way.",
+            "Tor n'a pas pu acheminer cette requête : Tor démarrait encore (40 %)",
+        ),
+        (
+            AppError::Socks {
+                failure: SocksFailure::Unreachable {
+                    proxy: "10.8.0.1:1080".into(),
+                    message: "connection refused".into(),
+                },
+            },
+            "The SOCKS proxy couldn't carry this request: 10.8.0.1:1080 couldn't be reached; if it is your VPN's, check that the VPN is connected. It wasn't sent, through another proxy or any other way.",
+            "Le proxy SOCKS n'a pas pu acheminer cette requête : 10.8.0.1:1080 est injoignable",
+        ),
+        (
+            AppError::TransportTargetRefused {
+                transport: BackendTransport::Tor,
+                refusal: TransportTargetRefusal::NotHttps,
+            },
+            "Requests can go over Tor only to a server whose address starts with https://.",
+            "Les requêtes ne peuvent passer par Tor que vers un serveur",
+        ),
+    ] {
+        cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+        let stores = stub_stores_with_agents(cx, "s");
+        let (window, view) = open_space(cx, &stores, Some("s".into()));
+        let space = view.read_with(cx, |v, _| v.space().clone());
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.set_post_tree_for_test(vec![fixture_user_post("a1", "the only post")], cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let display = error.to_string();
+        let label = format!("{error:?}");
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_failure_for_test("agent-b", "a1", error, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let shown = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"));
+        assert!(shown.starts_with(english), "{label}: {shown}");
+        assert_ne!(shown, display, "the raw Display is not what a reader sees");
+        cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+        cx.run_until_parked();
+        let shown = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"));
+        assert!(shown.starts_with(french), "{label}: {shown}");
+    }
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+}
+
 /// **A selection that has gone stale fails honestly, by name, and nothing
 /// answers in its place.**
 ///
