@@ -155,10 +155,13 @@ pub enum Container {
     /// the cursor's position vs. the *blockquote's* source range (not
     /// the leaf's), so all leaves of the same blockquote agree.
     /// `alert` is the kind of a GFM alert quote, whose bar takes the
-    /// kind's colour.
+    /// kind's colour. `start` is the quote's first source byte: its
+    /// identity, so two quotes side by side (a blank line apart) are told
+    /// apart and each draws its own bar, as two `<blockquote>`s do.
     BlockQuote {
         cursor_inside: bool,
         alert: Option<crate::syntax::AlertKind>,
+        start: usize,
     },
     /// One list-item wrapping this leaf. Lists themselves contribute no
     /// chrome — the item is the visible unit. `cursor_inside` reflects

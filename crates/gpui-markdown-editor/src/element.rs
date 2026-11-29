@@ -2002,7 +2002,7 @@ fn layout_embed(
     };
     let mut y = px(0.0);
     let mut max_w = px(0.0);
-    for block in &spec.blocks {
+    for (block_ix, block) in spec.blocks.iter().enumerate() {
         let font_size = font_size_for_block(&block.kind, style);
         let line_height = font_size * style.line_height.0;
         let above = spacing_above_for_block(&block.kind, &block.containers, style);
@@ -2241,15 +2241,34 @@ fn layout_embed(
 
         y += below;
 
-        // Nested blockquote bars span the block's layout box (half-gaps
-        // included) so consecutive quoted leaves read as one bar.
+        // Nested blockquote bars follow the editor's own rule: flush to
+        // the layout box where the neighbour shares the level, so
+        // consecutive quoted leaves read as one bar, and at the content
+        // where the quote begins or ends.
+        let prev = block_ix
+            .checked_sub(1)
+            .map(|i| spec.blocks[i].containers.as_slice());
+        let next = spec
+            .blocks
+            .get(block_ix + 1)
+            .map(|b| b.containers.as_slice());
         for (level, container) in block.containers.iter().enumerate() {
             if matches!(container, Container::BlockQuote { .. }) {
                 let left = container_x_at_level(&block.containers, level, style, window)
                     + style.blockquote_border_inset;
+                let top = if level_shared_with_neighbor(level, &block.containers, prev) {
+                    bar_top
+                } else {
+                    bar_top + above
+                };
+                let bottom = if level_shared_with_neighbor(level, &block.containers, next) {
+                    y
+                } else {
+                    y - below
+                };
                 out.bars.push(Bounds::new(
-                    point(left, bar_top),
-                    size(style.blockquote_border_width, y - bar_top),
+                    point(left, top),
+                    size(style.blockquote_border_width, (bottom - top).max(px(0.0))),
                 ));
             }
         }
@@ -3322,33 +3341,24 @@ impl Element for BlockElement {
             // `block_left + block_width`, which starts to the right of
             // every border bar). Each container that's a blockquote
             // contributes one bar at `bounds.origin.x +
-            // blockquote_border_inset + i * blockquote_indent`. The bar
-            // spans this leaf's full vertical bounds, which now include
-            // both `spacing_above` and `spacing_below` (each half a
-            // paragraph_gap) — so the bar reads as symmetric around the
-            // content rows. When two consecutive leaves share the same
-            // blockquote their bars still meet flush at the leaf boundary
-            // (`spacing_below` of leaf 1 ends exactly where `spacing_above`
-            // of leaf 2 begins).
-            // The bar's vertical extent is the layout box minus any
-            // container-boundary extras: extras are pure inter-block
-            // breathing room and shouldn't be covered by the bar (the bar
-            // marks the quoted region, the extras sit outside it). For
-            // consecutive blockquoted leaves with the same chain both
-            // extras are zero, so bars meet flush at the leaf boundary.
-            // Per-level bar extents.
+            // blockquote_border_inset + i * blockquote_indent`.
             //
-            // The block as a whole reserves `extra_above` / `extra_below`
-            // breathing room at any container-boundary transition. But
-            // when nesting changes — e.g. block A `[outer]` → block B
-            // `[outer, inner]` — the *outer* level is shared between A
-            // and B, so the outer bar should stay continuous through the
-            // extras while the *inner* bar stops at them. Each level's
-            // bar therefore computes its own top / bottom against
-            // whether the matching ancestry is present in the immediate
-            // neighbor: shared at level L → bar paints flush to the
-            // layout box on that side; not shared → bar pulls back by
-            // the extra so the boundary breathes.
+            // A bar marks the quoted text, as a `<blockquote>`'s border
+            // does on the website: it runs from the top of the quote's
+            // first block to the bottom of its last, and the gaps around
+            // the quote stay outside it. Within one quote the bar is
+            // continuous: where a level is shared with the neighbour on
+            // a side, it paints flush to the layout box on that side and
+            // meets the neighbour's bar; where it is not (the quote, or
+            // a nested level of it, begins or ends here) it starts or
+            // stops at the content, past the block's half-gap and any
+            // container-boundary extra. So block A `[outer]` → block B
+            // `[outer, inner]` keeps the outer bar running through the
+            // gap while the inner one begins at B's text.
+            let spacing_above =
+                spacing_above_for_block(&self.block.kind, &self.block.containers, &self.style);
+            let spacing_below =
+                spacing_below_for_block(&self.block.kind, &self.block.containers, &self.style);
             let extra_above = container_boundary_extra(
                 &self.block.containers,
                 self.prev_containers.as_deref(),
@@ -3376,13 +3386,13 @@ impl Element for BlockElement {
                             + if above_continues {
                                 px(0.0)
                             } else {
-                                extra_above
+                                extra_above + spacing_above
                             };
                         let bar_bottom = bounds.origin.y + bounds.size.height
                             - if below_continues {
                                 px(0.0)
                             } else {
-                                extra_below
+                                extra_below + spacing_below
                             };
                         let bar_height = (bar_bottom - bar_top).max(px(0.0));
                         let left = bounds.origin.x
@@ -3486,7 +3496,7 @@ impl Element for BlockElement {
                 math_paint.layout.paint(
                     math_paint.origin,
                     math_paint.em_px,
-                    self.style.text_color,
+                    self.style.text_color_in(&self.block.containers),
                     window,
                     cx,
                 );
@@ -3733,6 +3743,7 @@ impl Element for BlockElement {
                         &prepaint.laid_out.lines,
                         &self.style,
                         &self.block.kind,
+                        self.style.text_color_in(&self.block.containers),
                         window,
                         cx,
                     );
@@ -4137,6 +4148,7 @@ fn paint_inline_math_overlays(
     lines: &[LaidOutLine],
     style: &MarkdownStyle,
     block_kind: &BlockKind,
+    color: gpui::Hsla,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -4187,13 +4199,8 @@ fn paint_inline_math_overlays(
         let text_baseline = line.origin.y + local.y + half_leading + body_ascent;
         let math_baseline = spec.layout.baseline(spec.em_px);
         let math_top = text_baseline - math_baseline;
-        spec.layout.paint(
-            point(math_left, math_top),
-            spec.em_px,
-            style.text_color,
-            window,
-            cx,
-        );
+        spec.layout
+            .paint(point(math_left, math_top), spec.em_px, color, window, cx);
         let _ = spec.display_style; // currently unused; retained for future styling
     }
 }
@@ -4487,9 +4494,9 @@ fn spacing_below_for_block(
 /// list's vertical spacing every keystroke.
 fn containers_match_structurally(a: &Container, b: &Container) -> bool {
     match (a, b) {
-        // Two alerts of different kinds (or an alert beside a plain
-        // quote) are different quotes, so each keeps its own bar.
-        (Container::BlockQuote { alert: a, .. }, Container::BlockQuote { alert: b, .. }) => a == b,
+        // Two quotes side by side are different quotes, so each keeps
+        // its own bar; the start is what tells them apart.
+        (Container::BlockQuote { start: a, .. }, Container::BlockQuote { start: b, .. }) => a == b,
         (
             Container::ListItem {
                 kind: ka,
@@ -4516,12 +4523,13 @@ fn chains_match_structurally(a: &[Container], b: &[Container]) -> bool {
 }
 
 /// Extra breathing room added on the side of `containers` that faces
-/// `neighbor` when the two chains differ (paragraph → blockquote, or
-/// the move into / out of a nested level). Splits
+/// `neighbor` when the two chains differ and either side is in a list
+/// (paragraph → list, or the move into / out of a nested list). Splits
 /// `style.container_boundary_gap` half-and-half between the two
 /// adjacent blocks so the total extra at the boundary is one full
 /// `container_boundary_gap`. Zero when chains match (consecutive
-/// leaves of the same blockquote get no extra) and zero at doc
+/// leaves of the same blockquote get no extra), zero at a quote's edge
+/// that no list touches, and zero at doc
 /// start / end (`neighbor == None`) so the editor's leading and
 /// trailing edges stay flush against the editor frame as before.
 fn container_boundary_extra(
@@ -4535,6 +4543,19 @@ fn container_boundary_extra(
     if chains_match_structurally(neighbor, containers) {
         return px(0.0);
     }
+    // The extra gives back what a list's tightened rhythm takes away, so
+    // the gap between a list and its neighbours stays a paragraph gap. A
+    // quote is not tightened: its blocks already keep the paragraph
+    // rhythm, and a quote sits one paragraph gap from what surrounds it,
+    // as a `<blockquote>`'s margins do on the website.
+    let in_list = |chain: &[Container]| {
+        chain
+            .iter()
+            .any(|c| matches!(c, Container::ListItem { .. }))
+    };
+    if !in_list(containers) && !in_list(neighbor) {
+        return px(0.0);
+    }
     px(f32::from(style.font_size) * style.container_boundary_gap.0 / 2.0)
 }
 
@@ -4543,9 +4564,9 @@ fn container_boundary_extra(
 /// for level L should extend through the block's boundary extras: if
 /// the same ancestry (outermost → level L) is present on the other
 /// side, the bar at level L paints flush to the layout box and joins
-/// the neighbor's bar at the same level; otherwise it pulls back by
-/// the extra so the new (or removed) level reads as starting / ending
-/// inside the breathing room.
+/// the neighbor's bar at the same level; otherwise it pulls back to
+/// the block's content, so the quote's bar starts and ends with its
+/// text.
 fn level_shared_with_neighbor(
     level: usize,
     containers: &[Container],
@@ -5288,7 +5309,7 @@ fn build_runs_for_line(
     let base_font = base_font_for_block(&block.kind, style);
     let base_color = match block.kind {
         BlockKind::AlertTitle { kind } => style.alert_color(kind),
-        _ => style.text_color,
+        _ => style.text_color_in(&block.containers),
     };
     let base_weight = base_weight_for_block(&block.kind, style);
 

@@ -1148,6 +1148,7 @@ fn render_blockquote(
     child_chain.push(Container::BlockQuote {
         cursor_inside,
         alert: alert.map(|a| a.kind),
+        start: node.range.start,
     });
 
     let start = out.len();
@@ -2692,6 +2693,7 @@ fn translate_enclosing_chain(
                 Container::BlockQuote {
                     cursor_inside: cursor.overlaps(&(range.start..trimmed_end)),
                     alert: blockquote_alert_at(tree, range.start),
+                    start: range.start,
                 }
             }
             crate::analysis::EnclosingContainer::ListItem(ctx) => {
@@ -3346,6 +3348,7 @@ mod tests {
             Container::BlockQuote {
                 cursor_inside: false,
                 alert: None,
+                ..
             }
         ));
     }
@@ -3389,6 +3392,7 @@ mod tests {
             Container::BlockQuote {
                 cursor_inside: true,
                 alert: None,
+                ..
             }
         ));
     }
@@ -4770,6 +4774,7 @@ mod tests {
             vec![Container::BlockQuote {
                 cursor_inside: false,
                 alert: Some(crate::syntax::AlertKind::Note),
+                start: 0,
             }]
         );
         // The title comes first, in source order.
@@ -4813,5 +4818,23 @@ mod tests {
                     Container::BlockQuote { alert: None, .. } | Container::ListItem { .. }
                 )))
         );
+    }
+
+    #[test]
+    fn two_quotes_side_by_side_are_two_containers() {
+        // A blank line ends a quote, so these are two `<blockquote>`s,
+        // and each block's chain names its own: the element draws two
+        // bars rather than one running through the gap.
+        let src = "> One\n> more\n\n> Two\n\npara";
+        let spec = render_with_cursor(src, src.len());
+        let start_of = |text: &str| {
+            let block = find_block(&spec, |b| src[b.source_range.clone()].contains(text));
+            match block.containers.as_slice() {
+                [Container::BlockQuote { start, .. }] => *start,
+                other => panic!("expected one quote around {text:?}, got {other:?}"),
+            }
+        };
+        assert_eq!(start_of("One"), 0);
+        assert_eq!(start_of("Two"), src.find("> Two").unwrap());
     }
 }

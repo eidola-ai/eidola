@@ -49,7 +49,12 @@ pub fn prose_style(cx: &gpui::App, font_scale: f32) -> MarkdownStyle {
         .heading_weight(|_| FontWeight::MEDIUM)
         .highlight_color(quoted_passage_wash(cx))
         .inline_code_font_family("Courier New")
-        .inline_code_background(gpui::transparent_black());
+        .inline_code_background(gpui::transparent_black())
+        // A quote's 2px rule at the column's edge, its text a 16px pad
+        // further in: the website's `blockquote`.
+        .blockquote_border_width(px(2.))
+        .blockquote_border_inset(px(0.))
+        .blockquote_indent(px(2. + 16.));
     style.font_family = crate::FONT_FAMILY.into();
     style
 }

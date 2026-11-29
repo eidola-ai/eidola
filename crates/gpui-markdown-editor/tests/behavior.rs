@@ -945,6 +945,7 @@ fn blockquote_renders_a_paragraph_with_one_container(cx: &mut TestAppContext) {
         Container::BlockQuote {
             cursor_inside: false,
             alert: None,
+            ..
         }
     ));
 }
@@ -1001,6 +1002,7 @@ fn nested_blockquotes_emit_two_containers(cx: &mut TestAppContext) {
         Container::BlockQuote {
             cursor_inside: false,
             alert: None,
+            ..
         }
     )));
 }
@@ -1027,6 +1029,7 @@ fn cursor_inside_blockquote_marks_only_overlapping_levels(cx: &mut TestAppContex
         Container::BlockQuote {
             cursor_inside: true,
             alert: None,
+            ..
         }
     )));
 }
@@ -1709,6 +1712,7 @@ fn code_block_inside_blockquote_carries_blockquote_container(cx: &mut TestAppCon
         Container::BlockQuote {
             cursor_inside: false,
             alert: None,
+            ..
         }
     ));
 }

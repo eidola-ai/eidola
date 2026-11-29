@@ -95,6 +95,7 @@ theme_colors! {
     CodeBlockContentBackground => code_block_content_background,
         |theme: &Theme| shift_lightness(theme.muted, -0.04);
     BlockquoteBorder => blockquote_border_color, |theme: &Theme| theme.border;
+    BlockquoteText => blockquote_text_color, |theme: &Theme| theme.muted_foreground;
     InlineCodeBackground => inline_code_background, |theme: &Theme| theme.accent;
     Link => link_color, |theme: &Theme| theme.link;
     ThematicBreak => thematic_break_color, |theme: &Theme| theme.border;
@@ -131,14 +132,12 @@ pub struct MarkdownStyle {
     pub line_height: Rems,
     pub paragraph_gap: Rems,
     /// Extra vertical breathing room added at the boundary between
-    /// two blocks whose container chains don't match (e.g. paragraph
-    /// → blockquote, or moving in / out of a nested level). Split
-    /// half-and-half between the two adjacent blocks. Painted
-    /// *outside* the blockquote border bar so the bar doesn't extend
-    /// into the breathing room — the extra reads as visual
-    /// separation from surrounding prose, not as part of the
-    /// quoted region. Set to `rems(0.0)` for the original flush
-    /// behavior.
+    /// two blocks whose container chains don't match when either is in
+    /// a list (paragraph → list, or moving in / out of a nested list):
+    /// it gives back what `list_item_gap_factor` takes from a list's
+    /// edge, so a list sits about a paragraph gap from its neighbours.
+    /// Split half-and-half between the two adjacent blocks. A quote's
+    /// edge gets none: its blocks keep the paragraph rhythm already.
     pub container_boundary_gap: Rems,
 
     /// Base size for headings. The `heading_font_size` callback (if any)
@@ -213,6 +212,10 @@ pub struct MarkdownStyle {
     /// theme's `border` so the bar reads as chrome rather than
     /// content.
     pub blockquote_border_color: Hsla,
+    /// Text inside a plain quote: quieter than the body, as the website
+    /// sets a `<blockquote>`. An alert's body keeps `text_color` (an
+    /// alert is content, not an aside) unless a plain quote encloses it.
+    pub blockquote_text_color: Hsla,
 
     pub text_color: Hsla,
     pub delimiter_color: Hsla,
@@ -345,6 +348,7 @@ impl MarkdownStyle {
             blockquote_border_width: px(3.0),
             blockquote_border_inset: px(6.0),
             blockquote_border_color: color(ThemeColor::BlockquoteBorder),
+            blockquote_text_color: color(ThemeColor::BlockquoteText),
 
             list_item_gap_factor: 0.35,
             list_indent: px(8.0),
@@ -508,6 +512,22 @@ impl MarkdownStyle {
         }
     }
 
+    /// The body text color of a block inside `containers`: quieter
+    /// inside a plain quote (at any depth), the body color otherwise.
+    pub fn text_color_in(&self, containers: &[crate::render_spec::Container]) -> Hsla {
+        let in_plain_quote = containers.iter().any(|c| {
+            matches!(
+                c,
+                crate::render_spec::Container::BlockQuote { alert: None, .. }
+            )
+        });
+        if in_plain_quote {
+            self.blockquote_text_color
+        } else {
+            self.text_color
+        }
+    }
+
     /// The color of an alert of `kind`: its bar and its title.
     pub fn alert_color(&self, kind: crate::syntax::AlertKind) -> Hsla {
         use crate::syntax::AlertKind;
@@ -547,6 +567,7 @@ impl MarkdownStyle {
             blockquote_border_width,
             blockquote_border_inset,
             blockquote_border_color,
+            blockquote_text_color,
             text_color,
             delimiter_color,
             background,
@@ -596,6 +617,7 @@ impl MarkdownStyle {
             && *blockquote_border_width == other.blockquote_border_width
             && *blockquote_border_inset == other.blockquote_border_inset
             && *blockquote_border_color == other.blockquote_border_color
+            && *blockquote_text_color == other.blockquote_text_color
             && *text_color == other.text_color
             && *delimiter_color == other.delimiter_color
             && *background == other.background
