@@ -1984,6 +1984,33 @@ fn closer_run_len(line: &str, fence_char: u8, min_run: usize) -> Option<usize> {
 ///    BQ-wrapped heading rather than escaping the scope.
 ///
 /// [`chain_continuation_prefix`]: analysis::chain_continuation_prefix
+#[cfg(test)]
+mod fence_indented_code_tests {
+    use super::fence_indented_code;
+
+    #[test]
+    fn an_indented_block_becomes_a_fenced_one() {
+        assert_eq!(
+            fence_indented_code("Run this:\n\n    cargo build\n    cargo test\n\nThen go.\n"),
+            "Run this:\n\n```\ncargo build\ncargo test\n```\n\nThen go.\n"
+        );
+    }
+
+    #[test]
+    fn the_fence_outruns_the_codes_backticks() {
+        assert_eq!(
+            fence_indented_code("x\n\n    a ```` b\n"),
+            "x\n\n`````\na ```` b\n`````\n"
+        );
+    }
+
+    #[test]
+    fn indented_text_in_a_list_is_not_code() {
+        let list = "- item\n\n    continued paragraph\n";
+        assert_eq!(fence_indented_code(list), list);
+    }
+}
+
 fn markdown_paste(state: EditorState, cursor: usize, text: &str, internal: bool) -> EditorState {
     let canonical = if internal {
         text.to_string()
@@ -2006,6 +2033,41 @@ fn markdown_paste(state: EditorState, cursor: usize, text: &str, internal: bool)
     let injected = inject_chain_prefix_on_newlines(&padded, &chain_prefix);
 
     insert_text(state, &injected)
+}
+
+/// Rewrite each top-level indented code block in pasted markdown as a
+/// fenced one. The editor renders indented code as a paragraph, so pasted
+/// code would otherwise read as prose in the body face; fenced, it is the
+/// code block the website would show. The fence outruns any backtick run
+/// in the code, so the code cannot close it.
+fn fence_indented_code(text: &str) -> String {
+    let blocks = crate::parser::indented_code_blocks(text);
+    if blocks.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + blocks.len() * 8);
+    let mut at = 0;
+    for (range, code) in blocks {
+        // From the start of the first line: the block's range begins after
+        // that line's indent.
+        let line_start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        out.push_str(&text[at..line_start]);
+        let longest_run = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat((longest_run + 1).max(3));
+        out.push_str(&fence);
+        out.push('\n');
+        out.push_str(&code);
+        if !code.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&fence);
+        if text[range.clone()].ends_with('\n') {
+            out.push('\n');
+        }
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 /// Parse `text` and replace every paragraph-internal soft-break `\n`
@@ -2036,6 +2098,8 @@ fn markdown_paste(state: EditorState, cursor: usize, text: &str, internal: bool)
 /// prefix (e.g. a lazy continuation), we collapse the `\n` alone and
 /// let `enforce_invariants` fix the rest post-splice.
 fn canonicalize_paste_markdown(text: &str) -> String {
+    let fenced = fence_indented_code(text);
+    let text = fenced.as_str();
     let tree = crate::parser::parse(text);
     let bytes = text.as_bytes();
     let mut edits = analysis::SourceEditList::new();

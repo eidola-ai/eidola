@@ -46,7 +46,8 @@ pub(crate) fn typographic_display(source: &str, text: &str) -> Option<String> {
         .then(|| text.to_string())
 }
 
-pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
+/// The options every parse of the editor's markdown runs with.
+fn options() -> Options {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     // Recognize GFM task list markers (`- [ ] todo`, `- [x] done`)
@@ -94,7 +95,41 @@ pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     // Footnotes (`[^label]` and `[^label]: note`), as the website renders
     // them, numbered in the same order (`Walker::footnote_number`).
     opts.insert(Options::ENABLE_FOOTNOTES);
+    opts
+}
 
+/// Each top-level indented code block in `markdown`, as the source range
+/// it covers and the code it holds (its lines without their indent). The
+/// editor renders indented code as a paragraph; paste rewrites these as
+/// fenced blocks (`update::canonicalize_paste_markdown`), the code the
+/// website would show.
+pub(crate) fn indented_code_blocks(markdown: &str) -> Vec<(Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut current: Option<(Range<usize>, String)> = None;
+    for (event, range) in Parser::new_ext(markdown, options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) if depth == 0 => {
+                current = Some((range, String::new()));
+            }
+            Event::Text(text) if current.is_some() => {
+                if let Some((_, code)) = current.as_mut() {
+                    code.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) if current.is_some() => {
+                out.extend(current.take());
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
+    let opts = options();
     let mut walker = Walker::new(markdown);
     let frontmatter = frontmatter(markdown, opts);
     let body_start = frontmatter.as_ref().map_or(0, |node| node.range.end);
