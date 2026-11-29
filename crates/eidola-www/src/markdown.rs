@@ -5,8 +5,9 @@
 //! relative links need translation: a `.md` link that resolves inside
 //! `docs/` becomes a site route (`client.md` -> `/docs/client/`); anything
 //! else that resolves inside the repo becomes a GitHub blob URL (the site
-//! doesn't host source files). Absolute URLs, fragments, and site-absolute
-//! paths pass through untouched.
+//! doesn't host source files). A relative image is the exception: the site
+//! publishes the file itself (see [`MEDIA_ROUTE`]). Absolute URLs,
+//! fragments, and site-absolute paths pass through untouched.
 //!
 //! The same resolution serves the markdown copies the site publishes beside
 //! each doc: [`rewrite_source`] changes only link destinations and leaves
@@ -34,7 +35,16 @@ pub struct Rendered {
     /// h1/h2/h3 headings in document order, for the in-page table of
     /// contents (the h1 gives the rail a scroll-to-top entry).
     pub headings: Vec<Heading>,
+    /// Repo-relative paths of the images the page shows from the repo,
+    /// which the build publishes under [`MEDIA_ROUTE`].
+    pub images: Vec<String>,
 }
+
+/// Where the site publishes an image a page shows from the repo: its
+/// repo-relative path under this route. The site serves it itself — the
+/// page's content security policy admits images from the site alone, and
+/// a GitHub blob URL is a web page, not an image.
+pub const MEDIA_ROUTE: &str = "/media/";
 
 /// Where a link destination points, resolved against the file it is
 /// written in.
@@ -202,6 +212,27 @@ pub fn rewrite_source(
     }
     out.push_str(&src[at..]);
     Ok(out)
+}
+
+/// An image's destination: a relative one, resolved against the page's
+/// directory, becomes the site's own copy under [`MEDIA_ROUTE`] (its repo
+/// path returned for the build to publish); anything else passes through.
+fn rewrite_image(dest: &str, source_dir: &str) -> (String, Option<String>) {
+    if dest.starts_with('/') || dest.contains("://") || dest.starts_with("data:") {
+        return (dest.to_string(), None);
+    }
+    let mut parts: Vec<&str> = source_dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in dest.split(['#', '?']).next().unwrap_or("").split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(seg),
+        }
+    }
+    let repo_path = parts.join("/");
+    (format!("{MEDIA_ROUTE}{repo_path}"), Some(repo_path))
 }
 
 /// Slugify heading text into an anchor id, matching GitHub's convention —
@@ -413,11 +444,16 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
     let mut events: Vec<Event> = Parser::new_ext(body, options()).collect();
 
     // Rewrite link and image destinations.
+    let mut images: Vec<String> = Vec::new();
     for ev in &mut events {
         match ev {
-            Event::Start(Tag::Link { dest_url, .. })
-            | Event::Start(Tag::Image { dest_url, .. }) => {
+            Event::Start(Tag::Link { dest_url, .. }) => {
                 *dest_url = CowStr::from(rewrite_link(dest_url, source_dir));
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                let (dest, image) = rewrite_image(dest_url, source_dir);
+                *dest_url = CowStr::from(dest);
+                images.extend(image);
             }
             _ => {}
         }
@@ -539,6 +575,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
         first_heading,
         first_paragraph,
         headings,
+        images,
     })
 }
 
@@ -745,6 +782,23 @@ mod tests {
         );
         let r = render("中文 plain\n", "").unwrap();
         assert!(!r.html.contains("cjk-em"));
+    }
+
+    #[test]
+    fn a_relative_image_is_published_by_the_site() {
+        let r = render("![fig](assets/fig.png)\n", "docs/architecture").unwrap();
+        assert!(
+            r.html
+                .contains("src=\"/media/docs/architecture/assets/fig.png\""),
+            "{}",
+            r.html
+        );
+        assert_eq!(
+            r.images,
+            vec!["docs/architecture/assets/fig.png".to_string()]
+        );
+        let r = render("![x](https://example.com/x.png)\n", "docs").unwrap();
+        assert!(r.images.is_empty());
     }
 
     #[test]

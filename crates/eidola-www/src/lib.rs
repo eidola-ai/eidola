@@ -38,6 +38,7 @@ pub mod markdown;
 pub mod render;
 pub mod serve;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -99,12 +100,19 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(entries)
 }
 
-fn load_page(path: &Path, kind: PageKind, route: String, source_dir: &str) -> Result<Page, Error> {
+fn load_page(
+    path: &Path,
+    kind: PageKind,
+    route: String,
+    source_dir: &str,
+    images: &mut BTreeSet<String>,
+) -> Result<Page, Error> {
     let src = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let (matter, body) =
         split_front_matter(&src).map_err(|e| format!("{}: {e}", path.display()))?;
     let rendered =
         markdown::render(body, source_dir).map_err(|e| format!("{}: {e}", path.display()))?;
+    images.extend(rendered.images);
     let title = matter
         .title
         .or(rendered.first_heading)
@@ -485,6 +493,7 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
 
     let mut routes: Vec<String> = Vec::new();
     let mut pages: Vec<Page> = Vec::new();
+    let mut images: BTreeSet<String> = BTreeSet::new();
 
     // Standalone pages.
     for path in read_dir_sorted(&www.join("pages"))? {
@@ -497,7 +506,7 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
         } else {
             (PageKind::Page, format!("/{stem}/"))
         };
-        pages.push(load_page(&path, kind, route, "")?);
+        pages.push(load_page(&path, kind, route, "", &mut images)?);
     }
 
     // Blog posts, newest first.
@@ -517,7 +526,7 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
                 .into());
             };
             let route = format!("/blog/{slug}/");
-            let mut post = load_page(&path, PageKind::Post, route, "")?;
+            let mut post = load_page(&path, PageKind::Post, route, "", &mut images)?;
             if post.date.is_none() {
                 post.date = Some(date.to_string());
             }
@@ -542,7 +551,13 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
             Some((dir, _)) => format!("docs/{dir}"),
             None => "docs".to_string(),
         };
-        let mut page = load_page(&docs.join(rel), PageKind::Doc, route, &source_dir)?;
+        let mut page = load_page(
+            &docs.join(rel),
+            PageKind::Doc,
+            route,
+            &source_dir,
+            &mut images,
+        )?;
         page.source_path = Some(format!("docs/{rel}"));
         page.markdown_path = Some(format!("/docs/{rel}"));
         let src =
@@ -627,6 +642,26 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
 
     routes.sort();
     fs::write(opts.out.join("sitemap.xml"), sitemap(&routes))?;
+
+    // The images pages show from the repo, published where their pages
+    // point (`markdown::MEDIA_ROUTE`). One that is not there fails the
+    // build, as a missing nav entry does, rather than a broken picture.
+    for image in &images {
+        let from = opts.root.join(image);
+        if image.split('/').any(|seg| seg == "..") || !from.is_file() {
+            return Err(
+                format!("an image points at {image}, which is not a file in the repo").into(),
+            );
+        }
+        let to = opts
+            .out
+            .join(markdown::MEDIA_ROUTE.trim_matches('/'))
+            .join(image);
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::copy(&from, &to)?;
+    }
 
     // Static assets: root files at /, the rest under /assets/.
     let static_dir = www.join("static");
