@@ -2385,14 +2385,8 @@ impl SpaceView {
         let model_name = local
             .models()
             .iter()
-            .chain(local.external().iter().flat_map(|b| b.models.iter()))
             .find(|m| m.id == selection)
             .map(|m| m.display_name.clone())
-            // A curated model not yet downloaded still has its catalog name.
-            .or_else(|| {
-                eidola_app_core::catalog_entry_for_model_ref(selection)
-                    .map(|entry| entry.display_name.to_string())
-            })
             .unwrap_or_else(|| mref.model.clone());
         (model_name.into(), backend_name.into())
     }
@@ -2462,9 +2456,8 @@ impl SpaceView {
     }
 
     /// Whether a streaming turn is waiting on its **engine**, not on the model:
-    /// the responding participant's effective model is engine-served (the
-    /// managed `local` store or a `llamacpp` backend) and that model is
-    /// currently warming (`LocalModelStatus::Loading`).
+    /// the responding participant's effective model is a local one and that
+    /// model is currently warming (`LocalModelStatus::Loading`).
     ///
     /// Correlated entirely in the GUI, from two snapshots we already hold and
     /// already re-render on — the participant's `model_ref` (`ParticipantsStore`)
@@ -2497,7 +2490,6 @@ impl SpaceView {
         local
             .models()
             .iter()
-            .chain(local.external().iter().flat_map(|b| b.models.iter()))
             .filter(|m| {
                 let have = eidola_app_core::parse_model_ref(&m.id);
                 have.model == want.model && have.backend_id == want.backend_id
@@ -2897,14 +2889,18 @@ fn error_copy(e: &AppError, cx: &gpui::App) -> String {
         AppError::ModelUnavailable { model } => {
             crate::i18n::msg::space_error_model_unavailable(cx, model.clone()).to_string()
         }
-        // An on-device model with no file yet — a fresh profile's default.
-        // Named by the curated catalog's display name where it has one, since
-        // that is the name Settings lists it under.
+        // An on-device model this profile has not added, one whose file went
+        // away, and one whose file changed: each says what is true now and
+        // that nothing was sent.
         AppError::LocalModelNotDownloaded { model } => {
-            let name = eidola_app_core::catalog_entry_for_model_ref(model)
-                .map(|entry| entry.display_name.to_string())
-                .unwrap_or_else(|| model.clone());
-            crate::i18n::msg::space_error_local_model_not_downloaded(cx, name).to_string()
+            crate::i18n::msg::space_error_local_model_not_added(cx, model.clone()).to_string()
+        }
+        AppError::LocalModelMissing { model, path } => {
+            crate::i18n::msg::space_error_local_model_missing(cx, model.clone(), path.clone())
+                .to_string()
+        }
+        AppError::LocalModelChanged { model, .. } => {
+            crate::i18n::msg::space_error_local_model_changed(cx, model.clone()).to_string()
         }
         // The server's issuer key failed a check this client makes for
         // itself. Worded as what the reader needs: they were protected,

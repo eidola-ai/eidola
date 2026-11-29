@@ -142,27 +142,15 @@ CREATE TABLE credential (
 --             connection + trust bundle; each is NULL by default,
 --             which means "use the embedded trust-root pin baked
 --             into this build."
---   local     Eidola-managed on-device models (singleton; the
---             models live in <data_dir>/models)
+--   local     on-device models served by llama.cpp engines
+--             (singleton; its models are the `local_model` rows)
 --   openai    any OpenAI-compatible HTTP server the user
 --             configures (base_url + optional api_key)
---   llamacpp  a user-owned llama.cpp install: Eidola scans
---             models_dir and starts/stops llama-server engines,
---             but does NOT manage (download/delete) the models
 --
 -- model_overrides: JSON array of model ids. "OpenAI-compatible"
 -- does not guarantee GET /v1/models (Azure's deployment model,
 -- scoped gateway keys, partial proxy listings), so a backend's
 -- model list can be pinned manually; NULL = trust the listing.
---
--- engine_path: for 'llamacpp' backends only, an explicit path to
--- the user's llama-server binary; NULL = discover it ($PATH, then
--- the usual install prefixes). The managed 'local' engine is the
--- bundled sidecar and never reads this column.
---
--- auto_start: for 'llamacpp' backends only, whether a request may
--- start an engine on demand (1) or must be pre-loaded explicitly
--- (0). The 'local' backend always auto-starts (it's ours).
 --
 -- trusted_measurements: for the 'eidola' backend only, a JSON
 -- array of SEV-SNP launch-identity overrides ({measurement,
@@ -181,16 +169,13 @@ CREATE TABLE credential (
 CREATE TABLE backend (
     id              TEXT PRIMARY KEY,          -- user-visible slug
     kind            TEXT NOT NULL CHECK (kind IN (
-                        'eidola', 'local', 'openai', 'llamacpp'
+                        'eidola', 'local', 'openai'
                     )),
     display_name    TEXT NOT NULL,
     enabled         INTEGER NOT NULL DEFAULT 1,
     base_url        TEXT,
     api_key         TEXT,
-    models_dir      TEXT,
     model_overrides TEXT,                      -- JSON array
-    engine_path     TEXT,                      -- llamacpp: explicit binary path
-    auto_start      INTEGER NOT NULL DEFAULT 1, -- llamacpp: start engines on request
     trusted_measurements     TEXT,             -- eidola: JSON array of measurement overrides
     hardware_root_ca         TEXT,             -- eidola: PEM ARK override
     hardware_intermediate_ca TEXT,             -- eidola: PEM ASK override
@@ -199,8 +184,8 @@ CREATE TABLE backend (
     -- `direct` is a connection from this machine; `tor` is Tor, and
     -- `socks5h` the profile's pool of SOCKS5 proxies (`socks_proxy`),
     -- each with no fallback. The eidola row starts at `default` and an
-    -- openai row at `direct`; local engines (`local`, `llamacpp`) run on
-    -- this machine and are always `direct`.
+    -- openai row at `direct`; the local engines run on this machine and
+    -- are always `direct`.
     transport       TEXT NOT NULL DEFAULT 'direct' CHECK (transport IN (
                         'default', 'direct', 'tor', 'socks5h'
                     )),
@@ -267,6 +252,80 @@ CREATE TABLE socks_proxy (
 CREATE UNIQUE INDEX idx_backend_singleton
     ON backend (kind)
     WHERE kind IN ('eidola', 'local');
+
+-- ============================================================
+-- Local models: one row per model the reader ADDED to the local
+-- backend, which is what its pickers offer. A GGUF file found
+-- elsewhere (Ollama, LM Studio, the Hugging Face hub cache,
+-- llama.cpp's cache, <data_dir>/models, a `local_model_folder`)
+-- is only detected until it has a row here.
+--
+-- slug: the `<slug>@local` name, and the engine's identity.
+-- origin: `managed` is a file in <data_dir>/models (downloaded,
+--   or found there), which Delete may remove; `external` is a
+--   file elsewhere, which Eidola never writes or removes.
+-- source / root / locator: what was added, re-resolved before
+--   every check, so a moved Ollama tag or Hugging Face ref is
+--   followed to the bytes it names now:
+--     download, store      file name in root (<data_dir>/models)
+--     ollama               Ollama model name (`name:tag`) in root
+--                          (Ollama's models directory)
+--     huggingface          `<repo>@<ref>:<file>` in root (the hub
+--                          cache)
+--     lmstudio, llamacpp_cache, folder
+--                          path relative to root
+--     file                 the absolute path; root is NULL
+-- path / sha256 / size_bytes / mtime_ms: the accepted file (the
+--   first part of a split GGUF), the lowercase hex SHA-256 of its
+--   bytes (every part's, in order, for a split GGUF), its size and
+--   modification time (summed and latest across parts). A check
+--   rehashes only when the path, size or mtime moved; it detects a
+--   change, not a rewrite that keeps both.
+-- seen_*: a check found the locator naming bytes of another hash:
+--   the row is changed, offered and loaded by nothing until the
+--   reader accepts the new hash (seen_* becomes the accepted
+--   state). All NULL otherwise.
+-- source_url: where a download came from, its query stripped.
+-- ============================================================
+CREATE TABLE local_model (
+    slug            TEXT PRIMARY KEY CHECK (slug <> '' AND length(slug) <= 128
+                        AND slug NOT GLOB '*[^A-Za-z0-9._:/+-]*'),
+    display_name    TEXT NOT NULL,
+    origin          TEXT NOT NULL CHECK (origin IN ('managed', 'external')),
+    source          TEXT NOT NULL CHECK (source IN (
+                        'download', 'store', 'ollama', 'lmstudio', 'huggingface',
+                        'llamacpp_cache', 'folder', 'file'
+                    )),
+    root            TEXT,
+    locator         TEXT NOT NULL CHECK (locator <> ''),
+    path            TEXT NOT NULL,
+    sha256          TEXT NOT NULL CHECK (length(sha256) = 64
+                        AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    size_bytes      INTEGER NOT NULL CHECK (size_bytes >= 0),
+    mtime_ms        INTEGER NOT NULL,
+    seen_path       TEXT,
+    seen_sha256     TEXT CHECK (seen_sha256 IS NULL OR (length(seen_sha256) = 64
+                        AND seen_sha256 NOT GLOB '*[^0-9a-f]*')),
+    seen_size_bytes INTEGER CHECK (seen_size_bytes IS NULL OR seen_size_bytes >= 0),
+    seen_mtime_ms   INTEGER,
+    source_url      TEXT,
+    added_at        INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    CHECK ((origin = 'managed') = (source IN ('download', 'store'))),
+    CHECK ((root IS NULL) = (source = 'file')),
+    CHECK ((source_url IS NOT NULL) = (source = 'download')),
+    CHECK ((seen_sha256 IS NULL) = (seen_path IS NULL)
+        AND (seen_sha256 IS NULL) = (seen_size_bytes IS NULL)
+        AND (seen_sha256 IS NULL) = (seen_mtime_ms IS NULL)),
+    CHECK (seen_sha256 IS NULL OR seen_sha256 <> sha256)
+);
+
+-- Folders the reader asked detection to look in, beside the
+-- well-known places. Removing one forgets no model added from it.
+CREATE TABLE local_model_folder (
+    path        TEXT PRIMARY KEY CHECK (path <> ''),
+    added_at    INTEGER NOT NULL
+);
 
 CREATE TABLE provider (
     id          TEXT PRIMARY KEY,              -- UUIDv7

@@ -115,10 +115,7 @@ pub async fn seed(core: &AppCore, config: &DevConfig) -> Result<(), AppError> {
             display_name: "Development server".into(),
             base_url: Some(config.base_url.clone()),
             api_key: None,
-            models_dir: None,
             model_overrides: Some(vec![config.model.clone()]),
-            engine_path: None,
-            auto_start: true,
         })
         .await?;
     }

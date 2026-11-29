@@ -1,8 +1,8 @@
 //! Integration tests for the backend registry: the seeded singletons, the
 //! external-backend CRUD lifecycle (+ `Change::Backends` emissions), and —
 //! via the chat harness — routing turns through an `openai` backend (Bearer
-//! key, **no credential spend, no Wallet emissions**, `backend_id` recorded)
-//! and a `llamacpp` backend (loopback engine keyed by backend).
+//! key, **no credential spend, no Wallet emissions**, `backend_id` recorded),
+//! and what disabling the `local` backend does to its engines.
 
 mod chat_harness;
 
@@ -47,31 +47,7 @@ fn openai_backend(id: &str, base_url: &str, api_key: Option<&str>) -> NewBackend
         display_name: String::new(),
         base_url: Some(base_url.into()),
         api_key: api_key.map(String::from),
-        models_dir: None,
         model_overrides: None,
-        engine_path: None,
-        auto_start: true,
-    }
-}
-
-/// A `llamacpp` backend over `models_dir`, with an optional explicit engine
-/// path and the auto-start flag.
-fn llamacpp_backend(
-    id: &str,
-    models_dir: &str,
-    engine_path: Option<&str>,
-    auto_start: bool,
-) -> NewBackend {
-    NewBackend {
-        id: id.into(),
-        kind: BackendKind::LlamaCpp,
-        display_name: String::new(),
-        base_url: None,
-        api_key: None,
-        models_dir: Some(models_dir.into()),
-        model_overrides: None,
-        engine_path: engine_path.map(String::from),
-        auto_start,
     }
 }
 
@@ -344,51 +320,18 @@ fn add_backend_validates_ids_and_kind_requirements() {
             display_name: String::new(),
             base_url: None,
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         })
         .expect_err("missing url");
         assert!(err.to_string().contains("base URL"), "got {err}");
-        // llamacpp needs a models dir.
-        let err = add(NewBackend {
-            id: "no-dir".into(),
-            kind: BackendKind::LlamaCpp,
-            display_name: String::new(),
-            base_url: None,
-            api_key: None,
-            models_dir: None,
-            model_overrides: None,
-            engine_path: None,
-            auto_start: true,
-        })
-        .expect_err("missing dir");
-        assert!(err.to_string().contains("models directory"), "got {err}");
-        // engine path / auto-start are llamacpp-only.
-        let err = add(NewBackend {
-            engine_path: Some("/usr/bin/llama-server".into()),
-            ..openai_backend("openai-engine", "http://x", None)
-        })
-        .expect_err("engine path on openai");
-        assert!(err.to_string().contains("llama.cpp backends"), "got {err}");
-        let err = add(NewBackend {
-            auto_start: false,
-            ..openai_backend("openai-noauto", "http://x", None)
-        })
-        .expect_err("auto-start off on openai");
-        assert!(err.to_string().contains("llama.cpp backends"), "got {err}");
-        // Built-in kinds cannot be added.
+        // Built-in kinds cannot be added.        // Built-in kinds cannot be added.
         let err = add(NewBackend {
             id: "fake-eidola".into(),
             kind: BackendKind::Eidola,
             display_name: String::new(),
             base_url: None,
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         })
         .expect_err("built-in kind");
         assert!(err.to_string().contains("built in"), "got {err}");
@@ -404,75 +347,6 @@ fn add_backend_validates_ids_and_kind_requirements() {
             .expect("disable eidola");
         let listed = core.runtime().block_on(core.list_backends()).unwrap();
         assert!(!listed.iter().find(|b| b.id == "eidola").unwrap().enabled);
-    });
-}
-
-#[test]
-fn llamacpp_engine_path_and_auto_start_persist_and_revive() {
-    run(|| {
-        let (core, _dir) = bare_core();
-
-        // Add with an explicit engine path and auto-start disabled.
-        let added = core
-            .runtime()
-            .block_on(core.add_backend(llamacpp_backend(
-                "my-box",
-                "/Users/me/models",
-                Some("/opt/llama-server"),
-                false,
-            )))
-            .expect("add");
-        assert_eq!(added.engine_path.as_deref(), Some("/opt/llama-server"));
-        assert!(!added.auto_start);
-
-        // The columns round-trip through the listing.
-        let listed = core.runtime().block_on(core.list_backends()).unwrap();
-        let mine = listed.iter().find(|b| b.id == "my-box").unwrap();
-        assert_eq!(mine.engine_path.as_deref(), Some("/opt/llama-server"));
-        assert!(!mine.auto_start);
-
-        // Update flips auto-start and clears the engine path.
-        core.runtime()
-            .block_on(core.update_backend(
-                "my-box".into(),
-                BackendUpdate {
-                    auto_start: Some(true),
-                    engine_path: Some(None),
-                    ..BackendUpdate::default()
-                },
-            ))
-            .expect("update");
-        let listed = core.runtime().block_on(core.list_backends()).unwrap();
-        let mine = listed.iter().find(|b| b.id == "my-box").unwrap();
-        assert!(mine.auto_start);
-        assert_eq!(mine.engine_path, None);
-
-        // engine_path / auto_start are refused on a non-llamacpp backend.
-        core.runtime()
-            .block_on(core.add_backend(openai_backend("ext", "http://x", None)))
-            .expect("add openai");
-        let err = core
-            .runtime()
-            .block_on(core.update_backend(
-                "ext".into(),
-                BackendUpdate {
-                    auto_start: Some(false),
-                    ..BackendUpdate::default()
-                },
-            ))
-            .expect_err("auto-start on openai");
-        assert!(err.to_string().contains("llama.cpp backends"), "got {err}");
-
-        // Soft-remove, then revive with fresh engine settings.
-        core.runtime()
-            .block_on(core.remove_backend("my-box".into()))
-            .expect("remove");
-        let revived = core
-            .runtime()
-            .block_on(core.add_backend(llamacpp_backend("my-box", "/Users/me/models", None, false)))
-            .expect("revive");
-        assert_eq!(revived.engine_path, None);
-        assert!(!revived.auto_start);
     });
 }
 
@@ -555,112 +429,6 @@ fn openai_backend_chat_sends_bearer_no_spend_and_records_backend() {
 }
 
 #[test]
-#[cfg(feature = "desktop")]
-fn llamacpp_backend_routes_to_its_own_engine() {
-    run(|| {
-        let (mock, core, _dir) = chat_harness::core_for(MockConfig::default());
-        let models_dir = tempfile::tempdir().expect("models dir");
-        std::fs::write(models_dir.path().join("tiny.gguf"), b"gguf").unwrap();
-
-        core.runtime()
-            .block_on(core.add_backend(NewBackend {
-                display_name: "My box".into(),
-                ..llamacpp_backend(
-                    "my-box",
-                    &models_dir.path().display().to_string(),
-                    None,
-                    true,
-                )
-            }))
-            .expect("add backend");
-
-        // The scan sees the user's file under the qualified id.
-        let state = core
-            .runtime()
-            .block_on(core.local_models_state())
-            .expect("state");
-        let external = state
-            .external
-            .iter()
-            .find(|b| b.backend_id == "my-box")
-            .expect("external backend section");
-        assert_eq!(external.models.len(), 1);
-        assert_eq!(external.models[0].id, "tiny@my-box");
-
-        // Register a fake ready engine for it and chat through it.
-        core.test_register_loaded_local_model("my-box", "tiny", mock.port());
-        let result = core
-            .runtime()
-            .block_on(core.chat("Hello box".into(), "tiny@my-box".into(), None))
-            .expect("llamacpp chat succeeds");
-        assert_eq!(result.model, "tiny@my-box");
-        assert_eq!(result.credits_charged, 0);
-        // Engine turns carry no Authorization at all, and the body model is
-        // the qualified id (== the engine's --alias).
-        assert_eq!(mock.chat_auths(), vec![false]);
-        assert_eq!(
-            mock.chat_bodies()[0]["model"],
-            serde_json::json!("tiny@my-box")
-        );
-
-        // Deleting a user-owned file through Eidola is refused.
-        let err = core
-            .runtime()
-            .block_on(core.delete_local_model("tiny@my-box".into()))
-            .expect_err("refuse external delete");
-        assert!(err.to_string().contains("managed by you"), "got {err}");
-    });
-}
-
-#[test]
-#[cfg(feature = "desktop")]
-fn llamacpp_auto_start_disabled_refuses_request_without_spawning() {
-    run(|| {
-        let (_mock, core, _dir) = chat_harness::core_for(MockConfig::default());
-        let models_dir = tempfile::tempdir().expect("models dir");
-        std::fs::write(models_dir.path().join("tiny.gguf"), b"gguf").unwrap();
-
-        // auto-start OFF, and no engine registered/loaded.
-        core.runtime()
-            .block_on(core.add_backend(llamacpp_backend(
-                "my-box",
-                &models_dir.path().display().to_string(),
-                None,
-                false,
-            )))
-            .expect("add backend");
-
-        let err = core
-            .runtime()
-            .block_on(core.chat("Hi".into(), "tiny@my-box".into(), None))
-            .expect_err("must refuse a request-triggered load");
-        // Typed refusal following the disabled-backend pattern; nothing was
-        // spawned (the model stays Available, never Loading/Loaded).
-        assert!(matches!(err, AppError::NotConfigured { .. }), "got {err:?}");
-        assert!(err.to_string().contains("auto-start"), "got {err}");
-
-        let state = core
-            .runtime()
-            .block_on(core.local_models_state())
-            .expect("state");
-        let external = state
-            .external
-            .iter()
-            .find(|b| b.backend_id == "my-box")
-            .expect("external backend section");
-        assert!(!external.auto_start);
-        assert!(
-            matches!(
-                external.models[0].status,
-                eidola_app_core::LocalModelStatus::Available
-            ),
-            "no engine should have spawned: {:?}",
-            external.models[0].status
-        );
-    });
-}
-
-#[test]
 fn disabled_backend_refuses_turns_with_typed_error() {
     run(|| {
         let (_mock, core, _dir) = chat_harness::core_for(MockConfig::default());
@@ -709,50 +477,31 @@ fn openai_backend_models_come_from_listing_when_not_pinned() {
     });
 }
 
-/// An engine may not outlive the backend row that gave it its meaning.
-///
-/// Engines are keyed by `(backend_id, slug)` and removal is a *soft* remove —
-/// re-adding the same id revives the row. So an engine left registered under
-/// a removed backend is inherited by its revival: point the revived backend at
-/// a different models directory that happens to hold the same file name, and
-/// the next load of `<slug>@<id>` finds the old ready entry, returns
-/// immediately, and every turn runs against the previous file while Settings
-/// describes the new directory.
+/// An engine may not outlive what its backend row meant: disabling the
+/// `local` backend retires every engine registered under it, and a re-enable
+/// starts from nothing — the next load starts a real engine rather than
+/// joining one the disable should have stopped.
 #[test]
 #[cfg(feature = "desktop")]
-fn removing_a_backend_retires_its_engines_so_a_revival_cannot_inherit_them() {
+fn disabling_a_backend_retires_its_engines_so_a_re_enable_cannot_inherit_them() {
     run(|| {
-        let (core, dir) = bare_core();
-        let old_models = dir.path().join("old-models");
-        let new_models = dir.path().join("new-models");
-        std::fs::create_dir_all(&old_models).unwrap();
-        std::fs::create_dir_all(&new_models).unwrap();
-        // The same file name in both directories — the trap a revival springs.
-        std::fs::write(old_models.join("tiny.gguf"), b"old").unwrap();
-        std::fs::write(new_models.join("tiny.gguf"), b"new").unwrap();
-
+        let (core, _dir) = bare_core();
         core.runtime()
-            .block_on(core.add_backend(llamacpp_backend(
-                "my-box",
-                &old_models.display().to_string(),
-                Some("/usr/bin/false"),
-                true,
-            )))
-            .expect("add backend");
-        core.test_register_loaded_local_model("my-box", "tiny", 51234);
-        // A managed-store engine stands by to prove the sweep is scoped.
-        core.test_register_loaded_local_model("local", "keep", 51235);
+            .block_on(core.test_add_local_model("tiny"))
+            .expect("add model");
+        // `/usr/bin/false` spawns and exits at once: a load that starts a real
+        // engine fails on the engine's own terms.
+        core.set_llama_server_path(Some("/usr/bin/false".into()))
+            .unwrap();
+        core.test_register_loaded_local_model("local", "tiny", 51234);
 
         let mut rx = core.subscribe_changes();
         core.runtime()
-            .block_on(core.remove_backend("my-box".into()))
-            .expect("remove");
-
-        let running: Vec<String> = core.running_engines().into_iter().map(|e| e.id).collect();
-        assert_eq!(
-            running,
-            vec!["keep@local".to_string()],
-            "the removed backend's engine must be gone, and only it"
+            .block_on(core.set_backend_enabled("local".into(), false))
+            .expect("disable");
+        assert!(
+            core.running_engines().is_empty(),
+            "a disabled backend keeps no engines"
         );
         let emitted = drain(&mut rx);
         assert!(
@@ -760,88 +509,18 @@ fn removing_a_backend_retires_its_engines_so_a_revival_cannot_inherit_them() {
             "retiring an engine is a local-models change: {emitted:?}"
         );
 
-        // Revive the id over a different directory. The engine that served
-        // the *old* directory's `tiny.gguf` must not answer for the new one:
-        // the load has to start a real engine, which `/usr/bin/false` makes
-        // fail honestly rather than silently succeeding against port 51234.
         core.runtime()
-            .block_on(core.add_backend(llamacpp_backend(
-                "my-box",
-                &new_models.display().to_string(),
-                Some("/usr/bin/false"),
-                true,
-            )))
-            .expect("revive backend");
+            .block_on(core.set_backend_enabled("local".into(), true))
+            .expect("enable");
         let err = core
             .runtime()
-            .block_on(core.load_local_model("tiny@my-box".into()))
-            .expect_err("the revived backend must load its own file, not inherit an engine");
+            .block_on(core.load_local_model("tiny@local".into()))
+            .expect_err("the re-enabled backend must start its own engine, not inherit one");
         assert!(err.to_string().contains("exited during load"), "got {err}");
     });
 }
 
-/// The same rule, for the two other ways a row stops meaning what it meant:
-/// repointing it at another models directory, and disabling it (a backend
-/// that may not serve a turn has no business holding gigabytes).
-#[test]
-#[cfg(feature = "desktop")]
-fn repointing_or_disabling_a_backend_retires_its_engines() {
-    run(|| {
-        let (core, dir) = bare_core();
-        let first = dir.path().join("first");
-        let second = dir.path().join("second");
-        std::fs::create_dir_all(&first).unwrap();
-        std::fs::create_dir_all(&second).unwrap();
-
-        core.runtime()
-            .block_on(core.add_backend(llamacpp_backend(
-                "my-box",
-                &first.display().to_string(),
-                None,
-                true,
-            )))
-            .expect("add backend");
-        core.test_register_loaded_local_model("my-box", "tiny", 51236);
-
-        core.runtime()
-            .block_on(core.update_backend(
-                "my-box".into(),
-                BackendUpdate {
-                    models_dir: Some(Some(second.display().to_string())),
-                    ..Default::default()
-                },
-            ))
-            .expect("repoint");
-        assert!(
-            core.running_engines().is_empty(),
-            "an engine started from the old directory may not survive the repoint"
-        );
-
-        // An update that leaves the directory alone keeps the engine.
-        core.test_register_loaded_local_model("my-box", "tiny", 51237);
-        core.runtime()
-            .block_on(core.update_backend(
-                "my-box".into(),
-                BackendUpdate {
-                    display_name: Some("My Box".into()),
-                    ..Default::default()
-                },
-            ))
-            .expect("rename");
-        assert_eq!(core.running_engines().len(), 1, "a rename changes nothing");
-
-        core.runtime()
-            .block_on(core.set_backend_enabled("my-box".into(), false))
-            .expect("disable");
-        assert!(
-            core.running_engines().is_empty(),
-            "a disabled backend keeps no engines"
-        );
-    });
-}
-
-/// A disabled backend serves nothing and **starts** nothing — the built-in
-/// `local` singleton included.
+/// A disabled backend serves nothing and **starts** nothing.
 ///
 /// Disabling retires the backend's engines, and the chat path already refuses
 /// a disabled backend. The explicit verb has to hold the same line or the
@@ -853,10 +532,10 @@ fn repointing_or_disabling_a_backend_retires_its_engines() {
 #[cfg(feature = "desktop")]
 fn a_disabled_backend_starts_no_engine_even_when_asked_explicitly() {
     run(|| {
-        let (core, dir) = bare_core();
-        let models_dir = dir.path().join("data").join("models");
-        std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("tiny.gguf"), b"gguf").unwrap();
+        let (core, _dir) = bare_core();
+        core.runtime()
+            .block_on(core.test_add_local_model("tiny"))
+            .expect("add model");
         // `/usr/bin/false` spawns and exits at once, so a load that got past
         // the gate reports the engine's own failure — which is what
         // distinguishes "refused" from "spawned and died".
@@ -888,52 +567,33 @@ fn a_disabled_backend_starts_no_engine_even_when_asked_explicitly() {
     });
 }
 
-/// A re-added backend starts clean: it does not inherit the error its
-/// predecessor's engine left behind.
-///
-/// Removal is a *soft* remove and re-adding the id revives the row, so a
-/// standing engine failure keyed on `(backend, slug)` outlives the backend
-/// that earned it and reappears on a configuration that may have nothing to do
-/// with it — a different directory, a different `llama-server`. Retiring a
-/// backend's engines therefore retires what those engines had to say.
+/// A re-enabled backend starts clean: it does not inherit the error its
+/// engine left behind before the disable. Retiring a backend's engines
+/// retires what those engines had to say.
 #[test]
 #[cfg(feature = "desktop")]
-fn a_re_added_backend_does_not_inherit_its_predecessors_error() {
+fn a_re_enabled_backend_does_not_inherit_its_engines_error() {
     run(|| {
-        let (core, dir) = bare_core();
-        let models = dir.path().join("box-models");
-        std::fs::create_dir_all(&models).unwrap();
-        std::fs::write(models.join("tiny.gguf"), b"gguf").unwrap();
-        let add = || {
-            core.runtime().block_on(core.add_backend(llamacpp_backend(
-                "my-box",
-                &models.display().to_string(),
-                // Spawns and exits immediately: a real, honest load failure.
-                Some("/usr/bin/false"),
-                true,
-            )))
-        };
+        let (core, _dir) = bare_core();
+        core.runtime()
+            .block_on(core.test_add_local_model("tiny"))
+            .expect("add model");
+        // Spawns and exits immediately: a real, honest load failure.
+        core.set_llama_server_path(Some("/usr/bin/false".into()))
+            .unwrap();
         let last_error = || {
-            let state = core
-                .runtime()
+            core.runtime()
                 .block_on(core.local_models_state())
-                .expect("state");
-            state
-                .external
-                .iter()
-                .find(|b| b.backend_id == "my-box")
-                .expect("backend section")
+                .expect("state")
                 .models
-                .iter()
+                .into_iter()
                 .find(|m| m.slug == "tiny")
                 .expect("model row")
                 .last_error
-                .clone()
         };
 
-        add().expect("add");
         core.runtime()
-            .block_on(core.load_local_model("tiny@my-box".into()))
+            .block_on(core.load_local_model("tiny@local".into()))
             .expect_err("/usr/bin/false exits during load");
         assert!(
             last_error().is_some_and(|e| e.contains("exited during load")),
@@ -941,13 +601,15 @@ fn a_re_added_backend_does_not_inherit_its_predecessors_error() {
         );
 
         core.runtime()
-            .block_on(core.remove_backend("my-box".into()))
-            .expect("remove");
-        add().expect("re-add");
+            .block_on(core.set_backend_enabled("local".into(), false))
+            .expect("disable");
+        core.runtime()
+            .block_on(core.set_backend_enabled("local".into(), true))
+            .expect("enable");
         assert_eq!(
             last_error(),
             None,
-            "a backend re-added under the same id starts with no standing error"
+            "a backend re-enabled starts with no standing engine error"
         );
     });
 }
@@ -963,22 +625,16 @@ fn a_re_added_backend_does_not_inherit_its_predecessors_error() {
 #[cfg(feature = "desktop")]
 fn retiring_a_backend_that_only_has_a_failure_still_invalidates() {
     run(|| {
-        let (core, dir) = bare_core();
-        let models = dir.path().join("box-models");
-        std::fs::create_dir_all(&models).unwrap();
-        std::fs::write(models.join("tiny.gguf"), b"gguf").unwrap();
+        let (core, _dir) = bare_core();
         core.runtime()
-            .block_on(core.add_backend(llamacpp_backend(
-                "my-box",
-                &models.display().to_string(),
-                // Spawns and exits immediately: a standing load failure, and
-                // no engine left behind to be retired.
-                Some("/usr/bin/false"),
-                true,
-            )))
-            .expect("add");
+            .block_on(core.test_add_local_model("tiny"))
+            .expect("add model");
+        // Spawns and exits immediately: a standing load failure, and no
+        // engine left behind to be retired.
+        core.set_llama_server_path(Some("/usr/bin/false".into()))
+            .unwrap();
         core.runtime()
-            .block_on(core.load_local_model("tiny@my-box".into()))
+            .block_on(core.load_local_model("tiny@local".into()))
             .expect_err("/usr/bin/false exits during load");
         assert!(
             core.running_engines().is_empty(),
@@ -987,8 +643,8 @@ fn retiring_a_backend_that_only_has_a_failure_still_invalidates() {
 
         let mut rx = core.subscribe_changes();
         core.runtime()
-            .block_on(core.remove_backend("my-box".into()))
-            .expect("remove");
+            .block_on(core.set_backend_enabled("local".into(), false))
+            .expect("disable");
 
         let emitted = drain(&mut rx);
         assert!(
@@ -1004,21 +660,10 @@ fn retiring_a_backend_that_only_has_a_failure_still_invalidates() {
 #[test]
 fn retiring_a_backend_with_nothing_to_retire_emits_nothing() {
     run(|| {
-        let (core, dir) = bare_core();
-        let models = dir.path().join("box-models");
-        std::fs::create_dir_all(&models).unwrap();
-        core.runtime()
-            .block_on(core.add_backend(llamacpp_backend(
-                "my-box",
-                &models.display().to_string(),
-                None,
-                true,
-            )))
-            .expect("add");
-
+        let (core, _dir) = bare_core();
         let mut rx = core.subscribe_changes();
         core.runtime()
-            .block_on(core.set_backend_enabled("my-box".into(), false))
+            .block_on(core.set_backend_enabled("local".into(), false))
             .expect("disable");
 
         let emitted = drain(&mut rx);

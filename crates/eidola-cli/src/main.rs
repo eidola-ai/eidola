@@ -212,7 +212,8 @@ enum Command {
         #[command(subcommand)]
         command: SpacesCommand,
     },
-    /// Manage local inference models (llama.cpp)
+    /// Manage local models: the ones you added, the GGUF files on this
+    /// machine you can add, and their llama.cpp engines
     Model {
         #[command(subcommand)]
         command: ModelCommand,
@@ -359,39 +360,77 @@ enum CredentialsCommand {
 
 #[derive(Subcommand)]
 enum ModelCommand {
-    /// List local models (downloaded / loading / loaded) and the curated
-    /// Gemma 4 catalog
+    /// List the added local models: each one's state (available / loading /
+    /// loaded), whether its file is still the one accepted, and the folders
+    /// `scan` looks in
     List,
-    /// Download a model: a catalog id (see `model list`) or a `.gguf` URL
-    /// (direct or a Hugging Face file page). Waits with a progress line.
-    Download {
-        /// Catalog id (e.g. `gemma-4-e2b`) or URL
-        source: String,
+    /// Find GGUF models on this machine — in Ollama, LM Studio, the Hugging
+    /// Face cache, llama.cpp's cache, Eidola's models directory and your
+    /// folders — and say which are added
+    Scan,
+    /// Add a model so it can be chosen: a name `scan` prints (an Ollama
+    /// `name:tag`, a Hugging Face `<repo>@<ref>:<file>`, a path within its
+    /// folder) or a path to a `.gguf` file. Reads every byte to record its
+    /// SHA-256, which every answer from it records.
+    Add {
+        /// What `scan` names it, or a file's path
+        model: String,
     },
-    /// Delete a downloaded model
+    /// Forget an added model; its file stays where it is
+    Forget {
+        /// Model id (`<slug>@local`) or bare slug
+        id: String,
+    },
+    /// Accept a changed model's new file: its new SHA-256 becomes the one
+    /// answers record, and the model can be chosen again
+    Accept {
+        /// Model id (`<slug>@local`) or bare slug
+        id: String,
+    },
+    /// Rehash an added model's file whatever its size and modification time
+    /// say — the check for a rewrite that keeps both
+    Verify {
+        /// Model id (`<slug>@local`) or bare slug
+        id: String,
+    },
+    /// Manage the folders `scan` looks in beside the well-known places
+    Folder {
+        #[command(subcommand)]
+        command: ModelFolderCommand,
+    },
+    /// Download a model from a `.gguf` URL (direct, or a Hugging Face file
+    /// page) into Eidola's models directory; the finished download is added.
+    /// Waits with a progress line.
+    Download {
+        /// The model's URL
+        url: String,
+    },
+    /// Delete a model Eidola keeps (a download, or a file in its models
+    /// directory): the file and the model. Another tool's file is forgotten
+    /// instead.
     Delete {
         /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Load a model: start its llama-server engine and wait until ready
     Load {
-        /// Model id (`<slug>@<backend>`) or bare slug (the local store)
+        /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Unload a model, terminating its engine
     Unload {
-        /// Model id (`<slug>@<backend>`) or bare slug (the local store)
+        /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Pin a loaded model: protect it from automatic (LRU) unloading when
     /// another model needs the memory
     Pin {
-        /// Model id (`<slug>@<backend>`) or bare slug (the local store)
+        /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Unpin a loaded model
     Unpin {
-        /// Model id (`<slug>@<backend>`) or bare slug (the local store)
+        /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Show an Eidola model's identity: the weights hash it resolves to,
@@ -403,6 +442,20 @@ enum ModelCommand {
         /// `tag`, `tag@sha256:<hex>` or `sha256:<hex>` (with or without
         /// `@eidola`)
         reference: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelFolderCommand {
+    /// Look for models in a folder too
+    Add {
+        /// The folder's path
+        path: String,
+    },
+    /// Stop looking in a folder (models added from it stay added)
+    Remove {
+        /// The folder's path, as `model list` prints it
+        path: String,
     },
 }
 
@@ -470,26 +523,6 @@ enum BackendAddCommand {
         /// GET /v1/models — not every "OpenAI-compatible" server offers it
         #[arg(long, value_delimiter = ',')]
         models: Option<Vec<String>>,
-    },
-    /// A llama.cpp install whose models you manage yourself: Eidola scans
-    /// the directory and starts/stops llama-server engines on demand
-    Llamacpp {
-        /// Backend id (lowercase letters, digits, hyphens)
-        id: String,
-        /// Directory of .gguf files (never written to by Eidola)
-        #[arg(long)]
-        models_dir: String,
-        /// Explicit llama-server binary path (default: discover on $PATH and
-        /// the usual install prefixes)
-        #[arg(long)]
-        engine_path: Option<String>,
-        /// Require models to be pre-loaded (`eidola model load …`) instead of
-        /// auto-starting an engine on the first request
-        #[arg(long)]
-        no_auto_start: bool,
-        /// Display name (defaults to the id)
-        #[arg(long)]
-        name: Option<String>,
     },
 }
 
@@ -764,26 +797,31 @@ fn app_hint(e: &AppError) {
                  command) and run this again"
             );
         }
-        AppError::LocalModelNotDownloaded { model } => {
-            eprintln!("{}", not_downloaded_hint(model));
+        AppError::LocalModelNotDownloaded { .. } => {
+            eprintln!("{}", not_downloaded_hint());
+        }
+        AppError::LocalModelChanged { model, .. } => {
+            eprintln!(
+                "hint: if you meant to change it, `eidola model accept {model}` uses the new \
+                 file; otherwise put the old one back"
+            );
+        }
+        AppError::LocalModelMissing { model, .. } => {
+            eprintln!(
+                "hint: put the file back, or `eidola model forget {model}` if it is gone for \
+                 good"
+            );
         }
         _ => {}
     }
 }
 
-/// How to get an on-device model a turn named but this machine lacks: the
-/// download command for a curated one, else where to find the command.
-fn not_downloaded_hint(model: &str) -> String {
-    match eidola_app_core::catalog_entry_for_model_ref(model) {
-        Some(entry) => format!(
-            "hint: run `eidola model download {}` ({}), or pick another model with `--model`",
-            entry.id,
-            fmt_size(entry.size_bytes)
-        ),
-        None => "hint: download it with `eidola model download <url>`, or pick another \
-                 model with `--model`"
-            .to_string(),
-    }
+/// How to get an on-device model a turn named but this profile has not
+/// added.
+fn not_downloaded_hint() -> String {
+    "hint: add one `eidola model scan` finds with `eidola model add <name>`, download one \
+     with `eidola model download <url>`, or pick another model with `--model`"
+        .to_string()
 }
 
 fn main() {
@@ -1288,13 +1326,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             // starts. The turn's closing report names the one that answered.
             if let Some(named) = model.as_deref() {
                 let mref = eidola_app_core::parse_model_ref(named);
-                let engine_backed = mref.backend_id == eidola_app_core::LOCAL_BACKEND_ID
-                    || session.list_backends().await?.iter().any(|b| {
-                        b.id == mref.backend_id
-                            && b.kind == eidola_app_core::BackendKind::LlamaCpp
-                            && b.auto_start
-                    });
-                if engine_backed {
+                if mref.backend_id == eidola_app_core::LOCAL_BACKEND_ID {
                     eprintln!("loading {named}… (a request loads the engine on demand)");
                 }
             }
@@ -1413,7 +1445,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         },
         Some(Command::Model { command }) => match command {
             ModelCommand::List => {
-                // The scan and the registry, from one moment — see
+                // The rows and the registry, from one moment — see
                 // `Session::models`.
                 let snapshot = session.models().await?;
                 let state = &snapshot.state;
@@ -1426,7 +1458,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 }
                 println!();
                 if state.models.is_empty() {
-                    println!("no local models yet");
+                    println!(
+                        "no local models yet — `eidola model scan` finds the ones on this \
+                         machine, `eidola model download <url>` fetches one"
+                    );
                 } else {
                     for m in &state.models {
                         let status = status_cell(m, &snapshot.running);
@@ -1436,12 +1471,15 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                             m.size_bytes.map(fmt_size).unwrap_or_default(),
                             status
                         );
+                        if let Some(line) = integrity_line(m) {
+                            println!("    {line}");
+                        }
                         if let Some(err) = &m.last_error {
                             println!("    last error: {}", err.lines().next().unwrap_or(err));
                         }
                     }
                 }
-                // The table above is a *scan*: an engine whose backing file
+                // The table above is the added models: an engine whose model
                 // went away mid-session has no row there while it still holds
                 // a port and its memory. The registry is the honest answer.
                 let unaccounted = unaccounted_engines(&snapshot.running, state);
@@ -1454,26 +1492,89 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         println!("stop one with `eidola model unload <id>`");
                     }
                 }
-                println!("\ncatalog (download with `eidola model download <id>`):");
-                for entry in eidola_app_core::LOCAL_MODEL_CATALOG {
-                    let installed = catalog_installed(&state.models, entry.file_name);
-                    println!(
-                        "{:<18} {:>9}  {}{}",
-                        entry.id,
-                        fmt_size(entry.size_bytes),
-                        entry.description,
-                        if installed { "  [installed]" } else { "" }
-                    );
+                if !state.folders.is_empty() {
+                    println!("\nfolders `scan` looks in:");
+                    for folder in &state.folders {
+                        println!("{folder}");
+                    }
                 }
                 Ok(())
             }
-            ModelCommand::Download { source } => {
-                // A catalog id resolves to its URL; anything else is a URL.
-                let url = eidola_app_core::LOCAL_MODEL_CATALOG
-                    .iter()
-                    .find(|c| c.id == source)
-                    .map(|c| c.url.to_string())
-                    .unwrap_or(source);
+            ModelCommand::Scan => {
+                let found = session.detect_local_models().await?;
+                if found.is_empty() {
+                    println!(
+                        "no GGUF models found — add a folder with `eidola model folder add \
+                         <path>`, or a file with `eidola model add <path>`"
+                    );
+                }
+                for line in scan_lines(&found) {
+                    println!("{line}");
+                }
+                Ok(())
+            }
+            ModelCommand::Add { model } => {
+                let found = session.detect_local_models().await?;
+                let as_path = std::path::absolute(&model).ok().filter(|p| p.is_file());
+                let spec = match choose_detected(&found, &model, as_path.as_deref())
+                    .map_err(|message| AppError::LocalModel { message })?
+                {
+                    Some(detected) => detected.spec.clone(),
+                    None => match as_path {
+                        Some(path) => eidola_app_core::LocalModelSpec {
+                            source: eidola_app_core::LocalModelSource::File,
+                            root: None,
+                            locator: path.display().to_string(),
+                        },
+                        None => {
+                            return Err(AppError::LocalModel {
+                                message: format!(
+                                    "`{model}` is neither a model `eidola model scan` found nor \
+                                     a file"
+                                ),
+                            }
+                            .into());
+                        }
+                    },
+                };
+                eprintln!("reading {} to record its hash…", spec.locator);
+                let id = session.add_local_model(spec).await?;
+                println!("added {id}");
+                println!("chat with it: `eidola chat \"hi\" --model {id}`");
+                Ok(())
+            }
+            ModelCommand::Forget { id } => {
+                session.forget_local_model(id.clone()).await?;
+                println!("forgot {id} — its file is where it was");
+                Ok(())
+            }
+            ModelCommand::Accept { id } => {
+                session.accept_local_model_change(id.clone()).await?;
+                println!("accepted {id}'s new file");
+                Ok(())
+            }
+            ModelCommand::Verify { id } => {
+                eprintln!("reading {id}'s file…");
+                session.verify_local_model(id.clone()).await?;
+                println!("{id}'s file is the one accepted");
+                Ok(())
+            }
+            ModelCommand::Folder { command } => match command {
+                ModelFolderCommand::Add { path } => {
+                    let path = std::path::absolute(&path)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or(path);
+                    session.add_local_model_folder(path.clone()).await?;
+                    println!("`eidola model scan` now looks in {path}");
+                    Ok(())
+                }
+                ModelFolderCommand::Remove { path } => {
+                    session.remove_local_model_folder(path.clone()).await?;
+                    println!("stopped looking in {path}");
+                    Ok(())
+                }
+            },
+            ModelCommand::Download { url } => {
                 let id = session.download_local_model(url).await?;
                 println!("downloading {id}…");
                 if session.is_client() {
@@ -1535,20 +1636,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 session.load_local_model(id.clone()).await?;
                 let state = session.models().await?.state;
                 let mref = eidola_app_core::parse_model_ref(&id);
-                let in_backend: Vec<&eidola_app_core::LocalModelInfo> = if mref.backend_id
-                    == eidola_app_core::EIDOLA_BACKEND_ID
-                    || mref.backend_id == eidola_app_core::LOCAL_BACKEND_ID
-                {
-                    state.models.iter().collect()
-                } else {
-                    state
-                        .external
-                        .iter()
-                        .find(|b| b.backend_id == mref.backend_id)
-                        .map(|b| b.models.iter().collect())
-                        .unwrap_or_default()
-                };
-                if let Some(m) = in_backend.iter().find(|m| {
+                if let Some(m) = state.models.iter().find(|m| {
                     matches!(m.status, eidola_app_core::LocalModelStatus::Loaded { .. })
                         && m.slug == mref.model
                 }) {
@@ -1617,19 +1705,6 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     ) {
                         println!("    transport: {}", transport_line(b));
                     }
-                    if let Some(dir) = &b.models_dir {
-                        println!("    models dir: {dir}");
-                    }
-                    if b.kind == eidola_app_core::BackendKind::LlamaCpp {
-                        println!(
-                            "    auto-start: {}",
-                            if b.auto_start { "on" } else { "off" }
-                        );
-                        match &b.engine_path {
-                            Some(p) => println!("    engine: {p}"),
-                            None => println!("    engine: discovered ($PATH / install prefixes)"),
-                        }
-                    }
                     if let Some(pinned) = &b.model_overrides {
                         println!("    pinned models: {}", pinned.join(", "));
                     }
@@ -1676,27 +1751,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         display_name: name.unwrap_or_default(),
                         base_url: Some(url),
                         api_key,
-                        models_dir: None,
                         model_overrides: models,
-                        engine_path: None,
-                        auto_start: true,
-                    },
-                    BackendAddCommand::Llamacpp {
-                        id,
-                        models_dir,
-                        engine_path,
-                        no_auto_start,
-                        name,
-                    } => eidola_app_core::NewBackend {
-                        id,
-                        kind: eidola_app_core::BackendKind::LlamaCpp,
-                        display_name: name.unwrap_or_default(),
-                        base_url: None,
-                        api_key: None,
-                        models_dir: Some(models_dir),
-                        model_overrides: None,
-                        engine_path,
-                        auto_start: !no_auto_start,
                     },
                 };
                 let added = core.add_backend(new).await?;
@@ -2044,9 +2099,9 @@ struct UnlistedEngine {
     port: u16,
     /// False while the engine is still warming.
     ready: bool,
-    /// No scanned model anywhere in the snapshot — managed store or any
-    /// `llamacpp` backend — carries this id: the backing `.gguf` went away
-    /// while the subprocess kept its port and its memory.
+    /// No added model whose file is present carries this id: the model was
+    /// forgotten or its file went away while the subprocess kept its port and
+    /// its memory.
     orphaned: bool,
 }
 
@@ -2058,7 +2113,7 @@ impl UnlistedEngine {
             if self.ready { "loaded" } else { "loading" },
             self.port,
             if self.orphaned {
-                " — backing file missing"
+                " — model or file missing"
             } else {
                 ""
             }
@@ -2082,6 +2137,10 @@ fn status_cell(
             Some(t) if t > 0 => format!("downloading {}%", received * 100 / t),
             _ => "downloading".to_string(),
         },
+        LocalModelStatus::Hashing { hashed, total } => match total {
+            0 => "hashing".to_string(),
+            t => format!("hashing {}%", hashed * 100 / t),
+        },
         LocalModelStatus::Available => "available".into(),
         LocalModelStatus::Loading => "loading".into(),
         LocalModelStatus::Loaded { port, pinned, .. } => format!(
@@ -2095,10 +2154,10 @@ fn status_cell(
 ///
 /// **The registry wins, and not as a matter of preference.** A row's
 /// `Loaded`/`Loading` comes from the very same engine map
-/// [`eidola_app_core::AppCore::running_engines`] reports: the scan takes that
-/// lock once per directory entry it walks, and the registry is read after the
-/// whole walk, so where the two disagree the registry is simply the later read
-/// of one map. A row claiming an engine the registry no longer carries is
+/// [`eidola_app_core::AppCore::running_engines`] reports: the snapshot takes
+/// that lock once per row, and the registry is read after the whole snapshot,
+/// so where the two disagree the registry is simply the later read of one
+/// map. A row claiming an engine the registry no longer carries is
 /// describing a subprocess that has since exited or been unloaded — and
 /// printing it as running would have the table contradict, in the same
 /// payload, the authority [`unaccounted_engines`] below already treats as
@@ -2108,24 +2167,28 @@ fn status_cell(
 /// so a port or a pin that moved is not printed stale.
 ///
 /// **It settles the question in both directions**, because the later read is
-/// the later read whichever way the two disagree. A row the scan found
+/// the later read whichever way the two disagree. A row the snapshot read as
 /// `Available` whose id the registry *does* carry is describing a moment
 /// before an engine started — another connection can load one between the
-/// scan's per-row peek and the whole-walk registry read, and in client mode
-/// the app answering has a long-lived registry and other callers to do it.
+/// snapshot's per-row peek and the registry read, and in client mode the app
+/// answering has a long-lived registry and other callers to do it.
 /// Left alone, that row printed `available` while [`unaccounted_engines`]
 /// printed the very same id as running, two lines apart in one payload.
 ///
-/// **Only a `Downloading` row is left alone.** An engine for its id is a real
-/// pair — re-downloading a slug whose engine is still up — and promoting it
-/// would hide the transfer the row exists to report. That engine earns its own
-/// line below instead, which is the other direction of the same reconciliation.
+/// **Only a `Downloading` or `Hashing` row is left alone.** An engine for its
+/// id is a real pair — re-downloading a slug whose engine is still up, or
+/// verifying a model while it serves — and promoting it would hide the work
+/// the row exists to report. That engine earns its own line below instead,
+/// which is the other direction of the same reconciliation.
 fn reconciled_status(
     row: &eidola_app_core::LocalModelInfo,
     running: &[eidola_app_core::RunningEngine],
 ) -> eidola_app_core::LocalModelStatus {
     use eidola_app_core::LocalModelStatus;
-    if matches!(row.status, LocalModelStatus::Downloading { .. }) {
+    if matches!(
+        row.status,
+        LocalModelStatus::Downloading { .. } | LocalModelStatus::Hashing { .. }
+    ) {
         return row.status.clone();
     }
     match running.iter().find(|e| e.id == row.id) {
@@ -2142,14 +2205,14 @@ fn reconciled_status(
 
 /// Which running engines `eidola model list` must name for itself.
 ///
-/// **Membership comes from the registry; the scan only decorates.**
+/// **Membership comes from the registry; the snapshot only decorates.**
 /// [`AppCore::running_engines`] is the in-process truth, while
-/// [`AppCore::local_models_state`] is reconstructed by *scanning* the model
-/// directories and consults the registry only to decorate a `.gguf` it
-/// already found — so an engine whose file was deleted or renamed under it
-/// (or whose backend row went away, or whose directory became unreadable) is
-/// absent from the table while it still holds a port and gigabytes of RAM.
-/// The table alone therefore claims less is running than actually is.
+/// [`AppCore::local_models_state`] is built from the added models' rows and
+/// consults the registry only to decorate a row it already has — so an
+/// engine whose model was forgotten, or whose file went missing, under it is
+/// absent from the table (or present without a file) while it still holds a
+/// port and gigabytes of RAM. The table alone therefore claims less is
+/// running than actually is.
 ///
 /// An engine is dropped here only when the printed table already said it is
 /// up — and *printed* is the operative word: the test is
@@ -2157,18 +2220,16 @@ fn reconciled_status(
 /// scan status underneath it. Asking the scan instead would put a row that
 /// this payload promotes to `loaded` back in this section as well, saying the
 /// same thing twice in two voices. Everything else earns a line — including
-/// an engine on a `llamacpp` backend, whose models this listing never prints
-/// at all, and a `Downloading` row's engine, which no printed row speaks for.
+/// a `Downloading` or `Hashing` row's engine, which no printed row speaks for.
 ///
 /// `orphaned` is the stronger claim and is made only on the stronger
-/// evidence: **no row the scan actually found** carries this id, external
-/// backends included. Row *existence* is not that evidence — the managed
-/// store synthesizes rows for an in-flight download and for a standing
-/// failure, neither of which has a `.gguf` on disk, so a re-download of the
-/// very slug whose file was deleted under a running engine would otherwise
-/// talk the flag away at exactly the moment it is true
-/// ([`eidola_app_core::LocalModelInfo::on_disk`]). An engine that is merely
-/// absent from the printed table is listed without the flag.
+/// evidence: **no added model whose file is present** carries this id. Row
+/// *existence* is not that evidence — the snapshot synthesizes rows for an
+/// in-flight download and for a standing failure, neither of which has a
+/// file, so a re-download of the very slug whose file was deleted under a
+/// running engine would otherwise talk the flag away at exactly the moment
+/// it is true ([`eidola_app_core::LocalModelInfo::on_disk`]). An engine that
+/// is merely absent from the printed table is listed without the flag.
 ///
 /// Ordering follows `running`, which app-core sorts by id.
 fn unaccounted_engines(
@@ -2189,34 +2250,112 @@ fn unaccounted_engines(
             if spoken_for {
                 return None;
             }
-            // Same evidence bar on the external side: those rows are
-            // scan-only today, but the rule is about files, not about which
-            // vec a row landed in.
-            let anywhere = listed.is_some()
-                || state
-                    .external
-                    .iter()
-                    .any(|b| b.models.iter().any(|m| m.id == engine.id && m.on_disk));
             Some(UnlistedEngine {
                 id: engine.id.clone(),
                 port: engine.port,
                 ready: engine.ready,
-                orphaned: !anywhere,
+                orphaned: listed.is_none(),
             })
         })
         .collect()
 }
 
-/// Whether a catalog entry's `.gguf` is actually on this machine.
-///
-/// The same evidence bar as [`unaccounted_engines`], asked of the other join
-/// key: a *file name*, not an id. `on_disk` rather than row existence,
-/// because a download of this very entry that failed — or is still streaming
-/// to `<file>.part` — leaves a synthesized row named `<slug>.gguf` with
-/// nothing behind it. Marking that installed would talk the reader out of the
-/// retry the row's own error line is asking for.
-fn catalog_installed(models: &[eidola_app_core::LocalModelInfo], file_name: &str) -> bool {
-    models.iter().any(|m| m.file_name == file_name && m.on_disk)
+/// What `model list` says under a row whose file is not the accepted one,
+/// or which is not an added model with a file at all.
+fn integrity_line(row: &eidola_app_core::LocalModelInfo) -> Option<String> {
+    use eidola_app_core::LocalModelIntegrity;
+    match row.integrity.as_ref()? {
+        LocalModelIntegrity::Intact => None,
+        LocalModelIntegrity::Unverified => Some(
+            "file touched since it was hashed — the next load (or `eidola model verify`) \
+             rehashes it"
+                .to_string(),
+        ),
+        LocalModelIntegrity::Changed { found_sha256 } => Some(format!(
+            "CHANGED: the file is now sha256:{found_sha256}, not the accepted sha256:{} — \
+             `eidola model accept {}` to use it",
+            row.sha256.as_deref().unwrap_or("?"),
+            row.id
+        )),
+        LocalModelIntegrity::Missing => Some(format!(
+            "MISSING: nothing is at {}",
+            row.path.as_deref().unwrap_or("its path")
+        )),
+    }
+}
+
+/// What `eidola model scan` prints: one line per model found, the name `add`
+/// takes, and under it where it is and what it is.
+fn scan_lines(found: &[eidola_app_core::DetectedLocalModel]) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in found {
+        out.push(format!(
+            "{:<14} {:<48} {:>9}  {}",
+            d.spec.source.as_str(),
+            add_name(d),
+            fmt_size(d.size_bytes),
+            match &d.added_as {
+                Some(id) => format!("added as {id}"),
+                None => "not added".to_string(),
+            }
+        ));
+        let what: Vec<&str> = [
+            Some(d.display_name.as_str()),
+            d.architecture.as_deref(),
+            d.quantization.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        out.push(format!("    {} — {}", what.join(", "), d.path));
+    }
+    out
+}
+
+/// The name `eidola model add` takes for a detected model: what its source
+/// calls it, or its path for a file only a folder walk could name.
+fn add_name(d: &eidola_app_core::DetectedLocalModel) -> String {
+    use eidola_app_core::LocalModelSource;
+    match d.spec.source {
+        LocalModelSource::Ollama | LocalModelSource::HuggingFace => d.spec.locator.clone(),
+        _ => d.path.clone(),
+    }
+}
+
+/// The detected model `eidola model add <arg>` names: by the name its source
+/// calls it, its locator, or its path (`as_path`, the argument resolved
+/// against this directory when it is a file). `Ok(None)` when nothing
+/// matches; `Err` when several do.
+fn choose_detected<'a>(
+    found: &'a [eidola_app_core::DetectedLocalModel],
+    arg: &str,
+    as_path: Option<&std::path::Path>,
+) -> Result<Option<&'a eidola_app_core::DetectedLocalModel>, String> {
+    let canonical = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or(p.to_path_buf());
+    let wanted = as_path.map(canonical);
+    let matches: Vec<&eidola_app_core::DetectedLocalModel> = found
+        .iter()
+        .filter(|d| {
+            d.spec.locator == arg
+                || add_name(d) == arg
+                || wanted
+                    .as_ref()
+                    .is_some_and(|w| canonical(std::path::Path::new(&d.path)) == *w)
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one)),
+        several => Err(format!(
+            "`{arg}` names {} models — add one by its path: {}",
+            several.len(),
+            several
+                .iter()
+                .map(|d| d.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// Print one `update check` outcome — the same five states the GUI's
@@ -2818,17 +2957,84 @@ async fn configure_trust(
 mod tests {
     use super::*;
 
-    /// The default model on a fresh profile is not downloaded; the hint
-    /// names the command that downloads it.
+    /// A local model this profile has not added: the hint names both ways to
+    /// get one.
     #[test]
-    fn a_curated_model_that_is_not_downloaded_hints_its_download_command() {
-        let hint = not_downloaded_hint(eidola_app_core::config::DEFAULT_MODEL);
+    fn a_model_that_is_not_added_hints_how_to_add_one() {
+        let hint = not_downloaded_hint();
+        assert!(hint.contains("`eidola model add <name>`"), "{hint}");
+        assert!(hint.contains("`eidola model download <url>`"), "{hint}");
+    }
+
+    fn detected(
+        source: eidola_app_core::LocalModelSource,
+        locator: &str,
+        path: &str,
+    ) -> eidola_app_core::DetectedLocalModel {
+        eidola_app_core::DetectedLocalModel {
+            spec: eidola_app_core::LocalModelSpec {
+                source,
+                root: Some("/root".into()),
+                locator: locator.into(),
+            },
+            path: path.into(),
+            parts: 1,
+            size_bytes: 4_000_000_000,
+            display_name: "Llama 3".into(),
+            architecture: Some("llama".into()),
+            quantization: Some("Q4_K_M".into()),
+            added_as: None,
+        }
+    }
+
+    /// `model add` takes the name `scan` prints — an Ollama name, a Hugging
+    /// Face locator, a path — and refuses to guess between two files a
+    /// relative locator could name.
+    #[test]
+    fn add_finds_a_detected_model_by_the_name_scan_prints() {
+        use eidola_app_core::LocalModelSource::{Folder, HuggingFace, Ollama};
+        let found = [
+            detected(Ollama, "llama3:latest", "/o/blobs/sha256-1"),
+            detected(HuggingFace, "org/r@main:r.gguf", "/hf/r.gguf"),
+            detected(Folder, "m.gguf", "/a/m.gguf"),
+            detected(Folder, "m.gguf", "/b/m.gguf"),
+        ];
+        let by = |arg: &str| choose_detected(&found, arg, None).map(|d| d.map(|d| d.path.clone()));
+        assert_eq!(by("llama3:latest"), Ok(Some("/o/blobs/sha256-1".into())));
+        assert_eq!(by("org/r@main:r.gguf"), Ok(Some("/hf/r.gguf".into())));
+        assert_eq!(by("/a/m.gguf"), Ok(Some("/a/m.gguf".into())));
+        assert_eq!(by("nothing"), Ok(None));
+        assert!(by("m.gguf").is_err(), "two folders hold an m.gguf");
+        let lines = scan_lines(&found);
+        assert!(lines[0].starts_with("ollama"), "{lines:?}");
+        assert!(lines[0].contains("llama3:latest"), "{lines:?}");
+        assert!(lines[0].contains("not added"), "{lines:?}");
+        assert!(lines[1].contains("Llama 3, llama, Q4_K_M"), "{lines:?}");
         assert!(
-            hint.contains("`eidola model download gemma-4-e4b`"),
-            "{hint}"
+            lines[4].contains("/a/m.gguf"),
+            "a folder's file is named by its path"
         );
-        let other = not_downloaded_hint("mine@local");
-        assert!(other.contains("`eidola model download <url>`"), "{other}");
+    }
+
+    /// Under a row whose file is not the accepted one, `model list` says so
+    /// and names the way out.
+    #[test]
+    fn a_changed_or_missing_model_is_said_under_its_row() {
+        use eidola_app_core::LocalModelIntegrity;
+        let row = |integrity| LocalModelInfo {
+            integrity: Some(integrity),
+            ..model("m@local", LocalModelStatus::Available)
+        };
+        assert_eq!(integrity_line(&row(LocalModelIntegrity::Intact)), None);
+        let changed = integrity_line(&row(LocalModelIntegrity::Changed {
+            found_sha256: "b".repeat(64),
+        }))
+        .unwrap();
+        assert!(changed.contains(&"b".repeat(64)), "{changed}");
+        assert!(changed.contains("eidola model accept m@local"), "{changed}");
+        let missing = integrity_line(&row(LocalModelIntegrity::Missing)).unwrap();
+        assert!(missing.contains("/models/m.gguf"), "{missing}");
+        assert!(integrity_line(&row(LocalModelIntegrity::Unverified)).is_some());
     }
 
     /// A conversion whose answer was lost leaves nothing in flight, so the
@@ -2991,9 +3197,7 @@ mod tests {
             );
         }
     }
-    use eidola_app_core::{
-        ExternalEngineBackend, LocalModelInfo, LocalModelStatus, LocalModelsState, RunningEngine,
-    };
+    use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState, RunningEngine};
 
     fn finished_turn(truncated: bool) -> eidola_app_core::ChatResult {
         eidola_app_core::ChatResult {
@@ -3234,7 +3438,7 @@ mod tests {
         );
         // And the section below adds nothing for it either — an engine in no
         // registry is spoken for by nobody. The table tells one story.
-        assert!(unaccounted_engines(&[], &state(vec![row], vec![])).is_empty());
+        assert!(unaccounted_engines(&[], &state(vec![row])).is_empty());
     }
 
     #[test]
@@ -3404,6 +3608,15 @@ mod tests {
             status,
             last_error: None,
             on_disk: true,
+            spec: Some(eidola_app_core::LocalModelSpec {
+                source: eidola_app_core::LocalModelSource::Store,
+                root: Some("/models".into()),
+                locator: format!("{slug}.gguf"),
+            }),
+            origin: eidola_app_core::LocalModelOrigin::Managed,
+            path: Some(format!("/models/{slug}.gguf")),
+            sha256: Some("a".repeat(64)),
+            integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
         }
     }
 
@@ -3414,39 +3627,28 @@ mod tests {
             size_bytes: None,
             last_error: last_error.map(str::to_string),
             on_disk: false,
+            spec: None,
+            path: None,
+            sha256: None,
+            integrity: None,
             ..model(id, status)
         }
     }
 
-    fn state(
-        models: Vec<LocalModelInfo>,
-        external: Vec<ExternalEngineBackend>,
-    ) -> LocalModelsState {
+    fn state(models: Vec<LocalModelInfo>) -> LocalModelsState {
         LocalModelsState {
             engine_path: Some("/usr/bin/llama-server".into()),
             models,
-            external,
+            folders: Vec::new(),
         }
     }
 
-    fn backend(id: &str, models: Vec<LocalModelInfo>) -> ExternalEngineBackend {
-        ExternalEngineBackend {
-            backend_id: id.to_string(),
-            display_name: id.to_string(),
-            enabled: true,
-            models_dir: "/models".into(),
-            engine_path: None,
-            auto_start: true,
-            models,
-        }
-    }
-
-    /// The whole point: the scan lost the file, the registry did not lose the
-    /// engine, and the listing must say so.
+    /// The whole point: the model's row is gone, the registry did not lose
+    /// the engine, and the listing must say so.
     #[test]
     fn an_engine_whose_file_vanished_is_reported_as_orphaned() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(vec![], vec![]);
+        let snapshot = state(vec![]);
 
         let out = unaccounted_engines(&running, &snapshot);
 
@@ -3460,24 +3662,21 @@ mod tests {
             }]
         );
         assert!(out[0].line().contains("127.0.0.1:52341"));
-        assert!(out[0].line().contains("backing file missing"));
+        assert!(out[0].line().contains("model or file missing"));
     }
 
     /// The normal case must add no noise: a loaded model already has its row.
     #[test]
     fn an_engine_the_table_already_shows_adds_nothing() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![model(
-                "gemma@local",
-                LocalModelStatus::Loaded {
-                    port: 52341,
-                    context_tokens: 4096,
-                    pinned: false,
-                },
-            )],
-            vec![],
-        );
+        let snapshot = state(vec![model(
+            "gemma@local",
+            LocalModelStatus::Loaded {
+                port: 52341,
+                context_tokens: 4096,
+                pinned: false,
+            },
+        )]);
 
         assert!(unaccounted_engines(&running, &snapshot).is_empty());
     }
@@ -3486,39 +3685,9 @@ mod tests {
     #[test]
     fn a_warming_engine_the_table_shows_adds_nothing() {
         let running = vec![engine("gemma@local", 52341, false)];
-        let snapshot = state(
-            vec![model("gemma@local", LocalModelStatus::Loading)],
-            vec![],
-        );
+        let snapshot = state(vec![model("gemma@local", LocalModelStatus::Loading)]);
 
         assert!(unaccounted_engines(&running, &snapshot).is_empty());
-    }
-
-    /// An engine on a `llamacpp` backend is invisible to this listing (which
-    /// prints only the managed store), so it earns a line — but its file is
-    /// right there, so it is not an orphan.
-    #[test]
-    fn an_external_backend_engine_is_listed_but_not_orphaned() {
-        let running = vec![engine("qwen@work", 52350, true)];
-        let snapshot = state(
-            vec![],
-            vec![backend(
-                "work",
-                vec![model(
-                    "qwen@work",
-                    LocalModelStatus::Loaded {
-                        port: 52350,
-                        context_tokens: 4096,
-                        pinned: false,
-                    },
-                )],
-            )],
-        );
-
-        let out = unaccounted_engines(&running, &snapshot);
-        assert_eq!(out.len(), 1);
-        assert!(!out[0].orphaned);
-        assert!(!out[0].line().contains("backing file missing"));
     }
 
     /// A stale `Available` row (the scan ran before the engine registered)
@@ -3532,16 +3701,13 @@ mod tests {
     #[test]
     fn a_row_that_does_not_claim_to_be_running_does_not_speak_for_the_engine() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![model(
-                "gemma@local",
-                LocalModelStatus::Downloading {
-                    received: 1_000,
-                    total: Some(1_000_000_000),
-                },
-            )],
-            vec![],
-        );
+        let snapshot = state(vec![model(
+            "gemma@local",
+            LocalModelStatus::Downloading {
+                received: 1_000,
+                total: Some(1_000_000_000),
+            },
+        )]);
 
         let out = unaccounted_engines(&running, &snapshot);
         assert_eq!(out.len(), 1);
@@ -3556,10 +3722,7 @@ mod tests {
     #[test]
     fn a_row_the_registry_has_since_started_an_engine_for_is_promoted() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![model("gemma@local", LocalModelStatus::Available)],
-            vec![],
-        );
+        let snapshot = state(vec![model("gemma@local", LocalModelStatus::Available)]);
 
         let row = &snapshot.models[0];
         assert_eq!(
@@ -3582,10 +3745,7 @@ mod tests {
     #[test]
     fn a_row_whose_engine_has_only_just_spawned_is_promoted_to_loading() {
         let running = vec![engine("gemma@local", 52341, false)];
-        let snapshot = state(
-            vec![model("gemma@local", LocalModelStatus::Available)],
-            vec![],
-        );
+        let snapshot = state(vec![model("gemma@local", LocalModelStatus::Available)]);
 
         assert_eq!(
             reconciled_status(&snapshot.models[0], &running),
@@ -3601,22 +3761,19 @@ mod tests {
     #[test]
     fn a_re_download_of_the_deleted_slug_does_not_talk_away_the_orphan_flag() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![synthetic(
-                "gemma@local",
-                LocalModelStatus::Downloading {
-                    received: 1_000,
-                    total: Some(1_000_000_000),
-                },
-                None,
-            )],
-            vec![],
-        );
+        let snapshot = state(vec![synthetic(
+            "gemma@local",
+            LocalModelStatus::Downloading {
+                received: 1_000,
+                total: Some(1_000_000_000),
+            },
+            None,
+        )]);
 
         let out = unaccounted_engines(&running, &snapshot);
         assert_eq!(out.len(), 1);
         assert!(out[0].orphaned);
-        assert!(out[0].line().contains("backing file missing"));
+        assert!(out[0].line().contains("model or file missing"));
     }
 
     /// The same, one step later: the re-download failed, leaving a row that
@@ -3624,48 +3781,20 @@ mod tests {
     #[test]
     fn a_failed_re_download_row_does_not_talk_away_the_orphan_flag() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![synthetic(
-                "gemma@local",
-                LocalModelStatus::Available,
-                Some("connection reset"),
-            )],
-            vec![],
-        );
+        let snapshot = state(vec![synthetic(
+            "gemma@local",
+            LocalModelStatus::Available,
+            Some("connection reset"),
+        )]);
 
         let out = unaccounted_engines(&running, &snapshot);
         assert_eq!(out.len(), 1);
         assert!(out[0].orphaned);
     }
 
-    /// The catalog marker answers "is this file here", so it reads the same
-    /// evidence: a failed download of a catalog entry leaves a row named
-    /// exactly like the entry, and calling that installed hides the retry.
-    #[test]
-    fn a_catalog_entry_is_installed_only_when_its_file_is() {
-        let real = model("gemma-4-E2B_q4_0-it@local", LocalModelStatus::Available);
-        assert!(catalog_installed(
-            std::slice::from_ref(&real),
-            "gemma-4-E2B_q4_0-it.gguf"
-        ));
-
-        let failed = synthetic(
-            "gemma-4-E2B_q4_0-it@local",
-            LocalModelStatus::Available,
-            Some("connection reset"),
-        );
-        assert!(!catalog_installed(
-            std::slice::from_ref(&failed),
-            "gemma-4-E2B_q4_0-it.gguf"
-        ));
-    }
-
     #[test]
     fn nothing_running_says_nothing() {
-        let snapshot = state(
-            vec![model("gemma@local", LocalModelStatus::Available)],
-            vec![],
-        );
+        let snapshot = state(vec![model("gemma@local", LocalModelStatus::Available)]);
         assert!(unaccounted_engines(&[], &snapshot).is_empty());
     }
 
@@ -3887,10 +4016,7 @@ mod tests {
                 enabled: true,
                 base_url: None,
                 has_api_key: false,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 transport: setting.clone(),
                 resolved_transport: resolved.clone(),
                 created_at: 0,
@@ -3938,10 +4064,7 @@ mod tests {
             enabled: true,
             base_url: Some("https://api.example".into()),
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::Default,
             resolved_transport: eidola_app_core::BackendTransport::Tor,
             created_at: 0,

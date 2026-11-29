@@ -58,8 +58,9 @@ use eidola_app_core::db::{self, LockHolder};
 use eidola_app_core::error::AppError;
 use eidola_app_core::ipc::{
     AccountCheckoutResult, AccountPricesResult, BackendModelsResult, Call, DefaultModelResult,
-    Done, ModelDownloadResult, ModelListResult, SpacesArchiveResult, SpacesListResult,
-    WalletLifecycleResult, WalletRecoverResult, WalletSpendingResult,
+    Done, ModelAddResult, ModelDownloadResult, ModelListResult, ModelScanResult,
+    SpacesArchiveResult, SpacesListResult, WalletLifecycleResult, WalletRecoverResult,
+    WalletSpendingResult,
 };
 use eidola_app_core::updates::UpdateCheckSnapshot;
 use eidola_app_core::{
@@ -788,10 +789,10 @@ impl Session {
         }
     }
 
-    /// The local-model scan and the engine registry, from one moment.
+    /// The added local models and the engine registry, from one moment.
     ///
     /// They travel together because they only answer the question between
-    /// them: the scan is what is on disk, the registry is what is running, and
+    /// them: the rows are what is added, the registry is what is running, and
     /// reconciling the two is the caller's whole job here.
     pub async fn models(&self) -> Result<ModelListResult, Failure> {
         match &self.mode {
@@ -856,6 +857,92 @@ impl Session {
                     .lock()
                     .await
                     .call(&Call::ModelSetPinned { id, pinned })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Every GGUF model the process holding the profile can see on this
+    /// machine (`AppCore::detect_local_models`).
+    pub async fn detect_local_models(
+        &self,
+    ) -> Result<Vec<eidola_app_core::DetectedLocalModel>, Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.detect_local_models().await?),
+            Mode::Client { client, .. } => {
+                let r: ModelScanResult = client.lock().await.call(&Call::ModelScan).await?;
+                Ok(r.models)
+            }
+        }
+    }
+
+    /// Add a detected model, or a single file; resolves once it is hashed.
+    pub async fn add_local_model(
+        &self,
+        spec: eidola_app_core::LocalModelSpec,
+    ) -> Result<String, Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.add_local_model(spec).await?),
+            Mode::Client { client, .. } => {
+                let r: ModelAddResult = client.lock().await.call(&Call::ModelAdd { spec }).await?;
+                Ok(r.id)
+            }
+        }
+    }
+
+    pub async fn forget_local_model(&self, id: String) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.forget_local_model(id).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client.lock().await.call(&Call::ModelForget { id }).await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn accept_local_model_change(&self, id: String) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.accept_local_model_change(id).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client.lock().await.call(&Call::ModelAccept { id }).await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn verify_local_model(&self, id: String) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.verify_local_model(id).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client.lock().await.call(&Call::ModelVerify { id }).await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn add_local_model_folder(&self, path: String) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.add_local_model_folder(path).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::ModelAddFolder { path })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn remove_local_model_folder(&self, path: String) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.remove_local_model_folder(path).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::ModelRemoveFolder { path })
                     .await?;
                 Ok(())
             }

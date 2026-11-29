@@ -1062,7 +1062,7 @@ fn submit_with_references_carries_the_quote_to_the_wire() {
 /// Point the space's `router_model` at a "loaded" local engine served by the
 /// mock, so the router call is a real HTTP round-trip on the zero-spend path.
 fn enable_router(core: &AppCore, mock: &chat_harness::MockServer, space: &str) {
-    core.test_register_loaded_local_model("local", chat_harness::ROUTER_SLUG, mock.port());
+    chat_harness::local_engine(core, chat_harness::ROUTER_SLUG, mock.port());
     core.runtime()
         .block_on(
             core.set_space_router_model(space.to_string(), Some(chat_harness::ROUTER_MODEL.into())),

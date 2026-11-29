@@ -1195,10 +1195,7 @@ fn an_external_backend_on_the_pool_keeps_one_group_and_needs_https() {
             display_name: String::new(),
             base_url: Some(t.mock.base_url.clone()),
             api_key: Some("sk-test".into()),
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("an external backend");
         match t.block_on(
@@ -1320,10 +1317,7 @@ fn a_kept_external_dialer_refreshes_a_stale_list() {
             display_name: String::new(),
             base_url: Some(format!("https://ext.example:{}", front.local_addr.port())),
             api_key: Some("sk-test".into()),
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("an external backend");
         t.block_on(
@@ -1451,10 +1445,7 @@ fn add_external(core: &AppCore, id: &str, base_url: &str, transport: TransportSe
             display_name: String::new(),
             base_url: Some(base_url.into()),
             api_key: Some("sk-test".into()),
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("an external backend");
     core.runtime()

@@ -64,10 +64,7 @@ fn add_backend_at(core: &AppCore, base_url: &str) {
             display_name: String::new(),
             base_url: Some(base_url.to_string()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("add backend");
 }
@@ -402,7 +399,7 @@ fn a_router_that_selects_nobody_cannot_empty_a_brief() {
         // does not fire on its own.
         let out = spawn(&core, &parent, &owner, vec![a, b]);
         let room = out.space.id.clone();
-        core.test_register_loaded_local_model("local", ROUTER_SLUG, mock.port());
+        chat_harness::local_engine(&core, ROUTER_SLUG, mock.port());
         core.runtime()
             .block_on(core.set_space_router_model(room.clone(), Some(ROUTER_MODEL.into())))
             .expect("the room routes, exactly as one inheriting a routed parent does");
@@ -3107,10 +3104,7 @@ fn regenerating_a_report_under_a_new_author_still_settles() {
                 display_name: String::new(),
                 base_url: Some(mock.base_url.clone()),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             }))
             .expect("add the second backend");
         let parent = parent_with_a_post(&core);
@@ -3163,10 +3157,7 @@ fn failing_backend(core: &AppCore) -> MockServer {
             display_name: String::new(),
             base_url: Some(broken.base_url.clone()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("add the failing backend");
     broken
@@ -3331,10 +3322,7 @@ fn a_regenerated_answer_is_still_the_owners_reply() {
                 display_name: String::new(),
                 base_url: Some(mock.base_url.clone()),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             }))
             .expect("add the second backend");
         let parent = parent_with_a_post(&core);
@@ -3465,10 +3453,7 @@ fn a_branch_whose_responders_all_decline_is_still_reported() {
                 display_name: String::new(),
                 base_url: Some(declining.base_url.clone()),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             }))
             .expect("add the declining backend");
         set_model(&core, &decliner, EXT2_MODEL);
@@ -4122,7 +4107,7 @@ fn empty_router_hops_still_spend_the_delegation_budget() {
             // brief that selects nobody no longer silences the room — the
             // brief floor gives the owner that turn — but it would still be a
             // different first hop than the one measured here.)
-            core.test_register_loaded_local_model("local", ROUTER_SLUG, mock.port());
+            chat_harness::local_engine(&core, ROUTER_SLUG, mock.port());
             core.runtime()
                 .block_on(core.set_space_router_model(room.clone(), Some(ROUTER_MODEL.into())))
                 .expect("set the room's router");
@@ -4190,7 +4175,7 @@ fn empty_router_hops_share_the_budget_with_persisted_turns() {
             ask(&core, &room, &helper, &brief);
         }
 
-        core.test_register_loaded_local_model("local", ROUTER_SLUG, mock.port());
+        chat_harness::local_engine(&core, ROUTER_SLUG, mock.port());
         core.runtime()
             .block_on(core.set_space_router_model(room.clone(), Some(ROUTER_MODEL.into())))
             .expect("set the room's router");

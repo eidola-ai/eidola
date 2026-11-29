@@ -4611,10 +4611,7 @@ fn a_backends_transport_refusal_stands_under_its_row_and_a_sibling_lands(cx: &mu
             display_name: String::new(),
             base_url: Some("http://127.0.0.1:9/v1".into()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .unwrap();
     stores.backends.update(cx, |s, cx| s.refresh(cx));

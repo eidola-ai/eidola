@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 27;
+const LATEST_VERSION: i64 = 28;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -49,13 +49,17 @@ const DEFAULT_TEMPLATE_AGENT_ID: &str = "00000000-0000-7000-8000-000000000011";
 const DEFAULT_AGENT_SYSTEM_PROMPT: &str =
     "You are a helpful assistant. Answer clearly and concisely.";
 
-/// A readable default label derived from a model reference: a curated local
-/// model's display name (`Gemma 4 E4B`), else the model title-cased by
-/// hyphen tokens (`my-model@ext` → `My Model`). Only a *default* — the user
-/// edits it — so it never needs to be canonical.
+/// A readable default label derived from a model reference: an Eidola
+/// model's name in the compiled catalog (`Qwen3.5-2B`), else the model
+/// title-cased by hyphen tokens (`my-model@ext` → `My Model`). Only a
+/// *default* — the user edits it — so it never needs to be canonical.
 pub fn default_agent_label(model_ref: &str) -> String {
-    if let Some(entry) = crate::local_models::catalog_entry_for_model_ref(model_ref) {
-        return entry.display_name.to_string();
+    let mref = crate::backends::parse_model_ref(model_ref);
+    if mref.backend_id == crate::backends::EIDOLA_BACKEND_ID
+        && let Some((row, _)) =
+            crate::model_catalog::resolve(crate::model_catalog::CATALOG, &mref.model)
+    {
+        return row.name.to_string();
     }
     // Drop any `@backend` suffix, then title-case hyphen/underscore tokens.
     let model = model_ref
@@ -1357,13 +1361,7 @@ pub struct BackendRow {
     pub enabled: bool,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
-    pub models_dir: Option<String>,
     pub model_overrides: Option<String>,
-    /// `llamacpp` only: explicit `llama-server` path; `None` = discover it.
-    pub engine_path: Option<String>,
-    /// `llamacpp` only: may a request auto-start an engine? The `local`
-    /// backend always auto-starts regardless.
-    pub auto_start: bool,
     /// `eidola` only: JSON array of enclave-measurement overrides; `None`
     /// = the single build measurement pinned in the trust root.
     pub trusted_measurements: Option<String>,
@@ -1388,23 +1386,20 @@ fn backend_row_from(row: &turso::Row) -> Result<BackendRow, AppError> {
         enabled: row.get::<i64>(3).map_err(AppError::db)? != 0,
         base_url: row.get::<Option<String>>(4).map_err(AppError::db)?,
         api_key: row.get::<Option<String>>(5).map_err(AppError::db)?,
-        models_dir: row.get::<Option<String>>(6).map_err(AppError::db)?,
-        model_overrides: row.get::<Option<String>>(7).map_err(AppError::db)?,
-        engine_path: row.get::<Option<String>>(8).map_err(AppError::db)?,
-        auto_start: row.get::<i64>(9).map_err(AppError::db)? != 0,
-        trusted_measurements: row.get::<Option<String>>(10).map_err(AppError::db)?,
-        hardware_root_ca: row.get::<Option<String>>(11).map_err(AppError::db)?,
-        hardware_intermediate_ca: row.get::<Option<String>>(12).map_err(AppError::db)?,
-        created_at: row.get::<i64>(13).map_err(AppError::db)?,
-        updated_at: row.get::<i64>(14).map_err(AppError::db)?,
-        removed_at: row.get::<Option<i64>>(15).map_err(AppError::db)?,
-        transport: row.get::<String>(16).map_err(AppError::db)?,
+        model_overrides: row.get::<Option<String>>(6).map_err(AppError::db)?,
+        trusted_measurements: row.get::<Option<String>>(7).map_err(AppError::db)?,
+        hardware_root_ca: row.get::<Option<String>>(8).map_err(AppError::db)?,
+        hardware_intermediate_ca: row.get::<Option<String>>(9).map_err(AppError::db)?,
+        created_at: row.get::<i64>(10).map_err(AppError::db)?,
+        updated_at: row.get::<i64>(11).map_err(AppError::db)?,
+        removed_at: row.get::<Option<i64>>(12).map_err(AppError::db)?,
+        transport: row.get::<String>(13).map_err(AppError::db)?,
     })
 }
 
 const BACKEND_COLUMNS: &str = "id, kind, display_name, enabled, base_url, api_key, \
-     models_dir, model_overrides, engine_path, auto_start, trusted_measurements, \
-     hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, removed_at, transport";
+     model_overrides, trusted_measurements, hardware_root_ca, hardware_intermediate_ca, \
+     created_at, updated_at, removed_at, transport";
 
 /// List backends, soft-removed rows excluded. Singletons first (eidola,
 /// then local), then externals in creation order — the stable presentation
@@ -1459,10 +1454,9 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
         }
         conn.execute(
             "UPDATE backend SET kind = ?2, display_name = ?3, enabled = ?4, base_url = ?5, \
-             api_key = ?6, models_dir = ?7, model_overrides = ?8, engine_path = ?9, \
-             auto_start = ?10, trusted_measurements = ?11, hardware_root_ca = ?12, \
-             hardware_intermediate_ca = ?13, updated_at = ?14, transport = ?15, \
-             removed_at = NULL WHERE id = ?1",
+             api_key = ?6, model_overrides = ?7, trusted_measurements = ?8, \
+             hardware_root_ca = ?9, hardware_intermediate_ca = ?10, updated_at = ?11, \
+             transport = ?12, removed_at = NULL WHERE id = ?1",
             (
                 Value::Text(row.id.clone()),
                 Value::Text(row.kind.clone()),
@@ -1470,10 +1464,7 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
                 Value::Integer(row.enabled as i64),
                 opt_text(&row.base_url),
                 opt_text(&row.api_key),
-                opt_text(&row.models_dir),
                 opt_text(&row.model_overrides),
-                opt_text(&row.engine_path),
-                Value::Integer(row.auto_start as i64),
                 opt_text(&row.trusted_measurements),
                 opt_text(&row.hardware_root_ca),
                 opt_text(&row.hardware_intermediate_ca),
@@ -1487,9 +1478,9 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
     }
     conn.execute(
         "INSERT INTO backend (id, kind, display_name, enabled, base_url, api_key, \
-         models_dir, model_overrides, engine_path, auto_start, trusted_measurements, \
-         hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, transport) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         model_overrides, trusted_measurements, hardware_root_ca, hardware_intermediate_ca, \
+         created_at, updated_at, transport) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         (
             Value::Text(row.id.clone()),
             Value::Text(row.kind.clone()),
@@ -1497,10 +1488,7 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
             Value::Integer(row.enabled as i64),
             opt_text(&row.base_url),
             opt_text(&row.api_key),
-            opt_text(&row.models_dir),
             opt_text(&row.model_overrides),
-            opt_text(&row.engine_path),
-            Value::Integer(row.auto_start as i64),
             opt_text(&row.trusted_measurements),
             opt_text(&row.hardware_root_ca),
             opt_text(&row.hardware_intermediate_ca),
@@ -1546,10 +1534,7 @@ pub async fn update_backend_config(
     display_name: Option<&str>,
     base_url: Option<Option<&str>>,
     api_key: Option<Option<&str>>,
-    models_dir: Option<Option<&str>>,
     model_overrides: Option<Option<&str>>,
-    engine_path: Option<Option<&str>>,
-    auto_start: Option<bool>,
     trusted_measurements: Option<Option<&str>>,
     hardware_root_ca: Option<Option<&str>>,
     hardware_intermediate_ca: Option<Option<&str>>,
@@ -1593,17 +1578,6 @@ pub async fn update_backend_config(
             &mut sets,
         );
     }
-    if let Some(dir) = models_dir {
-        bind(
-            "models_dir",
-            match dir {
-                Some(d) => Value::Text(d.to_string()),
-                None => Value::Null,
-            },
-            &mut params,
-            &mut sets,
-        );
-    }
     if let Some(overrides) = model_overrides {
         bind(
             "model_overrides",
@@ -1611,25 +1585,6 @@ pub async fn update_backend_config(
                 Some(o) => Value::Text(o.to_string()),
                 None => Value::Null,
             },
-            &mut params,
-            &mut sets,
-        );
-    }
-    if let Some(path) = engine_path {
-        bind(
-            "engine_path",
-            match path {
-                Some(p) => Value::Text(p.to_string()),
-                None => Value::Null,
-            },
-            &mut params,
-            &mut sets,
-        );
-    }
-    if let Some(auto) = auto_start {
-        bind(
-            "auto_start",
-            Value::Integer(auto as i64),
             &mut params,
             &mut sets,
         );
@@ -10763,10 +10718,7 @@ mod tests {
                 enabled: true,
                 base_url: Some("https://first.example".into()),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 trusted_measurements: None,
                 hardware_root_ca: None,
                 hardware_intermediate_ca: None,

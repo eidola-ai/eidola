@@ -3415,10 +3415,7 @@ fn external_backend(core: &AppCore, base_url: &str) {
             display_name: String::new(),
             base_url: Some(base_url.to_string()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("add backend");
 }
@@ -10510,7 +10507,7 @@ fn a_blocking_answer_past_the_read_ceiling_is_refused_rather_than_parsed() {
             chat: ChatBehavior::OkBlockingPaddedPastCeiling,
             ..MockConfig::default()
         });
-        core.test_register_loaded_local_model("local", "engine", mock.port());
+        chat_harness::local_engine(&core, "engine", mock.port());
         let mut rx = core.subscribe_changes();
         let err = core
             .runtime()
@@ -10797,7 +10794,7 @@ fn an_engine_turns_destination_is_recorded() {
             chat: ChatBehavior::OkEitherTransport,
             ..MockConfig::default()
         });
-        core.test_register_loaded_local_model("local", "engine", mock.port());
+        chat_harness::local_engine(&core, "engine", mock.port());
         let (tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
         core.runtime()
             .block_on(async {
@@ -10817,6 +10814,50 @@ fn an_engine_turns_destination_is_recorded() {
         );
         assert_eq!(detail.transport.as_deref(), Some("clearnet"));
         assert_eq!(detail.attestation_hash, None);
+    });
+}
+
+/// **A local answer records the weights that answered**: the model's accepted
+/// SHA-256, on its `inference` action, in every build — the engine-less one
+/// reads the same row the desktop's change gate does. And a model this
+/// profile has not added is refused before anything is sent.
+#[test]
+fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        let (_, sha256) = core
+            .runtime()
+            .block_on(core.test_add_local_model("engine"))
+            .expect("add the model");
+        core.test_register_loaded_local_model("local", "engine", mock.port());
+        let result = core
+            .runtime()
+            .block_on(core.chat("hi".into(), "engine@local".into(), None))
+            .expect("the turn completes");
+        let recorded: Vec<Option<String>> = core
+            .runtime()
+            .block_on(core.test_space_actions(result.space_id))
+            .expect("actions")
+            .into_iter()
+            .filter(|a| a.action_type == "inference")
+            .map(|a| a.model_sha256)
+            .collect();
+        assert_eq!(recorded, [Some(sha256)]);
+
+        core.test_register_loaded_local_model("local", "unadded", mock.port());
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), "unadded@local".into(), None))
+            .expect_err("not added");
+        assert!(
+            matches!(err, AppError::LocalModelNotDownloaded { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            mock.chat_hits(),
+            1,
+            "nothing was sent for the unadded model"
+        );
     });
 }
 

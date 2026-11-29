@@ -4,7 +4,7 @@
 //! A chore is a call the harness makes on its own behalf: routing a
 //! notification set ([`crate::router`]), summarizing a branch
 //! ([`crate::summaries`]). It routes through the ordinary backend registry, so
-//! an engine-backed reference (`local` / `llamacpp`) takes the zero-spend path
+//! a `local` reference takes the zero-spend path
 //! — no charge, no credential, no account — which is what makes a local chore
 //! runner genuinely free, while an `eidola` reference spends and settles a
 //! credential exactly like a turn's round would.
@@ -170,33 +170,25 @@ impl Inner {
     async fn open_utility_route(&self, target: &UtilityTarget) -> Result<UtilityRoute, AppError> {
         let backend = &target.backend;
         match target.kind {
-            backends::BackendKind::Local | backends::BackendKind::LlamaCpp => {
-                let (engine_url, _ctx, lease) = match self
-                    .local
-                    .lease_engine(&backend.id, &target.model)
-                {
-                    Some(leased) => leased,
-                    None => {
-                        if target.kind == backends::BackendKind::LlamaCpp && !backend.auto_start {
-                            return Err(AppError::NotConfigured {
-                                message: format!(
-                                    "{} model `{}` is not loaded and backend `{}` has auto-start \
-                                     disabled",
-                                    target.chore, target.canonical, backend.id
-                                ),
-                            });
+            backends::BackendKind::Local => {
+                // The change gate, as a turn passes it: an unadded, missing or
+                // changed model refuses before anything is sent.
+                self.local_model_for_turn(&target.model).await?;
+                let (engine_url, _ctx, lease) =
+                    match self.local.lease_engine(&backend.id, &target.model) {
+                        Some(leased) => leased,
+                        None => {
+                            self.load_local_model(&target.canonical).await?;
+                            self.local
+                                .lease_engine(&backend.id, &target.model)
+                                .ok_or_else(|| AppError::LocalModel {
+                                    message: format!(
+                                        "{} model `{}` was unloaded while starting",
+                                        target.chore, target.canonical
+                                    ),
+                                })?
                         }
-                        self.load_local_model(&target.canonical).await?;
-                        self.local
-                            .lease_engine(&backend.id, &target.model)
-                            .ok_or_else(|| AppError::LocalModel {
-                                message: format!(
-                                    "{} model `{}` was unloaded while starting",
-                                    target.chore, target.canonical
-                                ),
-                            })?
-                    }
-                };
+                    };
                 Ok(UtilityRoute {
                     client: self.completion_client()?,
                     base_url: engine_url,

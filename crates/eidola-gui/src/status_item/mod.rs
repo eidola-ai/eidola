@@ -210,22 +210,19 @@ struct EngineLine {
     orphaned: bool,
 }
 
-/// The engine section: one line per engine that is up or coming up, across
-/// the managed store *and* every configured `llamacpp` backend (an engine is
-/// an engine — the menu is not a backend registry).
+/// The engine section: one line per engine that is up or coming up.
 ///
 /// **When the registry answers, it is the running set — in both directions;
 /// the listing only decorates.** `running` is
 /// [`eidola_app_core::AppCore::running_engines`] — synchronous, infallible,
 /// the in-process truth. `installed` is the `LocalModelsStore` snapshot, which
-/// app-core reconstructs by *scanning* the model directories, and which
-/// survives a failed rescan as a preserved `prior`. Both failure modes follow
+/// app-core builds from the added models' rows and a `stat` of each file, and
+/// which survives a failed re-read as a preserved `prior`. Both failure modes follow
 /// from that, and they are mirror images:
 ///
-/// - **The listing misses a live engine.** Its `.gguf` was renamed or deleted
-///   mid-session, or its backend row was removed, or its directory went
-///   unreadable — so the scan cannot see it while the subprocess holds
-///   gigabytes, and the menu said "No models running" over it. Every registry
+/// - **The listing misses a live engine.** Its model was forgotten or its file
+///   deleted mid-session — so the listing has no present file for it while
+///   the subprocess holds gigabytes, and the menu said "No models running" over it. Every registry
 ///   entry now produces a line; one the listing has lost is named from the
 ///   engine's own slug and says `(file missing)`, because "why is this model
 ///   not in Settings while my memory is gone?" is the question that moment
@@ -348,19 +345,15 @@ fn reconcile(
     out
 }
 
-/// Every model in the listing, managed store and llamacpp backends alike — an
-/// engine is an engine, and the menu is not a backend registry.
+/// Every model in the listing.
 fn listed_models(state: &LocalModelsState) -> impl Iterator<Item = &LocalModelInfo> {
-    state
-        .models
-        .iter()
-        .chain(state.external.iter().flat_map(|b| b.models.iter()))
+    state.models.iter()
 }
 
 /// The **naming** join: any row that carries this id may lend its display
-/// name, `on_disk` or not. A row the scan never found still knows what the
-/// model is called (a re-download row carries the catalog's own name), and a
-/// name is not a claim about a file — `reconcile` asks that question of
+/// name, `on_disk` or not. A row with no file behind it still knows what the
+/// model is called (a re-download row carries its name), and a name is not a
+/// claim about a file — `reconcile` asks that question of
 /// `LocalModelInfo::on_disk` separately, so "Gemma 4 12B — running (file
 /// missing)" says both true things at once.
 fn find_listed<'a>(state: &'a LocalModelsState, id: &str) -> Option<&'a LocalModelInfo> {
@@ -431,22 +424,15 @@ pub fn quit_or_retire(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eidola_app_core::LocalModelInfo;
     use eidola_app_core::error::AppError;
-    use eidola_app_core::{ExternalEngineBackend, LocalModelInfo};
 
     fn model(name: &str, status: LocalModelStatus) -> LocalModelInfo {
         model_in("local", name, status)
     }
 
-    /// The external backend's scan. **The id carries the backend**, exactly
-    /// as `engine_model_id` builds it — the join key against the registry, so
-    /// a fixture that got it wrong would fake a duplicate engine.
-    fn external_model(name: &str, status: LocalModelStatus) -> LocalModelInfo {
-        model_in("mine", name, status)
-    }
-
     /// **The display name is deliberately not the slug** — it is what the
-    /// sidecar beside the `.gguf` carries, and the whole question in these
+    /// model's row carries, and the whole question in these
     /// tests is which source named a row. A fixture where the two matched
     /// could not tell a decorated line from a bare registry one.
     fn model_in(backend: &str, name: &str, status: LocalModelStatus) -> LocalModelInfo {
@@ -462,22 +448,19 @@ mod tests {
             status,
             last_error: None,
             on_disk: true,
+            spec: None,
+            origin: eidola_app_core::LocalModelOrigin::Managed,
+            path: Some(format!("/models/{name}.gguf")),
+            sha256: Some("a".repeat(64)),
+            integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
         }
     }
 
-    fn state(models: Vec<LocalModelInfo>, external: Vec<LocalModelInfo>) -> LocalModelsState {
+    fn state(models: Vec<LocalModelInfo>) -> LocalModelsState {
         LocalModelsState {
             engine_path: Some("/bin/llama-server".into()),
             models,
-            external: vec![ExternalEngineBackend {
-                backend_id: "mine".into(),
-                display_name: "Mine".into(),
-                enabled: true,
-                models_dir: "/models".into(),
-                engine_path: None,
-                auto_start: false,
-                models: external,
-            }],
+            folders: Vec::new(),
         }
     }
 
@@ -531,27 +514,25 @@ mod tests {
 
     #[test]
     fn engine_lines_name_running_and_warming_engines_across_backends() {
-        let s = state(
-            vec![
-                model("gemma", loaded(8081)),
-                model("idle", LocalModelStatus::Available),
-                model("coming", LocalModelStatus::Loading),
-                model(
-                    "fetching",
-                    LocalModelStatus::Downloading {
-                        received: 1,
-                        total: None,
-                    },
-                ),
-            ],
-            vec![external_model("mistral", loaded(8082))],
-        );
+        let s = state(vec![
+            model("gemma", loaded(8081)),
+            model("idle", LocalModelStatus::Available),
+            model("coming", LocalModelStatus::Loading),
+            model(
+                "fetching",
+                LocalModelStatus::Downloading {
+                    received: 1,
+                    total: None,
+                },
+            ),
+            model("mistral", loaded(8082)),
+        ]);
         // The listing and the registry agree, which is the ordinary case:
         // every engine is named by its display name, once.
         let running = [
             engine("gemma", "local", true),
             engine("coming", "local", false),
-            engine("mistral", "mine", true),
+            engine("mistral", "local", true),
         ];
         // Named by the listing (capitalised), ordered by that name.
         assert_eq!(
@@ -566,12 +547,11 @@ mod tests {
 
     #[test]
     fn an_engine_whose_file_vanished_still_shows_as_running() {
-        // The defect this shape exists for: `local_models_state` is a
-        // *directory scan*, so an engine whose backing `.gguf` was renamed or
-        // deleted mid-session drops out of the listing while its subprocess
-        // keeps eating memory. Reading only the listing said "No models
+        // The defect this shape exists for: `local_models_state` reads the
+        // rows, so an engine whose model went away mid-session drops out of
+        // the listing while its subprocess keeps eating memory. Reading only the listing said "No models
         // running" over it.
-        let listing = Loadable::loaded(state(vec![], vec![]));
+        let listing = Loadable::loaded(state(vec![]));
         let running = [engine("ghost", "local", true)];
         assert_eq!(
             engine_lines(Some(&running), &listing),
@@ -596,7 +576,7 @@ mod tests {
             },
         );
         fetching.on_disk = false;
-        let listing = Loadable::loaded(state(vec![fetching], vec![]));
+        let listing = Loadable::loaded(state(vec![fetching]));
         let running = [engine("ghost", "local", true)];
         assert_eq!(
             engine_lines(Some(&running), &listing),
@@ -609,7 +589,7 @@ mod tests {
         let mut failed = model("ghost", LocalModelStatus::Available);
         failed.on_disk = false;
         failed.last_error = Some("connection reset".into());
-        let listing = Loadable::loaded(state(vec![failed], vec![]));
+        let listing = Loadable::loaded(state(vec![failed]));
         assert_eq!(
             engine_lines(Some(&running), &listing),
             vec!["Ghost — running (file missing)"]
@@ -624,7 +604,7 @@ mod tests {
         // the old snapshot standing so the UI is never blanked — and that
         // preserved row says `Loaded` indefinitely. The registry already knows
         // it is gone, so the row is vetoed rather than printed.
-        let stale = state(vec![model("ghost", loaded(8081))], vec![]);
+        let stale = state(vec![model("ghost", loaded(8081))]);
         let listing = Loadable::Failed {
             error: AppError::Internal {
                 message: "rescan failed".into(),
@@ -655,10 +635,7 @@ mod tests {
         // window between the reservation and the scan that would notice it).
         let running = [engine("warming", "local", false)];
 
-        let agreeing = Loadable::loaded(state(
-            vec![model("warming", LocalModelStatus::Loading)],
-            vec![],
-        ));
+        let agreeing = Loadable::loaded(state(vec![model("warming", LocalModelStatus::Loading)]));
         assert_eq!(
             engine_lines(Some(&running), &agreeing),
             vec!["Warming — loading…"],
@@ -667,7 +644,7 @@ mod tests {
 
         // The registry alone still shows it, and does not call it lost — the
         // listing here simply has nothing to say about that id yet.
-        let behind = Loadable::loaded(state(vec![], vec![]));
+        let behind = Loadable::loaded(state(vec![]));
         assert_eq!(
             engine_lines(Some(&running), &behind),
             vec!["warming — loading… (file missing)"]
@@ -679,14 +656,11 @@ mod tests {
         // `running_engines` is ordered by id, but the reader sees names —
         // sorted the way app-core sorts the listing, so the menu and Settings
         // agree on order.
-        let listing = Loadable::loaded(state(
-            vec![
-                model("aardvark", loaded(1)),
-                model("zebra", loaded(2)),
-                model("moose", loaded(3)),
-            ],
-            vec![],
-        ));
+        let listing = Loadable::loaded(state(vec![
+            model("aardvark", loaded(1)),
+            model("zebra", loaded(2)),
+            model("moose", loaded(3)),
+        ]));
         let running = [
             engine("zebra", "local", true),
             engine("aardvark", "local", true),
@@ -763,10 +737,7 @@ mod tests {
         assert_eq!(
             engine_lines(
                 None,
-                &Loadable::loaded(state(
-                    vec![model("idle", LocalModelStatus::Available)],
-                    vec![]
-                ))
+                &Loadable::loaded(state(vec![model("idle", LocalModelStatus::Available)]))
             ),
             vec!["No models running"]
         );

@@ -1,11 +1,11 @@
 //! Local models in a build without the `desktop` feature: there are no
-//! engines. Nothing is ever registered (outside `test-support`), so a lease finds nothing, a load is
-//! refused with [`AppError::LocalModel`] before anything is touched, the
-//! snapshot is empty, and retiring a backend has nothing to stop.
+//! engines and no files to read. Nothing is ever registered (outside
+//! `test-support`), so a lease finds nothing, a load is refused with
+//! [`AppError::LocalModel`] before anything is touched, the snapshot is
+//! empty, and retiring a backend has nothing to stop. A turn still reads the
+//! model's row, as the desktop's gate does, short of the file.
 
-use std::path::Path;
-
-use super::{LocalModelInfo, LocalModelsState, Retirement};
+use super::{LocalModelsState, Retirement, engine_model_id, rows};
 use crate::Inner;
 use crate::error::AppError;
 
@@ -64,16 +64,29 @@ impl Inner {
         Ok(LocalModelsState {
             engine_path: None,
             models: Vec::new(),
-            external: Vec::new(),
+            folders: Vec::new(),
         })
     }
 
-    pub(crate) async fn scan_engine_dir(
-        &self,
-        _backend_id: &str,
-        _dir: &Path,
-    ) -> Vec<LocalModelInfo> {
-        Vec::new()
+    /// The weights hash a local turn answers from: the row's accepted
+    /// SHA-256, refused as the desktop's gate refuses an unadded or changed
+    /// model. There is no file here to stat.
+    pub(crate) async fn local_model_for_turn(&self, slug: &str) -> Result<String, AppError> {
+        let model = engine_model_id(crate::backends::LOCAL_BACKEND_ID, slug);
+        let conn = self.db_conn().await?;
+        let row = rows::get_local_model(&conn, slug).await?.ok_or_else(|| {
+            AppError::LocalModelNotDownloaded {
+                model: model.clone(),
+            }
+        })?;
+        if let Some(seen) = row.seen {
+            return Err(AppError::LocalModelChanged {
+                model,
+                accepted_sha256: row.accepted.sha256,
+                found_sha256: seen.sha256,
+            });
+        }
+        Ok(row.accepted.sha256)
     }
 
     pub(crate) fn retire_backend_engines(&self, _backend_id: &str) -> Retirement {

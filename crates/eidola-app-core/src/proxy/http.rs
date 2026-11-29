@@ -641,7 +641,10 @@ pub(crate) fn app_error_response(error: &AppError) -> Response<ProxyBody> {
             None,
             Disclosure::Fixed("This proxy could not verify its upstream."),
         ),
-        AppError::LocalModel { .. } | AppError::LocalModelNotDownloaded { .. } => (
+        AppError::LocalModel { .. }
+        | AppError::LocalModelNotDownloaded { .. }
+        | AppError::LocalModelMissing { .. }
+        | AppError::LocalModelChanged { .. } => (
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
             None,

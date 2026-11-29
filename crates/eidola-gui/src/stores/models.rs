@@ -3,9 +3,9 @@
 //! and on `Change::Backends` (the set of destinations changed).
 //!
 //! One [`BackendCatalog`] per enabled *fetch-based* backend (kinds `eidola`
-//! and `openai` — the ones whose model lists come over HTTP). Engine-backed
-//! kinds (`local`, `llamacpp`) don't fetch a catalog; their selectable
-//! models are the loaded engines, which live in `LocalModelsStore`.
+//! and `openai` — the ones whose model lists come over HTTP). The `local`
+//! backend doesn't fetch a catalog; its selectable models are the added
+//! ones, which live in `LocalModelsStore`.
 //!
 //! Each catalog is its own `Loadable` with its own fetch slot, so one
 //! backend's dead server never blanks another's list — the request panel
@@ -45,10 +45,7 @@ pub fn eidola_backend_stub() -> BackendInfo {
         enabled: true,
         base_url: None,
         has_api_key: false,
-        models_dir: None,
         model_overrides: None,
-        engine_path: None,
-        auto_start: true,
         transport: eidola_app_core::TransportSetting::Default,
         resolved_transport: eidola_app_core::BackendTransport::Direct,
         created_at: 0,

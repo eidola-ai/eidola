@@ -287,8 +287,8 @@ pub enum Call {
     /// `AppCore::local_models_state`, beside `AppCore::running_engines`.
     ///
     /// The two travel together because they answer one question between them
-    /// and disagree apart: the state is a directory *scan*, while the registry
-    /// is what is actually running. Reading them over two round trips would
+    /// and disagree apart: the state is the added models' rows, while the
+    /// registry is what is actually running. Reading them over two round trips would
     /// let an engine start or die between the halves, and the caller's whole
     /// job with this pair is to reconcile them.
     ModelList,
@@ -304,6 +304,25 @@ pub enum Call {
     ModelUnload { id: String },
     /// `AppCore::set_local_model_pinned`.
     ModelSetPinned { id: String, pinned: bool },
+    /// `AppCore::detect_local_models` — every GGUF model the answering
+    /// process can see on this machine, with the added model each already is.
+    ModelScan,
+    /// `AppCore::add_local_model`. Answers once the file is hashed and its
+    /// row written; the hash belongs to the answering process and finishes
+    /// even if the connection does not.
+    ModelAdd {
+        spec: crate::local_models::LocalModelSpec,
+    },
+    /// `AppCore::forget_local_model`.
+    ModelForget { id: String },
+    /// `AppCore::accept_local_model_change`.
+    ModelAccept { id: String },
+    /// `AppCore::verify_local_model`.
+    ModelVerify { id: String },
+    /// `AppCore::add_local_model_folder`.
+    ModelAddFolder { path: String },
+    /// `AppCore::remove_local_model_folder`.
+    ModelRemoveFolder { path: String },
     /// `AppCore::update_check`.
     UpdateCheck,
     /// `AppCore::default_model` — which model a turn that names none will use.
@@ -381,6 +400,13 @@ pub const VERBS: &[&str] = &[
     "model.load",
     "model.unload",
     "model.set_pinned",
+    "model.scan",
+    "model.add",
+    "model.forget",
+    "model.accept",
+    "model.verify",
+    "model.add_folder",
+    "model.remove_folder",
     "update.check",
     "chat.default_model",
     "chat.stream",
@@ -490,21 +516,29 @@ pub struct BackendIdParams {
     pub id: String,
 }
 
-/// Parameters of `model.download`.
-///
-/// A URL, never a catalog id: resolving an id is a lookup in a table compiled
-/// into both builds, and doing it on the caller's side keeps what was asked
-/// for and what will be fetched the same sentence.
+/// Parameters of `model.download`: a URL, which is what will be fetched.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelDownloadParams {
     pub url: String,
 }
 
 /// Parameters of the verbs that name one model (`model.delete`, `model.load`,
-/// `model.unload`).
+/// `model.unload`, `model.forget`, `model.accept`, `model.verify`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelIdParams {
     pub id: String,
+}
+
+/// Parameters of `model.add`: what detection found, or a single file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelAddParams {
+    pub spec: crate::local_models::LocalModelSpec,
+}
+
+/// Parameters of `model.add_folder` and `model.remove_folder`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelFolderParams {
+    pub path: String,
 }
 
 /// Parameters of `model.set_pinned`.
@@ -542,6 +576,13 @@ impl Call {
             Call::ModelLoad { .. } => "model.load",
             Call::ModelUnload { .. } => "model.unload",
             Call::ModelSetPinned { .. } => "model.set_pinned",
+            Call::ModelScan => "model.scan",
+            Call::ModelAdd { .. } => "model.add",
+            Call::ModelForget { .. } => "model.forget",
+            Call::ModelAccept { .. } => "model.accept",
+            Call::ModelVerify { .. } => "model.verify",
+            Call::ModelAddFolder { .. } => "model.add_folder",
+            Call::ModelRemoveFolder { .. } => "model.remove_folder",
             Call::UpdateCheck => "update.check",
             Call::ChatDefaultModel => "chat.default_model",
             Call::ChatStream { .. } => "chat.stream",
@@ -568,6 +609,7 @@ impl Call {
             | Call::WalletRecover
             | Call::BackendList
             | Call::ModelList
+            | Call::ModelScan
             | Call::UpdateCheck
             | Call::TorStatus
             | Call::SocksPool
@@ -600,8 +642,15 @@ impl Call {
             Call::BackendModels { id }
             | Call::ModelDelete { id }
             | Call::ModelLoad { id }
-            | Call::ModelUnload { id } => serde_json::json!({ "id": id }),
+            | Call::ModelUnload { id }
+            | Call::ModelForget { id }
+            | Call::ModelAccept { id }
+            | Call::ModelVerify { id } => serde_json::json!({ "id": id }),
             Call::ModelDownload { url } => serde_json::json!({ "url": url }),
+            Call::ModelAdd { spec } => serde_json::json!({ "spec": spec }),
+            Call::ModelAddFolder { path } | Call::ModelRemoveFolder { path } => {
+                serde_json::json!({ "path": path })
+            }
             Call::ModelSetPinned { id, pinned } => {
                 serde_json::json!({ "id": id, "pinned": pinned })
             }
@@ -819,6 +868,34 @@ impl Call {
                     pinned: p.pinned,
                 })
             }
+            "model.scan" => {
+                none(verb, params)?;
+                Ok(Call::ModelScan)
+            }
+            "model.add" => {
+                let p: ModelAddParams = of(verb, params)?;
+                Ok(Call::ModelAdd { spec: p.spec })
+            }
+            "model.forget" => {
+                let p: ModelIdParams = of(verb, params)?;
+                Ok(Call::ModelForget { id: p.id })
+            }
+            "model.accept" => {
+                let p: ModelIdParams = of(verb, params)?;
+                Ok(Call::ModelAccept { id: p.id })
+            }
+            "model.verify" => {
+                let p: ModelIdParams = of(verb, params)?;
+                Ok(Call::ModelVerify { id: p.id })
+            }
+            "model.add_folder" => {
+                let p: ModelFolderParams = of(verb, params)?;
+                Ok(Call::ModelAddFolder { path: p.path })
+            }
+            "model.remove_folder" => {
+                let p: ModelFolderParams = of(verb, params)?;
+                Ok(Call::ModelRemoveFolder { path: p.path })
+            }
             "update.check" => {
                 none(verb, params)?;
                 Ok(Call::UpdateCheck)
@@ -1001,8 +1078,8 @@ pub struct BackendModelsResult {
     pub models: Vec<crate::ModelInfo>,
 }
 
-/// The `end` payload of `model.list`: the scan and the registry, from one
-/// moment.
+/// The `end` payload of `model.list`: the added models and the registry,
+/// from one moment.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelListResult {
     pub state: crate::LocalModelsState,
@@ -1016,6 +1093,19 @@ pub struct ModelListResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelDownloadResult {
     /// The `<slug>@local` id the transfer is filling.
+    pub id: String,
+}
+
+/// The `end` payload of `model.scan`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelScanResult {
+    pub models: Vec<crate::local_models::DetectedLocalModel>,
+}
+
+/// The `end` payload of `model.add`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelAddResult {
+    /// The `<slug>@local` id the model was added as.
     pub id: String,
 }
 
@@ -1318,6 +1408,21 @@ impl WireError {
             AppError::LocalModelNotDownloaded { model } => {
                 ("LocalModelNotDownloaded", json!({ "model": model }))
             }
+            AppError::LocalModelMissing { model, path } => {
+                ("LocalModelMissing", json!({ "model": model, "path": path }))
+            }
+            AppError::LocalModelChanged {
+                model,
+                accepted_sha256,
+                found_sha256,
+            } => (
+                "LocalModelChanged",
+                json!({
+                    "model": model,
+                    "accepted_sha256": accepted_sha256,
+                    "found_sha256": found_sha256,
+                }),
+            ),
             AppError::Update { message } => ("Update", json!({ "message": message })),
             AppError::ToolLoop { message } => ("ToolLoop", json!({ "message": message })),
             AppError::RegenerationInFlight { item_id } => {
@@ -1434,6 +1539,15 @@ impl WireError {
             "Internal" => AppError::Internal { message: msg() },
             "LocalModel" => AppError::LocalModel { message: msg() },
             "LocalModelNotDownloaded" => AppError::LocalModelNotDownloaded { model: s("model")? },
+            "LocalModelMissing" => AppError::LocalModelMissing {
+                model: s("model")?,
+                path: s("path")?,
+            },
+            "LocalModelChanged" => AppError::LocalModelChanged {
+                model: s("model")?,
+                accepted_sha256: s("accepted_sha256")?,
+                found_sha256: s("found_sha256")?,
+            },
             "Update" => AppError::Update { message: msg() },
             "ToolLoop" => AppError::ToolLoop { message: msg() },
             "RegenerationInFlight" => AppError::RegenerationInFlight {
@@ -2025,6 +2139,29 @@ mod tests {
                 id: "m@local".into(),
                 pinned: true,
             },
+            Call::ModelScan,
+            Call::ModelAdd {
+                spec: crate::local_models::LocalModelSpec {
+                    source: crate::local_models::LocalModelSource::Ollama,
+                    root: Some("/o".into()),
+                    locator: "llama3:latest".into(),
+                },
+            },
+            Call::ModelForget {
+                id: "m@local".into(),
+            },
+            Call::ModelAccept {
+                id: "m@local".into(),
+            },
+            Call::ModelVerify {
+                id: "m@local".into(),
+            },
+            Call::ModelAddFolder {
+                path: "/models".into(),
+            },
+            Call::ModelRemoveFolder {
+                path: "/models".into(),
+            },
             Call::UpdateCheck,
             Call::ChatDefaultModel,
             Call::ChatStream {
@@ -2224,6 +2361,15 @@ mod tests {
             },
             AppError::LocalModelNotDownloaded {
                 model: "tiny@local".into(),
+            },
+            AppError::LocalModelMissing {
+                model: "tiny@local".into(),
+                path: "/models/tiny.gguf".into(),
+            },
+            AppError::LocalModelChanged {
+                model: "tiny@local".into(),
+                accepted_sha256: "a".repeat(64),
+                found_sha256: "b".repeat(64),
             },
             AppError::ModelNoticeStale {
                 participant_id: "agent".into(),

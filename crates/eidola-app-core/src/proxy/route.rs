@@ -809,7 +809,7 @@ impl Inner {
             let engine_backed = backends::BackendKind::parse(&row.kind)
                 .map(|kind| kind.is_engine_backed())
                 .unwrap_or(false);
-            let loaded_only = offers_running_engines_only(settings.local_exposure, row.auto_start);
+            let loaded_only = settings.local_exposure == LocalExposure::Loaded;
             plans.push((row, engine_backed, loaded_only, epoch));
         }
         // The gap between the authorizing read and the scan it permits.
@@ -855,17 +855,23 @@ impl Inner {
         for ((row, engine_backed, loaded_only, epoch), scanned) in plans.iter().zip(scans) {
             let (backend_id, engine_backed, loaded_only) = (&row.id, *engine_backed, *loaded_only);
             if engine_backed && loaded_only {
-                // The scan is the *decoration* here, not the membership: it
-                // supplies a context length and capabilities where it has
-                // them, and where it does not the engine still answers for
-                // itself. A scan that failed outright therefore blanks nothing.
+                // The running engines the lease would take **and** whose model
+                // the change gate would pass: the lease reads the model's row
+                // before it hands over an engine (`local_model_for_turn`), so
+                // an engine whose model was forgotten, went missing or changed
+                // is refused there and is not offered here. The selectable
+                // models are that row-side half; a read that failed vouches
+                // for nothing.
+                let Some(selectable) = scanned.as_ref() else {
+                    continue;
+                };
                 for (slug, context_tokens) in self.local.leasable_engines(backend_id, *epoch) {
                     let id = local_models::engine_model_id(backend_id, &slug);
-                    let decorated = scanned
-                        .as_ref()
-                        .and_then(|models| models.iter().find(|m| m.id == id))
-                        .cloned();
-                    out.push(decorated.unwrap_or_else(|| engine_model_info(id, context_tokens)));
+                    if let Some(model) = selectable.iter().find(|m| m.id == id) {
+                        let mut model = model.clone();
+                        model.context_length = u64::from(context_tokens);
+                        out.push(model);
+                    }
                 }
                 continue;
             }
@@ -945,7 +951,7 @@ impl Inner {
         let backend = &target.backend;
         let now = now_ms();
         match target.kind {
-            backends::BackendKind::Local | backends::BackendKind::LlamaCpp => {
+            backends::BackendKind::Local => {
                 // The gap this stages is the one the load's doc is about: an
                 // authorized row is already in hand, and the id behind it can
                 // be replaced before anything acts on it.
@@ -960,7 +966,14 @@ impl Inner {
                     .local
                     .lease_authorized_engine(&backend.id, &target.model, epoch);
                 let (engine_url, lease) = match leased {
-                    Some((url, _ctx, lease)) => (url, lease),
+                    // The change gate, as a turn passes it: a model whose file
+                    // went missing or changed refuses before anything is sent,
+                    // although an engine is serving it. (A load passes the
+                    // gate itself.)
+                    Some((url, _ctx, lease)) => {
+                        self.local_model_for_turn(&target.model).await?;
+                        (url, lease)
+                    }
                     None => {
                         // The exposure setting is a *permission to start an
                         // engine*, so it is enforced here rather than only in
@@ -981,36 +994,21 @@ impl Inner {
                                 model: target.canonical.clone(),
                             });
                         }
-                        // **The backend's own permissions are read here too,
-                        // for the same reason.** The resolved row carries two
-                        // things: an *identity and configuration* (kind, URL,
-                        // key, models directory, engine path — carried, and
-                        // made safe to carry by the epoch) and *permissions*.
-                        // Of the permissions, `enabled` retires the backend's
+                        // **The backend's own exposure is read here too, for
+                        // the same reason.** `enabled` retires the backend's
                         // engines and bumps its epoch, so the load and the
                         // lease already refuse a withdrawn one; the proxy's
-                        // exposure of the backend and its `auto_start` move
-                        // nothing of the kind, so the row's copies were a stale
+                        // exposure of the backend moves nothing of the kind, so
+                        // the row the request was authorized with is a stale
                         // licence to start a subprocess. One read of the
-                        // exposed row answers both, at the decision.
-                        let starts_on_demand = {
+                        // exposed row answers it, at the decision.
+                        {
                             let conn = self.db_conn().await?;
-                            match db::exposed_backend(&conn, &backend.id).await? {
-                                None => {
-                                    return Err(AppError::ModelUnavailable {
-                                        model: target.canonical.clone(),
-                                    });
-                                }
-                                Some(current) => current.auto_start,
+                            if db::exposed_backend(&conn, &backend.id).await?.is_none() {
+                                return Err(AppError::ModelUnavailable {
+                                    model: target.canonical.clone(),
+                                });
                             }
-                        };
-                        if target.kind == backends::BackendKind::LlamaCpp && !starts_on_demand {
-                            return Err(AppError::NotConfigured {
-                                message: format!(
-                                    "`{}` is not loaded and backend `{}` has auto-start disabled",
-                                    target.canonical, backend.id
-                                ),
-                            });
                         }
                         // **The row the request was authorized against, not
                         // a fresh read of its id.** See
@@ -2710,45 +2708,6 @@ impl Inner {
     }
 }
 
-/// Whether an engine-backed backend contributes only the models whose engine
-/// is already running.
-///
-/// **`auto_start` is the backend's own rule and exposure does not override
-/// it.** A `llamacpp` backend with auto-start off refuses a request-triggered
-/// load before any spawn (app-core's local-model doctrine), and a proxied
-/// request *is* a request — so under `Downloaded` such a backend's unloaded
-/// models would be advertised and then deterministically refused at open, with
-/// the listing promising what the route can never serve. Exposure is a
-/// permission the reader grants the proxy *over* a backend; it is not a licence
-/// to break that backend's own configuration. So a backend that will not start
-/// an engine on demand takes the running-engine filter whatever the exposure
-/// setting says, which is what keeps the listing and the route agreeing.
-/// What the proxy can say about an engine the filesystem scan cannot name.
-///
-/// The registry has no display metadata — that lives in a `.meta.json` sidecar
-/// beside the file that may be gone — so this is the id the route answers to
-/// plus the context length the engine was actually started with. Zero pricing
-/// is not a claim: an engine-backed model is free by construction, which is
-/// exactly what `plain_model_info` says for every other locally-served row.
-fn engine_model_info(id: String, context_tokens: u32) -> ModelInfo {
-    ModelInfo {
-        id,
-        sha256: None,
-        tags: Vec::new(),
-        context_length: u64::from(context_tokens),
-        max_output_tokens: None,
-        output_budget_class: None,
-        capabilities: Default::default(),
-        prompt_credits_per_token: 0.0,
-        completion_credits_per_token: 0.0,
-        request_credits: None,
-    }
-}
-
-fn offers_running_engines_only(exposure: LocalExposure, starts_on_demand: bool) -> bool {
-    exposure == LocalExposure::Loaded || !starts_on_demand
-}
-
 /// The Record's sentence for a declared cached prefix the engine refused,
 /// read from a non-2xx answer's status and its error document's `error.type`
 /// (`engine_protocol::declared_prefix_refusal`); `None` for every other
@@ -3956,25 +3915,6 @@ mod tests {
         // alone rather than refused, since a compliant SSE server always sets
         // the header and the cases above both name one.
         assert!(is_event_stream(&HeaderMap::new()));
-    }
-
-    #[test]
-    fn a_backend_that_will_not_start_an_engine_offers_only_what_runs() {
-        // The managed `local` singleton always starts on demand, so the
-        // exposure setting is the whole answer for it.
-        assert!(offers_running_engines_only(LocalExposure::Loaded, true));
-        assert!(!offers_running_engines_only(
-            LocalExposure::Downloaded,
-            true
-        ));
-        // A `llamacpp` backend with auto-start off refuses the load, so
-        // "all downloaded" cannot mean "all downloaded" there — advertising
-        // them would promise what the route deterministically refuses.
-        assert!(offers_running_engines_only(LocalExposure::Loaded, false));
-        assert!(
-            offers_running_engines_only(LocalExposure::Downloaded, false),
-            "exposure is a permission over a backend, not a licence to break its own rule"
-        );
     }
 
     /// The route the flush is about: an eidola-shaped one whose observer has

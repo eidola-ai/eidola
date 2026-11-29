@@ -6,18 +6,19 @@ Everything is managed from **Settings → Backends**, organized into three tabs:
 
 ## Running models on your own device
 
-Eidola bundles a built-in local inference runner (`llama.cpp`), so once you download a model file your prompts never leave your computer — even if you unplug from the internet.
+Eidola bundles a built-in local inference runner (`llama.cpp`), so once a model file is on your computer your prompts never leave it — even if you unplug from the internet.
 
-### Downloading and using local models
+### Adding local models
 
 1. Open **Settings → Backends → Local** and make sure the **Local** backend is enabled.
-2. Choose a model from the built-in curated catalog — such as the **Gemma 4** family, ranging from compact models that run comfortably on everyday laptops to larger models for machines with plenty of memory — **or** paste a direct download link to any compatible `.gguf` model file (for example, from Hugging Face).
-3. Start the download. Downloads are managed in the background by Eidola itself, so closing the Settings window will not interrupt them.
+2. Use **Find models** to list the `.gguf` models already on this computer — the ones Ollama, LM Studio, the Hugging Face cache or llama.cpp keep, and any folder you add — and **Add** the ones you want. **Or** paste a direct download link to any compatible `.gguf` model file (for example, from Hugging Face); a finished download is added by itself, and downloads run in the background, so closing the Settings window will not interrupt them.
 
-Once a model finishes downloading, it appears in your model picker alongside any other enabled backends. When you send a message to a local model, Eidola loads it into memory automatically (the first reply takes a few extra seconds while the model loads). You can also load, unload, or delete models anytime from **Settings → Backends → Local** to free up memory or disk space.
+Adding a model reads the whole file once to record its SHA-256, the fingerprint of its exact bytes. Every answer a local model gives records that fingerprint, so you can always tell which weights answered. If the file changes afterwards — rewritten, or an Ollama tag or Hugging Face revision that now points at different weights — Eidola notices before it next loads the model and refuses to use it until you accept the new file. Eidola checks each file's size and modification time before using it and re-reads it when either moved; to check the bytes themselves, use `eidola model verify`.
+
+An added model appears in your model picker alongside any other enabled backends. When you send a message to a local model, Eidola loads it into memory automatically (the first reply takes a few extra seconds while the model loads). You can also load or unload models, forget them (the file stays where it is), or delete the ones Eidola downloaded, anytime from **Settings → Backends → Local**.
 
 > [!TIP]  
-> **Picking the right size for your computer:** Larger models generally write better answers, but they also require more memory (RAM or unified GPU memory) and run slower. If your computer feels sluggish or responses crawl, try a smaller model from the catalog.
+> **Picking the right size for your computer:** Larger models generally write better answers, but they also require more memory (RAM or unified GPU memory) and run slower. If your computer feels sluggish or responses crawl, try a smaller model.
 
 ### Fully offline, account-free mode
 
@@ -30,10 +31,7 @@ When the Eidola backend is disabled, the **Account** and **Wallet** panes disapp
 
 ## Connecting your own server
 
-If you already run models on a desktop workstation, a home server, a local tool like Ollama or LM Studio, or another provider, open **Settings → Backends → External** to connect them. Eidola supports two kinds of external backends:
-
-- **OpenAI-compatible server:** Works with Ollama, vLLM, LM Studio, `llama-server`, or any self-hosted or third-party service that speaks the standard OpenAI chat API. Enter the server's base URL, add an API key if the server requires one, and choose or pin the models you want to use.
-- **System `llama.cpp`:** Point Eidola at a folder of `.gguf` model files you already keep on your machine (and optionally at your own `llama-server` binary). Eidola scans the folder and lets you load and unload those models — with an optional **auto-start** toggle so prompts can start the model automatically — while never downloading into or deleting from your directory.
+If you already run models on a desktop workstation, a home server, a local tool like Ollama or LM Studio, or another provider, open **Settings → Backends → External** to connect them as an **OpenAI-compatible server:** it works with Ollama, vLLM, LM Studio, `llama-server`, or any self-hosted or third-party service that speaks the standard OpenAI chat API. Enter the server's base URL, add an API key if the server requires one, and choose or pin the models you want to use. (Model files you keep on this computer don't need a server: add them on the **Local** tab, above.)
 
 ## What changes across backends
 

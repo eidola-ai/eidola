@@ -743,10 +743,7 @@ fn tor_is_refused_where_the_core_cannot_carry_it() {
                 display_name: "Acme".into(),
                 base_url: Some("https://acme.example".into()),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             }))
             .expect("an external backend");
         unsupported(
@@ -846,10 +843,7 @@ fn add_external(core: &AppCore, id: &str, base_url: &str) {
             display_name: String::new(),
             base_url: Some(base_url.into()),
             api_key: Some("sk-test".into()),
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("an external backend");
 }

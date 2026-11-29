@@ -317,16 +317,37 @@ pub enum AppError {
     #[error("local model error: {message}")]
     LocalModel { message: String },
 
-    /// A turn or chore named a model of the managed local store whose file is
-    /// not on this machine. Distinct from [`AppError::LocalModel`] so a
-    /// surface can name the model and say how to get it, rather than show a
-    /// sentence with a filesystem path in it. Nothing was sent.
+    /// A turn, chore or load named a local model this profile has not added
+    /// (never downloaded, or forgotten since). Distinct from
+    /// [`AppError::LocalModel`] so a surface can name the model and say how
+    /// to get it, rather than show a sentence with a filesystem path in it.
+    /// Nothing was sent.
     ///
-    /// **Data, not prose.** `model` is the `<slug>@local` selection; a curated
-    /// one maps back to its catalog entry through
-    /// [`crate::local_models::catalog_entry_for_model_ref`].
-    #[error("the local model `{model}` is not downloaded")]
+    /// **Data, not prose.** `model` is the `<slug>@local` selection.
+    #[error("the local model `{model}` is not downloaded or added")]
     LocalModelNotDownloaded { model: String },
+
+    /// An added local model's file is no longer where its locator leads (a
+    /// file deleted or moved, an Ollama tag removed). Not a change: nothing
+    /// is offered or loaded until the file is back or the model is
+    /// forgotten. Nothing was sent. `path` is the file it was added with.
+    #[error("the local model `{model}` is missing: nothing is at `{path}`")]
+    LocalModelMissing { model: String, path: String },
+
+    /// An added local model's file now holds bytes of another hash than the
+    /// one the reader accepted (`accepted_sha256`): a file rewritten, an
+    /// Ollama tag or a Hugging Face ref that moved. Nothing loads or offers
+    /// it until the reader accepts `found_sha256`
+    /// (`AppCore::accept_local_model_change`). Nothing was sent.
+    #[error(
+        "the local model `{model}` changed: its file's SHA-256 is now {found_sha256}, not the \
+         accepted {accepted_sha256} — accept the new file to use it"
+    )]
+    LocalModelChanged {
+        model: String,
+        accepted_sha256: String,
+        found_sha256: String,
+    },
 
     /// A self-update verification step failed.
     ///

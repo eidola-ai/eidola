@@ -1546,7 +1546,7 @@ fn settings_backends_pane_stub_ops_stop_at_backend_guard(cx: &mut TestAppContext
     let stores = stub_stores(cx, |s| {
         s.local_models = Some(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![eidola_app_core::LocalModelInfo {
                 id: "tiny@local".into(),
                 slug: "tiny".into(),
@@ -1561,6 +1561,11 @@ fn settings_backends_pane_stub_ops_stop_at_backend_guard(cx: &mut TestAppContext
                 },
                 last_error: None,
                 on_disk: true,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
             }],
         });
     });
@@ -1569,8 +1574,11 @@ fn settings_backends_pane_stub_ops_stop_at_backend_guard(cx: &mut TestAppContext
     });
 
     let backends_view = view.read_with(cx, |v, _| v.backends_pane());
-    backends_view.update(cx, |m, cx| {
-        m.download_catalog("https://example.com/some.gguf", cx)
+    backends_view.update(cx, |m, cx| m.find_local_models(cx));
+    stores.local_models.update(cx, |s, cx| {
+        s.download("https://example.com/some.gguf".into(), cx);
+        s.forget("tiny@local".into(), cx);
+        s.accept_change("tiny@local".into(), cx);
     });
     cx.run_until_parked();
 
@@ -1595,10 +1603,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
                 enabled: true,
                 base_url: None,
                 has_api_key: false,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 transport: eidola_app_core::TransportSetting::DIRECT,
                 resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 0,
@@ -1610,10 +1615,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
                 enabled: true,
                 base_url: Some("http://x".into()),
                 has_api_key: false,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 transport: eidola_app_core::TransportSetting::DIRECT,
                 resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 1,
@@ -1621,7 +1623,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
         ];
         s.local_models = Some(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![eidola_app_core::LocalModelInfo {
                 id: "gemma-4-E2B_q4_0-it@local".into(),
                 slug: "gemma-4-E2B_q4_0-it".into(),
@@ -1632,6 +1634,11 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
                 status: eidola_app_core::LocalModelStatus::Available,
                 last_error: None,
                 on_disk: true,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
             }],
         });
     });
@@ -1640,7 +1647,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
     });
 
     view.read_with(cx, |v, cx| {
-        // An engine model resolves to its sidecar display name + "Local".
+        // A local model resolves to its row's display name + "Local".
         assert_eq!(
             v.model_display("gemma-4-E2B_q4_0-it@local", cx),
             ("Gemma 4 E2B".into(), "Local".into())
@@ -1659,22 +1666,27 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
             v.model_display("gone@local", cx),
             ("gone".into(), "Local".into())
         );
-        // A curated model with no file yet — a fresh profile's default — is
-        // still called by its catalog name.
+        // The default — a hosted model — names its backend.
         assert_eq!(
             v.model_display(eidola_app_core::config::DEFAULT_MODEL, cx),
-            ("Gemma 4 E4B".into(), "Local".into())
+            (
+                eidola_app_core::config::DEFAULT_MODEL.into(),
+                "Eidola".into()
+            )
         );
     });
 }
 
-/// The picker offers files, and a snapshot row is not always one: a failed
-/// download leaves a row carrying only its error, and a mid-download row's
-/// bytes are still in a `.part`. Both belong in Settings (that is where the
-/// error and the progress are read) and neither can be picked.
+/// The picker offers added models whose file stands, and a snapshot row is
+/// not always one: a failed download leaves a row carrying only its error, a
+/// mid-download row's bytes are still in a `.part`, a missing file is
+/// missing, and a changed one waits for its new hash to be accepted. All of
+/// them belong in Settings (that is where the error, the progress and the
+/// change are read) and none can be picked.
 #[gpui::test]
-fn model_picker_offers_only_rows_with_a_file_behind_them(cx: &mut TestAppContext) {
-    let row = |id: &str, status, on_disk| eidola_app_core::LocalModelInfo {
+fn model_picker_offers_only_added_models_whose_file_stands(cx: &mut TestAppContext) {
+    use eidola_app_core::LocalModelIntegrity as I;
+    let row = |id: &str, status, on_disk, integrity: Option<I>| eidola_app_core::LocalModelInfo {
         id: id.into(),
         slug: id.split('@').next().unwrap().into(),
         display_name: id.into(),
@@ -1684,22 +1696,21 @@ fn model_picker_offers_only_rows_with_a_file_behind_them(cx: &mut TestAppContext
         status,
         last_error: None,
         on_disk,
+        spec: None,
+        origin: eidola_app_core::LocalModelOrigin::Managed,
+        path: None,
+        sha256: None,
+        integrity,
     };
+    let available = || eidola_app_core::LocalModelStatus::Available;
     let stores = stub_stores(cx, |s| {
         s.local_models = Some(eidola_app_core::LocalModelsState {
             engine_path: None,
             models: vec![
-                row(
-                    "here@local",
-                    eidola_app_core::LocalModelStatus::Available,
-                    true,
-                ),
+                row("here@local", available(), true, Some(I::Intact)),
+                row("touched@local", available(), true, Some(I::Unverified)),
                 // The failed re-download of a slug whose file went away.
-                row(
-                    "gone@local",
-                    eidola_app_core::LocalModelStatus::Available,
-                    false,
-                ),
+                row("gone@local", available(), false, None),
                 row(
                     "coming@local",
                     eidola_app_core::LocalModelStatus::Downloading {
@@ -1707,28 +1718,19 @@ fn model_picker_offers_only_rows_with_a_file_behind_them(cx: &mut TestAppContext
                         total: None,
                     },
                     false,
+                    None,
+                ),
+                row("missing@local", available(), false, Some(I::Missing)),
+                row(
+                    "changed@local",
+                    available(),
+                    true,
+                    Some(I::Changed {
+                        found_sha256: "b".repeat(64),
+                    }),
                 ),
             ],
-            external: vec![eidola_app_core::ExternalEngineBackend {
-                backend_id: "mine".into(),
-                display_name: "Mine".into(),
-                enabled: true,
-                models_dir: "/models".into(),
-                engine_path: None,
-                auto_start: false,
-                models: vec![
-                    row(
-                        "there@mine",
-                        eidola_app_core::LocalModelStatus::Available,
-                        true,
-                    ),
-                    row(
-                        "ghost@mine",
-                        eidola_app_core::LocalModelStatus::Available,
-                        false,
-                    ),
-                ],
-            }],
+            folders: Vec::new(),
         });
     });
     stores.local_models.read_with(cx, |s, _| {
@@ -1737,18 +1739,10 @@ fn model_picker_offers_only_rows_with_a_file_behind_them(cx: &mut TestAppContext
                 .iter()
                 .map(|m| m.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["here@local"]
+            vec!["here@local", "touched@local"]
         );
-        assert_eq!(
-            s.external_selectable_models("mine")
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["there@mine"]
-        );
-        // Settings still shows every row — the error and the progress live there.
-        assert_eq!(s.models().len(), 3);
-        assert_eq!(s.external_models("mine").len(), 2);
+        // Settings still shows every row.
+        assert_eq!(s.models().len(), 6);
     });
 }
 
@@ -1760,7 +1754,7 @@ fn local_models_store_pin_op_is_stub_safe(cx: &mut TestAppContext) {
     let stores = stub_stores(cx, |s| {
         s.local_models = Some(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![eidola_app_core::LocalModelInfo {
                 id: "tiny@local".into(),
                 slug: "tiny".into(),
@@ -1775,6 +1769,11 @@ fn local_models_store_pin_op_is_stub_safe(cx: &mut TestAppContext) {
                 },
                 last_error: None,
                 on_disk: true,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
             }],
         });
     });
@@ -1802,10 +1801,7 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -1826,14 +1822,6 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
             .unwrap();
     });
     pane.read_with(cx, |p, _| assert_eq!(p.adding(), Some(AddKind::OpenAi)));
-    cx.update(|cx| {
-        _window
-            .update(cx, |_, window, cx| {
-                pane.update(cx, |p, cx| p.begin_add(AddKind::LlamaCpp, window, cx));
-            })
-            .unwrap();
-    });
-    pane.read_with(cx, |p, _| assert_eq!(p.adding(), Some(AddKind::LlamaCpp)));
     pane.update(cx, |p, cx| p.cancel_add(cx));
     pane.read_with(cx, |p, _| assert_eq!(p.adding(), None));
 
@@ -1846,42 +1834,6 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
     pane.update(cx, |p, cx| p.toggle_backend("eidola".into(), false, cx));
     stores.backends.read_with(cx, |b, _| {
         assert!(!b.is_enabled("eidola"), "optimistic flip must be visible");
-        assert!(b.op_error().is_none(), "stub ops must not surface errors");
-    });
-}
-
-#[gpui::test]
-fn settings_backends_pane_auto_start_toggle(cx: &mut TestAppContext) {
-    // A llamacpp backend's auto-start toggle flips the cached row optimistically
-    // and stops at the stub backend guard (no phantom op-error).
-    let stores = stub_stores(cx, |s| {
-        s.backends = vec![eidola_app_core::BackendInfo {
-            id: "my-box".into(),
-            kind: eidola_app_core::BackendKind::LlamaCpp,
-            display_name: "My box".into(),
-            enabled: true,
-            base_url: None,
-            has_api_key: false,
-            models_dir: Some("/Users/me/models".into()),
-            model_overrides: None,
-            engine_path: None,
-            auto_start: true,
-            transport: eidola_app_core::TransportSetting::DIRECT,
-            resolved_transport: eidola_app_core::BackendTransport::Direct,
-            created_at: 0,
-        }];
-    });
-    let (_window, view) = open_view(cx, |window, cx| {
-        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
-    });
-    let pane = view.read_with(cx, |v, _| v.backends_pane());
-
-    pane.update(cx, |p, cx| p.set_auto_start("my-box".into(), false, cx));
-    stores.backends.read_with(cx, |b, _| {
-        assert!(
-            !b.get("my-box").unwrap().auto_start,
-            "optimistic auto-start flip must be visible"
-        );
         assert!(b.op_error().is_none(), "stub ops must not surface errors");
     });
 }
@@ -2830,10 +2782,7 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
             enabled: eidola_enabled,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -2845,10 +2794,7 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -7853,10 +7799,7 @@ fn onboarding_skip_account_disables_eidola_and_hands_off_to_a_space(cx: &mut Tes
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -17996,18 +17939,13 @@ async fn a_hold_past_one_denomination_is_explained_without_offering_to_sell_cred
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
 
-/// **A fresh profile's first post names the model to download.**
-///
-/// The default agent uses an on-device model, and a new profile has not
-/// downloaded it, so the first turn meets `AppError::LocalModelNotDownloaded`.
-/// The notice says which model by the name Settings lists it under, says
-/// nothing was sent, and points at the download — never the log-shaped
-/// `Display`, which names neither and is English in every locale. Retry
-/// stands, for after the download.
+/// **A local model that cannot answer says what is true now.** One the
+/// profile never added (or forgot), one whose file went away, one whose file
+/// changed: each notice names the model, says nothing was sent, and points
+/// at the way on in Settings ▸ Backends ▸ Local — never the log-shaped
+/// `Display`, which is English in every locale.
 #[gpui::test]
-async fn a_model_that_is_not_downloaded_says_which_and_where_to_get_it(
-    cx: &mut gpui::TestAppContext,
-) {
+async fn a_local_model_that_cannot_answer_says_what_is_true_now(cx: &mut gpui::TestAppContext) {
     let stores = stub_stores_with_agents(cx, "s");
     let (window, view) = open_space(cx, &stores, Some("s".into()));
     let space = view.read_with(cx, |v, _| v.space().clone());
@@ -18020,41 +17958,65 @@ async fn a_model_that_is_not_downloaded_says_which_and_where_to_get_it(
     .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(window, |_, _, cx| {
-        space.update(cx, |s, cx| {
-            s.apply_turn_failure_for_test(
-                "agent-b",
-                "a1",
-                AppError::LocalModelNotDownloaded {
-                    model: eidola_app_core::config::DEFAULT_MODEL.into(),
-                },
-                cx,
-            )
-        });
-    })
-    .unwrap();
-    cx.run_until_parked();
+    let fail = |cx: &mut gpui::TestAppContext, error: AppError| {
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_failure_for_test("agent-b", "a1", error, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"))
+    };
 
-    let notice = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"));
-    assert!(
-        notice.contains("Gemma 4 E4B"),
-        "the notice names the model by its catalog name: {notice}"
+    // Never added (or forgotten): not a download that has yet to happen.
+    let notice = fail(
+        cx,
+        AppError::LocalModelNotDownloaded {
+            model: "llama3:latest@local".into(),
+        },
     );
     assert!(
-        notice.contains("Settings ▸ Backends ▸ Local"),
-        "and says where to download it: {notice}"
+        notice.contains("llama3:latest@local"),
+        "names the model: {notice}"
+    );
+    assert!(notice.contains("isn't one of the models added"), "{notice}");
+    assert!(!notice.contains("downloaded yet"), "{notice}");
+    assert!(notice.contains("Settings ▸ Backends ▸ Local"), "{notice}");
+    assert!(notice.contains("nothing was sent"), "{notice}");
+    space.read_with(cx, |s, _| {
+        assert!(s.can_retry(), "Retry stands for after the model is added")
+    });
+
+    // Its file went away.
+    let notice = fail(
+        cx,
+        AppError::LocalModelMissing {
+            model: "tiny@local".into(),
+            path: "/models/tiny.gguf".into(),
+        },
     );
     assert!(
-        notice.contains("nothing was sent"),
-        "and that nothing was sent: {notice}"
+        notice.contains("/models/tiny.gguf"),
+        "names the file: {notice}"
     );
+    assert!(notice.contains("nothing was sent"), "{notice}");
+
+    // Its file changed.
+    let notice = fail(
+        cx,
+        AppError::LocalModelChanged {
+            model: "tiny@local".into(),
+            accepted_sha256: "a".repeat(64),
+            found_sha256: "b".repeat(64),
+        },
+    );
+    assert!(notice.contains("has changed"), "{notice}");
+    assert!(notice.contains("accept the new file"), "{notice}");
     assert!(
-        !notice.contains("is not downloaded"),
+        !notice.contains(&"b".repeat(64)),
         "the raw Display must not be what a reader sees: {notice}"
     );
-    space.read_with(cx, |s, _| {
-        assert!(s.can_retry(), "Retry stands for after the download")
-    });
 }
 
 /// **An affordance that cannot succeed is worse than none.**
@@ -18267,6 +18229,11 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         status: LocalModelStatus::Available,
         last_error: Some("HTTP 500".into()),
         on_disk: false,
+        spec: None,
+        origin: eidola_app_core::LocalModelOrigin::Managed,
+        path: None,
+        sha256: None,
+        integrity: None,
     };
     let intact = LocalModelInfo {
         id: "tiny@local".into(),
@@ -18278,6 +18245,11 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         status: LocalModelStatus::Available,
         last_error: None,
         on_disk: true,
+        spec: None,
+        origin: eidola_app_core::LocalModelOrigin::Managed,
+        path: None,
+        sha256: None,
+        integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
     };
     let stores = stub_stores(cx, |s| {
         s.config_state = Some(config_state(true));
@@ -18286,7 +18258,7 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         s.local_models = Some(LocalModelsState {
             engine_path: None,
             models: vec![failed, intact],
-            external: Vec::new(),
+            folders: Vec::new(),
         });
     });
     let (window, view) = open_view(cx, |window, cx| {
@@ -18448,7 +18420,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
     stores.local_models.update(cx, |s, _| {
         s.set_state_for_test(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![LocalModelInfo {
                 id: "wisp@local".into(),
                 slug: "wisp".into(),
@@ -18459,6 +18431,11 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
                 status: LocalModelStatus::Available,
                 last_error: Some("HTTP 500".into()),
                 on_disk: false,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: None,
             }],
         })
     });
@@ -18579,9 +18556,9 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
     );
 }
 
-/// **The catalog's Download and the failed row's Retry are one operation.** Both
-/// hand `LocalModelsStore::download` the same URL, so both land in the same
-/// keyed op slot — which is keep-newest, so pressing the second door while the
+/// **Every door onto a download and the failed row's Retry are one
+/// operation.** Each hands `LocalModelsStore::download` the same URL, so all
+/// land in the same keyed op slot — which is keep-newest, so pressing the second door while the
 /// first door's transfer was being started superseded it: the first
 /// continuation was dropped while the core call it had already issued ran on,
 /// and app-core then refused the duplicate ("already downloading"), publishing
@@ -18592,7 +18569,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
 /// The window is **staged, not hoped for**: one `tick` polls the retry's task,
 /// which issues its core call on the runtime and parks on the answer, and
 /// nothing polls it again — so the transfer is genuinely running while the slot
-/// is still the first press's, which is exactly the window the catalog door used
+/// is still the first press's, which is exactly the window a second door used
 /// to reach into. The URL is a listener that accepts and never answers, so the
 /// transfer stays in flight for the rest of the test.
 ///
@@ -18600,7 +18577,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
 /// press supersedes a call that has already gone out, and app-core's refusal of
 /// the duplicate is what lands in the dropped continuation's place.
 #[gpui::test]
-fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) {
+fn backends_a_second_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) {
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
     use eidola_gui::backends_settings::BackendsTab;
 
@@ -18624,7 +18601,7 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
     stores.local_models.update(cx, |s, _| {
         s.set_state_for_test(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![LocalModelInfo {
                 id: "wisp@local".into(),
                 slug: "wisp".into(),
@@ -18635,6 +18612,11 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
                 status: LocalModelStatus::Available,
                 last_error: Some("HTTP 500".into()),
                 on_disk: false,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: None,
             }],
         })
     });
@@ -18702,11 +18684,10 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
         "…and its continuation has not landed, so the slot is still the retry's"
     );
 
-    // The catalog's door, onto that same URL.
-    cx.update_window(window, |_, _, cx| {
-        pane.update(cx, |p, cx| p.download_catalog(&url, cx));
-    })
-    .unwrap();
+    // A second door, onto that same URL.
+    stores
+        .local_models
+        .update(cx, |s, cx| s.download(url.clone(), cx));
     // Whichever press owns the slot at the end, it clears only once its
     // answer has landed — a refusal clears it with `op_error` set, an
     // acceptance once a read shows the transfer — so waiting for it is waiting
@@ -18745,191 +18726,12 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
     assert_eq!(downloading[0].slug, "wisp");
 }
 
-/// **Two downloads started together cannot take each other's row away.** Each
-/// accepted download keeps its pending slot until a snapshot showing the
-/// transfer is installed, and the snapshot has exactly one writer — the
-/// store's superseding refresh. A snapshot carried by the operation itself
-/// would be a second writer with no ordering: the first download's read
-/// samples the transfer list before the second starts, stalls in the rest of
-/// `local_models_state`, and lands last — a list without the second transfer,
-/// after the second's slot had already cleared, so its row is gone and nothing
-/// stands in the way of a second press.
-///
-/// The stall is **staged, not hoped for**: a configured llamacpp backend's
-/// directory holds a model whose sidecar is a FIFO, and the scan opens every
-/// sidecar after the managed transfers are sampled. A read reaching it blocks
-/// until a writer opens it; the test opens it non-blocking (which succeeds only
-/// once a reader is there, so it doubles as the signal that the first read is
-/// stalled past its sample) and holds it open, so the read stays parked on the
-/// data. The FIFO is then unlinked from the directory — reached through a hard
-/// link outside it — so every later read scans past it, and released only once
-/// the second download has settled.
-#[gpui::test]
-fn two_downloads_started_together_both_keep_their_rows(cx: &mut TestAppContext) {
-    use eidola_app_core::LocalModelStatus;
-
-    cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
-    let dir = tempfile::tempdir().unwrap();
-    let core = std::sync::Arc::new(
-        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
-    );
-    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
-    // The drain barrier. Everything that keeps a core-side task running — the
-    // FIFO a read parks on, the listener the transfers wait on — is declared
-    // after it, so on every exit, a failed assertion included, it is released
-    // before the barrier waits, and the wait stays bounded.
-    let _backing = Backing::with_app(core.clone(), dir, cx);
-
-    /// The FIFO sidecar a scan parks on, and the write end that holds a parked
-    /// read on its data. Dropping it unparks every read, present and future:
-    /// the sidecar leaves the directory (a later open fails rather than
-    /// blocking), a held write end closes (the parked read sees end of file),
-    /// and a read still blocked opening the FIFO is let through by a writer
-    /// that opens and closes at once.
-    struct FifoGate {
-        sidecar: std::path::PathBuf,
-        link: std::path::PathBuf,
-        writer: Option<std::fs::File>,
-    }
-    impl FifoGate {
-        /// A write end, if a read is blocked opening the FIFO right now.
-        fn open_writer(&self) -> Option<std::fs::File> {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&self.link)
-                .ok()
-        }
-    }
-    impl Drop for FifoGate {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.sidecar);
-            self.writer = None;
-            drop(self.open_writer());
-        }
-    }
-
-    // The external directory with its stalling sidecar, and the hard link the
-    // test keeps hold of it by.
-    let external = tempfile::tempdir().unwrap();
-    let held = tempfile::tempdir().unwrap();
-    std::fs::write(external.path().join("slow.gguf"), b"").unwrap();
-    let sidecar = external.path().join("slow.gguf.meta.json");
-    let fifo = std::ffi::CString::new(sidecar.to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
-    let link = held.path().join("gate");
-    std::fs::hard_link(&sidecar, &link).unwrap();
-    let mut gate = FifoGate {
-        sidecar: sidecar.clone(),
-        link,
-        writer: None,
-    };
-    core.runtime()
-        .block_on(core.add_backend(eidola_app_core::NewBackend {
-            id: "shelf".into(),
-            kind: eidola_app_core::BackendKind::LlamaCpp,
-            display_name: "Shelf".into(),
-            base_url: None,
-            api_key: None,
-            models_dir: Some(external.path().to_str().unwrap().into()),
-            model_overrides: None,
-            engine_path: None,
-            auto_start: false,
-        }))
-        .expect("add the llamacpp backend");
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let host = listener.local_addr().unwrap();
-    let first = format!("http://{host}/first.gguf");
-    let second = format!("http://{host}/second.gguf");
-    let pending = |cx: &mut TestAppContext, url: &str| {
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.download_pending(url))
-    };
-
-    // The first download, and a read after its acceptance that stalls on the
-    // FIFO once it has sampled the transfer list.
-    stores
-        .local_models
-        .update(cx, |s, cx| s.download(first.clone(), cx));
-    for _ in 0..400 {
-        cx.run_until_parked();
-        gate.writer = gate.open_writer();
-        if gate.writer.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        gate.writer.is_some(),
-        "a read after the first acceptance reaches the sidecar"
-    );
-    std::fs::remove_file(&sidecar).unwrap();
-    assert!(
-        pending(cx, &first),
-        "no snapshot showing the first transfer has landed, so its slot stands"
-    );
-
-    // The second download settles while the first read is still parked.
-    stores
-        .local_models
-        .update(cx, |s, cx| s.download(second.clone(), cx));
-    for _ in 0..400 {
-        cx.run_until_parked();
-        if !pending(cx, &second) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(!pending(cx, &second), "the second download settles");
-
-    // Release the parked read and let anything it would land, land. Closing
-    // the listener resets the transfers' connections, so once the parked read
-    // has finished too the runtime goes idle — which is what establishes that
-    // every read has finished, and then the last park delivers whatever any of
-    // them would still land here.
-    drop(listener);
-    drop(gate);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while core.runtime().metrics().num_alive_tasks() > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the released read and the reset transfers finish"
-        );
-        cx.run_until_parked();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    cx.run_until_parked();
-
-    let downloading: Vec<String> = stores.local_models.read_with(cx, |s, _| {
-        s.models()
-            .iter()
-            .filter(|m| matches!(m.status, LocalModelStatus::Downloading { .. }))
-            .map(|m| m.slug.clone())
-            .collect()
-    });
-    assert!(
-        downloading.contains(&"first".to_string()) && downloading.contains(&"second".to_string()),
-        "both accepted transfers keep their rows, whatever order the reads ran in: {downloading:?}"
-    );
-    assert!(!pending(cx, &first) && !pending(cx, &second));
-    assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.op_error().is_none()),
-        "neither download was refused"
-    );
-}
-
 /// **One transfer is one transfer however its URL is spelled.** App-core keys
 /// its download map by the model's slug, and `normalize_model_url` folds
 /// equivalent spellings onto it: a Hugging Face `/blob/` file page and its
 /// `/resolve/` object are the same bytes, as is either with `?download=true`.
 /// A pending key taken from the raw text separates what app-core joins — the
-/// failed row remembers the spelling that was pasted, the catalog offers its
+/// failed row remembers the spelling that was pasted, another door holds its
 /// own — so the second door missed the lookup, reached app-core, and had its
 /// "already downloading" refusal published over the transfer that was working.
 /// The key is therefore derived, by `resolve_model_download`, from the same
@@ -18973,7 +18775,7 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
     stores.local_models.update(cx, |s, _| {
         s.set_state_for_test(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![LocalModelInfo {
                 id: "wisp@local".into(),
                 slug: "wisp".into(),
@@ -18984,6 +18786,11 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
                 status: LocalModelStatus::Available,
                 last_error: Some("HTTP 500".into()),
                 on_disk: false,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: None,
             }],
         })
     });
@@ -19055,8 +18862,12 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
 
     // Two more doors onto the same model, each under a spelling of its own.
     cx.update_window(window, |_, _, cx| {
-        pane.update(cx, |p, cx| p.download_catalog(&resolve_url, cx));
-        pane.update(cx, |p, cx| p.download_catalog(&query_url, cx));
+        stores
+            .local_models
+            .update(cx, |s, cx| s.download(resolve_url.clone(), cx));
+        stores
+            .local_models
+            .update(cx, |s, cx| s.download(query_url.clone(), cx));
     })
     .unwrap();
     // The slot clears only once the answer of whichever press owns it has
@@ -19093,134 +18904,6 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
         live.models
     );
     assert_eq!(downloading[0].slug, "wisp");
-}
-
-/// **The catalog row yields its verb the way the Retry verb does.** A curated
-/// entry is `Installed` only once its file is on disk, so while a Retry-started
-/// transfer of that very entry is being set up the row went on painting a live
-/// Download onto the operation already in flight. The store makes pressing it
-/// harmless (above); this is the other half — a control over a settled decision
-/// is not a control, so the slot says what is happening instead, with no id and
-/// no probe: no tab stop, nothing to activate.
-///
-/// Staged with the real catalog URL, because the URL *is* what joins the two
-/// doors. The press is never meant to complete, so the entry's file is put on
-/// disk first: `download_local_model` refuses a file it already has before it
-/// opens any connection, which keeps the settle at teardown local to this
-/// machine. The frame is taken synchronously — pumping the executor would run
-/// the continuation and end the very state being drawn.
-#[gpui::test]
-fn backends_a_catalog_row_stands_down_while_its_transfer_starts(cx: &mut TestAppContext) {
-    use eidola_app_core::{LOCAL_MODEL_CATALOG, LocalModelInfo, LocalModelStatus};
-    use eidola_gui::backends_settings::BackendsTab;
-    use eidola_gui::probe;
-
-    cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
-    let dir = tempfile::tempdir().unwrap();
-    let entry = &LOCAL_MODEL_CATALOG[0];
-    let models_dir = dir.path().join("data").join("models");
-    std::fs::create_dir_all(&models_dir).unwrap();
-    std::fs::write(models_dir.join(entry.file_name), b"").unwrap();
-
-    let core = std::sync::Arc::new(
-        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
-    );
-    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
-    // The drain barrier; it also runs the press this test never pumps, whose
-    // refusal of a file already on disk is what lets the runtime go idle.
-    let _backing = Backing::with_app(core, dir, cx);
-
-    load_the_registry(cx, &stores);
-
-    // The reader's situation: this catalog entry's download failed and left
-    // nothing behind, so the row remembers the entry's own URL — and the
-    // catalog, seeing no file, still offers Download.
-    let seed = |cx: &mut TestAppContext| {
-        stores.local_models.update(cx, |s, _| {
-            s.set_state_for_test(eidola_app_core::LocalModelsState {
-                engine_path: None,
-                external: Vec::new(),
-                models: vec![LocalModelInfo {
-                    id: "wisp@local".into(),
-                    slug: "wisp".into(),
-                    display_name: "Wisp".into(),
-                    file_name: "wisp.gguf".into(),
-                    size_bytes: None,
-                    source_url: Some(entry.url.to_string()),
-                    status: LocalModelStatus::Available,
-                    last_error: Some("HTTP 500".into()),
-                    on_disk: false,
-                }],
-            })
-        });
-    };
-    seed(cx);
-
-    let (window, view) = open_view(cx, |window, cx| {
-        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
-    });
-    let pane = view.read_with(cx, |v, _| v.backends_pane());
-    cx.update_window(window, |_, _, cx| {
-        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
-    })
-    .unwrap();
-    draw_window(cx, window);
-    seed(cx);
-
-    let probes = |cx: &mut TestAppContext| -> Vec<String> {
-        let _probes = probes_on();
-        probe::clear_window(window.window_id().as_u64());
-        // Synchronous: `draw_window` would run the pending continuation with it.
-        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-            .unwrap();
-        let names: Vec<String> = probe::window_entries(window.window_id().as_u64())
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-        names
-    };
-
-    let before = probes(cx);
-    assert!(
-        before.contains(&"settings/backends/local/catalog/0/download".to_string()),
-        "the entry is not installed, so its door stands: {before:?}"
-    );
-
-    cx.update_window(window, |_, window, cx| {
-        pane.update(cx, |p, cx| {
-            p.retry_failed_download("wisp@local", entry.url.to_string(), window, cx)
-        });
-    })
-    .unwrap();
-    assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.download_pending(entry.url)),
-        "the retry owns this entry's transfer"
-    );
-    assert!(
-        stores.local_models.read_with(cx, |s, _| !s
-            .models()
-            .iter()
-            .any(|m| m.file_name == entry.file_name && m.on_disk)),
-        "nothing here is installed, so the row below can only be about pendingness"
-    );
-
-    let during = probes(cx);
-    assert!(
-        !during.contains(&"settings/backends/local/catalog/0/download".to_string()),
-        "the catalog must not offer a second door onto a transfer already starting: {during:?}"
-    );
-    assert!(
-        !during.contains(&"settings/backends/local/installed/0/retry".to_string()),
-        "nor may the row that started it"
-    );
-    assert!(
-        during.contains(&"settings/backends/local/catalog/1/download".to_string()),
-        "only this entry's door yields — the rest of the catalog is untouched: {during:?}"
-    );
 }
 
 /// **A transcript Retry hands the keyboard back, because pressing it takes the

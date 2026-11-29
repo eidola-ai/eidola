@@ -1447,7 +1447,7 @@ fn space_streaming_turn_reads_loading_model_while_its_engine_warms(cx: &mut Test
 
     let warming = |status: eidola_app_core::LocalModelStatus| eidola_app_core::LocalModelsState {
         engine_path: Some("/opt/eidola/llama-server".into()),
-        external: Vec::new(),
+        folders: Vec::new(),
         models: vec![eidola_app_core::LocalModelInfo {
             id: "gemma-4-E4B_q4_0-it@local".into(),
             slug: "gemma-4-E4B_q4_0-it".into(),
@@ -1458,6 +1458,11 @@ fn space_streaming_turn_reads_loading_model_while_its_engine_warms(cx: &mut Test
             status,
             last_error: None,
             on_disk: true,
+            spec: None,
+            origin: eidola_app_core::LocalModelOrigin::Managed,
+            path: None,
+            sha256: None,
+            integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
         }],
     };
     let scene = |cx: &mut TestAppContext, status: eidola_app_core::LocalModelStatus| {
@@ -3303,30 +3308,9 @@ fn chrome_menu_opens_on_wordmark_click(cx: &mut TestAppContext) {
 // ---------------------------------------------------------------------------
 
 fn local_models_fixture() -> eidola_app_core::LocalModelsState {
-    use eidola_app_core::{
-        ExternalEngineBackend, LocalModelInfo, LocalModelStatus, LocalModelsState,
-    };
+    use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState};
     LocalModelsState {
         engine_path: Some("/opt/homebrew/bin/llama-server".into()),
-        external: vec![ExternalEngineBackend {
-            backend_id: "my-box".into(),
-            display_name: "My box".into(),
-            enabled: true,
-            models_dir: "/Users/me/models".into(),
-            engine_path: Some("/opt/homebrew/bin/llama-server".into()),
-            auto_start: true,
-            models: vec![LocalModelInfo {
-                id: "qwen3-8b@my-box".into(),
-                slug: "qwen3-8b".into(),
-                display_name: "Qwen3 8B".into(),
-                file_name: "qwen3-8b.gguf".into(),
-                size_bytes: Some(5_200_000_000),
-                source_url: None,
-                status: LocalModelStatus::Available,
-                last_error: None,
-                on_disk: true,
-            }],
-        }],
         models: vec![
             LocalModelInfo {
                 id: "tiny-a@local".into(),
@@ -3338,6 +3322,11 @@ fn local_models_fixture() -> eidola_app_core::LocalModelsState {
                 status: LocalModelStatus::Available,
                 last_error: None,
                 on_disk: true,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
             },
             LocalModelInfo {
                 id: "tiny-b@local".into(),
@@ -3353,12 +3342,18 @@ fn local_models_fixture() -> eidola_app_core::LocalModelsState {
                 },
                 last_error: None,
                 on_disk: true,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
             },
         ],
+        folders: Vec::new(),
     }
 }
 
-/// A registry fixture: the two singletons plus one llamacpp external.
+/// A registry fixture: the two singletons plus one OpenAI-compatible server.
 fn backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
     use eidola_app_core::{BackendInfo, BackendKind};
     vec![
@@ -3369,10 +3364,7 @@ fn backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -3384,25 +3376,19 @@ fn backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
         BackendInfo {
             id: "my-box".into(),
-            kind: BackendKind::LlamaCpp,
+            kind: BackendKind::OpenAi,
             display_name: "My box".into(),
             enabled: true,
-            base_url: None,
+            base_url: Some("http://192.168.1.20:8000".into()),
             has_api_key: false,
-            models_dir: Some("/Users/me/models".into()),
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 1,
@@ -3411,7 +3397,7 @@ fn backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
 }
 
 #[gpui::test]
-fn backends_pane_probes_cover_installed_catalog_and_url(cx: &mut TestAppContext) {
+fn backends_pane_probes_cover_added_found_and_url(cx: &mut TestAppContext) {
     use eidola_gui::backends_settings::{BackendsSettingsView, BackendsTab};
 
     let _guard = probes_on();
@@ -3448,21 +3434,21 @@ fn backends_pane_probes_cover_installed_catalog_and_url(cx: &mut TestAppContext)
         "no override → no warning band: {names:?}"
     );
 
-    // The Local tab: the singleton toggle, installed-model verbs, catalog,
+    // The Local tab: the singleton toggle, added-model verbs, the Find verb,
     // and the paste-a-URL row.
     view.update(cx, |v, cx| v.select_tab(BackendsTab::Local, cx));
     let names = fresh_names(cx, window);
     for expected in [
         "settings/backends/local/toggle",
-        // The Available model affords load + delete; the Loaded one,
-        // pin + unload.
+        // The Available model affords load + delete + forget; the Loaded
+        // one, pin + unload.
         "settings/backends/local/installed/0/load",
         "settings/backends/local/installed/0/delete",
+        "settings/backends/local/installed/0/forget",
         "settings/backends/local/installed/1/pin",
         "settings/backends/local/installed/1/unload",
-        // No fixture file matches a catalog entry, so every catalog row
-        // affords download.
-        "settings/backends/local/catalog/0/download",
+        // Detection runs only when asked.
+        "settings/backends/local/find",
         // The paste-a-URL affordances.
         "settings/backends/local/url",
         "settings/backends/local/url/download",
@@ -3473,59 +3459,42 @@ fn backends_pane_probes_cover_installed_catalog_and_url(cx: &mut TestAppContext)
         );
     }
 
-    // The External tab: the llamacpp backend's toggle/remove/autostart, its
-    // scanned model's load verb, and the add-a-backend affordances.
+    // The External tab: the server's toggle/remove and the add-a-backend
+    // affordance.
     view.update(cx, |v, cx| v.select_tab(BackendsTab::External, cx));
     let names = fresh_names(cx, window);
     for expected in [
         "settings/backends/my-box/toggle",
         "settings/backends/my-box/remove",
-        "settings/backends/my-box/autostart",
-        // The llamacpp backend's scanned model affords load (never delete —
-        // the file is the user's).
-        "settings/backends/my-box/model/0/load",
-        // The add-a-backend affordances.
         "settings/backends/add/openai",
-        "settings/backends/add/llamacpp",
     ] {
         assert!(
             names.contains(&expected.to_string()),
             "external-tab probe {expected:?} missing; recorded: {names:?}"
         );
     }
-    // The user-owned file must never afford deletion through Eidola.
-    assert!(
-        !names.contains(&"settings/backends/my-box/model/0/delete".to_string()),
-        "a llamacpp backend's files are the user's: {names:?}"
-    );
 
     probe::set_probes_enabled(false);
 }
 
-/// A catalog entry whose download failed leaves a row named exactly like the
-/// entry, with no file behind it. "Installed" *replaces* the Download verb,
-/// so reading that row as installed would take away the retry the row's own
-/// error line is asking for.
+/// A model that is not Eidola's file affords Forget and never Delete, and a
+/// changed one affords Accept and nothing that would load it.
 #[gpui::test]
-fn a_failed_catalog_download_still_affords_downloading(cx: &mut TestAppContext) {
+fn an_external_or_changed_model_affords_only_what_it_can_do(cx: &mut TestAppContext) {
     use eidola_gui::backends_settings::{BackendsSettingsView, BackendsTab};
 
     let _guard = probes_on();
-
-    let entry = &eidola_app_core::LOCAL_MODEL_CATALOG[0];
     let mut state = local_models_fixture();
-    state.models = vec![eidola_app_core::LocalModelInfo {
-        id: format!("{}@local", entry.id),
-        slug: entry.id.into(),
-        display_name: entry.display_name.into(),
-        file_name: entry.file_name.into(),
-        size_bytes: None,
-        source_url: None,
-        status: eidola_app_core::LocalModelStatus::Available,
-        last_error: Some("connection reset".into()),
-        on_disk: false,
-    }];
-
+    state.models.truncate(1);
+    state.models[0].origin = eidola_app_core::LocalModelOrigin::External;
+    let mut changed = state.models[0].clone();
+    changed.id = "tiny-c@local".into();
+    changed.slug = "tiny-c".into();
+    changed.display_name = "Tiny C".into();
+    changed.integrity = Some(eidola_app_core::LocalModelIntegrity::Changed {
+        found_sha256: "b".repeat(64),
+    });
+    state.models.push(changed);
     let stores = stub_stores(cx, |s| {
         s.config_state = Some(probe_config_state());
         s.eidola_trust = Some(probe_eidola_trust());
@@ -3536,13 +3505,21 @@ fn a_failed_catalog_download_still_affords_downloading(cx: &mut TestAppContext) 
         cx.new(|cx| BackendsSettingsView::new(stores, window, cx))
     });
     view.update(cx, |v, cx| v.select_tab(BackendsTab::Local, cx));
-
     let names = fresh_names(cx, window);
-    assert!(
-        names.contains(&"settings/backends/local/catalog/0/download".to_string()),
-        "a row with no file behind it must keep its Download verb: {names:?}"
-    );
-
+    for (present, name) in [
+        (true, "settings/backends/local/installed/0/load"),
+        (true, "settings/backends/local/installed/0/forget"),
+        (false, "settings/backends/local/installed/0/delete"),
+        (true, "settings/backends/local/installed/1/accept"),
+        (true, "settings/backends/local/installed/1/forget"),
+        (false, "settings/backends/local/installed/1/load"),
+    ] {
+        assert_eq!(
+            names.contains(&name.to_string()),
+            present,
+            "{name}: {names:?}"
+        );
+    }
     probe::set_probes_enabled(false);
 }
 
@@ -3567,6 +3544,11 @@ fn a_failed_download_row_affords_retry_and_dismiss(cx: &mut TestAppContext) {
         status: eidola_app_core::LocalModelStatus::Available,
         last_error: Some("HTTP 500".into()),
         on_disk: false,
+        spec: None,
+        origin: eidola_app_core::LocalModelOrigin::Managed,
+        path: None,
+        sha256: None,
+        integrity: None,
     };
 
     let open = |cx: &mut TestAppContext, row: eidola_app_core::LocalModelInfo| {
@@ -3831,61 +3813,6 @@ fn eidola_pinned_measurement_copyable_not_untrustable(cx: &mut TestAppContext) {
     probe::set_probes_enabled(false);
 }
 
-/// **One pointer press, one Space, one Enter: one activation each.** The
-/// add form's auto-start `Switch` flips its state rather than setting it, so a
-/// second handler answering the same press (a wrapper beside the widget) reads
-/// as no change, and a widget the keyboard cannot reach reads as no change too.
-#[gpui::test]
-fn backends_add_form_switch_activates_once_per_press_and_key(cx: &mut TestAppContext) {
-    use eidola_gui::backends_settings::{AddKind, BackendsSettingsView, BackendsTab};
-    use gpui::{Modifiers, VisualTestContext};
-
-    let _guard = probes_on();
-    let stores = stub_stores(cx, |s| {
-        s.backends = backends_fixture();
-    });
-    let (window, view) = open_view(cx, |window, cx| {
-        cx.new(|cx| BackendsSettingsView::new(stores, window, cx))
-    });
-    view.update(cx, |v, cx| v.select_tab(BackendsTab::External, cx));
-    cx.update_window(window, |_, window, cx| {
-        view.update(cx, |v, cx| v.begin_add(AddKind::LlamaCpp, window, cx));
-    })
-    .unwrap();
-    let entries = fresh_entries(cx, window);
-    let (_, control) = entries
-        .iter()
-        .find(|(n, _)| n == "settings/backends/add/autostart")
-        .expect("the add form's auto-start switch painted");
-    // The track sits at the row's leading edge; press it, not the label.
-    let track = gpui::point(
-        control.bounds.origin.x + gpui::px(8.),
-        control.bounds.origin.y + gpui::px(8.),
-    );
-    let auto_start = |cx: &mut TestAppContext| {
-        view.read_with(cx, |v, _| v.add_auto_start_for_test())
-            .expect("the form is open")
-    };
-    assert!(auto_start(cx), "precondition: auto-start begins on");
-
-    let mut vcx = VisualTestContext::from_window(window, cx);
-    vcx.simulate_click(track, Modifiers::default());
-    vcx.run_until_parked();
-    assert!(!auto_start(cx), "one press flips the switch exactly once");
-
-    activate_with(cx, window, "space");
-    assert!(
-        auto_start(cx),
-        "Space flips the focused switch exactly once"
-    );
-
-    press_enter(cx, window);
-    assert!(
-        !auto_start(cx),
-        "Enter flips the focused switch exactly once"
-    );
-}
-
 #[gpui::test]
 fn backends_pane_add_form_probes_appear_per_kind(cx: &mut TestAppContext) {
     use eidola_gui::backends_settings::{AddKind, BackendsSettingsView, BackendsTab};
@@ -3920,28 +3847,6 @@ fn backends_pane_add_form_probes_appear_per_kind(cx: &mut TestAppContext) {
             "openai add-form probe {expected:?} missing: {names:?}"
         );
     }
-
-    // Switching to the System llama.cpp form swaps url/key for the directory,
-    // and adds the optional engine-path input + auto-start checkbox.
-    cx.update_window(window, |_, window, cx| {
-        view.update(cx, |v, cx| v.begin_add(AddKind::LlamaCpp, window, cx));
-    })
-    .unwrap();
-    let names = fresh_names(cx, window);
-    for expected in [
-        "settings/backends/add/dir",
-        "settings/backends/add/engine-path",
-        "settings/backends/add/autostart",
-    ] {
-        assert!(
-            names.contains(&expected.to_string()),
-            "llamacpp add-form probe {expected:?} missing: {names:?}"
-        );
-    }
-    assert!(
-        !names.contains(&"settings/backends/add/url".to_string()),
-        "url input must not linger on the llamacpp form: {names:?}"
-    );
 
     probe::set_probes_enabled(false);
 }
@@ -4837,36 +4742,29 @@ fn templates_editor_referenced_rows_follow_the_live_registry(cx: &mut TestAppCon
     probe::set_probes_enabled(false);
 }
 
-/// Two enabled backends serving a model of the same name — the managed local
-/// store and a user's own llama.cpp install, which is exactly what happens when
-/// someone downloads a model Eidola also curates.
+/// A local model whose display name is a hosted model's id — two rows a
+/// picker shows with the same text, under two backends.
 fn same_name_on_two_backends() -> eidola_app_core::LocalModelsState {
-    use eidola_app_core::{
-        ExternalEngineBackend, LocalModelInfo, LocalModelStatus, LocalModelsState,
-    };
-    let model = |id: &str, slug: &str| LocalModelInfo {
-        id: id.into(),
-        slug: slug.into(),
-        display_name: "Gemma 4 E2B".into(),
-        file_name: "gemma-4-e2b.gguf".into(),
-        size_bytes: Some(3_000_000_000),
-        source_url: None,
-        status: LocalModelStatus::Available,
-        last_error: None,
-        on_disk: true,
-    };
+    use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState};
     LocalModelsState {
         engine_path: Some("/opt/homebrew/bin/llama-server".into()),
-        external: vec![ExternalEngineBackend {
-            backend_id: "my-box".into(),
-            display_name: "My box".into(),
-            enabled: true,
-            models_dir: "/Users/me/models".into(),
-            engine_path: Some("/opt/homebrew/bin/llama-server".into()),
-            auto_start: true,
-            models: vec![model("gemma-4-e2b@my-box", "gemma-4-e2b")],
+        models: vec![LocalModelInfo {
+            id: "gemma4-31b@local".into(),
+            slug: "gemma4-31b".into(),
+            display_name: "gemma4-31b".into(),
+            file_name: "gemma4-31b.gguf".into(),
+            size_bytes: Some(3_000_000_000),
+            source_url: None,
+            status: LocalModelStatus::Available,
+            last_error: None,
+            on_disk: true,
+            spec: None,
+            origin: eidola_app_core::LocalModelOrigin::Managed,
+            path: None,
+            sha256: None,
+            integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
         }],
-        models: vec![model("gemma-4-e2b@local", "gemma-4-e2b")],
+        folders: Vec::new(),
     }
 }
 
@@ -5204,6 +5102,18 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
         s.config_state = Some(probe_config_state());
         s.backends = backends_fixture();
         s.local_models = Some(same_name_on_two_backends());
+        s.models = vec![ModelInfo {
+            id: "gemma4-31b".into(),
+            sha256: None,
+            tags: Vec::new(),
+            context_length: 131_072,
+            max_output_tokens: None,
+            output_budget_class: None,
+            capabilities: ModelCapabilities::default(),
+            prompt_credits_per_token: 0.53,
+            completion_credits_per_token: 1.5,
+            request_credits: None,
+        }];
         s.templates = probe_templates();
         s.participants = Some(probe_participants());
     });
@@ -5222,13 +5132,13 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
         &entries,
         "settings/templates/editor/router/option/0/0",
         gpui::Role::Button,
-        "Gemma 4 E2B · Local",
+        "gemma4-31b · Local",
     );
     assert_probe(
         &entries,
         "settings/templates/editor/router/option/1/0",
         gpui::Role::Button,
-        "Gemma 4 E2B · My box",
+        "gemma4-31b · Via Eidola",
     );
 
     // The participant model field — the same shared widget, the same shape.
@@ -5245,13 +5155,13 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
         &entries,
         "space/inspector/participants/add/model/option/0/0",
         gpui::Role::Button,
-        "Gemma 4 E2B · Local",
+        "gemma4-31b · Local",
     );
     assert_probe(
         &entries,
         "space/inspector/participants/add/model/option/1/0",
         gpui::Role::Button,
-        "Gemma 4 E2B · My box",
+        "gemma4-31b · Via Eidola",
     );
 
     probe::set_probes_enabled(false);
@@ -5646,7 +5556,7 @@ fn space_footnote_rail_names_a_cross_space_author_the_way_the_gutter_would(
         s.config_state = Some(probe_config_state());
         s.local_models = Some(eidola_app_core::LocalModelsState {
             engine_path: Some("/opt/eidola/llama-server".into()),
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![eidola_app_core::LocalModelInfo {
                 id: "gemma-4-E4B_q4_0-it@local".into(),
                 slug: "gemma-4-E4B_q4_0-it".into(),
@@ -5657,6 +5567,11 @@ fn space_footnote_rail_names_a_cross_space_author_the_way_the_gutter_would(
                 status: eidola_app_core::LocalModelStatus::Available,
                 last_error: None,
                 on_disk: true,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
             }],
         });
     });
@@ -11256,10 +11171,7 @@ fn network_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
         enabled: true,
         base_url: url.map(Into::into),
         has_api_key: false,
-        models_dir: None,
         model_overrides: None,
-        engine_path: None,
-        auto_start: true,
         transport,
         resolved_transport: BackendTransport::Direct,
         created_at: 0,

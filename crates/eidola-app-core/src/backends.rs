@@ -2,7 +2,7 @@
 //!
 //! ## Design
 //!
-//! A **backend** is a configured inference destination. Four kinds exist
+//! A **backend** is a configured inference destination. Three kinds exist
 //! today, in decreasing expected frequency of use:
 //!
 //! - `eidola` — the confidential Eidola service (singleton). Attested
@@ -13,16 +13,14 @@
 //!   (PEM ARK/ASK overrides). Each is NULL by default, which means "use the
 //!   embedded trust-root pin baked into this build"; `update_backend`
 //!   accepts exactly this bundle for the eidola row (and nothing else).
-//! - `local` — Eidola-managed on-device models (singleton): the curated
-//!   catalog and downloads under `<data_dir>/models`, served by managed
-//!   llama.cpp engines. Gated by device capability, no account required.
+//! - `local` — on-device models (singleton): the models the reader added
+//!   (downloads under `<data_dir>/models`, and files found elsewhere — Ollama,
+//!   LM Studio, the Hugging Face cache, a folder; see `local_models`), served
+//!   by llama.cpp engines Eidola manages. No account required.
 //! - `openai` — any OpenAI-compatible HTTP server the user configures:
 //!   a self-hosted vLLM/llama.cpp/Ollama box, or a conventional provider
 //!   the user chooses to trust without confidential-computing guarantees.
 //!   Plain HTTPS + optional bearer key; no credential spend.
-//! - `llamacpp` — a user-owned llama.cpp install: Eidola scans the
-//!   backend's `models_dir` and starts/stops `llama-server` engines on
-//!   demand, but does **not** manage (download/delete) the model files.
 //!
 //! The planned self-hosted-device routing (an Eidola instance on your own
 //! Mac serving your phone) slots in as a future kind: one enum variant, one
@@ -68,12 +66,10 @@ pub const LOCAL_BACKEND_ID: &str = "local";
 pub enum BackendKind {
     /// The confidential Eidola service (singleton).
     Eidola,
-    /// Eidola-managed on-device models (singleton).
+    /// On-device models served by managed llama.cpp engines (singleton).
     Local,
     /// A user-configured OpenAI-compatible server.
     OpenAi,
-    /// A user-owned llama.cpp install whose engines Eidola manages.
-    LlamaCpp,
 }
 
 impl BackendKind {
@@ -82,7 +78,6 @@ impl BackendKind {
             BackendKind::Eidola => "eidola",
             BackendKind::Local => "local",
             BackendKind::OpenAi => "openai",
-            BackendKind::LlamaCpp => "llamacpp",
         }
     }
 
@@ -91,7 +86,6 @@ impl BackendKind {
             "eidola" => Some(BackendKind::Eidola),
             "local" => Some(BackendKind::Local),
             "openai" => Some(BackendKind::OpenAi),
-            "llamacpp" => Some(BackendKind::LlamaCpp),
             _ => None,
         }
     }
@@ -99,7 +93,7 @@ impl BackendKind {
     /// Whether this kind serves models through locally managed llama.cpp
     /// engines (vs. a remote catalog fetch).
     pub fn is_engine_backed(self) -> bool {
-        matches!(self, BackendKind::Local | BackendKind::LlamaCpp)
+        matches!(self, BackendKind::Local)
     }
 }
 
@@ -202,8 +196,7 @@ impl std::fmt::Display for BackendTransport {
 /// external backend is reached directly by default** and follows it only
 /// when it is set to [`Self::Default`]: turning Tor on for the profile never
 /// moves an OpenAI-compatible server the reader configured onto Tor unasked.
-/// Local engines (`local`, `llamacpp`) run on this machine and are always
-/// direct. An external backend reached any way but directly must be an
+/// The local engines run on this machine and are always direct. An external backend reached any way but directly must be an
 /// `https` URL on a public host ([`check_external_target`]).
 ///
 /// **Serialized by the local control protocol** ([`crate::ipc`]) and stored
@@ -479,14 +472,8 @@ pub struct BackendInfo {
     pub enabled: bool,
     pub base_url: Option<String>,
     pub has_api_key: bool,
-    pub models_dir: Option<String>,
     /// Manually pinned model list; `None` = trust the backend's listing.
     pub model_overrides: Option<Vec<String>>,
-    /// `llamacpp` only: explicit `llama-server` path; `None` = discover it.
-    pub engine_path: Option<String>,
-    /// `llamacpp` only: may a request auto-start an engine on demand? The
-    /// `local` backend always auto-starts (it's Eidola's own engine).
-    pub auto_start: bool,
     /// What its row says its requests are carried over: the profile's
     /// transport, or one of its own.
     pub transport: TransportSetting,
@@ -513,10 +500,7 @@ impl BackendInfo {
             enabled: row.enabled,
             base_url: row.base_url.clone(),
             has_api_key: row.api_key.is_some(),
-            models_dir: row.models_dir.clone(),
             model_overrides: parse_overrides(row.model_overrides.as_deref())?,
-            engine_path: row.engine_path.clone(),
-            auto_start: row.auto_start,
             transport: setting.clone(),
             resolved_transport: setting.resolve(default),
             created_at: row.created_at,
@@ -626,13 +610,7 @@ pub struct NewBackend {
     pub display_name: String,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
-    pub models_dir: Option<String>,
     pub model_overrides: Option<Vec<String>>,
-    /// `llamacpp` only: explicit `llama-server` path (`None` = discover it).
-    pub engine_path: Option<String>,
-    /// `llamacpp` only: whether a request may auto-start an engine. Ignored
-    /// (and required `true`) for other kinds.
-    pub auto_start: bool,
 }
 
 /// Partial update of an external backend's configuration. `None` leaves the
@@ -642,12 +620,7 @@ pub struct BackendUpdate {
     pub display_name: Option<String>,
     pub base_url: Option<Option<String>>,
     pub api_key: Option<Option<String>>,
-    pub models_dir: Option<Option<String>>,
     pub model_overrides: Option<Option<Vec<String>>>,
-    /// `llamacpp` only: set/clear the explicit engine path.
-    pub engine_path: Option<Option<String>>,
-    /// `llamacpp` only: flip request-triggered auto-start.
-    pub auto_start: Option<bool>,
     /// `eidola` only: set/clear the enclave-measurement override list (a JSON
     /// array of `config::TrustedMeasurement`: SEV-SNP pins in the
     /// `tinfoil_verifier::SevSnpPin` shape, the build's TDX pin whole).
@@ -744,8 +717,8 @@ impl Inner {
         Ok(row)
     }
 
-    /// Add an external backend (kind `openai` or `llamacpp`), or revive a
-    /// soft-removed row with the same id. Emits [`Change::Backends`].
+    /// Add an external backend (kind `openai`), or revive a soft-removed row
+    /// with the same id. Emits [`Change::Backends`].
     pub(crate) async fn add_backend(&self, new: NewBackend) -> Result<BackendInfo, AppError> {
         validate_backend_id(&new.id)?;
         // Taken after validation, so a rejected id allocates no gate. A revive
@@ -767,26 +740,6 @@ impl Inner {
                             .into(),
                     });
                 }
-                // `engine_path` / `auto_start` are engine-backed concerns.
-                if new
-                    .engine_path
-                    .as_deref()
-                    .is_some_and(|p| !p.trim().is_empty())
-                    || !new.auto_start
-                {
-                    return Err(AppError::Config {
-                        message: "engine path and auto-start apply only to llama.cpp backends"
-                            .into(),
-                    });
-                }
-            }
-            BackendKind::LlamaCpp => {
-                let dir = new.models_dir.as_deref().unwrap_or("").trim();
-                if dir.is_empty() {
-                    return Err(AppError::Config {
-                        message: "a llama.cpp backend needs a models directory".into(),
-                    });
-                }
             }
         }
 
@@ -795,17 +748,6 @@ impl Inner {
             new.id.clone()
         } else {
             new.display_name.trim().to_string()
-        };
-        // Only `llamacpp` carries an engine path / auto-start flag; every
-        // other kind stores `None` + the always-on default.
-        let (engine_path, auto_start) = match new.kind {
-            BackendKind::LlamaCpp => (
-                new.engine_path
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty()),
-                new.auto_start,
-            ),
-            _ => (None, true),
         };
         let row = db::BackendRow {
             id: new.id.clone(),
@@ -816,10 +758,7 @@ impl Inner {
                 .base_url
                 .map(|u| u.trim().trim_end_matches('/').to_string()),
             api_key: new.api_key.filter(|k| !k.trim().is_empty()),
-            models_dir: new.models_dir.map(|d| d.trim().to_string()),
             model_overrides: overrides_to_json(new.model_overrides.as_deref()),
-            engine_path,
-            auto_start,
             // The connection + trust bundle is the eidola row's alone; external
             // backends never carry it.
             trusted_measurements: None,
@@ -871,10 +810,9 @@ impl Inner {
     /// `eidola` row accepts exactly its connection + trust bundle
     /// (base_url / trusted_measurements / hardware CAs — each clearable back
     /// to NULL = the embedded pin) and its transport; `local` is built in and
-    /// accepts nothing; `openai` / `llamacpp` accept their own fields but
-    /// never the trust bundle; `openai` accepts a transport, judged with its
-    /// URL ([`check_external_target`]), and `llamacpp` only `direct`. Emits
-    /// [`Change::Backends`] on success.
+    /// accepts nothing; `openai` accepts its own fields but never the trust
+    /// bundle, and a transport, judged with its URL
+    /// ([`check_external_target`]). Emits [`Change::Backends`] on success.
     pub(crate) async fn update_backend(
         &self,
         id: &str,
@@ -900,10 +838,7 @@ impl Inner {
             || update.hardware_intermediate_ca.is_some();
         let touches_external = update.display_name.is_some()
             || update.api_key.is_some()
-            || update.models_dir.is_some()
-            || update.model_overrides.is_some()
-            || update.engine_path.is_some()
-            || update.auto_start.is_some();
+            || update.model_overrides.is_some();
 
         match kind {
             BackendKind::Local => {
@@ -936,27 +871,11 @@ impl Inner {
                     self.check_transport_supported(&setting.resolve(&default))?;
                 }
             }
-            BackendKind::OpenAi | BackendKind::LlamaCpp => {
-                // A local engine runs on this machine: it is reached
-                // directly, and its row says so.
-                if kind == BackendKind::LlamaCpp
-                    && update
-                        .transport
-                        .as_ref()
-                        .is_some_and(|t| *t != TransportSetting::DIRECT)
-                {
-                    return Err(AppError::Config {
-                        message: "a llama.cpp backend runs on this machine and is reached only \
-                                  directly"
-                            .into(),
-                    });
-                }
+            BackendKind::OpenAi => {
                 // An external backend reached any way but directly needs an
                 // https URL on a public host, judged against the setting and
                 // the URL as they will stand after this write.
-                if kind == BackendKind::OpenAi
-                    && (update.transport.is_some() || update.base_url.is_some())
-                {
+                if update.transport.is_some() || update.base_url.is_some() {
                     let setting = match update.transport.as_ref() {
                         Some(setting) => setting.clone(),
                         None => TransportSetting::of_row(&row)?,
@@ -977,32 +896,8 @@ impl Inner {
                             .into(),
                     });
                 }
-                // `engine_path` / `auto_start` are engine-backed concerns;
-                // refuse them on an `openai` backend rather than silently
-                // storing an inert value.
-                if (update.engine_path.is_some() || update.auto_start.is_some())
-                    && kind != BackendKind::LlamaCpp
-                {
-                    return Err(AppError::Config {
-                        message: "engine path and auto-start apply only to llama.cpp backends"
-                            .into(),
-                    });
-                }
             }
         }
-
-        // Repointing a backend at another models directory (or another
-        // `llama-server`) changes what `<slug>@<id>` *means*, so the engines
-        // already running under that id belong to a configuration that is
-        // about to stop existing — see [`Self::retire_backend_engines`].
-        let repointed = update
-            .models_dir
-            .as_ref()
-            .is_some_and(|d| d.as_deref() != row.models_dir.as_deref())
-            || update.engine_path.as_ref().is_some_and(|p| {
-                p.as_deref().map(|p| p.trim()).filter(|p| !p.is_empty())
-                    != row.engine_path.as_deref()
-            });
 
         let overrides_json = update
             .model_overrides
@@ -1028,13 +923,7 @@ impl Inner {
                     .as_ref()
                     .map(|o| o.as_deref().map(|u| u.trim().trim_end_matches('/'))),
                 update.api_key.as_ref().map(|o| o.as_deref()),
-                update.models_dir.as_ref().map(|o| o.as_deref()),
                 overrides_json.as_ref().map(|o| o.as_deref()),
-                update
-                    .engine_path
-                    .as_ref()
-                    .map(|o| o.as_deref().map(|p| p.trim()).filter(|p| !p.is_empty())),
-                update.auto_start,
                 update
                     .trusted_measurements
                     .as_ref()
@@ -1101,9 +990,6 @@ impl Inner {
         }
         if forgotten > 0 {
             db::truncate_log_after_forgetting_keys(&conn).await;
-        }
-        if repointed {
-            self.retire_engines_for(id).await;
         }
         self.bus.emit(Change::Backends);
         Ok(())
@@ -1232,7 +1118,8 @@ impl Inner {
     ///   `GET /v1/models` with the backend's key. "OpenAI-compatible" does
     ///   not guarantee that endpoint, so a failed fetch surfaces an error
     ///   that suggests pinning models manually.
-    /// - `local` / `llamacpp` → the currently loaded engines.
+    /// - `local` → the added models that can be loaded
+    ///   ([`crate::LocalModelInfo::selectable`]).
     pub(crate) async fn backend_models(&self, id: &str) -> Result<Vec<ModelInfo>, AppError> {
         let conn = self.db_conn().await?;
         let row = db::get_backend(&conn, id)
@@ -1255,10 +1142,9 @@ impl Inner {
     /// request went to a destination the reader never exposed, carrying the
     /// replacement's credential, and its answer went back to the caller. Every
     /// destination here comes from `row`: the Eidola configuration, an external
-    /// backend's URL and key, a `llamacpp` backend's models directory. (The
-    /// managed `local` store is the one exception, and an honest one: it is a
-    /// built-in that cannot be removed or re-added, and its directory is not a
-    /// row field at all.)
+    /// backend's URL and key. (The `local` backend is the one exception, and an
+    /// honest one: it is a built-in that cannot be removed or re-added, and its
+    /// models are the `local_model` table, not row fields.)
     pub(crate) async fn backend_models_for_row(
         &self,
         row: &db::BackendRow,
@@ -1327,66 +1213,47 @@ impl Inner {
                     .map(|m| plain_model_info(qualified_model_id(&m.id, &row.id)))
                     .collect())
             }
-            BackendKind::Local | BackendKind::LlamaCpp => {
-                let models = if kind == BackendKind::Local {
-                    self.local_models_state().await?.models
-                } else {
-                    // This row's directory, not whatever the id names now.
-                    match row.models_dir.as_deref() {
-                        Some(dir) => {
-                            self.scan_engine_dir(&row.id, std::path::Path::new(dir))
-                                .await
-                        }
-                        None => Vec::new(),
-                    }
-                };
-                // Every on-disk model is selectable — a request against an
-                // unloaded one loads its engine on demand. `on_disk` is the
-                // whole test, because a snapshot row is not always a file:
-                // one still downloading has only a `.part`, and a failed
-                // download leaves a row carrying nothing but its error.
-                // Offering either would hand the picker an id that can only
-                // fail at load time; both stay visible in the model *list*,
-                // where the error is the point. Context length is reported
-                // for running engines; 0 for not-yet-loaded models (honest:
-                // it's not known until the engine starts).
-                Ok(models
+            BackendKind::Local => {
+                // **Selectable = added**: a row of the `local_model` table whose
+                // file is present and whose hash stands. A request against an
+                // unloaded one loads its engine on demand. A download in flight
+                // or a failed one is a row of the *listing* only, where its
+                // progress or its error is the point; a changed model waits for
+                // its new hash to be accepted; a file this profile never added
+                // is detected, not offered. Context length is reported for a
+                // running engine, 0 otherwise (honest: it is not known until the
+                // engine starts).
+                Ok(self
+                    .local_models_state()
+                    .await?
+                    .models
                     .into_iter()
-                    .filter(|m| m.on_disk)
-                    .filter_map(|m| match m.status {
-                        crate::local_models::LocalModelStatus::Loaded {
-                            context_tokens, ..
-                        } => Some(ModelInfo {
+                    .filter(|m| m.selectable())
+                    .map(|m| {
+                        let context_length = match m.status {
+                            crate::local_models::LocalModelStatus::Loaded {
+                                context_tokens,
+                                ..
+                            } => context_tokens as u64,
+                            _ => 0,
+                        };
+                        ModelInfo {
                             id: m.id,
                             sha256: None,
                             tags: Vec::new(),
-                            context_length: context_tokens as u64,
-                            // A local model is a file someone supplied. What
-                            // it can do is a property of the chat template
-                            // baked into that file, which this build has never
-                            // seen — so there is no declaration to make, and
-                            // saying nothing is the only honest answer.
+                            context_length,
+                            // A local model is a file someone supplied. What it
+                            // can do is a property of the chat template baked
+                            // into that file, which this build has never seen —
+                            // so there is no declaration to make, and saying
+                            // nothing is the only honest answer.
                             max_output_tokens: None,
                             output_budget_class: None,
                             capabilities: ModelCapabilities::default(),
                             prompt_credits_per_token: 0.0,
                             completion_credits_per_token: 0.0,
                             request_credits: None,
-                        }),
-                        crate::local_models::LocalModelStatus::Available
-                        | crate::local_models::LocalModelStatus::Loading => Some(ModelInfo {
-                            id: m.id,
-                            sha256: None,
-                            tags: Vec::new(),
-                            context_length: 0,
-                            max_output_tokens: None,
-                            output_budget_class: None,
-                            capabilities: ModelCapabilities::default(),
-                            prompt_credits_per_token: 0.0,
-                            completion_credits_per_token: 0.0,
-                            request_credits: None,
-                        }),
-                        crate::local_models::LocalModelStatus::Downloading { .. } => None,
+                        }
                     })
                     .collect())
             }
@@ -1708,12 +1575,7 @@ mod tests {
 
     #[test]
     fn kind_round_trips() {
-        for kind in [
-            BackendKind::Eidola,
-            BackendKind::Local,
-            BackendKind::OpenAi,
-            BackendKind::LlamaCpp,
-        ] {
+        for kind in [BackendKind::Eidola, BackendKind::Local, BackendKind::OpenAi] {
             assert_eq!(BackendKind::parse(kind.as_str()), Some(kind));
         }
         assert_eq!(BackendKind::parse("nonsense"), None);

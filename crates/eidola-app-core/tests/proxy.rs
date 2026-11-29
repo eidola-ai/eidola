@@ -156,10 +156,7 @@ fn external_key(core: &AppCore, mock: &chat_harness::MockServer) -> String {
             display_name: "Acme".into(),
             base_url: Some(mock.base_url.clone()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         })
         .await
         .expect("add");
@@ -1488,24 +1485,19 @@ fn an_oversized_answer_is_recorded_as_the_truncation_it_is() {
     });
 }
 
-/// REGRESSION: **the registry is authoritative for engine membership; the scan
-/// only decorates.**
+/// REGRESSION: **the listing offers what the route would serve, and the
+/// route serves only what the change gate passes.**
 ///
-/// `lease_engine` reads the in-memory registry and never touches the
-/// filesystem, so an engine whose backing `.gguf` was renamed or deleted — or
-/// whose model directory stopped being readable — stays ready and stays
-/// serviceable: `open_proxy_route` leases it before the exposure guard is even
-/// consulted. `backend_models` derives its candidates from a *directory scan*,
-/// so the model was missing from `/v1/models` while the proxy went on answering
-/// requests for it. A capability statement that hides a capability is the one
-/// thing this surface must not be.
-///
-/// The fixture is exactly that state and nothing else: a ready engine in the
-/// registry, an empty models directory, `Loaded` exposure.
+/// A running engine is not enough: the lease reads the model's row first
+/// (`local_model_for_turn`), so an engine whose model is not added — forgotten
+/// while it ran, or never added — is refused there, and a listing that offered
+/// it would promise a model every request for it is refused. Under `Loaded`
+/// the listing is the leasable engines whose model is selectable: the same
+/// two halves the route asks.
 #[test]
-fn a_ready_engine_whose_file_vanished_is_still_offered() {
+fn a_ready_engine_offers_only_a_model_the_route_would_serve() {
     run(|| {
-        let (_mock, core, _dir) = core_for(MockConfig::default());
+        let (mock, core, _dir) = core_for(MockConfig::default());
         let key = core.runtime().block_on(async {
             core.set_proxy_backend_exposed("local".to_string(), true)
                 .await
@@ -1515,24 +1507,31 @@ fn a_ready_engine_whose_file_vanished_is_still_offered() {
                 .expect("mint")
                 .key
         });
-        // A ready engine the scan can never find — there is no file behind it,
-        // which is precisely the state the status menu already names
-        // "(file missing)" and the route already serves.
+        // One ready engine with no model behind it, one with an added model.
         core.test_register_loaded_local_model("local", "orphaned", 5199);
+        chat_harness::local_engine(&core, "added", mock.port());
         let core = Arc::new(core);
         let runtime = core.runtime();
 
         let (status, body) = runtime.block_on(exchange(&core, &get("/v1/models", Some(&key))));
         assert_eq!(status, 200, "{body}");
+        assert!(body.contains("added@local"), "{body}");
         assert!(
-            body.contains("orphaned@local"),
-            "a model the proxy will serve has to be in its listing: {body}"
+            !body.contains("orphaned@local"),
+            "an engine the route would refuse is not offered: {body}"
         );
-
-        // And nothing else was invented: an engine-backed backend under
-        // `Loaded` offers what is running and no more.
         let listed = body.matches("\"id\"").count();
-        assert_eq!(listed, 1, "one ready engine, one entry: {body}");
+        assert_eq!(listed, 1, "one servable engine, one entry: {body}");
+
+        let (status, body) = runtime.block_on(exchange(
+            &core,
+            &post(
+                "/v1/chat/completions",
+                &key,
+                r#"{"model":"orphaned@local","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+        ));
+        assert_ne!(status, 200, "and the route refuses it: {body}");
     });
 }
 
@@ -1777,10 +1776,7 @@ fn a_request_that_cannot_be_built_is_still_recorded() {
                 // A newline cannot travel in a header value, so the request
                 // refuses at the build — after the route is open.
                 api_key: Some("bad\nkey".into()),
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add");
@@ -1875,10 +1871,7 @@ fn a_streamed_ask_carries_only_the_options_the_caller_sent() {
                 display_name: "Acme".into(),
                 base_url: Some(mock.base_url.clone()),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add");
@@ -1947,10 +1940,7 @@ fn a_removed_backend_takes_its_exposure_with_it() {
             display_name: "Acme".into(),
             base_url: Some(url.into()),
             api_key: key.map(str::to_string),
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         };
         core.runtime().block_on(async {
             core.add_backend(external("https://first.example", None))
@@ -2052,10 +2042,7 @@ fn a_proxied_completion_carries_no_user_agent() {
                 display_name: "A capture server".into(),
                 base_url: Some(format!("http://127.0.0.1:{port}")),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add the capture backend");
@@ -2139,10 +2126,7 @@ fn a_backend_that_never_answers_does_not_take_the_listing_with_it() {
                 display_name: "A wedged server".into(),
                 base_url: Some(format!("http://127.0.0.1:{wedged_port}")),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add the wedged backend");
@@ -2319,10 +2303,7 @@ fn a_proxied_completion_does_not_follow_a_redirect() {
                 display_name: "Acme".into(),
                 base_url: Some(format!("http://127.0.0.1:{backend_port}")),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add");
@@ -2820,91 +2801,68 @@ fn a_local_exposure_withdrawn_mid_request_starts_no_engine() {
     });
 }
 
-/// REGRESSION: **a backend's auto-start is read where the engine would start,
-/// and so is its exposure.**
+/// REGRESSION: **a backend's exposure is read where the engine would start.**
 ///
-/// `auto_start` came from the row captured at resolution, and turning it off
-/// neither bumps the backend's epoch nor retires anything — so a request that
-/// had resolved before the reader withdrew it still started `llama-server`.
-/// The proxy's exposure of the backend is the same kind of permission and was
-/// carried the same way. Both are now one read at the start decision; the
-/// spawn counter says whether a subprocess was started at all.
+/// The proxy's exposure of a backend came from the row captured at
+/// resolution, and withdrawing it neither bumps the backend's epoch nor
+/// retires anything — so a request that had resolved before the reader
+/// withdrew it still started `llama-server`. It is now read at the start
+/// decision; the spawn counter says whether a subprocess was started at all.
 #[test]
 fn a_backend_permission_withdrawn_mid_request_starts_no_engine() {
-    for withdraw_exposure in [false, true] {
-        run(move || {
-            let (_mock, core, dir) = core_for(MockConfig::default());
-            let models = dir.path().join("models");
-            std::fs::create_dir_all(&models).expect("models dir");
-            std::fs::write(models.join("m.gguf"), b"gguf").expect("model file");
-            let engine = write_exiting_engine(dir.path());
-            let key = core.runtime().block_on(async {
-                core.update_proxy_settings(ProxySettingsUpdate {
-                    local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
-                    ..Default::default()
-                })
+    run(move || {
+        let (_mock, core, dir) = core_for(MockConfig::default());
+        exiting_local_engine(&core, dir.path());
+        let key = core.runtime().block_on(async {
+            core.update_proxy_settings(ProxySettingsUpdate {
+                local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
+                ..Default::default()
+            })
+            .await
+            .expect("open the permission");
+            core.set_proxy_backend_exposed("local".to_string(), true)
                 .await
-                .expect("open the permission");
-                core.add_backend(engine_backend("acme", &models, &engine))
-                    .await
-                    .expect("add");
-                core.set_proxy_backend_exposed("acme".to_string(), true)
-                    .await
-                    .expect("expose");
-                core.create_proxy_key("a tool".to_string())
-                    .await
-                    .expect("mint")
-                    .key
-            });
-            let core = Arc::new(core);
-            let runtime = core.runtime();
-
-            let mut window = core.test_open_proxy_authorized_window();
-            let asking = {
-                let core = Arc::clone(&core);
-                runtime.spawn(async move {
-                    exchange(
-                        &core,
-                        &post(
-                            "/v1/chat/completions",
-                            &key,
-                            r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
-                        ),
-                    )
-                    .await
-                })
-            };
-            let (status, body) = runtime.block_on(async {
-                // Past resolution: the row is in hand. Withdraw while the
-                // request waits between its authorization and the start.
-                let resume = window.recv().await.expect("the authorized request waits");
-                if withdraw_exposure {
-                    core.set_proxy_backend_exposed("acme".to_string(), false)
-                        .await
-                        .expect("withdraw the exposure");
-                } else {
-                    core.update_backend(
-                        "acme".to_string(),
-                        eidola_app_core::BackendUpdate {
-                            auto_start: Some(false),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .expect("turn auto-start off");
-                }
-                let _ = resume.send(());
-                asking.await.expect("the request finishes")
-            });
-            assert!(status >= 400, "{status} {body}");
-            assert_eq!(
-                core.test_engine_spawn_count(),
-                0,
-                "no subprocess was started after the permission was withdrawn \
-                 (exposure withdrawn: {withdraw_exposure}): {status} {body}"
-            );
+                .expect("expose");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
         });
-    }
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+
+        let mut window = core.test_open_proxy_authorized_window();
+        let asking = {
+            let core = Arc::clone(&core);
+            runtime.spawn(async move {
+                exchange(
+                    &core,
+                    &post(
+                        "/v1/chat/completions",
+                        &key,
+                        r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
+                    ),
+                )
+                .await
+            })
+        };
+        let (status, body) = runtime.block_on(async {
+            // Past resolution: the row is in hand. Withdraw while the request
+            // waits between its authorization and the start.
+            let resume = window.recv().await.expect("the authorized request waits");
+            core.set_proxy_backend_exposed("local".to_string(), false)
+                .await
+                .expect("withdraw the exposure");
+            let _ = resume.send(());
+            asking.await.expect("the request finishes")
+        });
+        assert!(status >= 400, "{status} {body}");
+        assert_eq!(
+            core.test_engine_spawn_count(),
+            0,
+            "no subprocess was started after the permission was withdrawn: {status} {body}"
+        );
+    });
 }
 
 /// A `llama-server` stand-in that starts and exits at once: enough for the
@@ -2917,23 +2875,25 @@ fn write_exiting_engine(dir: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// A `llamacpp` backend with its own models directory and engine.
-fn engine_backend(
-    id: &str,
-    models_dir: &std::path::Path,
-    engine: &str,
-) -> eidola_app_core::NewBackend {
-    eidola_app_core::NewBackend {
-        id: id.into(),
-        kind: eidola_app_core::BackendKind::LlamaCpp,
-        display_name: "Acme".into(),
-        base_url: None,
-        api_key: None,
-        models_dir: Some(models_dir.to_string_lossy().into_owned()),
-        model_overrides: None,
-        engine_path: Some(engine.to_string()),
-        auto_start: true,
-    }
+/// The local model `m`, added, with an engine binary that starts and exits
+/// at once (`write_exiting_engine`).
+fn exiting_local_engine(core: &AppCore, dir: &std::path::Path) {
+    core.runtime()
+        .block_on(core.test_add_local_model("m"))
+        .expect("add the model");
+    core.set_llama_server_path(Some(write_exiting_engine(dir)))
+        .expect("engine path");
+}
+
+/// Retire the `local` backend's incarnation, as a disable does, and enable it
+/// again: the same id, a new epoch.
+async fn retire_and_re_enable_local(core: &AppCore) {
+    core.set_backend_enabled("local".to_string(), false)
+        .await
+        .expect("disable");
+    core.set_backend_enabled("local".to_string(), true)
+        .await
+        .expect("enable");
 }
 
 /// REGRESSION: **the proxy reads an event's data as one value, so a payload
@@ -3212,10 +3172,7 @@ fn a_backend_replaced_mid_listing_is_never_asked_for_its_catalog() {
             display_name: "Acme".into(),
             base_url: Some(url.into()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         };
         let key = core.runtime().block_on(async {
             core.add_backend(external(&authorized.base_url))
@@ -3265,22 +3222,18 @@ fn a_backend_replaced_mid_listing_is_never_asked_for_its_catalog() {
 /// REGRESSION: **the listing offers only engines the lease would take.**
 ///
 /// `/v1/models` matched a registry snapshot taken *before* its authorizing read
-/// to the authorized row by backend id alone, so a remove-and-re-add between
-/// the two published the retired incarnation's engine — a model in the
-/// capability statement that every request for it was refused. The listing now
-/// asks the lease's own predicate for the incarnation it authorized.
+/// to the authorized row by backend id alone, so a retirement and a fresh load
+/// between the two published the retired incarnation's engine — a model in
+/// the capability statement that every request for it was refused. The
+/// listing now asks the lease's own predicate for the incarnation it
+/// authorized.
 #[test]
 fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
     run(|| {
         let (mock, core, dir) = core_for(MockConfig::default());
-        let models = dir.path().join("models");
-        std::fs::create_dir_all(&models).expect("models dir");
-        let engine = write_exiting_engine(dir.path());
+        exiting_local_engine(&core, dir.path());
         let key = core.runtime().block_on(async {
-            core.add_backend(engine_backend("acme", &models, &engine))
-                .await
-                .expect("add");
-            core.set_proxy_backend_exposed("acme".to_string(), true)
+            core.set_proxy_backend_exposed("local".to_string(), true)
                 .await
                 .expect("expose");
             core.create_proxy_key("a tool".to_string())
@@ -3288,14 +3241,17 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
                 .expect("mint")
                 .key
         });
-        core.test_register_loaded_local_model("acme", "m", mock.port());
+        core.test_register_loaded_local_model("local", "m", mock.port());
         let core = Arc::new(core);
         let runtime = core.runtime();
 
         // Control: the authorized incarnation's ready engine is listed.
         let (status, body) = runtime.block_on(exchange(&core, &get("/v1/models", Some(&key))));
         assert_eq!(status, 200, "{body}");
-        assert!(body.contains("m@acme"), "a ready engine is offered: {body}");
+        assert!(
+            body.contains("m@local"),
+            "a ready engine is offered: {body}"
+        );
 
         let mut window = core.test_open_proxy_authorized_window();
         let listing = {
@@ -3305,25 +3261,17 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
         };
         let (status, body) = runtime.block_on(async {
             let resume = window.recv().await.expect("the listing reaches its scan");
-            core.remove_backend("acme".to_string())
-                .await
-                .expect("remove");
-            core.add_backend(engine_backend("acme", &models, &engine))
-                .await
-                .expect("re-add under the same name");
-            core.set_proxy_backend_exposed("acme".to_string(), true)
-                .await
-                .expect("expose the replacement");
-            // The replacement loads the same slug: a ready engine under the
+            retire_and_re_enable_local(&core).await;
+            // The new incarnation loads the same slug: a ready engine under the
             // same key, belonging to an incarnation this listing never read.
-            core.test_register_loaded_local_model("acme", "m", mock.port());
+            core.test_register_loaded_local_model("local", "m", mock.port());
             let _ = resume.send(());
             listing.await.expect("the listing finishes")
         });
         drop(window);
         assert_eq!(status, 200, "{body}");
         assert!(
-            !body.contains("m@acme"),
+            !body.contains("m@local"),
             "a retired incarnation's engine is not offered: {body}"
         );
 
@@ -3333,7 +3281,7 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
         let (status, body) = runtime.block_on(exchange(&core, &get("/v1/models", Some(&key))));
         assert_eq!(status, 200, "{body}");
         assert!(
-            body.contains("m@acme"),
+            body.contains("m@local"),
             "the authorized incarnation's engine is offered: {body}"
         );
     });
@@ -3362,10 +3310,7 @@ fn a_plain_routes_destination_survives_the_backend_being_replaced() {
             display_name: "Acme".into(),
             base_url: Some(url.into()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         };
         let key = core.runtime().block_on(async {
             core.add_backend(external(&mock.base_url))
@@ -3446,7 +3391,7 @@ fn an_engine_routes_destination_is_recorded() {
                 .key
         });
         // A ready engine answering at the mock's address.
-        core.test_register_loaded_local_model("local", "engine", mock.port());
+        chat_harness::local_engine(&core, "engine", mock.port());
         let core = Arc::new(core);
         let runtime = core.runtime();
 
@@ -3506,104 +3451,11 @@ fn a_model_listing_writes_no_record_row() {
     });
 }
 
-/// REGRESSION: **the incarnation a request was authorized against is the one
-/// whose engine may start.**
-///
-/// Exposure now authorizes a backend *row* rather than an id, but the load that
-/// followed resolved its configuration by id all over again — so a
-/// remove-and-re-add landing between the two put a different models directory
-/// and a different `llama-server` behind the same name, and the subprocess
-/// started was the **replacement's**, holding a prompt leased to a destination
-/// nobody had exposed. (The replacement is not even exposed here: it never
-/// needed to be, which is the point.)
-///
-/// The fixture makes the two incarnations tell themselves apart by what they
-/// can serve: only the replacement's directory holds the model file. A load
-/// acting on the authorized row therefore cannot get as far as a process, and
-/// the spawn counter is the witness — a child killed microseconds after `fork`
-/// leaves no other trace.
-#[test]
-fn a_backend_replaced_mid_request_never_gets_its_engine_started() {
-    run(|| {
-        let (_mock, core, dir) = core_for(MockConfig::default());
-        let authorized = dir.path().join("authorized-models");
-        let replacement = dir.path().join("replacement-models");
-        std::fs::create_dir_all(&authorized).expect("authorized dir");
-        std::fs::create_dir_all(&replacement).expect("replacement dir");
-        std::fs::write(replacement.join("m.gguf"), b"gguf").expect("model file");
-        let engine = write_exiting_engine(dir.path());
-
-        let key = core.runtime().block_on(async {
-            core.update_proxy_settings(ProxySettingsUpdate {
-                local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
-                ..Default::default()
-            })
-            .await
-            .expect("open the permission");
-            core.add_backend(engine_backend("acme", &authorized, &engine))
-                .await
-                .expect("add");
-            core.set_proxy_backend_exposed("acme".to_string(), true)
-                .await
-                .expect("expose");
-            core.create_proxy_key("a tool".to_string())
-                .await
-                .expect("mint")
-                .key
-        });
-        core.test_set_engine_ready_timeout(std::time::Duration::from_millis(1500));
-        let core = Arc::new(core);
-        let runtime = core.runtime();
-
-        let mut window = core.test_open_proxy_authorized_window();
-        let asking = {
-            let core = Arc::clone(&core);
-            runtime.spawn(async move {
-                exchange(
-                    &core,
-                    &post(
-                        "/v1/chat/completions",
-                        &key,
-                        r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
-                    ),
-                )
-                .await
-            })
-        };
-
-        let (status, body) = runtime.block_on(async {
-            let resume = window
-                .recv()
-                .await
-                .expect("the authorized request reaches the engine start");
-            core.remove_backend("acme".to_string())
-                .await
-                .expect("remove");
-            core.add_backend(engine_backend("acme", &replacement, &engine))
-                .await
-                .expect("re-add a different backend under the same name");
-            let _ = resume.send(());
-            asking.await.expect("the request finishes")
-        });
-
-        assert_ne!(status, 200, "the request cannot be answered: {body}");
-        assert_eq!(
-            core.test_engine_spawn_count(),
-            0,
-            "a replacement nobody exposed must never have its engine started"
-        );
-        assert!(
-            core.running_engines().is_empty(),
-            "and nothing was left registered"
-        );
-    });
-}
-
-/// Stage the lease regressions: an exposed `llamacpp` backend authorizes a
-/// request, and while it waits past its authorization the backend is removed,
-/// re-added under the same name, and `replace` puts an engine for the same
-/// slug under the replacement. Returns what the caller saw, how long it took,
-/// and how many requests reached the replacement's engine.
+/// Stage the lease regressions: the exposed `local` backend authorizes a
+/// request, and while it waits past its authorization the backend is retired
+/// and enabled again, and `replace` puts an engine for the same slug under the
+/// new incarnation. Returns what the caller saw, how long it took, and how
+/// many requests reached the new incarnation's engine.
 fn a_replacement_engine_under_the_same_slug(
     replace: impl FnOnce(&AppCore, u16),
 ) -> (u16, String, std::time::Duration, u64) {
@@ -3611,10 +3463,7 @@ fn a_replacement_engine_under_the_same_slug(
         chat: ChatBehavior::OkBlocking,
         ..Default::default()
     });
-    let models = dir.path().join("models");
-    std::fs::create_dir_all(&models).expect("models dir");
-    std::fs::write(models.join("m.gguf"), b"gguf").expect("model file");
-    let engine = write_exiting_engine(dir.path());
+    exiting_local_engine(&core, dir.path());
     let key = core.runtime().block_on(async {
         core.update_proxy_settings(ProxySettingsUpdate {
             local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
@@ -3622,10 +3471,7 @@ fn a_replacement_engine_under_the_same_slug(
         })
         .await
         .expect("open the permission");
-        core.add_backend(engine_backend("acme", &models, &engine))
-            .await
-            .expect("add");
-        core.set_proxy_backend_exposed("acme".to_string(), true)
+        core.set_proxy_backend_exposed("local".to_string(), true)
             .await
             .expect("expose");
         core.create_proxy_key("a tool".to_string())
@@ -3647,7 +3493,7 @@ fn a_replacement_engine_under_the_same_slug(
                 &post(
                     "/v1/chat/completions",
                     &key,
-                    r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                    r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
                 ),
             )
             .await
@@ -3656,12 +3502,7 @@ fn a_replacement_engine_under_the_same_slug(
     let started = std::time::Instant::now();
     let (status, body) = runtime.block_on(async {
         let resume = window.recv().await.expect("the authorized request waits");
-        core.remove_backend("acme".to_string())
-            .await
-            .expect("remove");
-        core.add_backend(engine_backend("acme", &models, &engine))
-            .await
-            .expect("re-add under the same name");
+        retire_and_re_enable_local(&core).await;
         replace(&core, mock.port());
         let _ = resume.send(());
         tokio::time::timeout(std::time::Duration::from_secs(10), asking)
@@ -3676,21 +3517,21 @@ fn a_replacement_engine_under_the_same_slug(
 /// it.**
 ///
 /// The authorized row and its epoch reached the engine *start*, but the lease
-/// in front of it asked `(backend, slug)` alone — so a remove-and-re-add whose
-/// replacement had loaded the same slug left a ready engine under that key, and
-/// the request leased it: the prompt went to an engine belonging to a backend
-/// nobody exposed. "A leased engine is already running" was true; whose engine
-/// it was had not been asked.
+/// in front of it asked `(backend, slug)` alone — so a retirement whose next
+/// incarnation had loaded the same slug left a ready engine under that key, and
+/// the request leased it: the prompt went to an engine belonging to an
+/// incarnation the request was never authorized against. "A leased engine is
+/// already running" was true; whose engine it was had not been asked.
 #[test]
 fn a_ready_engine_of_the_replacement_is_never_leased() {
     run(|| {
         let (status, body, _, hits) = a_replacement_engine_under_the_same_slug(|core, port| {
-            core.test_register_loaded_local_model("acme", "m", port);
+            core.test_register_loaded_local_model("local", "m", port);
         });
         assert_ne!(status, 200, "the request cannot be served: {body}");
         assert_eq!(
             hits, 0,
-            "no prompt reached the engine of a backend nobody exposed"
+            "no prompt reached the engine of an incarnation nobody authorized"
         );
     });
 }
@@ -3704,7 +3545,7 @@ fn a_ready_engine_of_the_replacement_is_never_leased() {
 fn a_warming_engine_of_the_replacement_is_never_joined() {
     run(|| {
         let (status, body, took, hits) = a_replacement_engine_under_the_same_slug(|core, port| {
-            core.test_register_warming_local_model("acme", "m", port);
+            core.test_register_warming_local_model("local", "m", port);
         });
         assert_ne!(status, 200, "{body}");
         assert!(
@@ -3729,14 +3570,9 @@ fn a_warming_engine_of_the_replacement_is_never_joined() {
 fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
     run(|| {
         let (_mock, core, dir) = core_for(MockConfig::default());
-        let authorized = dir.path().join("authorized-models");
-        let replacement = dir.path().join("replacement-models");
-        std::fs::create_dir_all(&authorized).expect("authorized dir");
-        std::fs::create_dir_all(&replacement).expect("replacement dir");
-        // Both can serve it, so only the incarnation's identity separates them.
-        std::fs::write(authorized.join("m.gguf"), b"gguf").expect("model file");
-        std::fs::write(replacement.join("m.gguf"), b"gguf").expect("model file");
-        let engine = write_exiting_engine(dir.path());
+        // Both incarnations serve the same file, so only the incarnation's
+        // identity separates them.
+        exiting_local_engine(&core, dir.path());
 
         let key = core.runtime().block_on(async {
             core.update_proxy_settings(ProxySettingsUpdate {
@@ -3745,10 +3581,7 @@ fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
             })
             .await
             .expect("open the permission");
-            core.add_backend(engine_backend("acme", &authorized, &engine))
-                .await
-                .expect("add");
-            core.set_proxy_backend_exposed("acme".to_string(), true)
+            core.set_proxy_backend_exposed("local".to_string(), true)
                 .await
                 .expect("expose");
             core.create_proxy_key("a tool".to_string())
@@ -3769,7 +3602,7 @@ fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
                     &post(
                         "/v1/chat/completions",
                         &key,
-                        r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                        r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
                     ),
                 )
                 .await
@@ -3781,12 +3614,7 @@ fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
                 .recv()
                 .await
                 .expect("the authorized request reaches the engine start");
-            core.remove_backend("acme".to_string())
-                .await
-                .expect("remove");
-            core.add_backend(engine_backend("acme", &replacement, &engine))
-                .await
-                .expect("re-add a different backend under the same name");
+            retire_and_re_enable_local(&core).await;
             let _ = resume.send(());
             asking.await.expect("the request finishes")
         });

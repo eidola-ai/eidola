@@ -632,7 +632,7 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
         }
         // The set of configured destinations changed: re-snapshot the
         // registry, the per-backend model catalogs, and the engine domain
-        // (a llamacpp backend may have appeared/vanished). The eidola row also
+        // (disabling the local backend stops its engines). The eidola row also
         // carries the connection + trust bundle (base URL / measurements /
         // hardware CAs), so refresh the config store's `EidolaTrust` snapshot
         // too — the base-URL editor and trust rows live in Settings → Backends

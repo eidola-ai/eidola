@@ -65,7 +65,7 @@ impl WholeAnswer {
     pub(crate) fn for_backend(kind: BackendKind) -> Self {
         match kind {
             BackendKind::Eidola => WholeAnswer::Assembled,
-            BackendKind::Local | BackendKind::OpenAi | BackendKind::LlamaCpp => WholeAnswer::Body,
+            BackendKind::Local | BackendKind::OpenAi => WholeAnswer::Body,
         }
     }
 

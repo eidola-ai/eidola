@@ -24,18 +24,14 @@
 //!   *is* the on-device-only configuration.) The account surface is a
 //!   top-level Settings pane (`AccountView`), shown only while this backend
 //!   is enabled.
-//! - **Local** — the managed local store: enable/disable, the **engine**
-//!   line (resolved bundled `llama-server`, or an honest dev-build hint), the
-//!   installed models (status + per-state verbs: load / unload / cancel /
-//!   delete, with download progress and honest inline errors), the curated
-//!   **Gemma 4 catalog**, and a paste-a-URL row.
-//! - **External** — everything the user owns. An `openai` server shows its
-//!   URL / key-state / pinned models; a `llamacpp` backend shows its
-//!   user-owned directory, its resolved engine line, an **auto-start**
-//!   toggle (whether a request may spawn an engine), and the scanned models
-//!   with load/unload verbs (never download/delete — the files are the
-//!   user's). Plus the **add a backend** inline form (OpenAI-compatible
-//!   server, or System llama.cpp with an optional engine path + auto-start).
+//! - **Local** — the local backend: enable/disable, the **engine** line
+//!   (resolved bundled `llama-server`, or an honest dev-build hint), the
+//!   added models (status + per-state verbs: load / unload / cancel /
+//!   delete / forget / accept, with download and hashing progress, the
+//!   file's integrity, and honest inline errors), the models found on this
+//!   machine (a Find verb and an Add per file), and a paste-a-URL row.
+//! - **External** — the OpenAI-compatible servers the user added: URL /
+//!   key-state / pinned models, plus the **add a backend** inline form.
 //!
 //! The Eidola service and each OpenAI-compatible server also carry a
 //! **Network** row: follow the default transport (naming what it is now), or
@@ -55,8 +51,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use eidola_app_core::{
-    BackendInfo, BackendKind, BackendTransport, EidolaTrust, LOCAL_MODEL_CATALOG, LocalModelInfo,
-    LocalModelStatus, MeasurementInfo, NewBackend, TransportSetting,
+    BackendInfo, BackendKind, BackendTransport, EidolaTrust, LocalModelInfo, LocalModelIntegrity,
+    LocalModelOrigin, LocalModelStatus, MeasurementInfo, NewBackend, TransportSetting,
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
@@ -70,7 +66,6 @@ use gpui_component::{
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
-    switch::Switch,
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -135,23 +130,15 @@ impl BackendsTab {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AddKind {
     OpenAi,
-    LlamaCpp,
 }
 
 /// The inline add-backend form's inputs.
 struct AddForm {
     kind: AddKind,
     id_state: Entity<InputState>,
-    /// Base URL (openai) — unused for llamacpp.
     url_state: Entity<InputState>,
-    /// API key (openai, optional) — unused for llamacpp.
+    /// API key (optional).
     key_state: Entity<InputState>,
-    /// Models directory (llamacpp) — unused for openai.
-    dir_state: Entity<InputState>,
-    /// Explicit `llama-server` path (llamacpp, optional) — unused for openai.
-    engine_state: Entity<InputState>,
-    /// Whether a request may auto-start an engine (llamacpp). Default `true`.
-    auto_start: bool,
 }
 
 pub struct BackendsSettingsView {
@@ -352,7 +339,7 @@ impl BackendsSettingsView {
             .read(cx)
             .models()
             .iter()
-            .any(|m| m.id == id && failed_download_row(m, true));
+            .any(|m| m.id == id && failed_download_row(m));
         if !offers_retry {
             return;
         }
@@ -656,22 +643,15 @@ impl BackendsSettingsView {
         url_state.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
-    /// Start a curated-catalog download.
-    pub fn download_catalog(&mut self, url: &str, cx: &mut Context<Self>) {
-        self.local_models
-            .update(cx, |s, cx| s.download(url.to_string(), cx));
+    /// Look for models on this machine.
+    pub fn find_local_models(&mut self, cx: &mut Context<Self>) {
+        self.local_models.update(cx, |s, cx| s.scan(cx));
     }
 
     /// Flip a backend's enabled state.
     pub fn toggle_backend(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
         self.backends
             .update(cx, |s, cx| s.set_enabled(id, enabled, cx));
-    }
-
-    /// Flip a `llamacpp` backend's request-triggered auto-start.
-    pub fn set_auto_start(&mut self, id: String, auto_start: bool, cx: &mut Context<Self>) {
-        self.backends
-            .update(cx, |s, cx| s.set_auto_start(id, auto_start, cx));
     }
 
     /// Remove an external backend.
@@ -886,10 +866,6 @@ impl BackendsSettingsView {
         let url_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("http://192.168.1.20:8000"));
         let key_state = cx.new(|cx| InputState::new(window, cx).placeholder("optional API key"));
-        let dir_state = cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/models"));
-        let engine_state = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("optional — discovered if left blank")
-        });
         // The reveal focuses its first field — see `begin_edit_base_url`.
         id_state.update(cx, |s, cx| s.focus(window, cx));
         self.add_form = Some(AddForm {
@@ -897,9 +873,6 @@ impl BackendsSettingsView {
             id_state,
             url_state,
             key_state,
-            dir_state,
-            engine_state,
-            auto_start: true,
         });
         cx.notify();
     }
@@ -908,20 +881,6 @@ impl BackendsSettingsView {
     pub fn cancel_add(&mut self, cx: &mut Context<Self>) {
         self.add_form = None;
         cx.notify();
-    }
-
-    /// The pending llama.cpp add-form's auto-start setting (tests).
-    #[doc(hidden)]
-    pub fn add_auto_start_for_test(&self) -> Option<bool> {
-        self.add_form.as_ref().map(|form| form.auto_start)
-    }
-
-    /// Flip the pending llama.cpp add-form's auto-start checkbox.
-    pub fn toggle_add_auto_start(&mut self, cx: &mut Context<Self>) {
-        if let Some(form) = self.add_form.as_mut() {
-            form.auto_start = !form.auto_start;
-            cx.notify();
-        }
     }
 
     /// Submit the add form. Validation lives in app-core; a refusal
@@ -943,25 +902,7 @@ impl BackendsSettingsView {
                     display_name: String::new(),
                     base_url: Some(url),
                     api_key: (!key.is_empty()).then_some(key),
-                    models_dir: None,
                     model_overrides: None,
-                    engine_path: None,
-                    auto_start: true,
-                }
-            }
-            AddKind::LlamaCpp => {
-                let dir = form.dir_state.read(cx).value().trim().to_string();
-                let engine = form.engine_state.read(cx).value().trim().to_string();
-                NewBackend {
-                    id,
-                    kind: BackendKind::LlamaCpp,
-                    display_name: String::new(),
-                    base_url: None,
-                    api_key: None,
-                    models_dir: Some(dir),
-                    model_overrides: None,
-                    engine_path: (!engine.is_empty()).then_some(engine),
-                    auto_start: form.auto_start,
                 }
             }
         };
@@ -1066,25 +1007,25 @@ impl BackendsSettingsView {
             )
     }
 
-    /// One engine-served model row: status line, per-state verbs, an
-    /// optional progress bar and inline error. `managed` gates the verbs
-    /// that mutate files (cancel/delete) — a llamacpp backend's files are
-    /// the user's, so only load/unload apply.
+    /// One local model row: status line, per-state verbs, an optional
+    /// progress bar and inline error. Delete is offered only for a file
+    /// Eidola keeps (a managed origin); every added model can be forgotten,
+    /// and a changed one accepted.
     fn model_row(
         &self,
         probe_prefix: &str,
         idx: usize,
         model: &LocalModelInfo,
-        managed: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let id = model.id.clone();
+        let managed = model.origin == LocalModelOrigin::Managed;
 
         // A row that is nothing but a standing failure is not a model: its
         // download left no file, so Load could only fail and Delete has
         // nothing to delete (see [`failed_download_row`]).
-        let failed_download = failed_download_row(model, managed);
+        let failed_download = failed_download_row(model);
 
         let (status_text, progress): (String, Option<f32>) = match &model.status {
             LocalModelStatus::Downloading { received, total } => match total {
@@ -1098,10 +1039,18 @@ impl BackendsSettingsView {
             // "downloaded" is what this status says for a scanned file, and
             // saying it over a row with no file is the plainest lie the pane
             // can tell.
+            LocalModelStatus::Hashing { hashed, total } => (
+                format!(
+                    "reading the file to record its hash — {} of {}",
+                    fmt_size(*hashed),
+                    fmt_size(*total)
+                ),
+                (*total > 0).then(|| (*hashed as f64 / *total as f64) as f32),
+            ),
             LocalModelStatus::Available if failed_download => {
                 (msg::local_model_not_downloaded(cx).to_string(), None)
             }
-            LocalModelStatus::Available => ("downloaded".into(), None),
+            LocalModelStatus::Available => (integrity_text(model), None),
             LocalModelStatus::Loading => ("starting engine…".into(), None),
             LocalModelStatus::Loaded { port, pinned, .. } => (
                 format!(
@@ -1194,6 +1143,33 @@ impl BackendsSettingsView {
                     ),
                 );
             }
+            LocalModelStatus::Available
+                if matches!(
+                    model.integrity,
+                    Some(LocalModelIntegrity::Changed { .. } | LocalModelIntegrity::Missing)
+                ) =>
+            {
+                if matches!(model.integrity, Some(LocalModelIntegrity::Changed { .. })) {
+                    let id_a = id.clone();
+                    verbs = verbs.child(
+                        quiet_verb(
+                            SharedString::from(format!("model-accept-{id}")),
+                            "Accept new file",
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.local_models
+                                .update(cx, |s, cx| s.accept_change(id_a.clone(), cx));
+                        }))
+                        .probe(
+                            format!("{probe_prefix}/{idx}/accept"),
+                            gpui::Role::Button,
+                            format!("Accept the new file of {}", model.display_name),
+                        ),
+                    );
+                }
+                verbs = verbs.child(self.forget_verb(probe_prefix, idx, model, cx));
+            }
             LocalModelStatus::Available => {
                 let id_l = id.clone();
                 verbs = verbs.child(
@@ -1227,8 +1203,9 @@ impl BackendsSettingsView {
                         ),
                     );
                 }
+                verbs = verbs.child(self.forget_verb(probe_prefix, idx, model, cx));
             }
-            LocalModelStatus::Loading => {}
+            LocalModelStatus::Hashing { .. } | LocalModelStatus::Loading => {}
             LocalModelStatus::Loaded { pinned, .. } => {
                 // Pin protects the engine from *automatic* (LRU) unloading
                 // when another model needs the memory; the manual Unload
@@ -1353,8 +1330,33 @@ impl BackendsSettingsView {
         row
     }
 
-    /// The managed local section: engine line, installed models, catalog,
-    /// paste-a-URL.
+    /// The Forget verb of an added model's row.
+    fn forget_verb(
+        &self,
+        probe_prefix: &str,
+        idx: usize,
+        model: &LocalModelInfo,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = model.id.clone();
+        quiet_verb(
+            SharedString::from(format!("model-forget-{}", model.id)),
+            "Forget",
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.local_models
+                .update(cx, |s, cx| s.forget(id.clone(), cx));
+        }))
+        .probe(
+            format!("{probe_prefix}/{idx}/forget"),
+            gpui::Role::Button,
+            format!("Forget {}", model.display_name),
+        )
+    }
+
+    /// The local section: engine line, added models, the models found on
+    /// this machine, paste-a-URL.
     fn local_section(&self, backend: &BackendInfo, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let theme = cx.theme();
         let store = self.local_models.read(cx);
@@ -1397,107 +1399,147 @@ impl BackendsSettingsView {
         if !models.is_empty() {
             let mut list = v_flex().w_full();
             for (idx, model) in models.iter().enumerate() {
-                list = list.child(self.model_row(
-                    "settings/backends/local/installed",
-                    idx,
-                    model,
-                    true,
-                    cx,
-                ));
+                list =
+                    list.child(self.model_row("settings/backends/local/installed", idx, model, cx));
             }
             out.push(list.into_any_element());
         }
 
-        // Curated catalog.
-        out.push(subsection_header("Gemma 4 — official releases", cx).into_any_element());
-        let mut catalog = v_flex().w_full();
-        for (idx, entry) in LOCAL_MODEL_CATALOG.iter().enumerate() {
-            // `on_disk`, not row existence: a failed (or still streaming)
-            // download of this entry leaves a row named `<slug>.gguf` with no
-            // file behind it, and "Installed" *replaces* the Download verb —
-            // marking it would take away the retry.
-            let installed = models
-                .iter()
-                .any(|m| m.file_name == entry.file_name && m.on_disk);
-            let mut row = h_flex()
+        // On this computer: what detection finds, on demand.
+        out.push(subsection_header("On this computer", cx).into_any_element());
+        out.push(
+            h_flex()
                 .w_full()
-                .py_2()
                 .gap_4()
                 .items_baseline()
-                .when(idx > 0, |r| r.border_t_1().border_color(theme.border))
                 .child(
-                    v_flex()
+                    div()
                         .flex_1()
                         .min_w_0()
-                        .gap_0p5()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .items_baseline()
-                                .child(div().child(entry.display_name))
+                            "GGUF models Ollama, LM Studio, the Hugging Face cache or llama.cpp \
+                             keep here. A model is offered once it is added; adding reads the \
+                             whole file to record its hash.",
+                        ),
+                )
+                .child(
+                    quiet_verb("models-find", "Find models", cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.find_local_models(cx)))
+                        .probe(
+                            "settings/backends/local/find",
+                            gpui::Role::Button,
+                            "Find models on this computer",
+                        ),
+                )
+                .into_any_element(),
+        );
+        match store.detected() {
+            crate::loadable::Loadable::NotLoaded => {}
+            crate::loadable::Loadable::Loading => out.push(
+                div()
+                    .text_sm()
+                    .italic()
+                    .text_color(theme.muted_foreground)
+                    .child("Looking…")
+                    .into_any_element(),
+            ),
+            crate::loadable::Loadable::Failed { error, .. } => out.push(
+                div()
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .child(SharedString::from(format!(
+                        "Couldn't look for models: {error}"
+                    )))
+                    .into_any_element(),
+            ),
+            crate::loadable::Loadable::Loaded { value, .. } => {
+                if value.is_empty() {
+                    out.push(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("No GGUF models found.")
+                            .into_any_element(),
+                    );
+                }
+                let mut list = v_flex().w_full();
+                for (idx, found) in value.iter().enumerate() {
+                    let mut row = h_flex()
+                        .w_full()
+                        .py_2()
+                        .gap_4()
+                        .items_baseline()
+                        .when(idx > 0, |r| r.border_t_1().border_color(theme.border))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(SharedString::from(fmt_size(entry.size_bytes))),
-                                ),
-                        )
-                        .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_baseline()
+                                        .child(
+                                            div().child(SharedString::from(
+                                                found.display_name.clone(),
+                                            )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child(SharedString::from(fmt_size(
+                                                    found.size_bytes,
+                                                ))),
+                                        ),
+                                )
+                                .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                    SharedString::from(format!(
+                                        "{} — {}",
+                                        found.spec.source.as_str(),
+                                        found.path
+                                    )),
+                                )),
+                        );
+                    row = if let Some(added) = &found.added_as {
+                        row.child(
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child(entry.description),
-                        ),
-                );
-            if installed {
-                row = row.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .flex_none()
-                        .child("Installed"),
-                );
-            } else if store.download_pending(entry.url) {
-                // This entry's transfer is being started — by this verb, or by
-                // the failed row's Retry, which re-runs the very same URL. The
-                // store makes a second call a no-op, so the door is presentation
-                // only: the same muted, id-less, probe-less marker the Retry
-                // verb's slot takes (no tab stop, nothing to activate), rather
-                // than a Download that would now do nothing. English like the
-                // rest of this row — the localized set is the failed-download
-                // row (`AGENTS.md` → Localization), and "Installed" is this
-                // slot's other non-verb marker.
-                //
-                // Bounded by the initiating call, like every other reading of
-                // `download_pending`: while the transfer itself runs, this row
-                // still offers Download and a press meets app-core's honest
-                // "already downloading" — which is a refusal, never a
-                // superseded continuation.
-                row = row.child(
-                    div()
-                        .text_sm()
-                        .italic()
-                        .text_color(theme.muted_foreground)
-                        .flex_none()
-                        .child(msg::local_model_retry_starting(cx)),
-                );
-            } else {
-                let url = entry.url;
-                row = row.child(
-                    quiet_verb(("catalog-download", idx), "Download", cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.download_catalog(url, cx);
-                        }))
-                        .probe(
-                            format!("settings/backends/local/catalog/{idx}/download"),
-                            gpui::Role::Button,
-                            format!("Download {}", entry.display_name),
-                        ),
-                );
+                                .flex_none()
+                                .child(SharedString::from(format!("added as {added}"))),
+                        )
+                    } else if store.add_pending(&found.spec) {
+                        row.child(
+                            div()
+                                .text_sm()
+                                .italic()
+                                .text_color(theme.muted_foreground)
+                                .flex_none()
+                                .child("adding…"),
+                        )
+                    } else {
+                        let spec = found.spec.clone();
+                        row.child(
+                            quiet_verb(("detected-add", idx), "Add", cx)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let spec = spec.clone();
+                                    this.local_models.update(cx, |s, cx| s.add(spec, cx));
+                                }))
+                                .probe(
+                                    format!("settings/backends/local/found/{idx}/add"),
+                                    gpui::Role::Button,
+                                    format!("Add {}", found.display_name),
+                                ),
+                        )
+                    };
+                    list = list.child(row);
+                }
+                out.push(list.into_any_element());
             }
-            catalog = catalog.child(row);
         }
-        out.push(catalog.into_any_element());
 
         // From a URL.
         out.push(subsection_header("From a URL", cx).into_any_element());
@@ -1560,11 +1602,6 @@ impl BackendsSettingsView {
                     backend.id,
                 )
             }
-            BackendKind::LlamaCpp => format!(
-                "Your llama.cpp models in {} — Eidola starts and stops engines, never \
-                 touches the files.",
-                backend.models_dir.as_deref().unwrap_or("<no directory>"),
-            ),
             _ => String::new(),
         };
         out.push(
@@ -1572,105 +1609,22 @@ impl BackendsSettingsView {
                 .into_any_element(),
         );
 
-        match backend.kind {
-            BackendKind::OpenAi => {
-                out.push(self.transport_row(backend, cx));
-                if let Some(pinned) = &backend.model_overrides {
-                    out.push(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(SharedString::from(format!(
-                                "Pinned models: {}",
-                                pinned.join(", ")
-                            )))
-                            .into_any_element(),
-                    );
-                }
-            }
-            BackendKind::LlamaCpp => {
-                // The resolved engine for this backend (its pinned
-                // `engine_path`, else discovery), stated plainly.
-                let resolved_engine = self
-                    .local_models
-                    .read(cx)
-                    .external()
-                    .iter()
-                    .find(|b| b.backend_id == backend.id)
-                    .and_then(|b| b.engine_path.clone())
-                    .or_else(|| backend.engine_path.clone());
+        if backend.kind == BackendKind::OpenAi {
+            out.push(self.transport_row(backend, cx));
+            if let Some(pinned) = &backend.model_overrides {
                 out.push(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(SharedString::from(match &resolved_engine {
-                            Some(p) => format!("Engine: llama-server at {p}"),
-                            None => "Engine: llama-server not found — set a path or install it \
-                                     on this machine."
-                                .to_string(),
-                        }))
+                        .child(SharedString::from(format!(
+                            "Pinned models: {}",
+                            pinned.join(", ")
+                        )))
                         .into_any_element(),
                 );
-
-                // Auto-start toggle: whether a request may spawn an engine.
-                out.push(
-                    self.auto_start_toggle(&backend.id, backend.auto_start, cx)
-                        .into_any_element(),
-                );
-
-                // The scanned directory, with load/unload verbs.
-                let external = self.local_models.read(cx).external_models(&backend.id);
-                if external.is_empty() {
-                    out.push(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("No .gguf files found in the directory.")
-                            .into_any_element(),
-                    );
-                } else {
-                    let prefix = format!("settings/backends/{}/model", backend.id);
-                    let mut list = v_flex().w_full();
-                    for (idx, model) in external.iter().enumerate() {
-                        list = list.child(self.model_row(&prefix, idx, model, false, cx));
-                    }
-                    out.push(list.into_any_element());
-                }
             }
-            _ => {}
         }
         out
-    }
-
-    /// A llamacpp backend's auto-start toggle: a gpui-component `Switch` wired
-    /// to `update_backend`. Auto-start gates *request-triggered* engine loads;
-    /// an explicit Load ignores it. `Switch` is a focus-bearing control — the
-    /// widget is the accessible node (role, toggled state, focus, activation)
-    /// and the wrapper is a bounds-only probe for the QA driver.
-    fn auto_start_toggle(
-        &self,
-        backend_id: &str,
-        auto_start: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let id = backend_id.to_string();
-        div()
-            .id(SharedString::from(format!("autostart-{id}")))
-            .probe_bounds(
-                format!("settings/backends/{id}/autostart"),
-                gpui::Role::Switch,
-                "Start an engine automatically on request",
-            )
-            .child(
-                Switch::new(SharedString::from(format!("autostart-switch-{id}")))
-                    .accessibility_label("Start an engine automatically on request")
-                    .small()
-                    .checked(auto_start)
-                    .label("Start an engine automatically when a request needs one")
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.set_auto_start(id.clone(), *checked, cx);
-                    })),
-            )
     }
 
     /// The add-a-backend affordances and (when open) the inline form.
@@ -1691,17 +1645,6 @@ impl BackendsSettingsView {
                             "settings/backends/add/openai",
                             gpui::Role::Button,
                             "Add an OpenAI-compatible server",
-                        ),
-                )
-                .child(
-                    quiet_verb("add-llamacpp", "System llama.cpp…", cx)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.begin_add(AddKind::LlamaCpp, window, cx)
-                        }))
-                        .probe(
-                            "settings/backends/add/llamacpp",
-                            gpui::Role::Button,
-                            "Add a system llama.cpp install",
                         ),
                 )
                 .into_any_element(),
@@ -1736,47 +1679,6 @@ impl BackendsSettingsView {
                         &form.key_state,
                         cx,
                     ));
-            }
-            AddKind::LlamaCpp => {
-                col = col
-                    .child(labeled_input(
-                        "Models directory",
-                        "settings/backends/add/dir",
-                        "a folder of .gguf files you manage",
-                        &form.dir_state,
-                        cx,
-                    ))
-                    .child(labeled_input(
-                        "Engine path",
-                        "settings/backends/add/engine-path",
-                        "optional path to llama-server; discovered on PATH if left blank",
-                        &form.engine_state,
-                        cx,
-                    ))
-                    .child(
-                        h_flex().pl(px(132.)).child(
-                            div()
-                                .id("add-autostart")
-                                // The widget is the node; see `auto_start_toggle`.
-                                .probe_bounds(
-                                    "settings/backends/add/autostart",
-                                    gpui::Role::Switch,
-                                    "Start an engine automatically on request",
-                                )
-                                .child(
-                                    Switch::new("add-autostart-switch")
-                                        .accessibility_label(
-                                            "Start an engine automatically on request",
-                                        )
-                                        .small()
-                                        .checked(form.auto_start)
-                                        .label("Start an engine automatically on request")
-                                        .on_click(cx.listener(|this, _checked: &bool, _, cx| {
-                                            this.toggle_add_auto_start(cx)
-                                        })),
-                                ),
-                        ),
-                    );
             }
         }
         col = col.child(
@@ -2611,16 +2513,13 @@ impl BackendsSettingsView {
         trust_row(label, cx, value).into_any_element()
     }
 
-    /// The External tab: the openai/llamacpp backends, plus the add-a-backend
+    /// The External tab: the OpenAI-compatible backends, plus the add-a-backend
     /// form.
     fn external_tab(&self, backends: &[BackendInfo], cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let theme = cx.theme();
         let mut out: Vec<gpui::AnyElement> = Vec::new();
         let mut first = true;
-        for backend in backends
-            .iter()
-            .filter(|b| matches!(b.kind, BackendKind::OpenAi | BackendKind::LlamaCpp))
-        {
+        for backend in backends.iter().filter(|b| b.kind == BackendKind::OpenAi) {
             if !first {
                 out.push(
                     div()
@@ -2889,20 +2788,51 @@ fn fmt_size(bytes: u64) -> String {
 /// row whose whole content is an error. What it affords instead is Retry (the
 /// download again) and Dismiss (the report acknowledged).
 ///
-/// Managed-store only: a `llamacpp` backend's rows are scanned files the user
-/// owns, and Eidola never downloaded them, so there is no download to re-run.
-fn failed_download_row(model: &LocalModelInfo, managed: bool) -> bool {
-    managed
+/// Never an added model: one whose file went missing is `on_disk == false`
+/// too, but it has a row to forget, and its integrity says so.
+fn failed_download_row(model: &LocalModelInfo) -> bool {
+    model.integrity.is_none()
         && !model.on_disk
         && model.last_error.is_some()
         && matches!(model.status, LocalModelStatus::Available)
+}
+
+/// What an idle added model's status line says: whether its file is still
+/// the one whose hash was accepted.
+fn integrity_text(model: &LocalModelInfo) -> String {
+    match &model.integrity {
+        Some(LocalModelIntegrity::Changed { found_sha256 }) => format!(
+            "changed — the file is now sha256:{}…, not the accepted sha256:{}…; nothing \
+             loads it until you accept the new file",
+            &found_sha256[..12.min(found_sha256.len())],
+            model
+                .sha256
+                .as_deref()
+                .map(|h| &h[..12.min(h.len())])
+                .unwrap_or("?"),
+        ),
+        Some(LocalModelIntegrity::Missing) => format!(
+            "missing — nothing is at {}",
+            model.path.as_deref().unwrap_or("its path")
+        ),
+        Some(LocalModelIntegrity::Unverified) => {
+            "available — the file was touched since it was hashed; loading it checks it again"
+                .into()
+        }
+        _ => "available".into(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn row(on_disk: bool, last_error: Option<&str>, status: LocalModelStatus) -> LocalModelInfo {
+    fn row(
+        on_disk: bool,
+        last_error: Option<&str>,
+        status: LocalModelStatus,
+        integrity: Option<LocalModelIntegrity>,
+    ) -> LocalModelInfo {
         LocalModelInfo {
             id: "ghost@local".into(),
             slug: "ghost".into(),
@@ -2913,43 +2843,47 @@ mod tests {
             status,
             last_error: last_error.map(str::to_string),
             on_disk,
+            spec: None,
+            origin: LocalModelOrigin::Managed,
+            path: None,
+            sha256: None,
+            integrity,
         }
     }
 
     #[test]
-    fn only_a_managed_error_with_no_file_reads_as_a_failed_download() {
+    fn only_an_error_with_no_model_behind_it_reads_as_a_failed_download() {
         // The case itself.
-        assert!(failed_download_row(
-            &row(false, Some("HTTP 500"), LocalModelStatus::Available),
-            true
-        ));
-        // A scanned file carrying a *load* failure is still a file: Load and
+        assert!(failed_download_row(&row(
+            false,
+            Some("HTTP 500"),
+            LocalModelStatus::Available,
+            None
+        )));
+        // An added model carrying a *load* failure is still a model: Load and
         // Delete both mean something there.
-        assert!(!failed_download_row(
-            &row(true, Some("engine exited"), LocalModelStatus::Available),
-            true
-        ));
-        // A row with no error is an ordinary model.
-        assert!(!failed_download_row(
-            &row(true, None, LocalModelStatus::Available),
-            true
-        ));
+        assert!(!failed_download_row(&row(
+            true,
+            Some("engine exited"),
+            LocalModelStatus::Available,
+            Some(LocalModelIntegrity::Intact)
+        )));
+        // An added model whose file went missing has a row to forget.
+        assert!(!failed_download_row(&row(
+            false,
+            Some("engine exited"),
+            LocalModelStatus::Available,
+            Some(LocalModelIntegrity::Missing)
+        )));
         // Mid-download rows have no file either, and they afford Cancel.
-        assert!(!failed_download_row(
-            &row(
-                false,
-                Some("HTTP 500"),
-                LocalModelStatus::Downloading {
-                    received: 1,
-                    total: None
-                }
-            ),
-            true
-        ));
-        // A user-owned llamacpp directory never had a download to re-run.
-        assert!(!failed_download_row(
-            &row(false, Some("HTTP 500"), LocalModelStatus::Available),
-            false
-        ));
+        assert!(!failed_download_row(&row(
+            false,
+            Some("HTTP 500"),
+            LocalModelStatus::Downloading {
+                received: 1,
+                total: None
+            },
+            None
+        )));
     }
 }

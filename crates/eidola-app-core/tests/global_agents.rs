@@ -65,10 +65,7 @@ fn setup(script: ToolScript) -> (MockServer, AppCore, tempfile::TempDir) {
             display_name: String::new(),
             base_url: Some(mock.base_url.clone()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("add backend");
     (mock, core, dir)

@@ -1,17 +1,22 @@
-//! Integration tests for the local-inference domain: model downloads (over a
-//! wiremock HTTP fixture), deletion, and — via the chat harness — routing
-//! `<slug>@local` turns to a loopback engine with **no credential spend, no
-//! ACT header, and no Wallet emissions**. The engine itself is faked through
-//! the `test_register_loaded_local_model` seam; the real `llama-server`
-//! subprocess lifecycle is exercised manually / end-to-end (it needs the
-//! binary and a multi-GB model, neither of which belongs in CI).
+//! Integration tests for the local-inference domain: the added models
+//! (detection, adding, the change gate, accept, verify, forget, delete),
+//! model downloads (over a wiremock HTTP fixture), and — via the chat
+//! harness — routing `<slug>@local` turns to a loopback engine with **no
+//! credential spend, no ACT header, and no Wallet emissions**, recording the
+//! accepted hash as the weights that answered. The engine itself is faked
+//! through the `test_register_loaded_local_model` seam; the real
+//! `llama-server` subprocess lifecycle is exercised manually / end-to-end (it
+//! needs the binary and a multi-GB model, neither of which belongs in CI).
 
 mod chat_harness;
 
 use chat_harness::{ChatBehavior, MockConfig, with_account};
 use eidola_app_core::changes::{Change, ChangeEvent};
 use eidola_app_core::error::AppError;
-use eidola_app_core::{AppCore, ChatStreamEvent, LocalModelStatus};
+use eidola_app_core::{
+    AppCore, ChatStreamEvent, LocalModelIntegrity, LocalModelSource, LocalModelSpec,
+    LocalModelStatus,
+};
 
 fn run<F>(f: F)
 where
@@ -47,6 +52,37 @@ fn bare_core() -> (AppCore, tempfile::TempDir) {
         AppCore::with_test_http_client(config_dir, data_dir, client).expect("open core"),
         dir,
     )
+}
+
+/// The smallest GGUF a reader accepts: the magic, version 3, no tensors and
+/// no metadata — then `tail`, so two files can differ.
+fn gguf(tail: &[u8]) -> Vec<u8> {
+    let mut bytes = b"GGUF\x03\0\0\0".to_vec();
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(tail);
+    bytes
+}
+
+/// Write `name` into this profile's models directory and add it, as a file
+/// found there is added. Returns its id.
+fn store_model(core: &AppCore, models_dir: &std::path::Path, name: &str) -> String {
+    std::fs::create_dir_all(models_dir).unwrap();
+    std::fs::write(models_dir.join(name), gguf(name.as_bytes())).unwrap();
+    core.runtime()
+        .block_on(core.add_local_model(LocalModelSpec {
+            source: LocalModelSource::Store,
+            root: Some(models_dir.display().to_string()),
+            locator: name.to_string(),
+        }))
+        .expect("add the store's file")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Poll `local_models_state` until `pred` holds (or panic after ~10s).
@@ -116,19 +152,22 @@ fn a_signed_download_url_is_fetched_with_its_authorization() {
             .unwrap();
         assert_eq!(model.last_error, None, "the signed URL downloads");
         assert_eq!(model.size_bytes, Some(2048));
-        // What is recorded beside the file is provenance, not a credential:
-        // the token is short-lived, says nothing about where the model came
-        // from, and has no business on disk.
+        // What the model's row records is provenance, not a credential: the
+        // token is short-lived, says nothing about where the model came from,
+        // and has no business on disk.
         assert_eq!(
             model.source_url.as_deref(),
             Some(format!("{}/models/signed-model.gguf", mock.uri()).as_str()),
-            "the sidecar records the URL without its query"
+            "the row records the URL without its query"
         );
-        let sidecar = dir.path().join("data/models/signed-model.gguf.meta.json");
-        let written = std::fs::read_to_string(&sidecar).expect("sidecar");
-        assert!(
-            !written.contains("s3cret"),
-            "no credential may be written beside the model: {written}"
+        let written: Vec<String> = std::fs::read_dir(dir.path().join("data/models"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            written,
+            ["signed-model.gguf"],
+            "nothing but the model is written beside it"
         );
     });
 }
@@ -188,9 +227,9 @@ fn a_failed_signed_download_keeps_its_token_out_of_the_error() {
         assert!(
             !dir.path()
                 .join("data/models")
-                .join("secret-model.gguf.meta.json")
+                .join("secret-model.gguf")
                 .exists(),
-            "a failed download writes no sidecar"
+            "a failed download leaves no file"
         );
     });
 }
@@ -314,15 +353,21 @@ fn download_persists_model_and_emits() {
                 .source_url
                 .as_deref()
                 .is_some_and(|u| u.ends_with("/repo/tiny-test-model.gguf")),
-            "sidecar records the source URL: {:?}",
+            "the row records the source URL: {:?}",
             model.source_url
         );
+        // The finished download added its own row, hashed as it streamed.
+        assert_eq!(
+            model.sha256.as_deref(),
+            Some(sha256_hex(&gguf_bytes).as_str())
+        );
+        assert_eq!(model.integrity, Some(LocalModelIntegrity::Intact));
+        assert_eq!(model.origin, eidola_app_core::LocalModelOrigin::Managed);
+        assert!(model.selectable(), "a finished download is selectable");
 
-        // The file (and its sidecar) landed under <data_dir>/models, and no
-        // .part file remains.
+        // The file landed under <data_dir>/models, and no .part file remains.
         let models_dir = dir.path().join("data").join("models");
         assert!(models_dir.join("tiny-test-model.gguf").is_file());
-        assert!(models_dir.join("tiny-test-model.gguf.meta.json").is_file());
         assert!(!models_dir.join("tiny-test-model.gguf.part").exists());
 
         // Start + completion each emitted LocalModels; nothing else moved. The
@@ -399,7 +444,7 @@ fn failed_download_surfaces_error_and_cleans_up() {
 /// A failed download leaves a row standing for an error, not for a file:
 /// the listing must keep it (the error is the point) while the *selectable*
 /// surface must not offer an id whose only possible outcome is a load
-/// failure. Its status is `Available` — the same status a scanned idle file
+/// failure. Its status is `Available` — the same status an added idle file
 /// carries — so `on_disk` is what has to be read.
 #[test]
 fn a_failed_download_is_listed_but_never_selectable() {
@@ -513,15 +558,25 @@ fn download_rejects_bad_urls_and_duplicates() {
             assert!(matches!(err, AppError::LocalModel { .. }), "got {err:?}");
         }
 
-        // An already-downloaded file refuses a second download.
+        // A file already in the models directory refuses a download over it.
         let models_dir = dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("dupe.gguf"), b"gguf").unwrap();
+        std::fs::write(models_dir.join("dupe.gguf"), b"not added").unwrap();
         let err = core
             .runtime()
             .block_on(core.download_local_model("https://example.com/dupe.gguf".into()))
             .expect_err("must reject duplicate");
-        assert!(err.to_string().contains("already downloaded"), "got {err}");
+        assert!(
+            err.to_string().contains("already in the models directory"),
+            "got {err}"
+        );
+        // And an added model's slug refuses one too.
+        store_model(&core, &models_dir, "kept.gguf");
+        let err = core
+            .runtime()
+            .block_on(core.download_local_model("https://example.com/other/kept.gguf".into()))
+            .expect_err("must reject an added slug");
+        assert!(err.to_string().contains("already added"), "got {err}");
     });
 }
 
@@ -534,9 +589,7 @@ fn delete_removes_files_and_emits() {
     run(|| {
         let (core, dir) = bare_core();
         let models_dir = dir.path().join("data").join("models");
-        std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("doomed.gguf"), b"gguf").unwrap();
-        std::fs::write(models_dir.join("doomed.gguf.meta.json"), b"{}").unwrap();
+        store_model(&core, &models_dir, "doomed.gguf");
 
         let state = core
             .runtime()
@@ -550,12 +603,19 @@ fn delete_removes_files_and_emits() {
             .expect("delete");
 
         assert!(!models_dir.join("doomed.gguf").exists());
-        assert!(!models_dir.join("doomed.gguf.meta.json").exists());
+        let state = core
+            .runtime()
+            .block_on(core.local_models_state())
+            .expect("state");
+        assert!(
+            !state.models.iter().any(|m| m.slug == "doomed"),
+            "the row went with the file"
+        );
         let changes = drain(&mut rx);
-        assert_eq!(changes, vec![Change::LocalModels]);
+        assert_eq!(changes, vec![Change::LocalModels, Change::Participants]);
 
         // Deleting a loaded model is refused.
-        std::fs::write(models_dir.join("held.gguf"), b"gguf").unwrap();
+        store_model(&core, &models_dir, "held.gguf");
         core.test_register_loaded_local_model("local", "held", 1);
         let err = core
             .runtime()
@@ -565,17 +625,16 @@ fn delete_removes_files_and_emits() {
     });
 }
 
-/// The scan accepts any case variant of `.gguf`, so the slug→file mapping
-/// must find the actual file rather than synthesizing a lowercase
-/// extension — on a case-sensitive filesystem `Mixed.GgUf` would otherwise
-/// be advertised but never loadable or deletable (codex finding, PR #216).
+/// Detection accepts any case variant of `.gguf`, and the row keeps the
+/// file's own name — on a case-sensitive filesystem a synthesized lowercase
+/// `Mixed.gguf` would name nothing, and the model could be advertised but
+/// never loaded or deleted.
 #[test]
-fn mixed_case_extension_scans_and_deletes() {
+fn mixed_case_extension_adds_and_deletes() {
     run(|| {
         let (core, dir) = bare_core();
         let models_dir = dir.path().join("data").join("models");
-        std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("Mixed.GgUf"), b"gguf").unwrap();
+        store_model(&core, &models_dir, "Mixed.GgUf");
 
         let state = core
             .runtime()
@@ -585,7 +644,7 @@ fn mixed_case_extension_scans_and_deletes() {
             .models
             .iter()
             .find(|m| m.slug == "Mixed")
-            .expect("mixed-case file is scanned under its stripped slug");
+            .expect("a mixed-case file is added under its stripped slug");
         assert_eq!(model.id, "Mixed@local");
         assert_eq!(model.file_name, "Mixed.GgUf");
 
@@ -608,7 +667,7 @@ fn pin_state_round_trips_and_requires_a_loaded_engine() {
         let (core, _dir) = bare_core();
         let models_dir = _dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("tiny.gguf"), b"gguf").unwrap();
+        store_model(&core, &models_dir, "tiny.gguf");
         core.test_register_loaded_local_model("local", "tiny", 1);
         let mut rx = core.subscribe_changes();
 
@@ -659,10 +718,10 @@ fn on_demand_load_evicts_lru_idle_but_not_pinned() {
         std::fs::create_dir_all(&models_dir).unwrap();
         // A "5 GiB" model by declared footprint; the file itself is tiny,
         // so pin the budget + register fixtures with explicit footprints.
-        std::fs::write(models_dir.join("wanted.gguf"), vec![0u8; 64]).unwrap();
-        // Fixture files so the scan lists the fake engines' models.
-        std::fs::write(models_dir.join("pinned-old.gguf"), b"gguf").unwrap();
-        std::fs::write(models_dir.join("idle-new.gguf"), b"gguf").unwrap();
+        store_model(&core, &models_dir, "wanted.gguf");
+        // Added models, so the listing shows the fake engines'.
+        store_model(&core, &models_dir, "pinned-old.gguf");
+        store_model(&core, &models_dir, "idle-new.gguf");
         core.set_llama_server_path(Some("/usr/bin/false".into()))
             .unwrap();
         core.test_set_memory_budget(8 * GIB);
@@ -718,8 +777,8 @@ fn on_demand_load_refuses_without_evicting_when_pins_hold_the_memory() {
         let (core, _dir) = bare_core();
         let models_dir = _dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("wanted.gguf"), vec![0u8; 64]).unwrap();
-        std::fs::write(models_dir.join("idle-small.gguf"), b"gguf").unwrap();
+        store_model(&core, &models_dir, "wanted.gguf");
+        store_model(&core, &models_dir, "idle-small.gguf");
         core.set_llama_server_path(Some("/usr/bin/false".into()))
             .unwrap();
         core.test_set_memory_budget(8 * GIB);
@@ -756,7 +815,7 @@ fn local_blocking_chat_has_no_spend_no_auth_no_wallet() {
         let (mock, core, _dir) = chat_harness::core_for(MockConfig::default());
         // NOTE: no `with_account` — local inference must work with zero
         // onboarding (no account, no balance, no credentials).
-        core.test_register_loaded_local_model("local", "test-model", mock.port());
+        chat_harness::local_engine(&core, "test-model", mock.port());
         let mut rx = core.subscribe_changes();
 
         let result = core
@@ -824,7 +883,7 @@ fn local_streaming_chat_streams_and_persists_without_wallet() {
             chat: ChatBehavior::OkStreaming,
             ..MockConfig::default()
         });
-        core.test_register_loaded_local_model("local", "test-model", mock.port());
+        chat_harness::local_engine(&core, "test-model", mock.port());
         let mut rx = core.subscribe_changes();
 
         let (tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
@@ -862,8 +921,8 @@ fn local_chat_with_missing_model_is_typed_error() {
         let (_mock, core, _dir) = chat_harness::core_for(MockConfig::default());
         with_account(&core);
 
-        // A request against an unloaded model *auto-loads* it; here the
-        // model file doesn't exist, so the load itself fails honestly.
+        // A request against an unloaded model *auto-loads* it; here no such
+        // model was ever added, so the turn's gate refuses before anything.
         let err = core
             .runtime()
             .block_on(core.chat("Hi".into(), "never-loaded@local".into(), None))
@@ -895,20 +954,18 @@ fn local_chat_with_missing_model_is_typed_error() {
 /// Quit-time teardown must reach every **live** engine, including one the
 /// model snapshot cannot see.
 ///
-/// `local_models_state` is reconstructed by *scanning* the model directories
-/// and consulting the engine map only to decorate a `.gguf` it already found
-/// — so an engine whose backing file was renamed or deleted mid-session is
-/// absent from that snapshot while its subprocess is still running. A
-/// teardown written as a loop over the snapshot would silently leave it
-/// behind, which on macOS means orphaning it to launchd for good.
+/// `local_models_state` is built from the added models' rows and consults the
+/// engine map only to decorate a row it already has — so an engine whose row
+/// is gone is absent from that snapshot while its subprocess is still
+/// running. A teardown written as a loop over the snapshot would silently
+/// leave it behind, which on macOS means orphaning it to launchd for good.
 #[test]
 fn shutdown_reaches_an_engine_the_model_scan_cannot_see() {
     run(|| {
         let (core, _dir) = bare_core();
         let models_dir = _dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        // A loaded engine whose file was removed after it started. No
-        // `.gguf` is written at all — the same state a rename produces.
+        // A loaded engine with no row behind it.
         core.test_register_engine("local", "ghost", 1, GIB, false, 100);
 
         let state = core
@@ -917,7 +974,7 @@ fn shutdown_reaches_an_engine_the_model_scan_cannot_see() {
             .expect("state");
         assert!(
             !state.models.iter().any(|m| m.slug == "ghost"),
-            "precondition: the scan-based snapshot cannot see this engine"
+            "precondition: the row-based snapshot cannot see this engine"
         );
 
         assert_eq!(
@@ -936,11 +993,11 @@ fn shutdown_reaches_an_engine_the_model_scan_cannot_see() {
 /// The read-only sibling of the test above, and the same defect class.
 ///
 /// Any surface that *reports* running engines has the problem the teardown
-/// had: `local_models_state` is a directory scan, so an engine whose backing
-/// `.gguf` is gone reads as "nothing running" while the subprocess holds its
-/// memory. `running_engines` is the registry read that answers honestly, and
-/// it carries enough identity (`id`, `slug`, `port`) to name the engine even
-/// though the display name died with the sidecar beside the file.
+/// had: `local_models_state` reads the rows, so an engine whose row is gone
+/// reads as "nothing running" while the subprocess holds its memory.
+/// `running_engines` is the registry read that answers honestly, and it
+/// carries enough identity (`id`, `slug`, `port`) to name the engine even
+/// though the display name went with the row.
 #[test]
 fn running_engines_reports_an_engine_the_model_scan_cannot_see() {
     run(|| {
@@ -955,7 +1012,7 @@ fn running_engines_reports_an_engine_the_model_scan_cannot_see() {
             .expect("state");
         assert!(
             !state.models.iter().any(|m| m.slug == "ghost"),
-            "precondition: the scan-based snapshot cannot see this engine"
+            "precondition: the row-based snapshot cannot see this engine"
         );
 
         let running = core.running_engines();
@@ -1036,7 +1093,7 @@ fn a_load_after_the_shutdown_drain_is_refused_and_spawns_nothing() {
         let (core, _dir) = bare_core();
         let models_dir = _dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("wanted.gguf"), vec![0u8; 64]).unwrap();
+        store_model(&core, &models_dir, "wanted.gguf");
         // `/usr/bin/false` exits immediately, so a load that *did* get past
         // the latch would fail with the engine's own message — which is what
         // distinguishes "refused before spawning" from "spawned and died".
@@ -1062,7 +1119,7 @@ fn a_load_after_the_shutdown_drain_is_refused_and_spawns_nothing() {
             .models
             .iter()
             .find(|m| m.slug == "wanted")
-            .expect("the file is still on disk");
+            .expect("the model is still added");
         assert!(
             matches!(wanted.status, LocalModelStatus::Available),
             "no engine entry was created: {:?}",
@@ -1097,7 +1154,7 @@ fn the_supervisors_shutdown_arm_emits_nothing() {
         let core = std::sync::Arc::new(core);
         let models_dir = _dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("sleeper.gguf"), b"gguf").unwrap();
+        store_model(&core, &models_dir, "sleeper.gguf");
         core.set_llama_server_path(Some(write_sleeping_engine(_dir.path())))
             .unwrap();
 
@@ -1184,7 +1241,7 @@ fn core_with_a_hanging_health_endpoint(
 
     let models_dir = dir.join("data").join("models");
     std::fs::create_dir_all(&models_dir).unwrap();
-    std::fs::write(models_dir.join("sleeper.gguf"), b"gguf").unwrap();
+    store_model(&core, &models_dir, "sleeper.gguf");
     core.set_llama_server_path(Some(write_sleeping_engine(dir)))
         .unwrap();
     (std::sync::Arc::new(core), rt)
@@ -1277,8 +1334,7 @@ fn a_hanging_health_probe_still_hits_the_readiness_deadline() {
 /// it read its configuration under and the reservation validates it, under the
 /// same lock the sweep takes.
 ///
-/// Driven here through disabling the `local` singleton; removal and repointing
-/// retire through the very same sweep.
+/// Driven here through disabling the `local` singleton.
 #[test]
 fn a_load_in_flight_when_its_backend_is_retired_registers_nothing() {
     run(|| {
@@ -1286,7 +1342,7 @@ fn a_load_in_flight_when_its_backend_is_retired_registers_nothing() {
         let core = std::sync::Arc::new(core);
         let models_dir = dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("sleeper.gguf"), b"gguf").unwrap();
+        store_model(&core, &models_dir, "sleeper.gguf");
         // A fake engine that stays alive keeps a registration visible: an
         // engine that exited would tidy itself away and hide the defect.
         core.set_llama_server_path(Some(write_sleeping_engine(dir.path())))
@@ -1352,7 +1408,7 @@ fn a_retired_backend_never_starts_a_process() {
         let core = std::sync::Arc::new(core);
         let models_dir = dir.path().join("data").join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
-        std::fs::write(models_dir.join("sleeper.gguf"), b"gguf").unwrap();
+        store_model(&core, &models_dir, "sleeper.gguf");
         core.set_llama_server_path(Some(write_sleeping_engine(dir.path())))
             .unwrap();
         core.test_set_engine_ready_timeout(std::time::Duration::from_millis(1500));
@@ -1405,5 +1461,568 @@ fn a_retired_backend_never_starts_a_process() {
             "a retired backend must never start a `llama-server`"
         );
         assert!(core.running_engines().is_empty());
+    });
+}
+
+// ===========================================================================
+// Added models: detection, adding, the change gate
+// ===========================================================================
+
+/// A bare core whose detection sees `home` and nothing of this machine.
+fn detecting_core() -> (AppCore, tempfile::TempDir) {
+    let (core, dir) = bare_core();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    core.test_set_detection_home(home);
+    (core, dir)
+}
+
+/// An Ollama tag in `root` naming a blob of `weights`: the manifest, and the
+/// blob named by its hash. Re-run with other weights to move the tag.
+fn ollama_tag(root: &std::path::Path, model: &str, tag: &str, weights: &[u8]) {
+    let digest = sha256_hex(weights);
+    let blobs = root.join("blobs");
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(blobs.join(format!("sha256-{digest}")), weights).unwrap();
+    let manifest = root
+        .join("manifests/registry.ollama.ai/library")
+        .join(model);
+    std::fs::create_dir_all(&manifest).unwrap();
+    std::fs::write(
+        manifest.join(tag),
+        serde_json::json!({
+            "layers": [{
+                "mediaType": "application/vnd.ollama.image.model",
+                "digest": format!("sha256:{digest}"),
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn local_ids(core: &AppCore) -> Vec<String> {
+    core.runtime()
+        .block_on(core.backend_models("local".into()))
+        .expect("local models")
+        .into_iter()
+        .map(|m| m.id)
+        .collect()
+}
+
+fn model_row(core: &AppCore, slug: &str) -> eidola_app_core::LocalModelInfo {
+    core.runtime()
+        .block_on(core.local_models_state())
+        .expect("state")
+        .models
+        .into_iter()
+        .find(|m| m.slug == slug)
+        .unwrap_or_else(|| panic!("no row for {slug}"))
+}
+
+/// **Selectable = added.** A GGUF file in this profile's own models
+/// directory, or in Ollama's, is *detected* — listed by the scan, offered for
+/// adding — and offered by no picker until it is added; adding hashes it and
+/// writes its row, and the scan then says which added model it is.
+#[test]
+fn a_detected_model_is_selectable_only_once_added() {
+    run(|| {
+        let (core, dir) = detecting_core();
+        let models_dir = dir.path().join("data/models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::write(models_dir.join("dropped.gguf"), gguf(b"dropped")).unwrap();
+        let ollama = dir.path().join("home/.ollama/models");
+        ollama_tag(&ollama, "llama3", "latest", &gguf(b"llama"));
+
+        let scanned = core
+            .runtime()
+            .block_on(core.detect_local_models())
+            .expect("scan");
+        let found: Vec<(LocalModelSource, &str, Option<&str>)> = scanned
+            .iter()
+            .map(|d| {
+                (
+                    d.spec.source,
+                    d.spec.locator.as_str(),
+                    d.added_as.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (LocalModelSource::Store, "dropped.gguf", None),
+                (LocalModelSource::Ollama, "llama3:latest", None),
+            ]
+        );
+        assert!(local_ids(&core).is_empty(), "nothing detected is offered");
+        assert!(
+            core.runtime()
+                .block_on(core.local_models_state())
+                .unwrap()
+                .models
+                .is_empty(),
+            "nor listed as a model"
+        );
+
+        let mut rx = core.subscribe_changes();
+        let id = core
+            .runtime()
+            .block_on(core.add_local_model(scanned[1].spec.clone()))
+            .expect("add the Ollama model");
+        assert_eq!(id, "llama3:latest@local");
+        assert!(drain(&mut rx).contains(&Change::LocalModels));
+        assert_eq!(local_ids(&core), ["llama3:latest@local"]);
+        let row = model_row(&core, "llama3:latest");
+        assert_eq!(
+            row.sha256.as_deref(),
+            Some(sha256_hex(&gguf(b"llama")).as_str())
+        );
+        assert_eq!(row.origin, eidola_app_core::LocalModelOrigin::External);
+        assert_eq!(row.integrity, Some(LocalModelIntegrity::Intact));
+
+        let scanned = core
+            .runtime()
+            .block_on(core.detect_local_models())
+            .expect("scan");
+        assert_eq!(
+            scanned[1].added_as.as_deref(),
+            Some("llama3:latest@local"),
+            "the scan says which added model a file is"
+        );
+
+        // The same file, however it is named, is added once.
+        let err = core
+            .runtime()
+            .block_on(core.add_local_model(scanned[1].spec.clone()))
+            .expect_err("added twice");
+        assert!(err.to_string().contains("already added"), "got {err}");
+        let blob = row.path.clone().unwrap();
+        let err = core
+            .runtime()
+            .block_on(core.add_local_model(LocalModelSpec {
+                source: LocalModelSource::File,
+                root: None,
+                locator: blob,
+            }))
+            .expect_err("the blob by path is the same file");
+        assert!(err.to_string().contains("already added"), "got {err}");
+    });
+}
+
+/// A file that is not a GGUF language model is not added, and a managed
+/// source names this profile's store and nothing else (Delete removes a
+/// managed model's file).
+#[test]
+fn only_a_gguf_model_is_added_and_only_the_store_is_managed() {
+    run(|| {
+        let (core, dir) = detecting_core();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("notes.gguf"), b"not a model").unwrap();
+        std::fs::write(elsewhere.join("real.gguf"), gguf(b"real")).unwrap();
+        let file = |name: &str| LocalModelSpec {
+            source: LocalModelSource::File,
+            root: None,
+            locator: elsewhere.join(name).display().to_string(),
+        };
+        let err = core
+            .runtime()
+            .block_on(core.add_local_model(file("notes.gguf")))
+            .expect_err("not GGUF");
+        assert!(matches!(err, AppError::LocalModel { .. }), "got {err:?}");
+        let err = core
+            .runtime()
+            .block_on(core.add_local_model(LocalModelSpec {
+                source: LocalModelSource::Store,
+                root: Some(elsewhere.display().to_string()),
+                locator: "real.gguf".into(),
+            }))
+            .expect_err("a store elsewhere");
+        assert!(matches!(err, AppError::LocalModel { .. }), "got {err:?}");
+
+        let id = core
+            .runtime()
+            .block_on(core.add_local_model(file("real.gguf")))
+            .expect("a single file");
+        assert_eq!(id, "real@local");
+        // Delete is for this app's own files; Forget leaves the file be.
+        let err = core
+            .runtime()
+            .block_on(core.delete_local_model(id.clone()))
+            .expect_err("not Eidola's file");
+        assert!(err.to_string().contains("forget"), "got {err}");
+        core.runtime()
+            .block_on(core.forget_local_model(id.clone()))
+            .expect("forget");
+        assert!(elsewhere.join("real.gguf").is_file(), "the file stays");
+        assert!(local_ids(&core).is_empty());
+        let err = core
+            .runtime()
+            .block_on(core.forget_local_model(id))
+            .expect_err("nothing to forget");
+        assert!(
+            matches!(err, AppError::LocalModelNotDownloaded { .. }),
+            "got {err:?}"
+        );
+    });
+}
+
+/// **A changed file blocks until its new hash is accepted** — here an Ollama
+/// tag moved to other weights, the case a re-resolved locator exists for.
+/// The load refuses with both hashes, nothing offers the model, the snapshot
+/// says changed, and accepting the found hash is what makes it selectable
+/// (and loadable) again.
+#[test]
+fn an_ollama_tag_that_moved_blocks_until_its_new_weights_are_accepted() {
+    run(|| {
+        let (core, dir) = detecting_core();
+        core.set_llama_server_path(Some("/usr/bin/false".into()))
+            .unwrap();
+        let ollama = dir.path().join("ollama");
+        let (first, second) = (gguf(b"first weights"), gguf(b"second weights"));
+        ollama_tag(&ollama, "llama3", "latest", &first);
+        let id = core
+            .runtime()
+            .block_on(core.add_local_model(LocalModelSpec {
+                source: LocalModelSource::Ollama,
+                root: Some(ollama.display().to_string()),
+                locator: "llama3:latest".into(),
+            }))
+            .expect("add");
+
+        ollama_tag(&ollama, "llama3", "latest", &second);
+        // A stat moved, but nothing has hashed it yet: still offered, its
+        // load will check.
+        assert_eq!(
+            model_row(&core, "llama3:latest").integrity,
+            Some(LocalModelIntegrity::Unverified)
+        );
+        let err = core
+            .runtime()
+            .block_on(core.load_local_model(id.clone()))
+            .expect_err("changed");
+        match &err {
+            AppError::LocalModelChanged {
+                model,
+                accepted_sha256,
+                found_sha256,
+            } => {
+                assert_eq!(model, &id);
+                assert_eq!(accepted_sha256, &sha256_hex(&first));
+                assert_eq!(found_sha256, &sha256_hex(&second));
+            }
+            other => panic!("expected LocalModelChanged, got {other:?}"),
+        }
+        assert_eq!(
+            model_row(&core, "llama3:latest").integrity,
+            Some(LocalModelIntegrity::Changed {
+                found_sha256: sha256_hex(&second)
+            })
+        );
+        assert!(
+            local_ids(&core).is_empty(),
+            "a changed model is not offered"
+        );
+        // Refused again at once: the same file seen again needs no hash.
+        assert!(matches!(
+            core.runtime().block_on(core.load_local_model(id.clone())),
+            Err(AppError::LocalModelChanged { .. })
+        ));
+        assert_eq!(core.test_engine_spawn_count(), 0, "nothing was started");
+
+        let mut rx = core.subscribe_changes();
+        core.runtime()
+            .block_on(core.accept_local_model_change(id.clone()))
+            .expect("accept");
+        let emitted = drain(&mut rx);
+        assert!(emitted.contains(&Change::LocalModels), "{emitted:?}");
+        assert!(emitted.contains(&Change::Participants), "{emitted:?}");
+        let row = model_row(&core, "llama3:latest");
+        assert_eq!(row.sha256, Some(sha256_hex(&second)));
+        assert_eq!(row.integrity, Some(LocalModelIntegrity::Intact));
+        assert_eq!(local_ids(&core), std::slice::from_ref(&id));
+        let err = core
+            .runtime()
+            .block_on(core.load_local_model(id.clone()))
+            .expect_err("/usr/bin/false exits during load");
+        assert!(err.to_string().contains("exited during load"), "got {err}");
+        let err = core
+            .runtime()
+            .block_on(core.accept_local_model_change(id))
+            .expect_err("nothing left to accept");
+        assert!(err.to_string().contains("no change"), "got {err}");
+    });
+}
+
+/// A file rewritten in place changes too, a file only touched does not, and
+/// a missing file is missing — not changed: it blocks without a hash to
+/// accept, and comes back when the file does.
+#[test]
+fn a_rewritten_file_is_changed_a_touched_one_is_not_and_a_missing_one_is_missing() {
+    run(|| {
+        let (core, dir) = detecting_core();
+        let models_dir = dir.path().join("data/models");
+        let id = store_model(&core, &models_dir, "m.gguf");
+        let path = models_dir.join("m.gguf");
+        let original = std::fs::read(&path).unwrap();
+
+        // Touched: a new mtime, the same bytes. The gate rehashes, finds the
+        // accepted hash, and records the new stat.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(file);
+        assert_eq!(
+            model_row(&core, "m").integrity,
+            Some(LocalModelIntegrity::Unverified)
+        );
+        core.runtime()
+            .block_on(core.verify_local_model(id.clone()))
+            .expect("the same bytes stand");
+        assert_eq!(
+            model_row(&core, "m").integrity,
+            Some(LocalModelIntegrity::Intact)
+        );
+
+        // Missing.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            model_row(&core, "m").integrity,
+            Some(LocalModelIntegrity::Missing)
+        );
+        assert!(!model_row(&core, "m").on_disk);
+        assert!(
+            local_ids(&core).is_empty(),
+            "a missing model is not offered"
+        );
+        let err = core
+            .runtime()
+            .block_on(core.load_local_model(id.clone()))
+            .expect_err("missing");
+        assert!(
+            matches!(err, AppError::LocalModelMissing { .. }),
+            "got {err:?}"
+        );
+        std::fs::write(&path, &original).unwrap();
+        core.runtime()
+            .block_on(core.verify_local_model(id.clone()))
+            .expect("back");
+        assert_eq!(local_ids(&core), std::slice::from_ref(&id));
+
+        // Rewritten: other bytes.
+        std::fs::write(&path, gguf(b"something else entirely")).unwrap();
+        let err = core
+            .runtime()
+            .block_on(core.verify_local_model(id.clone()))
+            .expect_err("changed");
+        assert!(
+            matches!(err, AppError::LocalModelChanged { .. }),
+            "got {err:?}"
+        );
+        assert!(local_ids(&core).is_empty());
+    });
+}
+
+/// **Verify sees what no stat can**: a rewrite that keeps the size and the
+/// modification time passes the gate (the honest limit of a stat check) and
+/// is caught by the verify verb, which hashes whatever the stat says.
+#[test]
+fn verify_catches_a_rewrite_that_keeps_size_and_mtime() {
+    run(|| {
+        let (core, dir) = detecting_core();
+        let models_dir = dir.path().join("data/models");
+        let id = store_model(&core, &models_dir, "m.gguf");
+        let path = models_dir.join("m.gguf");
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(mtime).unwrap();
+        drop(file);
+
+        assert_eq!(
+            model_row(&core, "m").integrity,
+            Some(LocalModelIntegrity::Intact),
+            "a stat cannot see it"
+        );
+        let err = core
+            .runtime()
+            .block_on(core.verify_local_model(id))
+            .expect_err("verify hashes the bytes");
+        assert!(
+            matches!(err, AppError::LocalModelChanged { .. }),
+            "got {err:?}"
+        );
+    });
+}
+
+/// A change found while an engine serves the file stops that engine: nothing
+/// may go on answering from bytes the reader has not accepted.
+#[test]
+fn a_change_found_stops_the_engine_serving_it() {
+    run(|| {
+        let (core, dir) = detecting_core();
+        let models_dir = dir.path().join("data/models");
+        let id = store_model(&core, &models_dir, "m.gguf");
+        core.test_register_loaded_local_model("local", "m", 1);
+        std::fs::write(models_dir.join("m.gguf"), gguf(b"replaced")).unwrap();
+        let _ = core.runtime().block_on(core.verify_local_model(id));
+        assert!(core.running_engines().is_empty(), "the engine was stopped");
+    });
+}
+
+/// The folders detection looks in beside the well-known places: added,
+/// listed in the snapshot, scanned, removed — and a model added from one
+/// stays added when the folder goes.
+#[test]
+fn an_added_folder_is_scanned_until_it_is_removed() {
+    run(|| {
+        let (core, dir) = detecting_core();
+        let folder = dir.path().join("my-models");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("sub/mine.gguf"), gguf(b"mine")).unwrap();
+        let path = folder.display().to_string();
+        assert!(
+            core.runtime()
+                .block_on(core.add_local_model_folder("relative/path".into()))
+                .is_err(),
+            "a folder is an absolute path"
+        );
+        core.runtime()
+            .block_on(core.add_local_model_folder(path.clone()))
+            .expect("add folder");
+        assert_eq!(
+            core.runtime()
+                .block_on(core.local_models_state())
+                .unwrap()
+                .folders,
+            std::slice::from_ref(&path)
+        );
+        let scanned = core
+            .runtime()
+            .block_on(core.detect_local_models())
+            .expect("scan");
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].spec.source, LocalModelSource::Folder);
+        assert_eq!(scanned[0].spec.locator, "sub/mine.gguf");
+        core.runtime()
+            .block_on(core.add_local_model(scanned[0].spec.clone()))
+            .expect("add");
+
+        core.runtime()
+            .block_on(core.remove_local_model_folder(path))
+            .expect("remove folder");
+        assert!(
+            core.runtime()
+                .block_on(core.detect_local_models())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(local_ids(&core), ["mine@local"], "the model stays added");
+    });
+}
+
+// ===========================================================================
+// The record says which weights answered
+// ===========================================================================
+
+/// **A local answer records the accepted hash of the file that answered**
+/// (`action.model_sha256`), and once the reader accepts other bytes for the
+/// model the participant's notices say it was updated — dismissible like an
+/// Eidola tag's, until the next answer comes from the new bytes.
+#[test]
+fn a_local_answer_records_its_hash_and_an_accepted_change_is_an_update() {
+    run(|| {
+        let (mock, core, _dir) = chat_harness::core_for(MockConfig::default());
+        let (path, first) = core
+            .runtime()
+            .block_on(core.test_add_local_model("tiny"))
+            .expect("add");
+        core.test_register_loaded_local_model("local", "tiny", mock.port());
+
+        let result = core
+            .runtime()
+            .block_on(core.chat("one".into(), "tiny@local".into(), None))
+            .expect("turn");
+        let space = result.space_id.clone();
+        let answered = || -> Vec<Option<String>> {
+            core.runtime()
+                .block_on(core.test_space_actions(space.clone()))
+                .expect("actions")
+                .into_iter()
+                .filter(|a| a.action_type == "inference")
+                .map(|a| a.model_sha256)
+                .collect()
+        };
+        assert_eq!(answered(), [Some(first.clone())]);
+        let agent = || {
+            core.runtime()
+                .block_on(core.list_space_participants(space.clone()))
+                .expect("participants")
+                .into_iter()
+                .find(|p| p.model_ref.as_deref() == Some("tiny@local"))
+                .expect("the model's agent")
+        };
+        assert!(agent().model_notices.is_empty());
+
+        // The file changes; the turn refuses before anything is sent.
+        let mut changed = std::fs::read(&path).unwrap();
+        changed.extend_from_slice(b" and more");
+        std::fs::write(&path, &changed).unwrap();
+        let second = sha256_hex(&changed);
+        let mut rx = core.subscribe_changes();
+        let err = core
+            .runtime()
+            .block_on(core.chat("two".into(), "tiny@local".into(), Some(space.clone())))
+            .expect_err("changed");
+        assert!(
+            matches!(err, AppError::LocalModelChanged { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            mock.chat_hits(),
+            1,
+            "nothing was sent for the changed model"
+        );
+        let emitted = drain(&mut rx);
+        assert!(
+            emitted.contains(&Change::Space(space.clone())),
+            "{emitted:?}"
+        );
+        assert!(emitted.contains(&Change::LocalModels), "{emitted:?}");
+        assert!(
+            !emitted.contains(&Change::Record) && !emitted.contains(&Change::Wallet),
+            "a refused local turn writes no request and spends nothing: {emitted:?}"
+        );
+
+        let mut rx = core.subscribe_changes();
+        core.runtime()
+            .block_on(core.accept_local_model_change("tiny@local".into()))
+            .expect("accept");
+        assert!(drain(&mut rx).contains(&Change::Participants));
+        assert_eq!(
+            agent().model_notices,
+            [eidola_app_core::model_catalog::ModelNotice::Updated {
+                tag: "tiny".into(),
+                previous_sha256: first.clone(),
+                current_sha256: second.clone(),
+            }]
+        );
+        core.runtime()
+            .block_on(core.dismiss_model_update(space.clone(), agent().id))
+            .expect("dismiss");
+        assert!(agent().model_notices.is_empty(), "dismissed");
+
+        // The accept stopped nothing that served the old bytes here (the
+        // gate's refusal already had), so the next answer loads afresh.
+        core.test_register_loaded_local_model("local", "tiny", mock.port());
+        core.runtime()
+            .block_on(core.chat("three".into(), "tiny@local".into(), Some(space.clone())))
+            .expect("turn after accepting");
+        assert_eq!(answered(), [Some(first), Some(second)]);
+        assert!(agent().model_notices.is_empty());
     });
 }

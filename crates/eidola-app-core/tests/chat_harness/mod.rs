@@ -463,8 +463,20 @@ pub const DECLINE_TOOL: &str = "decline";
 pub const TOOL_NAME: &str = "echo";
 
 /// The engine slug the may-decline router tests register against the mock
-/// (`test_register_loaded_local_model("local", ROUTER_SLUG, mock.port())`).
+/// (`local_engine(&core, ROUTER_SLUG, mock.port())`).
 pub const ROUTER_SLUG: &str = "router";
+
+/// Add `slug` as a local model and register a ready engine for it at `port`:
+/// what a local turn needs, since its gate reads the model's row before it
+/// leases the engine. Call outside the core's runtime; inside it, await
+/// `test_add_local_model` and register the engine directly.
+#[allow(dead_code)]
+pub fn local_engine(core: &AppCore, slug: &str, port: u16) {
+    core.runtime()
+        .block_on(core.test_add_local_model(slug))
+        .expect("add the local model");
+    core.test_register_loaded_local_model("local", slug, port);
+}
 
 /// The qualified model reference a space's `router_model` is set to in the
 /// router tests. Engine-backed backends send the canonical qualified id as the

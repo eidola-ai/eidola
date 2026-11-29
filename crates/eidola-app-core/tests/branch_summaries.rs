@@ -69,7 +69,7 @@ fn turn(
 /// Point the space's utility model at a model reference. `local` engine
 /// registration is what makes the mock answer as that engine.
 fn use_utility_model(core: &AppCore, mock: &MockServer, space: &str, model: &str) {
-    core.test_register_loaded_local_model("local", chat_harness::ROUTER_SLUG, mock.port());
+    chat_harness::local_engine(core, chat_harness::ROUTER_SLUG, mock.port());
     core.runtime()
         .block_on(core.set_space_router_model(space.to_string(), Some(model.to_string())))
         .expect("set utility model");

@@ -122,14 +122,8 @@ pub(crate) fn model_display(
     let model_name = local
         .models()
         .iter()
-        .chain(local.external().iter().flat_map(|b| b.models.iter()))
         .find(|m| m.id == selection)
         .map(|m| m.display_name.clone())
-        // A curated model not yet downloaded still has its catalog name.
-        .or_else(|| {
-            eidola_app_core::catalog_entry_for_model_ref(selection)
-                .map(|entry| entry.display_name.to_string())
-        })
         .unwrap_or_else(|| mref.model.clone());
     (model_name.into(), backend_name.into())
 }
@@ -153,21 +147,6 @@ pub(crate) fn model_groups(
                 .unwrap_or_else(|| "Local".into());
             groups.push((
                 header,
-                selectable
-                    .into_iter()
-                    .map(|m| (m.id, m.display_name))
-                    .collect(),
-            ));
-        }
-    }
-    for ext in local.external() {
-        if !ext.enabled {
-            continue;
-        }
-        let selectable = local.external_selectable_models(&ext.backend_id);
-        if !selectable.is_empty() {
-            groups.push((
-                ext.display_name.clone(),
                 selectable
                     .into_iter()
                     .map(|m| (m.id, m.display_name))

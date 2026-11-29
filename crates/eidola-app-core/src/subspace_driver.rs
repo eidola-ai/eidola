@@ -360,6 +360,10 @@ impl DelegationFailure {
             AppError::NotConfigured { .. }
             | AppError::ModelUnavailable { .. }
             | AppError::LocalModelNotDownloaded { .. }
+            // An added model whose file went away or changed: the reader's
+            // file to restore, or a new hash to accept.
+            | AppError::LocalModelMissing { .. }
+            | AppError::LocalModelChanged { .. }
             // Unreachable from a driven turn (only a notice's action raises
             // it); a stale choice of model is a configuration matter.
             | AppError::ModelNoticeStale { .. }

@@ -67,9 +67,9 @@ pub use db::HUMAN_PARTICIPANT_ID;
 pub use eidola_common::model_reference;
 use error::{AppError, IssuerKeyRefusal};
 pub use local_models::{
-    ExternalEngineBackend, LOCAL_MODEL_CATALOG, LocalCatalogEntry, LocalModelInfo,
-    LocalModelStatus, LocalModelsState, ModelDownloadTarget, RunningEngine,
-    catalog_entry_for_model_ref, resolve_model_download,
+    DetectedLocalModel, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelSource,
+    LocalModelSpec, LocalModelStatus, LocalModelsState, ModelDownloadTarget, RunningEngine,
+    resolve_model_download,
 };
 pub use socks::{
     SocksCredentials, SocksEndpoint, SocksFailure, SocksPoolInfo, SocksPreset, SocksProvider,
@@ -8080,8 +8080,8 @@ impl Inner {
 
         // Resolve the selection to its backend, then route on the backend's
         // *kind*: `eidola` keeps the attested + credential-spend path;
-        // engine-backed kinds (`local`, `llamacpp`) run against their
-        // loopback llama.cpp engine; `openai` runs plain HTTPS with an
+        // `local` runs against its loopback llama.cpp engine; `openai` runs
+        // plain HTTPS with an
         // optional bearer key. Only the eidola kind carries pricing —
         // `remote_pricing` is `Some((prompt_rate, completion_rate,
         // scale_factor))` there, and its absence is what disables the whole
@@ -8178,7 +8178,15 @@ impl Inner {
             cache_scope,
             declared_max_output,
         ) = match backend_kind {
-            BackendKind::Local | BackendKind::LlamaCpp => {
+            BackendKind::Local => {
+                // **The change gate first** (`local_models`): the model must be
+                // added, its file present, and its bytes the hash the reader
+                // accepted — which is the hash this turn's actions record
+                // (`action.model_sha256`), as an Eidola turn records the
+                // weights its tag resolved to. A changed or missing file
+                // refuses here, before anything is sent, whether or not an
+                // engine is already serving it.
+                resolved_sha256 = Some(self.local_model_for_turn(&mref.model).await?);
                 // A request *is* the load trigger: an unloaded engine is
                 // loaded on demand (the eviction planner makes room by
                 // unloading LRU idle, unpinned engines first) and a warming
@@ -8190,21 +8198,6 @@ impl Inner {
                     match self.local.lease_engine(&backend.id, &mref.model) {
                         Some(leased) => leased,
                         None => {
-                            // Auto-start gate: a `llamacpp` backend with
-                            // auto-start disabled refuses request-triggered
-                            // loads before any spawn — the engine must be
-                            // pre-loaded explicitly. `local` always
-                            // auto-starts (it's ours).
-                            if backend_kind == BackendKind::LlamaCpp && !backend.auto_start {
-                                return Err(AppError::NotConfigured {
-                                    message: format!(
-                                        "`{model}` is not loaded and backend `{}` has auto-start \
-                                         disabled — load it explicitly (`eidola model load \
-                                         {model}`) or enable auto-start",
-                                        backend.id
-                                    ),
-                                });
-                            }
                             self.load_local_model(model).await?;
                             self.local
                                 .lease_engine(&backend.id, &mref.model)
@@ -9374,7 +9367,7 @@ impl Inner {
     /// and acquire a fresh hold (see [`Inner::acquire_spend`] for why a hold
     /// cannot be reused).
     ///
-    /// Non-spend turns (local / llamacpp / openai backends) fall through
+    /// Non-spend turns (local / openai backends) fall through
     /// untouched — they have no pricing, so a round costs nothing to start.
     async fn begin_next_round(&self, prep: &mut TurnPrep) -> Result<(), AppError> {
         if prep.remote_pricing.is_none() {
@@ -13679,8 +13672,8 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Add an external backend (kind `openai` or `llamacpp`), or revive a
-    /// previously removed one with the same id.
+    /// Add an external backend (kind `openai`), or revive a previously
+    /// removed one with the same id.
     pub async fn add_backend(&self, new: NewBackend) -> Result<BackendInfo, AppError> {
         let inner = self.inner.clone();
         self.runtime
@@ -13716,8 +13709,8 @@ impl AppCore {
     /// the setting resolves to (Tor on a host's network or files, or on
     /// wasm32); with [`AppError::TransportTargetRefused`] for an external
     /// backend that would be reached other than directly at an `http` URL or
-    /// a local host; and with [`AppError::Config`] for a local engine
-    /// (`llamacpp`, `local`), which is always reached directly. The Tor
+    /// a local host; and with [`AppError::Config`] for the local engines,
+    /// which are always reached directly. The Tor
     /// client is not started by this: the first request starts it, or
     /// [`Self::tor_bootstrap`] ahead of one.
     pub async fn set_backend_transport(
@@ -13919,23 +13912,102 @@ impl AppCore {
     }
 
     // -----------------------------------------------------------------------
-    // Local models — download, delete, and llama.cpp engine lifecycle
+    // Local models — the added models, detection, downloads, the change
+    // gate, and the llama.cpp engine lifecycle
     // -----------------------------------------------------------------------
 
-    /// The curated downloadable-model catalog (static data; installed
-    /// state comes from [`AppCore::local_models_state`]).
-    pub fn local_model_catalog(&self) -> &'static [LocalCatalogEntry] {
-        LOCAL_MODEL_CATALOG
-    }
-
-    /// Snapshot of the local-inference domain: resolved engine binary and
-    /// every model with its lifecycle state. Refresh on
+    /// Snapshot of the local-inference domain: resolved engine binary, every
+    /// added model with its lifecycle state and what a `stat` of its file
+    /// says, and the folders detection looks in. Refresh on
     /// [`Change::LocalModels`].
     #[cfg(feature = "desktop")]
     pub async fn local_models_state(&self) -> Result<LocalModelsState, AppError> {
         let inner = self.inner.clone();
         self.runtime
             .spawn(async move { inner.local_models_state().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Every GGUF model detection can see on this machine — in Ollama, LM
+    /// Studio, the Hugging Face cache, llama.cpp's cache, this profile's
+    /// models directory and the added folders — each with the added model it
+    /// already is. On demand only; adds, hashes and writes nothing.
+    #[cfg(feature = "desktop")]
+    pub async fn detect_local_models(&self) -> Result<Vec<DetectedLocalModel>, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.detect_local_models().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Add a model detection found (or a single file, as
+    /// [`LocalModelSource::File`]): its file is hashed — progress on
+    /// [`Change::LocalModels`] — and its row written, which is what makes it
+    /// selectable. Resolves to its `<slug>@local` id once added; the hash
+    /// runs to completion even if the caller stops waiting.
+    #[cfg(feature = "desktop")]
+    pub async fn add_local_model(&self, spec: LocalModelSpec) -> Result<String, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.add_local_model(spec).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Forget an added model: it stops being selectable and its file stays
+    /// where it is. Refused while it is loaded.
+    #[cfg(feature = "desktop")]
+    pub async fn forget_local_model(&self, id: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.forget_local_model(&id).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Accept a changed model's new file ([`AppError::LocalModelChanged`]):
+    /// the hash its last check found becomes the one answers record, and
+    /// the model is selectable again. Refused, naming the new hash, when the
+    /// file moved again since.
+    #[cfg(feature = "desktop")]
+    pub async fn accept_local_model_change(&self, id: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.accept_local_model_change(&id).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Rehash an added model's file whatever its stat says — the check for a
+    /// rewrite that kept size and modification time. Another hash marks it
+    /// changed ([`AppError::LocalModelChanged`]).
+    #[cfg(feature = "desktop")]
+    pub async fn verify_local_model(&self, id: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.verify_local_model(&id).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Add a folder detection looks in (an absolute path to a directory).
+    #[cfg(feature = "desktop")]
+    pub async fn add_local_model_folder(&self, path: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.add_local_model_folder(&path).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Stop looking in a folder; models added from it stay added.
+    #[cfg(feature = "desktop")]
+    pub async fn remove_local_model_folder(&self, path: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.remove_local_model_folder(&path).await })
             .await
             .map_err(join_err)?
     }
@@ -13962,8 +14034,10 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Delete a downloaded model from disk. Fails while the model is
-    /// loaded (unload first) or downloading (cancel instead).
+    /// Delete a model this app keeps (a download, or a file found in its
+    /// models directory): its file and its row. Fails while the model is
+    /// loaded (unload first) or downloading (cancel instead), and for another
+    /// tool's file, which is Forget.
     #[cfg(feature = "desktop")]
     pub async fn delete_local_model(&self, id: String) -> Result<(), AppError> {
         let inner = self.inner.clone();
@@ -14075,6 +14149,31 @@ impl AppCore {
     #[cfg(feature = "test-support")]
     pub fn test_register_loaded_local_model(&self, backend_id: &str, slug: &str, port: u16) {
         self.inner.local.register_for_test(backend_id, slug, port);
+    }
+
+    /// Test-only seam: add `slug` as a local model whose file is a small GGUF
+    /// written under the data directory, as a single file — what a turn's
+    /// gate requires before it leases an engine. Returns the file and its
+    /// SHA-256 (an added slug's own, if it is one already). Works in every
+    /// build: a build without engines still reads the row a turn names.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_add_local_model(
+        &self,
+        slug: &str,
+    ) -> Result<(std::path::PathBuf, String), AppError> {
+        let conn = self.inner.db_conn().await?;
+        local_models::add_test_model(&conn, &self.inner.data_dir, slug).await
+    }
+
+    /// Test-only seam: detection reads every root from `home` (Ollama's
+    /// `.ollama/models`, the Hugging Face cache under `.cache`, LM Studio's,
+    /// llama.cpp's cache) and nothing from the environment, so a test sees
+    /// its fixtures and nothing of the machine it runs on.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", feature = "desktop"))]
+    pub fn test_set_detection_home(&self, home: std::path::PathBuf) {
+        self.inner.local.set_detection_home_for_test(home);
     }
 
     /// Test-only seam: register an engine that is **still warming** for
@@ -19743,8 +19842,10 @@ pub fn post_stamp(created_at_ms: i64) -> String {
 /// `participant_id` in `space_id` (`model_catalog::notices`), from `catalog`:
 /// a followed tag that now names other weights than the participant's last
 /// answer there came from (`action.model_sha256`), a pin whose tag has moved
-/// on, weights that are deprecated or retired. Empty for a choice on any
-/// other backend, and for no choice. Reads only the local database.
+/// on, weights that are deprecated or retired; for a local model, its
+/// accepted file being other bytes than that last answer came from
+/// (`model_catalog::local_notices`). Empty for a choice on any other
+/// backend, and for no choice. Reads only the local database.
 async fn model_notices_for(
     conn: &turso::Connection,
     space_id: &str,
@@ -19756,13 +19857,25 @@ async fn model_notices_for(
         return Ok(Vec::new());
     };
     let mref = backends::parse_model_ref(selection);
-    if mref.backend_id != backends::EIDOLA_BACKEND_ID {
+    let local = mref.backend_id == backends::LOCAL_BACKEND_ID;
+    if mref.backend_id != backends::EIDOLA_BACKEND_ID && !local {
         return Ok(Vec::new());
     }
     let canonical = backends::qualified_model_id(&mref.model, &mref.backend_id);
     let last = db::last_model_sha256(conn, space_id, participant_id, &canonical).await?;
     let acknowledged =
         db::acknowledged_model_update(conn, space_id, participant_id, &canonical).await?;
+    if local {
+        let accepted = local_models::rows::get_local_model(conn, &mref.model)
+            .await?
+            .map(|row| row.accepted.sha256);
+        return Ok(model_catalog::local_notices(
+            &mref.model,
+            last.as_deref(),
+            accepted.as_deref(),
+            acknowledged.as_deref(),
+        ));
+    }
     let today = &post_stamp(now_ms())[..10];
     Ok(model_catalog::notices(
         catalog,
