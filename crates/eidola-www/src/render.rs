@@ -6,8 +6,10 @@ use crate::content::{Page, PageKind};
 
 pub const BASE_URL: &str = "https://www.eidola.ai";
 
-/// One sidebar entry: a resolved docs route and its short label.
+/// One sidebar entry: the doc's path relative to `docs/`, its resolved
+/// route and its short label.
 pub struct NavPage {
+    pub doc: String,
     pub route: String,
     pub label: String,
 }
@@ -126,6 +128,18 @@ pub fn layout(
         ""
     };
     let canonical = format!("{}{}", BASE_URL, page.route);
+    // The page's markdown, for readers (language models especially) that
+    // would rather have the source than the rendering.
+    let markdown = page
+        .markdown_path
+        .as_deref()
+        .map(|path| {
+            format!(
+                "<link rel=\"alternate\" type=\"text/markdown\" href=\"{}\">\n",
+                escape_html(path)
+            )
+        })
+        .unwrap_or_default();
     let nav_class = |prefix: &str| {
         if page.route.starts_with(prefix) {
             " class=\"active\""
@@ -189,8 +203,11 @@ pub fn layout(
         // rendered — a release attestation pins the hash of the copy at
         // its release commit, which can differ from what the site
         // currently serves — so it links the exact bytes and the git
-        // history rather than claiming any release status.
+        // history rather than claiming any release status. The bytes it
+        // links are the doc's markdown copy, the same bytes as
+        // `source.md`, where the doc's links to other docs resolve.
         (None, Some(hash)) => {
+            let source = escape_html(page.markdown_path.as_deref().unwrap_or("source.md"));
             let history = page
                 .source_path
                 .as_deref()
@@ -204,7 +221,7 @@ pub fn layout(
             (
                 format!("<meta name=\"eidola:source-sha256\" content=\"{hash}\">\n"),
                 format!(
-                    "<p class=\"byline doc-version\">Versioned by content hash · sha256 <code>{hash}</code> · <a href=\"source.md\">source</a>{history}</p>\n"
+                    "<p class=\"byline doc-version\">Versioned by content hash · sha256 <code>{hash}</code> · <a href=\"{source}\">source</a>{history}</p>\n"
                 ),
             )
         }
@@ -277,7 +294,7 @@ pub fn layout(
 <link rel="stylesheet" href="/assets/circadian.css">
 <link rel="stylesheet" href="/assets/site.css">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self';">
-{feed}<meta property="og:title" content="{title}">
+{feed}{markdown}<meta property="og:title" content="{title}">
 <meta property="og:url" content="{canonical}">
 {legal_meta}<script defer src="/assets/zones.js"></script>
 <script defer src="/assets/circadian.js"></script>
@@ -314,6 +331,7 @@ pub fn layout(
         description = description,
         canonical = canonical,
         feed = feed,
+        markdown = markdown,
         blog_nav = blog_nav,
         nav_docs = nav_class("/docs/"),
         main_class = main_class,
@@ -356,6 +374,8 @@ mod tests {
             effective: None,
             source_sha256: None,
             source_raw: None,
+            markdown_path: None,
+            summary: None,
         }
     }
 
@@ -396,6 +416,7 @@ mod tests {
         page.route = "/docs/privacy-guarantees/".into();
         page.source_path = Some("docs/privacy-guarantees.md".into());
         page.source_sha256 = Some("cd".repeat(32));
+        page.markdown_path = Some("/docs/privacy-guarantees.md".into());
         let html = page_html(&page, None);
         assert!(html.contains(&format!(
             "<meta name=\"eidola:source-sha256\" content=\"{}\">",
@@ -404,10 +425,22 @@ mod tests {
         assert!(!html.contains("eidola:version"));
         assert!(html.contains(&format!(
             "Versioned by content hash · sha256 <code>{}</code> · \
-             <a href=\"source.md\">source</a> · \
+             <a href=\"/docs/privacy-guarantees.md\">source</a> · \
              <a href=\"https://github.com/eidola-ai/eidola/commits/main/docs/privacy-guarantees.md\">history</a>",
             "cd".repeat(32)
         )));
+    }
+
+    #[test]
+    fn pages_with_markdown_link_it_as_an_alternate() {
+        let mut page = doc_page();
+        assert!(!page_html(&page, None).contains("text/markdown"));
+        page.markdown_path = Some("/docs/client.md".into());
+        assert!(
+            page_html(&page, None).contains(
+                "<link rel=\"alternate\" type=\"text/markdown\" href=\"/docs/client.md\">"
+            )
+        );
     }
 
     #[test]
@@ -441,10 +474,12 @@ mod tests {
             title: "Start here".into(),
             pages: vec![
                 NavPage {
+                    doc: "client.md".into(),
                     route: "/docs/client/".into(),
                     label: "The client".into(),
                 },
                 NavPage {
+                    doc: "server.md".into(),
                     route: "/docs/server/".into(),
                     label: "The server".into(),
                 },

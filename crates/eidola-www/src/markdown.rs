@@ -7,9 +7,15 @@
 //! else that resolves inside the repo becomes a GitHub blob URL (the site
 //! doesn't host source files). Absolute URLs, fragments, and site-absolute
 //! paths pass through untouched.
+//!
+//! The same resolution serves the markdown copies the site publishes beside
+//! each doc: [`rewrite_source`] changes only link destinations and leaves
+//! every other byte of the source as written.
+
+use std::ops::Range;
 
 use pulldown_cmark::{
-    CodeBlockKind, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd, html,
+    CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, html,
 };
 
 use crate::content::{Heading, docs_route};
@@ -29,17 +35,32 @@ pub struct Rendered {
     pub headings: Vec<Heading>,
 }
 
-/// Rewrite one link destination. `source_dir` is the repo-relative
-/// directory of the file being rendered (e.g. `docs` or
+/// Where a link destination points, resolved against the file it is
+/// written in.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A fragment, a site-absolute path, an absolute URL or `mailto:`:
+    /// meaningful as written.
+    AsWritten,
+    /// A doc the site serves: its path relative to `docs/`, and the
+    /// fragment (`#…`, or empty).
+    Doc { rel: String, fragment: String },
+    /// Anything else in the repository: its repo-relative path, and the
+    /// fragment.
+    Repo { path: String, fragment: String },
+}
+
+/// Resolve one link destination. `source_dir` is the repo-relative
+/// directory of the file it appears in (e.g. `docs` or
 /// `docs/contributing`; empty for site-authored pages, whose links should
 /// already be site-absolute or external).
-fn rewrite_link(dest: &str, source_dir: &str) -> String {
+pub fn resolve(dest: &str, source_dir: &str) -> Target {
     if dest.starts_with('#')
         || dest.starts_with('/')
         || dest.contains("://")
         || dest.starts_with("mailto:")
     {
-        return dest.to_string();
+        return Target::AsWritten;
     }
     let (path, fragment) = match dest.split_once('#') {
         Some((p, f)) => (p, format!("#{f}")),
@@ -61,9 +82,124 @@ fn rewrite_link(dest: &str, source_dir: &str) -> String {
         && let Some(rel) = repo_path.strip_prefix("docs/")
         && !rel.starts_with("contributing/")
     {
-        return format!("{}{}", docs_route(rel), fragment);
+        return Target::Doc {
+            rel: rel.to_string(),
+            fragment,
+        };
     }
-    format!("{GITHUB_BLOB_BASE}/{repo_path}{fragment}")
+    Target::Repo {
+        path: repo_path,
+        fragment,
+    }
+}
+
+/// The GitHub page for a repository file the site does not host.
+pub fn github_blob(path: &str, fragment: &str) -> String {
+    format!("{GITHUB_BLOB_BASE}/{path}{fragment}")
+}
+
+/// Rewrite one link destination for the rendered page: a doc becomes its
+/// route, any other repository file its GitHub page.
+fn rewrite_link(dest: &str, source_dir: &str) -> String {
+    match resolve(dest, source_dir) {
+        Target::AsWritten => dest.to_string(),
+        Target::Doc { rel, fragment } => format!("{}{}", docs_route(&rel), fragment),
+        Target::Repo { path, fragment } => github_blob(&path, &fragment),
+    }
+}
+
+/// The parser options every reading of a source shares, so the markdown
+/// copy finds the same links the rendered page drew.
+fn options() -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_SMART_PUNCTUATION);
+    options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
+    options.insert(Options::ENABLE_GFM);
+    options
+}
+
+/// Rewrite the link destinations of a markdown source and leave every other
+/// byte as written. `rewrite` gets each destination and returns its
+/// replacement, or `None` to keep it. It sees inline links and images,
+/// reference definitions, and the targets of a `mermaid` block's `click`
+/// statements, which the rendered page also treats as links. A destination
+/// whose bytes cannot be found in the source (one written with escapes) is
+/// an error rather than a link left behind.
+pub fn rewrite_source(
+    src: &str,
+    rewrite: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let parser = Parser::new_ext(src, options());
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    // The destination's bytes, searched for in `span` after `after`.
+    let locate = |span: Range<usize>, after: &str, dest: &str| -> Result<Range<usize>, String> {
+        let text = &src[span.clone()];
+        let from = match after {
+            "](" => text.rfind(after),
+            _ => text.find(after),
+        }
+        .map(|i| i + after.len());
+        let at = from
+            .and_then(|from| text[from..].find(dest).map(|i| span.start + from + i))
+            .ok_or_else(|| format!("cannot find the link destination `{dest}` in `{text}`"))?;
+        Ok(at..at + dest.len())
+    };
+
+    for (_, def) in parser.reference_definitions().iter() {
+        if let Some(new) = rewrite(&def.dest) {
+            edits.push((locate(def.span.clone(), "]:", &def.dest)?, new));
+        }
+    }
+    for (event, range) in parser.into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link {
+                link_type: LinkType::Inline,
+                dest_url,
+                ..
+            })
+            | Event::Start(Tag::Image {
+                link_type: LinkType::Inline,
+                dest_url,
+                ..
+            }) => {
+                if let Some(new) = rewrite(&dest_url) {
+                    edits.push((locate(range, "](", &dest_url)?, new));
+                }
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang)))
+                if lang.as_ref() == "mermaid" =>
+            {
+                let mut start = range.start;
+                for line in src[range].split_inclusive('\n') {
+                    let target = line
+                        .trim_start()
+                        .strip_prefix("click ")
+                        .and_then(|rest| rest.split('"').nth(1));
+                    if let Some(target) = target
+                        && let Some(new) = rewrite(target)
+                    {
+                        edits.push((locate(start..start + line.len(), "\"", target)?, new));
+                    }
+                    start += line.len();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    for (range, new) in edits {
+        out.push_str(&src[at..range.start]);
+        out.push_str(&new);
+        at = range.end;
+    }
+    out.push_str(&src[at..]);
+    Ok(out)
 }
 
 /// Slugify heading text into an anchor id, matching GitHub's convention —
@@ -97,15 +233,7 @@ fn plain_text(events: &[Event]) -> String {
 /// Render a markdown body to HTML. Fails only on a `mermaid` block that
 /// cannot be drawn (see [`diagram`]).
 pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_FOOTNOTES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_SMART_PUNCTUATION);
-    options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
-    options.insert(Options::ENABLE_GFM);
-
-    let mut events: Vec<Event> = Parser::new_ext(body, options).collect();
+    let mut events: Vec<Event> = Parser::new_ext(body, options()).collect();
 
     // Rewrite link and image destinations.
     for ev in &mut events {
@@ -267,6 +395,54 @@ mod tests {
             rewrite_link("contributing/README.md", "docs"),
             "https://github.com/eidola-ai/eidola/blob/main/docs/contributing/README.md"
         );
+    }
+
+    /// The rewrite the per-page markdown copy makes: repository files to
+    /// GitHub, everything else as written.
+    fn to_github(dest: &str) -> Option<String> {
+        match resolve(dest, "docs") {
+            Target::Repo { path, fragment } => Some(github_blob(&path, &fragment)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn source_rewrite_changes_only_the_destinations_it_is_asked_to() {
+        let src = "# T\n\nSee [`../README.md`](../README.md), [a doc](client.md#x), \
+                   [here](#y) and ![img](../brand/mark.svg \"the mark\").\n\n\
+                   A [ref][r] and [another][s].\n\n`[code](../x.md)`\n\n\
+                   [r]: ../scripts/a.py\n[s]: <gaps.md>\n";
+        let out = rewrite_source(src, &to_github).unwrap();
+        assert_eq!(
+            out,
+            "# T\n\nSee [`../README.md`](https://github.com/eidola-ai/eidola/blob/main/README.md), \
+             [a doc](client.md#x), [here](#y) and \
+             ![img](https://github.com/eidola-ai/eidola/blob/main/brand/mark.svg \"the mark\").\n\n\
+             A [ref][r] and [another][s].\n\n`[code](../x.md)`\n\n\
+             [r]: https://github.com/eidola-ai/eidola/blob/main/scripts/a.py\n[s]: <gaps.md>\n"
+        );
+        // Nothing to rewrite: the bytes come back unchanged.
+        let plain = "# T\n\n[a](b.md) and [c](#d).\n";
+        assert_eq!(rewrite_source(plain, &to_github).unwrap(), plain);
+    }
+
+    #[test]
+    fn source_rewrite_reaches_mermaid_click_targets() {
+        let src = "```mermaid\nflowchart TB\n  a --> b\n  click a \"#here\"\n  \
+                   click b \"../crates/x/README.md#y\"\n```\n";
+        let out = rewrite_source(src, &to_github).unwrap();
+        assert!(out.contains("click a \"#here\"\n"));
+        assert!(out.contains(
+            "click b \"https://github.com/eidola-ai/eidola/blob/main/crates/x/README.md#y\"\n"
+        ));
+    }
+
+    #[test]
+    fn source_rewrite_refuses_a_destination_it_cannot_find() {
+        // The parser unescapes `\(`, so the destination it reports is not
+        // the bytes written; leaving that link behind would be silent.
+        let src = "[a](../x\\(1\\).md)\n";
+        assert!(rewrite_source(src, &to_github).is_err());
     }
 
     #[test]

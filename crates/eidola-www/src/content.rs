@@ -88,6 +88,12 @@ pub struct Page {
     /// The exact source file bytes (versioned pages only), published at
     /// `<route>/source.md` so the hashed artifact is always retrievable.
     pub source_raw: Option<String>,
+    /// Site path of the page's markdown, for the head's `alternate` link:
+    /// a doc's copy at its `docs/` path, a legal document's `source.md`.
+    pub markdown_path: Option<String>,
+    /// Plain text of the first paragraph, which `llms.txt` lists beside a
+    /// doc.
+    pub summary: Option<String>,
 }
 
 /// Derive the site route for a docs source path relative to `docs/`

@@ -11,6 +11,11 @@
 //! - `docs/**/*.md` — the repo docs, rendered under `/docs/` with `.md`
 //!   links rewritten to routes (or GitHub for files the site doesn't host)
 //!
+//! Each doc is also published as markdown at its own path under `/docs/`
+//! (`/docs/guide/local-models.md`), linked from its page's head, and the
+//! docs are listed for language models at `/llms.txt` and given whole at
+//! `/llms-full.txt`.
+//!
 //! `www/static/**` is copied verbatim to `/assets/`, except `robots.txt`
 //! and `favicon.svg`-style root files listed in [`ROOT_STATIC`]. The
 //! circadian palette stylesheet is generated (not committed) by
@@ -30,6 +35,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use content::{Page, PageKind, post_stem_parts, split_front_matter};
+use markdown::Target;
 use render::{BASE_URL, NavPage, NavSection, escape_html, layout};
 use serde::Deserialize;
 
@@ -97,7 +103,7 @@ fn load_page(path: &Path, kind: PageKind, route: String, source_dir: &str) -> Re
         .or(rendered.first_heading)
         .ok_or_else(|| format!("{}: no title (front matter or # heading)", path.display()))?;
     let description = matter.description.or(match kind {
-        PageKind::Post => rendered.first_paragraph,
+        PageKind::Post => rendered.first_paragraph.clone(),
         _ => None,
     });
     // Versioned legal documents publish their exact source bytes and the
@@ -108,6 +114,7 @@ fn load_page(path: &Path, kind: PageKind, route: String, source_dir: &str) -> Re
     } else {
         (None, None)
     };
+    let markdown_path = source_raw.as_ref().map(|_| format!("{route}source.md"));
     Ok(Page {
         kind,
         route,
@@ -122,6 +129,8 @@ fn load_page(path: &Path, kind: PageKind, route: String, source_dir: &str) -> Re
         effective: matter.effective,
         source_sha256,
         source_raw,
+        markdown_path,
+        summary: rendered.first_paragraph,
     })
 }
 
@@ -206,6 +215,7 @@ fn load_docs_nav(www: &Path, doc_paths: &[String]) -> Result<Vec<NavSection>, Er
                 .into_iter()
                 .map(|(path, label)| NavPage {
                     route: content::docs_route(&path),
+                    doc: path,
                     label,
                 })
                 .collect(),
@@ -286,6 +296,8 @@ fn blog_index(posts: &[Page]) -> Page {
         effective: None,
         source_sha256: None,
         source_raw: None,
+        markdown_path: None,
+        summary: None,
     }
 }
 
@@ -328,6 +340,114 @@ fn atom_feed(posts: &[&Page]) -> String {
         updated = updated,
         entries = entries,
     )
+}
+
+/// A doc's markdown copy, served at its `docs/` path. The copies keep the
+/// tree's layout, so a link from one doc to another resolves on the site
+/// exactly as written; only a link to another repository file changes, to
+/// its GitHub page, as on the rendered page.
+fn markdown_copy(src: &str, source_dir: &str) -> Result<String, String> {
+    markdown::rewrite_source(src, &|dest| match markdown::resolve(dest, source_dir) {
+        Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
+        _ => None,
+    })
+}
+
+/// A doc's markdown with every link absolute, for reading away from its own
+/// URL (`llms-full.txt`): a doc becomes its markdown copy's URL, and a bare
+/// fragment the same section of this doc's copy.
+fn markdown_absolute(src: &str, source_dir: &str, rel: &str) -> Result<String, String> {
+    markdown::rewrite_source(src, &|dest| match markdown::resolve(dest, source_dir) {
+        Target::Doc { rel, fragment } => Some(format!("{BASE_URL}/docs/{rel}{fragment}")),
+        Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
+        Target::AsWritten if dest.starts_with('#') => Some(format!("{BASE_URL}/docs/{rel}{dest}")),
+        Target::AsWritten if dest.starts_with('/') => Some(format!("{BASE_URL}{dest}")),
+        Target::AsWritten => None,
+    })
+}
+
+/// One `llms.txt` list entry: a linked title and, when there is one, the
+/// page's summary after a colon.
+fn llms_entry(title: &str, url: &str, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("- [{title}]({url}): {note}\n"),
+        None => format!("- [{title}]({url})\n"),
+    }
+}
+
+/// `/llms.txt` (the llmstxt.org convention): the site's summary, then the
+/// docs as markdown in sidebar order, each with its first paragraph, then
+/// the legal documents' sources.
+fn llms_txt(
+    home: Option<&Page>,
+    nav: &[NavSection],
+    doc_pages: &[Page],
+    legal: &[&Page],
+) -> String {
+    let by_doc = |doc: &str| {
+        doc_pages
+            .iter()
+            .find(|p| p.source_path.as_deref() == Some(&format!("docs/{doc}")))
+    };
+    let mut out = String::from("# Eidola\n\n");
+    if let Some(description) = home.and_then(|h| h.description.as_deref()) {
+        out.push_str(&format!("> {description}\n\n"));
+    }
+    out.push_str(&format!(
+        "The documentation is below, one Markdown file per page; \
+         [llms-full.txt]({BASE_URL}/llms-full.txt) has all of it in one file.\n"
+    ));
+    for section in nav {
+        // The sidebar's untitled group takes its first entry's label.
+        let title = match (section.title.as_str(), section.pages.first()) {
+            ("", Some(first)) => first.label.as_str(),
+            (title, _) => title,
+        };
+        out.push_str(&format!("\n## {title}\n\n"));
+        for entry in &section.pages {
+            let page = by_doc(&entry.doc);
+            out.push_str(&llms_entry(
+                page.map_or(entry.label.as_str(), |p| p.title.as_str()),
+                &format!("{BASE_URL}/docs/{}", entry.doc),
+                page.and_then(|p| p.summary.as_deref()),
+            ));
+        }
+    }
+    if !legal.is_empty() {
+        out.push_str("\n## Legal\n\n");
+        for page in legal {
+            let Some(path) = &page.markdown_path else {
+                continue;
+            };
+            out.push_str(&llms_entry(
+                &page.title,
+                &format!("{BASE_URL}{path}"),
+                page.description.as_deref(),
+            ));
+        }
+    }
+    out
+}
+
+/// `/llms-full.txt`: every doc in sidebar order, links made absolute, each
+/// introduced by the URL it is served at alone.
+fn llms_full_txt(nav: &[NavSection], absolute: &[(String, String)]) -> String {
+    let mut out = String::from(
+        "# Eidola documentation\n\nEvery page of the documentation, in the order the site lists \
+         them. Each begins after a rule, with the URL it is served at on its own.\n",
+    );
+    for entry in nav.iter().flat_map(|s| &s.pages) {
+        let Some((_, body)) = absolute.iter().find(|(rel, _)| *rel == entry.doc) else {
+            continue;
+        };
+        out.push_str(&format!(
+            "\n---\n\nSource: {BASE_URL}/docs/{}\n\n{}",
+            entry.doc,
+            body.trim_end()
+        ));
+        out.push('\n');
+    }
+    out
 }
 
 fn sitemap(routes: &[String]) -> String {
@@ -405,6 +525,10 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
     collect_docs(&docs, "", &mut doc_paths)?;
     let docs_nav = load_docs_nav(&www, &doc_paths)?;
     let mut doc_pages: Vec<Page> = Vec::new();
+    // Each doc's markdown copy, by its path relative to `docs/`.
+    let mut doc_markdown: Vec<(String, String)> = Vec::new();
+    // The same docs with every link absolute, for `llms-full.txt`.
+    let mut doc_markdown_absolute: Vec<(String, String)> = Vec::new();
     for rel in &doc_paths {
         let route = content::docs_route(rel);
         let source_dir = match rel.rsplit_once('/') {
@@ -413,12 +537,26 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
         };
         let mut page = load_page(&docs.join(rel), PageKind::Doc, route, &source_dir)?;
         page.source_path = Some(format!("docs/{rel}"));
+        page.markdown_path = Some(format!("/docs/{rel}"));
+        let src =
+            fs::read_to_string(docs.join(rel)).map_err(|e| format!("reading docs/{rel}: {e}"))?;
+        let copy = markdown_copy(&src, &source_dir).map_err(|e| format!("docs/{rel}: {e}"))?;
         if HASH_PUBLISHED_DOCS.contains(&rel.as_str()) {
-            let src = fs::read_to_string(docs.join(rel))
-                .map_err(|e| format!("reading docs/{rel}: {e}"))?;
+            if copy != src {
+                return Err(format!(
+                    "docs/{rel} is published byte for byte, because its hash is its version, \
+                     so it may link only to docs the site serves: a link to any other \
+                     repository file would have to be rewritten in the copy"
+                )
+                .into());
+            }
             page.source_sha256 = Some(sha256_hex(src.as_bytes()));
-            page.source_raw = Some(src);
+            page.source_raw = Some(src.clone());
         }
+        let absolute =
+            markdown_absolute(&src, &source_dir, rel).map_err(|e| format!("docs/{rel}: {e}"))?;
+        doc_markdown.push((rel.clone(), copy));
+        doc_markdown_absolute.push((rel.clone(), absolute));
         doc_pages.push(page);
     }
 
@@ -453,6 +591,27 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
         write_page(&opts.out, page, Some(&docs_nav), has_blog, has_feed)?;
         routes.push(page.route.clone());
     }
+    // The docs as markdown, at their paths under `docs/`, and the two
+    // files that list them for language models.
+    for (rel, copy) in &doc_markdown {
+        let path = opts.out.join("docs").join(rel);
+        fs::create_dir_all(path.parent().expect("a doc path has a parent"))?;
+        fs::write(path, copy)?;
+    }
+    let legal: Vec<&Page> = pages.iter().filter(|p| p.version.is_some()).collect();
+    fs::write(
+        opts.out.join("llms.txt"),
+        llms_txt(
+            pages.iter().find(|p| p.kind == PageKind::Home),
+            &docs_nav,
+            &doc_pages,
+            &legal,
+        ),
+    )?;
+    fs::write(
+        opts.out.join("llms-full.txt"),
+        llms_full_txt(&docs_nav, &doc_markdown_absolute),
+    )?;
 
     if has_feed {
         fs::create_dir_all(opts.out.join("blog"))?;

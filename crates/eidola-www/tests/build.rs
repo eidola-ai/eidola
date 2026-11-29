@@ -104,8 +104,12 @@ fn builds_the_real_site() {
         )));
         assert!(!html.contains("eidola:version"));
         assert!(html.contains(&format!(
-            "Versioned by content hash · sha256 <code>{hash}</code> · <a href=\"source.md\">source</a>"
+            "Versioned by content hash · sha256 <code>{hash}</code> · \
+             <a href=\"/docs/privacy-guarantees.md\">source</a>"
         )));
+        // The markdown copy at the doc's own path is the same bytes, and
+        // there its links to other docs resolve.
+        assert_eq!(read(&out, "docs/privacy-guarantees.md"), repo_bytes);
         assert!(html.contains(
             "<a href=\"https://github.com/eidola-ai/eidola/commits/main/docs/privacy-guarantees.md\">history</a>"
         ));
@@ -168,6 +172,56 @@ fn builds_the_real_site() {
     assert!(!home.contains("page-edit"));
     assert!(!read(&out, "privacy/index.html").contains("page-edit"));
 
+    // Every doc is published as markdown at its path under docs/, linked
+    // from its page's head. Links between docs stay as written (the
+    // copies keep the tree's layout, so they resolve); a link to any other
+    // repository file becomes its GitHub page, as on the rendered page.
+    // Docs without such a link are their source byte for byte.
+    let docs_md = read(&out, "docs/README.md");
+    assert!(docs_md.contains("](paradigm.md)"));
+    assert!(docs_md.contains("](https://github.com/eidola-ai/eidola/blob/main/README.md)"));
+    assert!(
+        docs_md.contains(
+            "](https://github.com/eidola-ai/eidola/blob/main/docs/contributing/README.md)"
+        )
+    );
+    assert!(!docs_md.contains("](../"));
+    assert!(
+        docs_index
+            .contains("<link rel=\"alternate\" type=\"text/markdown\" href=\"/docs/README.md\">")
+    );
+    assert_eq!(
+        read(&out, "docs/guide/local-models.md"),
+        fs::read_to_string(repo_root().join("docs/guide/local-models.md")).unwrap()
+    );
+    let architecture_md = read(&out, "docs/architecture.md");
+    assert!(architecture_md.contains("```mermaid"));
+    assert!(architecture_md.contains("click pg \"anonymous-credits.md#"));
+    assert!(
+        read(&out, "terms/index.html")
+            .contains("<link rel=\"alternate\" type=\"text/markdown\" href=\"/terms/source.md\">")
+    );
+    assert!(!home.contains("text/markdown"));
+
+    // llms.txt lists every doc's markdown in sidebar order, then the legal
+    // sources; llms-full.txt holds every doc with its links made absolute.
+    let llms = read(&out, "llms.txt");
+    assert!(llms.starts_with("# Eidola\n\n> "));
+    assert!(llms.contains("\n## Start here\n"));
+    assert!(llms.contains("(https://www.eidola.ai/docs/guide/getting-started.md): "));
+    assert!(llms.contains("(https://www.eidola.ai/terms/source.md)"));
+    assert!(llms.find("/docs/paradigm.md").unwrap() < llms.find("/docs/architecture.md").unwrap());
+    let full = read(&out, "llms-full.txt");
+    assert_eq!(
+        full.matches("\nSource: https://www.eidola.ai/docs/")
+            .count(),
+        stats.docs
+    );
+    assert!(full.contains("](https://www.eidola.ai/docs/paradigm.md)"));
+    assert!(full.contains("](https://www.eidola.ai/docs/architecture.md#"));
+    assert!(!full.contains("](../"));
+    assert!(!full.contains("](#"));
+
     // Blog: with no published posts the index, feed, and chrome are
     // omitted; the draft example post must not publish.
     assert!(!out.join("blog/index.html").exists());
@@ -229,5 +283,47 @@ fn drafts_are_included_when_requested() {
     assert!(read(&out, "index.html").contains("href=\"/blog/\""));
     assert!(!read(&out, "index.html").contains("atom.xml"));
 
+    fs::remove_dir_all(&out).ok();
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let dest = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_dir(&path, &dest);
+        } else {
+            fs::copy(&path, &dest).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_hash_published_doc_may_not_link_outside_the_served_docs() {
+    // Its markdown is served byte for byte, so a link the copy would have
+    // to rewrite fails the build instead of shipping broken or altered.
+    let root = out_dir("hash-link-root");
+    copy_dir(&repo_root().join("www"), &root.join("www"));
+    copy_dir(&repo_root().join("docs"), &root.join("docs"));
+    let doc = root.join("docs/privacy-guarantees.md");
+    let mut src = fs::read_to_string(&doc).unwrap();
+    src.push_str("\nSee [the script](../scripts/weights-hash.py).\n");
+    fs::write(&doc, src).unwrap();
+
+    let out = out_dir("hash-link-out");
+    let err = build(&BuildOptions {
+        root: root.clone(),
+        out: out.clone(),
+        include_drafts: false,
+    })
+    .err()
+    .expect("the build refuses");
+    assert!(
+        err.to_string()
+            .contains("docs/privacy-guarantees.md is published byte for byte"),
+        "{err}"
+    );
+    fs::remove_dir_all(&root).ok();
     fs::remove_dir_all(&out).ok();
 }
