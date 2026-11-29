@@ -35,6 +35,7 @@ pub fn register(s: &mut Snapshots) {
     register_updates(s);
     register_record(s);
     register_about(s);
+    register_prose_parity(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -2057,4 +2058,81 @@ fn stub_eidola_trust() -> eidola_app_core::EidolaTrust {
         has_hardware_intermediate_ca: false,
         hardware_intermediate_ca_pem: None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Prose parity — a read-only post body beside the website's page
+// ---------------------------------------------------------------------------
+
+/// A post body over the constructs the website draws too, read-only in the
+/// prose style, in a 648px column with the website's 24px padding: the same
+/// 600px measure `main.prose` sets, so the two can be laid side by side.
+const PROSE_PARITY: &str = "\
+A paragraph with `inline code`, a [link](https://example.com) and \"quotes\".
+
+- outer one
+  - inner one
+  - inner two
+    - deepest
+- outer two
+
+1. first
+2. second
+
+> quoted line one
+> quoted line two
+>
+> > nested deeper
+
+> A second quote, a blank line after the first.
+
+> [!NOTE]
+> An alert's body.
+
+| Feature | Status |
+| --- | ---: |
+| **Bold** cell | `code` |
+| plain | ~~cut~~ |
+
+```rust
+fn main() {}
+```
+
+After the fence.
+";
+
+struct ProseParity {
+    editor: gpui::Entity<gpui_markdown_editor::MarkdownEditorState>,
+}
+
+impl gpui::Render for ProseParity {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        use gpui_component::ActiveTheme as _;
+        gpui::div()
+            .size_full()
+            .bg(cx.theme().background)
+            .px(px(24.))
+            .py(px(24.))
+            .child(
+                gpui_markdown_editor::MarkdownEditor::new(&self.editor)
+                    .style(eidola_gui::space_view::prose_style(cx))
+                    .disabled(true),
+            )
+    }
+}
+
+fn register_prose_parity(s: &mut Snapshots) {
+    s.add("prose_parity", size(px(648.), px(1400.)), |window, cx| {
+        cx.new(|cx| ProseParity {
+            editor: cx.new(|cx| {
+                gpui_markdown_editor::MarkdownEditorState::new(window, cx)
+                    .default_value(PROSE_PARITY)
+            }),
+        })
+    });
 }
