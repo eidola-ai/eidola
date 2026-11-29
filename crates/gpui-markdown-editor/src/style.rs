@@ -272,15 +272,25 @@ pub struct MarkdownStyle {
     pub thematic_break_color: Hsla,
     /// Thickness (in px) of the thematic-break rule line.
     pub thematic_break_thickness: Pixels,
-    /// Font weight for table header cells. Defaults to `MEDIUM` —
-    /// the same flat, quiet emphasis the app's prose headings use
-    /// (weight carries the header, never size), in the book idiom of
-    /// hairline-ruled tables.
+    /// Font weight for table header cells. Defaults to `SEMIBOLD`, the
+    /// website's `th`: weight carries the header, never size, in the
+    /// book idiom of hairline-ruled tables.
     pub table_header_weight: FontWeight,
-    /// Color of the table's hairline rules (under the header row and
-    /// between body rows). Defaults to the theme's `border`, like
-    /// the thematic break — table rules are chrome, not content.
+    /// Color of the table's hairline rules, one under the header row
+    /// and one between every two body rows, all at this strength.
+    /// Defaults to the theme's `border`, like the thematic break —
+    /// table rules are chrome, not content.
     pub table_rule_color: Hsla,
+    /// A table's text size as a fraction of `font_size` (the website
+    /// sets tables a little smaller than the body). Defaults to 1.
+    pub table_font_size_factor: f32,
+    /// A table's line height as a multiple of its own font size; `None`
+    /// takes `line_height`.
+    pub table_line_height: Option<f32>,
+    /// Space above and below each row's text, inside the rules.
+    pub table_cell_padding_y: Pixels,
+    /// Space between two columns' boxes.
+    pub table_column_gap: Pixels,
     /// Color of the 着重号 emphasis dots painted under emphasized CJK
     /// characters (see [`crate::cjk`]). The text color at slightly
     /// reduced alpha in both modes: the dots are emphasis, so they read
@@ -367,8 +377,12 @@ impl MarkdownStyle {
             link_color: color(ThemeColor::Link),
             thematic_break_color: color(ThemeColor::ThematicBreak),
             thematic_break_thickness: px(1.0),
-            table_header_weight: FontWeight::MEDIUM,
+            table_header_weight: FontWeight::SEMIBOLD,
             table_rule_color: color(ThemeColor::TableRule),
+            table_font_size_factor: 1.0,
+            table_line_height: None,
+            table_cell_padding_y: px(6.0),
+            table_column_gap: px(16.0),
             emphasis_dot_color: color(ThemeColor::EmphasisDot),
             emphasis_dot_size_factor: 0.13,
             emphasis_dot_baseline_offset_factor: 0.17,
@@ -583,6 +597,10 @@ impl MarkdownStyle {
             thematic_break_thickness,
             table_header_weight,
             table_rule_color,
+            table_font_size_factor,
+            table_line_height,
+            table_cell_padding_y,
+            table_column_gap,
             emphasis_dot_color,
             emphasis_dot_size_factor,
             emphasis_dot_baseline_offset_factor,
@@ -633,6 +651,10 @@ impl MarkdownStyle {
             && *thematic_break_thickness == other.thematic_break_thickness
             && *table_header_weight == other.table_header_weight
             && *table_rule_color == other.table_rule_color
+            && *table_font_size_factor == other.table_font_size_factor
+            && *table_line_height == other.table_line_height
+            && *table_cell_padding_y == other.table_cell_padding_y
+            && *table_column_gap == other.table_column_gap
             && *emphasis_dot_color == other.emphasis_dot_color
             && *emphasis_dot_size_factor == other.emphasis_dot_size_factor
             && *emphasis_dot_baseline_offset_factor == other.emphasis_dot_baseline_offset_factor

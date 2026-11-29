@@ -2064,10 +2064,15 @@ fn stub_eidola_trust() -> eidola_app_core::EidolaTrust {
 // Prose parity — a read-only post body beside the website's page
 // ---------------------------------------------------------------------------
 
-/// A post body over the constructs the website draws too, read-only in the
+/// Post bodies over the constructs the website draws too, read-only in the
 /// prose style, in a 648px column with the website's 24px padding: the same
-/// 600px measure `main.prose` sets, so the two can be laid side by side.
-const PROSE_PARITY: &str = "\
+/// 600px measure `main.prose` sets, so each can be laid beside the same
+/// markdown on a page the site built. Several short cases, because a
+/// snapshot is no taller than the screen it is rendered on.
+const PROSE_PARITY: &[(&str, &str)] = &[
+    (
+        "prose_parity_lists",
+        "\
 A paragraph with `inline code`, a [link](https://example.com) and \"quotes\".
 
 - outer one
@@ -2085,7 +2090,11 @@ A paragraph with `inline code`, a [link](https://example.com) and \"quotes\".
   with a second paragraph
 
 - and another
-
+",
+    ),
+    (
+        "prose_parity_quotes",
+        "\
 > quoted line one
 > quoted line two
 >
@@ -2096,17 +2105,29 @@ A paragraph with `inline code`, a [link](https://example.com) and \"quotes\".
 > [!NOTE]
 > An alert's body.
 
+After the quotes.
+",
+    ),
+    (
+        "prose_parity_tables",
+        "\
 | Feature | Status |
 | --- | ---: |
 | **Bold** cell | `code` |
 | plain | ~~cut~~ |
+
+| Term | Explanation, long enough to wrap in its column |
+| --- | ---: |
+| short | A right-aligned cell long enough that it has to wrap onto more than one row of the table, so every row aligns. |
 
 ```rust
 fn main() {}
 ```
 
 After the fence.
-";
+",
+    ),
+];
 
 struct ProseParity {
     editor: gpui::Entity<gpui_markdown_editor::MarkdownEditorState>,
@@ -2134,12 +2155,14 @@ impl gpui::Render for ProseParity {
 }
 
 fn register_prose_parity(s: &mut Snapshots) {
-    s.add("prose_parity", size(px(648.), px(1400.)), |window, cx| {
-        cx.new(|cx| ProseParity {
-            editor: cx.new(|cx| {
-                gpui_markdown_editor::MarkdownEditorState::new(window, cx)
-                    .default_value(PROSE_PARITY)
-            }),
-        })
-    });
+    for (name, markdown) in PROSE_PARITY {
+        s.add(name, size(px(648.), px(900.)), move |window, cx| {
+            cx.new(|cx| ProseParity {
+                editor: cx.new(|cx| {
+                    gpui_markdown_editor::MarkdownEditorState::new(window, cx)
+                        .default_value(*markdown)
+                }),
+            })
+        });
+    }
 }

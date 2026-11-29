@@ -1443,8 +1443,13 @@ struct TableLayoutOut {
 /// display mode the chrome is hidden and fragments shape empty
 /// (kept for source coverage). The delimiter row renders only in
 /// edit mode, its dash cells stretched to the column width (raw on
-/// the caret's row for colon editing). Alignment colons shift a
-/// non-wrapped cell inside its box; wrapped cells left-align.
+/// the caret's row for colon editing). Alignment colons shift a cell
+/// inside its box, and in display mode a wrapped cell's every row: such
+/// a cell is laid out as one piece per visual row, each aligned on its
+/// own, because gpui's position queries know nothing of a paint-time
+/// alignment and the caret, hit-test and selection must agree with what
+/// is painted. Each row is padded by `table_cell_padding_y` above and
+/// below, inside the rules, as a `td`'s padding is.
 fn layout_table(
     block: &RenderBlock,
     source: &str,
@@ -1463,7 +1468,8 @@ fn layout_table(
     };
     let edit = *edit_mode;
     let cursor_row = *cursor_row;
-    let line_height = font_size * style.line_height.0;
+    let line_height = font_size * style.table_line_height.unwrap_or(style.line_height.0);
+    let pad_y = style.table_cell_padding_y;
     let index = BlockIndex::new(block);
 
     use crate::syntax::TableAlignment;
@@ -1510,7 +1516,7 @@ fn layout_table(
     let w_sp = text_w(" ", window);
     let w_dash = text_w("-", window);
     let w_colon = text_w(":", window);
-    let gutter = font_size * 1.25;
+    let gutter = style.table_column_gap;
 
     // Shape helper over a source slice of the block (hides +
     // substitutions + inline styles apply).
@@ -1564,7 +1570,8 @@ fn layout_table(
         // `| ` + per-inner-boundary ` | ` + trailing ` |`.
         (w_pipe + w_sp) + (w_sp + w_pipe + w_sp) * ((n_cols - 1) as f32) + (w_sp + w_pipe)
     } else {
-        gutter * (n_cols.saturating_sub(1) as f32)
+        // One gap after every column, the last included (see `total_w`).
+        gutter * (n_cols as f32)
     };
     let w_avail = (avail_w - chrome_total).max(px(0.0));
     let sum_max: Pixels = max_w.iter().fold(px(0.0), |a, w| a + *w);
@@ -1599,13 +1606,16 @@ fn layout_table(
         col_x.push(acc);
         acc += *w + if edit { w_sp + w_pipe + w_sp } else { gutter };
     }
-    // Total content width: last box end + trailing chrome.
+    // Total content width: last box end + trailing chrome, or in display
+    // mode one more column gap, so the rules run past the last column as
+    // far as they run between columns (every `td` carries its gap as
+    // right padding on the website).
     let total_w = if n_cols > 0 {
         let last_end = col_x[n_cols - 1] + col_w[n_cols - 1];
         if edit {
             last_end + w_sp + w_pipe
         } else {
-            last_end
+            last_end + gutter
         }
     } else {
         px(0.0)
@@ -1619,12 +1629,32 @@ fn layout_table(
         let is_delimiter = row.kind == RowKind::Delimiter;
         let stretch = is_delimiter && cursor_row != Some(*row_geo_idx);
         let mut row_h = line_height;
+        let text_y = y + pad_y;
 
         // Cell boxes.
         for (k, cell) in row.cells.iter().enumerate() {
             let bw = col_w.get(k).copied().unwrap_or(px(64.0));
             let bx = col_x.get(k).copied().unwrap_or(px(0.0));
-            let (line, map, ox) = if stretch && cell.start < cell.end {
+            let align = if is_delimiter {
+                TableAlignment::None
+            } else {
+                geometry.alignment(k)
+            };
+            let shift = |free: Pixels| match align {
+                TableAlignment::Right => free,
+                TableAlignment::Center => free * 0.5,
+                TableAlignment::None | TableAlignment::Left => px(0.0),
+            };
+            // The cell claims one byte past its content end, and cell
+            // pieces precede the row's chrome fragments in the vec:
+            // the caret at a cell's content end (the typing position,
+            // shared with the following fragment's start) therefore
+            // resolves to the CELL and paints at its text end — not at
+            // the column box's far edge where the fragment starts.
+            // Offsets strictly inside the padding still resolve to the
+            // fragment (true x in the gutter).
+            let claim_end = (cell.end + 1).min(source.len());
+            if stretch && cell.start < cell.end {
                 // Stretched delimiter cell: dash run sized to the box.
                 let cell_text = &source[cell.clone()];
                 let leading = cell_text.starts_with(':');
@@ -1659,49 +1689,74 @@ fn layout_table(
                     .and_then(|mut v| v.drain(..).next())
                     .map(Arc::new)
                     .or_else(|| empty_shaped_line(font_size, window))?;
-                (line, map, bx)
-            } else {
-                // Measure unwrapped; wrap only when it doesn't fit.
-                let (unwrapped, map) = shape_slice(cell, None, window)?;
-                if unwrapped.width() <= bw + px(0.5) {
-                    // Alignment shift inside the box (single-row
-                    // cells only; wrapped cells left-align).
-                    let free = (bw - unwrapped.width()).max(px(0.0));
-                    let fill = if is_delimiter {
-                        px(0.0)
-                    } else {
-                        match geometry.alignment(k) {
-                            TableAlignment::Right => free,
-                            TableAlignment::Center => free * 0.5,
-                            TableAlignment::None | TableAlignment::Left => px(0.0),
-                        }
-                    };
-                    (unwrapped, map, bx + fill)
-                } else {
-                    let (wrapped, map) = shape_slice(cell, Some(bw), window)?;
-                    (wrapped, map, bx)
-                }
-            };
-            let h = line_height * (line.wrap_boundaries().len() as f32 + 1.0);
-            if h > row_h {
-                row_h = h;
+                pieces.push(TablePiece {
+                    line,
+                    rel_origin: point(bx, text_y),
+                    source_range: cell.start..claim_end,
+                    display_to_source: map,
+                    wrapped_height: line_height,
+                });
+                continue;
             }
-            // The cell claims one byte past its content end, and cell
-            // pieces precede the row's chrome fragments in the vec:
-            // the caret at a cell's content end (the typing position,
-            // shared with the following fragment's start) therefore
-            // resolves to the CELL and paints at its text end — not at
-            // the column box's far edge where the fragment starts.
-            // Offsets strictly inside the padding still resolve to the
-            // fragment (true x in the gutter).
-            let claim_end = (cell.end + 1).min(source.len());
-            pieces.push(TablePiece {
-                line,
-                rel_origin: point(ox, y),
-                source_range: cell.start..claim_end,
-                display_to_source: map,
-                wrapped_height: h,
-            });
+            // Measure unwrapped; wrap only when it doesn't fit.
+            let (unwrapped, map) = shape_slice(cell, None, window)?;
+            if unwrapped.width() <= bw + px(0.5) {
+                let free = (bw - unwrapped.width()).max(px(0.0));
+                pieces.push(TablePiece {
+                    line: unwrapped,
+                    rel_origin: point(bx + shift(free), text_y),
+                    source_range: cell.start..claim_end,
+                    display_to_source: map,
+                    wrapped_height: line_height,
+                });
+                continue;
+            }
+            let (wrapped, map) = shape_slice(cell, Some(bw), window)?;
+            let rows_h = line_height * (wrapped.wrap_boundaries().len() as f32 + 1.0);
+            if rows_h > row_h {
+                row_h = rows_h;
+            }
+            if edit || matches!(align, TableAlignment::None | TableAlignment::Left) {
+                pieces.push(TablePiece {
+                    line: wrapped,
+                    rel_origin: point(bx, text_y),
+                    source_range: cell.start..claim_end,
+                    display_to_source: map,
+                    wrapped_height: rows_h,
+                });
+                continue;
+            }
+            // An aligned cell that wraps: one piece per visual row, each
+            // shaped from its own source bytes and aligned on its own.
+            let runs = wrapped.runs();
+            let mut row_starts: Vec<usize> = vec![cell.start];
+            for b in wrapped.wrap_boundaries() {
+                let display_ix = runs[b.run_ix].glyphs[b.glyph_ix].index;
+                row_starts.push(map.get(display_ix).copied().unwrap_or(cell.end));
+            }
+            for (r, &start) in row_starts.iter().enumerate() {
+                let last = r + 1 == row_starts.len();
+                let end = if last { cell.end } else { row_starts[r + 1] };
+                let (row_line, row_map) = shape_slice(&(start..end), None, window)?;
+                // A row's trailing space is where it broke, not ink.
+                let trailing = source[start..end].len() - source[start..end].trim_end().len();
+                let ink_w = if trailing > 0 && row_line.len() >= trailing {
+                    row_line
+                        .position_for_index(row_line.len() - trailing, line_height)
+                        .map(|p| p.x)
+                        .unwrap_or(row_line.width())
+                } else {
+                    row_line.width()
+                };
+                let free = (bw - ink_w).max(px(0.0));
+                pieces.push(TablePiece {
+                    line: row_line,
+                    rel_origin: point(bx + shift(free), text_y + line_height * r as f32),
+                    source_range: start..if last { claim_end } else { end },
+                    display_to_source: row_map,
+                    wrapped_height: line_height,
+                });
+            }
         }
 
         // Chrome fragments: [line start .. cell0 start], each
@@ -1731,17 +1786,17 @@ fn layout_table(
             let (line, map) = shape_slice(&range, None, window)?;
             pieces.push(TablePiece {
                 line,
-                rel_origin: point(x, y),
+                rel_origin: point(x, text_y),
                 source_range: range,
                 display_to_source: map,
                 wrapped_height: line_height,
             });
         }
 
-        // The row's pieces all share the row top; the row advances by
-        // its tallest piece. (Fragments keep `line_height` — they
-        // never wrap.)
-        y += row_h;
+        // The row's pieces all share the row's text top; the row
+        // advances by its tallest piece plus its padding. (Fragments
+        // keep `line_height` — they never wrap.)
+        y += row_h + pad_y * 2.0;
         if !edit && i < last_row_idx {
             rule_ys.push(y);
         }
@@ -1805,10 +1860,9 @@ struct EmbedMathPiece {
 struct EmbedLayoutOut {
     pieces: Vec<EmbedPiece>,
     math: Vec<EmbedMathPiece>,
-    /// Hairline rules (embedded tables' row boundaries, thematic breaks):
-    /// relative bounds + full-strength flag (header rules paint at full
-    /// `table_rule_color`; the rest lighter, mirroring the table paint).
-    rules: Vec<(Bounds<Pixels>, bool)>,
+    /// Hairline rules (embedded tables' row boundaries, thematic breaks),
+    /// relative bounds, all at `table_rule_color`.
+    rules: Vec<Bounds<Pixels>>,
     /// Blockquote border bars for nested blockquotes *inside* the embedded
     /// content, relative bounds.
     bars: Vec<Bounds<Pixels>>,
@@ -2004,7 +2058,7 @@ fn layout_embed(
     let mut max_w = px(0.0);
     for (block_ix, block) in spec.blocks.iter().enumerate() {
         let font_size = font_size_for_block(&block.kind, style);
-        let line_height = font_size * style.line_height.0;
+        let line_height = line_height_for_block(&block.kind, style);
         let above = spacing_above_for_block(&block.kind, &block.containers, style);
         let below = spacing_below_for_block(&block.kind, &block.containers, style);
         let indent = containers_left_indent(&block.containers, style, window);
@@ -2061,13 +2115,10 @@ fn layout_embed(
                             row_stride: line_height,
                         });
                     }
-                    for (i, ry) in t.rule_ys.iter().enumerate() {
-                        out.rules.push((
-                            Bounds::new(
-                                point(indent, block_top + *ry - px(0.5)),
-                                size(t.size.width.max(px(1.0)), px(1.0)),
-                            ),
-                            i == 0,
+                    for ry in &t.rule_ys {
+                        out.rules.push(Bounds::new(
+                            point(indent, block_top + *ry - px(0.5)),
+                            size(t.size.width.max(px(1.0)), px(1.0)),
                         ));
                     }
                     if indent + t.size.width > max_w {
@@ -2079,12 +2130,9 @@ fn layout_embed(
             BlockKind::ThematicBreak => {
                 // The source bytes are hidden in readonly render; paint the
                 // rule the editor would paint, centered on the row.
-                out.rules.push((
-                    Bounds::new(
-                        point(indent, block_top + line_height * 0.5 - px(0.5)),
-                        size(inner_w, px(1.0)),
-                    ),
-                    false,
+                out.rules.push(Bounds::new(
+                    point(indent, block_top + line_height * 0.5 - px(0.5)),
+                    size(inner_w, px(1.0)),
                 ));
                 y = block_top + line_height;
             }
@@ -2283,7 +2331,7 @@ fn layout_embed(
 struct EmbedPaint {
     pieces: Vec<EmbedPiece>,
     math: Vec<EmbedMathPiece>,
-    rules: Vec<(Bounds<Pixels>, bool)>,
+    rules: Vec<Bounds<Pixels>>,
     bars: Vec<Bounds<Pixels>>,
     code_panels: Vec<Bounds<Pixels>>,
     emphasis_dots: Vec<Bounds<Pixels>>,
@@ -2351,7 +2399,7 @@ impl Element for BlockElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         let font_size = font_size_for_block(&self.block.kind, &self.style);
-        let line_height = font_size * self.style.line_height.0;
+        let line_height = line_height_for_block(&self.block.kind, &self.style);
         let spacing_above =
             spacing_above_for_block(&self.block.kind, &self.block.containers, &self.style);
         let spacing_below =
@@ -2700,7 +2748,7 @@ impl Element for BlockElement {
 
         let style = self.style.clone();
         let font_size = font_size_for_block(&self.block.kind, &style);
-        let line_height = font_size * style.line_height.0;
+        let line_height = line_height_for_block(&self.block.kind, &style);
         let spacing_above =
             spacing_above_for_block(&self.block.kind, &self.block.containers, &style);
         let extra_above = container_boundary_extra(
@@ -3086,9 +3134,9 @@ impl Element for BlockElement {
         // Table paint state: scroll geometry plus display mode's
         // hairline rules. Rules sit on the boundary between adjacent
         // rows — the natural half-leading above and below the rule
-        // keeps the text breathing. `rules[0]` is the header rule
-        // (painted at full rule color; later ones lighter). Edit mode
-        // paints no rules — the dimmed delimiter row is the boundary.
+        // keeps the text breathing. Every rule paints at the full rule
+        // color, as the website's are. Edit mode paints no rules — the
+        // dimmed delimiter row is the boundary.
         let table_paint = if is_table {
             let mut rules = Vec::new();
             let rule_x = content_left - scroll_x;
@@ -3186,7 +3234,7 @@ impl Element for BlockElement {
                     m.rel_origin.x += origin.x;
                     m.rel_origin.y += origin.y;
                 }
-                for (rule, _) in &mut layout.rules {
+                for rule in &mut layout.rules {
                     rule.origin.x += origin.x;
                     rule.origin.y += origin.y;
                 }
@@ -3536,12 +3584,8 @@ impl Element for BlockElement {
                     for bar in &ep.bars {
                         window.paint_quad(fill(*bar, self.style.blockquote_border_color));
                     }
-                    for (rule, full) in &ep.rules {
-                        let mut color = self.style.table_rule_color;
-                        if !full {
-                            color.a *= 0.45;
-                        }
-                        window.paint_quad(fill(*rule, color));
+                    for rule in &ep.rules {
+                        window.paint_quad(fill(*rule, self.style.table_rule_color));
                     }
                     // Inline-code chips first, then glyphs — the same two-pass
                     // order as the regular content path.
@@ -3668,25 +3712,15 @@ impl Element for BlockElement {
                 let table_mask = prepaint.table_paint.as_ref().and_then(|tp| {
                     (tp.content_width > tp.visible_width).then_some(ContentMask { bounds: tp.clip })
                 });
-                let table_rules: Vec<(Bounds<Pixels>, bool)> = prepaint
+                let table_rules: Vec<Bounds<Pixels>> = prepaint
                     .table_paint
                     .as_ref()
-                    .map(|tp| {
-                        tp.rules
-                            .iter()
-                            .enumerate()
-                            .map(|(i, r)| (*r, i == 0))
-                            .collect()
-                    })
+                    .map(|tp| tp.rules.clone())
                     .unwrap_or_default();
                 window.with_content_mask(table_mask, |window| {
                     // Table rules paint first — chrome under content.
-                    for (rule, is_header_rule) in &table_rules {
-                        let mut color = self.style.table_rule_color;
-                        if !is_header_rule {
-                            color.a *= 0.45;
-                        }
-                        window.paint_quad(fill(*rule, color));
+                    for rule in &table_rules {
+                        window.paint_quad(fill(*rule, self.style.table_rule_color));
                     }
                     // Inline-code chips paint first so the selection wash and
                     // the glyphs layer on top of them. `WrappedLine::paint`
@@ -3802,7 +3836,7 @@ impl Element for BlockElement {
                 .collect(),
             code_panels: ep.code_panels,
             math_origins: ep.math.into_iter().map(|m| m.rel_origin).collect(),
-            rules: ep.rules.into_iter().map(|(r, _)| r).collect(),
+            rules: ep.rules,
             bars: ep.bars,
         });
 
@@ -4401,8 +4435,8 @@ fn font_size_for_block(kind: &BlockKind, style: &MarkdownStyle) -> Pixels {
         BlockKind::Paragraph
         | BlockKind::ThematicBreak
         | BlockKind::Image { .. }
-        | BlockKind::Embed { .. }
-        | BlockKind::Table { .. } => style.font_size,
+        | BlockKind::Embed { .. } => style.font_size,
+        BlockKind::Table { .. } => style.font_size * style.table_font_size_factor,
         BlockKind::CodeBlock { .. } => style.mono_font_size,
         // Display math: in edit mode shapes mono LaTeX; in display
         // mode the shaped-text path produces a single zero-width
@@ -4412,6 +4446,17 @@ fn font_size_for_block(kind: &BlockKind, style: &MarkdownStyle) -> Pixels {
         BlockKind::DisplayMath { .. } => style.mono_font_size,
         BlockKind::AlertTitle { .. } => style.font_size * style.alert_title_size_factor,
     }
+}
+
+/// The height of one text row of a block: its font size times the
+/// style's line height, or a table's own line height where the style
+/// sets one.
+fn line_height_for_block(kind: &BlockKind, style: &MarkdownStyle) -> Pixels {
+    let factor = match kind {
+        BlockKind::Table { .. } => style.table_line_height.unwrap_or(style.line_height.0),
+        _ => style.line_height.0,
+    };
+    font_size_for_block(kind, style) * factor
 }
 
 /// Half of the block's vertical breathing room. Each block reserves

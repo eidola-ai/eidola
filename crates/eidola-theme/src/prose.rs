@@ -55,6 +55,9 @@ pub fn prose_style(cx: &gpui::App, font_scale: f32) -> MarkdownStyle {
         .blockquote_border_width(px(2.))
         .blockquote_border_inset(px(0.))
         .blockquote_indent(px(2. + 16.));
+    // Tables at the website's 15px on 1.5 leading.
+    style.table_font_size_factor = 15. / 17.;
+    style.table_line_height = Some(1.5);
     style.font_family = crate::FONT_FAMILY.into();
     style
 }

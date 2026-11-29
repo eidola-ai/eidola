@@ -361,6 +361,11 @@ main.prose {
   padding: 6px 16px 6px 0;
 }
 
+/* A column's alignment, as a class: the content security policy refuses
+ * the `style` attribute pulldown-cmark would set. */
+.prose .align-center { text-align: center; }
+.prose .align-right { text-align: right; }
+
 .prose th {
   font-weight: 600;
   border-bottom: 1px solid var(--border);

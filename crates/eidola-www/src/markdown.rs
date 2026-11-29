@@ -256,6 +256,15 @@ fn mark_ordered_list_widths(events: &mut [Event]) {
     }
 }
 
+/// pulldown-cmark aligns a table column with a `style` attribute on each
+/// cell, which the page's content security policy refuses, so no column
+/// was ever aligned; a class `site.css` styles does the same work.
+fn align_cells_by_class(html: &str) -> String {
+    html.replace(" style=\"text-align: left\"", " class=\"align-left\"")
+        .replace(" style=\"text-align: center\"", " class=\"align-center\"")
+        .replace(" style=\"text-align: right\"", " class=\"align-right\"")
+}
+
 fn plain_text(events: &[Event]) -> String {
     let mut out = String::new();
     for ev in events {
@@ -391,6 +400,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
 
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
+    let out = align_cells_by_class(&out);
     Ok(Rendered {
         html: out,
         first_heading,
@@ -535,6 +545,19 @@ mod tests {
         let r = render("9. a\n   1. x\n   2. y\n", "").unwrap();
         assert!(r.html.contains("<ol start=\"9\">"), "{}", r.html);
         assert!(r.html.contains("<ol>"), "{}", r.html);
+    }
+
+    #[test]
+    fn a_columns_alignment_is_a_class() {
+        let r = render("| a | b | c |\n| :- | :-: | -: |\n| 1 | 2 | 3 |\n", "").unwrap();
+        assert!(!r.html.contains("style="), "{}", r.html);
+        assert!(
+            r.html.contains("<td class=\"align-left\">1</td>"),
+            "{}",
+            r.html
+        );
+        assert!(r.html.contains("<td class=\"align-center\">2</td>"));
+        assert!(r.html.contains("<th class=\"align-right\">c</th>"));
     }
 
     #[test]
