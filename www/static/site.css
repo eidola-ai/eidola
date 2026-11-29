@@ -448,6 +448,47 @@ main.prose {
   max-width: 100%;
 }
 
+/* --- Math ------------------------------------------------------------------ */
+/* Typeset at build time as the app typesets it (crates/eidola-www/src/
+ * math.rs, RaTeX, the editor's typesetter): inline SVG whose glyphs are
+ * text in the KaTeX faces below (OFL-1.1; licence and notice beside them,
+ * published from the RaTeX crate that ships them). A formula alone in its
+ * paragraph is a block, at the column's left, as the app sets it; LaTeX
+ * that does not typeset shows as its source with muted delimiters. */
+@font-face { font-family: "KaTeX_Main"; src: url(/assets/fonts/katex/KaTeX_Main-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Main"; src: url(/assets/fonts/katex/KaTeX_Main-Bold.ttf) format("truetype"); font-weight: 700; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Main"; src: url(/assets/fonts/katex/KaTeX_Main-Italic.ttf) format("truetype"); font-weight: 400; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_Main"; src: url(/assets/fonts/katex/KaTeX_Main-BoldItalic.ttf) format("truetype"); font-weight: 700; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_Math"; src: url(/assets/fonts/katex/KaTeX_Math-Italic.ttf) format("truetype"); font-weight: 400; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_Math"; src: url(/assets/fonts/katex/KaTeX_Math-BoldItalic.ttf) format("truetype"); font-weight: 700; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_AMS"; src: url(/assets/fonts/katex/KaTeX_AMS-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Caligraphic"; src: url(/assets/fonts/katex/KaTeX_Caligraphic-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Caligraphic"; src: url(/assets/fonts/katex/KaTeX_Caligraphic-Bold.ttf) format("truetype"); font-weight: 700; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Fraktur"; src: url(/assets/fonts/katex/KaTeX_Fraktur-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Fraktur"; src: url(/assets/fonts/katex/KaTeX_Fraktur-Bold.ttf) format("truetype"); font-weight: 700; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_SansSerif"; src: url(/assets/fonts/katex/KaTeX_SansSerif-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_SansSerif"; src: url(/assets/fonts/katex/KaTeX_SansSerif-Bold.ttf) format("truetype"); font-weight: 700; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_SansSerif"; src: url(/assets/fonts/katex/KaTeX_SansSerif-Italic.ttf) format("truetype"); font-weight: 400; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_Script"; src: url(/assets/fonts/katex/KaTeX_Script-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Typewriter"; src: url(/assets/fonts/katex/KaTeX_Typewriter-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Size1"; src: url(/assets/fonts/katex/KaTeX_Size1-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Size2"; src: url(/assets/fonts/katex/KaTeX_Size2-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Size3"; src: url(/assets/fonts/katex/KaTeX_Size3-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Size4"; src: url(/assets/fonts/katex/KaTeX_Size4-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+
+.prose .math-display {
+  margin: var(--block-gap) 0;
+  overflow-x: auto;
+}
+
+.prose .math-display svg {
+  display: block;
+}
+
+.prose .math-source .math-delim {
+  color: var(--muted-foreground);
+}
+
 /* --- Diagrams ------------------------------------------------------------ */
 /* Inline SVG drawn at build time from a doc's mermaid block
  * (crates/eidola-www/src/diagram.rs). The SVG carries geometry, line kind

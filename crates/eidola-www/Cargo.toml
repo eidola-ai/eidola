@@ -10,6 +10,13 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 merman = { version = "0.11", default-features = false, features = ["diagram-flowchart", "layout-elk"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# RaTeX — the LaTeX typesetter the app's editor uses, so math on the site is
+# laid out as it is in the app (`src/math.rs` writes its display list as SVG).
+ratex-types = "0.1.13"
+ratex-parser = "0.1.13"
+ratex-layout = "0.1.13"
+ratex-font = "0.1.13"
+ratex-katex-fonts = "0.1.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

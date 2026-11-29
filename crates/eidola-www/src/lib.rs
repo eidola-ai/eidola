@@ -35,6 +35,7 @@ mod cjk;
 pub mod content;
 pub mod diagram;
 pub mod markdown;
+pub mod math;
 pub mod render;
 pub mod serve;
 
@@ -642,6 +643,17 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
 
     routes.sort();
     fs::write(opts.out.join("sitemap.xml"), sitemap(&routes))?;
+
+    // The KaTeX faces math is set in, and their licence and notice.
+    let katex = opts.out.join("assets/fonts/katex");
+    fs::create_dir_all(&katex)?;
+    for name in math::FONT_FILES
+        .iter()
+        .chain(&["OFL.txt", "FONT_NOTICE.txt"])
+    {
+        let bytes = math::font_bytes(name).ok_or_else(|| format!("KaTeX font {name} missing"))?;
+        fs::write(katex.join(name), bytes)?;
+    }
 
     // The images pages show from the repo, published where their pages
     // point (`markdown::MEDIA_ROUTE`). One that is not there fails the

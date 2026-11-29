@@ -130,6 +130,7 @@ fn options() -> Options {
     options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
     options.insert(Options::ENABLE_GFM);
     options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_MATH);
     options
 }
 
@@ -374,6 +375,49 @@ fn mark_cjk_emphasis(events: &mut Vec<Event>) {
     }
 }
 
+/// Typeset `$…$` and `$$…$$` as the app does (see [`crate::math`]). A
+/// paragraph holding one display formula and nothing else is that formula
+/// as a block, as the app promotes it. LaTeX that does not typeset shows
+/// as its source, the delimiters muted, as the app falls back.
+fn typeset_math(events: &mut Vec<Event>) {
+    let formula = |latex: &str, display: bool| match crate::math::render(latex, display) {
+        Ok(svg) => svg,
+        Err(_) => {
+            let delim = if display { "$$" } else { "$" };
+            format!(
+                "<code class=\"math-source\"><span class=\"math-delim\">{delim}</span>{}\
+                 <span class=\"math-delim\">{delim}</span></code>",
+                escape_html(latex)
+            )
+        }
+    };
+    let mut i = 0;
+    while i < events.len() {
+        // A sole display formula: the paragraph becomes the block.
+        if matches!(events[i], Event::Start(Tag::Paragraph))
+            && let (Some(Event::DisplayMath(latex)), Some(Event::End(TagEnd::Paragraph))) =
+                (events.get(i + 1), events.get(i + 2))
+        {
+            let html = format!(
+                "<div class=\"math-display\">{}</div>\n",
+                formula(latex, true)
+            );
+            events.splice(i..i + 3, [Event::Html(CowStr::from(html))]);
+            i += 1;
+            continue;
+        }
+        let html = match &events[i] {
+            Event::InlineMath(latex) => Some(formula(latex, false)),
+            Event::DisplayMath(latex) => Some(formula(latex, true)),
+            _ => None,
+        };
+        if let Some(html) = html {
+            events[i] = Event::InlineHtml(CowStr::from(html));
+        }
+        i += 1;
+    }
+}
+
 /// Write each code block as the app draws one: a label row naming the
 /// language (the whole info string, as the editor shows it), the code,
 /// and an empty closing row. `site.css` styles `.code-block`.
@@ -565,6 +609,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
     mark_ordered_list_widths(&mut events);
     mark_task_lists(&mut events);
     mark_cjk_emphasis(&mut events);
+    typeset_math(&mut events);
     frame_code_blocks(&mut events);
 
     let mut out = String::new();
@@ -799,6 +844,25 @@ mod tests {
         );
         let r = render("![x](https://example.com/x.png)\n", "docs").unwrap();
         assert!(r.images.is_empty());
+    }
+
+    #[test]
+    fn math_is_typeset_and_prices_are_text() {
+        let r = render("Inline $x^2$ here.\n\n$$\\frac{a}{b}$$\n", "").unwrap();
+        assert!(
+            r.html.contains("<p>Inline <svg class=\"math\""),
+            "{}",
+            r.html
+        );
+        assert!(
+            r.html.contains("<div class=\"math-display\"><svg"),
+            "{}",
+            r.html
+        );
+        let r = render("It costs $5 and $10.\n", "").unwrap();
+        assert!(r.html.contains("$5 and $10"), "{}", r.html);
+        let r = render("Broken $\\frac{a}$ here.\n", "").unwrap();
+        assert!(r.html.contains("class=\"math-source\""), "{}", r.html);
     }
 
     #[test]
