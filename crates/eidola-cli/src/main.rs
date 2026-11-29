@@ -335,8 +335,21 @@ enum AccountCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Remove stored account credentials
+    /// Remove stored account credentials (keep the secret first:
+    /// `eidola account export`)
     Reset,
+    /// Keep a copy of the account's id and secret: written to an owner-only
+    /// recovery file (beside the config unless `--file` names one), or with
+    /// `--stdout` printed. Needs the profile in this process: the secret
+    /// never crosses the control socket
+    Export {
+        /// Where to write the recovery file (must not exist)
+        #[arg(long, conflicts_with = "stdout")]
+        file: Option<String>,
+        /// Print the id and secret instead of writing a file
+        #[arg(long)]
+        stdout: bool,
+    },
     /// Set existing account credentials
     Configure {
         #[arg(long)]
@@ -500,9 +513,23 @@ enum BackendCommand {
         /// Backend id
         id: String,
     },
-    /// Remove an external backend (its forensic trail is preserved;
-    /// re-adding the same id revives it)
+    /// Remove a backend you added (its forensic trail is preserved;
+    /// re-adding the same id revives it). An Eidola gateway holding an
+    /// account or credentials is refused unless `--keep-account` says you
+    /// know: both are then kept in this profile, out of reach, until
+    /// `eidola backend restore` brings the gateway back
     Remove {
+        /// Backend id
+        id: String,
+        /// Remove it although it holds an account or credentials, keeping
+        /// both for `eidola backend restore` (save the account's secret
+        /// first with `eidola account export --backend <id>`)
+        #[arg(long)]
+        keep_account: bool,
+    },
+    /// Bring a removed backend back as it was: its configuration, and with
+    /// it the account and credentials it held
+    Restore {
         /// Backend id
         id: String,
     },
@@ -526,6 +553,21 @@ enum BackendCommand {
 
 #[derive(Subcommand)]
 enum BackendAddCommand {
+    /// Another Eidola gateway: on this build's trust-root pins and
+    /// certificates, each overridable with `eidola configure --backend <id>`,
+    /// reached over the default transport, with an account and wallet of its
+    /// own (`eidola account --backend <id>`, `eidola wallet --backend <id>`)
+    Eidola {
+        /// Backend id (lowercase letters, digits, hyphens) — models are then
+        /// addressed as `<model>@<id>`, pins as `<tag>@sha256:<hex>@<id>`
+        id: String,
+        /// Base URL, in place of the built-in pin's
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Display name (defaults to the id)
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Any OpenAI-compatible HTTP server (self-hosted vLLM/Ollama/llama.cpp,
     /// or a conventional provider you choose to trust)
     Openai {
@@ -608,6 +650,68 @@ fn read_ca_pem(path: Option<&str>, field_name: &str) -> Result<Option<String>, A
     }
     config::validate_cert_pem(&pem, field_name)?;
     Ok(Some(pem))
+}
+
+/// What the status output says of an Eidola gateway beside the default one:
+/// a `backend <id>:` heading, then its trust bundle and whether an account is
+/// linked, indented, under the keys the default one's lines use.
+fn gateway_status_lines(
+    backend: &eidola_app_core::BackendInfo,
+    trust: &eidola_app_core::EidolaTrust,
+    account: &eidola_app_core::AccountState,
+) -> Vec<String> {
+    let set = |b: bool| if b { "<set>" } else { "<not set>" };
+    let mut out = vec![
+        format!(
+            "backend {}:{}",
+            backend.id,
+            if backend.enabled { "" } else { " (disabled)" }
+        ),
+        format!(
+            "  base_url: {}{}",
+            trust.base_url,
+            if trust.base_url_is_override {
+                format!(" (override; pin is {})", trust.base_url_pin)
+            } else {
+                " (built-in pin)".to_string()
+            }
+        ),
+        format!("  account_id: {}", set(account.account_id.is_some())),
+        format!(
+            "  account_secret: {}",
+            set(account.account_secret.is_some())
+        ),
+        format!(
+            "  trusted_measurements:{}",
+            if trust.trusted_measurements_are_override {
+                " (override)"
+            } else {
+                " (built-in pin)"
+            }
+        ),
+    ];
+    for m in &trust.trusted_measurements {
+        match m.platform {
+            eidola_app_core::MeasurementPlatform::SevSnp => {
+                out.push(format!("    - sev_snp.measurement = {}", m.measurement));
+                out.push(format!("      sev_snp.host_data = {}", m.host_data));
+                out.push(format!("      sev_snp.guest_policy = {}", m.guest_policy));
+            }
+            eidola_app_core::MeasurementPlatform::Tdx => {
+                out.push(format!("    - tdx.mrtd = {}", m.measurement));
+                out.push(format!("      tdx.config_sha256 = {}", m.host_data));
+            }
+        }
+    }
+    out.push(format!(
+        "  hardware_root_ca: {}",
+        set(trust.has_hardware_root_ca)
+    ));
+    out.push(format!(
+        "  hardware_intermediate_ca: {}",
+        set(trust.has_hardware_intermediate_ca)
+    ));
+    out
 }
 
 /// Print a failure plus, for the ones a user can act on, a hint.
@@ -822,6 +926,19 @@ fn app_hint(e: &AppError) {
         AppError::LocalModelNotDownloaded { .. } => {
             eprintln!("{}", not_downloaded_hint());
         }
+        AppError::BackendHeld { backend, .. } => {
+            eprintln!(
+                "hint: keep the account's secret with `eidola account export --backend \
+                 {backend}`, then `eidola backend remove {backend} --keep-account` removes it \
+                 and keeps the account and credentials for `eidola backend restore {backend}`"
+            );
+        }
+        AppError::BackendRestorable { backend, .. } => {
+            eprintln!(
+                "hint: `eidola backend restore {backend}` brings it back as it was, account and \
+                 credentials included; or add this one under another id"
+            );
+        }
         AppError::LocalModelChanged { model, .. } => {
             eprintln!(
                 "hint: if you meant to change it, `eidola model accept {model}` uses the new \
@@ -1016,6 +1133,20 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     "<not set>"
                 }
             );
+            // Every other Eidola gateway after the default one's lines, which
+            // stay exactly as they were for whatever reads them.
+            for backend in core.list_backends().await? {
+                if backend.kind != eidola_app_core::BackendKind::Eidola
+                    || backend.id == EIDOLA_BACKEND_ID
+                {
+                    continue;
+                }
+                let trust = core.eidola_trust(&backend.id).await?;
+                let account = core.account_state(&backend.id).await?;
+                for line in gateway_status_lines(&backend, &trust, &account) {
+                    println!("{line}");
+                }
+            }
             Ok(())
         }
         Some(Command::Configure {
@@ -1204,6 +1335,32 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         .reset_account(backend_or_default(backend))
                         .await?;
                     println!("account credentials removed");
+                    Ok(())
+                }
+                Some(AccountCommand::Export { file, stdout }) => {
+                    let core = session.local("`eidola account export`")?;
+                    let backend = backend_or_default(backend);
+                    if stdout {
+                        let account = core.account_state(backend).await?;
+                        let (Some(id), Some(secret)) = (account.account_id, account.account_secret)
+                        else {
+                            return Err(AppError::NotConfigured {
+                                message: format!("backend `{backend}` has no account linked"),
+                            }
+                            .into());
+                        };
+                        println!("id: {id}");
+                        println!("secret: {}", secret.expose());
+                        return Ok(());
+                    }
+                    let path = core
+                        .export_account(backend, file.map(std::path::PathBuf::from))
+                        .await?;
+                    println!("wrote {} (owner-only)", path.display());
+                    println!(
+                        "it holds the account's secret; link it again with `eidola account \
+                         configure --backend {backend} --id <id> --secret <secret>`"
+                    );
                     Ok(())
                 }
                 Some(AccountCommand::Configure { id, secret }) => {
@@ -1783,6 +1940,16 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 // a consent layer to gate it.
                 let core = session.local("`eidola backend add`")?;
                 let new = match kind {
+                    BackendAddCommand::Eidola { id, base_url, name } => {
+                        eidola_app_core::NewBackend {
+                            id,
+                            kind: eidola_app_core::BackendKind::Eidola,
+                            display_name: name.unwrap_or_default(),
+                            base_url,
+                            api_key: None,
+                            model_overrides: None,
+                        }
+                    }
                     BackendAddCommand::Openai {
                         id,
                         url,
@@ -1804,6 +1971,13 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     "address its models as `<model>@{}` (see `eidola backend models {}`)",
                     added.id, added.id
                 );
+                if added.kind == eidola_app_core::BackendKind::Eidola {
+                    println!(
+                        "it has no account yet: `eidola account create --backend {}` or \
+                         `eidola account configure --backend {} --id <id> --secret <secret>`",
+                        added.id, added.id
+                    );
+                }
                 Ok(())
             }
             BackendCommand::Enable { id } => {
@@ -1837,12 +2011,37 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 }
                 Ok(())
             }
-            BackendCommand::Remove { id } => {
-                session
-                    .local("`eidola backend remove`")?
-                    .remove_backend(id.clone())
+            BackendCommand::Remove { id, keep_account } => {
+                let core = session.local("`eidola backend remove`")?;
+                if keep_account {
+                    let holdings = core.backend_holdings(id.clone()).await?;
+                    core.remove_backend_keeping_holdings(id.clone()).await?;
+                    println!("removed backend `{id}`");
+                    if holdings.holds_anything() {
+                        println!(
+                            "kept in this profile, out of reach: {}; `eidola backend restore \
+                             {id}` brings them back",
+                            holdings.describe()
+                        );
+                    }
+                } else {
+                    core.remove_backend(id.clone()).await?;
+                    println!("removed backend `{id}`");
+                }
+                Ok(())
+            }
+            BackendCommand::Restore { id } => {
+                // Bringing a destination back is a registry membership
+                // decision, as adding one is.
+                let restored = session
+                    .local("`eidola backend restore`")?
+                    .restore_backend(id.clone())
                     .await?;
-                println!("removed backend `{id}`");
+                println!(
+                    "restored backend `{}` ({}) as it was removed",
+                    restored.id,
+                    restored.kind.as_str()
+                );
                 Ok(())
             }
             BackendCommand::Models { id } => {
@@ -4559,5 +4758,209 @@ mod tests {
                 "the claim expectations are the app's too, not only its version: {note}"
             );
         }
+    }
+
+    /// What decides where prompts may go, and the account's secret, stay
+    /// with the process holding the profile: beside a running app, adding,
+    /// removing and restoring a gateway and exporting its account are refused
+    /// by name, and nothing but the greeting is sent.
+    #[test]
+    fn gateway_membership_and_the_account_secret_are_refused_beside_a_running_app() {
+        for args in [
+            &[
+                "eidola",
+                "backend",
+                "add",
+                "eidola",
+                "gw-2",
+                "--base-url",
+                "https://x",
+            ][..],
+            &["eidola", "backend", "remove", "gw-2", "--keep-account"],
+            &["eidola", "backend", "restore", "gw-2"],
+            &[
+                "eidola",
+                "account",
+                "--backend",
+                "gw-2",
+                "export",
+                "--stdout",
+            ],
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (server, seen) = scripted_app(dir.path(), |request| {
+                vec![Response::end(request.id, &eidola_app_core::ipc::Done {})]
+            });
+            let session = client_session(dir.path());
+            match run_cli(&session, args) {
+                Err(Failure::EmbeddedOnly { .. }) => {}
+                other => panic!("{args:?} was not refused by name: {:?}", other.map(|_| ())),
+            }
+            assert_eq!(verbs(&seen), vec!["hello"], "{args:?} sent something");
+            drop(session);
+            server.join().expect("the server ends with the connection");
+        }
+    }
+
+    /// A gateway's life through the CLI, with the profile here: added on the
+    /// build's pins but for its URL, its account linked, the plain removal
+    /// refused for holding it, the explicit one keeping it, the id refused
+    /// to a new configuration, the restore bringing it back, and the
+    /// account's secret exported to an owner-only file.
+    #[test]
+    fn a_gateway_is_added_removed_knowingly_restored_and_exported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = Session::open(dir.path().into(), dir.path().into(), true).expect("embedded");
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "backend",
+                "add",
+                "eidola",
+                "gw-2",
+                "--base-url",
+                "http://127.0.0.1:9",
+            ],
+        )
+        .expect("added");
+        let core = session.local("the test").expect("embedded");
+        let trust = session
+            .runtime()
+            .block_on(core.eidola_trust("gw-2"))
+            .expect("its trust bundle");
+        assert!(trust.base_url_is_override && !trust.trusted_measurements_are_override);
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "account",
+                "--backend",
+                "gw-2",
+                "configure",
+                "--id",
+                "acct",
+                "--secret",
+                "s3cret",
+            ],
+        )
+        .expect("linked");
+        match run_cli(&session, &["eidola", "backend", "remove", "gw-2"]) {
+            Err(Failure::App(AppError::BackendHeld { holdings, .. })) => {
+                assert!(holdings.account)
+            }
+            other => panic!("removed unasked: {:?}", other.map(|_| ())),
+        }
+        let file = dir.path().join("kept.toml");
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "account",
+                "--backend",
+                "gw-2",
+                "export",
+                "--file",
+                file.to_str().unwrap(),
+            ],
+        )
+        .expect("exported");
+        let text = std::fs::read_to_string(&file).expect("the file");
+        assert!(text.contains("s3cret") && text.contains("gw-2"), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "the file is the owner's alone");
+        }
+        assert!(
+            run_cli(
+                &session,
+                &[
+                    "eidola",
+                    "account",
+                    "--backend",
+                    "gw-2",
+                    "export",
+                    "--file",
+                    file.to_str().unwrap()
+                ],
+            )
+            .is_err(),
+            "an export overwrote a file"
+        );
+        run_cli(
+            &session,
+            &["eidola", "backend", "remove", "gw-2", "--keep-account"],
+        )
+        .expect("removed knowingly");
+        match run_cli(&session, &["eidola", "backend", "add", "eidola", "gw-2"]) {
+            Err(Failure::App(AppError::BackendRestorable { .. })) => {}
+            other => panic!("revived over its account: {:?}", other.map(|_| ())),
+        }
+        run_cli(&session, &["eidola", "backend", "restore", "gw-2"]).expect("restored");
+        let account = session
+            .runtime()
+            .block_on(core.account_state("gw-2"))
+            .expect("its account");
+        assert_eq!(account.account_id.as_deref(), Some("acct"));
+        match run_cli(&session, &["eidola", "backend", "remove", "eidola"]) {
+            Err(Failure::App(AppError::Config { .. })) => {}
+            other => panic!("the seeded gateway was removed: {:?}", other.map(|_| ())),
+        }
+    }
+
+    /// The status lines for a gateway beside the default one: a heading, then
+    /// the default one's keys, indented.
+    #[test]
+    fn a_second_gateways_status_names_its_trust_bundle_and_account() {
+        let backend = eidola_app_core::BackendInfo {
+            id: "gw-2".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            display_name: "gw-2".into(),
+            enabled: false,
+            base_url: Some("https://gw.example".into()),
+            has_api_key: false,
+            model_overrides: None,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
+            created_at: 0,
+        };
+        let trust = eidola_app_core::EidolaTrust {
+            base_url: "https://gw.example".into(),
+            base_url_pin: "https://pin.example".into(),
+            base_url_is_override: true,
+            trusted_measurements: Vec::new(),
+            trusted_measurements_are_override: false,
+            pinned_measurement: eidola_app_core::MeasurementInfo {
+                platform: eidola_app_core::MeasurementPlatform::SevSnp,
+                measurement: "m".into(),
+                host_data: "h".into(),
+                guest_policy: "p".into(),
+            },
+            has_hardware_root_ca: true,
+            hardware_root_ca_pem: None,
+            has_hardware_intermediate_ca: false,
+            hardware_intermediate_ca_pem: None,
+        };
+        let account = eidola_app_core::AccountState {
+            backend_id: "gw-2".into(),
+            account_id: None,
+            account_secret: None,
+            domain_separator: String::new(),
+            fingerprint: None,
+        };
+        assert_eq!(
+            gateway_status_lines(&backend, &trust, &account),
+            vec![
+                "backend gw-2: (disabled)",
+                "  base_url: https://gw.example (override; pin is https://pin.example)",
+                "  account_id: <not set>",
+                "  account_secret: <not set>",
+                "  trusted_measurements: (built-in pin)",
+                "  hardware_root_ca: <set>",
+                "  hardware_intermediate_ca: <not set>",
+            ]
+        );
     }
 }

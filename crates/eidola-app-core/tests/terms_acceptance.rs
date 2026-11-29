@@ -134,6 +134,76 @@ struct Harness {
     recorded: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
+/// A mock gateway's terms surface, mounted on a server of its own.
+struct TermsServer {
+    server: MockServer,
+    required: Required,
+    hits: Arc<AtomicU64>,
+    broken: Arc<AtomicBool>,
+    submitted: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    recorded: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+/// A server whose gate requires exactly `required`, on `core`'s runtime.
+fn terms_server(core: &AppCore, required: &[(&str, i64)]) -> TermsServer {
+    let required: Required = Arc::new(std::sync::Mutex::new(
+        required
+            .iter()
+            .map(|(d, v)| ((*d).to_string(), *v))
+            .collect(),
+    ));
+    let hits = Arc::new(AtomicU64::new(0));
+    let broken = Arc::new(AtomicBool::new(false));
+    let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = core.runtime().block_on({
+        let required = required.clone();
+        let hits = hits.clone();
+        let broken = broken.clone();
+        let submitted = submitted.clone();
+        let recorded = recorded.clone();
+        async move {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/terms"))
+                .respond_with(CurrentTerms {
+                    required: required.clone(),
+                    hits,
+                    broken,
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/account/terms"))
+                .respond_with(AcceptTerms {
+                    required: required.clone(),
+                    submitted,
+                    recorded,
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/account"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "account_id": ACCOUNT_ID,
+                    "secret": "mock-secret",
+                    "created_at": "2025-01-01T00:00:00Z",
+                })))
+                .mount(&server)
+                .await;
+            server
+        }
+    });
+    TermsServer {
+        server,
+        required,
+        hits,
+        broken,
+        submitted,
+        recorded,
+    }
+}
+
 impl Harness {
     /// A server whose gate requires exactly `required`.
     fn start(required: &[(&str, i64)]) -> Self {
@@ -146,69 +216,20 @@ impl Harness {
             client,
         )
         .expect("open core");
-
-        let required: Required = Arc::new(std::sync::Mutex::new(
-            required
-                .iter()
-                .map(|(d, v)| ((*d).to_string(), *v))
-                .collect(),
-        ));
-        let terms_hits = Arc::new(AtomicU64::new(0));
-        let terms_broken = Arc::new(AtomicBool::new(false));
-        let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-        let server = core.runtime().block_on({
-            let required = required.clone();
-            let terms_hits = terms_hits.clone();
-            let terms_broken = terms_broken.clone();
-            let submitted = submitted.clone();
-            let recorded = recorded.clone();
-            async move {
-                let server = MockServer::start().await;
-                Mock::given(method("GET"))
-                    .and(path("/v1/terms"))
-                    .respond_with(CurrentTerms {
-                        required: required.clone(),
-                        hits: terms_hits,
-                        broken: terms_broken,
-                    })
-                    .mount(&server)
-                    .await;
-                Mock::given(method("POST"))
-                    .and(path("/v1/account/terms"))
-                    .respond_with(AcceptTerms {
-                        required: required.clone(),
-                        submitted,
-                        recorded,
-                    })
-                    .mount(&server)
-                    .await;
-                Mock::given(method("POST"))
-                    .and(path("/v1/account"))
-                    .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                        "account_id": ACCOUNT_ID,
-                        "secret": "mock-secret",
-                        "created_at": "2025-01-01T00:00:00Z",
-                    })))
-                    .mount(&server)
-                    .await;
-                server
-            }
-        });
+        let terms = terms_server(&core, required);
         core.runtime()
-            .block_on(core.set_base_url("eidola", server.uri()))
+            .block_on(core.set_base_url("eidola", terms.server.uri()))
             .expect("set base url");
 
         Self {
             core,
-            _server: server,
+            _server: terms.server,
             _dir: dir,
-            required,
-            terms_hits,
-            terms_broken,
-            submitted,
-            recorded,
+            required: terms.required,
+            terms_hits: terms.hits,
+            terms_broken: terms.broken,
+            submitted: terms.submitted,
+            recorded: terms.recorded,
         }
     }
 
@@ -483,4 +504,75 @@ fn a_failed_submission_leaves_everything_required_outstanding() {
         outstanding(&standing),
         vec![TOS.to_string(), PRIVACY.to_string()],
     );
+}
+
+// ---------------------------------------------------------------------------
+// Two gateways: each one's terms are its own
+// ---------------------------------------------------------------------------
+
+/// **Terms are asked of, accepted at and reported by one gateway.** A second
+/// Eidola gateway with a gate of its own: its documents are fetched from it,
+/// accepting them records them there and nowhere else, and each gateway's
+/// standing is read from itself — the default one stays outstanding.
+#[test]
+fn each_gateway_has_its_own_terms_and_standing() {
+    let h = Harness::start(&[(TOS, 1)]).with_credentials();
+    let other = terms_server(&h.core, &[(PRIVACY, 3)]);
+    h.core
+        .runtime()
+        .block_on(h.core.add_backend(eidola_app_core::NewBackend {
+            id: "gateway-2".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            display_name: String::new(),
+            base_url: Some(other.server.uri()),
+            api_key: None,
+            model_overrides: None,
+        }))
+        .expect("a second gateway");
+    h.core
+        .runtime()
+        .block_on(h.core.set_account_credentials(
+            "gateway-2",
+            ACCOUNT_ID.into(),
+            "mock-secret".into(),
+        ))
+        .expect("its account");
+
+    let theirs = h
+        .core
+        .runtime()
+        .block_on(h.core.current_terms("gateway-2"))
+        .expect("the other gateway's terms");
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].document, PRIVACY);
+    assert_eq!(h.terms_hits(), 0, "the default gateway was asked");
+
+    let standing = h
+        .core
+        .runtime()
+        .block_on(h.core.accept_terms("gateway-2", theirs))
+        .expect("accepted there");
+    assert!(
+        matches!(standing, TermsAcceptance::Complete),
+        "{standing:?}"
+    );
+    assert_eq!(
+        other.recorded.lock().unwrap().clone(),
+        vec![(PRIVACY.to_string(), sha_for(PRIVACY, 3))]
+    );
+    assert!(
+        h.submitted().is_empty(),
+        "the other gateway's acceptance reached the default one"
+    );
+    assert_eq!(
+        other.hits.load(Ordering::SeqCst),
+        2,
+        "fetch, then read-back"
+    );
+    assert!(!other.broken.load(Ordering::SeqCst));
+
+    // The default gateway's own standing is untouched by the other's.
+    let ours = h.current_terms();
+    assert_eq!(ours[0].document, TOS);
+    assert!(other.submitted.lock().unwrap().len() == 1);
 }

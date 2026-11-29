@@ -299,6 +299,36 @@ pub enum AppError {
         reason: String,
     },
 
+    /// A backend was asked to be removed while it holds a linked account or
+    /// wallet rows, without the caller saying it knew
+    /// ([`crate::AppCore::remove_backend_keeping_holdings`] is the door that
+    /// does). Nothing was written; `holdings` is what it holds, read in the
+    /// removal's own transaction.
+    #[error(
+        "backend `{backend}` holds {}; removing it keeps them in this profile, out of reach \
+         until it is restored",
+        .holdings.describe()
+    )]
+    BackendHeld {
+        backend: String,
+        holdings: crate::backends::BackendHoldings,
+    },
+
+    /// A backend was asked to be added under the id of a removed one that
+    /// still holds a linked account or wallet rows. They are not handed to a
+    /// new configuration: restoring it ([`crate::AppCore::restore_backend`])
+    /// brings them back with the configuration they were made under. Nothing
+    /// was written.
+    #[error(
+        "a removed backend named `{backend}` still holds {}; restore it, or add this one \
+         under another id",
+        .holdings.describe()
+    )]
+    BackendRestorable {
+        backend: String,
+        holdings: crate::backends::BackendHoldings,
+    },
+
     /// A model notice's action (switching to newer weights, dismissing a
     /// "model updated" notice) was asked of a participant that no longer has
     /// that notice: the catalog, its model or its answers moved since the

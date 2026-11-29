@@ -5,7 +5,7 @@ use super::{
     SocksCredentials, SocksEndpoint, SocksPoolInfo, SocksPreset, SocksProvider, SocksProxyInfo,
     provider,
 };
-use crate::backends::{self, BackendTransport, EIDOLA_BACKEND_ID};
+use crate::backends::{self, BackendTransport};
 use crate::changes::Change;
 use crate::db;
 use crate::error::AppError;
@@ -177,9 +177,9 @@ impl crate::Inner {
                 credentials.check()?;
             }
         }
-        // The Eidola row's gate: its trust domain is a function of the pool
-        // as much as of the row.
-        let _config = self.lock_backend_config(EIDOLA_BACKEND_ID).await;
+        // Every Eidola backend's gate: each one's trust domain is a function
+        // of the pool as much as of its row.
+        let _config = self.lock_eidola_configs().await?;
         let conn = self.db_conn().await?;
         db::begin_write(&conn).await?;
         let written = async {

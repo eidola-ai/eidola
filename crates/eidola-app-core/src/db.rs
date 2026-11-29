@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 29;
+const LATEST_VERSION: i64 = 30;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -1571,14 +1571,15 @@ const BACKEND_COLUMNS: &str = "id, kind, display_name, enabled, base_url, api_ke
      model_overrides, trusted_measurements, hardware_root_ca, hardware_intermediate_ca, \
      created_at, updated_at, removed_at, transport";
 
-/// List backends, soft-removed rows excluded. Singletons first (eidola,
-/// then local), then externals in creation order — the stable presentation
+/// List backends, soft-removed rows excluded. The built-ins first (the seeded
+/// `eidola`, then `local`), then every added backend, Eidola gateways and
+/// OpenAI-compatible ones alike, in creation order — the stable presentation
 /// order both UIs use.
 pub async fn list_backends(conn: &Connection) -> Result<Vec<BackendRow>, AppError> {
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {BACKEND_COLUMNS} FROM backend WHERE removed_at IS NULL \
-             ORDER BY CASE kind WHEN 'eidola' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, \
+             ORDER BY CASE id WHEN 'eidola' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, \
              created_at, id"
         ))
         .await
@@ -1762,33 +1763,108 @@ pub async fn set_domain_separator(
     Ok(())
 }
 
-/// Insert a new external backend, or **revive** a soft-removed row with the
-/// same id (fully overwriting its configuration — forensic `request` rows
+/// What `backend_id` holds that a removal must not lose without being told:
+/// a linked account, and any wallet row it issued
+/// ([`crate::backends::BackendHoldings`]). Every backend but an Eidola one
+/// holds nothing, by the schema.
+pub async fn backend_holdings(
+    conn: &Connection,
+    backend_id: &str,
+) -> Result<crate::backends::BackendHoldings, AppError> {
+    let mut rows = conn
+        .query(
+            "SELECT \
+               EXISTS (SELECT 1 FROM backend_account \
+                       WHERE backend_id = ?1 AND account_id IS NOT NULL), \
+               (SELECT COALESCE(SUM(credits), 0) FROM credential_lifecycle \
+                 WHERE backend_id = ?1 AND state = 'active'), \
+               (SELECT COUNT(*) FROM credential_lifecycle \
+                 WHERE backend_id = ?1 AND state = 'spending'), \
+               (SELECT COUNT(*) FROM pre_credential pc \
+                 WHERE pc.backend_id = ?1 AND pc.type = 'issuance' \
+                   AND pc.abandoned_at IS NULL \
+                   AND NOT EXISTS (SELECT 1 FROM credential c \
+                                   WHERE c.pre_credential_id = pc.id)), \
+               (SELECT COUNT(*) FROM pre_credential WHERE backend_id = ?1) \
+                 + (SELECT COUNT(*) FROM credential WHERE backend_id = ?1)",
+            (Value::Text(backend_id.to_string()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+    let row = rows
+        .next()
+        .await
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::Database {
+            message: "no holdings row".into(),
+        })?;
+    Ok(crate::backends::BackendHoldings {
+        account: row.get::<i64>(0).map_err(AppError::db)? != 0,
+        active_credits: row.get::<i64>(1).map_err(AppError::db)?,
+        spending: row.get::<i64>(2).map_err(AppError::db)?,
+        pending_issuances: row.get::<i64>(3).map_err(AppError::db)?,
+        wallet_rows: row.get::<i64>(4).map_err(AppError::db)?,
+    })
+}
+
+/// Insert a new backend, or **revive** a soft-removed row with the same id
+/// and kind (fully overwriting its configuration — forensic `request` rows
 /// keep pointing at the same id, which is again a live backend of that
-/// name). Fails if a live row already holds the id.
+/// name). Fails if a live row already holds the id, and for a removed row of
+/// another kind (a backend never changes kind: the schema's
+/// `backend_kind_is_fixed`).
+///
+/// **A removed row that still holds an account or wallet rows is not handed
+/// to a new configuration**: the account may be the only copy of its secret
+/// and the credentials were issued by the gateway it named, so reviving the
+/// row over them would make them the new configuration's without anyone
+/// deciding so. That is [`AppError::BackendRestorable`]: the door back to
+/// them is [`restore_backend`], which keeps the configuration they were made
+/// under. A revival of a row that holds nothing starts afresh: an account row
+/// left with only a domain-separator override goes with the old
+/// configuration. Decided in one `BEGIN IMMEDIATE`.
 pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), AppError> {
+    begin_write(conn).await?;
+    match insert_backend_body(conn, row).await {
+        Ok(()) => {
+            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
+}
+
+async fn insert_backend_body(conn: &Connection, row: &BackendRow) -> Result<(), AppError> {
     if let Some(existing) = get_backend(conn, &row.id).await? {
         if existing.removed_at.is_none() {
             return Err(AppError::Config {
                 message: format!("a backend named `{}` already exists", row.id),
             });
         }
-        // An id whose earlier configuration still holds an account is not
-        // handed to a new one: the account may be the only copy of its
-        // secret, and reviving the row would make it the new
-        // configuration's without anyone deciding so.
-        if get_account(conn, &row.id)
-            .await?
-            .is_some_and(|a| a.credentials.is_some())
-        {
+        if existing.kind != row.kind {
             return Err(AppError::Config {
                 message: format!(
-                    "the backend named `{}` was removed with an account still linked; \
-                     it cannot be added again under that name",
-                    row.id
+                    "the backend named `{}` was a {} backend; an id never names another kind",
+                    row.id, existing.kind
                 ),
             });
         }
+        let holdings = backend_holdings(conn, &row.id).await?;
+        if holdings.holds_anything() {
+            return Err(AppError::BackendRestorable {
+                backend: row.id.clone(),
+                holdings,
+            });
+        }
+        conn.execute(
+            "DELETE FROM backend_account WHERE backend_id = ?1 AND account_id IS NULL",
+            (Value::Text(row.id.clone()),),
+        )
+        .await
+        .map_err(AppError::db)?;
         conn.execute(
             "UPDATE backend SET kind = ?2, display_name = ?3, enabled = ?4, base_url = ?5, \
              api_key = ?6, model_overrides = ?7, trusted_measurements = ?8, \
@@ -1994,12 +2070,30 @@ pub async fn update_backend_config(
 /// is exactly the half-state this exists to prevent, and only where a live row
 /// was really removed — a call naming an already-removed backend must not clear
 /// an exposure some concurrent re-add just granted.
-pub async fn remove_backend(conn: &Connection, id: &str, now: i64) -> Result<bool, AppError> {
+///
+/// **What the backend holds is asked in the same transaction.** A backend with
+/// a linked account or wallet rows ([`backend_holdings`]) is removed only when
+/// `held` says the caller knows ([`crate::backends::Removal::KeepingHoldings`]);
+/// otherwise nothing is written and the holdings are returned, so a credential
+/// issued between the caller's look and this write is never removed unasked.
+/// The account and wallet stay, for [`restore_backend`]. Every prefix-cache key
+/// of the backend is forgotten in the same transaction (overwritten first): a
+/// removed backend sends nothing, so none of its lineages can use one again.
+pub async fn remove_backend(
+    conn: &Connection,
+    id: &str,
+    held: crate::backends::Removal,
+    now: i64,
+) -> Result<RemovalOutcome, AppError> {
     begin_write(conn).await?;
-    match remove_backend_tx_body(conn, id, now).await {
-        Ok(removed) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(removed)
+    match remove_backend_tx_body(conn, id, held, now).await {
+        Ok(outcome) => {
+            if matches!(outcome, RemovalOutcome::Removed { .. }) {
+                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            } else {
+                let _ = conn.execute("ROLLBACK", ()).await;
+            }
+            Ok(outcome)
         }
         Err(e) => {
             // Best-effort rollback; propagate the original error regardless.
@@ -2009,25 +2103,71 @@ pub async fn remove_backend(conn: &Connection, id: &str, now: i64) -> Result<boo
     }
 }
 
-async fn remove_backend_tx_body(conn: &Connection, id: &str, now: i64) -> Result<bool, AppError> {
-    let n = conn
-        .execute(
-            "UPDATE backend SET removed_at = ?2, updated_at = ?2 \
-             WHERE id = ?1 AND removed_at IS NULL",
-            (Value::Text(id.to_string()), Value::Integer(now)),
-        )
-        .await
-        .map_err(AppError::db)?;
-    if n == 0 {
-        return Ok(false);
+/// What [`remove_backend`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemovalOutcome {
+    /// Removed, with what it held and how many prefix-cache keys went.
+    Removed {
+        holdings: crate::backends::BackendHoldings,
+        forgotten_keys: u64,
+    },
+    /// No live backend has the id.
+    NotLive,
+    /// It holds these and the caller did not say it knew: nothing written.
+    Held(crate::backends::BackendHoldings),
+}
+
+async fn remove_backend_tx_body(
+    conn: &Connection,
+    id: &str,
+    held: crate::backends::Removal,
+    now: i64,
+) -> Result<RemovalOutcome, AppError> {
+    if !get_backend(conn, id)
+        .await?
+        .is_some_and(|row| row.removed_at.is_none())
+    {
+        return Ok(RemovalOutcome::NotLive);
     }
+    let holdings = backend_holdings(conn, id).await?;
+    if holdings.holds_anything() && held != crate::backends::Removal::KeepingHoldings {
+        return Ok(RemovalOutcome::Held(holdings));
+    }
+    conn.execute(
+        "UPDATE backend SET removed_at = ?2, updated_at = ?2 \
+         WHERE id = ?1 AND removed_at IS NULL",
+        (Value::Text(id.to_string()), Value::Integer(now)),
+    )
+    .await
+    .map_err(AppError::db)?;
     conn.execute(
         "DELETE FROM proxy_backend WHERE backend_id = ?1",
         (Value::Text(id.to_string()),),
     )
     .await
     .map_err(AppError::db)?;
-    Ok(true)
+    let forgotten_keys = forget_cache_keys_of(conn, id).await?;
+    Ok(RemovalOutcome::Removed {
+        holdings,
+        forgotten_keys,
+    })
+}
+
+/// Bring a soft-removed backend back **as it was removed**: its row's
+/// configuration (endpoint, trust bundle, transport, key, models) was never
+/// cleared, and its account and wallet rows name it, so all of them are its
+/// own again. Not exposed to the proxy (the removal ended that). Returns
+/// whether a removed row was restored.
+pub async fn restore_backend(conn: &Connection, id: &str, now: i64) -> Result<bool, AppError> {
+    let n = conn
+        .execute(
+            "UPDATE backend SET removed_at = NULL, updated_at = ?2 \
+             WHERE id = ?1 AND removed_at IS NOT NULL",
+            (Value::Text(id.to_string()), Value::Integer(now)),
+        )
+        .await
+        .map_err(AppError::db)?;
+    Ok(n > 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -2365,6 +2505,25 @@ async fn claim_prefix_cache_key_body(
     if !open {
         return Ok((ClaimOutcome::Unsendable, false));
     }
+    // Nor is a lineage keyed for a backend removed since its turn was
+    // prepared: the removal forgot that backend's keys, and a claim landing
+    // after it must not recreate one.
+    let mut live = conn
+        .query(
+            "SELECT EXISTS (SELECT 1 FROM backend \
+                            WHERE id = ?1 AND kind = 'eidola' AND removed_at IS NULL)",
+            (Value::Text(scope.backend_id.clone()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+    let backend_live = match live.next().await.map_err(AppError::db)? {
+        Some(row) => row.get::<i64>(0).map_err(AppError::db)? != 0,
+        None => false,
+    };
+    drop(live);
+    if !backend_live {
+        return Ok((ClaimOutcome::Unsendable, false));
+    }
     let mut effective = conn
         .query(EFFECTIVE_MODEL_SQL, lineage.clone())
         .await
@@ -2678,6 +2837,23 @@ pub(crate) async fn forget_cache_keys_outside(
     scrub_cache_keys_where(conn, "backend_id = ?1 AND trust_domain <> ?2", params()).await?;
     conn.execute(
         "DELETE FROM prefix_cache_key WHERE backend_id = ?1 AND trust_domain <> ?2",
+        params(),
+    )
+    .await
+    .map_err(AppError::db)
+}
+
+/// Forget every key of `backend_id`'s, overwritten before it goes: the
+/// backend is being removed. Runs inside the caller's transaction, like
+/// [`forget_cache_keys_outside`].
+pub(crate) async fn forget_cache_keys_of(
+    conn: &Connection,
+    backend_id: &str,
+) -> Result<u64, AppError> {
+    let params = || (Value::Text(backend_id.to_string()),);
+    scrub_cache_keys_where(conn, "backend_id = ?1", params()).await?;
+    conn.execute(
+        "DELETE FROM prefix_cache_key WHERE backend_id = ?1",
         params(),
     )
     .await
@@ -11097,7 +11273,12 @@ mod tests {
 
             // The state the race leaves behind: the backend is gone (softly),
             // and a write that had already passed its check arrives.
-            assert!(remove_backend(&conn, "acme", 3).await.expect("remove"));
+            assert!(matches!(
+                remove_backend(&conn, "acme", crate::backends::Removal::HoldingNothing, 3)
+                    .await
+                    .expect("remove"),
+                RemovalOutcome::Removed { .. }
+            ));
             assert_eq!(
                 set_proxy_backend(&conn, "acme", true, 4)
                     .await
@@ -11408,6 +11589,72 @@ mod tests {
             ClaimOutcome::Unsendable
         ));
         assert!(stored_key_bytes(&conn).await.is_empty());
+    }
+
+    /// **A claim cannot recreate a key its backend's removal just forgot.** A
+    /// turn prepared at a gateway reaches its claim after the gateway was
+    /// removed: nothing is stored, and a restore finds no key standing.
+    #[tokio::test]
+    async fn a_claim_after_its_backend_was_removed_stores_nothing() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        insert_backend(&conn, &second_gateway("gateway-2"))
+            .await
+            .unwrap();
+        instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "c",
+            None,
+            "unlinked",
+            1,
+        )
+        .await
+        .unwrap();
+        let agent = list_space_owned_participants(&conn, "c").await.unwrap()[0]
+            .id
+            .clone();
+        set_agent_model(&conn, &agent, "m").await;
+        let scope = crate::prefix_cache::CacheScope {
+            backend_id: "gateway-2".into(),
+            ..cache_scope("d")
+        };
+        assert!(
+            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, None, 10)
+                .await
+                .unwrap()
+                .claimed()
+                .is_some(),
+            "a live gateway's lineage is keyed (the premise)"
+        );
+        assert!(matches!(
+            remove_backend(
+                &conn,
+                "gateway-2",
+                crate::backends::Removal::HoldingNothing,
+                20
+            )
+            .await
+            .unwrap(),
+            RemovalOutcome::Removed {
+                forgotten_keys: 1,
+                ..
+            }
+        ));
+        assert!(
+            stored_key_bytes(&conn).await.is_empty(),
+            "the removal forgot it"
+        );
+        assert!(matches!(
+            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, None, 30)
+                .await
+                .unwrap(),
+            ClaimOutcome::Unsendable
+        ));
+        assert!(
+            stored_key_bytes(&conn).await.is_empty(),
+            "the late claim recreated one"
+        );
     }
 
     /// **A claim cannot recreate a key a model change just forgot.** A turn
@@ -14081,7 +14328,17 @@ mod tests {
         external.kind = "openai".into();
         external.transport = "direct".into();
         insert_backend(&conn, &external).await.unwrap();
-        assert!(remove_backend(&conn, "my-openai", 3).await.unwrap());
+        assert!(matches!(
+            remove_backend(
+                &conn,
+                "my-openai",
+                crate::backends::Removal::HoldingNothing,
+                3
+            )
+            .await
+            .unwrap(),
+            RemovalOutcome::Removed { .. }
+        ));
         insert_backend(&conn, &external).await.unwrap();
         assert_eq!(secret(&conn, "eidola").await.as_deref(), Some("s1"));
 

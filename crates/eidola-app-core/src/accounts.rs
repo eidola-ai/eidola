@@ -334,20 +334,6 @@ impl Inner {
             }),
         }
     }
-
-    /// The Eidola backends the long-lived process looks after, in turn: live
-    /// and enabled. Each provisioner pass and stranded-hold sweep runs for one
-    /// of them alone (an account is not needed to recover a hold; a pass
-    /// without one issues nothing).
-    pub(crate) async fn swept_backends(&self) -> Result<Vec<String>, AppError> {
-        let conn = self.db_conn().await?;
-        Ok(eidola_backends(&conn)
-            .await?
-            .into_iter()
-            .filter(|r| r.enabled)
-            .map(|r| r.id)
-            .collect())
-    }
 }
 
 /// `backend`, or the default Eidola backend when none is named: the rule

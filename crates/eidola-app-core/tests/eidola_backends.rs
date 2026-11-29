@@ -1,8 +1,8 @@
 //! **Two Eidola backends in one profile never share a wallet, an account, a
-//! key or a client.** The registry adds no second Eidola backend, so each
-//! test stands one beside the seeded `eidola` row through
-//! `AppCore::test_insert_eidola_backend`, each reaching a mock gateway of its
-//! own, and drives both through the real chat path: a turn at one backend
+//! key or a client.** Each test adds a gateway beside the seeded `eidola` row
+//! through the registry (`chat_harness::add_gateway`, `AppCore::add_backend`),
+//! each reaching a mock gateway of its own, and drives both through the real
+//! chat path: a turn at one backend
 //! spends only that backend's credentials, the provisioner counts and issues
 //! for one backend at a time, a lost issuance and a stranded hold are
 //! recovered only at the backend they belong to, and a write to one
@@ -16,11 +16,15 @@
 mod chat_harness;
 
 use chat_harness::{
-    KeyWindow, MODEL, MockConfig, MockServer, RefundMode, core_for, start, supported_prompt_cache,
-    with_account,
+    KeyWindow, MODEL, MockConfig, MockServer, RefundMode, add_gateway, core_for, start,
+    supported_prompt_cache, with_account,
 };
+use eidola_app_core::changes::{Change, ChangeEvent};
 use eidola_app_core::error::AppError;
-use eidola_app_core::{AppCore, DEFAULT_ALLOCATION_CREDITS, ProvisionOutcome};
+use eidola_app_core::{
+    AppCore, BackendKind, DEFAULT_ALLOCATION_CREDITS, ModelRef, NewBackend, ProvisionOutcome,
+    TransportSetting, parse_model_ref, qualified_model_id,
+};
 
 const OTHER: &str = "gateway-2";
 const WEEK_SECS: i64 = 7 * 86_400;
@@ -54,9 +58,7 @@ fn two_backends(
 ) -> (MockServer, MockServer, AppCore, tempfile::TempDir) {
     let (mock_a, core, dir) = core_for(a);
     let mock_b = core.runtime().block_on(start(b));
-    core.runtime()
-        .block_on(core.test_insert_eidola_backend(OTHER, &mock_b.base_url))
-        .expect("a second Eidola backend");
+    add_gateway(&core, OTHER, &mock_b.base_url);
     (mock_a, mock_b, core, dir)
 }
 
@@ -365,7 +367,7 @@ fn a_removed_backend_is_sent_nothing() {
             .expect("a credential there");
         let (requests, chats) = (mock_b.issuance_requests(), mock_b.chat_hits());
         core.runtime()
-            .block_on(core.remove_backend(OTHER.into()))
+            .block_on(core.remove_backend_keeping_holdings(OTHER.into()))
             .expect("removed");
 
         for refused in [
@@ -429,4 +431,439 @@ fn removing_a_described_backend_tells_the_roster() {
             "a removal the catalog's notices depend on went unannounced: {changes:?}"
         );
     });
+}
+
+/// **An added gateway starts on this build's pins, follows the profile's
+/// transport, and is spelled qualified; the seeded row keeps its
+/// protections.** Only the URL it was added with is an override; its
+/// measurements and certificates are the compiled-in ones, each overridable
+/// on its own row; it takes no API key; its models are `<ref>@<id>`, pins
+/// included, while the bare spelling stays the seeded row's, which cannot be
+/// removed, re-added or shadowed by an id of its own.
+#[test]
+fn an_added_gateway_starts_on_the_builds_pins_and_is_spelled_qualified() {
+    run(|| {
+        let (_mock_a, mock_b, core, _dir) = two_backends(mid_epoch(), mid_epoch());
+        let trust = core.runtime().block_on(core.eidola_trust(OTHER)).unwrap();
+        assert!(trust.base_url_is_override);
+        assert_eq!(trust.base_url, mock_b.base_url);
+        assert!(!trust.trusted_measurements_are_override);
+        assert!(!trust.has_hardware_root_ca && !trust.has_hardware_intermediate_ca);
+        let listed = core.runtime().block_on(core.list_backends()).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["eidola", "local", OTHER], "the built-ins first");
+        let row = listed.iter().find(|b| b.id == OTHER).unwrap();
+        assert_eq!(row.kind, BackendKind::Eidola);
+        assert_eq!(row.transport, TransportSetting::Default);
+        assert!(!row.has_api_key && row.model_overrides.is_none());
+
+        // With no URL at all it is the compiled-in gateway, by another name.
+        let mut rx = core.subscribe_changes();
+        let pinned = add_gateway_without_url(&core, "gateway-3");
+        assert_eq!(
+            changes(&mut rx),
+            vec![Change::Backends, Change::Participants],
+            "a described gateway's arrival tells the roster"
+        );
+        assert_eq!(pinned.base_url, None);
+        let trust = core
+            .runtime()
+            .block_on(core.eidola_trust("gateway-3"))
+            .unwrap();
+        assert!(!trust.base_url_is_override);
+        assert_eq!(trust.base_url, trust.base_url_pin);
+
+        let refused = |new: NewBackend| core.runtime().block_on(core.add_backend(new));
+        let gateway = |id: &str| NewBackend {
+            id: id.into(),
+            kind: BackendKind::Eidola,
+            display_name: String::new(),
+            base_url: None,
+            api_key: None,
+            model_overrides: None,
+        };
+        for (new, what) in [
+            (gateway("eidola"), "the seeded id"),
+            (gateway(OTHER), "a live id"),
+            (
+                NewBackend {
+                    api_key: Some("k".into()),
+                    ..gateway("gateway-4")
+                },
+                "an API key",
+            ),
+            (
+                NewBackend {
+                    base_url: Some("ftp://x".into()),
+                    ..gateway("gateway-4")
+                },
+                "a URL that is not http(s)",
+            ),
+        ] {
+            assert!(
+                matches!(refused(new), Err(AppError::Config { .. })),
+                "{what} was accepted"
+            );
+        }
+        assert_eq!(changes(&mut rx), vec![], "a refusal announced something");
+        assert!(matches!(
+            core.runtime()
+                .block_on(core.remove_backend("eidola".into())),
+            Err(AppError::Config { .. })
+        ));
+        assert!(matches!(
+            core.runtime()
+                .block_on(core.remove_backend_keeping_holdings("eidola".into())),
+            Err(AppError::Config { .. })
+        ));
+
+        assert_eq!(parse_model_ref(MODEL).backend_id, "eidola");
+        assert_eq!(qualified_model_id(MODEL, OTHER), on_other());
+        let pin = format!("{MODEL}@sha256:{}", "1".repeat(64));
+        assert_eq!(qualified_model_id(&pin, OTHER), format!("{pin}@{OTHER}"));
+        assert_eq!(
+            parse_model_ref(&format!("{pin}@{OTHER}")),
+            ModelRef {
+                backend_id: OTHER.into(),
+                model: pin.clone(),
+            }
+        );
+        assert_eq!(parse_model_ref(&pin).backend_id, "eidola");
+    });
+}
+
+fn add_gateway_without_url(core: &AppCore, id: &str) -> eidola_app_core::BackendInfo {
+    core.runtime()
+        .block_on(core.add_backend(NewBackend {
+            id: id.into(),
+            kind: BackendKind::Eidola,
+            display_name: String::new(),
+            base_url: None,
+            api_key: None,
+            model_overrides: None,
+        }))
+        .expect("added")
+}
+
+/// **A gateway holding an account or credentials is removed only when the
+/// caller says it knows, and comes back with them only as it was.** The plain
+/// removal is refused, typed, naming what it holds, and writes nothing; the
+/// explicit one removes it with its account and wallet kept; adding the id
+/// again is refused (they are not handed to a new configuration), and
+/// restoring it brings back its configuration, account and wallet, whose
+/// credential then pays a turn there again.
+#[test]
+fn a_gateway_holding_an_account_is_removed_only_when_asked_and_restored_whole() {
+    run(|| {
+        let (mock_a, mock_b, core, _dir) = two_backends(mid_epoch(), mid_epoch());
+        with_other_account(&core);
+        let held = core.runtime().block_on(core.remove_backend(OTHER.into()));
+        let Err(AppError::BackendHeld { backend, holdings }) = held else {
+            panic!("an account's backend was removed unasked: {held:?}");
+        };
+        assert_eq!(backend, OTHER);
+        assert!(holdings.account && holdings.wallet_rows == 0);
+        core.runtime()
+            .block_on(core.account_allocate(OTHER, 100_000))
+            .expect("a credential there");
+        let held = core.runtime().block_on(core.remove_backend(OTHER.into()));
+        let Err(AppError::BackendHeld { holdings, .. }) = held else {
+            panic!("{held:?}");
+        };
+        assert_eq!(holdings.active_credits, 100_000);
+        assert!(listed(&core, OTHER), "a refused removal removed it");
+        let wallet = active(&core, OTHER);
+
+        let mut rx = core.subscribe_changes();
+        core.runtime()
+            .block_on(core.remove_backend_keeping_holdings(OTHER.into()))
+            .expect("removed, knowingly");
+        assert_eq!(
+            changes(&mut rx),
+            vec![Change::Backends, Change::Participants, Change::Proxy]
+        );
+        assert!(!listed(&core, OTHER));
+        assert_eq!(active(&core, OTHER), wallet, "its wallet is kept");
+
+        let again = core.runtime().block_on(core.add_backend(NewBackend {
+            id: OTHER.into(),
+            kind: BackendKind::Eidola,
+            display_name: String::new(),
+            base_url: Some(mock_a.base_url.clone()),
+            api_key: None,
+            model_overrides: None,
+        }));
+        assert!(
+            matches!(again, Err(AppError::BackendRestorable { ref holdings, .. }) if holdings.account),
+            "a removed gateway's account went to a new configuration: {again:?}"
+        );
+        assert!(!listed(&core, OTHER));
+        assert!(matches!(
+            core.runtime()
+                .block_on(core.restore_backend("eidola".into())),
+            Err(AppError::NotConfigured { .. })
+        ));
+
+        let restored = core
+            .runtime()
+            .block_on(core.restore_backend(OTHER.into()))
+            .expect("restored");
+        assert_eq!(
+            changes(&mut rx),
+            vec![Change::Backends, Change::Participants],
+            "a described gateway's return tells the roster"
+        );
+        assert_eq!(restored.base_url.as_deref(), Some(mock_b.base_url.as_str()));
+        assert_eq!(active(&core, OTHER), wallet);
+        assert!(
+            core.runtime()
+                .block_on(core.account_state(OTHER))
+                .unwrap()
+                .has_account()
+        );
+        let (debits_b, chats_a) = (mock_b.issuance_debits(), mock_a.chat_hits());
+        core.runtime()
+            .block_on(core.chat("hello".into(), on_other(), None))
+            .expect("its credential pays again, at its own gateway");
+        assert_eq!(mock_b.issuance_debits(), debits_b, "no new issuance");
+        assert_eq!(mock_a.chat_hits(), chats_a);
+        assert_ne!(active(&core, OTHER), wallet, "it spent its own");
+    });
+}
+
+/// **A gateway holding nothing is removed plainly and revived afresh.** No
+/// account, no wallet: the plain removal goes through, and adding the id
+/// again takes the new configuration — nothing of the old one is anyone's.
+#[test]
+fn a_gateway_holding_nothing_is_removed_plainly_and_revived_afresh() {
+    run(|| {
+        let (mock_a, _mock_b, core, _dir) = two_backends(mid_epoch(), mid_epoch());
+        core.runtime()
+            .block_on(core.set_domain_separator(
+                OTHER,
+                Some("ACT-v1:eidola:inference:staging:2026-03-05".into()),
+            ))
+            .expect("a separator of its own");
+        core.runtime()
+            .block_on(core.remove_backend(OTHER.into()))
+            .expect("nothing held");
+        let revived = add_gateway(&core, OTHER, &mock_a.base_url);
+        assert_eq!(revived.base_url.as_deref(), Some(mock_a.base_url.as_str()));
+        assert_eq!(
+            core.runtime()
+                .block_on(core.account_state(OTHER))
+                .unwrap()
+                .domain_separator,
+            eidola_app_core::config::DEFAULT_DOMAIN_SEPARATOR,
+            "the old configuration's separator came back"
+        );
+    });
+}
+
+/// **A hold stranded when its gateway was removed is recovered after a
+/// restore, at that gateway.** Removed, nothing is asked for it; restored,
+/// the recovery door settles it there.
+#[test]
+fn a_hold_stranded_at_removal_is_recovered_after_restore() {
+    run(|| {
+        let (mock_a, mock_b, core, _dir) = two_backends(
+            mid_epoch(),
+            MockConfig {
+                refund: RefundMode::ProvisionalFirst(1),
+                ..mid_epoch()
+            },
+        );
+        with_other_account(&core);
+        let _ = core
+            .runtime()
+            .block_on(core.chat("hello".into(), on_other(), None));
+        let spending = core
+            .runtime()
+            .block_on(core.wallet_spending_credentials(OTHER))
+            .unwrap();
+        assert_eq!(spending.len(), 1, "the hold is left in flight");
+        core.runtime()
+            .block_on(core.remove_backend_keeping_holdings(OTHER.into()))
+            .expect("removed");
+        let hits = mock_b.refund_hits();
+        assert!(matches!(
+            core.runtime()
+                .block_on(core.recover_spending_credentials(OTHER)),
+            Err(AppError::NotConfigured { .. })
+        ));
+        assert_eq!(mock_b.refund_hits(), hits, "a removed gateway was asked");
+
+        core.runtime()
+            .block_on(core.restore_backend(OTHER.into()))
+            .expect("restored");
+        let recovered = core
+            .runtime()
+            .block_on(core.recover_spending_credentials(OTHER))
+            .expect("recovery");
+        assert_eq!(recovered, vec![spending[0].nonce.clone()]);
+        assert_eq!(mock_a.refund_hits(), 0);
+    });
+}
+
+/// **Removing a gateway forgets its prefix-cache keys and retires its pooled
+/// clients, and no other's.** Both gateways key a lineage; the removal takes
+/// the removed one's key row and client, the seeded one's stand, and a
+/// restore starts that lineage afresh.
+#[test]
+fn removing_a_gateway_forgets_its_keys_and_clients_only() {
+    run(|| {
+        let keyed = || MockConfig {
+            declared_prompt_cache: Some(supported_prompt_cache()),
+            ..mid_epoch()
+        };
+        let (_mock_a, _mock_b, core, _dir) = two_backends(keyed(), keyed());
+        with_account(&core);
+        with_other_account(&core);
+        core.test_hold_cache_clock();
+        let ours = core
+            .runtime()
+            .block_on(core.chat("hello".into(), MODEL.into(), None))
+            .expect("keyed turn")
+            .space_id;
+        core.runtime()
+            .block_on(core.chat("hello".into(), on_other(), None))
+            .expect("keyed turn there");
+        assert_eq!(key_spaces(&core).len(), 2);
+        assert_eq!(core.test_pooled_clients().len(), 2);
+
+        core.runtime()
+            .block_on(core.remove_backend_keeping_holdings(OTHER.into()))
+            .expect("removed");
+        assert_eq!(key_spaces(&core), vec![ours.clone()]);
+        let pooled: Vec<String> = core
+            .test_pooled_clients()
+            .into_iter()
+            .map(|(space, ..)| space)
+            .collect();
+        assert_eq!(pooled, vec![ours]);
+        core.runtime()
+            .block_on(core.restore_backend(OTHER.into()))
+            .expect("restored");
+        assert_eq!(key_spaces(&core).len(), 1, "a restore brings no key back");
+    });
+}
+
+/// **One gateway's stalled issuance holds up no turn at another.** A turn at
+/// the seeded gateway converts just in time and its gateway never answers,
+/// so it holds that gateway's spend and issuance gates; a turn at the other
+/// gateway, converting just in time too, is answered meanwhile. With the
+/// gates process-wide it would wait out the stalled one's deadline.
+#[test]
+fn a_stalled_issuance_at_one_gateway_holds_up_no_turn_at_another() {
+    run(|| {
+        let (mock_a, mock_b, core, _dir) = two_backends(mid_epoch(), mid_epoch());
+        with_account(&core);
+        with_other_account(&core);
+        let deadline = std::time::Duration::from_secs(6);
+        core.test_set_issuance_timeouts(deadline, deadline);
+        mock_a.issuance_knobs().stall(true);
+        std::thread::scope(|scope| {
+            let stalled = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("hello".into(), MODEL.into(), None))
+            });
+            let started = std::time::Instant::now();
+            while mock_a.issuance_requests() == 0 {
+                assert!(
+                    started.elapsed() < deadline,
+                    "the stalled issuance never left"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let started = std::time::Instant::now();
+            core.runtime()
+                .block_on(core.chat("hello".into(), on_other(), None))
+                .expect("a turn at the other gateway");
+            let took = started.elapsed();
+            assert!(
+                took < deadline / 2,
+                "the other gateway's turn waited {took:?} behind a stalled issuance"
+            );
+            assert_eq!(mock_b.chat_hits(), 1);
+            assert!(stalled.join().unwrap().is_err(), "the stalled turn gave up");
+        });
+        assert_eq!(mock_a.chat_hits(), 0);
+    });
+}
+
+/// **Each gateway's provisioner keeps its own times, and one that stalls
+/// delays no other's.** Both wallets have spent and run low; the seeded
+/// gateway — the one a single loop would visit first — never answers an
+/// issuance, and the other gateway, added after the provisioner started, is
+/// still topped up within its own interval.
+#[test]
+fn a_stalled_gateway_delays_no_other_gateways_provisioning() {
+    run(|| {
+        let (mock_a, core, _dir) = core_for(mid_epoch());
+        with_account(&core);
+        core.runtime()
+            .block_on(core.account_allocate("eidola", 100_000))
+            .expect("a small credential");
+        core.runtime()
+            .block_on(core.chat("hello".into(), MODEL.into(), None))
+            .expect("spent at the seeded gateway");
+        mock_a.issuance_knobs().stall(true);
+        core.test_set_provision_interval(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(400),
+        );
+        core.start_credential_provisioner();
+
+        let mock_b = core.runtime().block_on(start(mid_epoch()));
+        add_gateway(&core, OTHER, &mock_b.base_url);
+        with_other_account(&core);
+        core.runtime()
+            .block_on(core.account_allocate(OTHER, 100_000))
+            .expect("a small credential there");
+        core.runtime()
+            .block_on(core.chat("hello".into(), on_other(), None))
+            .expect("spent there");
+        let debits = mock_b.issuance_debits();
+
+        let started = std::time::Instant::now();
+        while mock_b.issuance_debits() == debits {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the other gateway was never provisioned beside a stalled one"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            mock_a.issuance_requests() > 1,
+            "the seeded gateway's pass ran too"
+        );
+    });
+}
+
+fn listed(core: &AppCore, id: &str) -> bool {
+    core.runtime()
+        .block_on(core.list_backends())
+        .unwrap()
+        .iter()
+        .any(|b| b.id == id)
+}
+
+fn key_spaces(core: &AppCore) -> Vec<String> {
+    let mut rows: Vec<String> = core
+        .runtime()
+        .block_on(core.test_prefix_cache_lineages())
+        .unwrap()
+        .into_iter()
+        .map(|(space, ..)| space)
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn changes(rx: &mut tokio::sync::broadcast::Receiver<ChangeEvent>) -> Vec<Change> {
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        out.push(event.change);
+    }
+    out
 }

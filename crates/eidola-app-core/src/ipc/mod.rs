@@ -1479,6 +1479,14 @@ impl WireError {
                 "ModelNoticeStale",
                 json!({ "participant_id": participant_id }),
             ),
+            AppError::BackendHeld { backend, holdings } => (
+                "BackendHeld",
+                json!({ "backend": backend, "holdings": holdings }),
+            ),
+            AppError::BackendRestorable { backend, holdings } => (
+                "BackendRestorable",
+                json!({ "backend": backend, "holdings": holdings }),
+            ),
         };
         Self::build(kind, e.to_string(), fields)
     }
@@ -1602,6 +1610,14 @@ impl WireError {
             "ModelUnavailable" => AppError::ModelUnavailable { model: s("model")? },
             "ModelNoticeStale" => AppError::ModelNoticeStale {
                 participant_id: s("participant_id")?,
+            },
+            "BackendHeld" => AppError::BackendHeld {
+                backend: s("backend")?,
+                holdings: serde_json::from_value(f.get("holdings")?.clone()).ok()?,
+            },
+            "BackendRestorable" => AppError::BackendRestorable {
+                backend: s("backend")?,
+                holdings: serde_json::from_value(f.get("holdings")?.clone()).ok()?,
             },
             _ => return None,
         })
@@ -2491,6 +2507,24 @@ mod tests {
             },
             AppError::ModelNoticeStale {
                 participant_id: "agent".into(),
+            },
+            AppError::BackendHeld {
+                backend: "gateway-2".into(),
+                holdings: crate::backends::BackendHoldings {
+                    account: true,
+                    active_credits: 900,
+                    spending: 1,
+                    pending_issuances: 0,
+                    wallet_rows: 4,
+                },
+            },
+            AppError::BackendRestorable {
+                backend: "gateway-2".into(),
+                holdings: crate::backends::BackendHoldings {
+                    account: false,
+                    wallet_rows: 2,
+                    ..Default::default()
+                },
             },
         ];
         for e in &cases {

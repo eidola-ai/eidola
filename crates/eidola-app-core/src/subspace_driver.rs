@@ -370,6 +370,9 @@ impl DelegationFailure {
             | AppError::Config { .. }
             // Unreachable from a driven turn (only account creation raises it).
             | AppError::AccountNotSaved { .. }
+            // Unreachable from a driven turn (only the registry raises them).
+            | AppError::BackendHeld { .. }
+            | AppError::BackendRestorable { .. }
             | AppError::NotAParticipant { .. }
             | AppError::WrongPostKind { .. }
             | AppError::SpawnRefused { .. }

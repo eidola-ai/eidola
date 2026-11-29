@@ -56,9 +56,9 @@ use uuid::Uuid;
 
 pub use accounts::AccountState;
 pub use backends::{
-    BackendInfo, BackendKind, BackendTransport, BackendUpdate, EIDOLA_BACKEND_ID, LOCAL_BACKEND_ID,
-    ModelRef, NewBackend, TransportSetting, TransportTargetRefusal, parse_model_ref,
-    qualified_model_id,
+    BackendHoldings, BackendInfo, BackendKind, BackendTransport, BackendUpdate, EIDOLA_BACKEND_ID,
+    LOCAL_BACKEND_ID, ModelRef, NewBackend, Removal, TransportSetting, TransportTargetRefusal,
+    parse_model_ref, qualified_model_id,
 };
 use changes::{BroadcastSource, Change, ChangeSource};
 use config::Config;
@@ -2054,6 +2054,11 @@ const ISSUANCE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// [`ISSUANCE_REQUEST_TIMEOUT`], and this bounds their sum.
 const PROVISION_PASS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
+/// How often the provisioner's supervisor reads the registry for an Eidola
+/// backend it has no loop for (one added or restored since): a read of the
+/// local database, sending nothing. At most the shortest look interval.
+const PROVISION_DISCOVER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// What one pass of the provisioner did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProvisionOutcome {
@@ -2327,6 +2332,27 @@ impl ToolPolicy {
     }
 }
 
+/// One async gate per backend id, made on first use: a critical section per
+/// Eidola backend, so work at two gateways never waits on the other.
+#[derive(Default)]
+pub(crate) struct BackendGates(
+    Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+);
+
+impl BackendGates {
+    /// Wait for `backend`'s gate.
+    pub(crate) async fn lock(&self, backend: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(backend.to_string())
+            .or_default()
+            .clone();
+        gate.lock_owned().await
+    }
+}
+
 // ============================================================================
 // Inner — shared state used by AppCore, wrapped in Arc so it can move into
 // spawned futures on the owned tokio runtime.
@@ -2389,20 +2415,27 @@ struct Inner {
     /// another active credential, auto-allocates fresh from balance (the
     /// pool), or waits bounded for an in-flight refund. Held only around the
     /// provisioning step in `prepare_turn`; the HTTP request runs outside it.
-    spend_gate: tokio::sync::Mutex<()>,
+    /// **One per Eidola backend** ([`BackendGates`]): a backend's inputs are
+    /// its own by the schema, so turns at two backends never contend for one,
+    /// and neither waits on the other.
+    spend_gate: BackendGates,
     /// Serializes every issuance this process makes — the explicit
     /// `account_allocate`, the just-in-time path inside the provisioning queue,
     /// the ahead-of-need provisioner, and the recovery of lost issuance
     /// responses — so two of them never convert credit for the same need, and
     /// a pending issuance is never retried while this process still has it in
     /// flight. Never held across a spend; the just-in-time path takes it under
-    /// `spend_gate`, nothing takes them in the other order.
-    issuance_gate: tokio::sync::Mutex<()>,
+    /// `spend_gate`, nothing takes them in the other order. **One per Eidola
+    /// backend**: an issuance, its pending record and the account it debits
+    /// are one backend's, so two backends' issuances never convert for one
+    /// need, and one gateway's slow issuance never holds up another's.
+    issuance_gate: BackendGates,
     /// Serializes recovery of stranded holds
     /// ([`Inner::recover_stranded_spends`]), so two callers never ask for,
-    /// and settle, the same hold at once.
-    spend_recovery_gate: tokio::sync::Mutex<()>,
-    /// Latch so `start_credential_provisioner` spawns at most one loop.
+    /// and settle, the same hold at once. One per Eidola backend: a hold is
+    /// one backend's.
+    spend_recovery_gate: BackendGates,
+    /// Latch so `start_credential_provisioner` spawns at most one supervisor.
     provisioner_started: std::sync::atomic::AtomicBool,
     /// The provisioner's look interval bounds in milliseconds (see
     /// [`PROVISION_CHECK_MIN`]); only a test moves them.
@@ -3185,6 +3218,9 @@ impl Inner {
         backend: &str,
         entry: config::TrustedMeasurement,
     ) -> Result<bool, AppError> {
+        // The list is read and written back under the backend's own gate, so
+        // two edits of one backend's list never lose one another.
+        let _config = self.lock_backend_config(backend).await;
         let mut list = self.eidola_measurement_overrides(backend).await?;
         let key = config::measurement_key(&entry);
         if list.iter().any(|m| config::measurement_key(m) == key) {
@@ -3194,7 +3230,7 @@ impl Inner {
         let json = serde_json::to_string(&list).map_err(|e| AppError::Database {
             message: format!("failed to serialize trusted_measurements: {e}"),
         })?;
-        self.update_backend(
+        self.update_backend_locked(
             backend,
             backends::BackendUpdate {
                 trusted_measurements: Some(Some(json)),
@@ -3209,6 +3245,7 @@ impl Inner {
     /// eidola row's override list. Clears the column back to NULL (= pin)
     /// when the list empties. Returns whether a measurement was removed.
     async fn untrust_measurement(&self, backend: &str, key: String) -> Result<bool, AppError> {
+        let _config = self.lock_backend_config(backend).await;
         let mut list = self.eidola_measurement_overrides(backend).await?;
         let Some(pos) = list.iter().position(|m| config::measurement_key(m) == key) else {
             return Ok(false);
@@ -3223,7 +3260,7 @@ impl Inner {
                 })?,
             )
         };
-        self.update_backend(
+        self.update_backend_locked(
             backend,
             backends::BackendUpdate {
                 trusted_measurements: Some(json),
@@ -4442,9 +4479,10 @@ impl Inner {
     /// rather than left waiting — a turn waits here holding `spend_gate`.
     async fn lock_issuance_gate(
         &self,
+        backend: &str,
         deadline: rt::Instant,
-    ) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
-        rt::timeout_at(deadline, self.issuance_gate.lock())
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
+        rt::timeout_at(deadline, self.issuance_gate.lock(backend))
             .await
             .map_err(|_| AppError::ProvisioningTimeout {
                 message: "timed out waiting for another credential issuance to finish".into(),
@@ -4502,7 +4540,7 @@ impl Inner {
         credits: i64,
     ) -> Result<AllocateResult, AppError> {
         let _issuing = self
-            .lock_issuance_gate(rt::Instant::now() + self.provision_wait())
+            .lock_issuance_gate(backend, rt::Instant::now() + self.provision_wait())
             .await?;
         let recovered = Box::pin(self.resolve_pending_issuances_locked(backend)).await?;
         if !recovered.is_empty() {
@@ -4788,7 +4826,7 @@ impl Inner {
     /// the wallet; nothing about a request that is about to be made enters it.
     async fn provision_once(&self, backend: &str) -> Result<ProvisionOutcome, AppError> {
         let _issuing = self
-            .lock_issuance_gate(rt::Instant::now() + self.provision_wait())
+            .lock_issuance_gate(backend, rt::Instant::now() + self.provision_wait())
             .await?;
         // A disabled backend is asked for nothing, not even a recovery: the
         // reader has turned the service off, and nothing unattended converts
@@ -5105,7 +5143,7 @@ impl Inner {
     /// ([`AppCore::start_credential_provisioner`]); and the reader, through
     /// [`AppCore::recover_spending_credentials`].
     async fn recover_stranded_spends(&self, backend: &str) -> Result<Vec<String>, AppError> {
-        let _recovering = self.spend_recovery_gate.lock().await;
+        let _recovering = self.spend_recovery_gate.lock(backend).await;
         let db_conn = self.db_conn().await?;
         let rows = db::list_spending_credentials(&db_conn, backend).await?;
 
@@ -5190,18 +5228,80 @@ impl Inner {
         Ok(recovered)
     }
 
-    /// [`Inner::recover_stranded_spends`] for the unattended loop, for each
-    /// Eidola backend in turn: nothing is sent for a backend the reader has
-    /// turned off.
-    async fn sweep_stranded_spends(&self) -> Result<Vec<String>, AppError> {
-        let mut recovered = Vec::new();
-        for backend in self.swept_backends().await? {
-            match Box::pin(self.recover_stranded_spends(&backend)).await {
-                Ok(nonces) => recovered.extend(nonces),
-                Err(e) => eprintln!("warning: a stranded-hold recovery did not complete: {e}"),
-            }
+    /// [`Inner::recover_stranded_spends`] for `backend`'s unattended loop:
+    /// nothing is sent for a backend the reader has turned off or removed.
+    async fn sweep_stranded_spends(&self, backend: &str) -> Result<Vec<String>, AppError> {
+        if !self.eidola_enabled(backend).await? {
+            return Ok(Vec::new());
         }
-        Ok(recovered)
+        Box::pin(self.recover_stranded_spends(backend)).await
+    }
+
+    /// **One Eidola backend's provisioner**, for as long as it is a live one:
+    /// its own random look interval, its own stranded-hold sweep inside it,
+    /// its own pass. Each backend's loop draws its times on its own, so what
+    /// one gateway sees of this client's issuance and recovery times says
+    /// nothing about when another gateway sees them, and a gateway that
+    /// stalls a pass never delays another's. Ends when the backend is
+    /// removed (or is no longer an Eidola one); a restored one gets a new
+    /// loop from [`AppCore::start_credential_provisioner`]'s supervisor.
+    async fn provision_backend_loop(self: Arc<Self>, backend: String) {
+        loop {
+            let (min, max) = *self
+                .provision_check_ms
+                .lock()
+                .expect("provision timing lock poisoned");
+            let interval = provision_delay(
+                std::time::Duration::from_millis(min),
+                std::time::Duration::from_millis(max),
+            );
+            // The look for stranded holds is an unlinked request and the
+            // provisioner's pass an account-authenticated one, so they
+            // are kept at least a quarter of the interval apart.
+            let before_sweep = provision_delay(interval / 4, interval * 3 / 4);
+            rt::sleep(before_sweep).await;
+            if !self.provisioned_backend_live(&backend).await {
+                return;
+            }
+            // Offline, signed out, a server error: each is simply another
+            // look later. Nothing here is the reader's to see, and nobody
+            // is waiting on these writes.
+            let _ = rt::timeout(
+                PROVISION_PASS_DEADLINE,
+                changes::with_origin(
+                    changes::ChangeOrigin::Unattended,
+                    Box::pin(self.sweep_stranded_spends(&backend)),
+                ),
+            )
+            .await;
+            rt::sleep(interval.saturating_sub(before_sweep)).await;
+            if !self.provisioned_backend_live(&backend).await {
+                return;
+            }
+            let _ = rt::timeout(
+                PROVISION_PASS_DEADLINE,
+                changes::with_origin(
+                    changes::ChangeOrigin::Unattended,
+                    Box::pin(self.provision_once(&backend)),
+                ),
+            )
+            .await;
+        }
+    }
+
+    /// Whether `backend` is still a live Eidola backend its loop looks after
+    /// (disabled is still live: its pass answers `BackendDisabled` and sends
+    /// nothing). A read that fails keeps the loop.
+    async fn provisioned_backend_live(&self, backend: &str) -> bool {
+        let Ok(conn) = self.db_conn().await else {
+            return true;
+        };
+        match db::get_backend(&conn, backend).await {
+            Ok(row) => row.is_some_and(|r| {
+                r.removed_at.is_none() && r.kind == backends::BackendKind::Eidola.as_str()
+            }),
+            Err(_) => true,
+        }
     }
 
     /// Ask again for every issuance of this account whose response never
@@ -5211,7 +5311,7 @@ impl Inner {
     /// or its recovery except on the reader's own instruction.
     async fn recover_pending_issuances(&self, backend: &str) -> Result<IssuanceRecovery, AppError> {
         let _issuing = self
-            .lock_issuance_gate(rt::Instant::now() + self.provision_wait())
+            .lock_issuance_gate(backend, rt::Instant::now() + self.provision_wait())
             .await?;
         let recovered = Box::pin(self.recover_pending_issuances_locked(backend)).await?;
         let (waiting, unresolved) = self.pending_issuance_counts(backend).await?;
@@ -7928,7 +8028,7 @@ impl Inner {
                 // Bounded by the queue's own deadline: this wait happens with
                 // `spend_gate` held, so an unbounded one would stall every
                 // paid turn behind it.
-                let _issuing = self.lock_issuance_gate(deadline).await?;
+                let _issuing = self.lock_issuance_gate(backend, deadline).await?;
                 let need = match chosen_inputs(db_conn, backend, charge_credits).await? {
                     Ok(inputs) => return Ok(inputs),
                     Err(need) => need,
@@ -9381,7 +9481,7 @@ impl Inner {
                 hold: i64::MAX,
                 denomination: DEFAULT_ALLOCATION_CREDITS,
             })?;
-        let _spend_guard = self.spend_gate.lock().await;
+        let _spend_guard = self.spend_gate.lock(backend).await;
         // Boxed: the provisioning queue's own future (with an issuance inside
         // it) is large, and it sits inside every turn's.
         let chosen = Box::pin(self.ensure_spend_inputs(backend, db_conn, hold, funding)).await?;
@@ -12686,50 +12786,6 @@ impl AppCore {
         (reached_rx, release_tx)
     }
 
-    /// **Test-only seam.** Add an Eidola backend row `id` reaching
-    /// `base_url`, beside the seeded one — which the registry does not do
-    /// (`add_backend` refuses the kind) — so a test can stand two Eidola
-    /// backends side by side.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub async fn test_insert_eidola_backend(
-        &self,
-        id: &str,
-        base_url: &str,
-    ) -> Result<(), AppError> {
-        let inner = self.inner.clone();
-        let (id, base_url) = (id.to_string(), base_url.to_string());
-        self.runtime
-            .spawn(async move {
-                let conn = inner.db_conn().await?;
-                let now = now_ms();
-                db::insert_backend(
-                    &conn,
-                    &db::BackendRow {
-                        id,
-                        kind: backends::BackendKind::Eidola.as_str().to_string(),
-                        display_name: "Another gateway".into(),
-                        enabled: true,
-                        base_url: Some(base_url),
-                        api_key: None,
-                        model_overrides: None,
-                        trusted_measurements: None,
-                        hardware_root_ca: None,
-                        hardware_intermediate_ca: None,
-                        transport: backends::TransportSetting::Default.as_str().to_string(),
-                        created_at: now,
-                        updated_at: now,
-                        removed_at: None,
-                    },
-                )
-                .await?;
-                inner.refresh_registry(&conn).await;
-                Ok(())
-            })
-            .await
-            .map_err(join_err)?
-    }
-
     /// **Test-only seam.** Check issuer key windows against `calendar` instead
     /// of the production one, so a test can put a key's deadlines seconds
     /// from now and still be on a calendar.
@@ -12803,9 +12859,9 @@ impl AppCore {
                 update_polling: std::sync::atomic::AtomicBool::new(false),
                 bus: bus.clone(),
                 local: Arc::new(local_models::LocalRuntime::default()),
-                spend_gate: tokio::sync::Mutex::new(()),
-                issuance_gate: tokio::sync::Mutex::new(()),
-                spend_recovery_gate: tokio::sync::Mutex::new(()),
+                spend_gate: BackendGates::default(),
+                issuance_gate: BackendGates::default(),
+                spend_recovery_gate: BackendGates::default(),
                 provisioner_started: std::sync::atomic::AtomicBool::new(false),
                 provision_check_ms: Mutex::new((
                     duration_ms(PROVISION_CHECK_MIN) as u64,
@@ -13383,6 +13439,46 @@ impl AppCore {
             .map_err(join_err)?
     }
 
+    /// Write `backend`'s linked account to a recovery file — the shape a
+    /// create the profile could not keep leaves (`config::AccountRecovery`),
+    /// owner-only and whole — at `path`, or beside the config as
+    /// `account-recovery-<account id>.toml`. For a reader keeping the secret
+    /// before a reset or a removal. Refused for a backend with no account and
+    /// for a path that exists (nothing is overwritten). Returns where it was
+    /// written. In-process and on the filesystem only — no control-protocol
+    /// verb reaches it. Writes nothing to the database and emits nothing.
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn export_account(
+        &self,
+        backend: &str,
+        path: Option<PathBuf>,
+    ) -> Result<PathBuf, AppError> {
+        let account = self.account_state(backend).await?;
+        let (Some(account_id), Some(secret)) = (account.account_id, account.account_secret) else {
+            return Err(AppError::NotConfigured {
+                message: format!("backend `{backend}` has no account linked"),
+            });
+        };
+        let path = path.unwrap_or_else(|| {
+            self.inner
+                .config_path
+                .with_file_name(format!("account-recovery-{account_id}.toml"))
+        });
+        if path.exists() {
+            return Err(AppError::Config {
+                message: format!("{} exists; choose another file", path.display()),
+            });
+        }
+        let text = config::AccountRecovery {
+            backend: backend.to_string(),
+            account_id,
+            account_secret: secret.expose().to_string(),
+        }
+        .to_toml()?;
+        config::save_private_file(&path, &text)?;
+        Ok(path)
+    }
+
     /// `backend`'s account, read from the database: its credentials (the
     /// secret prints redacted), its domain separator and their fingerprint.
     /// In-process only — no control-protocol verb returns it.
@@ -13579,13 +13675,19 @@ impl AppCore {
     /// random point of its middle half, so the unlinked recovery of a spend
     /// and the account-authenticated pass are never adjacent.
     ///
+    /// **One loop per Eidola backend, each on its own random times**
+    /// ([`Inner::provision_backend_loop`]): two gateways never see this
+    /// client's passes at related moments, and one that stalls holds up no
+    /// other. A backend added or restored later gets its loop when the
+    /// supervisor next reads the registry ([`PROVISION_DISCOVER_INTERVAL`]).
+    ///
     /// **For the long-lived process only** — the app, which holds the profile
     /// and answers for it over the control socket. A one-shot CLI invocation
     /// does not start it: it would exit before its first look. **On by
     /// default, with no setting**: the amounts and times are public constants,
     /// what is held at once is bounded by the threshold plus
     /// [`PROVISION_CREDENTIALS_PER_KEY`] allocations, an idle wallet is left alone, and turning it off would only restore the
-    /// linkable default. Idempotent — at most one loop is ever spawned.
+    /// linkable default. Idempotent — at most one supervisor is ever spawned.
     pub fn start_credential_provisioner(&self) {
         if self
             .inner
@@ -13596,43 +13698,34 @@ impl AppCore {
         }
         let inner = self.inner.clone();
         self.runtime.spawn(async move {
+            // The supervisor: a loop for every live Eidola backend, started
+            // when it is first seen (the first look one interval after that,
+            // never at once), so a backend added or restored later is looked
+            // after too. It reads only the registry, never a wallet.
+            let running: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
             loop {
-                let (min, max) = *inner
+                if let Ok(conn) = inner.db_conn().await
+                    && let Ok(rows) = accounts::eidola_backends(&conn).await
+                {
+                    for row in rows {
+                        let mut set = running.lock().expect("provisioner set");
+                        if !set.insert(row.id.clone()) {
+                            continue;
+                        }
+                        drop(set);
+                        let (inner, running) = (inner.clone(), running.clone());
+                        crate::rt::spawn(async move {
+                            inner.clone().provision_backend_loop(row.id.clone()).await;
+                            running.lock().expect("provisioner set").remove(&row.id);
+                        });
+                    }
+                }
+                let (min, _) = *inner
                     .provision_check_ms
                     .lock()
                     .expect("provision timing lock poisoned");
-                let interval = provision_delay(
-                    std::time::Duration::from_millis(min),
-                    std::time::Duration::from_millis(max),
-                );
-                // The look for stranded holds is an unlinked request and the
-                // provisioner's pass an account-authenticated one, so they
-                // are kept at least a quarter of the interval apart.
-                let before_sweep = provision_delay(interval / 4, interval * 3 / 4);
-                rt::sleep(before_sweep).await;
-                let _ = rt::timeout(
-                    PROVISION_PASS_DEADLINE,
-                    changes::with_origin(
-                        changes::ChangeOrigin::Unattended,
-                        Box::pin(inner.sweep_stranded_spends()),
-                    ),
-                )
-                .await;
-                rt::sleep(interval.saturating_sub(before_sweep)).await;
-                // Offline, signed out, a server error: each is simply another
-                // look later. Nothing here is the reader's to see.
-                // Nobody is waiting on these writes.
-                // One pass per Eidola backend, each under its own deadline.
-                for backend in inner.swept_backends().await.unwrap_or_default() {
-                    let _ = rt::timeout(
-                        PROVISION_PASS_DEADLINE,
-                        changes::with_origin(
-                            changes::ChangeOrigin::Unattended,
-                            Box::pin(inner.provision_once(&backend)),
-                        ),
-                    )
+                rt::sleep(PROVISION_DISCOVER_INTERVAL.min(std::time::Duration::from_millis(min)))
                     .await;
-                }
             }
         });
     }
@@ -13985,8 +14078,13 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Add an external backend (kind `openai`), or revive a previously
-    /// removed one with the same id.
+    /// Add a backend: an Eidola gateway (kind `eidola`: on this build's pins
+    /// and certificates, `base_url` the one override it may start with, its
+    /// models spelled `<ref>@<id>`) or an OpenAI-compatible server (kind
+    /// `openai`). Revives a removed one of the same id and kind that holds
+    /// nothing; one that still holds an account or wallet rows is refused
+    /// with [`AppError::BackendRestorable`] — [`Self::restore_backend`] is
+    /// the door back to them. Emits [`Change::Backends`].
     pub async fn add_backend(&self, new: NewBackend) -> Result<BackendInfo, AppError> {
         let inner = self.inner.clone();
         self.runtime
@@ -14201,12 +14299,65 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Soft-remove an external backend. Its forensic trail (request rows)
-    /// stays resolvable; re-adding the same id revives the row.
+    /// Soft-remove a backend the reader added (the built-in `eidola` and
+    /// `local` can only be disabled). Its forensic trail (request rows) stays
+    /// resolvable. **Refused with [`AppError::BackendHeld`], nothing written,
+    /// when it holds a linked account or wallet rows** — removing such a
+    /// backend is [`Self::remove_backend_keeping_holdings`]. Emits
+    /// [`Change::Backends`] and [`Change::Proxy`].
     pub async fn remove_backend(&self, id: String) -> Result<(), AppError> {
         let inner = self.inner.clone();
         self.runtime
-            .spawn(async move { inner.remove_backend(&id).await })
+            .spawn(async move {
+                inner
+                    .remove_backend(&id, backends::Removal::HoldingNothing)
+                    .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Soft-remove a backend **whatever it holds**: the answer to
+    /// [`AppError::BackendHeld`], for a caller that has told the reader what
+    /// the backend holds ([`Self::backend_holdings`]). Its account and wallet
+    /// stay in this profile, out of reach — nothing is sent to a removed
+    /// backend, so its credentials cannot be spent and its holds and lost
+    /// issuances are not asked for — until [`Self::restore_backend`] brings it
+    /// back. A credential's key lapses on its own calendar meanwhile. Its
+    /// prefix-cache keys, pooled clients and proxy exposure go with it. Emits
+    /// [`Change::Backends`] and [`Change::Proxy`].
+    pub async fn remove_backend_keeping_holdings(&self, id: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                inner
+                    .remove_backend(&id, backends::Removal::KeepingHoldings)
+                    .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// What backend `id` holds that removing it would put out of reach: a
+    /// linked account, and its wallet's credits, holds in flight, unanswered
+    /// issuances and history ([`BackendHoldings`]). A removed backend's are
+    /// read too. Local-only, like the removal it informs.
+    pub async fn backend_holdings(&self, id: String) -> Result<BackendHoldings, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.backend_holdings(&id).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Bring a removed backend back as it was removed: its configuration,
+    /// and with it its account and wallet, which resolve and are recovered at
+    /// their own gateway again. Refused for an id that is live or was never
+    /// configured. Emits [`Change::Backends`].
+    pub async fn restore_backend(&self, id: String) -> Result<BackendInfo, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.restore_backend(&id).await })
             .await
             .map_err(join_err)?
     }

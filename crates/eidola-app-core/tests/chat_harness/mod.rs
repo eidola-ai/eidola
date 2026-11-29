@@ -5121,6 +5121,24 @@ pub fn reopen_core(dir: &tempfile::TempDir, base_url: &str) -> AppCore {
     core
 }
 
+/// Add an Eidola gateway `id` reaching `base_url` through the registry's
+/// public door (`AppCore::add_backend`), beside the seeded `eidola` row — on
+/// the build's pins but for its URL, as a reader adding a second gateway
+/// would. Its models are `<model>@<id>`.
+#[allow(dead_code)]
+pub fn add_gateway(core: &AppCore, id: &str, base_url: &str) -> eidola_app_core::BackendInfo {
+    core.runtime()
+        .block_on(core.add_backend(eidola_app_core::NewBackend {
+            id: id.to_string(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            display_name: String::new(),
+            base_url: Some(base_url.to_string()),
+            api_key: None,
+            model_overrides: None,
+        }))
+        .expect("an Eidola gateway is added")
+}
+
 /// Configure account credentials so auto-provisioning can reach the balance /
 /// allocate endpoints. The actual basic-auth password is never verified by the
 /// mock, so any non-empty values work.

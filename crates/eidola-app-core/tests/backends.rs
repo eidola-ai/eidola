@@ -356,10 +356,10 @@ fn add_backend_validates_ids_and_kind_requirements() {
         })
         .expect_err("missing url");
         assert!(err.to_string().contains("base URL"), "got {err}");
-        // Built-in kinds cannot be added.        // Built-in kinds cannot be added.
+        // The local kind is built in; an Eidola gateway can be added.
         let err = add(NewBackend {
-            id: "fake-eidola".into(),
-            kind: BackendKind::Eidola,
+            id: "fake-local".into(),
+            kind: BackendKind::Local,
             display_name: String::new(),
             base_url: None,
             api_key: None,
@@ -367,6 +367,15 @@ fn add_backend_validates_ids_and_kind_requirements() {
         })
         .expect_err("built-in kind");
         assert!(err.to_string().contains("built in"), "got {err}");
+        add(NewBackend {
+            id: "another-gateway".into(),
+            kind: BackendKind::Eidola,
+            display_name: String::new(),
+            base_url: None,
+            api_key: None,
+            model_overrides: None,
+        })
+        .expect("an Eidola gateway");
 
         // Singletons refuse update/remove but allow enable/disable.
         let err = core

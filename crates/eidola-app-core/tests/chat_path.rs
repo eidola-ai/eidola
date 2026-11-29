@@ -13944,6 +13944,155 @@ fn a_pin_whose_tag_moved_can_switch_to_the_newer_weights() {
     });
 }
 
+/// **A second Eidola gateway on the build's own measurements is described by
+/// the catalog as the seeded one is, under its own name; one trusted under
+/// other measurements is not.** Added through the registry with only a URL
+/// of its own, its pins are spelled `tag@sha256:<hex>@<id>`, a pinned
+/// participant there is told of newer weights and switched to the pin *at
+/// that gateway*; once the gateway trusts another measurement, the catalog
+/// says nothing of it (no pins, no identity, no notices, a switch refused as
+/// stale), while its models are still offered from its attested listing and
+/// a turn there is still answered.
+#[test]
+fn a_second_gateway_is_described_by_the_catalog_only_on_the_builds_measurements() {
+    run(|| {
+        const OTHER: &str = "gateway-2";
+        let config = MockConfig::default();
+        *config.published_sha256.lock().unwrap() = Some(HASH_1.to_string());
+        let (mock, core, _dir) = setup(config);
+        with_account(&core);
+        chat_harness::add_gateway(&core, OTHER, &mock.base_url);
+        core.runtime()
+            .block_on(core.set_account_credentials(
+                OTHER,
+                "00000000-0000-0000-0000-000000000002".into(),
+                "mock-secret".into(),
+            ))
+            .expect("its account");
+        core.test_set_model_catalog(MOVED_CATALOG);
+
+        let theirs = core.model_pins(OTHER);
+        let ours = core.model_pins("eidola");
+        assert!(!theirs.is_empty());
+        assert_eq!(
+            theirs,
+            ours.iter()
+                .map(|(tag, pin)| (tag.clone(), pin.replace("@eidola", &format!("@{OTHER}"))))
+                .collect::<Vec<_>>(),
+            "the same pins, named at the other gateway"
+        );
+        assert!(
+            theirs
+                .iter()
+                .all(|(_, pin)| pin.ends_with(&format!("@{OTHER}")))
+        );
+        assert!(core.model_identity(&format!("{MODEL}@{OTHER}")).is_some());
+
+        let old_pin = format!("{MODEL}@sha256:{HASH_1}@{OTHER}");
+        let space = core
+            .runtime()
+            .block_on(core.chat("hello".into(), MODEL.into(), None))
+            .expect("turn")
+            .space_id;
+        let pin_agent = |pin: &str| {
+            let agent = the_agent(&core, &space);
+            if agent.source == "referenced" {
+                core.runtime()
+                    .block_on(core.set_space_participant_override(
+                        space.clone(),
+                        agent.id.clone(),
+                        eidola_app_core::ParticipantOverride {
+                            model_ref: Some(Some(pin.to_string())),
+                            ..Default::default()
+                        },
+                    ))
+                    .expect("pin");
+            } else {
+                core.runtime()
+                    .block_on(core.update_space_participant(
+                        agent.id.clone(),
+                        eidola_app_core::ParticipantUpdate {
+                            label: None,
+                            model_ref: Some(Some(pin.to_string())),
+                            system_prompt: None,
+                            notify_policy: None,
+                        },
+                        eidola_app_core::ExpectedScope::Any,
+                    ))
+                    .expect("pin");
+            }
+        };
+        pin_agent(&old_pin);
+        core.runtime()
+            .block_on(core.chat("there".into(), old_pin.clone(), Some(space.clone())))
+            .expect("a pinned turn at the other gateway");
+        let agent = the_agent(&core, &space);
+        assert_eq!(agent.model_ref.as_deref(), Some(old_pin.as_str()));
+        assert!(
+            agent.model_notices.contains(&ModelNotice::NewerAvailable {
+                tag: MODEL.into(),
+                newer_sha256: HASH_2.into(),
+            }),
+            "{:?}",
+            agent.model_notices
+        );
+        let selection = core
+            .runtime()
+            .block_on(core.switch_to_newer_weights(space.clone(), agent.id.clone()))
+            .expect("switch");
+        assert_eq!(selection, format!("{MODEL}@sha256:{HASH_2}@{OTHER}"));
+
+        // Pinned back to the old weights, then trusted under another
+        // measurement: the catalog no longer speaks for this gateway.
+        pin_agent(&old_pin);
+        let agent = the_agent(&core, &space);
+        assert!(!agent.model_notices.is_empty());
+        core.runtime()
+            .block_on(core.trust_measurement(
+                OTHER,
+                "a".repeat(96),
+                "b".repeat(64),
+                "0x30133".into(),
+            ))
+            .expect("another measurement");
+        assert!(core.model_pins(OTHER).is_empty());
+        assert!(core.model_identity(&format!("{MODEL}@{OTHER}")).is_none());
+        assert_eq!(
+            core.model_pins("eidola"),
+            ours,
+            "the seeded row is untouched"
+        );
+        let agent = the_agent(&core, &space);
+        assert_eq!(agent.model_notices, vec![]);
+        assert!(matches!(
+            core.runtime()
+                .block_on(core.switch_to_newer_weights(space.clone(), agent.id.clone())),
+            Err(AppError::ModelNoticeStale { .. })
+        ));
+        let offered: Vec<String> = core
+            .runtime()
+            .block_on(core.backend_models(OTHER.into()))
+            .expect("its attested listing")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(offered.contains(&format!("{MODEL}@{OTHER}")), "{offered:?}");
+        core.runtime()
+            .block_on(core.chat("still".into(), format!("{MODEL}@{OTHER}"), None))
+            .expect("a turn there is still answered");
+    });
+}
+
+/// The one agent in `space`, whatever model it answers with.
+fn the_agent(core: &AppCore, space: &str) -> eidola_app_core::ParticipantInfo {
+    core.runtime()
+        .block_on(core.list_space_participants(space.to_string()))
+        .expect("participants")
+        .into_iter()
+        .find(|p| p.kind == "agent")
+        .expect("an agent")
+}
+
 /// A model's identity, and the pins a picker offers, come from the catalog:
 /// the hash, its source and manifest, the page to check them against.
 #[test]

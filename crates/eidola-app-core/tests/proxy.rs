@@ -4760,3 +4760,105 @@ fn a_keyed_request_is_pinned_to_the_catalogs_weights() {
         );
     });
 }
+
+/// **A second Eidola gateway is exposed, routed and paid as its own.** Only
+/// the added gateway is ticked: its models are listed by the names the
+/// registry spells them (`<model>@<id>`), a completion naming one goes to its
+/// gateway alone and is paid from its wallet, under its account, and the
+/// seeded `eidola` row — not exposed — is refused by name and sent nothing.
+#[test]
+fn a_second_gateway_is_exposed_routed_and_paid_as_its_own() {
+    run(|| {
+        let (mock_a, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        let mock_b = core.runtime().block_on(chat_harness::start(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        }));
+        chat_harness::add_gateway(&core, "gateway-2", &mock_b.base_url);
+        core.runtime()
+            .block_on(core.set_account_credentials(
+                "gateway-2",
+                "00000000-0000-0000-0000-000000000002".into(),
+                "mock-secret".into(),
+            ))
+            .expect("the gateway's account");
+        let key = core.runtime().block_on(async {
+            core.set_proxy_backend_exposed("gateway-2".to_string(), true)
+                .await
+                .expect("expose the gateway");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+
+        let (status, body) = runtime.block_on(exchange(&core, &get("/v1/models", Some(&key))));
+        assert_eq!(status, 200, "{body}");
+        let ids: Vec<String> = serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(ids.contains(&format!("{MODEL}@gateway-2")), "{ids:?}");
+        assert!(
+            !ids.contains(&MODEL.to_string()),
+            "the seeded row is not exposed"
+        );
+
+        let ask = |model: &str| {
+            runtime.block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{model}","messages":[{{"role":"user","content":"hello"}}]}}"#
+                    ),
+                ),
+            ))
+        };
+        let (status, body) = ask(&format!("{MODEL}@gateway-2"));
+        assert_eq!(status, 200, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["model"], format!("{MODEL}@gateway-2"));
+        assert!(mock_b.chat_hits() >= 1);
+        assert_eq!(mock_b.issuance_debits(), 1, "paid by an issuance there");
+        assert_eq!((mock_a.chat_hits(), mock_a.issuance_debits()), (0, 0));
+        let theirs = runtime
+            .block_on(core.wallet_lifecycle("gateway-2"))
+            .unwrap();
+        assert!(theirs.iter().any(|c| c.state == "spent"), "{theirs:?}");
+        assert!(
+            runtime
+                .block_on(core.wallet_lifecycle("eidola"))
+                .unwrap()
+                .is_empty(),
+            "the seeded row's wallet was touched"
+        );
+        let completion = runtime
+            .block_on(core.list_requests(20, 0))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.path == "/v1/chat/completions")
+            .expect("recorded");
+        assert_eq!(
+            runtime
+                .block_on(core.request_detail(completion.id))
+                .unwrap()
+                .unwrap()
+                .backend_id
+                .as_deref(),
+            Some("gateway-2")
+        );
+
+        let (status, body) = ask(MODEL);
+        assert_eq!(status, 404, "the unexposed seeded row answered: {body}");
+        assert_eq!((mock_a.chat_hits(), mock_a.issuance_debits()), (0, 0));
+    });
+}

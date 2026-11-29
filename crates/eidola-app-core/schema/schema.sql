@@ -166,12 +166,12 @@ CREATE TABLE credential (
 -- A backend row describes how to reach and trust that backend.
 --
 -- kind:
---   eidola    the confidential Eidola service (singleton). Its
---             base_url + trust columns (trusted_measurements,
---             hardware_root_ca, hardware_intermediate_ca) are the
---             connection + trust bundle; each is NULL by default,
---             which means "use the embedded trust-root pin baked
---             into this build."
+--   eidola    an Eidola gateway: the seeded `eidola` row, which is
+--             never removed, and any the reader adds. Its base_url +
+--             trust columns (trusted_measurements, hardware_root_ca,
+--             hardware_intermediate_ca) are the connection + trust
+--             bundle; each is NULL by default, which means "use the
+--             embedded trust-root pin baked into this build."
 --   local     on-device models served by llama.cpp engines
 --             (singleton; its models are the `local_model` rows)
 --   openai    any OpenAI-compatible HTTP server the user
@@ -193,8 +193,10 @@ CREATE TABLE credential (
 -- chain baked into the verifier.
 --
 -- removed_at: soft delete. Forensic rows (request.backend_id)
--- keep a valid FK target forever; re-adding the same id revives
--- the row.
+-- keep a valid FK target forever. Re-adding the same id revives
+-- the row with the new configuration, unless it still holds an
+-- account or wallet rows: then only a restore brings it back, as
+-- it was (`db::insert_backend`, `db::restore_backend`).
 -- ============================================================
 CREATE TABLE backend (
     id              TEXT PRIMARY KEY,          -- user-visible slug
@@ -278,12 +280,19 @@ CREATE TABLE socks_proxy (
 );
 
 -- The local backend is a singleton; every other kind may have any
--- number of rows. The registry seeds the one `eidola` row and adds no
--- other (`backends::add_backend`), so a profile holds one Eidola
--- backend, while nothing below the registry assumes it.
+-- number of rows.
 CREATE UNIQUE INDEX idx_backend_singleton
     ON backend (kind)
     WHERE kind = 'local';
+
+-- A backend never changes kind: its account, wallet, prefix-cache keys
+-- and the Record's rows name it as the kind it was, removed or not.
+CREATE TRIGGER backend_kind_is_fixed
+BEFORE UPDATE OF kind ON backend
+WHEN NEW.kind <> OLD.kind
+BEGIN
+    SELECT RAISE(ABORT, 'a backend never changes kind');
+END;
 
 -- What `backend_account` names a backend by: an account belongs only to an
 -- Eidola backend.
@@ -306,7 +315,8 @@ CREATE UNIQUE INDEX idx_backend_id_kind ON backend (id, kind);
 -- The row outlives a soft-removed backend: it may hold the only
 -- copy of a secret. Reviving a backend whose id still holds an
 -- account is refused rather than handing the old account to a
--- new configuration (`db::insert_backend`).
+-- new configuration (`db::insert_backend`); restoring it brings
+-- the account back with the configuration it was made under.
 -- ============================================================
 CREATE TABLE backend_account (
     backend_id       TEXT PRIMARY KEY,
