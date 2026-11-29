@@ -198,6 +198,10 @@ pub fn run_with(opts: LaunchOptions) {
         // its listener against whatever the settings say, so a profile that
         // left the proxy on comes back listening without a second mechanism.
         stores.proxy.update(cx, |s, cx| s.refresh(cx));
+        // The default transport, the SOCKS pool and Tor's status. Reading the
+        // status starts nothing: a profile already on Tor starts its client at
+        // the first request that needs it, as app-core intends.
+        stores.network.update(cx, |s, cx| s.refresh(cx));
 
         // Best-effort recovery of any in-flight credentials left over from a
         // previous run that crashed mid-spend. Owned by the WalletStore; the
