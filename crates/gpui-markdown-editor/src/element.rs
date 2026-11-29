@@ -1033,9 +1033,11 @@ fn end_of_line_position(line: &(impl LinePositions + ?Sized), row_stride: Pixels
 /// The chip fill a merged inline style asks for, if any.
 ///
 /// Dim takes precedence: the delimiter backticks share the run color but
-/// must not carry a chip — only the content does.
+/// must not carry a chip — only the content does. A host that sets inline
+/// code with no chip (a transparent background) gets no quads at all.
 fn run_background_color(style: &InlineStyle, md: &MarkdownStyle) -> Option<gpui::Hsla> {
-    (style.code && !style.dimmed).then_some(md.inline_code_background)
+    (style.code && !style.dimmed && md.inline_code_background.a > 0.0)
+        .then_some(md.inline_code_background)
 }
 
 /// Fill bounds for the inline-code chips on one shaped line — one quad

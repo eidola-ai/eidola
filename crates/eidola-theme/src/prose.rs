@@ -22,7 +22,8 @@ pub const PROSE_PARAGRAPH_GAP: f32 = 1.5;
 /// size/leading with a size-led heading ramp (h1 2.5× … h4 1.125×) at a
 /// uniform Medium (500) weight — size carries the hierarchy — and Courier-New
 /// inline code (its x-height matches Newsreader's, where Menlo reads too
-/// large). Mirrors the website's prose ramp (`www/static/site.css`).
+/// large) set straight into the line with no chip behind it, as the website
+/// sets it. Mirrors the website's prose (`www/static/site.css`).
 /// `from_theme` seeds the system font + theme colors, so we override the
 /// family back to Newsreader for narrative content.
 ///
@@ -47,7 +48,8 @@ pub fn prose_style(cx: &gpui::App, font_scale: f32) -> MarkdownStyle {
         })
         .heading_weight(|_| FontWeight::MEDIUM)
         .highlight_color(quoted_passage_wash(cx))
-        .inline_code_font_family("Courier New");
+        .inline_code_font_family("Courier New")
+        .inline_code_background(gpui::transparent_black());
     style.font_family = crate::FONT_FAMILY.into();
     style
 }
