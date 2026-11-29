@@ -254,6 +254,34 @@ pub fn engine_request_body(request: &ValidatedRequest) -> Zeroizing<Vec<u8>> {
     body
 }
 
+/// The body as it travels to a node: [`engine_request_body`], padded with
+/// trailing spaces to its size bucket (`docs/privacy-guarantees.md` §3.8).
+///
+/// A request carries the whole conversation, so its exact size is the
+/// conversation's, and one request less the one before is roughly the answer
+/// in between; the client pads what it sends this gateway, but the gateway
+/// re-emits the body compactly, so the node's hop would carry the exact size
+/// again. The bucket is `eidola_common::stream_shape::request_bucket` capped
+/// at the node's `MAX_REQUEST_BODY_BYTES`, which a forwarded body never
+/// exceeds (`FORWARDED_BODY_GROWTH_BYTES`), so padding never makes one the
+/// node refuses. The node reads trailing whitespace as nothing
+/// (`check_request_json`, then `serde_json`).
+///
+/// The copy is an ordinary buffer the HTTP stack owns, allocated once at its
+/// padded size so no unscrubbed intermediate copy is left behind; the
+/// canonical body it is copied from is scrubbed.
+pub fn engine_wire_body(request: &ValidatedRequest) -> bytes::Bytes {
+    let canonical = engine_request_body(request);
+    let size = eidola_common::stream_shape::request_bucket(
+        canonical.len(),
+        eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES,
+    );
+    let mut wire = Vec::with_capacity(size);
+    wire.extend_from_slice(&canonical);
+    wire.resize(size, b' ');
+    bytes::Bytes::from(wire)
+}
+
 /// A JSON value with object members in document order and scalars as
 /// `serde_json` reads them.
 enum Canonical {

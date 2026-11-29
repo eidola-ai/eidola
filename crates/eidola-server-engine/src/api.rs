@@ -428,6 +428,29 @@ mod tests {
         assert!(scrubs[0].1);
     }
 
+    /// A body the gateway padded to its size bucket (`engine_wire_body`; trailing
+    /// spaces to `stream_shape::request_bucket`) reads as the body it pads.
+    #[test]
+    fn a_padded_body_reads_as_the_body_it_pads() {
+        let body = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"f","parameters":{{"b":1,"a":2}}}}}}],"max_completion_tokens":16,"stream":true,"stream_options":{{"include_usage":true}},"cache_key":"{KEY}"}}"#
+        );
+        let size = eidola_common::stream_shape::request_bucket(
+            body.len(),
+            eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES,
+        );
+        let mut padded = body.clone().into_bytes();
+        padded.resize(size, b' ');
+        assert!(padded.len() > body.len());
+
+        let plain = parse_request(body.as_bytes(), "m").unwrap();
+        let read = parse_request(&padded, "m").unwrap();
+        assert_eq!(read.messages, plain.messages);
+        assert_eq!(read.tools, plain.tools);
+        assert_eq!(read.max_completion_tokens, plain.max_completion_tokens);
+        assert_eq!(read.cache_key.is_some(), plain.cache_key.is_some());
+    }
+
     /// The decoder accepts exactly the texts the shared shape rule
     /// (`eidola_common::engine_protocol::is_cache_key_text`) accepts, which is
     /// what the gateway checks before a request is paid for: every final

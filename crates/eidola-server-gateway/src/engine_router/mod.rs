@@ -61,7 +61,7 @@ use tracing::{error, info, warn};
 use crate::backend::{BackendMeta, BackendStreamEvent, TeeType};
 use crate::db::EnginePlacementRow;
 use crate::engine_trust::protocol::{
-    EngineToken, ValidatedRequest, engine_request_body, engine_request_headers,
+    EngineToken, ValidatedRequest, engine_request_headers, engine_wire_body,
 };
 use crate::engine_trust::{self, PinnedModel};
 use crate::error::ServerError;
@@ -820,9 +820,9 @@ impl EngineRouter {
             return Err(no_engine());
         }
         let headers = engine_request_headers(&self.inner.token, &model.pinned);
-        // The forwarded copy is an ordinary buffer the HTTP stack owns, as on
-        // the node; the canonical body it is copied from is scrubbed.
-        let body = bytes::Bytes::copy_from_slice(&engine_request_body(request));
+        // Padded to its bucket; the canonical body it is copied from is
+        // scrubbed (`engine_wire_body`).
+        let body = engine_wire_body(request);
         Ok(Plan {
             model,
             upstreams: ranked,
@@ -940,7 +940,7 @@ impl EngineRouter {
 
     /// A request, as a stream: chunks as the engine sends them, then `Done`
     /// with the usage the engine reported. The body asks the engine for a
-    /// stream with its usage ([`engine_request_body`]). Every attempt is
+    /// stream with its usage (`protocol::engine_request_body`). Every attempt is
     /// counted by its outcome (`engine.dispatch.attempts`), and a request no
     /// engine took as `none_available`.
     #[tracing::instrument(skip_all, name = "engine.chat_stream", fields(otel.status_code))]
