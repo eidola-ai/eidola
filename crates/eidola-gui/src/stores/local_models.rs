@@ -381,8 +381,9 @@ impl LocalModelsStore {
         self.op_tasks.contains_key(&Self::add_key(spec))
     }
 
+    /// The whole spec, root included: what a row is unique by.
     fn add_key(spec: &LocalModelSpec) -> String {
-        format!("add:{}:{}", spec.source.as_str(), spec.locator)
+        format!("add:{spec:?}")
     }
 
     /// Add a detected model: its file is hashed and its row written (progress
@@ -474,5 +475,25 @@ impl LocalModelsStore {
         });
         self.op_tasks.insert(key, task);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two detected models alike but for their root (one name in two
+    /// folders) are two adds, each with its own slot.
+    #[test]
+    fn an_add_is_keyed_by_its_whole_spec() {
+        let spec = |root: &str| LocalModelSpec {
+            source: eidola_app_core::LocalModelSource::Folder,
+            root: Some(root.into()),
+            locator: "model.gguf".into(),
+        };
+        assert_ne!(
+            LocalModelsStore::add_key(&spec("/a")),
+            LocalModelsStore::add_key(&spec("/b"))
+        );
     }
 }

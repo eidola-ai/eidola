@@ -625,16 +625,17 @@ pub fn normalize_model_url(input: &str) -> Result<(String, String), AppError> {
 /// extension strip is case-insensitive to match the directory scan, which
 /// accepts any case variant of `.gguf`.
 fn slug_for_file(file_name: &str) -> String {
-    match file_name
-        .len()
-        .checked_sub(5)
-        .and_then(|i| file_name.get(i..))
-    {
-        Some(ext) if ext.eq_ignore_ascii_case(".gguf") => {
-            file_name[..file_name.len() - 5].to_string()
-        }
-        _ => file_name.to_string(),
-    }
+    gguf_stem(file_name).unwrap_or(file_name).to_string()
+}
+
+/// A file name without its `.gguf` extension (any case), or `None` when it
+/// has none. **The one place a name's extension is cut**, and cut only at a
+/// character boundary: a name is any string a filesystem holds, and a byte
+/// offset counted from its end can land inside a character.
+pub(crate) fn gguf_stem(name: &str) -> Option<&str> {
+    let cut = name.len().checked_sub(".gguf".len())?;
+    let ext = name.get(cut..)?;
+    ext.eq_ignore_ascii_case(".gguf").then(|| &name[..cut])
 }
 
 /// A plain (non-attesting) HTTPS-capable client: native trust roots, used
@@ -710,6 +711,29 @@ pub(crate) fn completion_http_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A download URL's file name, non-ASCII or very short, is refused or
+    /// named, never cut inside a character.
+    #[test]
+    fn a_download_name_is_cut_only_at_a_character_boundary() {
+        for url in [
+            "https://example.com/模型.gguf",
+            "https://example.com/é",
+            "https://example.com/模",
+        ] {
+            assert!(resolve_model_download(url).is_err(), "{url}");
+        }
+        assert_eq!(
+            resolve_model_download("https://example.com/a.gguf")
+                .unwrap()
+                .slug,
+            "a"
+        );
+        assert_eq!(gguf_stem("模型.gguf"), Some("模型"));
+        assert_eq!(gguf_stem("模型.bin"), None);
+        assert_eq!(gguf_stem("é"), None);
+        assert_eq!(gguf_stem("模型.GGUF"), Some("模型"));
+    }
 
     #[test]
     fn normalize_accepts_direct_gguf_urls() {

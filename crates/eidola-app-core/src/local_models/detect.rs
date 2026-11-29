@@ -544,11 +544,8 @@ fn expected_parts_of(first: &Path) -> Option<Vec<PathBuf>> {
 /// A split GGUF part's name: `(prefix, index, count, extension)` for
 /// `<prefix>-00001-of-00003.gguf`.
 fn split_part(name: &str) -> Option<(&str, u32, u32, &str)> {
-    let dot = name.len().checked_sub(5)?;
-    let (stem, ext) = name.split_at(dot);
-    if !ext.eq_ignore_ascii_case(".gguf") {
-        return None;
-    }
+    let stem = super::gguf_stem(name)?;
+    let ext = &name[stem.len()..];
     let (head, count) = stem.rsplit_once("-of-")?;
     let (prefix, index) = head.rsplit_once('-')?;
     let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
@@ -560,7 +557,7 @@ fn split_part(name: &str) -> Option<(&str, u32, u32, &str)> {
 }
 
 fn is_gguf_name(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with(".gguf")
+    super::gguf_stem(name).is_some()
 }
 
 fn is_first_part(rel: &str) -> bool {
@@ -574,10 +571,7 @@ fn model_stem(path: &Path) -> String {
     if let Some((prefix, ..)) = split_part(&name) {
         return prefix.to_string();
     }
-    match name.len().checked_sub(5).and_then(|i| name.get(i..)) {
-        Some(ext) if ext.eq_ignore_ascii_case(".gguf") => name[..name.len() - 5].to_string(),
-        _ => name,
-    }
+    super::gguf_stem(&name).map_or_else(|| name.clone(), str::to_string)
 }
 
 fn stem_name(path: &Path) -> String {
@@ -785,6 +779,78 @@ mod tests {
     /// names the revision, and an older snapshot no ref names is located by
     /// its revision.
     #[cfg(unix)]
+    /// A name is any string a filesystem holds: non-ASCII and very short ones
+    /// pass through every entry point (a single file, a folder scan, an
+    /// Ollama manifest, the Hugging Face cache) without any cut landing
+    /// inside a character.
+    #[test]
+    fn non_ascii_and_short_names_pass_every_entry_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // A single file is taken by its header, whatever its name.
+        for name in ["模型.bin", "é", "a", "模型.gguf", "ü-00001-of-00001.gguf"] {
+            let path = root.join("single").join(name);
+            write(&path, &model_bytes("x"));
+            let found = file(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!found.base_slug().is_empty(), "{name}");
+            assert!(!found.display_name().is_empty(), "{name}");
+        }
+
+        let folder = root.join("folder");
+        for name in [
+            "模型.gguf",
+            "é.GGUF",
+            "x.gguf",
+            "ü-00001-of-00002.gguf",
+            "ü-00002-of-00002.gguf",
+            "模型.bin",
+            "ab",
+        ] {
+            write(&folder.join(name), &model_bytes("x"));
+        }
+        let found = tree(&folder, LocalModelSource::Folder);
+        let locators: Vec<&str> = found.iter().map(|c| c.spec.locator.as_str()).collect();
+        assert_eq!(
+            locators,
+            ["x.gguf", "é.GGUF", "ü-00001-of-00002.gguf", "模型.gguf"]
+        );
+        assert_eq!(found[2].parts.len(), 2);
+        assert_eq!(found[2].base_slug(), "model");
+
+        let ollama_root = root.join("ollama");
+        ollama_fixture(
+            &ollama_root,
+            &["registry.ollama.ai", "library", "模型", "最新"],
+            &model_bytes("x"),
+        );
+        let found = ollama(&ollama_root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].spec.locator, "模型:最新");
+        assert!(resolve(&found[0].spec).unwrap().is_some());
+
+        let hub = root.join("hub");
+        let rev = "a".repeat(40);
+        for name in ["模型.gguf", "a.gguf"] {
+            write(
+                &hub.join("models--org--模型/snapshots")
+                    .join(&rev)
+                    .join(name),
+                &model_bytes("x"),
+            );
+        }
+        write(&hub.join("models--org--模型/refs/main"), rev.as_bytes());
+        let found = huggingface(&hub);
+        let locators: Vec<&str> = found.iter().map(|c| c.spec.locator.as_str()).collect();
+        assert_eq!(
+            locators,
+            ["org/模型@main:a.gguf", "org/模型@main:模型.gguf"]
+        );
+        for candidate in &found {
+            assert!(resolve(&candidate.spec).unwrap().is_some());
+        }
+    }
+
     #[test]
     fn hugging_face_snapshots_are_located_by_ref_and_follow_it() {
         let dir = tempfile::tempdir().unwrap();
