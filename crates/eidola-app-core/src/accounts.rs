@@ -5,9 +5,9 @@
 //! beside that backend's row (`backend_account`), never on it: the row
 //! travels over the control socket and the secret never does. Every read
 //! that signs a request with an account reads it from the database
-//! ([`Inner::require_credentials`]); every write goes through one door here,
-//! under one lock, and refreshes the in-memory copy in the same step
-//! ([`Inner::refresh_registry`]).
+//! ([`Inner::require_credentials`]); every write goes through one door here
+//! and refreshes the in-memory copy in the same step, under the one lock
+//! every refresh takes ([`RegistryLock`]).
 //!
 //! **The in-memory copy is for the synchronous readers only** —
 //! [`crate::AppCore::config_state`] and [`crate::AppCore::account_fingerprint`],
@@ -63,6 +63,24 @@ impl AccountState {
     }
 }
 
+/// What [`Inner::registry_write`] guards: the right to write
+/// [`RegistryMirror`]. **Every refresh holds it from its first read to its
+/// publish, and every account write holds it from its database write through
+/// its refresh**, so no account write can commit between a refresh's read
+/// and its publish: refreshes publish in the order they read, each one
+/// reading every account write committed before it, and an older snapshot
+/// can never replace a newer one. A backend write commits outside it and
+/// refreshes after, so the refresh that follows it reads it. Holding a guard
+/// is the only way to reach the publish ([`Inner::refresh_registry_holding`]).
+pub(crate) struct RegistryLock;
+
+/// A refresh stopped between its two reads, for a test.
+#[cfg(feature = "test-support")]
+pub(crate) struct RefreshPause {
+    pub(crate) reached: tokio::sync::oneshot::Sender<()>,
+    pub(crate) release: tokio::sync::oneshot::Receiver<()>,
+}
+
 /// The registry as this process last committed it: every account row, and
 /// the Eidola backends the compiled model catalog describes.
 #[derive(Default)]
@@ -102,12 +120,26 @@ impl Inner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Re-read the rows [`RegistryMirror`] copies. Called with the database's
-    /// first open and after every commit that writes an account or a backend
-    /// row. A read that fails leaves the copy as it was and is warned about.
+    /// Re-read the rows [`RegistryMirror`] copies, under [`RegistryLock`].
+    /// Called with the database's first open and after every commit that
+    /// writes a backend row; an account write refreshes through
+    /// [`Self::refresh_registry_holding`] with the lock it already holds.
     pub(crate) async fn refresh_registry(&self, conn: &turso::Connection) {
+        let held = self.registry_write.lock().await;
+        self.refresh_registry_holding(&held, conn).await;
+    }
+
+    /// [`Self::refresh_registry`] for a caller holding [`RegistryLock`]. A
+    /// read that fails leaves the copy as it was and is warned about.
+    async fn refresh_registry_holding(
+        &self,
+        _held: &tokio::sync::MutexGuard<'_, RegistryLock>,
+        conn: &turso::Connection,
+    ) {
         let read = async {
             let accounts = db::list_accounts(conn).await?;
+            #[cfg(feature = "test-support")]
+            self.pause_registry_refresh().await;
             let backends = db::list_backends(conn).await?;
             Ok::<_, AppError>((accounts, backends))
         }
@@ -129,6 +161,20 @@ impl Inner {
                     .collect();
             }
             Err(e) => eprintln!("warning: could not re-read the backend registry: {e}"),
+        }
+    }
+
+    /// Stop here if a test asked to ([`crate::AppCore::test_pause_next_registry_refresh`]).
+    #[cfg(feature = "test-support")]
+    async fn pause_registry_refresh(&self) {
+        let pause = self
+            .registry_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.release.await;
         }
     }
 
@@ -189,8 +235,10 @@ impl Inner {
                 message: "an account id and secret are both required".into(),
             });
         }
-        let _writing = self.account_write.lock().await;
+        // The connection first: the database's first open refreshes the
+        // registry under the lock taken next.
         let conn = self.db_conn().await?;
+        let held = self.registry_write.lock().await;
         self.require_eidola_backend(&conn, backend).await?;
         #[cfg(feature = "test-support")]
         if self
@@ -202,7 +250,7 @@ impl Inner {
             });
         }
         let linked = db::link_account(&conn, backend, id, secret, now_ms()).await?;
-        self.refresh_registry(&conn).await;
+        self.refresh_registry_holding(&held, &conn).await;
         if linked {
             self.bus.emit(Change::Config);
         }
@@ -213,10 +261,10 @@ impl Inner {
     /// are spendable without an account). Emits [`Change::Config`] when one
     /// was linked.
     pub(crate) async fn reset_account(&self, backend: &str) -> Result<(), AppError> {
-        let _writing = self.account_write.lock().await;
         let conn = self.db_conn().await?;
+        let held = self.registry_write.lock().await;
         let reset = db::reset_account(&conn, backend, now_ms()).await?;
-        self.refresh_registry(&conn).await;
+        self.refresh_registry_holding(&held, &conn).await;
         if reset {
             self.bus.emit(Change::Config);
         }
@@ -237,11 +285,11 @@ impl Inner {
         if let Some(separator) = separator.as_deref() {
             crate::params_from_domain_separator(separator)?;
         }
-        let _writing = self.account_write.lock().await;
         let conn = self.db_conn().await?;
+        let held = self.registry_write.lock().await;
         self.require_eidola_backend(&conn, backend).await?;
         db::set_domain_separator(&conn, backend, separator.as_deref(), now_ms()).await?;
-        self.refresh_registry(&conn).await;
+        self.refresh_registry_holding(&held, &conn).await;
         self.bus.emit(Change::Config);
         Ok(())
     }

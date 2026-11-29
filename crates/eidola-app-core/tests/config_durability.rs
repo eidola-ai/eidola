@@ -565,3 +565,47 @@ fn an_account_linked_while_creating_is_never_overwritten() {
         );
     }
 }
+
+/// **The core's copy of the accounts never goes back to an account already
+/// unlinked.** A backend write's refresh reads the account rows, and before
+/// it reads the backend rows a reset of the account commits: the reset waits
+/// for that refresh to publish, then publishes its own, so the copy ends with
+/// no account — `account_fingerprint` and `config_state` say none, and a
+/// payment link minted for the old account is not opened.
+#[test]
+fn a_refresh_in_flight_never_brings_back_an_account_reset_meanwhile() {
+    let (core, _dir) = make_core();
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "acct-1".into(), "s3cret".into()))
+        .unwrap();
+    let (reached, release) = core.test_pause_next_registry_refresh();
+    std::thread::scope(|s| {
+        let write = s.spawn(|| {
+            core.runtime()
+                .block_on(core.set_backend_enabled("local".into(), false))
+                .unwrap()
+        });
+        core.runtime()
+            .block_on(reached)
+            .expect("the backend write's refresh read the accounts");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let core = &core;
+        let reset = s.spawn(move || {
+            core.runtime()
+                .block_on(core.reset_account("eidola"))
+                .unwrap();
+            let _ = done_tx.send(());
+        });
+        // Long enough for a reset that does not wait to commit and publish.
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+        release.send(()).unwrap();
+        write.join().unwrap();
+        reset.join().unwrap();
+    });
+    assert_eq!(
+        core.account_fingerprint("eidola"),
+        None,
+        "an unlinked account came back into the core's copy"
+    );
+    assert!(!core.config_state().has_account);
+}

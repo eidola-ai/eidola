@@ -2343,9 +2343,15 @@ struct Inner {
     /// load through the rename that publishes the save (see
     /// [`Inner::update_config`]).
     config_write: Mutex<()>,
-    /// Serializes every account write ([`accounts`]): each writes the
-    /// database and then the in-memory copy of it, as one step.
-    account_write: tokio::sync::Mutex<()>,
+    /// The one lock under which the in-memory copy of the registry is
+    /// written ([`accounts::RegistryLock`]): every refresh takes it, and every
+    /// account write holds it from its database write through the refresh
+    /// that follows, so copies are published in the order they were read.
+    registry_write: tokio::sync::Mutex<accounts::RegistryLock>,
+    /// A refresh to stop between its two reads, for a test that stands a
+    /// write in that gap ([`AppCore::test_pause_next_registry_refresh`]).
+    #[cfg(feature = "test-support")]
+    registry_pause: Mutex<Option<accounts::RefreshPause>>,
     /// The registry as this process last committed it, for the synchronous
     /// readers ([`accounts::RegistryMirror`]).
     registry: std::sync::RwLock<accounts::RegistryMirror>,
@@ -12656,6 +12662,30 @@ impl AppCore {
             .store(fail, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// **Test-only seam.** Stop the next registry refresh between its read of
+    /// the account rows and its read of the backend rows, until the returned
+    /// sender fires; the receiver says when it has stopped there.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_pause_next_registry_refresh(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self
+            .inner
+            .registry_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(accounts::RefreshPause {
+            reached: reached_tx,
+            release: release_rx,
+        });
+        (reached_rx, release_tx)
+    }
+
     /// **Test-only seam.** Add an Eidola backend row `id` reaching
     /// `base_url`, beside the seeded one — which the registry does not do
     /// (`add_backend` refuses the kind) — so a test can stand two Eidola
@@ -12761,7 +12791,9 @@ impl AppCore {
                 self_ref: self_ref.clone(),
                 config_path: config_dir.join("config.toml"),
                 config_write: Mutex::new(()),
-                account_write: tokio::sync::Mutex::new(()),
+                registry_write: tokio::sync::Mutex::new(accounts::RegistryLock),
+                #[cfg(feature = "test-support")]
+                registry_pause: Mutex::new(None),
                 registry: std::sync::RwLock::default(),
                 data_dir,
                 files,
