@@ -428,13 +428,18 @@ pub(crate) fn model_identity_lines(
     ))
 }
 
-/// The sentence a model notice is shown as.
+/// The sentence a model notice is shown as. `local` says the choice is an
+/// on-device model, whose one notice is about its file rather than a tag.
 pub(crate) fn model_notice_text(
     notice: &eidola_app_core::model_catalog::ModelNotice,
+    local: bool,
     cx: &gpui::App,
 ) -> SharedString {
     use eidola_app_core::model_catalog::ModelNotice;
     match notice {
+        ModelNotice::Updated { tag, .. } if local => {
+            crate::i18n::msg::participants_model_updated_local(cx, tag.clone())
+        }
         ModelNotice::Updated { tag, .. } => {
             crate::i18n::msg::participants_model_updated(cx, tag.clone())
         }

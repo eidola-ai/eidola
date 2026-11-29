@@ -13,7 +13,6 @@ use eidola_app_core::{
     OutputBudgetClass, PriceInfo, RequestDetail, RequestInfo, SpaceInfo, SpendTrailEntry,
 };
 use eidola_gui::about::AboutView;
-use eidola_gui::backends_settings::BackendsTab;
 use eidola_gui::library::LibraryView;
 use eidola_gui::onboarding::OnboardingView;
 use eidola_gui::record::{RecordDetail, RecordSection, RecordView};
@@ -1176,7 +1175,7 @@ fn register_settings(s: &mut Snapshots) {
         let view = cx.new(|cx| SettingsView::new(core, window, cx));
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
         let pane = view.read(cx).backends_pane();
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Eidola, cx));
+        pane.update(cx, |p, cx| p.open_backend("eidola", cx));
         view
     });
 
@@ -1242,7 +1241,7 @@ fn register_settings(s: &mut Snapshots) {
             let view = cx.new(|cx| SettingsView::new(core, window, cx));
             view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
             let pane = view.read(cx).backends_pane();
-            pane.update(cx, |p, cx| p.select_tab(BackendsTab::Eidola, cx));
+            pane.update(cx, |p, cx| p.open_backend("eidola", cx));
             view
         },
     );
@@ -1260,7 +1259,7 @@ fn register_settings(s: &mut Snapshots) {
             view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
             let pane = view.read(cx).backends_pane();
             pane.update(cx, |p, cx| {
-                p.select_tab(BackendsTab::Eidola, cx);
+                p.open_backend("eidola", cx);
                 p.begin_add_measurement(window, cx);
                 p.begin_edit_ca(CaKind::Root, window, cx);
             });
@@ -1268,25 +1267,22 @@ fn register_settings(s: &mut Snapshots) {
         },
     );
 
-    // Backends → Local: the managed store — engine line, installed models,
-    // catalog, paste-a-URL.
+    // Backends → Local: the engine line, the added models, detection, the
+    // folders and paste-a-URL.
     s.add("settings_backends_local", settings_size, |window, cx| {
         let core = settings_backends_stores(cx);
         let view = cx.new(|cx| SettingsView::new(core, window, cx));
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
         let pane = view.read(cx).backends_pane();
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
         view
     });
 
-    // Backends → External: a llamacpp backend (engine line + auto-start +
-    // scanned models) and the add-a-backend affordances.
-    s.add("settings_backends_external", settings_size, |window, cx| {
+    // Backends: the list every detail opens from, and Add backend… beneath.
+    s.add("settings_backends_list", settings_size, |window, cx| {
         let core = settings_backends_stores(cx);
         let view = cx.new(|cx| SettingsView::new(core, window, cx));
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        let pane = view.read(cx).backends_pane();
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::External, cx));
         view
     });
 

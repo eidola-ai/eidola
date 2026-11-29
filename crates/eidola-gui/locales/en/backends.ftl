@@ -1,0 +1,270 @@
+# Settings ▸ Backends — the list of backends and each one's detail
+# (src/backends_settings/).
+#
+# English is the source locale: every message must exist here, and the build
+# script generates one typed accessor per message from this file. A message
+# missing from another locale falls back to English at runtime; a message that
+# exists only in another locale is a build error.
+#
+# The pane's *nav* label is deliberately not here: it is an English literal
+# beside the others, and the nav row's probe name derives from it.
+
+## The list
+
+backends-title = Backends
+backends-lead = Where your agents' requests can go. Open a backend to see and change it.
+backends-loading = Loading backends…
+backends-load-failed = Couldn't read your backends.
+backends-retry = Retry
+# A re-read failed over a list still shown.
+backends-stale = Couldn't refresh — retry
+# A row's accessible name. Its kind and state are its value.
+# TRANSLATORS: $name is the backend's own name (e.g. "Eidola", "My box").
+backends-row-name = { $name }
+# What each kind of backend is, on its row and in the add flow.
+backends-kind-eidola = Eidola service
+backends-kind-local = On this computer
+backends-kind-openai = OpenAI-compatible server
+backends-state-on = On
+backends-state-off = Off
+# The local backend's row: how many models are added, and how many are
+# running now. $count and $loaded are numbers.
+backends-state-local = { $count ->
+        [0] No models added
+        [one] 1 model
+       *[other] { $count } models
+    }{ $loaded ->
+        [0] {""}
+       *[other] , { $loaded } loaded
+    }
+# Said on the Eidola row when any part of its trust bundle is overridden.
+backends-attention-overrides = Trust overrides active
+# Said on the local row when added models are changed or missing. $count is a
+# number.
+backends-attention-local = { $count ->
+        [one] 1 needs attention
+       *[other] { $count } need attention
+    }
+backends-add = Add backend…
+backends-add-name = Add a backend
+
+## A detail's frame
+
+backends-back = ‹ All backends
+backends-back-name = Back to the list of backends
+backends-enable = Enable
+backends-disable = Disable
+# TRANSLATORS: $name is the backend's own name.
+backends-enable-name = Enable { $name }
+backends-disable-name = Disable { $name }
+backends-remove = Remove
+backends-remove-name = Remove { $name }
+backends-disabled-marker = disabled
+backends-save = Save
+backends-cancel = Cancel
+backends-copy = Copy
+# A refusal band's accessible name: what it is about, then what it says.
+backends-error-about = { $subject }: { $message }
+backends-error-dismiss-name = Dismiss the message about { $subject }
+
+## The add flow
+
+backends-add-heading = Add a backend
+backends-add-kind = Kind
+# TRANSLATORS: $kind is one of the kind names above.
+backends-add-kind-name = Add a backend: { $kind }
+backends-add-id = Name
+backends-add-id-hint = Lowercase letters, digits and hyphens. Models address as <model>@<name>.
+backends-add-url = Base URL
+backends-add-key = API key
+backends-add-key-hint = Optional; sent as a bearer token.
+backends-add-submit = Add
+backends-add-submit-name = Add this backend
+backends-add-cancel-name = Cancel adding a backend
+backends-adding = Adding…
+
+## The Eidola service
+
+backends-eidola-subtitle = Confidential inference through the Eidola service: attested hardware, anonymous credits. Disable it to run with no account, on this computer only.
+backends-eidola-disabled = No account, on this computer only. Enable Eidola to create or link an account and buy credits for confidential inference.
+backends-eidola-loading = Loading connection settings…
+# The danger band shown while any part of the trust bundle is overridden.
+backends-eidola-warning-title = Trust overrides active
+# TRANSLATORS: $list joins the overridden values' names below with commas.
+backends-eidola-overridden = Overridden: { $list }.
+backends-eidola-overridden-url = base URL
+backends-eidola-overridden-measurements = trusted measurements
+backends-eidola-overridden-root-ca = hardware root CA
+backends-eidola-overridden-intermediate-ca = hardware intermediate CA
+backends-eidola-warning-body = This client no longer verifies against the trust root built into this binary. Revert to the pin unless you know exactly why these are set.
+# The band's accessible name: what is overridden, and what that means.
+backends-eidola-warning-name = { $summary } This client no longer verifies against the trust root built into this binary.
+backends-eidola-url = Base URL
+# TRANSLATORS: $pin is the built-in URL.
+backends-eidola-url-override = Override — the built-in pin is { $pin }.
+backends-eidola-url-pin = Built-in pin — verified against this build's trust root.
+backends-eidola-revert = Revert to pin
+backends-eidola-url-revert-name = Revert the base URL to the pin
+backends-eidola-change = Change…
+backends-eidola-url-change-name = Change the base URL
+backends-eidola-measurements = Trusted measurements
+# $count is a number.
+backends-eidola-measurements-override = { $count ->
+        [one] 1 user-trusted measurement — overriding the pin.
+       *[other] { $count } user-trusted measurements — overriding the pin.
+    }
+backends-eidola-measurements-pin = 1 measurement — pinned at build.
+backends-eidola-measurements-revert-name = Revert the trusted measurements to the pin
+backends-eidola-trust-new = Trust a measurement…
+backends-eidola-trust-new-name = Trust a new measurement
+backends-eidola-add-measurement-name = Add a trusted measurement
+backends-eidola-add-measurement-submit-name = Add the trusted measurement
+backends-eidola-add-measurement-cancel-name = Cancel adding a measurement
+# TRANSLATORS: $chord is the keyboard shortcut (e.g. "⇧⌘L"). Leave it as is.
+backends-eidola-open-record = Inspect attestation evidence in the Record ({ $chord })
+backends-eidola-open-record-name = Inspect attestation evidence in the Record
+# Beside the build's pinned measurement when an override set dropped it.
+backends-eidola-pin-not-trusted = pin — not trusted
+# TRANSLATORS: $summary is a shortened measurement (hex). Leave it as is.
+backends-eidola-measurement-copy-name = Copy measurement { $summary }
+backends-eidola-untrust = Untrust
+backends-eidola-untrust-name = Untrust measurement { $summary }
+backends-eidola-trust = Trust
+backends-eidola-trust-pin-name = Trust the build's pinned measurement
+backends-eidola-root-ca = Hardware root CA
+backends-eidola-intermediate-ca = Intermediate CA
+backends-eidola-ca-override = Custom certificate — overriding the AMD/Intel vendor chain.
+backends-eidola-ca-pin = Built-in AMD/Intel vendor chain.
+# TRANSLATORS: $subject is one of the two CA names above.
+backends-eidola-ca-paste-name = Paste the { $subject } PEM
+backends-eidola-ca-set = Set
+backends-eidola-ca-set-name = Set the { $subject }
+backends-eidola-ca-cancel-name = Cancel editing the { $subject }
+backends-eidola-ca-copy-name = Copy the { $subject }
+backends-eidola-ca-replace = Replace…
+backends-eidola-ca-replace-name = Replace the { $subject }
+backends-eidola-ca-clear = Clear
+backends-eidola-ca-clear-name = Clear the { $subject }
+backends-eidola-ca-set-custom = Set custom certificate…
+backends-eidola-ca-set-custom-name = Set a custom { $subject }
+backends-eidola-domain-separator = Domain separator
+
+## An OpenAI-compatible server
+
+# TRANSLATORS: $url is the server's address and $backend its name as models
+# address it. Leave "<model>@" as is.
+backends-openai-subtitle = OpenAI-compatible server at { $url }. Its models address as <model>@{ $backend }.
+backends-openai-subtitle-key = OpenAI-compatible server at { $url }, with an API key set. Its models address as <model>@{ $backend }.
+backends-openai-no-url = no URL
+# TRANSLATORS: $models is a comma-separated list of model names.
+backends-openai-pinned = Pinned models: { $models }
+
+## The local backend
+
+backends-local-subtitle = Models on this computer, run by a managed llama.cpp engine. No charge, no account.
+# TRANSLATORS: $path is a file path. Leave it as is.
+backends-local-engine = Engine: llama-server at { $path }
+backends-local-no-engine = This build has no bundled engine, so models can't be loaded on this computer. (Developer builds: run `just engine`, or point the `llama_server_path` setting at a llama-server.) Adding and downloading models still works.
+backends-local-added = Added models
+backends-local-loading = Loading models…
+backends-local-load-failed = Couldn't read the models on this computer.
+backends-local-none = No models added yet. Add one found on this computer, or download one from a URL.
+# Where an added model came from, then its file.
+# TRANSLATORS: $source is one of the source names below; $place a path or a
+# name. Leave $place as is.
+backends-local-origin = { $source } · { $place }
+
+# A model's state, on its row.
+backends-local-state-available = Available
+backends-local-state-unverified = Available — the file was touched since it was hashed; loading it checks it again.
+backends-local-state-changed = Changed since it was added — nothing loads it until you accept the new file.
+# TRANSLATORS: $path is the file the model was added with. Leave it as is.
+backends-local-state-missing = Missing — nothing is at { $path }
+# TRANSLATORS: $received, $total and $hashed are sizes ("3.2 GB").
+backends-local-state-downloading = Downloading — { $received }
+backends-local-state-downloading-of = Downloading — { $received } of { $total }
+backends-local-state-hashing = Reading the file to record its hash — { $hashed } of { $total }
+backends-local-state-loading = Starting the engine…
+# TRANSLATORS: $port is a number. Leave "127.0.0.1" as is.
+backends-local-state-loaded = Loaded — serving on 127.0.0.1:{ $port }
+backends-local-state-loaded-pinned = Loaded — serving on 127.0.0.1:{ $port } · pinned
+# Under a changed model: the hash it was added with, and the one it has now.
+# TRANSLATORS: $hash is a shortened hash ("sha256:ab12…"). Leave it as is.
+backends-local-accepted-hash = Accepted: { $hash }
+backends-local-found-hash = Found now: { $hash }
+
+# A model row's verbs and their accessible names.
+# TRANSLATORS: $name is the model's name.
+backends-local-load = Load
+backends-local-load-name = Load { $name }
+backends-local-unload = Unload
+backends-local-unload-name = Unload { $name }
+# Pinning keeps a loaded model from being unloaded to make room for another.
+backends-local-pin = Pin
+backends-local-pin-name = Pin { $name }
+backends-local-unpin = Unpin
+backends-local-unpin-name = Unpin { $name }
+# Reads the whole file again and checks it against its hash.
+backends-local-verify = Verify
+backends-local-verify-name = Verify the file of { $name }
+# Stops offering the model; its file stays where it is.
+backends-local-forget = Forget
+backends-local-forget-name = Forget { $name }
+# Removes the model and its file — offered only for files Eidola keeps.
+backends-local-delete = Delete
+backends-local-delete-name = Delete { $name } and its file
+backends-local-accept = Accept new file
+backends-local-accept-name = Accept the new file of { $name }
+backends-local-cancel-name = Cancel the download of { $name }
+
+# What a local operation was refused for, in this pane's words.
+# TRANSLATORS: $found and $accepted are shortened hashes. Leave them as is.
+backends-local-refused-changed = The file now holds { $found }, not the accepted { $accepted }. Accept the new file to use it.
+backends-local-refused-missing = Nothing is at { $path } any more.
+# TRANSLATORS: $model is the model's id. Leave it as is.
+backends-local-refused-not-added = { $model } isn't one of the models added here.
+
+## Detection
+
+backends-local-detected = On this computer
+backends-local-detected-lead = GGUF models that Ollama, LM Studio, the Hugging Face cache, llama.cpp or your folders keep here. A model is offered once it's added; adding reads the whole file to record its hash.
+backends-local-find = Find models
+backends-local-find-again = Look again
+backends-local-find-name = Look for models on this computer
+backends-local-looking = Looking…
+backends-local-detected-none = No GGUF models found.
+# TRANSLATORS: $error is the system's own description. Leave it as is.
+backends-local-detect-failed = Couldn't look for models: { $error }
+backends-local-add = Add
+backends-local-add-name = Add { $name }
+backends-local-adding = Adding…
+# TRANSLATORS: $model is the added model's id. Leave it as is.
+backends-local-added-as = Added as { $model }
+# Where a model was found: the group headings, and an added model's origin.
+backends-local-source-download = Downloaded
+backends-local-source-store = Eidola's models folder
+backends-local-source-ollama = Ollama
+backends-local-source-lmstudio = LM Studio
+backends-local-source-huggingface = Hugging Face cache
+backends-local-source-llamacpp = llama.cpp cache
+backends-local-source-folder = Your folders
+backends-local-source-file = Single files
+
+## Folders
+
+backends-local-folders = Folders
+backends-local-folders-lead = Detection also looks in the folders you add here.
+backends-local-folder-path = Folder path
+backends-local-folder-add = Add folder
+backends-local-folder-add-name = Add this folder
+backends-local-folder-saving = Saving…
+# TRANSLATORS: $path is the folder. Leave it as is.
+backends-local-folder-remove-name = Stop looking in { $path }
+
+## From a URL
+
+backends-local-url-heading = From a URL
+backends-local-url-lead = Paste a direct .gguf link or a Hugging Face file page.
+backends-local-url-name = Model URL
+backends-local-download = Download
+backends-local-download-name = Download from the URL

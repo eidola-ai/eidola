@@ -231,7 +231,81 @@ fn backends_op_failure_refreshes_registry(cx: &mut TestAppContext) {
         b.get("eidola").is_some()
     });
     stores.backends.read_with(cx, |b, _| {
-        assert!(b.op_error().is_some(), "the failure surfaces in op_error");
+        // Typed, and under the control that made it.
+        assert!(
+            b.op_error(&eidola_gui::stores::BackendOp::Remove("eidola".into()))
+                .is_some(),
+            "the refusal stands under the row's Remove"
+        );
+    });
+}
+
+/// **A refused removal puts its row back where the registry orders it**, not
+/// where it happened to stand: the inverse stores no position, so a sibling's
+/// removal settling in between cannot seat it out of order. The refusal stands
+/// under that row.
+#[gpui::test]
+fn a_refused_backend_removal_restores_its_row_in_registry_order(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendInfo, BackendKind};
+    use eidola_gui::stores::BackendOp;
+    let row = |id: &str, kind, created_at| BackendInfo {
+        id: id.into(),
+        kind,
+        display_name: id.into(),
+        enabled: true,
+        base_url: None,
+        has_api_key: false,
+        model_overrides: None,
+        transport: eidola_app_core::TransportSetting::DIRECT,
+        resolved_transport: eidola_app_core::BackendTransport::Direct,
+        created_at,
+    };
+    let stores = cx.update(|cx| {
+        eidola_gui::stores::Stores::stub_with(
+            eidola_gui::stores::StoresStub {
+                backends: vec![
+                    row("eidola", BackendKind::Eidola, 0),
+                    row("local", BackendKind::Local, 0),
+                    row("a", BackendKind::OpenAi, 1),
+                    row("b", BackendKind::OpenAi, 2),
+                ],
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    let ids = |cx: &mut TestAppContext| {
+        stores.backends.read_with(cx, |b, _| {
+            b.list().iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+        })
+    };
+    // Two removals leave; `a`'s is refused after `b`'s edit has applied.
+    stores.backends.update(cx, |b, cx| b.remove("a".into(), cx));
+    stores.backends.update(cx, |b, cx| b.remove("b".into(), cx));
+    assert_eq!(ids(cx), vec!["eidola", "local"]);
+    stores.backends.update(cx, |b, cx| {
+        b.refuse_remove_for_test(
+            row("a", BackendKind::OpenAi, 1),
+            eidola_app_core::error::AppError::Config {
+                message: "refused".into(),
+            },
+            cx,
+        )
+    });
+    assert_eq!(ids(cx), vec!["eidola", "local", "a"]);
+    stores.backends.update(cx, |b, cx| {
+        b.refuse_remove_for_test(
+            row("b", BackendKind::OpenAi, 2),
+            eidola_app_core::error::AppError::Config {
+                message: "refused".into(),
+            },
+            cx,
+        )
+    });
+    assert_eq!(ids(cx), vec!["eidola", "local", "a", "b"]);
+    stores.backends.read_with(cx, |b, _| {
+        assert!(b.op_error(&BackendOp::Remove("a".into())).is_some());
+        assert!(b.op_error(&BackendOp::Remove("eidola".into())).is_none());
     });
 }
 

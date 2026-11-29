@@ -1,11 +1,11 @@
-# Les surfaces d'échec (src/backends_settings.rs, src/space_view/mod.rs,
+# Les surfaces d'échec (src/backends_settings/local.rs, src/space_view/mod.rs,
 # src/startup.rs), en français.
 
-local-model-not-downloaded = non téléchargé
+local-model-not-downloaded = Non téléchargé
 
 local-model-retry = Réessayer
 local-model-retry-label = Réessayer le téléchargement de { $model }
-local-model-retry-starting = démarrage…
+local-model-retry-starting = Démarrage…
 
 local-model-dismiss = Ignorer
 local-model-dismiss-label = Ignorer le téléchargement échoué de { $model }

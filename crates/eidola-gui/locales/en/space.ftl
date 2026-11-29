@@ -76,8 +76,8 @@ space-error-hold-exceeds-denomination = This reply could cost more than a single
 # (never added, or forgotten since). Says that nothing was sent, and the ways
 # on: add or download a model, or choose another one. Retry stays offered.
 # TRANSLATORS: $model is the model's id (e.g. "llama3:latest@local"). Leave it
-# verbatim. "Settings ▸ Backends ▸ Local" names the app's own menus; use the
-# translated names those menus show.
+# verbatim. "Settings ▸ Backends ▸ Local" stays as written in every locale:
+# the Settings navigation it points through is still English.
 space-error-local-model-not-added = { $model } runs on this computer but isn't one of the models added there, so nothing was sent. Add or download a model in Settings ▸ Backends ▸ Local, or pick a different one, then try again.
 # Shown when an added on-device model's file is no longer where it was added
 # from (deleted, moved, or its Ollama tag removed). Not a change: nothing was

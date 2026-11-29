@@ -1,11 +1,11 @@
-# Las superficies de fallo (src/backends_settings.rs, src/space_view/mod.rs,
+# Las superficies de fallo (src/backends_settings/local.rs, src/space_view/mod.rs,
 # src/startup.rs), en español.
 
-local-model-not-downloaded = no descargado
+local-model-not-downloaded = No descargado
 
 local-model-retry = Reintentar
 local-model-retry-label = Reintentar la descarga de { $model }
-local-model-retry-starting = iniciando…
+local-model-retry-starting = Iniciando…
 
 local-model-dismiss = Descartar
 local-model-dismiss-label = Descartar la descarga fallida de { $model }

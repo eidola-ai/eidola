@@ -174,8 +174,10 @@ impl SettingsView {
         match pane {
             SettingsPane::Account => self.account.update(cx, |v, cx| v.pane_activated(cx)),
             SettingsPane::General => self.general.update(cx, |v, cx| v.pane_activated(cx)),
-            SettingsPane::Backends
-            | SettingsPane::Network
+            // Detection is a live read of this machine, so the Local detail
+            // showing again asks again.
+            SettingsPane::Backends => self.backends.update(cx, |v, cx| v.pane_activated(cx)),
+            SettingsPane::Network
             | SettingsPane::Templates
             | SettingsPane::Agents
             | SettingsPane::Proxy
@@ -248,7 +250,7 @@ impl SettingsView {
     }
 
     /// The Backends pane entity — exposed for behavior tests asserting the
-    /// backend + local-model affordances and the Eidola tab's trust surface.
+    /// list, each backend's detail and the add flow.
     pub fn backends_pane(&self) -> Entity<BackendsSettingsView> {
         self.backends.clone()
     }

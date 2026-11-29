@@ -1221,20 +1221,123 @@ mod driver {
                 },
             },
             Scene {
+                name: "settings_backends",
+                description: "Settings ▸ Backends: the list of a fresh profile — Eidola and Local",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores =
+                        backends_stores(cx, backends()[..2].to_vec(), local_models_varied(), None);
+                    root(backends_scene(stores, None, window, cx), window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_added",
+                description: "Settings ▸ Backends: the list with an added OpenAI-compatible server, a changed local model and trust overrides",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let mut stores_backends = backends();
+                    stores_backends[2].enabled = false;
+                    let stores = backends_stores(cx, stores_backends, local_models_varied(), None);
+                    stores.config.update(cx, |c, _| {
+                        let mut trust = eidola_trust();
+                        trust.base_url = "https://staging.eidola.example/v1".into();
+                        trust.base_url_is_override = true;
+                        c.set_eidola_trust_for_test(Some(trust));
+                    });
+                    root(backends_scene(stores, None, window, cx), window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_local",
+                description: "Settings ▸ Backends ▸ Local: added models in every state (a changed one with both hashes), what detection found grouped by source, folders, the URL row",
+                default_size: size(px(620.), px(900.)),
+                build: |window, cx| {
+                    let stores = backends_stores(
+                        cx,
+                        backends(),
+                        local_models_varied(),
+                        Some(detected_models()),
+                    );
+                    root(
+                        backends_scene(stores, Some("local"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_local_empty",
+                description: "Settings ▸ Backends ▸ Local: nothing added yet, nothing looked for",
+                default_size: size(px(620.), px(640.)),
+                build: |window, cx| {
+                    let state = eidola_app_core::LocalModelsState {
+                        engine_path: Some(
+                            "/Applications/Eidola.app/Contents/MacOS/llama-server".into(),
+                        ),
+                        models: Vec::new(),
+                        folders: Vec::new(),
+                    };
+                    let stores = backends_stores(cx, backends()[..2].to_vec(), state, None);
+                    root(
+                        backends_scene(stores, Some("local"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_eidola",
+                description: "Settings ▸ Backends ▸ Eidola: the connection and trust surface",
+                default_size: size(px(620.), px(720.)),
+                build: |window, cx| {
+                    let stores = backends_stores(cx, backends(), local_models_varied(), None);
+                    root(
+                        backends_scene(stores, Some("eidola"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_openai",
+                description: "Settings ▸ Backends ▸ an OpenAI-compatible server",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores = backends_stores(cx, backends(), local_models_varied(), None);
+                    root(
+                        backends_scene(stores, Some("my-vllm"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_add",
+                description: "Settings ▸ Backends: the add flow (an OpenAI-compatible server)",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    use eidola_gui::backends_settings::AddKind;
+                    let stores =
+                        backends_stores(cx, backends()[..2].to_vec(), local_models_varied(), None);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| p.begin_add(AddKind::OpenAi, window, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
                 name: "settings_backends_local_failed_download",
                 description: "Settings ▸ Backends ▸ Local: a download that failed and left nothing on disk — the row affords Retry and Dismiss",
-                default_size: size(px(620.), px(560.)),
+                default_size: size(px(620.), px(720.)),
                 build: |window, cx| {
-                    use eidola_gui::backends_settings::{BackendsSettingsView, BackendsTab};
-                    let stores = stub_stores(cx, |s| {
-                        s.config_state = Some(config_state(true));
-                        s.eidola_trust = Some(eidola_trust());
-                        s.backends = backends();
-                        s.local_models = Some(local_models_with_failed_download());
-                    });
-                    let view = cx.new(|cx| BackendsSettingsView::new(stores, window, cx));
-                    view.update(cx, |v, cx| v.select_tab(BackendsTab::Local, cx));
-                    root(view, window, cx)
+                    let stores =
+                        backends_stores(cx, backends(), local_models_with_failed_download(), None);
+                    root(
+                        backends_scene(stores, Some("local"), window, cx),
+                        window,
+                        cx,
+                    )
                 },
             },
             Scene {
@@ -1693,6 +1796,214 @@ mod driver {
                 },
             ],
         }
+    }
+
+    /// [`local_models_state`] plus the row a **failed download** leaves: no
+    /// file, no size, an error, and the URL a retry re-runs.
+    /// Stub stores for a Backends scene.
+    fn backends_stores(
+        cx: &mut App,
+        backends: Vec<eidola_app_core::BackendInfo>,
+        local: eidola_app_core::LocalModelsState,
+        detected: Option<Vec<eidola_app_core::DetectedLocalModel>>,
+    ) -> Stores {
+        stub_stores(cx, |s| {
+            s.config_state = Some(config_state(true));
+            s.eidola_trust = Some(eidola_trust());
+            s.backends = backends;
+            s.local_models = Some(local);
+            s.detected_local_models = detected;
+            s.transport_default = Some(eidola_app_core::BackendTransport::Direct);
+        })
+    }
+
+    /// Settings on the Backends pane, with one backend's detail open.
+    fn backends_scene(
+        stores: Stores,
+        open: Option<&str>,
+        window: &mut gpui::Window,
+        cx: &mut App,
+    ) -> gpui::Entity<SettingsView> {
+        let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        if let Some(id) = open {
+            let pane = view.read(cx).backends_pane();
+            pane.update(cx, |p, cx| p.open_backend(id.to_string(), cx));
+        }
+        view
+    }
+
+    /// Added local models in every state the Local detail renders: loaded and
+    /// pinned, available, touched since hashed, hashing, changed (with both
+    /// hashes), missing, and mid-download.
+    fn local_models_varied() -> eidola_app_core::LocalModelsState {
+        use eidola_app_core::{
+            LocalModelInfo, LocalModelIntegrity as I, LocalModelOrigin as O, LocalModelSource as S,
+            LocalModelSpec, LocalModelStatus as St, LocalModelsState,
+        };
+        let added = |slug: &str,
+                     name: &str,
+                     size: u64,
+                     source: S,
+                     locator: &str,
+                     path: &str,
+                     status: St,
+                     integrity: I| LocalModelInfo {
+            id: format!("{slug}@local"),
+            slug: slug.into(),
+            display_name: name.into(),
+            file_name: format!("{slug}.gguf"),
+            size_bytes: Some(size),
+            source_url: None,
+            status,
+            last_error: None,
+            on_disk: !matches!(integrity, I::Missing),
+            spec: Some(LocalModelSpec {
+                source,
+                root: None,
+                locator: locator.into(),
+            }),
+            origin: source.origin(),
+            path: Some(path.into()),
+            sha256: Some("4f2b9c0e1d7a3b6c5e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d".into()),
+            integrity: Some(integrity),
+        };
+        let _ = O::Managed;
+        LocalModelsState {
+            engine_path: Some("/Applications/Eidola.app/Contents/MacOS/llama-server".into()),
+            folders: vec!["/Users/reader/models".into()],
+            models: vec![
+                added(
+                    "llama3.2-3b",
+                    "Llama 3.2 3B Instruct",
+                    2_019_377_696,
+                    S::Ollama,
+                    "llama3.2:3b",
+                    "/Users/reader/.ollama/models/blobs/sha256-dde5aa3fc5ff",
+                    St::Loaded {
+                        port: 51_432,
+                        context_tokens: 8192,
+                        pinned: true,
+                    },
+                    I::Intact,
+                ),
+                added(
+                    "gemma-4-e4b",
+                    "Gemma 4 E4B",
+                    5_154_939_136,
+                    S::Download,
+                    "gemma-4-e4b.gguf",
+                    "/Users/reader/Library/Application Support/Eidola/models/gemma-4-e4b.gguf",
+                    St::Available,
+                    I::Intact,
+                ),
+                added(
+                    "qwen3-8b",
+                    "Qwen3 8B",
+                    5_027_782_912,
+                    S::HuggingFace,
+                    "Qwen/Qwen3-8B-GGUF@main:Qwen3-8B-Q4_K_M.gguf",
+                    "/Users/reader/.cache/huggingface/hub/models--Qwen--Qwen3-8B-GGUF/snapshots/a1b2/Qwen3-8B-Q4_K_M.gguf",
+                    St::Available,
+                    I::Changed {
+                        found_sha256:
+                            "9e1d0c3b7a2f4e6d8c0b1a2f3e4d5c6b7a8f9e0d1c2b3a4f5e6d7c8b9a0f1e2d"
+                                .into(),
+                    },
+                ),
+                added(
+                    "mistral-7b",
+                    "Mistral 7B Instruct",
+                    4_368_439_584,
+                    S::LmStudio,
+                    "lmstudio-community/Mistral-7B-Instruct-v0.3-GGUF/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+                    "/Users/reader/.lmstudio/models/lmstudio-community/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+                    St::Hashing {
+                        hashed: 1_800_000_000,
+                        total: 4_368_439_584,
+                    },
+                    I::Unverified,
+                ),
+                added(
+                    "phi-4-mini",
+                    "Phi 4 Mini",
+                    2_491_874_304,
+                    S::Folder,
+                    "phi-4-mini-Q4_K_M.gguf",
+                    "/Users/reader/models/phi-4-mini-Q4_K_M.gguf",
+                    St::Available,
+                    I::Missing,
+                ),
+            ],
+        }
+    }
+
+    /// What detection found, across several sources.
+    fn detected_models() -> Vec<eidola_app_core::DetectedLocalModel> {
+        use eidola_app_core::{DetectedLocalModel, LocalModelSource as S, LocalModelSpec};
+        let found = |source: S,
+                     locator: &str,
+                     path: &str,
+                     name: &str,
+                     size: u64,
+                     q: &str,
+                     arch: &str,
+                     added: Option<&str>| DetectedLocalModel {
+            spec: LocalModelSpec {
+                source,
+                root: None,
+                locator: locator.into(),
+            },
+            path: path.into(),
+            parts: 1,
+            size_bytes: size,
+            display_name: name.into(),
+            architecture: Some(arch.into()),
+            quantization: Some(q.into()),
+            added_as: added.map(str::to_string),
+        };
+        vec![
+            found(
+                S::Ollama,
+                "llama3.2:3b",
+                "/Users/reader/.ollama/models/blobs/sha256-dde5aa3fc5ff",
+                "Llama 3.2 3B Instruct",
+                2_019_377_696,
+                "Q4_K_M",
+                "llama",
+                Some("llama3.2-3b@local"),
+            ),
+            found(
+                S::Ollama,
+                "deepseek-r1:8b",
+                "/Users/reader/.ollama/models/blobs/sha256-6340dc3229b0",
+                "DeepSeek R1 Distill Llama 8B",
+                4_920_738_752,
+                "Q4_K_M",
+                "llama",
+                None,
+            ),
+            found(
+                S::HuggingFace,
+                "unsloth/gemma-3-4b-it-GGUF@main:gemma-3-4b-it-Q8_0.gguf",
+                "/Users/reader/.cache/huggingface/hub/models--unsloth--gemma-3-4b-it-GGUF/snapshots/c3d4/gemma-3-4b-it-Q8_0.gguf",
+                "Gemma 3 4B It",
+                4_130_402_048,
+                "Q8_0",
+                "gemma3",
+                None,
+            ),
+            found(
+                S::Folder,
+                "granite-3.3-8b-Q5_K_M.gguf",
+                "/Users/reader/models/granite-3.3-8b-Q5_K_M.gguf",
+                "Granite 3.3 8B Instruct",
+                5_800_000_000,
+                "Q5_K_M",
+                "granite",
+                None,
+            ),
+        ]
     }
 
     /// [`local_models_state`] plus the row a **failed download** leaves: no

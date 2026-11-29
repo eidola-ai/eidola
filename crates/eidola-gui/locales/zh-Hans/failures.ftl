@@ -1,4 +1,4 @@
-# 失败提示界面（src/backends_settings.rs、src/space_view/mod.rs、
+# 失败提示界面（src/backends_settings/local.rs、src/space_view/mod.rs、
 # src/startup.rs），简体中文。
 
 local-model-not-downloaded = 未下载

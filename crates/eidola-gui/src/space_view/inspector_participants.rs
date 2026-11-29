@@ -1592,6 +1592,9 @@ impl SpaceView {
         // contract is that display is unchanged. Same rule the post gutter and
         // the footnote rail read, so one window cannot name one person twice.
         let display_name = display_name_for_participant(&p.kind, &p.label);
+        let local = p.model_ref.as_deref().is_some_and(|m| {
+            eidola_app_core::parse_model_ref(m).backend_id == eidola_app_core::LOCAL_BACKEND_ID
+        });
 
         // The identifying line under the name: for an agent, `model · backend`;
         // for the human it would be meaningless (people have no model), and its
@@ -1656,7 +1659,7 @@ impl SpaceView {
                     // the row itself, open or closed: a notice found only by
                     // opening the editor is not given.
                     .children(p.model_notices.iter().enumerate().map(|(i, notice)| {
-                        self.render_model_notice(&pid, &display_name, i, notice, cx)
+                        self.render_model_notice(&pid, &display_name, local, i, notice, cx)
                     })),
             )
             // The chevron says the row opens; its state is on the row's own node
@@ -1693,13 +1696,14 @@ impl SpaceView {
         &self,
         pid: &str,
         name: &str,
+        local: bool,
         i: usize,
         notice: &eidola_app_core::model_catalog::ModelNotice,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use eidola_app_core::model_catalog::ModelNotice;
         let warning = cx.theme().warning;
-        let text = crate::participants::model_notice_text(notice, cx);
+        let text = crate::participants::model_notice_text(notice, local, cx);
         let line = div()
             .id(SharedString::from(format!(
                 "space-inspector-p-{pid}-notice-{i}"

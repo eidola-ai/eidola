@@ -1120,30 +1120,55 @@ fn settings_nav_switches_panes(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert_eq!(v.selected(), SettingsPane::Backends));
 }
 
+/// The Backends pane rests on its list; a row opens that backend's detail in
+/// the list's place, and back returns to the list. A backend removed while its
+/// detail is open (here, from anywhere — the store's own edit) closes the
+/// detail rather than leaving a page about nothing.
 #[gpui::test]
-fn settings_backends_tabs_switch(cx: &mut TestAppContext) {
-    use eidola_gui::backends_settings::BackendsTab;
-
-    // The Backends pane's internal tab strip is view-local state. The three
-    // tabs (Eidola · Local · External) split the registry; the Eidola tab is
-    // the connection + trust surface (base URL / measurements / hardware CAs).
-    let stores = stub_stores_with_config(cx);
-    let (_window, view) = open_view(cx, |window, cx| {
+fn settings_backends_list_opens_each_detail_and_backs_out(cx: &mut TestAppContext) {
+    let mut backends = backends_fixture(true);
+    let mut added = backends[1].clone();
+    added.id = "my-box".into();
+    added.kind = eidola_app_core::BackendKind::OpenAi;
+    added.display_name = "My box".into();
+    added.created_at = 1;
+    backends.push(added);
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends;
+    });
+    let (window, view) = open_view(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
     });
     let pane = view.read_with(cx, |v, _| v.backends_pane());
 
-    // Eidola is the resting tab.
-    pane.read_with(cx, |p, _| assert_eq!(p.tab(), BackendsTab::Eidola));
+    // The list is where the pane rests.
+    pane.read_with(cx, |p, _| assert_eq!(p.open_backend_id(), None));
 
-    pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
-    pane.read_with(cx, |p, _| assert_eq!(p.tab(), BackendsTab::Local));
+    for id in ["eidola", "local", "my-box"] {
+        pane.update(cx, |p, cx| p.open_backend(id, cx));
+        pane.read_with(cx, |p, _| assert_eq!(p.open_backend_id(), Some(id)));
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |p, cx| p.back_to_list(window, cx));
+        })
+        .unwrap();
+        pane.read_with(cx, |p, _| assert_eq!(p.open_backend_id(), None));
+    }
 
-    pane.update(cx, |p, cx| p.select_tab(BackendsTab::External, cx));
-    pane.read_with(cx, |p, _| assert_eq!(p.tab(), BackendsTab::External));
-
-    pane.update(cx, |p, cx| p.select_tab(BackendsTab::Eidola, cx));
-    pane.read_with(cx, |p, _| assert_eq!(p.tab(), BackendsTab::Eidola));
+    // Removed while open: the detail closes.
+    pane.update(cx, |p, cx| p.open_backend("my-box", cx));
+    stores
+        .backends
+        .update(cx, |b, cx| b.remove("my-box".into(), cx));
+    cx.run_until_parked();
+    pane.read_with(cx, |p, _| {
+        assert_eq!(
+            p.open_backend_id(),
+            None,
+            "a detail whose backend is gone closes"
+        )
+    });
 }
 
 #[gpui::test]
@@ -1584,7 +1609,7 @@ fn settings_backends_pane_stub_ops_stop_at_backend_guard(cx: &mut TestAppContext
     cx.run_until_parked();
 
     stores.local_models.read_with(cx, |s, _| {
-        assert!(s.op_error().is_none(), "stub ops must not surface errors");
+        assert!(!s.has_op_errors(), "stub ops must not surface errors");
         // The fixture snapshot survives untouched (no refresh happened).
         assert_eq!(s.models().len(), 1);
         assert_eq!(s.loaded_models().len(), 1);
@@ -1783,7 +1808,7 @@ fn local_models_store_pin_op_is_stub_safe(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     stores.local_models.read_with(cx, |s, _| {
-        assert!(s.op_error().is_none(), "stub ops must not surface errors");
+        assert!(!s.has_op_errors(), "stub ops must not surface errors");
         // The fixture snapshot is untouched (no backend, no refresh) —
         // the real pin lands via Change::LocalModels in production.
         assert_eq!(s.selectable_models().len(), 1);
@@ -1835,7 +1860,7 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
     pane.update(cx, |p, cx| p.toggle_backend("eidola".into(), false, cx));
     stores.backends.read_with(cx, |b, _| {
         assert!(!b.is_enabled("eidola"), "optimistic flip must be visible");
-        assert!(b.op_error().is_none(), "stub ops must not surface errors");
+        assert!(!b.has_op_errors(), "stub ops must not surface errors");
     });
 }
 
@@ -18221,7 +18246,6 @@ fn a_watching_reader_may_quote_elsewhere_but_not_here(cx: &mut TestAppContext) {
 #[gpui::test]
 fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppContext) {
     use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState};
-    use eidola_gui::backends_settings::BackendsTab;
 
     let failed = LocalModelInfo {
         id: "wisp@local".into(),
@@ -18271,17 +18295,18 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
     let pane = view.read_with(cx, |v, _| v.backends_pane());
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
     })
     .unwrap();
     draw_window(cx, window);
 
-    let root = pane.read_with(cx, |p, _| p.focus_handle());
+    // The keyboard goes to the open page: it survives every verb inside it.
+    let root = pane.read_with(cx, |p, _| p.page_focus_for_test());
     // **The target has to be a node the reader is told about.** gpui only
     // reports focus on a node the a11y tree actually has, and an element with a
     // tracked handle but no role never gets one — the adapter logs "it has an
     // id but no role" and leaves focus at the window root, which is the whole
-    // of what a handback was supposed to prevent. So the pane names itself.
+    // of what a handback was supposed to prevent. So the page names itself.
     {
         use eidola_gui::probe;
         let _probes = probes_on();
@@ -18290,14 +18315,14 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         let entries = probe::window_entries(window.window_id().as_u64());
         let (_, entry) = entries
             .iter()
-            .find(|(n, _)| n == "settings/backends/pane")
-            .expect("the pane carries its own landmark");
+            .find(|(n, _)| n == "settings/backends/page")
+            .expect("the open page carries its own landmark");
         assert_eq!(
             entry.role,
             gpui::Role::Region,
             "the handback target is a named region, not a role-less div"
         );
-        assert_eq!(entry.label, "Backends");
+        assert_eq!(entry.label, "Local");
     }
 
     let row = |cx: &mut TestAppContext, id: &str| {
@@ -18359,8 +18384,150 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
     );
 }
 
+/// **Opening a detail and leaving it each unmount what the keyboard stood
+/// on**, so each hands it along: a row pressed from the keyboard puts it on
+/// the page that replaced the row, and back puts it on the row it came from.
+/// A pointer press takes nothing from a reader standing elsewhere.
+#[gpui::test]
+fn backends_opening_and_leaving_a_detail_hands_the_keyboard_along(cx: &mut TestAppContext) {
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends_fixture(true);
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+
+    let local_row = pane
+        .read_with(cx, |p, _| p.list_row_focus_for_test("local"))
+        .expect("the local row painted");
+    cx.update_window(window, |_, window, cx| window.focus(&local_row, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.open_backend_from_row("local", window, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    assert!(
+        cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap(),
+        "the row's press hands the keyboard to the page that replaced it"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.back_to_list(window, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    assert!(
+        cx.update_window(window, |_, window, _| local_row.is_focused(window))
+            .unwrap(),
+        "back lands on the row the reader came from"
+    );
+
+    // From the pointer, with the keyboard elsewhere: nothing moves.
+    let other = pane
+        .read_with(cx, |p, _| p.list_row_focus_for_test("eidola"))
+        .expect("the eidola row painted");
+    cx.update_window(window, |_, window, cx| window.focus(&other, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.open_backend_from_row("local", window, cx));
+    })
+    .unwrap();
+    assert!(
+        !cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap(),
+        "a press that did not hold the keyboard takes it nowhere"
+    );
+}
+
+/// **The add flow keeps the reader's fields until the add has landed.** A
+/// refused add leaves the form open with what was typed and the refusal
+/// beneath it; an accepted one closes the form and the new row is in the
+/// list. (Real core: app-core is what refuses an id it cannot take.)
+#[gpui::test]
+fn backends_the_add_flow_keeps_its_fields_until_the_add_lands(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::AddKind;
+    use eidola_gui::stores::BackendOp;
+
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    load_the_registry(cx, &stores);
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    let fill = |cx: &mut TestAppContext, id: &str| {
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |p, cx| p.begin_add(AddKind::OpenAi, window, cx));
+            let (id_in, url_in, _) = pane.read(cx).add_inputs_for_test().expect("the form");
+            id_in.update(cx, |s, cx| s.set_value(id, window, cx));
+            url_in.update(cx, |s, cx| s.set_value("http://127.0.0.1:9/v1", window, cx));
+            pane.update(cx, |p, cx| p.submit_add(cx));
+        })
+        .unwrap();
+    };
+
+    // Refused: an id app-core will not take.
+    fill(cx, "Not An Id!");
+    wait_until(cx, "the refusal lands", |cx| {
+        stores
+            .backends
+            .read_with(cx, |b, _| b.op_error(&BackendOp::Add).is_some())
+    });
+    cx.run_until_parked();
+    pane.read_with(cx, |p, cx| {
+        assert_eq!(p.adding(), Some(AddKind::OpenAi), "the form stays open");
+        let (id_in, _, _) = p.add_inputs_for_test().unwrap();
+        assert_eq!(id_in.read(cx).value(), "Not An Id!", "with what was typed");
+    });
+
+    // Accepted: the form closes once the add has landed, and the row is there.
+    cx.update_window(window, |_, _, cx| pane.update(cx, |p, cx| p.cancel_add(cx)))
+        .unwrap();
+    fill(cx, "my-box");
+    wait_until(cx, "the add settles", |cx| {
+        pane.read_with(cx, |p, _| p.adding().is_none())
+            || stores
+                .backends
+                .read_with(cx, |b, _| b.op_error(&BackendOp::Add).is_some())
+    });
+    stores.backends.read_with(cx, |b, _| {
+        assert!(
+            b.op_error(&BackendOp::Add).is_none(),
+            "an accepted add stands no refusal: {:?}",
+            b.op_error(&BackendOp::Add)
+        );
+    });
+    pane.read_with(cx, |p, _| assert!(p.adding().is_none(), "the form closes"));
+    // (These stores have no bus bridge; production re-reads on the add's own
+    // `Change::Backends`.)
+    load_the_registry(cx, &stores);
+    wait_until(cx, "the new row is listed", |cx| {
+        stores
+            .backends
+            .read_with(cx, |b, _| b.get("my-box").is_some())
+    });
+}
+
 /// The pane lists the registry, so the seeded singletons have to be in it
-/// before the Local tab has anything to draw: refresh it and wait until the
+/// before the Local detail has anything to draw: refresh it and wait until the
 /// listing has landed.
 fn load_the_registry(cx: &mut TestAppContext, stores: &Stores) {
     stores.backends.update(cx, |s, cx| s.refresh(cx));
@@ -18397,7 +18564,6 @@ fn load_the_registry(cx: &mut TestAppContext, stores: &Stores) {
 #[gpui::test]
 fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext) {
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
-    use eidola_gui::backends_settings::BackendsTab;
     use eidola_gui::probe;
 
     cx.executor().allow_parking();
@@ -18450,7 +18616,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
     let pane = view.read_with(cx, |v, _| v.backends_pane());
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
     })
     .unwrap();
 
@@ -18550,13 +18716,11 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
         "a press on a row whose transfer is running must start nothing"
     );
     assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.op_error().is_none()),
+        stores.local_models.read_with(cx, |s, _| !s.has_op_errors()),
         "a doubled press must not publish `already downloading` over a working retry: {:?}",
         stores
             .local_models
-            .read_with(cx, |s, _| s.op_error().map(str::to_string))
+            .read_with(cx, |s, _| s.download_refusals())
     );
 }
 
@@ -18583,7 +18747,6 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
 #[gpui::test]
 fn backends_a_second_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) {
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
-    use eidola_gui::backends_settings::BackendsTab;
 
     cx.executor().allow_parking();
     let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -18631,7 +18794,7 @@ fn backends_a_second_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) 
     let pane = view.read_with(cx, |v, _| v.backends_pane());
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
     })
     .unwrap();
     draw_window(cx, window);
@@ -18703,13 +18866,11 @@ fn backends_a_second_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) 
     });
 
     assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.op_error().is_none()),
+        stores.local_models.read_with(cx, |s, _| !s.has_op_errors()),
         "a second door must start nothing rather than supersede a working transfer: {:?}",
         stores
             .local_models
-            .read_with(cx, |s, _| s.op_error().map(str::to_string))
+            .read_with(cx, |s, _| s.download_refusals())
     );
 
     let live = core
@@ -18752,7 +18913,6 @@ fn backends_a_second_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) 
 #[gpui::test]
 fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppContext) {
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
-    use eidola_gui::backends_settings::BackendsTab;
 
     cx.executor().allow_parking();
     let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -18805,7 +18965,7 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
     let pane = view.read_with(cx, |v, _| v.backends_pane());
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
     })
     .unwrap();
     draw_window(cx, window);
@@ -18883,13 +19043,11 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
     });
 
     assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.op_error().is_none()),
+        stores.local_models.read_with(cx, |s, _| !s.has_op_errors()),
         "an equivalent spelling must start nothing rather than refuse the transfer it names: {:?}",
         stores
             .local_models
-            .read_with(cx, |s, _| s.op_error().map(str::to_string))
+            .read_with(cx, |s, _| s.download_refusals())
     );
 
     let live = core

@@ -44,9 +44,9 @@ use gpui::{App, AppContext, AsyncApp, Entity};
 
 pub use account::AccountStore;
 pub use agents::AgentsStore;
-pub use backends::BackendsStore;
+pub use backends::{BackendOp, BackendsStore};
 pub use config::ConfigStore;
-pub use local_models::LocalModelsStore;
+pub use local_models::{LocalModelsStore, LocalOp};
 pub use models::{BackendCatalog, ModelsStore};
 pub use network::NetworkStore;
 pub use participants::ParticipantsStore;
@@ -223,7 +223,14 @@ impl Stores {
             Some(catalogs) => ModelsStore::stub_catalogs(catalogs),
             None => ModelsStore::stub(fixture.models),
         });
-        let local_models = cx.new(|_| LocalModelsStore::stub(fixture.local_models));
+        let detected = fixture.detected_local_models;
+        let local_models = cx.new(|_| {
+            let mut store = LocalModelsStore::stub(fixture.local_models);
+            if let Some(found) = detected {
+                store.set_detected_for_test(crate::loadable::Loadable::loaded(found));
+            }
+            store
+        });
         let account =
             cx.new(|_| AccountStore::stub(fixture.balances, fixture.prices, fixture.subscription));
         let wallet =
@@ -359,6 +366,9 @@ pub struct StoresStub {
     /// Explicit per-backend catalogs for multi-backend scenes.
     pub backend_catalogs: Option<Vec<BackendCatalog>>,
     pub local_models: Option<eidola_app_core::LocalModelsState>,
+    /// What detection found (the Local detail's scene). `None` leaves the
+    /// cell `NotLoaded` — nothing asked yet.
+    pub detected_local_models: Option<Vec<eidola_app_core::DetectedLocalModel>>,
     pub balances: Option<eidola_app_core::BalancesResult>,
     pub prices: Vec<eidola_app_core::PriceInfo>,
     /// The account's subscription standing. `None` leaves the cell

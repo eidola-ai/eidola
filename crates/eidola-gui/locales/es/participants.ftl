@@ -10,3 +10,8 @@ participants-router-list = Modelos de enrutamiento
 # "Ninguno" rather than "Desactivado": no router is the default and an ordinary
 # choice, not something switched off.
 participants-router-off = Ninguno
+
+participants-model-updated = Modelo actualizado: { $tag } ahora designa pesos más recientes.
+participants-model-updated-local = Modelo actualizado: { $tag } es un archivo distinto del que usó este agente en su última respuesta.
+participants-model-dismiss-update = Descartar
+participants-model-dismiss-update-for = Descartar la actualización del modelo de { $name }
