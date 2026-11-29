@@ -85,30 +85,39 @@ impl Drop for Hashing<'_> {
     }
 }
 
-/// An add's hold on the file it is adding, by the canonical path of its
-/// first part, from before it reads the added rows until its own row is
-/// written: a second add of that file waits for nothing and is refused,
+/// A hold on the file a row is about to be written for, by the canonical
+/// path of its first part: an add's, from before it reads the added rows
+/// until its own row is written, and a download's, from its start until its
+/// row is written. A second add or download of that file is refused,
 /// whatever spec or slug it came by.
-struct Adding<'a> {
-    files: &'a std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+pub(super) struct Adding {
+    local: Arc<super::LocalRuntime>,
     file: PathBuf,
 }
 
-impl<'a> Adding<'a> {
-    fn claim(
-        files: &'a std::sync::Mutex<std::collections::HashSet<PathBuf>>,
-        file: PathBuf,
-    ) -> Option<Self> {
+impl Adding {
+    pub(super) fn claim(local: &Arc<super::LocalRuntime>, file: PathBuf) -> Option<Self> {
         // The guard exists only for a claim this call made: one built for a
-        // refused claim would drop another add's.
-        let claimed = files.lock().expect("adding lock").insert(file.clone());
-        claimed.then(|| Adding { files, file })
+        // refused claim would drop another's.
+        let claimed = local
+            .adding
+            .lock()
+            .expect("adding lock")
+            .insert(file.clone());
+        claimed.then(|| Adding {
+            local: local.clone(),
+            file,
+        })
     }
 }
 
-impl Drop for Adding<'_> {
+impl Drop for Adding {
     fn drop(&mut self) {
-        self.files.lock().expect("adding lock").remove(&self.file);
+        self.local
+            .adding
+            .lock()
+            .expect("adding lock")
+            .remove(&self.file);
     }
 }
 
@@ -423,13 +432,28 @@ impl Inner {
         let before = detect::stat(&candidate.parts).map_err(|e| AppError::LocalModel {
             message: format!("could not read `{}`: {e}", candidate.parts[0].display()),
         })?;
+        // A managed model is one whose file Delete may remove, so its bytes
+        // must really be in the store: a part reached through a link that
+        // leads out of it is not the store's file.
+        if spec.source.origin() == LocalModelOrigin::Managed
+            && let Some(part) = candidate.parts.iter().find(|part| {
+                !std::fs::canonicalize(part).is_ok_and(|bytes| super::within_store(&store, &bytes))
+            })
+        {
+            return Err(AppError::LocalModel {
+                message: format!(
+                    "`{}` leads out of the models directory — add the file where it is",
+                    part.display()
+                ),
+            });
+        }
 
         let file = std::fs::canonicalize(&candidate.parts[0]).unwrap_or(candidate.parts[0].clone());
         // Claimed before the rows are read, and held until this add's row is
         // written: an add that reads the rows after another add of the file
         // has written its row finds it, and one that runs alongside it finds
         // the claim.
-        let Some(_adding) = Adding::claim(&self.local.adding, file.clone()) else {
+        let Some(_adding) = Adding::claim(&self.local, file.clone()) else {
             return Err(AppError::LocalModel {
                 message: format!("`{}` is already being added", candidate.parts[0].display()),
             });

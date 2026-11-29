@@ -683,6 +683,174 @@ fn concurrent_adds_of_one_file_add_it_once() {
     });
 }
 
+fn store_spec(models_dir: &std::path::Path, locator: &str) -> LocalModelSpec {
+    LocalModelSpec {
+        source: LocalModelSource::Store,
+        root: Some(models_dir.display().to_string()),
+        locator: locator.into(),
+    }
+}
+
+/// Delete removes nothing outside the store, however the store's paths have
+/// been rearranged since the add: a directory that became a link out of it
+/// refuses the delete, and a file that became a link is removed as the link,
+/// never as what it leads to.
+#[test]
+#[cfg(unix)]
+fn delete_never_follows_a_link_out_of_the_store() {
+    run(|| {
+        let (core, dir) = bare_core();
+        let models_dir = dir.path().join("data").join("models");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(models_dir.join("pack")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(models_dir.join("pack/model.gguf"), gguf(b"packed")).unwrap();
+        let id = core
+            .runtime()
+            .block_on(core.add_local_model(store_spec(&models_dir, "pack/model.gguf")))
+            .expect("add");
+        std::fs::rename(models_dir.join("pack"), outside.join("pack")).unwrap();
+        std::os::unix::fs::symlink(outside.join("pack"), models_dir.join("pack")).unwrap();
+        let err = core
+            .runtime()
+            .block_on(core.delete_local_model(id.clone()))
+            .expect_err("the file is no longer the store's");
+        assert!(err.to_string().contains("forget"), "got {err}");
+        assert!(
+            outside.join("pack/model.gguf").is_file(),
+            "a file outside the store was removed"
+        );
+        assert!(local_ids(&core).contains(&id), "the row stays");
+
+        std::fs::write(models_dir.join("m.gguf"), gguf(b"m")).unwrap();
+        let id = core
+            .runtime()
+            .block_on(core.add_local_model(store_spec(&models_dir, "m.gguf")))
+            .expect("add");
+        std::fs::write(outside.join("victim.gguf"), gguf(b"victim")).unwrap();
+        std::fs::remove_file(models_dir.join("m.gguf")).unwrap();
+        std::os::unix::fs::symlink(outside.join("victim.gguf"), models_dir.join("m.gguf")).unwrap();
+        core.runtime()
+            .block_on(core.delete_local_model(id))
+            .expect("a link in the store is the store's to remove");
+        assert!(std::fs::symlink_metadata(models_dir.join("m.gguf")).is_err());
+        assert!(outside.join("victim.gguf").is_file(), "its target stays");
+    });
+}
+
+/// A file found in the store but reached through a link out of it is not
+/// the store's: adding it as a managed model is refused, whether the link is
+/// the file or a directory on the way to it.
+#[test]
+#[cfg(unix)]
+fn a_store_path_that_leads_out_of_the_store_is_not_managed() {
+    run(|| {
+        let (core, dir) = bare_core();
+        let models_dir = dir.path().join("data").join("models");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("real.gguf"), gguf(b"real")).unwrap();
+        std::os::unix::fs::symlink(outside.join("real.gguf"), models_dir.join("link.gguf"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, models_dir.join("dirlink")).unwrap();
+        for locator in ["link.gguf", "dirlink/real.gguf"] {
+            let err = core
+                .runtime()
+                .block_on(core.add_local_model(store_spec(&models_dir, locator)))
+                .expect_err("not the store's file");
+            assert!(err.to_string().contains("leads out"), "{locator}: {err}");
+        }
+        assert!(local_ids(&core).is_empty());
+    });
+}
+
+/// A download writes its partial file as a new file, never through a link
+/// that sits where it would go.
+#[test]
+#[cfg(unix)]
+fn a_download_never_writes_through_a_link() {
+    run(|| {
+        let (core, dir) = bare_core();
+        let models_dir = dir.path().join("data").join("models");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("victim"), b"victim").unwrap();
+        std::os::unix::fs::symlink(outside.join("victim"), models_dir.join("tiny.gguf.part"))
+            .unwrap();
+        let body = gguf(b"downloaded");
+        let mock = core.runtime().block_on(async {
+            let mock = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path("/tiny.gguf"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(body.clone()))
+                .mount(&mock)
+                .await;
+            mock
+        });
+        core.runtime()
+            .block_on(core.download_local_model(format!("{}/tiny.gguf", mock.uri())))
+            .expect("download starts");
+        wait_for_state(&core, |s| {
+            s.models
+                .iter()
+                .any(|m| m.slug == "tiny" && m.status == LocalModelStatus::Available)
+        });
+        assert_eq!(std::fs::read(outside.join("victim")).unwrap(), b"victim");
+        assert_eq!(std::fs::read(models_dir.join("tiny.gguf")).unwrap(), body);
+    });
+}
+
+/// A download holds the file it will become as an add holds its file: an add
+/// of a file of that name in the store, meanwhile, is refused, and a file
+/// that appeared there is left as it is rather than replaced.
+#[test]
+fn a_download_and_an_add_of_one_file_write_one_row() {
+    run(|| {
+        let (core, dir) = bare_core();
+        let models_dir = dir.path().join("data").join("models");
+        let mock = core.runtime().block_on(async {
+            let mock = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path("/tiny.gguf"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_bytes(gguf(b"downloaded"))
+                        .set_delay(std::time::Duration::from_millis(1500)),
+                )
+                .mount(&mock)
+                .await;
+            mock
+        });
+        core.runtime()
+            .block_on(core.download_local_model(format!("{}/tiny.gguf", mock.uri())))
+            .expect("download starts");
+        let mine = gguf(b"mine");
+        std::fs::write(models_dir.join("tiny.gguf"), &mine).unwrap();
+        let err = core
+            .runtime()
+            .block_on(core.add_local_model(store_spec(&models_dir, "tiny.gguf")))
+            .expect_err("the download holds the file");
+        assert!(err.to_string().contains("being added"), "got {err}");
+
+        let state = wait_for_state(&core, |s| {
+            s.models
+                .iter()
+                .any(|m| m.slug == "tiny" && m.last_error.is_some())
+        });
+        let failure = state.models.iter().find(|m| m.slug == "tiny").unwrap();
+        assert!(
+            failure
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("appeared")),
+            "got {:?}",
+            failure.last_error
+        );
+        assert_eq!(std::fs::read(models_dir.join("tiny.gguf")).unwrap(), mine);
+        assert!(local_ids(&core).is_empty(), "no row");
+    });
+}
+
 /// Deleting a downloaded split set with a part gone removes the parts still
 /// there: a set that cannot load is still the store's to clear.
 #[test]

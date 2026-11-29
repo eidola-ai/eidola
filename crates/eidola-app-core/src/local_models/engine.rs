@@ -1032,6 +1032,31 @@ pub(crate) fn models_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models")
 }
 
+/// **The store's one containment rule**: whether `resolved`, a path with
+/// every link along it followed, lies inside the store, resolved the same
+/// way. A lexical prefix says nothing, because a directory in the store can
+/// be a link to anywhere. Every decision that a path is the store's (a
+/// managed add, a delete) asks this, of a path resolved for its purpose
+/// ([`resolved_entry`] for an entry to remove, the whole path for bytes).
+pub(crate) fn within_store(store: &Path, resolved: &Path) -> bool {
+    std::fs::canonicalize(store)
+        .is_ok_and(|store| resolved != store.as_path() && resolved.starts_with(&store))
+}
+
+/// Where `path`'s directory entry really is: its directory with every link
+/// followed, its own name kept. A link that *is* the entry stays an entry of
+/// the directory holding it, and removing it removes the link; an entry in
+/// a directory reached through a link is wherever that link leads.
+pub(crate) fn resolved_entry(path: &Path) -> std::io::Result<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("`{}` names no file", path.display()),
+        ));
+    };
+    Ok(std::fs::canonicalize(dir)?.join(name))
+}
+
 /// Resolve a model-management argument (`<slug>@<backend>`, or a bare slug
 /// as shorthand for the managed local store — the natural spelling for
 /// `eidola model download/load/…`) to its engine key `(backend_id, slug)`.
@@ -1259,6 +1284,19 @@ fn pick_free_port() -> Result<u16, AppError> {
 // ============================================================================
 
 impl Inner {
+    /// Claim the file a download into `dir` will become, by the canonical
+    /// path an add of it would claim.
+    fn claim_download_file(&self, dir: &Path, file_name: &str) -> Result<added::Adding, AppError> {
+        let io = |e: std::io::Error| AppError::LocalModel {
+            message: format!("failed to create models directory: {e}"),
+        };
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let file = std::fs::canonicalize(dir).map_err(io)?.join(file_name);
+        added::Adding::claim(&self.local, file).ok_or_else(|| AppError::LocalModel {
+            message: format!("`{file_name}` is being added to the models directory"),
+        })
+    }
+
     /// Start downloading a model from `url` in the background. Returns the
     /// `<slug>@local` id immediately; progress and completion arrive as
     /// [`Change::LocalModels`] emissions, and the finished download adds its
@@ -1279,7 +1317,7 @@ impl Inner {
                 message: format!("`{id}` is already added"),
             });
         }
-        if dir.join(&file_name).exists() {
+        if std::fs::symlink_metadata(dir.join(&file_name)).is_ok() {
             return Err(AppError::LocalModel {
                 message: format!(
                     "`{file_name}` is already in the models directory — add it rather than \
@@ -1314,6 +1352,20 @@ impl Inner {
             }
             downloads.insert(slug.clone(), entry.clone());
         }
+        // The file this download will be, claimed as an add claims it, until
+        // its row is written: an add of a file of that name in the store,
+        // meanwhile, is refused rather than becoming a second row.
+        let claim = match self.claim_download_file(&dir, &file_name) {
+            Ok(claim) => claim,
+            Err(e) => {
+                self.local
+                    .downloads
+                    .lock()
+                    .expect("downloads lock")
+                    .remove(&slug);
+                return Err(e);
+            }
+        };
         let key = (crate::backends::LOCAL_BACKEND_ID.to_string(), slug.clone());
         self.local
             .failures
@@ -1355,6 +1407,7 @@ impl Inner {
                         source_url: Some(retry_url),
                     }),
                 };
+            drop(claim);
             // Retiring this transfer and filing its report happen in **one**
             // critical section, for the reason every other report in this
             // module names an instance: the slot is what a second download of
@@ -1444,13 +1497,35 @@ impl Inner {
             // part gone still has its others removed.
             let parts = detect::expected_parts(&row.spec)
                 .map_err(|message| AppError::LocalModel { message })?;
-            for part in parts {
-                // A managed row's root is the store (`add_local_model` holds
-                // it there), and nothing outside the store is removed.
-                if !part.starts_with(&store) {
-                    continue;
+            // Nothing outside the store is removed: each part's entry is
+            // resolved and must be the store's, and one that is not refuses
+            // the whole delete before anything goes. What is removed is the
+            // resolved entry, so no link along the way is followed after the
+            // check.
+            let mut entries = Vec::new();
+            for part in &parts {
+                match resolved_entry(part) {
+                    Ok(entry) if within_store(&store, &entry) => entries.push(entry),
+                    Ok(_) => {
+                        return Err(AppError::LocalModel {
+                            message: format!(
+                                "`{}` is no longer inside the models directory — forget \
+                                 `{slug}` instead, which leaves the file where it is",
+                                part.display()
+                            ),
+                        });
+                    }
+                    // Its directory is gone, and the part with it.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(AppError::LocalModel {
+                            message: format!("failed to delete `{slug}`: {e}"),
+                        });
+                    }
                 }
-                match tokio::fs::remove_file(&part).await {
+            }
+            for entry in entries {
+                match tokio::fs::remove_file(&entry).await {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => {
@@ -1967,7 +2042,22 @@ async fn run_download(
         entry.total.store(len, Ordering::Relaxed);
     }
 
-    let mut file = tokio::fs::File::create(&part_path)
+    // Written as a new file, never through whatever an entry of that name
+    // is: a leftover partial file is removed (a link, not where it leads),
+    // and the create refuses anything that appears in between.
+    match tokio::fs::remove_file(&part_path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(AppError::LocalModel {
+                message: format!("failed to create file: {e}"),
+            });
+        }
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
         .await
         .map_err(|e| AppError::LocalModel {
             message: format!("failed to create file: {e}"),
@@ -2039,6 +2129,17 @@ async fn run_download(
     }
     drop(file);
 
+    // A file of this name that appeared in the store meanwhile is not this
+    // download's to replace.
+    if tokio::fs::symlink_metadata(&final_path).await.is_ok() {
+        remove_partial(&part_path).await;
+        return Err(AppError::LocalModel {
+            message: format!(
+                "`{file_name}` appeared in the models directory while it downloaded — it was \
+                 left as it is"
+            ),
+        });
+    }
     tokio::fs::rename(&part_path, &final_path)
         .await
         .map_err(|e| AppError::LocalModel {
