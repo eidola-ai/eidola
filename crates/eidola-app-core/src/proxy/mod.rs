@@ -61,6 +61,18 @@
 //! Keys are generated here and displayed once. Only a domain-separated
 //! SHA-256 of each is stored, so nothing on disk can be replayed at the
 //! proxy — see [`generate_key`] and [`key_digest`].
+//!
+//! ## Prefix-cache keys
+//!
+//! A request to an Eidola model that declares an engine prefix cache is sent
+//! under a prefix-cache key when it names one (`prompt_cache_key`, the OpenAI
+//! field), or names none and the proxy key it authenticated with says to key
+//! such requests anyway ([`ProxyCaller::auto_prompt_cache`]). The caller's
+//! value never travels: each proxy lineage — the proxy key, the model, the
+//! caller's value and how the prompt begins — owns a random key the proxy
+//! holds in memory and rotates by the app's own rule, and a request may
+//! declare the cached prefix its lineage's earlier answers left. See
+//! [`crate::proxy_cache`] and [`route`].
 
 pub mod http;
 pub mod route;
@@ -195,6 +207,28 @@ pub struct ProxyKeyInfo {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// Whether the tool's requests that name no `prompt_cache_key` are sent
+    /// under a prefix-cache key anyway ([`ProxyCaller::auto_prompt_cache`]).
+    pub auto_prompt_cache: bool,
+}
+
+/// The tool a request came from, as its proxy key authenticated it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyCaller {
+    /// The proxy key's row id: what scopes the tool's prefix-cache lineages,
+    /// so two tools never share one.
+    pub key_id: String,
+    /// Whether the tool's requests that name no `prompt_cache_key` are sent
+    /// under a prefix-cache key anyway, scoped by how their prompt begins.
+    /// Off unless the reader turned it on for this key.
+    pub auto_prompt_cache: bool,
+    /// The proxy cache store's epoch, read **before** the key's row was:
+    /// every forget that could withdraw what the row granted — its
+    /// revocation, its automatic caching turned off, a backend withdrawn —
+    /// commits its write and then moves the epoch, so a request authenticated
+    /// on the old grant can never claim a key after it was withdrawn
+    /// ([`crate::proxy_cache::ProxyCacheStore::claim`]).
+    pub(crate) epoch: u64,
 }
 
 impl ProxyKeyInfo {
@@ -453,6 +487,12 @@ impl Inner {
         // the premise into its own transaction and reports the verdict.
         let wrote = db::set_proxy_backend(&conn, backend_id, exposed, now_ms()).await?;
         drop(conn);
+        // A withdrawn backend can be reached by no tool, so no key kept for a
+        // lineage of it may stay.
+        if !exposed {
+            self.proxy_cache
+                .forget(|lineage| lineage.backend_id == backend_id);
+        }
         if wrote == db::ExposureWrite::NoLiveBackend {
             return Err(AppError::NotConfigured {
                 message: format!("no backend named `{backend_id}` is configured"),
@@ -474,6 +514,7 @@ impl Inner {
                 created_at: row.created_at,
                 last_used_at: row.last_used_at,
                 revoked_at: row.revoked_at,
+                auto_prompt_cache: row.auto_prompt_cache,
             })
             .collect())
     }
@@ -501,6 +542,7 @@ impl Inner {
                 created_at: now,
                 last_used_at: None,
                 revoked_at: None,
+                auto_prompt_cache: false,
             },
             key,
         })
@@ -510,10 +552,36 @@ impl Inner {
         let conn = self.db_conn().await?;
         let revoked = db::revoke_proxy_key(&conn, id, now_ms()).await?;
         drop(conn);
+        // A revoked key's tool can send nothing more, so nothing kept for its
+        // lineages may stay: their keys are forgotten, and a request it had
+        // in flight claims none.
+        self.proxy_cache
+            .forget(|lineage| lineage.proxy_key_id == id);
         if revoked {
             self.bus.emit(Change::Proxy);
         }
         Ok(revoked)
+    }
+
+    /// Set whether a live key's requests that name no cache key are keyed
+    /// anyway. Turning it off forgets the lineages it allowed (those of this
+    /// key with no caller's cache key), so none outlives the permission.
+    pub(crate) async fn set_proxy_key_auto_prompt_cache(
+        &self,
+        id: &str,
+        on: bool,
+    ) -> Result<bool, AppError> {
+        let conn = self.db_conn().await?;
+        let wrote = db::set_proxy_key_auto_prompt_cache(&conn, id, on).await?;
+        drop(conn);
+        if !on {
+            self.proxy_cache
+                .forget(|lineage| lineage.proxy_key_id == id && lineage.caller_key.is_none());
+        }
+        if wrote {
+            self.bus.emit(Change::Proxy);
+        }
+        Ok(wrote)
     }
 
     /// Authenticate a presented key, and stamp its last use.
@@ -531,18 +599,28 @@ impl Inner {
     /// and nothing finer, so the only moment the rendered value moves is the
     /// **first** use: that is when the invalidation is emitted, and the
     /// prior value comes back with the lookup, so asking costs no second query.
-    pub(crate) async fn authenticate_proxy_key(&self, presented: &str) -> Result<bool, AppError> {
+    pub(crate) async fn authenticate_proxy_key(
+        &self,
+        presented: &str,
+    ) -> Result<Option<ProxyCaller>, AppError> {
+        // Read ahead of the row, so a withdrawal that lands after the row
+        // was read is seen as a moved epoch (`ProxyCaller::epoch`).
+        let epoch = self.proxy_cache.epoch();
         let conn = self.db_conn().await?;
-        let Some((id, last_used_at)) =
+        let Some((id, last_used_at, auto_prompt_cache)) =
             db::find_live_proxy_key(&conn, &key_digest(presented)).await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let stamped = db::touch_proxy_key(&conn, &id, now_ms()).await.is_ok();
         if stamped && last_used_at.is_none() {
             self.bus.emit(Change::Proxy);
         }
-        Ok(true)
+        Ok(Some(ProxyCaller {
+            key_id: id,
+            auto_prompt_cache,
+            epoch,
+        }))
     }
 }
 
@@ -610,8 +688,27 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Whether a presented key authenticates. Stamps the key's last use.
-    pub async fn authenticate_proxy_key(&self, presented: String) -> Result<bool, AppError> {
+    /// Set whether a key's requests that name no `prompt_cache_key` are sent
+    /// under a prefix-cache key anyway. Answers whether a live key was
+    /// written.
+    pub async fn set_proxy_key_auto_prompt_cache(
+        &self,
+        id: String,
+        on: bool,
+    ) -> Result<bool, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.set_proxy_key_auto_prompt_cache(&id, on).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// The tool a presented key authenticates, if it does. Stamps the key's
+    /// last use.
+    pub async fn authenticate_proxy_key(
+        &self,
+        presented: String,
+    ) -> Result<Option<ProxyCaller>, AppError> {
         let inner = self.inner.clone();
         self.runtime
             .spawn(async move { inner.authenticate_proxy_key(&presented).await })
@@ -636,7 +733,7 @@ impl AppCore {
     ) -> Result<route::ProxyChatResponse, AppError> {
         let inner = self.inner.clone();
         self.runtime
-            .spawn(async move { inner.proxy_chat(request).await })
+            .spawn(async move { Box::pin(inner.proxy_chat(request)).await })
             .await
             .map_err(join_err)?
     }
@@ -656,7 +753,7 @@ impl AppCore {
     ) -> Result<(), AppError> {
         let inner = self.inner.clone();
         self.runtime
-            .spawn(async move { inner.proxy_chat_stream(request, sender).await })
+            .spawn(async move { Box::pin(inner.proxy_chat_stream(request, sender)).await })
             .await
             .map_err(join_err)?
     }

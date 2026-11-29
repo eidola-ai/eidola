@@ -21,6 +21,16 @@ Open **Settings → Proxy** in the desktop app:
 3. **Choose on-device model availability (optional).** If you expose your local models, decide whether external tools may use only **currently loaded models**, or **all downloaded models** (which lets a request load a model into memory automatically).
 4. **Turn on "Serve requests."** Once active, point your tool at the base URL `http://127.0.0.1:11437/v1` and paste your `eid-...` API key.
 
+### Prompt caching
+
+Coding agents and similar tools resend a long, growing conversation on every request. For Eidola models whose engines keep a prefix cache, the proxy lets those requests reuse the work already done on their earlier turns, which makes them faster and cheaper:
+
+- **A tool that names a cache** with OpenAI's `prompt_cache_key` field is cached automatically. Eidola never sends the tool's value: it keeps a random key of its own for each tool, model, cache name and way a prompt begins, holds it only in memory, and replaces it on the same schedule as your conversations' keys.
+- **A tool that names none** is cached only if you turn on **Cache automatically** for its key in **Settings → Proxy**. Its requests are then grouped by how each prompt begins.
+- A request that repeats what an earlier one sent is priced at the model's cached rate for that part, as your own conversations are.
+
+Requests under one key can be linked to each other by the server that answers them, just as one conversation's turns can ([Privacy guarantees](../privacy-guarantees.md)).
+
 ### Keep the proxy on loopback (`127.0.0.1`)
 
 By default, the proxy listens only on `127.0.0.1` — meaning only programs running on the **same computer** can reach it.

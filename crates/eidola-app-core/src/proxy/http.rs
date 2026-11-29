@@ -229,11 +229,11 @@ async fn answer(
         Some(key) => Some(core.authenticate_proxy_key(key).await),
         None => None,
     };
-    match admit(lookup) {
-        Admission::Admit => {}
+    let caller = match admit(lookup) {
+        Admission::Admit(caller) => caller,
         Admission::InvalidKey => return invalid_key_response(),
         Admission::Failed(e) => return app_error_response(&e),
-    }
+    };
 
     // **The latch is asked at the door and again on the last line before
     // anything spends — and those are the only two places it belongs.**
@@ -259,7 +259,7 @@ async fn answer(
             models_response(&core, Some(id)).await
         }
         (&Method::POST, "/v1/chat/completions") => {
-            completions_response(core, request, shutdown).await
+            completions_response(core, request, caller, shutdown).await
         }
         _ => error_response(
             StatusCode::NOT_FOUND,
@@ -273,7 +273,8 @@ async fn answer(
 /// What the door said about one request's credential.
 #[derive(Debug)]
 pub(crate) enum Admission {
-    Admit,
+    /// A live key, and the tool it names.
+    Admit(super::ProxyCaller),
     /// No key, a key nothing matches, or a revoked one.
     InvalidKey,
     /// The lookup could not be performed at all.
@@ -292,10 +293,10 @@ pub(crate) enum Admission {
 /// `None` is "the request presented no bearer token", which is the invalid-key
 /// answer: an absent credential and a wrong one are the same thing to a caller
 /// that is not owed the difference.
-pub(crate) fn admit(lookup: Option<Result<bool, AppError>>) -> Admission {
+pub(crate) fn admit(lookup: Option<Result<Option<super::ProxyCaller>, AppError>>) -> Admission {
     match lookup {
-        Some(Ok(true)) => Admission::Admit,
-        Some(Ok(false)) | None => Admission::InvalidKey,
+        Some(Ok(Some(caller))) => Admission::Admit(caller),
+        Some(Ok(None)) | None => Admission::InvalidKey,
         Some(Err(e)) => Admission::Failed(e),
     }
 }
@@ -406,6 +407,7 @@ fn backend_of(id: &str) -> String {
 async fn completions_response(
     core: Arc<AppCore>,
     request: Request<Incoming>,
+    caller: super::ProxyCaller,
     shutdown: Shutdown,
 ) -> Response<ProxyBody> {
     // **Bounded in both dimensions, because they are different dimensions.**
@@ -448,10 +450,12 @@ async fn completions_response(
             );
         }
     };
-    let parsed = match ProxyChatRequest::from_json(&body) {
+    let mut parsed = match ProxyChatRequest::from_json(&body) {
         Ok(parsed) => parsed,
         Err(e) => return app_error_response(&e),
     };
+    // Who asked: what scopes the request's prefix-cache lineage.
+    parsed.caller = Some(caller);
 
     // **The last line before either kind of spending.** Everything above this
     // — reading a body a slow client is still uploading, parsing it, reading
@@ -590,8 +594,8 @@ pub(crate) fn app_error_response(error: &AppError) -> Response<ProxyBody> {
         | AppError::Credential { .. }
         | AppError::IssuerKeyRefused { .. }
         | AppError::ProvisioningTimeout { .. }
-        // Unreachable from the proxy (it never declares a cached prefix);
-        // placed with the funding failures it is one of.
+        // The undeclared resend of a refused declaration, which the wallet
+        // could not pay without converting — and never does.
         | AppError::UncachedRetryUnfunded => (
             StatusCode::PAYMENT_REQUIRED,
             "insufficient_quota",
@@ -895,8 +899,13 @@ mod tests {
 
     #[test]
     fn a_storage_failure_is_not_a_bad_key() {
-        assert!(matches!(admit(Some(Ok(true))), Admission::Admit));
-        assert!(matches!(admit(Some(Ok(false))), Admission::InvalidKey));
+        let caller = super::super::ProxyCaller {
+            key_id: "k".into(),
+            auto_prompt_cache: false,
+            epoch: 0,
+        };
+        assert!(matches!(admit(Some(Ok(Some(caller)))), Admission::Admit(_)));
+        assert!(matches!(admit(Some(Ok(None))), Admission::InvalidKey));
         assert!(
             matches!(admit(None), Admission::InvalidKey),
             "an absent credential and a wrong one are the same to a caller"

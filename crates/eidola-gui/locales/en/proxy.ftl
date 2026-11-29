@@ -57,6 +57,7 @@ proxy-exposure-note = "All downloaded" starts an engine on the first request tha
 # The keys downstream tools authenticate with.
 proxy-keys = API keys
 proxy-keys-note = A tool sends its key as a bearer token. Eidola keeps only a hash of it, so a key is shown once and cannot be shown again.
+proxy-keys-cache-note = A request that names a prompt_cache_key is cached under a key of Eidola's own, never the tool's, and that key changes on Eidola's schedule. "Cache automatically" caches a tool's other requests too, grouped by how each prompt begins. The server that answers can tell requests under one key belong together.
 proxy-keys-empty = No keys yet — nothing can reach the proxy until you make one.
 proxy-key-label-placeholder = What will use this key?
 proxy-key-create = Generate a key
@@ -70,6 +71,8 @@ proxy-key-unused = never used
 proxy-key-used = used
 proxy-key-revoke = Revoke
 proxy-key-revoke-name = Revoke the key named { $label }
+proxy-key-auto-cache = Cache automatically
+proxy-key-auto-cache-name = Cache requests from { $label } that name no cache key
 
 # The one moment the key exists in full.
 proxy-key-minted = Copy this now. Eidola stored only its hash and cannot show it again.

@@ -30,6 +30,7 @@ proxy-exposure-note = “全部已下载”会在第一个指定该模型的请�
 
 proxy-keys = API 密钥
 proxy-keys-note = 工具以 bearer 令牌发送密钥。Eidola 只保存它的哈希，因此密钥只显示一次，之后无法再次显示。
+proxy-keys-cache-note = 指明 prompt_cache_key 的请求会以 Eidola 自己的密钥缓存，绝不使用工具的，该密钥按 Eidola 的时间表更换。“自动缓存”也会缓存工具的其他请求，按每个提示词的开头分组。作答的服务器能看出同一密钥下的请求属于一组。
 proxy-keys-empty = 尚无密钥 —— 在你创建之前，任何东西都无法访问代理。
 proxy-key-label-placeholder = 什么将使用这个密钥？
 proxy-key-create = 生成密钥
@@ -40,6 +41,8 @@ proxy-key-unused = 从未使用
 proxy-key-used = 已使用
 proxy-key-revoke = 吊销
 proxy-key-revoke-name = 吊销名为 { $label } 的密钥
+proxy-key-auto-cache = 自动缓存
+proxy-key-auto-cache-name = 缓存 { $label } 未指明缓存密钥的请求
 
 proxy-key-minted = 现在就复制。Eidola 只保存了它的哈希，无法再次显示。
 proxy-key-copy = 复制

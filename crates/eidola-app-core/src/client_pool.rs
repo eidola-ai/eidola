@@ -19,9 +19,13 @@
 //!   opens a fresh one, which binds to the next key. No client outlives or
 //!   straddles two keys ([`crate::db::ClaimOutcome::Moved`] is the claim's half
 //!   of that).
+//! - **A proxied request under a prefix-cache key is held to the same rule**:
+//!   its lineage is a proxy lineage ([`crate::proxy_cache::ProxyLineage`]),
+//!   whose key the proxy holds in memory, and its client is bound, pooled and
+//!   retired exactly as a turn's is.
 //! - **Everything else gets a fresh client per operation**: a turn on a model
 //!   with no prefix cache, the chores, stranded-spend recovery, credential
-//!   issuance, the local inference proxy and every account call build their
+//!   issuance, an unkeyed proxied request and every account call build their
 //!   own and never see this pool. A turn's public requests (its catalog fetch,
 //!   its refund recovery) go out on that turn's client.
 //! - **A client never outlives the configuration it was built with**: each
@@ -77,12 +81,20 @@ const SEND_SLACK_MS: i64 = 10_000;
 /// event announces it.
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// One participant answering in one space: the scope a prefix-cache key, and
-/// so a pooled client, belongs to.
+/// The scope a prefix-cache key, and so a pooled client, belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Lineage {
-    pub space_id: String,
-    pub participant_id: String,
+pub(crate) enum Lineage {
+    /// One participant answering in one space, whose key is stored in the
+    /// local database ([`crate::db::claim_prefix_cache_key`]).
+    Space {
+        space_id: String,
+        participant_id: String,
+    },
+    /// A downstream tool's requests through the local inference proxy, whose
+    /// key the proxy holds in memory ([`crate::proxy_cache`]). Only the
+    /// desktop's proxy makes one.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    Proxy(crate::proxy_cache::ProxyLineage),
 }
 
 /// The key a pooled client's requests carry, fixed when its first keyed
@@ -269,54 +281,18 @@ impl TurnClient {
     }
 }
 
-/// Whether `client` may carry the next request of a turn of `lineage` keyed
-/// under `scope` and `key_model` (`scope` is `None` for a turn that sends no
-/// key).
-///
-/// An unbound client is the turn's own and always may. A bound one may only
-/// for its own lineage, model and scope, and only while its key is still the
-/// lineage's stored key and the rotation rule would keep it its send margin
-/// ([`SEND_SLACK_MS`]) from now. A retired one never may. A read that fails is
-/// a no: every doubt resolves to a fresh client.
-pub(crate) async fn may_carry(
-    client: &TurnClient,
-    conn: &turso::Connection,
-    lineage: &Lineage,
-    scope: Option<&CacheScope>,
-    key_model: &str,
-    now: i64,
-) -> bool {
-    let binding = match &*client.state() {
-        State::Unbound => return true,
-        State::Retired(_) => return false,
-        State::Bound(binding) => binding.clone(),
-    };
-    binding.lineage == *lineage
-        && scope == Some(&binding.scope)
-        && binding.key_model == key_model
-        && key_holds(conn, &binding, now, client.send_margin_ms).await
-}
-
-/// Whether a binding's key is still its lineage's stored key and would be
-/// kept for a request `margin_ms` from `now`.
-async fn key_holds(conn: &turso::Connection, binding: &Binding, now: i64, margin_ms: i64) -> bool {
-    let Ok(Some((age, identity, _))) = db::prefix_cache_resume(
-        conn,
-        &binding.lineage.space_id,
-        &binding.lineage.participant_id,
-    )
-    .await
-    else {
-        return false;
-    };
-    identity == binding.key
-        && decide(
-            Some(&age),
-            &binding.key_model,
-            &binding.scope.trust_domain,
-            &binding.scope.policy,
-            now.saturating_add(margin_ms),
-        ) == Claim::Reuse
+#[cfg(feature = "test-support")]
+impl Lineage {
+    /// The two names the test seams give a lineage.
+    fn seam_names(&self) -> (String, String) {
+        match self {
+            Lineage::Space {
+                space_id,
+                participant_id,
+            } => (space_id.clone(), participant_id.clone()),
+            Lineage::Proxy(lineage) => ("proxy".to_string(), lineage.proxy_key_id.clone()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -335,6 +311,8 @@ pub(crate) struct ClientPool {
     /// connection is the turn's, and a read on it while the turn holds a
     /// write transaction there is refused.
     core: Weak<crate::Inner>,
+    /// The proxy's keys, which a proxy lineage's binding is held to.
+    proxy_keys: Arc<crate::proxy_cache::ProxyCacheStore>,
     /// Every request a turn sent, as `(lineage, client serial)`: the seam a
     /// test observes sharing through.
     #[cfg(feature = "test-support")]
@@ -346,12 +324,14 @@ impl ClientPool {
         bus: BroadcastSource,
         clock: CacheClock,
         core: Weak<crate::Inner>,
+        proxy_keys: Arc<crate::proxy_cache::ProxyCacheStore>,
     ) -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(Entries::default()),
             bus,
             clock,
             core,
+            proxy_keys,
             #[cfg(feature = "test-support")]
             sends: Mutex::new(Vec::new()),
         })
@@ -359,6 +339,78 @@ impl ClientPool {
 
     fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
         self.entries.lock().expect("client pool lock poisoned")
+    }
+
+    /// Whether `client` may carry the next request of `lineage` keyed under
+    /// `scope` and `key_model` (`scope` is `None` for a request that sends no
+    /// key).
+    ///
+    /// An unbound client is the request's own and always may. A bound one
+    /// may only for its own lineage, model and scope, and only while its key
+    /// is still the lineage's current key and the rotation rule would keep it
+    /// its send margin ([`SEND_SLACK_MS`]) from now. A retired one never may.
+    /// A read that fails is a no: every doubt resolves to a fresh client.
+    pub(crate) async fn may_carry(
+        &self,
+        client: &TurnClient,
+        conn: &turso::Connection,
+        lineage: &Lineage,
+        scope: Option<&CacheScope>,
+        key_model: &str,
+        now: i64,
+    ) -> bool {
+        let binding = match &*client.state() {
+            State::Unbound => return true,
+            State::Retired(_) => return false,
+            State::Bound(binding) => binding.clone(),
+        };
+        binding.lineage == *lineage
+            && scope == Some(&binding.scope)
+            && binding.key_model == key_model
+            && self
+                .key_holds(Some(conn), &binding, now, client.send_margin_ms)
+                .await
+    }
+
+    /// Whether a binding's key is still its lineage's current key and would
+    /// be kept for a request `margin_ms` from `now`: the stored row for a
+    /// space's lineage (a read that fails, or no `conn`, is a no), the
+    /// proxy's store for a proxy lineage.
+    async fn key_holds(
+        &self,
+        conn: Option<&turso::Connection>,
+        binding: &Binding,
+        now: i64,
+        margin_ms: i64,
+    ) -> bool {
+        let at = now.saturating_add(margin_ms);
+        match &binding.lineage {
+            Lineage::Proxy(lineage) => {
+                self.proxy_keys
+                    .holds(lineage, binding.key, &binding.key_model, &binding.scope, at)
+            }
+            Lineage::Space {
+                space_id,
+                participant_id,
+            } => {
+                let Some(conn) = conn else {
+                    return false;
+                };
+                let Ok(Some((age, identity, _))) =
+                    db::prefix_cache_resume(conn, space_id, participant_id).await
+                else {
+                    return false;
+                };
+                identity == binding.key
+                    && decide(
+                        Some(&age),
+                        &binding.key_model,
+                        &binding.scope.trust_domain,
+                        &binding.scope.policy,
+                        at,
+                    ) == Claim::Reuse
+            }
+        }
     }
 
     /// The lineage's pooled client, if it has one built under the
@@ -375,7 +427,14 @@ impl ClientPool {
         let holds = match pooled.binding() {
             Some(binding) => {
                 pooled.built_under.as_deref() == Some(client_identity)
-                    && key_holds(conn, &binding, self.clock.now_ms(), pooled.send_margin_ms).await
+                    && self
+                        .key_holds(
+                            Some(conn),
+                            &binding,
+                            self.clock.now_ms(),
+                            pooled.send_margin_ms,
+                        )
+                        .await
             }
             None => false,
         };
@@ -434,12 +493,19 @@ impl ClientPool {
     /// endpoint, trust bundle, or anything else a client is built from), and
     /// no client may carry a request under a configuration other than the one
     /// it was built with.
+    ///
+    /// **The proxy's keys go with them.** A proxy lineage's key lives only in
+    /// memory, beside the client that carries it, and was minted under the
+    /// configuration being replaced; its next request mints under the one as
+    /// written, as an app lineage's would under another trust domain.
     pub(crate) fn retire_all(&self) {
         let mut entries = self.entries();
         for client in entries.by_lineage.values() {
             client.retire();
         }
         entries.by_lineage.clear();
+        drop(entries);
+        self.proxy_keys.forget(|_| true);
     }
 
     /// Note that a turn of `lineage` sent a request on `client`.
@@ -451,25 +517,33 @@ impl ClientPool {
             .push((lineage.clone(), client.serial));
     }
 
-    /// Every request a turn sent, as `(space, participant, client serial)`.
+    /// Every request a turn sent, as `(space, participant, client serial)`;
+    /// a proxied request as `("proxy", proxy key id, client serial)`.
     #[cfg(feature = "test-support")]
     pub(crate) fn sends(&self) -> Vec<(String, String, u64)> {
         self.sends
             .lock()
             .expect("send log lock poisoned")
             .iter()
-            .map(|(l, serial)| (l.space_id.clone(), l.participant_id.clone(), *serial))
+            .map(|(l, serial)| {
+                let (a, b) = l.seam_names();
+                (a, b, *serial)
+            })
             .collect()
     }
 
-    /// The lineages that hold a pooled client now.
+    /// The lineages that hold a pooled client now, named as [`Self::sends`]
+    /// names them.
     #[cfg(feature = "test-support")]
     pub(crate) fn pooled(&self) -> Vec<(String, String, u64)> {
         let mut out: Vec<_> = self
             .entries()
             .by_lineage
             .iter()
-            .map(|(l, c)| (l.space_id.clone(), l.participant_id.clone(), c.serial))
+            .map(|(l, c)| {
+                let (a, b) = l.seam_names();
+                (a, b, c.serial)
+            })
             .collect();
         out.sort();
         out
@@ -510,9 +584,21 @@ async fn sweep(
             // and at each send still hold every request to its key.
             let holds = match (&conn, client.binding()) {
                 (Ok(conn), Some(binding)) => {
-                    key_holds(conn, &binding, pool.clock.now_ms(), client.send_margin_ms).await
+                    pool.key_holds(
+                        Some(conn),
+                        &binding,
+                        pool.clock.now_ms(),
+                        client.send_margin_ms,
+                    )
+                    .await
                 }
-                (Err(_), Some(_)) => true,
+                (Err(_), Some(binding)) => match binding.lineage {
+                    Lineage::Proxy(_) => {
+                        pool.key_holds(None, &binding, pool.clock.now_ms(), client.send_margin_ms)
+                            .await
+                    }
+                    Lineage::Space { .. } => true,
+                },
                 (_, None) => false,
             };
             if !holds {
@@ -533,7 +619,7 @@ mod tests {
     use crate::prefix_cache::PromptCachePolicy;
 
     fn lineage() -> Lineage {
-        Lineage {
+        Lineage::Space {
             space_id: "s".into(),
             participant_id: "p".into(),
         }
@@ -567,7 +653,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let pool = ClientPool::new(BroadcastSource::new(), CacheClock::default(), Weak::new());
+        let pool = ClientPool::new(
+            BroadcastSource::new(),
+            CacheClock::default(),
+            Weak::new(),
+            Arc::default(),
+        );
         let pooled = || {
             let client = TurnClient::attested(
                 1,

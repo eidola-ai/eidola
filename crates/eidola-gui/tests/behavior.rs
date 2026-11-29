@@ -25754,6 +25754,7 @@ fn a_proxy_verb_that_unmounts_itself_hands_the_keyboard_back(cx: &mut TestAppCon
                 created_at: 0,
                 last_used_at: None,
                 revoked_at: None,
+                auto_prompt_cache: false,
             },
             key: "eid-Qq11Ww-the-whole-secret".into(),
         });
