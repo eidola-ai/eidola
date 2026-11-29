@@ -116,7 +116,13 @@ pub(crate) fn searchable_projection(
             state.selection = selection;
             gpui_markdown_editor::render::render(&state, &tree)
         }
-        None => gpui_markdown_editor::render::render_readonly(&state, &tree),
+        // A read post leaves its front matter out (`hide_frontmatter`), so
+        // its projection does too: nothing the reader cannot see matches.
+        None => {
+            let mut spec = gpui_markdown_editor::render::render_readonly(&state, &tree);
+            gpui_markdown_editor::render::hide_frontmatter(&mut spec, &state.markdown);
+            spec
+        }
     };
 
     let mut builder = ProjectionBuilder::new(content);

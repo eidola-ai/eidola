@@ -339,6 +339,9 @@ pub struct MarkdownEditorState {
     /// and select-all handlers are still registered, so the text can be selected
     /// and copied. Synced from the element's `.disabled(..)` prop each frame.
     pub(crate) disabled: bool,
+    /// Drop the front matter block while read-only. Synced from the
+    /// element's `.hide_frontmatter(..)` prop each frame.
+    pub(crate) hide_frontmatter: bool,
     /// The span this surface paints, when it is showing a **fragment** of its
     /// document ([`MarkdownEditor::fragment`]) rather than the whole of it.
     /// Every selection is clamped into it, which is what makes the painted
@@ -524,6 +527,7 @@ impl MarkdownEditorState {
             state,
             focus_handle,
             disabled: false,
+            hide_frontmatter: false,
             fragment: None,
             on_embed_click: None,
             highlights: crate::highlight::HighlightLayers::default(),
@@ -1015,7 +1019,11 @@ impl MarkdownEditorState {
         // pixel-identical to a clean rendered reply (used by the space view to
         // render every transcript post through the same editor as the composer).
         if self.disabled {
-            render_readonly(&self.state, &tree)
+            let mut spec = render_readonly(&self.state, &tree);
+            if self.hide_frontmatter {
+                crate::render::hide_frontmatter(&mut spec, &self.state.markdown);
+            }
+            spec
         } else {
             render(&self.state, &tree)
         }
@@ -2585,6 +2593,7 @@ pub struct MarkdownEditor {
     state: Entity<MarkdownEditorState>,
     style: Option<MarkdownStyle>,
     disabled: bool,
+    hide_frontmatter: bool,
     min_height: Option<Pixels>,
     fragment: Option<Range<usize>>,
     on_embed_click: Option<EmbedClickHandler>,
@@ -2600,6 +2609,7 @@ impl MarkdownEditor {
             state: state.clone(),
             style: None,
             disabled: false,
+            hide_frontmatter: false,
             min_height: None,
             fragment: None,
             on_embed_click: None,
@@ -2700,6 +2710,16 @@ impl MarkdownEditor {
         self
     }
 
+    /// Leave a document's front matter (a `---` or `+++` block at its very
+    /// start) out while the editor is read-only, as the website leaves a
+    /// page's out. An editable editor always shows it: hidden text would
+    /// be text the caret could stand in unseen. Off by default, so a host
+    /// that shows metadata (a file editor) need do nothing.
+    pub fn hide_frontmatter(mut self, hide: bool) -> Self {
+        self.hide_frontmatter = hide;
+        self
+    }
+
     /// Make links follow a plain click, reporting where each goes (see
     /// [`crate::link`]): a URL, which the host opens or not, or an offset in
     /// this document — a heading a `#fragment` names, a footnote's note —
@@ -2742,6 +2762,7 @@ impl RenderOnce for MarkdownEditor {
         let context_menu_cb = self.on_context_menu.clone();
         self.state.update(cx, |st, cx| {
             st.sync_disabled(self.disabled, cx);
+            st.hide_frontmatter = self.hide_frontmatter;
             st.sync_fragment(self.fragment.clone(), cx);
             st.on_embed_click = embed_cb;
             st.on_highlight_click = highlight_cb;

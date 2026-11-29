@@ -160,6 +160,27 @@ fn render_with_cursor(state: &EditorState, tree: &[SyntaxNode], cursor: CursorRa
     RenderSpec { blocks }
 }
 
+/// Drop a document's front matter (the `---`/`+++` block at byte 0 the
+/// parser projects to a code block) from a finished render, as the website
+/// drops a page's: for a host showing the document read-only, where the
+/// metadata is not the reader's to see (`MarkdownEditor::hide_frontmatter`).
+/// The block is removed whole, after the render's own passes, so the blank
+/// line after it reads as nothing rather than as a row.
+pub fn hide_frontmatter(spec: &mut RenderSpec, source: &str) {
+    if !(source.starts_with("---") || source.starts_with("+++")) {
+        return;
+    }
+    let tree = crate::parser::parse(source);
+    let Some(end) = tree
+        .first()
+        .filter(|n| n.range.start == 0 && matches!(n.kind, NodeKind::CodeBlock { .. }))
+        .map(|n| n.range.end)
+    else {
+        return;
+    };
+    spec.blocks.retain(|b| b.source_range.start >= end);
+}
+
 /// Mark the CJK sub-ranges of every emphasized run for 着重号 dots.
 ///
 /// Markdown emphasis asks for italic, and no CJK face has one (see
@@ -5188,6 +5209,34 @@ mod tests {
                 .iter()
                 .any(|r| r.source_range.start == note && r.style.dimmed)
         );
+    }
+
+    #[test]
+    fn hidden_front_matter_leaves_nothing_behind() {
+        let src = "---\ntitle: x\n---\n\n# Heading\n\nbody";
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let tree = crate::parser::parse(src);
+        let mut spec = render_readonly(&state, &tree);
+        assert!(matches!(spec.blocks[0].kind, BlockKind::CodeBlock { .. }));
+        hide_frontmatter(&mut spec, src);
+        assert!(
+            matches!(spec.blocks[0].kind, BlockKind::Heading { .. }),
+            "{:?}",
+            spec.blocks
+        );
+        // A fenced block at the start is not front matter.
+        let src = "```yaml\na: b\n```\n\nbody";
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let tree = crate::parser::parse(src);
+        let mut spec = render_readonly(&state, &tree);
+        hide_frontmatter(&mut spec, src);
+        assert!(matches!(spec.blocks[0].kind, BlockKind::CodeBlock { .. }));
     }
 
     #[test]

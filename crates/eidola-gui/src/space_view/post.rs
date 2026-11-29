@@ -376,9 +376,13 @@ impl SpaceView {
             // A settled post's links follow a click; while it is being
             // edited they are text to edit, as in the composer.
             let link_node = node.id.clone();
+            // Front matter is the author's metadata, shown while the post is
+            // edited and left out of the read post, as the website leaves
+            // a page's out.
             let body = MarkdownEditor::new(editor)
                 .style(prose_style(cx))
-                .disabled(!editing);
+                .disabled(!editing)
+                .hide_frontmatter(true);
             let body = if editing {
                 body
             } else {
@@ -1253,6 +1257,7 @@ impl SpaceView {
                 MarkdownEditor::new(editor)
                     .style(prose_style(cx))
                     .disabled(true)
+                    .hide_frontmatter(true)
                     // A streaming reply's links open as a settled post's do;
                     // with no post behind it yet there is nothing to scroll
                     // within, so an in-post target waits for the post.
