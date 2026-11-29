@@ -37,6 +37,14 @@
 //!   user's). Plus the **add a backend** inline form (OpenAI-compatible
 //!   server, or System llama.cpp with an optional engine path + auto-start).
 //!
+//! The Eidola service and each OpenAI-compatible server also carry a
+//! **Network** row: follow the default transport (naming what it is now), or
+//! Direct, Tor or SOCKS proxies of its own, with what the row's requests go
+//! over now and any refusal beneath it. Local engines carry none — they are
+//! always reached directly. Its words are `network.ftl`'s, pinned to English
+//! with the rest of this page (`network_copy::Voice::english`), so the page's
+//! extraction swaps one value.
+//!
 //! State lives in `BackendsStore` (refreshed by `Change::Backends`) and
 //! `LocalModelsStore` (refreshed by `Change::LocalModels`); this view is a
 //! lens. Operations route through store methods, which write through
@@ -47,8 +55,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use eidola_app_core::{
-    BackendInfo, BackendKind, EidolaTrust, LOCAL_MODEL_CATALOG, LocalModelInfo, LocalModelStatus,
-    MeasurementInfo, NewBackend,
+    BackendInfo, BackendKind, BackendTransport, EidolaTrust, LOCAL_MODEL_CATALOG, LocalModelInfo,
+    LocalModelStatus, MeasurementInfo, NewBackend, TransportSetting,
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
@@ -70,8 +78,9 @@ use gpui_component::{
 use crate::actions::OpenRecord;
 use crate::focus::TabRegion as _;
 use crate::i18n::msg;
+use crate::network_copy::{self, Voice};
 use crate::probe::Probe as _;
-use crate::stores::{BackendsStore, ConfigStore, LocalModelsStore, Stores};
+use crate::stores::{BackendsStore, ConfigStore, LocalModelsStore, NetworkStore, Stores};
 
 /// Which hardware CA a trust-editor row targets. The two are the same
 /// component parameterized; the core has a separate setter/clearer per kind.
@@ -153,6 +162,9 @@ pub struct BackendsSettingsView {
     /// the store keeps a cached copy refreshed on `Change::Backends`) and
     /// write via its async setters.
     config: Entity<ConfigStore>,
+    /// The profile's default transport — what a row set to follow it resolves
+    /// to, read here so a default just chosen moves every follower at once.
+    network: Entity<NetworkStore>,
     /// Which internal tab is showing (view-local; not persisted).
     tab: BackendsTab,
     /// The paste-a-URL input (the local section's download row).
@@ -205,6 +217,7 @@ impl BackendsSettingsView {
         let backends = stores.backends.clone();
         let local_models = stores.local_models.clone();
         let config = stores.config.clone();
+        let network = stores.network.clone();
         let url_state = cx.new(|cx| {
             InputState::new(window, cx).placeholder("https://huggingface.co/…/model.gguf")
         });
@@ -232,6 +245,7 @@ impl BackendsSettingsView {
             // The base-URL + trust rows read the config store's cached
             // `EidolaTrust`; re-render when it refreshes (bus `Change::Backends`).
             cx.observe(&config, |_, _, cx| cx.notify()),
+            cx.observe(&network, |_, _, cx| cx.notify()),
             // Enter in the URL field submits, mirroring the button.
             cx.subscribe_in(
                 &url_state,
@@ -258,6 +272,7 @@ impl BackendsSettingsView {
             backends,
             local_models,
             config,
+            network,
             tab: BackendsTab::Eidola,
             url_state,
             base_url_state,
@@ -662,6 +677,203 @@ impl BackendsSettingsView {
     /// Remove an external backend.
     pub fn remove_backend(&mut self, id: String, cx: &mut Context<Self>) {
         self.backends.update(cx, |s, cx| s.remove(id, cx));
+    }
+
+    /// What a row set to follow the default resolves to right now.
+    fn default_now(&self, cx: &App) -> Option<BackendTransport> {
+        self.network.read(cx).default_transport().value().cloned()
+    }
+
+    /// Choose what one backend's requests are carried over. Choosing Tor
+    /// also asks for it to be warmed: harmless if the write has not landed yet
+    /// (nothing resolves to Tor, so the warm-up starts nothing), and the
+    /// status read that follows the write warms it if this did not.
+    pub fn set_transport(&mut self, id: String, setting: TransportSetting, cx: &mut Context<Self>) {
+        let follows = self.default_now(cx).unwrap_or(BackendTransport::Direct);
+        let tor = setting.resolve(&follows) == BackendTransport::Tor;
+        self.backends
+            .update(cx, |s, cx| s.set_transport(id, setting, follows, cx));
+        if tor {
+            self.network.update(cx, |s, cx| s.warm_tor(cx));
+        }
+        cx.notify();
+    }
+
+    /// Acknowledge a row's transport refusal. Its × is a tab stop inside the
+    /// band it takes away, so the band is asked whether it held the keyboard.
+    pub fn dismiss_transport_error(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let held = self
+            .row_focus(&transport_band(id), cx)
+            .contains_focused(window, cx);
+        self.backends
+            .update(cx, |s, cx| s.clear_transport_error(id, cx));
+        self.hand_back_focus(held, window, cx);
+        cx.notify();
+    }
+
+    /// A backend's Network row: the four choices, what it resolves to now, and
+    /// any refusal beneath it.
+    fn transport_row(&self, backend: &BackendInfo, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let voice = Voice::english();
+        let tag = voice.tag(cx);
+        let default = self.default_now(cx);
+        let resolves = crate::network_settings::resolution(backend, default.as_ref());
+        let name = backend.display_name.clone();
+        let default_name = default
+            .as_ref()
+            .map(|d| network_copy::name(d, voice, cx))
+            .unwrap_or_else(|| network_copy::name(&resolves, voice, cx));
+        let mut chips = h_flex().flex_wrap().gap_1();
+        let choices = [
+            (TransportSetting::Default, "default"),
+            (TransportSetting::DIRECT, "direct"),
+            (TransportSetting::TOR, "tor"),
+            (TransportSetting::SOCKS5H, "socks5h"),
+        ];
+        for (setting, token) in choices {
+            let (label, aria) = match &setting {
+                TransportSetting::Fixed(t) => (
+                    network_copy::name(t, voice, cx),
+                    crate::i18n::msg_in::network_backend_choice_name(
+                        tag,
+                        name.clone(),
+                        network_copy::route(t, voice, cx).to_string(),
+                    ),
+                ),
+                _ => (
+                    crate::i18n::msg_in::network_backend_follow(tag, default_name.to_string()),
+                    crate::i18n::msg_in::network_backend_follow_name(
+                        tag,
+                        default_name.to_string(),
+                        name.clone(),
+                    ),
+                ),
+            };
+            let active = backend.transport == setting;
+            let id = backend.id.clone();
+            let chosen = setting.clone();
+            let chip = div()
+                .id(SharedString::from(format!(
+                    "backend-transport-{}-{token}",
+                    backend.id
+                )))
+                .probe(
+                    format!("settings/backends/{}/transport/{token}", backend.id),
+                    gpui::Role::Button,
+                    aria,
+                )
+                .aria_selected(active)
+                .cursor_pointer()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .map(|el| {
+                    if active {
+                        el.bg(theme.sidebar_accent)
+                            .text_color(theme.sidebar_accent_foreground)
+                    } else {
+                        el.text_color(theme.muted_foreground)
+                            .hover(|s| s.text_color(theme.foreground))
+                    }
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_transport(id.clone(), chosen.clone(), cx)
+                }));
+            chips = chips.child(chip);
+        }
+        let line = crate::i18n::msg_in::network_backend_resolves(
+            tag,
+            name.clone(),
+            network_copy::route(&resolves, voice, cx).to_string(),
+        );
+        let mut col = v_flex().w_full().gap_1().child(
+            // The trust rows' shape (`trust_row`): the label column, then the
+            // choices and what they resolve to.
+            h_flex()
+                .w_full()
+                .gap_4()
+                .py_1()
+                .items_start()
+                .child(
+                    div()
+                        .w(px(144.))
+                        .flex_none()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(crate::i18n::msg_in::network_backend_row(tag)),
+                )
+                .child(
+                    v_flex().flex_1().min_w_0().gap_1().child(chips).child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "backend-transport-{}-resolves",
+                                backend.id
+                            )))
+                            .probe_value(
+                                format!("settings/backends/{}/transport/resolves", backend.id),
+                                gpui::Role::Label,
+                                line.clone(),
+                                line.clone(),
+                            )
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(line),
+                    ),
+                ),
+        );
+        if let Some(error) = self.backends.read(cx).transport_error(&backend.id) {
+            let message = network_copy::error_or_display(error, voice, cx);
+            let band = format!("settings/backends/{}/transport/error", backend.id);
+            let dismiss = format!("{band}/dismiss");
+            let subject = crate::i18n::msg_in::network_backend_row(tag);
+            let id = backend.id.clone();
+            col = col.child(
+                h_flex()
+                    .id(SharedString::from(band.clone()))
+                    .track_focus(&self.row_focus(&transport_band(&backend.id), cx))
+                    .probe(
+                        band,
+                        gpui::Role::Alert,
+                        crate::i18n::msg_in::network_error_about(
+                            tag,
+                            format!("{name} · {subject}"),
+                            message.to_string(),
+                        ),
+                    )
+                    .w_full()
+                    .gap_2()
+                    .items_start()
+                    .child(div().flex_1().min_w_0().child(error_banner(&message, cx)))
+                    .child(
+                        div()
+                            .id(SharedString::from(dismiss.clone()))
+                            .probe(
+                                dismiss,
+                                gpui::Role::Button,
+                                crate::i18n::msg_in::network_error_dismiss_name(
+                                    tag,
+                                    format!("{name} · {subject}"),
+                                ),
+                            )
+                            .cursor_pointer()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.text_color(theme.foreground))
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.dismiss_transport_error(&id, window, cx)
+                            })),
+                    ),
+            );
+        }
+        col.into_any_element()
     }
 
     /// Open the inline add form for `kind` (idempotent; switching kinds
@@ -1362,6 +1574,7 @@ impl BackendsSettingsView {
 
         match backend.kind {
             BackendKind::OpenAi => {
+                out.push(self.transport_row(backend, cx));
                 if let Some(pinned) = &backend.model_overrides {
                     out.push(
                         div()
@@ -1740,6 +1953,7 @@ impl BackendsSettingsView {
             .into_any_element(),
         );
         if backend.enabled {
+            out.push(self.transport_row(backend, cx));
             out.extend(self.eidola_trust_surface(cx));
         } else {
             out.push(
@@ -2443,6 +2657,11 @@ impl BackendsSettingsView {
 }
 
 // --- Local helpers (the settings voice — mirrors general.rs) --------------
+
+/// The focus key a row's transport refusal band tracks.
+fn transport_band(id: &str) -> String {
+    format!("transport-error:{id}")
+}
 
 /// Middle-truncated hex for compact display (`ab12cd…90abcd`). Full values
 /// never render inline in Settings — they travel via the Copy verbs and a11y

@@ -11236,3 +11236,912 @@ fn a_declined_install_offers_the_terminal_command_in_the_readers_language(cx: &m
 
     probe::set_probes_enabled(false);
 }
+
+// ---------------------------------------------------------------------------
+// Settings ▸ Network, and each backend's own transport in Settings ▸ Backends
+// ---------------------------------------------------------------------------
+
+/// The registry the Network scenes share: the Eidola service following the
+/// default, one OpenAI-compatible server with a setting of its own, and the
+/// on-device engine (which offers no choice).
+fn network_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
+    use eidola_app_core::{BackendInfo, BackendKind, BackendTransport, TransportSetting};
+    let row = |id: &str, kind, name: &str, url: Option<&str>, transport| BackendInfo {
+        id: id.into(),
+        kind,
+        display_name: name.into(),
+        enabled: true,
+        base_url: url.map(Into::into),
+        has_api_key: false,
+        models_dir: None,
+        model_overrides: None,
+        engine_path: None,
+        auto_start: true,
+        transport,
+        resolved_transport: BackendTransport::Direct,
+        created_at: 0,
+    };
+    vec![
+        row(
+            "eidola",
+            BackendKind::Eidola,
+            "Eidola",
+            None,
+            TransportSetting::Default,
+        ),
+        row(
+            "local",
+            BackendKind::Local,
+            "Local",
+            None,
+            TransportSetting::DIRECT,
+        ),
+        row(
+            "my-server",
+            BackendKind::OpenAi,
+            "My server",
+            Some("https://llm.example.com/v1"),
+            TransportSetting::DIRECT,
+        ),
+    ]
+}
+
+fn socks_row(host: &str, username: Option<&str>, mullvad: bool) -> eidola_app_core::SocksProxyInfo {
+    eidola_app_core::SocksProxyInfo {
+        endpoint: eidola_app_core::SocksEndpoint {
+            host: host.into(),
+            port: 1080,
+        },
+        username: username.map(Into::into),
+        provider: mullvad.then_some(eidola_app_core::SocksProvider::Mullvad),
+    }
+}
+
+fn network_stores(
+    cx: &mut TestAppContext,
+    default: eidola_app_core::BackendTransport,
+    proxies: Vec<eidola_app_core::SocksProxyInfo>,
+    tor: eidola_app_core::TorState,
+) -> Stores {
+    stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = network_backends_fixture();
+        s.transport_default = Some(default);
+        s.socks_pool = Some(eidola_app_core::SocksPoolInfo {
+            proxies,
+            preset: None,
+            refreshed_at: None,
+        });
+        s.tor_state = Some(tor);
+    })
+}
+
+/// Press a probed control with the pointer, at its centre.
+fn click_probe(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str) {
+    use gpui::{Modifiers, VisualTestContext};
+    let entries = fresh_entries(cx, window);
+    let (_, control) = entries
+        .iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("{name} painted"));
+    let centre = control.bounds.center();
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_click(centre, Modifiers::default());
+    vcx.run_until_parked();
+}
+
+/// **The pane offers the three defaults, says what uses the default, shows
+/// Tor only where something resolves to it, and keeps the pool's controls in
+/// reach whatever is chosen.** Each choice's accessible name carries the
+/// group it belongs to, because the group's label is a node-less line; a
+/// press moves the choice (a stub store keeps the edit, as the real one does
+/// until the write answers).
+#[gpui::test]
+fn the_network_pane_offers_each_transport_and_says_what_follows_it(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendTransport, TorState};
+    use eidola_gui::network_settings::NetworkSettingsView;
+
+    let _guard = probes_on();
+    let stores = network_stores(cx, BackendTransport::Direct, Vec::new(), TorState::Off);
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/network/pane",
+        gpui::Role::Region,
+        "Network",
+    );
+    for (token, name) in [
+        ("direct", "Default transport: Direct"),
+        ("tor", "Default transport: Tor"),
+        ("socks5h", "Default transport: SOCKS proxies"),
+    ] {
+        assert_probe(
+            &entries,
+            &format!("settings/network/default/{token}"),
+            gpui::Role::Button,
+            name,
+        );
+    }
+    assert_probe_value(
+        &entries,
+        "settings/network/follows/0",
+        gpui::Role::Label,
+        "Eidola follows the default, so its requests go directly.",
+        "Eidola follows the default, so its requests go directly.",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/network/follows/1",
+        gpui::Role::Label,
+        "My server has its own setting: its requests go directly.",
+        "My server has its own setting: its requests go directly.",
+    );
+    let names: Vec<&String> = entries.iter().map(|(n, _)| n).collect();
+    assert!(
+        !names.iter().any(|n| n.starts_with("settings/network/tor/")),
+        "nothing resolves to Tor, so there is no Tor section: {names:?}"
+    );
+    for name in [
+        "settings/network/socks/add/address",
+        "settings/network/socks/add/username",
+        "settings/network/socks/add/password",
+        "settings/network/socks/add",
+        "settings/network/mullvad",
+        "settings/network/mullvad/countries",
+    ] {
+        assert!(
+            names.iter().any(|n| *n == name),
+            "{name} offered: {names:?}"
+        );
+    }
+    assert!(
+        !names
+            .iter()
+            .any(|n| *n == "settings/network/socks/empty-warning"),
+        "an empty pool nothing uses is not a warning"
+    );
+
+    // Choosing Tor moves the default, every follower with it, and brings in
+    // Tor's status.
+    click_probe(cx, window, "settings/network/default/tor");
+    assert_eq!(
+        cx.update(|cx| stores.network.read(cx).default_transport().value().cloned()),
+        Some(BackendTransport::Tor)
+    );
+    cx.update(|cx| {
+        stores.network.update(cx, |s, cx| {
+            s.land_tor_read_for_test(Ok(TorState::Bootstrapping { percent: 40 }), cx)
+        })
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/network/follows/0",
+        gpui::Role::Label,
+        "Eidola follows the default, so its requests go over Tor.",
+        "Eidola follows the default, so its requests go over Tor.",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/network/follows/1",
+        gpui::Role::Label,
+        "My server has its own setting: its requests go directly.",
+        "My server has its own setting: its requests go directly.",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/network/tor/status",
+        gpui::Role::Label,
+        "Tor is starting (40%).",
+        "Tor is starting (40%).",
+    );
+}
+
+/// **Tor's status reads live, each state in its own words** — and the verb
+/// that starts it is offered only where pressing it can start something.
+#[gpui::test]
+fn the_network_pane_reads_tors_status_as_it_moves(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendTransport, TorBlockReason, TorState};
+    use eidola_gui::network_settings::NetworkSettingsView;
+
+    let _guard = probes_on();
+    let stores = network_stores(cx, BackendTransport::Tor, Vec::new(), TorState::NotStarted);
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx))
+    });
+    for (state, line, verb) in [
+        (
+            TorState::NotStarted,
+            "Tor isn't running yet. It starts with the first request that needs it.",
+            Some("Start Tor now"),
+        ),
+        (
+            TorState::Bootstrapping { percent: 70 },
+            "Tor is starting (70%).",
+            None,
+        ),
+        (
+            TorState::Blocked {
+                reason: TorBlockReason::ClockSkewed,
+                percent: 10,
+                message: "clock skew".into(),
+            },
+            "Tor isn't making progress (10%): this computer's clock seems to be wrong, and Tor needs it to be right. It keeps trying.",
+            None,
+        ),
+        (TorState::Ready, "Tor is connected.", None),
+        (
+            TorState::Failed {
+                message: "no".into(),
+            },
+            "Tor couldn't start. The next request that needs it tries again.",
+            Some("Try starting Tor again"),
+        ),
+        (
+            TorState::UpdateRequired,
+            "The Tor network no longer supports this version of Eidola. Update Eidola to use Tor.",
+            None,
+        ),
+    ] {
+        cx.update(|cx| {
+            stores
+                .network
+                .update(cx, |s, cx| s.land_tor_read_for_test(Ok(state.clone()), cx))
+        });
+        let entries = fresh_entries(cx, window);
+        assert_probe_value(
+            &entries,
+            "settings/network/tor/status",
+            gpui::Role::Label,
+            line,
+            line,
+        );
+        let start = entries
+            .iter()
+            .find(|(n, _)| n == "settings/network/tor/start");
+        match verb {
+            Some(name) => assert_eq!(
+                start.map(|(_, e)| e.label.to_string()).as_deref(),
+                Some(name),
+                "{state:?}"
+            ),
+            None => assert!(start.is_none(), "{state:?} offers nothing to start"),
+        }
+    }
+}
+
+/// REGRESSION: **a Tor status read that failed says so** ("Failed is not
+/// empty"). With no status before it, the section is a load-error panel and
+/// a Retry — not "Checking Tor…" with nothing behind it; over a status it
+/// already had, that status stays, marked as the last answer, with a retry of
+/// its own. Both in the reader's language.
+#[gpui::test]
+fn a_failed_tor_status_read_offers_a_retry(cx: &mut TestAppContext) {
+    use eidola_app_core::error::AppError;
+    use eidola_app_core::{BackendTransport, TorState};
+    use eidola_gui::loadable::Loadable;
+    use eidola_gui::network_settings::NetworkSettingsView;
+
+    let _guard = probes_on();
+    let stores = network_stores(cx, BackendTransport::Tor, Vec::new(), TorState::NotStarted);
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx))
+    });
+    let failed = || AppError::Network {
+        message: "the status could not be read".into(),
+    };
+    cx.update(|cx| {
+        stores.network.update(cx, |s, cx| {
+            let pool = s.pool().clone();
+            s.set_cells_for_test(
+                Loadable::loaded(BackendTransport::Tor),
+                pool,
+                Loadable::Failed {
+                    error: failed(),
+                    prior: None,
+                },
+                cx,
+            )
+        })
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/network/tor/retry",
+        gpui::Role::Button,
+        "Retry",
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n == "settings/network/tor/status"),
+        "no status line claims to be checking"
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    assert_probe(
+        &fresh_entries(cx, window),
+        "settings/network/tor/retry",
+        gpui::Role::Button,
+        "Réessayer",
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+
+    // A read that answers clears the panel.
+    cx.update(|cx| {
+        stores.network.update(cx, |s, cx| {
+            s.land_tor_read_for_test(Ok(TorState::Ready), cx)
+        })
+    });
+    let entries = fresh_entries(cx, window);
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n == "settings/network/tor/retry")
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n == "settings/network/tor/stale")
+    );
+
+    // A re-read that fails keeps the status, marked as the last answer.
+    cx.update(|cx| {
+        stores
+            .network
+            .update(cx, |s, cx| s.land_tor_read_for_test(Err(failed()), cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/network/tor/status",
+        gpui::Role::Label,
+        "Tor is connected.",
+        "Tor is connected.",
+    );
+    assert_probe(
+        &entries,
+        "settings/network/tor/stale",
+        gpui::Role::Label,
+        "Couldn't refresh — showing the last answer.",
+    );
+    assert_probe(
+        &entries,
+        "settings/network/tor/stale-retry",
+        gpui::Role::Button,
+        "Retry",
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    assert_probe(
+        &fresh_entries(cx, window),
+        "settings/network/tor/stale",
+        gpui::Role::Label,
+        "Actualisation impossible — affichage de la dernière réponse.",
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+}
+
+/// REGRESSION GATE: **"What uses it" is the registry's read, and says when
+/// that read failed** ("Failed is not empty"). A failed first read is a
+/// Retry, not a section that silently names no backend; a failed re-read
+/// keeps the rows it last had, marked as the last answer, with a retry of its
+/// own; a read in flight says so. The updater's line, which follows the
+/// default whatever the registry says, stands throughout.
+#[gpui::test]
+fn a_failed_registry_read_under_what_uses_it_offers_a_retry(cx: &mut TestAppContext) {
+    use eidola_app_core::error::AppError;
+    use eidola_app_core::{BackendTransport, TorState};
+    use eidola_gui::loadable::Loadable;
+    use eidola_gui::network_settings::NetworkSettingsView;
+
+    let _guard = probes_on();
+    let stores = network_stores(cx, BackendTransport::Direct, Vec::new(), TorState::Off);
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx))
+    });
+    let failed = || AppError::Database {
+        message: "the registry could not be read".into(),
+    };
+    let names = |entries: &[(String, probe::ProbeEntry)]| -> Vec<String> {
+        entries.iter().map(|(n, _)| n.clone()).collect()
+    };
+    let updates = "Checking for and downloading updates follow the default, so they go directly.";
+
+    // A failed first read.
+    cx.update(|cx| {
+        stores.backends.update(cx, |s, cx| {
+            s.set_state_for_test(Loadable::Failed {
+                error: failed(),
+                prior: None,
+            });
+            cx.notify();
+        })
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/network/follows/retry",
+        gpui::Role::Button,
+        "Retry",
+    );
+    assert!(
+        !names(&entries).contains(&"settings/network/follows/0".to_string()),
+        "no backend is described from a read that failed: {:?}",
+        names(&entries)
+    );
+    assert_probe_value(
+        &entries,
+        "settings/network/follows/updates",
+        gpui::Role::Label,
+        updates,
+        updates,
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    assert_probe(
+        &fresh_entries(cx, window),
+        "settings/network/follows/retry",
+        gpui::Role::Button,
+        "Réessayer",
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+
+    // A read in flight, with nothing before it.
+    cx.update(|cx| {
+        stores.backends.update(cx, |s, cx| {
+            s.set_state_for_test(Loadable::Loading);
+            cx.notify();
+        })
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/network/follows/loading",
+        gpui::Role::Label,
+        "Loading…",
+    );
+    assert!(!names(&entries).contains(&"settings/network/follows/retry".to_string()));
+
+    // A failed re-read over rows already shown: the rows stay, marked.
+    cx.update(|cx| {
+        stores.backends.update(cx, |s, cx| {
+            s.set_state_for_test(Loadable::Failed {
+                error: failed(),
+                prior: Some(network_backends_fixture()),
+            });
+            cx.notify();
+        })
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/network/follows/0",
+        gpui::Role::Label,
+        "Eidola follows the default, so its requests go directly.",
+        "Eidola follows the default, so its requests go directly.",
+    );
+    assert_probe(
+        &entries,
+        "settings/network/follows/stale",
+        gpui::Role::Label,
+        "Couldn't refresh — showing the last answer.",
+    );
+    assert_probe(
+        &entries,
+        "settings/network/follows/stale-retry",
+        gpui::Role::Button,
+        "Retry",
+    );
+    assert!(!names(&entries).contains(&"settings/network/follows/retry".to_string()));
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    assert_probe(
+        &fresh_entries(cx, window),
+        "settings/network/follows/stale",
+        gpui::Role::Label,
+        "Actualisation impossible — affichage de la dernière réponse.",
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+
+    // A read that answers clears both.
+    cx.update(|cx| {
+        stores.backends.update(cx, |s, cx| {
+            s.set_state_for_test(Loadable::loaded(network_backends_fixture()));
+            cx.notify();
+        })
+    });
+    let entries = fresh_entries(cx, window);
+    for gone in [
+        "settings/network/follows/retry",
+        "settings/network/follows/stale",
+        "settings/network/follows/loading",
+    ] {
+        assert!(!names(&entries).contains(&gone.to_string()), "{gone}");
+    }
+    assert!(names(&entries).contains(&"settings/network/follows/0".to_string()));
+}
+
+/// REGRESSION GATE: **each refusal stands under its own control, in the
+/// reader's language, and follows a locale change without being emitted
+/// again.** The store holds typed values (an `AppError`, or the pane's own
+/// refusal of what was typed); the words are chosen at render.
+#[gpui::test]
+fn network_refusals_stand_under_their_own_controls_in_the_readers_language(
+    cx: &mut TestAppContext,
+) {
+    use eidola_app_core::error::AppError;
+    use eidola_app_core::{BackendTransport, SocksFailure, TorState};
+    use eidola_gui::network_settings::NetworkSettingsView;
+    use eidola_gui::stores::network::{InputRefusal, NetworkOp};
+
+    let _guard = probes_on();
+    let stores = network_stores(
+        cx,
+        BackendTransport::Socks5h,
+        vec![socks_row("10.8.0.1", None, false)],
+        TorState::Off,
+    );
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx))
+    });
+    let endpoint = eidola_app_core::SocksEndpoint {
+        host: "10.8.0.1".into(),
+        port: 1080,
+    };
+    cx.update(|cx| {
+        stores.network.update(cx, |s, cx| {
+            s.set_op_error_for_test(
+                NetworkOp::Default,
+                AppError::TransportUnsupported {
+                    transport: BackendTransport::Tor,
+                },
+                cx,
+            );
+            s.set_op_error_for_test(
+                NetworkOp::RemoveProxy(endpoint.clone()),
+                AppError::Socks {
+                    failure: SocksFailure::EmptyPool,
+                },
+                cx,
+            );
+            s.refuse(
+                NetworkOp::AddProxy,
+                InputRefusal::NotAProxyAddress {
+                    value: "nope".into(),
+                },
+                cx,
+            );
+        })
+    });
+
+    let label = |cx: &mut TestAppContext, name: &str| {
+        let entries = fresh_entries(cx, window);
+        let (_, entry) = entries
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("{name} painted"));
+        assert_eq!(entry.role, gpui::Role::Alert, "{name}");
+        entry.label.to_string()
+    };
+    assert_eq!(
+        label(cx, "settings/network/default/error"),
+        "Default: This build of Eidola can't send requests over Tor."
+    );
+    assert_eq!(
+        label(cx, "settings/network/socks/add/error"),
+        "Add a proxy: nope isn't a proxy address. Write it as host:port."
+    );
+    assert!(
+        label(cx, "settings/network/socks/0/error").starts_with(
+            "10.8.0.1:1080: The SOCKS proxy couldn't carry this request: there are no proxies in the pool"
+        )
+    );
+
+    // **Under its control**: each band sits beneath the control it is about.
+    let entries = fresh_entries(cx, window);
+    let y = |name: &str| {
+        entries
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("{name} painted"))
+            .1
+            .bounds
+            .origin
+            .y
+    };
+    assert!(y("settings/network/default/socks5h") < y("settings/network/default/error"));
+    assert!(y("settings/network/default/error") < y("settings/network/follows/0"));
+    assert!(y("settings/network/socks/0/remove") < y("settings/network/socks/0/error"));
+    assert!(y("settings/network/socks/add") < y("settings/network/socks/add/error"));
+    assert!(y("settings/network/socks/add/error") < y("settings/network/mullvad"));
+
+    // The reader's language, with nothing emitted again.
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    assert_eq!(
+        label(cx, "settings/network/default/error"),
+        "Par défaut : Cette version d'Eidola ne peut pas envoyer de requêtes par Tor."
+    );
+    assert_eq!(
+        label(cx, "settings/network/socks/add/error"),
+        "Ajouter un proxy : nope n'est pas l'adresse d'un proxy. Écrivez-la sous la forme hôte:port."
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("zh-Hans", cx));
+    assert_eq!(
+        label(cx, "settings/network/default/error"),
+        "默认：这个版本的 Eidola 无法经由 Tor发送请求。"
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+
+    // Dismissing one leaves the others standing.
+    click_probe(cx, window, "settings/network/default/error/dismiss");
+    let entries = fresh_entries(cx, window);
+    let names: Vec<&String> = entries.iter().map(|(n, _)| n).collect();
+    assert!(!names.iter().any(|n| *n == "settings/network/default/error"));
+    assert!(
+        names
+            .iter()
+            .any(|n| *n == "settings/network/socks/add/error")
+    );
+    assert!(names.iter().any(|n| *n == "settings/network/socks/0/error"));
+}
+
+/// **What could not be sent is refused where it was typed, and the fields
+/// keep it.** An address that is not `host:port` and half a credential each
+/// stand in the band under the form; nothing reaches the pool.
+#[gpui::test]
+fn the_add_form_refuses_what_could_not_be_sent_and_keeps_it(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendTransport, TorState};
+    use eidola_gui::network_settings::NetworkSettingsView;
+
+    let _guard = probes_on();
+    let stores = network_stores(cx, BackendTransport::Direct, Vec::new(), TorState::Off);
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx))
+    });
+    for (address, username, password, message) in [
+        (
+            "nope",
+            "",
+            "",
+            "Add a proxy: nope isn't a proxy address. Write it as host:port.",
+        ),
+        (
+            "10.8.0.1:1080",
+            "reader",
+            "",
+            "Add a proxy: Give both a username and a password, or neither.",
+        ),
+    ] {
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.fill_add_form_for_test(address, username, password, window, cx)
+            })
+        })
+        .unwrap();
+        click_probe(cx, window, "settings/network/socks/add");
+        let entries = fresh_entries(cx, window);
+        assert_probe(
+            &entries,
+            "settings/network/socks/add/error",
+            gpui::Role::Alert,
+            message,
+        );
+        assert_eq!(
+            cx.update(|cx| view.read(cx).add_form_for_test(cx)),
+            (address.to_string(), username.to_string(), String::new()),
+            "the fields keep what was typed"
+        );
+        assert!(
+            cx.update(|cx| stores
+                .network
+                .read(cx)
+                .pool()
+                .value()
+                .unwrap()
+                .proxies
+                .is_empty()),
+            "nothing reached the pool"
+        );
+    }
+
+    // An address that is one goes, the band with it, and the form clears.
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.fill_add_form_for_test("10.8.0.1:1080", "reader", "hunter2", window, cx)
+        })
+    })
+    .unwrap();
+    click_probe(cx, window, "settings/network/socks/add");
+    let entries = fresh_entries(cx, window);
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n == "settings/network/socks/add/error")
+    );
+    assert_probe_value(
+        &entries,
+        "settings/network/socks/0",
+        gpui::Role::ListItem,
+        "10.8.0.1:1080 · username reader",
+        "10.8.0.1:1080 · username reader",
+    );
+    assert_eq!(
+        cx.update(|cx| view.read(cx).add_form_for_test(cx)),
+        (String::new(), String::new(), String::new()),
+        "nothing of the credential is kept once it is handed over"
+    );
+}
+
+/// **An empty pool is a warning only while something uses it**, and Mullvad's
+/// list is summarised rather than listed — a provider's list can run to
+/// hundreds of rows, and only the hand-entered ones carry a verb.
+#[gpui::test]
+fn the_pool_warns_when_empty_and_in_use_and_summarises_mullvads_list(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendTransport, SocksPreset, SocksProvider, TorState};
+    use eidola_gui::network_settings::NetworkSettingsView;
+
+    let _guard = probes_on();
+    let stores = network_stores(cx, BackendTransport::Socks5h, Vec::new(), TorState::Off);
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/network/socks/empty-warning",
+        gpui::Role::Alert,
+        "SOCKS proxies are chosen, but the pool is empty: every request that uses them fails until you add a proxy.",
+    );
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    cx.update(|cx| {
+        stores.network.update(cx, |s, cx| {
+            s.land_pool_read_for_test(
+                Ok(eidola_app_core::SocksPoolInfo {
+                    proxies: vec![
+                        socks_row("a.relays.mullvad.net", None, true),
+                        socks_row("b.relays.mullvad.net", None, true),
+                        socks_row("10.8.0.1", None, false),
+                    ],
+                    preset: Some(SocksPreset {
+                        provider: SocksProvider::Mullvad,
+                        countries: vec!["se".into()],
+                    }),
+                    refreshed_at: Some(now - 3 * 3_600_000),
+                }),
+                cx,
+            )
+        })
+    });
+    let entries = fresh_entries(cx, window);
+    let names: Vec<&String> = entries.iter().map(|(n, _)| n).collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| *n == "settings/network/socks/empty-warning")
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| *n == "settings/network/socks/0/remove")
+    );
+    assert!(
+        !names.iter().any(|n| *n == "settings/network/socks/1"),
+        "the list's rows are not listed one by one: {names:?}"
+    );
+    assert_probe_value(
+        &entries,
+        "settings/network/mullvad/status",
+        gpui::Role::Label,
+        "2 proxies from Mullvad's list. Fetched 3 hours ago.",
+        "2 proxies from Mullvad's list. Fetched 3 hours ago.",
+    );
+    assert_probe(
+        &entries,
+        "settings/network/mullvad/refresh",
+        gpui::Role::Button,
+        "Fetch Mullvad's server list again",
+    );
+}
+
+/// **Each backend whose transport can be chosen carries the choice in
+/// Settings ▸ Backends, says what it resolves to, and keeps its refusal under
+/// its own row — in English with the rest of that page** (`Voice::english`;
+/// the Network pane is the localized surface). The on-device engine carries no
+/// choice at all.
+#[gpui::test]
+fn each_backend_offers_its_own_transport_and_its_refusal_stands_under_it(cx: &mut TestAppContext) {
+    use eidola_app_core::error::AppError;
+    use eidola_app_core::{BackendTransport, TorState, TransportTargetRefusal};
+    use eidola_gui::backends_settings::{BackendsSettingsView, BackendsTab};
+
+    let _guard = probes_on();
+    let stores = network_stores(cx, BackendTransport::Tor, Vec::new(), TorState::NotStarted);
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/backends/eidola/transport/default",
+        gpui::Role::Button,
+        "Use the default transport, now Tor, for Eidola",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/eidola/transport/socks5h",
+        gpui::Role::Button,
+        "Reach Eidola through your SOCKS proxies",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/backends/eidola/transport/resolves",
+        gpui::Role::Label,
+        "Requests to Eidola go over Tor.",
+        "Requests to Eidola go over Tor.",
+    );
+
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select_tab(BackendsTab::External, cx))
+    })
+    .unwrap();
+    cx.update(|cx| {
+        stores.backends.update(cx, |s, cx| {
+            s.set_transport_error_for_test(
+                "my-server",
+                AppError::TransportTargetRefused {
+                    transport: BackendTransport::Tor,
+                    refusal: TransportTargetRefusal::LocalHost,
+                },
+                cx,
+            )
+        })
+    });
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    let entries = fresh_entries(cx, window);
+    let names: Vec<&String> = entries.iter().map(|(n, _)| n).collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("settings/backends/local/transport")),
+        "an on-device engine offers no transport"
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/my-server/transport/error",
+        gpui::Role::Alert,
+        "My server · Network: Requests can't go over Tor to this server: it is on this computer or your local network, which is reached only directly.",
+    );
+    let y = |name: &str| {
+        entries
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("{name} painted"))
+            .1
+            .bounds
+            .origin
+            .y
+    };
+    assert!(
+        y("settings/backends/my-server/transport/resolves")
+            < y("settings/backends/my-server/transport/error")
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+
+    // A press moves the row's own setting.
+    click_probe(cx, window, "settings/backends/my-server/transport/default");
+    let row = cx.update(|cx| stores.backends.read(cx).get("my-server").cloned().unwrap());
+    assert_eq!(row.transport, eidola_app_core::TransportSetting::Default);
+    assert_eq!(row.resolved_transport, BackendTransport::Tor);
+    assert!(
+        cx.update(|cx| stores
+            .backends
+            .read(cx)
+            .transport_error("my-server")
+            .is_none()),
+        "a new choice clears the row's standing refusal"
+    );
+}

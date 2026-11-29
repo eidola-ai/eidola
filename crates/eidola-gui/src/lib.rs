@@ -22,6 +22,7 @@ pub mod lifecycle;
 pub mod loadable;
 pub mod login_item;
 pub mod network_copy;
+pub mod network_settings;
 pub mod onboarding;
 pub mod overlay;
 pub mod participants;

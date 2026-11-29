@@ -1,6 +1,7 @@
 //! Settings window — a calm two-pane surface. A narrow nav list (General ·
-//! Backends · Templates · Agents · Account · Wallet) sits on a `theme.sidebar` band down the left
-//! edge; the selected pane renders in the content column. No primary-button
+//! Backends · Network · Templates · Agents · Proxy · Account · Wallet) sits on
+//! a `theme.sidebar` band down the left edge; the selected pane renders in the
+//! content column. No primary-button
 //! tab strip, no boxes-in-boxes: the nav is quiet text, the content is
 //! hairline rows.
 //!
@@ -29,6 +30,7 @@ use crate::agents_settings::AgentsSettingsView;
 use crate::backends_settings::BackendsSettingsView;
 use crate::focus::TabRegion as _;
 use crate::general::GeneralView;
+use crate::network_settings::NetworkSettingsView;
 use crate::probe::Probe as _;
 use crate::proxy_settings::ProxySettingsView;
 use crate::stores::{BackendsStore, Stores};
@@ -47,6 +49,7 @@ const NAV_WIDTH: gpui::Pixels = gpui::px(132.);
 pub enum SettingsPane {
     General,
     Backends,
+    Network,
     Templates,
     Agents,
     Proxy,
@@ -59,6 +62,7 @@ impl SettingsPane {
         match self {
             SettingsPane::General => "General",
             SettingsPane::Backends => "Backends",
+            SettingsPane::Network => "Network",
             SettingsPane::Templates => "Templates",
             SettingsPane::Agents => "Agents",
             SettingsPane::Proxy => "Proxy",
@@ -83,6 +87,7 @@ pub struct SettingsView {
     activated: Option<SettingsPane>,
     general: Entity<GeneralView>,
     backends: Entity<BackendsSettingsView>,
+    network: Entity<NetworkSettingsView>,
     proxy: Entity<ProxySettingsView>,
     templates: Entity<TemplatesSettingsView>,
     agents: Entity<AgentsSettingsView>,
@@ -107,6 +112,7 @@ impl SettingsView {
     pub fn new(stores: Stores, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let general = cx.new(|cx| GeneralView::new(stores.config.clone(), window, cx));
         let backends = cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx));
+        let network = cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx));
         let templates = cx.new(|cx| TemplatesSettingsView::new(stores.clone(), window, cx));
         let agents = cx.new(|cx| AgentsSettingsView::new(stores.clone(), window, cx));
         let proxy = cx.new(|cx| ProxySettingsView::new(stores.clone(), window, cx));
@@ -133,6 +139,7 @@ impl SettingsView {
             activated: None,
             general,
             backends,
+            network,
             proxy,
             templates,
             agents,
@@ -168,6 +175,7 @@ impl SettingsView {
             SettingsPane::Account => self.account.update(cx, |v, cx| v.pane_activated(cx)),
             SettingsPane::General => self.general.update(cx, |v, cx| v.pane_activated(cx)),
             SettingsPane::Backends
+            | SettingsPane::Network
             | SettingsPane::Templates
             | SettingsPane::Agents
             | SettingsPane::Proxy
@@ -201,6 +209,7 @@ impl SettingsView {
         let mut panes = vec![
             SettingsPane::General,
             SettingsPane::Backends,
+            SettingsPane::Network,
             SettingsPane::Templates,
             SettingsPane::Agents,
             SettingsPane::Proxy,
@@ -262,6 +271,12 @@ impl SettingsView {
         self.agents.clone()
     }
 
+    /// The Network pane entity — exposed for tests asserting the transport
+    /// choices, Tor's status and the SOCKS pool.
+    pub fn network_pane(&self) -> Entity<NetworkSettingsView> {
+        self.network.clone()
+    }
+
     /// The Proxy pane entity — exposed for behavior tests asserting the
     /// binding editor and the key lifecycle.
     pub fn proxy_pane(&self) -> Entity<ProxySettingsView> {
@@ -315,6 +330,7 @@ impl Render for SettingsView {
         let body: gpui::AnyElement = match effective {
             SettingsPane::General => self.general.clone().into_any_element(),
             SettingsPane::Backends => self.backends.clone().into_any_element(),
+            SettingsPane::Network => self.network.clone().into_any_element(),
             SettingsPane::Templates => self.templates.clone().into_any_element(),
             SettingsPane::Agents => self.agents.clone().into_any_element(),
             SettingsPane::Proxy => self.proxy.clone().into_any_element(),
@@ -349,7 +365,7 @@ impl Render for SettingsView {
                 )
                 .id("settings-nav")
                 // The band's items are already `Role::Tab`; naming their
-                // container makes them a set rather than five loose tabs
+                // container makes them a set rather than loose tabs
                 // hanging off the window root.
                 .probe("settings/nav", gpui::Role::TabList, "Settings sections")
                 .tab_region(crate::focus::region::NAV)
