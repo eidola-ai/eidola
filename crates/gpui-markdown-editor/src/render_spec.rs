@@ -154,7 +154,12 @@ pub enum Container {
     /// One blockquote level wrapping this leaf. `cursor_inside` reflects
     /// the cursor's position vs. the *blockquote's* source range (not
     /// the leaf's), so all leaves of the same blockquote agree.
-    BlockQuote { cursor_inside: bool },
+    /// `alert` is the kind of a GFM alert quote, whose bar takes the
+    /// kind's colour.
+    BlockQuote {
+        cursor_inside: bool,
+        alert: Option<crate::syntax::AlertKind>,
+    },
     /// One list-item wrapping this leaf. Lists themselves contribute no
     /// chrome — the item is the visible unit. `cursor_inside` reflects
     /// the cursor's position vs. the item's source range. `kind` lets
@@ -347,6 +352,14 @@ pub enum BlockKind {
     /// edges, and deleting it deletes the marker text as one unit.
     Embed {
         ordinal: u64,
+    },
+    /// The title row of a GFM alert (`> [!NOTE]` …): the tag's own
+    /// line, a leaf of the quote. Cursor outside the tag, it shows the
+    /// kind's title (`NOTE`) as a small label in the kind's colour;
+    /// inside, the raw tag, dimmed. It shapes in the label style either
+    /// way, so the row does not move when the cursor enters it.
+    AlertTitle {
+        kind: crate::syntax::AlertKind,
     },
     /// GFM pipe table (top-level only — nested tables render as raw
     /// source lines). A structural leaf like `CodeBlock`: lines never

@@ -3395,7 +3395,13 @@ impl Element for BlockElement {
                             point(left, bar_top),
                             size(self.style.blockquote_border_width, bar_height),
                         );
-                        window.paint_quad(fill(bar, self.style.blockquote_border_color));
+                        let color = match container {
+                            Container::BlockQuote {
+                                alert: Some(kind), ..
+                            } => self.style.alert_color(*kind),
+                            _ => self.style.blockquote_border_color,
+                        };
+                        window.paint_quad(fill(bar, color));
                     }
                     Container::ListItem { .. } => {
                         // List items have no left-edge chrome of their
@@ -4395,6 +4401,7 @@ fn font_size_for_block(kind: &BlockKind, style: &MarkdownStyle) -> Pixels {
         // base font size is the mono one, matching how an inline
         // code span renders.
         BlockKind::DisplayMath { .. } => style.mono_font_size,
+        BlockKind::AlertTitle { .. } => style.font_size * style.alert_title_size_factor,
     }
 }
 
@@ -4432,7 +4439,8 @@ fn spacing_above_for_block(
         | BlockKind::DisplayMath { .. }
         | BlockKind::Image { .. }
         | BlockKind::Embed { .. }
-        | BlockKind::Table { .. } => {
+        | BlockKind::Table { .. }
+        | BlockKind::AlertTitle { .. } => {
             if in_list_item {
                 style.paragraph_gap.0 * style.list_item_gap_factor
             } else {
@@ -4454,6 +4462,16 @@ fn spacing_below_for_block(
     containers: &[Container],
     style: &MarkdownStyle,
 ) -> Pixels {
+    // An alert's title sits `alert_title_gap` above the quote's first
+    // block, whose own half-gap above it would otherwise open the full
+    // paragraph gap: the title gives that half back. It is a body block's
+    // half-gap, so the gap is exact before a paragraph, a code block or a
+    // table, which is what an alert holds; the title still paints inside
+    // the room the two blocks reserve together.
+    if matches!(kind, BlockKind::AlertTitle { .. }) {
+        return style.alert_title_gap
+            - spacing_above_for_block(&BlockKind::Paragraph, containers, style);
+    }
     spacing_above_for_block(kind, containers, style)
 }
 
@@ -4467,7 +4485,9 @@ fn spacing_below_for_block(
 /// list's vertical spacing every keystroke.
 fn containers_match_structurally(a: &Container, b: &Container) -> bool {
     match (a, b) {
-        (Container::BlockQuote { .. }, Container::BlockQuote { .. }) => true,
+        // Two alerts of different kinds (or an alert beside a plain
+        // quote) are different quotes, so each keeps its own bar.
+        (Container::BlockQuote { alert: a, .. }, Container::BlockQuote { alert: b, .. }) => a == b,
         (
             Container::ListItem {
                 kind: ka,
@@ -5264,7 +5284,10 @@ fn build_runs_for_line(
     }
 
     let base_font = base_font_for_block(&block.kind, style);
-    let base_color = style.text_color;
+    let base_color = match block.kind {
+        BlockKind::AlertTitle { kind } => style.alert_color(kind),
+        _ => style.text_color,
+    };
     let base_weight = base_weight_for_block(&block.kind, style);
 
     let len = display_text.len();
@@ -5510,6 +5533,7 @@ impl InlineStyleMap {
 fn base_font_for_block(kind: &BlockKind, style: &MarkdownStyle) -> gpui::Font {
     let family = match kind {
         BlockKind::CodeBlock { .. } => style.mono_font_family.clone(),
+        BlockKind::AlertTitle { .. } => style.label_font_family.clone(),
         _ => style.font_family.clone(),
     };
     gpui::Font {
@@ -5522,6 +5546,9 @@ fn base_font_for_block(kind: &BlockKind, style: &MarkdownStyle) -> gpui::Font {
 }
 
 fn base_weight_for_block(kind: &BlockKind, style: &MarkdownStyle) -> FontWeight {
+    if matches!(kind, BlockKind::AlertTitle { .. }) {
+        return FontWeight::SEMIBOLD;
+    }
     let level = match kind {
         BlockKind::Heading { level } => Some(*level),
         _ => None,

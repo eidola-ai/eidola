@@ -104,6 +104,13 @@ theme_colors! {
         c.a *= 0.8;
         c
     };
+    // A GFM alert's bar and title take its kind's status color, as on
+    // the website (`www/static/site.css` `.markdown-alert-*`).
+    AlertNote => alert_note_color, |theme: &Theme| theme.info;
+    AlertTip => alert_tip_color, |theme: &Theme| theme.success;
+    AlertImportant => alert_important_color, |theme: &Theme| theme.accent_foreground;
+    AlertWarning => alert_warning_color, |theme: &Theme| theme.warning;
+    AlertCaution => alert_caution_color, |theme: &Theme| theme.danger;
 }
 
 /// One bit per color in the override mask, so the mask cannot run out of room
@@ -283,6 +290,22 @@ pub struct MarkdownStyle {
     pub emphasis_dot_size_factor: f32,
     pub emphasis_dot_baseline_offset_factor: f32,
 
+    /// The face of small chrome labels set in the prose — a GFM alert's
+    /// title. Defaults to the theme's UI font, which a prose host keeps
+    /// when it swaps the body face, so the label reads as chrome.
+    pub label_font_family: SharedString,
+    /// An alert title's size as a fraction of `font_size` (the website's
+    /// 11px label over its 17px body).
+    pub alert_title_size_factor: f32,
+    /// The gap between an alert's title and its first block.
+    pub alert_title_gap: Pixels,
+    /// Per-kind alert colors; see [`Self::alert_color`].
+    pub alert_note_color: Hsla,
+    pub alert_tip_color: Hsla,
+    pub alert_important_color: Hsla,
+    pub alert_warning_color: Hsla,
+    pub alert_caution_color: Hsla,
+
     /// Which theme-derived colors the caller set explicitly, one bit per
     /// [`ThemeColor`]. [`MarkdownStyle::refresh_theme_colors`] re-derives the
     /// rest every frame, so an override survives a Day/Night flip and
@@ -345,6 +368,15 @@ impl MarkdownStyle {
             emphasis_dot_color: color(ThemeColor::EmphasisDot),
             emphasis_dot_size_factor: 0.13,
             emphasis_dot_baseline_offset_factor: 0.17,
+
+            label_font_family: theme.font_family.clone(),
+            alert_title_size_factor: 11.0 / 17.0,
+            alert_title_gap: px(4.0),
+            alert_note_color: color(ThemeColor::AlertNote),
+            alert_tip_color: color(ThemeColor::AlertTip),
+            alert_important_color: color(ThemeColor::AlertImportant),
+            alert_warning_color: color(ThemeColor::AlertWarning),
+            alert_caution_color: color(ThemeColor::AlertCaution),
 
             color_overrides: 0,
         }
@@ -476,8 +508,18 @@ impl MarkdownStyle {
         }
     }
 
-    /// Final font size for `level` (1..=6). Uses the callback if set,
-    /// otherwise a sensible default.
+    /// The color of an alert of `kind`: its bar and its title.
+    pub fn alert_color(&self, kind: crate::syntax::AlertKind) -> Hsla {
+        use crate::syntax::AlertKind;
+        match kind {
+            AlertKind::Note => self.alert_note_color,
+            AlertKind::Tip => self.alert_tip_color,
+            AlertKind::Important => self.alert_important_color,
+            AlertKind::Warning => self.alert_warning_color,
+            AlertKind::Caution => self.alert_caution_color,
+        }
+    }
+
     /// Every field equal except the two heading functions, which cannot be
     /// compared: they matter only through the size and weight they give
     /// a heading, which a caller comparing two styles for one block
@@ -523,6 +565,14 @@ impl MarkdownStyle {
             emphasis_dot_color,
             emphasis_dot_size_factor,
             emphasis_dot_baseline_offset_factor,
+            label_font_family,
+            alert_title_size_factor,
+            alert_title_gap,
+            alert_note_color,
+            alert_tip_color,
+            alert_important_color,
+            alert_warning_color,
+            alert_caution_color,
             color_overrides,
             heading_font_size: _,
             heading_weight: _,
@@ -564,9 +614,19 @@ impl MarkdownStyle {
             && *emphasis_dot_color == other.emphasis_dot_color
             && *emphasis_dot_size_factor == other.emphasis_dot_size_factor
             && *emphasis_dot_baseline_offset_factor == other.emphasis_dot_baseline_offset_factor
+            && *label_font_family == other.label_font_family
+            && *alert_title_size_factor == other.alert_title_size_factor
+            && *alert_title_gap == other.alert_title_gap
+            && *alert_note_color == other.alert_note_color
+            && *alert_tip_color == other.alert_tip_color
+            && *alert_important_color == other.alert_important_color
+            && *alert_warning_color == other.alert_warning_color
+            && *alert_caution_color == other.alert_caution_color
             && *color_overrides == other.color_overrides
     }
 
+    /// Final font size for `level` (1..=6). Uses the callback if set,
+    /// otherwise a sensible default.
     pub fn size_for_heading(&self, level: u8) -> Pixels {
         let base = self.heading_base_font_size;
         if let Some(f) = &self.heading_font_size {

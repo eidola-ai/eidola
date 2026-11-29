@@ -54,7 +54,7 @@ use crate::render_spec::{
     RenderSpec, Substitution,
 };
 use crate::state::{EditorState, Selection};
-use crate::syntax::{ListKind, NodeKind, SyntaxNode};
+use crate::syntax::{Alert, ListKind, NodeKind, SyntaxNode};
 
 /// Build a [`RenderSpec`] for the editor's current state.
 ///
@@ -651,9 +651,19 @@ fn render_node(
         NodeKind::Paragraph => render_paragraph(node, source, cursor, containers, out),
         NodeKind::Heading { .. } => render_heading(node, cursor, containers, out),
         NodeKind::CodeBlock { .. } => render_code_block(node, source, cursor, containers, out),
-        NodeKind::BlockQuote { prefix_ranges } => {
-            render_blockquote(node, prefix_ranges, tree, source, cursor, containers, out)
-        }
+        NodeKind::BlockQuote {
+            prefix_ranges,
+            alert,
+        } => render_blockquote(
+            node,
+            prefix_ranges,
+            alert.as_ref(),
+            tree,
+            source,
+            cursor,
+            containers,
+            out,
+        ),
         NodeKind::List { kind } => render_list(node, *kind, tree, source, cursor, containers, out),
         NodeKind::ThematicBreak => render_thematic_break(node, source, cursor, containers, out),
         // Top-level DisplayMath — pulldown emits `$$..$$` constructs
@@ -1117,9 +1127,11 @@ fn sole_image_child(node: &SyntaxNode) -> Option<&SyntaxNode> {
 /// flips on each unclaimed marker. A claimed marker resets it back
 /// to `true` (a parsed paragraph effectively occupies the same role
 /// the second-of-pair would).
+#[allow(clippy::too_many_arguments)]
 fn render_blockquote(
     node: &SyntaxNode,
     prefix_ranges: &[Range<usize>],
+    alert: Option<&Alert>,
     tree: &[SyntaxNode],
     source: &str,
     cursor: CursorRange,
@@ -1133,14 +1145,22 @@ fn render_blockquote(
     // when painting overlay markers.
     let level = containers.len();
     let mut child_chain = containers.to_vec();
-    child_chain.push(Container::BlockQuote { cursor_inside });
+    child_chain.push(Container::BlockQuote {
+        cursor_inside,
+        alert: alert.map(|a| a.kind),
+    });
 
     let start = out.len();
+    let bytes = source.as_bytes();
+    // An alert's tag line belongs to no child (pulldown consumes it),
+    // so it gets a leaf of its own before the prefix loop below, which
+    // then finds it for the line's `>` marker like any other leaf.
+    if let Some(alert) = alert {
+        out.push(render_alert_title(alert, bytes, cursor, &child_chain));
+    }
     for child in &node.children {
         render_node(child, tree, source, cursor, &child_chain, out);
     }
-
-    let bytes = source.as_bytes();
     // **Same-line opening marker.** The parser's
     // `blockquote_prefix_ranges` walks each line from `line_start`
     // looking for `>` past `outer_depth` indent / `>` segments — but
@@ -1268,6 +1288,36 @@ fn render_blockquote(
     // distribution, `inject_empty_paragraphs`, the editor's per-block
     // index) see blocks in source order.
     out[start..].sort_by_key(|b| b.source_range.start);
+}
+
+/// The title row of an alert quote: the `[!KIND]` tag's line, shown as
+/// the kind's title while the cursor is elsewhere and as the dimmed tag
+/// while it is on the tag (boundaries included, so a click on the label
+/// opens it, like display math).
+fn render_alert_title(
+    alert: &Alert,
+    bytes: &[u8],
+    cursor: CursorRange,
+    containers: &[Container],
+) -> RenderBlock {
+    let line_end = source_line_end(bytes, alert.tag_range.end);
+    let mut leaf = RenderBlock::new(
+        alert.tag_range.start..line_end,
+        BlockKind::AlertTitle { kind: alert.kind },
+    );
+    leaf.containers = containers.to_vec();
+    if cursor.overlaps(&alert.tag_range) {
+        leaf.inlines.push(InlineRun {
+            source_range: alert.tag_range.clone(),
+            style: InlineStyle::dimmed(),
+        });
+    } else {
+        leaf.substitutions.push(Substitution {
+            source_range: alert.tag_range.clone(),
+            display: alert.kind.title().to_string(),
+        });
+    }
+    leaf
 }
 
 /// Walk back the synth's `source_range.start` to the start of its
@@ -2641,6 +2691,7 @@ fn translate_enclosing_chain(
                 let trimmed_end = crate::analysis::effective_range_end(&range, bytes);
                 Container::BlockQuote {
                     cursor_inside: cursor.overlaps(&(range.start..trimmed_end)),
+                    alert: blockquote_alert_at(tree, range.start),
                 }
             }
             crate::analysis::EnclosingContainer::ListItem(ctx) => {
@@ -2655,6 +2706,25 @@ fn translate_enclosing_chain(
             }
         })
         .collect()
+}
+
+/// The alert kind of the blockquote node starting at `start`, if it is
+/// an alert.
+fn blockquote_alert_at(tree: &[SyntaxNode], start: usize) -> Option<crate::syntax::AlertKind> {
+    for node in tree {
+        if node.range.start > start || node.range.end < start {
+            continue;
+        }
+        if node.range.start == start
+            && let NodeKind::BlockQuote { alert, .. } = &node.kind
+        {
+            return alert.as_ref().map(|a| a.kind);
+        }
+        if let Some(kind) = blockquote_alert_at(&node.children, start) {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 /// Find the smallest `List` in `tree` that contains a `ListItem` whose
@@ -3274,7 +3344,8 @@ mod tests {
         assert!(matches!(
             block.containers[0],
             Container::BlockQuote {
-                cursor_inside: false
+                cursor_inside: false,
+                alert: None,
             }
         ));
     }
@@ -3316,7 +3387,8 @@ mod tests {
         assert!(matches!(
             bq.containers[0],
             Container::BlockQuote {
-                cursor_inside: true
+                cursor_inside: true,
+                alert: None,
             }
         ));
     }
@@ -4662,5 +4734,84 @@ mod tests {
                 block.inlines
             );
         }
+    }
+
+    // ---- GFM alerts --------------------------------------------------
+
+    #[test]
+    fn an_alert_shows_its_title_in_place_of_the_tag() {
+        let src = "> [!NOTE]\n> Body\n\npara";
+        let spec = render_with_cursor(src, src.len());
+        let title = find_block(&spec, |b| matches!(b.kind, BlockKind::AlertTitle { .. }));
+        assert_eq!(
+            title.kind,
+            BlockKind::AlertTitle {
+                kind: crate::syntax::AlertKind::Note
+            }
+        );
+        // Like every leaf of a quote, the title's range takes in its
+        // line's `>` prefix.
+        assert_eq!(&src[title.source_range.clone()], "> [!NOTE]");
+        assert!(
+            title
+                .substitutions
+                .iter()
+                .any(|s| &src[s.source_range.clone()] == "[!NOTE]" && s.display == "NOTE"),
+            "{:?}",
+            title.substitutions
+        );
+        // Every leaf of the quote knows it is an alert, so its bar takes
+        // the kind's color.
+        let body = find_block(&spec, |b| {
+            matches!(b.kind, BlockKind::Paragraph) && &src[b.source_range.clone()] == "> Body"
+        });
+        assert_eq!(
+            body.containers,
+            vec![Container::BlockQuote {
+                cursor_inside: false,
+                alert: Some(crate::syntax::AlertKind::Note),
+            }]
+        );
+        // The title comes first, in source order.
+        let order: Vec<usize> = spec.blocks.iter().map(|b| b.source_range.start).collect();
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(order, sorted);
+    }
+
+    #[test]
+    fn an_alert_tag_under_the_cursor_shows_raw_and_dimmed() {
+        let src = "> [!TIP]\n> Body\n";
+        let spec = render_with_cursor(src, 4);
+        let title = find_block(&spec, |b| matches!(b.kind, BlockKind::AlertTitle { .. }));
+        assert!(title.substitutions.is_empty());
+        assert!(title.has_dimmed_range(2..8));
+        // The cursor is inside the quote, so the title line's `>` is
+        // revealed on the title leaf like any other line's.
+        assert!(
+            title.has_marker_overlay(0..2, 0),
+            "{:?}",
+            title.marker_overlays
+        );
+    }
+
+    #[test]
+    fn a_plain_quote_has_no_title_and_no_alert() {
+        let src = "> Body\n\npara";
+        let spec = render_with_cursor(src, src.len());
+        assert!(
+            !spec
+                .blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::AlertTitle { .. }))
+        );
+        assert!(
+            spec.blocks
+                .iter()
+                .all(|b| b.containers.iter().all(|c| matches!(
+                    c,
+                    Container::BlockQuote { alert: None, .. } | Container::ListItem { .. }
+                )))
+        );
     }
 }

@@ -10,10 +10,11 @@
 use std::ops::Range;
 
 use pulldown_cmark::{
-    Alignment, CodeBlockKind, Event, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, MetadataBlockKind, Options, Parser, Tag,
+    TagEnd,
 };
 
-use crate::syntax::{ListKind, NodeKind, SyntaxNode, TableAlignment};
+use crate::syntax::{Alert, AlertKind, ListKind, NodeKind, SyntaxNode, TableAlignment};
 
 pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     let mut opts = Options::empty();
@@ -45,6 +46,12 @@ pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     // `BlockKind::Table` and `crate::table` owns the line/cell
     // geometry the editing rules operate on.
     opts.insert(Options::ENABLE_TABLES);
+    // GFM alerts (`> [!NOTE]` …), the same option the website renders
+    // them with, so the two agree on what is one. Pulldown reports the
+    // kind on the blockquote's start tag and consumes the tag line;
+    // the walker records where the tag sits (`NodeKind::BlockQuote`'s
+    // `alert`). Today the option enables nothing else.
+    opts.insert(Options::ENABLE_GFM);
 
     let mut walker = Walker::new(markdown);
     let frontmatter = frontmatter(markdown, opts);
@@ -170,11 +177,8 @@ impl<'a> Walker<'a> {
                 // works on the source bytes.
                 self.push_frame(SyntaxNode::new(NodeKind::Paragraph, range));
             }
-            Tag::BlockQuote(_) => {
-                // Alerts (Note / Tip / Important / Warning / Caution) are
-                // a GFM extension we don't render specially yet — they
-                // collapse to a plain blockquote.
-                let kind = self.blockquote_kind(&range);
+            Tag::BlockQuote(alert) => {
+                let kind = self.blockquote_kind(&range, alert);
                 self.push_frame(SyntaxNode::new(kind, range));
             }
             Tag::List(start) => {
@@ -539,15 +543,50 @@ impl<'a> Walker<'a> {
     /// lines (paragraph continuations without a `>` for this depth)
     /// contribute no entry; the renderer treats them as regular content
     /// lines, which is what CommonMark intends.
-    fn blockquote_kind(&self, range: &Range<usize>) -> NodeKind {
+    fn blockquote_kind(&self, range: &Range<usize>, alert: Option<BlockQuoteKind>) -> NodeKind {
         let outer_depth = self
             .stack
             .iter()
             .filter(|f| matches!(f.node.kind, NodeKind::BlockQuote { .. }))
             .count();
+        let prefix_ranges = self.blockquote_prefix_ranges(range, outer_depth);
+        let alert = alert.and_then(|kind| {
+            let tag_range = self.alert_tag_range(range, prefix_ranges.first())?;
+            Some(Alert {
+                kind: match kind {
+                    BlockQuoteKind::Note => AlertKind::Note,
+                    BlockQuoteKind::Tip => AlertKind::Tip,
+                    BlockQuoteKind::Important => AlertKind::Important,
+                    BlockQuoteKind::Warning => AlertKind::Warning,
+                    BlockQuoteKind::Caution => AlertKind::Caution,
+                },
+                tag_range,
+            })
+        });
         NodeKind::BlockQuote {
-            prefix_ranges: self.blockquote_prefix_ranges(range, outer_depth),
+            prefix_ranges,
+            alert,
         }
+    }
+
+    /// Where an alert's `[!KIND]` tag sits: the first `[` after this
+    /// quote's opening marker, through the `]` that closes it, on the
+    /// quote's first line. Pulldown has already decided the line is an
+    /// alert tag; this only locates its bytes.
+    fn alert_tag_range(
+        &self,
+        range: &Range<usize>,
+        first_prefix: Option<&Range<usize>>,
+    ) -> Option<Range<usize>> {
+        let bytes = self.source.as_bytes();
+        let from = first_prefix.map_or(range.start, |p| p.end);
+        let line_end = bytes[from..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |i| from + i);
+        let start = from + bytes[from..line_end].iter().position(|&b| b == b'[')?;
+        let end = start + bytes[start..line_end].iter().position(|&b| b == b']')? + 1;
+        Some(start..end)
     }
 
     /// Locate the marker bytes (e.g. `- `, `* `, `1. `) that introduce
@@ -1111,7 +1150,7 @@ mod tests {
         let nodes = parse(src);
         assert_eq!(nodes.len(), 1);
         match &first(&nodes).kind {
-            NodeKind::BlockQuote { prefix_ranges } => {
+            NodeKind::BlockQuote { prefix_ranges, .. } => {
                 assert_eq!(prefix_ranges.len(), 2);
                 assert_eq!(&src[prefix_ranges[0].clone()], "> ");
                 assert_eq!(&src[prefix_ranges[1].clone()], "> ");
@@ -1130,7 +1169,7 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         let outer = first(&nodes);
         match &outer.kind {
-            NodeKind::BlockQuote { prefix_ranges } => {
+            NodeKind::BlockQuote { prefix_ranges, .. } => {
                 assert_eq!(prefix_ranges.len(), 1);
                 assert_eq!(&src[prefix_ranges[0].clone()], "> ");
                 assert_eq!(prefix_ranges[0], 0..2);
@@ -1143,7 +1182,7 @@ mod tests {
             .find(|c| matches!(c.kind, NodeKind::BlockQuote { .. }))
             .expect("inner blockquote child");
         match &inner.kind {
-            NodeKind::BlockQuote { prefix_ranges } => {
+            NodeKind::BlockQuote { prefix_ranges, .. } => {
                 assert_eq!(prefix_ranges.len(), 1);
                 assert_eq!(&src[prefix_ranges[0].clone()], "> ");
                 assert_eq!(prefix_ranges[0], 2..4);
@@ -1159,7 +1198,7 @@ mod tests {
         let src = "> a\n>\n> b\n";
         let nodes = parse(src);
         match &first(&nodes).kind {
-            NodeKind::BlockQuote { prefix_ranges } => {
+            NodeKind::BlockQuote { prefix_ranges, .. } => {
                 assert_eq!(prefix_ranges.len(), 3);
                 assert_eq!(&src[prefix_ranges[0].clone()], "> ");
                 assert_eq!(&src[prefix_ranges[1].clone()], ">");
@@ -1489,5 +1528,58 @@ mod tests {
                 .any(|c| matches!(c.kind, NodeKind::InlineMath { .. })),
             "no math construct inside inline code"
         );
+    }
+
+    // ---- GFM alerts --------------------------------------------------
+
+    fn alert_of(node: &SyntaxNode) -> Option<&Alert> {
+        match &node.kind {
+            NodeKind::BlockQuote { alert, .. } => alert.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_alert_quote_records_its_kind_and_tag() {
+        let src = "> [!NOTE]\n> Body\n";
+        let nodes = parse(src);
+        let quote = first(&nodes);
+        let alert = alert_of(quote).expect("an alert");
+        assert_eq!(alert.kind, AlertKind::Note);
+        assert_eq!(&src[alert.tag_range.clone()], "[!NOTE]");
+        // Pulldown consumes the tag line: the one child is the body.
+        assert_eq!(quote.children.len(), 1);
+        assert_eq!(&src[quote.children[0].range.clone()], "Body\n");
+    }
+
+    #[test]
+    fn an_alert_tag_is_case_insensitive() {
+        let src = "> [!warning]\n> Careful.\n";
+        let alert = alert_of(first(&parse(src))).cloned().expect("an alert");
+        assert_eq!(alert.kind, AlertKind::Warning);
+        assert_eq!(&src[alert.tag_range], "[!warning]");
+    }
+
+    #[test]
+    fn a_tag_with_text_after_it_is_a_plain_quote() {
+        // Pulldown (and GitHub) need the tag alone on its line.
+        let src = "> [!NOTE] not alone\n> Body\n";
+        assert!(alert_of(first(&parse(src))).is_none());
+        assert!(alert_of(first(&parse("> Plain\n"))).is_none());
+    }
+
+    #[test]
+    fn a_nested_alert_finds_its_tag_past_the_outer_prefix() {
+        let src = "> > [!TIP]\n> > Inner\n";
+        let outer = first(&parse(src)).clone();
+        assert!(alert_of(&outer).is_none());
+        let inner = outer
+            .children
+            .iter()
+            .find(|c| matches!(c.kind, NodeKind::BlockQuote { .. }))
+            .expect("inner quote");
+        let alert = alert_of(inner).expect("an alert");
+        assert_eq!(alert.kind, AlertKind::Tip);
+        assert_eq!(&src[alert.tag_range.clone()], "[!TIP]");
     }
 }

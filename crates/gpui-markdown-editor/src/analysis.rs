@@ -1601,7 +1601,7 @@ fn node_has_content_on_line(
             {
                 return true;
             }
-            crate::syntax::NodeKind::BlockQuote { prefix_ranges }
+            crate::syntax::NodeKind::BlockQuote { prefix_ranges, .. }
                 if prefix_ranges
                     .iter()
                     .any(|r| overlaps(r, line_start, line_end)) =>

@@ -77,6 +77,12 @@ pub enum NodeKind {
     /// blocks, nested blockquotes, …).
     BlockQuote {
         prefix_ranges: Vec<ByteRange>,
+        /// A GFM alert (`> [!NOTE]` …): its kind and the source range
+        /// of the `[!KIND]` tag on the quote's first line. Pulldown is
+        /// the authority on what is one (the tag alone on its line,
+        /// case-insensitive), and consumes the tag line, so no child
+        /// covers those bytes; the renderer gives them a title row.
+        alert: Option<Alert>,
     },
     /// List container. `kind` distinguishes ordered vs unordered.
     /// Children are one `ListItem` per item, in source order. The
@@ -207,6 +213,37 @@ pub enum NodeKind {
     SoftBreak,
     HardBreak,
     Text,
+}
+
+/// A GFM alert blockquote: which kind, and where its `[!KIND]` tag is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub kind: AlertKind,
+    pub tag_range: ByteRange,
+}
+
+/// The five GFM alert kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AlertKind {
+    /// The title an alert shows in place of its tag, in the uppercase
+    /// label voice the website gives it.
+    pub fn title(self) -> &'static str {
+        match self {
+            AlertKind::Note => "NOTE",
+            AlertKind::Tip => "TIP",
+            AlertKind::Important => "IMPORTANT",
+            AlertKind::Warning => "WARNING",
+            AlertKind::Caution => "CAUTION",
+        }
+    }
 }
 
 /// Per-column alignment of a GFM table, parsed from the delimiter
