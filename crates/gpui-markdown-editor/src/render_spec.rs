@@ -87,6 +87,13 @@ pub struct RenderBlock {
     /// (sole-image paragraphs) promote to `BlockKind::Image`
     /// instead and are painted directly by the element layer.
     pub image_overlays: Vec<ImageOverlay>,
+    /// Source offsets of the `\n`s that are soft breaks, sorted: a
+    /// paragraph wrapped in its source reads as one paragraph, as the
+    /// website joins it, so the element shapes across these rather than
+    /// starting a line at them. Each is covered by a one-space
+    /// [`Substitution`] spanning the whitespace (and any continuation
+    /// prefix) around it.
+    pub soft_breaks: Vec<usize>,
 }
 
 /// One inline math construct flagged for typeset rendering. Emitted
@@ -250,6 +257,7 @@ impl RenderBlock {
             substitutions: Vec::new(),
             math_overlays: Vec::new(),
             image_overlays: Vec::new(),
+            soft_breaks: Vec::new(),
         }
     }
 

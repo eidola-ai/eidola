@@ -5151,7 +5151,27 @@ fn shape_block_lines(
 
     let block_is_code = matches!(block.kind, BlockKind::CodeBlock { .. });
 
-    for raw_line in block_text.split_inclusive('\n') {
+    // One shaped line per source line — except across a soft break,
+    // which the render covers with a one-space substitution: a paragraph
+    // wrapped in its source is one paragraph on the page.
+    let mut raw_lines: Vec<&str> = Vec::new();
+    let mut line_start = 0;
+    for (i, b) in block_text.bytes().enumerate() {
+        if b == b'\n'
+            && block
+                .soft_breaks
+                .binary_search(&(block.source_range.start + i))
+                .is_err()
+        {
+            raw_lines.push(&block_text[line_start..=i]);
+            line_start = i + 1;
+        }
+    }
+    if line_start < block_text.len() {
+        raw_lines.push(&block_text[line_start..]);
+    }
+
+    for raw_line in raw_lines {
         let raw_end = cursor + raw_line.len();
         let trailing_nl = raw_line.ends_with('\n');
         let content_end = if trailing_nl { raw_end - 1 } else { raw_end };

@@ -497,3 +497,29 @@ fn a_fragment_selects_only_what_it_paints(cx: &mut TestAppContext) {
         "the document's end is the fragment's end"
     );
 }
+
+/// A paragraph wrapped in its source reads as one paragraph, as the website
+/// joins it: one laid-out line, its rows wherever the width breaks them, a
+/// space where the source broke, and a hard break still a break.
+#[gpui::test]
+fn a_soft_wrapped_paragraph_reads_as_one_line(cx: &mut TestAppContext) {
+    let markdown = "first half of a sentence \n   and its second half\n\n\
+        > quoted first half\n> quoted second half\n\n\
+        a hard  \nbreak";
+    let (vcx, editor) = open_readonly_editor(cx, markdown);
+    let lines = editor.read_with(&vcx, |e, _| e.debug_line_source_geometry());
+    let line_of = |needle: &str| {
+        let at = markdown.find(needle).expect("in the source");
+        lines
+            .iter()
+            .position(|(s, en, ..)| *s <= at && at < *en)
+            .expect("laid out")
+    };
+    assert_eq!(line_of("first half"), line_of("its second half"));
+    assert_eq!(line_of("quoted first"), line_of("quoted second"));
+    assert_ne!(
+        line_of("a hard"),
+        line_of("break"),
+        "a hard break still breaks"
+    );
+}

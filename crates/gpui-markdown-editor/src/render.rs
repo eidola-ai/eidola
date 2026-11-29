@@ -1048,6 +1048,8 @@ fn render_paragraph(
     let mut block = RenderBlock::new(node.range.clone(), BlockKind::Paragraph);
     block.containers = containers.to_vec();
     collect_inlines(node, cursor, &mut block);
+    join_soft_breaks(node, &mut block);
+    block.soft_breaks.sort_unstable();
     out.push(block);
 }
 
@@ -2312,6 +2314,36 @@ fn walk_inline(node: &SyntaxNode, cursor: CursorRange, base: InlineStyle, block:
             for child in &node.children {
                 walk_inline(child, cursor, base.clone(), block);
             }
+        }
+    }
+}
+
+/// Shape a paragraph's soft breaks as the spaces the website prints for
+/// them. Each becomes a one-space substitution running from the end of the
+/// inline content before it to the start of the content after it, so a
+/// line's trailing spaces and the next line's indent or `> ` prefix fold
+/// into that one space; its `\n` is recorded in `soft_breaks`, which the
+/// element shapes across.
+fn join_soft_breaks(node: &SyntaxNode, block: &mut RenderBlock) {
+    let children = &node.children;
+    for (i, child) in children.iter().enumerate() {
+        if matches!(child.kind, NodeKind::SoftBreak) {
+            let start = i
+                .checked_sub(1)
+                .map_or(child.range.start, |p| children[p].range.end)
+                .min(child.range.start);
+            let end = children
+                .get(i + 1)
+                .map_or(child.range.end, |n| n.range.start)
+                .max(child.range.end);
+            block.hidden_ranges.push(start..end);
+            block.substitutions.push(crate::render_spec::Substitution {
+                source_range: start..end,
+                display: " ".to_string(),
+            });
+            block.soft_breaks.push(child.range.start);
+        } else {
+            join_soft_breaks(child, block);
         }
     }
 }
@@ -4874,6 +4906,29 @@ mod tests {
         let src = "Run `echo \"hi\" -- x` now";
         let spec = render_with_cursor(src, src.len());
         assert!(spec.blocks[0].substitutions.is_empty());
+    }
+
+    #[test]
+    fn a_soft_break_is_one_space_over_the_whitespace_around_it() {
+        let src = "a \n   b\n\n> c \n>   d";
+        let spec = render_with_cursor(src, 0);
+        let para = &spec.blocks[0];
+        assert_eq!(para.soft_breaks, vec![2]);
+        assert!(
+            para.substitutions
+                .iter()
+                .any(|s| s.source_range == (1..6) && s.display == " ")
+        );
+        let quote = find_block(&spec, |b| src[b.source_range.clone()].contains('c'));
+        let nl = src.rfind('\n').unwrap();
+        assert_eq!(quote.soft_breaks, vec![nl]);
+        let c_end = src.find('c').unwrap() + 1;
+        assert!(
+            quote
+                .substitutions
+                .iter()
+                .any(|s| s.source_range == (c_end..src.len() - 1) && s.display == " ")
+        );
     }
 
     #[test]
