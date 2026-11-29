@@ -73,6 +73,7 @@ mod attest;
 mod attesting_client;
 pub mod bundle;
 mod device;
+pub mod engine_pins;
 mod error;
 pub mod measurement;
 pub mod pipe;

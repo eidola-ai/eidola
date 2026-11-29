@@ -1,25 +1,26 @@
-//! `releases/trust/engine-enclaves.json` as typed data: the one parse both
-//! readers of the file use.
+//! `releases/trust/engine-enclaves.json` as typed data: the one parse every
+//! reader of the file uses.
 //!
-//! The gateway's build (`manifest.rs`, through `build.rs`) parses the file
-//! with this before checking anything else, and the running gateway reads its
-//! pins with it (`allowed_measurements`), so a file the build accepts is a
-//! file the runtime can read. Every level is strict: unknown members and
-//! repeated members are refused, the latter including a weights hash repeated
-//! in `models` (which a plain map would silently collapse to its last value).
+//! The file names, per weights hash, the inference-engine deployments a build
+//! accepts, each with its attestation pin in this crate's own shape
+//! ([`AllowedMeasurement`]). The gateway's build checks it against the
+//! committed deployment configs and the running gateway reads its pins with
+//! this; the client's build reads it with this too, to pin the engines a
+//! client may talk to directly. So a file one build accepts is a file every
+//! reader can read. Every level is strict: unknown members and repeated
+//! members are refused, the latter including a weights hash repeated in
+//! `models` (which a plain map would silently collapse to its last value).
 //!
-//! Compiled into `build.rs` too (`#[path]`), so it uses nothing from the
-//! crate and only `serde` and `tinfoil-verifier`, both build-dependencies.
-// Each reader uses only some fields; the shape is still the whole file.
-#![allow(dead_code)]
+//! Parsing authenticates nothing: what the file is worth is the build that
+//! embedded it.
 
 use std::collections::BTreeMap;
 
+use crate::measurement::AllowedMeasurement;
 use serde::{Deserialize, Deserializer};
-use tinfoil_verifier::AllowedMeasurement;
 
 /// The whole file.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineEnclaves {
     pub schema_version: u64,
@@ -28,7 +29,7 @@ pub struct EngineEnclaves {
 }
 
 /// One accepted deployment of a model.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Deployment {
     pub config: String,
@@ -40,7 +41,7 @@ pub struct Deployment {
     pub prompt_cache: PromptCache,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Weights {
     pub sha256: String,
@@ -48,7 +49,7 @@ pub struct Weights {
     pub revision: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptCache {
     pub enabled: bool,
