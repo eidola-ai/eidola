@@ -16,6 +16,7 @@ mod peer_read;
 mod prefix_cache;
 #[cfg(feature = "desktop")]
 pub mod proxy;
+mod proxy_cache;
 mod recorded;
 pub mod router;
 mod rt;
@@ -2626,6 +2627,10 @@ struct Inner {
     /// The attested clients kept for a lineage's later requests while its
     /// prefix-cache key holds ([`client_pool`]).
     client_pool: Arc<client_pool::ClientPool>,
+    /// The prefix-cache keys the local inference proxy holds for downstream
+    /// tools' lineages, in memory only ([`proxy_cache`]).
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    proxy_cache: Arc<proxy_cache::ProxyCacheStore>,
     /// The serial the next turn client takes.
     client_serials: std::sync::atomic::AtomicU64,
     /// How many clients [`Inner::build_client`] has built: the seam a test
@@ -8292,7 +8297,7 @@ impl Inner {
                     Some(participant_id) => {
                         self.client_pool
                             .checkout(
-                                &client_pool::Lineage {
+                                &client_pool::Lineage::Space {
                                     space_id: space_id.to_string(),
                                     participant_id,
                                 },
@@ -9111,7 +9116,7 @@ impl Inner {
             engine_lease,
             client_slot: Arc::new(Mutex::new(client)),
             pool: Arc::clone(&self.client_pool),
-            lineage: client_pool::Lineage {
+            lineage: client_pool::Lineage::Space {
                 space_id: space_id.clone(),
                 participant_id: model_participant_id.clone(),
             },
@@ -12401,6 +12406,14 @@ impl AppCore {
         self.inner.client_pool.pooled()
     }
 
+    /// **Test-only seam.** How many proxy lineages hold a prefix-cache key
+    /// in memory now ([`proxy_cache`]).
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_proxy_cache_lineages(&self) -> usize {
+        self.inner.proxy_cache.len()
+    }
+
     /// **Test-only seam.** Trust `der` as a TLS root on the direct route to
     /// the Eidola backend, beside the platform's, so a core built without the
     /// plain-HTTP override can reach an in-process attestation shim through
@@ -12585,6 +12598,7 @@ impl AppCore {
         })?;
         let bus = BroadcastSource::new();
         let cache_clock = CacheClock::default();
+        let proxy_cache = Arc::new(proxy_cache::ProxyCacheStore::default());
         #[cfg(not(target_family = "wasm"))]
         let tor = tor::TorSlot::new(&data_dir, bus.clone());
         Ok(Self {
@@ -12683,7 +12697,9 @@ impl AppCore {
                     bus.clone(),
                     cache_clock,
                     self_ref.clone(),
+                    Arc::clone(&proxy_cache),
                 ),
+                proxy_cache,
                 client_serials: std::sync::atomic::AtomicU64::new(1),
                 #[cfg(feature = "test-support")]
                 client_builds: std::sync::atomic::AtomicU64::new(0),
@@ -17300,15 +17316,17 @@ impl TurnPrep {
         };
         let current = self.turn_client();
         let key_model = prefix_cache::key_model(&self.model, self.resolved_sha256.as_deref());
-        if client_pool::may_carry(
-            &current,
-            &self.db_conn,
-            &self.lineage,
-            self.cache_scope.as_ref(),
-            &key_model,
-            self.cache_clock.now_ms(),
-        )
-        .await
+        if self
+            .pool
+            .may_carry(
+                &current,
+                &self.db_conn,
+                &self.lineage,
+                self.cache_scope.as_ref(),
+                &key_model,
+                self.cache_clock.now_ms(),
+            )
+            .await
         {
             return Ok(());
         }

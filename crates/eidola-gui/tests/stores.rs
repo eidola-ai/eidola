@@ -3362,6 +3362,61 @@ fn two_presses_of_the_proxy_switch_derive_from_each_other(cx: &mut TestAppContex
     );
 }
 
+/// **A key's "cache automatically" switch derives its next press from what
+/// it renders**, so the row advances as the write leaves: two presses are two
+/// presses, and on-then-off persists as off.
+#[gpui::test]
+fn two_presses_of_a_keys_auto_cache_switch_derive_from_each_other(cx: &mut TestAppContext) {
+    let (stores, _backing) = backed_stores(cx);
+    let core = stores.app_core().expect("backed stores carry a core");
+    let id = core
+        .runtime()
+        .block_on(core.create_proxy_key("a tool".to_string()))
+        .expect("mint")
+        .info
+        .id;
+    stores.proxy.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the keys load", |cx| {
+        stores
+            .proxy
+            .read_with(cx, |s, _| s.keys().value().is_some_and(|k| !k.is_empty()))
+    });
+    let auto = |cx: &mut TestAppContext| {
+        stores.proxy.read_with(cx, |s, _| {
+            s.keys()
+                .value()
+                .and_then(|keys| keys.first())
+                .map(|k| k.auto_prompt_cache)
+                .expect("a listed key")
+        })
+    };
+    assert!(!auto(cx), "off by default");
+    let next = !auto(cx);
+    let pressed = id.clone();
+    stores
+        .proxy
+        .update(cx, |s, cx| s.set_key_auto_prompt_cache(pressed, next, cx));
+    assert!(auto(cx), "the row advances as the write leaves");
+    let next = !auto(cx);
+    let pressed = id.clone();
+    stores
+        .proxy
+        .update(cx, |s, cx| s.set_key_auto_prompt_cache(pressed, next, cx));
+    wait_until(cx, "the batch settles", |cx| {
+        stores
+            .proxy
+            .read_with(cx, |s, _| s.any_op_error() || !s.writing())
+    });
+    let stored = core
+        .runtime()
+        .block_on(core.proxy_keys())
+        .expect("keys")
+        .into_iter()
+        .find(|k| k.id == id)
+        .expect("the key");
+    assert!(!stored.auto_prompt_cache, "on then off persists as off");
+}
+
 /// REGRESSION: **a settling write does not revert a sibling's pending edit.**
 ///
 /// An answer is a whole snapshot of the database at the moment *that* write

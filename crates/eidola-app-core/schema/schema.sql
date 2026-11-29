@@ -1268,15 +1268,25 @@ CREATE TABLE proxy_backend (
 --
 -- Revocation is a soft delete: `revoked_at` keeps the row (and
 -- its label) legible after the key stops working.
+--
+-- `auto_prompt_cache` lets the tool's requests that name no
+-- `prompt_cache_key` be sent under a prefix-cache key anyway,
+-- scoped by how their prompt begins (`proxy_cache`). Off by
+-- default: a request that names a cache key is keyed whatever
+-- this says, and one that names none is unkeyed unless the
+-- reader turns this on for that tool.
 -- ============================================================
 CREATE TABLE proxy_key (
-    id            TEXT PRIMARY KEY,             -- UUIDv7
-    label         TEXT NOT NULL,
-    prefix        TEXT NOT NULL,
-    key_hash      TEXT NOT NULL UNIQUE,
-    created_at    INTEGER NOT NULL,
-    last_used_at  INTEGER,
-    revoked_at    INTEGER
+    id                 TEXT PRIMARY KEY,        -- UUIDv7
+    label              TEXT NOT NULL,
+    prefix             TEXT NOT NULL,
+    key_hash           TEXT NOT NULL UNIQUE,
+    created_at         INTEGER NOT NULL,
+    last_used_at       INTEGER,
+    revoked_at         INTEGER,
+    auto_prompt_cache  INTEGER NOT NULL DEFAULT 0 CHECK (
+                           auto_prompt_cache IN (0, 1)
+                       )
 );
 
 CREATE INDEX idx_proxy_key_live

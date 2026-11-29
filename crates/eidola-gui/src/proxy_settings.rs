@@ -262,6 +262,14 @@ impl ProxySettingsView {
         cx.notify();
     }
 
+    /// Turn a key's "cache automatically" on or off. The switch stays where it
+    /// is, so the keyboard stays with it.
+    pub fn set_key_auto_prompt_cache(&mut self, id: String, on: bool, cx: &mut Context<Self>) {
+        self.proxy
+            .update(cx, |s, cx| s.set_key_auto_prompt_cache(id, on, cx));
+        cx.notify();
+    }
+
     /// Acknowledge the generated key. **The value goes with the press** — only
     /// its digest was ever stored, so nothing can bring it back.
     pub fn dismiss_minted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -719,6 +727,19 @@ impl Render for ProxySettingsView {
                 .text_color(theme.muted_foreground.opacity(0.8))
                 .child(msg::proxy_keys_note(cx)),
         );
+        col = col.child(
+            div()
+                .id("proxy-keys-cache-note")
+                .probe(
+                    "settings/proxy/keys/cache-note",
+                    gpui::Role::Label,
+                    msg::proxy_keys_cache_note(cx),
+                )
+                .max_w(px(520.))
+                .text_xs()
+                .text_color(theme.muted_foreground.opacity(0.8))
+                .child(msg::proxy_keys_cache_note(cx)),
+        );
         if let Some((key, label)) = minted {
             col = col.child(self.minted_banner(&key, &label, cx));
         }
@@ -776,6 +797,14 @@ impl Render for ProxySettingsView {
                     if let Some(band) = self.refusal_band(
                         ProxyOp::Revoke(key.id.clone()),
                         &format!("settings/proxy/keys/{index}"),
+                        SharedString::from(key.label.clone()),
+                        cx,
+                    ) {
+                        col = col.child(band);
+                    }
+                    if let Some(band) = self.refusal_band(
+                        ProxyOp::AutoCache(key.id.clone()),
+                        &format!("settings/proxy/keys/{index}/auto-cache"),
                         SharedString::from(key.label.clone()),
                         cx,
                     ) {
@@ -1095,7 +1124,10 @@ impl ProxySettingsView {
         };
         let summary = SharedString::from(format!("{} · {}… · {}", key.label, key.prefix, state));
         let id = key.id.clone();
+        let switch_key = key.id.clone();
         let live = key.is_live();
+        let auto = key.auto_prompt_cache;
+        let auto_name = msg::proxy_key_auto_cache_name(cx, label.to_string());
         h_flex()
             .id(SharedString::from(format!("proxy-key-row-{index}")))
             .track_focus(&self.slot(&key_slot(&key.id), cx))
@@ -1122,7 +1154,40 @@ impl ProxySettingsView {
                     .child(summary),
             )
             .when(live, |el| {
-                el.child(ghost_button_labeled(
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("proxy-key-auto-cache-{index}")))
+                        // The widget is the node; see `serve_switch`.
+                        .probe_bounds(
+                            format!("settings/proxy/keys/{index}/auto-cache"),
+                            gpui::Role::Switch,
+                            auto_name.clone(),
+                        )
+                        .child(
+                            Switch::new(SharedString::from(format!(
+                                "proxy-key-auto-cache-switch-{index}"
+                            )))
+                            .accessibility_label(auto_name)
+                            .small()
+                            .checked(auto)
+                            .on_click(cx.listener(
+                                move |this, checked: &bool, _, cx| {
+                                    this.set_key_auto_prompt_cache(
+                                        switch_key.clone(),
+                                        *checked,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(msg::proxy_key_auto_cache(cx)),
+                )
+                .child(ghost_button_labeled(
                     SharedString::from(format!("proxy-key-revoke-{index}")),
                     SharedString::from(format!("settings/proxy/keys/{index}/revoke")),
                     msg::proxy_key_revoke(cx),

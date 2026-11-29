@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 26;
+const LATEST_VERSION: i64 = 27;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -10350,6 +10350,7 @@ pub struct ProxyKeyRow {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    pub auto_prompt_cache: bool,
 }
 
 /// Read the proxy settings, or `None` when the singleton has never been
@@ -10588,8 +10589,8 @@ async fn expose_proxy_backend_tx_body(
 pub async fn list_proxy_keys(conn: &Connection) -> Result<Vec<ProxyKeyRow>, AppError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, label, prefix, created_at, last_used_at, revoked_at \
-             FROM proxy_key ORDER BY created_at DESC, id DESC",
+            "SELECT id, label, prefix, created_at, last_used_at, revoked_at, \
+             auto_prompt_cache FROM proxy_key ORDER BY created_at DESC, id DESC",
         )
         .await
         .map_err(AppError::db)?;
@@ -10603,6 +10604,7 @@ pub async fn list_proxy_keys(conn: &Connection) -> Result<Vec<ProxyKeyRow>, AppE
             created_at: row.get::<i64>(3).map_err(AppError::db)?,
             last_used_at: row.get::<Option<i64>>(4).map_err(AppError::db)?,
             revoked_at: row.get::<Option<i64>>(5).map_err(AppError::db)?,
+            auto_prompt_cache: row.get::<i64>(6).map_err(AppError::db)? != 0,
         });
     }
     Ok(keys)
@@ -10648,9 +10650,9 @@ pub async fn revoke_proxy_key(conn: &Connection, id: &str, now: i64) -> Result<b
     Ok(affected > 0)
 }
 
-/// The live key with this hash — its id, and when it was last used. The lookup
-/// is by digest, so nothing here ever holds a presented secret beyond the
-/// caller's own frame.
+/// The live key with this hash — its id, when it was last used, and whether
+/// it keys requests that name no cache key. The lookup is by digest, so
+/// nothing here ever holds a presented secret beyond the caller's own frame.
 ///
 /// The `last_used_at` rides along because the caller has to know whether the
 /// stamp it is about to write *changes what any surface shows*: the pane draws
@@ -10660,10 +10662,11 @@ pub async fn revoke_proxy_key(conn: &Connection, id: &str, now: i64) -> Result<b
 pub async fn find_live_proxy_key(
     conn: &Connection,
     key_hash: &str,
-) -> Result<Option<(String, Option<i64>)>, AppError> {
+) -> Result<Option<(String, Option<i64>, bool)>, AppError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, last_used_at FROM proxy_key WHERE key_hash = ?1 AND revoked_at IS NULL",
+            "SELECT id, last_used_at, auto_prompt_cache FROM proxy_key \
+             WHERE key_hash = ?1 AND revoked_at IS NULL",
         )
         .await
         .map_err(AppError::db)?;
@@ -10675,9 +10678,28 @@ pub async fn find_live_proxy_key(
         Some(row) => Ok(Some((
             row.get::<String>(0).map_err(AppError::db)?,
             row.get::<Option<i64>>(1).map_err(AppError::db)?,
+            row.get::<i64>(2).map_err(AppError::db)? != 0,
         ))),
         None => Ok(None),
     }
+}
+
+/// Set whether a live key's requests that name no cache key are keyed
+/// anyway. Answers whether a live row was written (a revoked or unknown key
+/// is not).
+pub async fn set_proxy_key_auto_prompt_cache(
+    conn: &Connection,
+    id: &str,
+    on: bool,
+) -> Result<bool, AppError> {
+    let affected = conn
+        .execute(
+            "UPDATE proxy_key SET auto_prompt_cache = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+            (Value::Text(id.to_string()), Value::Integer(i64::from(on))),
+        )
+        .await
+        .map_err(AppError::db)?;
+    Ok(affected > 0)
 }
 
 /// How many keys are live — what decides whether the proxy has anyone to let

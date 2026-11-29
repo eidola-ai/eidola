@@ -30,6 +30,7 @@ proxy-exposure-note = « Tous les téléchargés » démarre un moteur à la pre
 
 proxy-keys = Clés d'API
 proxy-keys-note = Un outil envoie sa clé comme jeton bearer. Eidola n'en conserve qu'une empreinte : une clé s'affiche une fois et ne peut plus être affichée.
+proxy-keys-cache-note = Une requête qui indique un prompt_cache_key est mise en cache sous une clé propre à Eidola, jamais celle de l'outil, et cette clé change selon le calendrier d'Eidola. « Cache automatique » met aussi en cache les autres requêtes de l'outil, regroupées selon le début de chaque prompt. Le serveur qui répond peut savoir que les requêtes sous une même clé vont ensemble.
 proxy-keys-empty = Aucune clé pour l'instant — rien ne peut atteindre le proxy tant que vous n'en créez pas une.
 proxy-key-label-placeholder = Qu'est-ce qui utilisera cette clé ?
 proxy-key-create = Générer une clé
@@ -40,6 +41,8 @@ proxy-key-unused = jamais utilisée
 proxy-key-used = utilisée
 proxy-key-revoke = Révoquer
 proxy-key-revoke-name = Révoquer la clé nommée { $label }
+proxy-key-auto-cache = Cache automatique
+proxy-key-auto-cache-name = Mettre en cache les requêtes de { $label } qui n'indiquent aucune clé de cache
 
 proxy-key-minted = Copiez-la maintenant. Eidola n'a gardé que son empreinte et ne peut plus l'afficher.
 proxy-key-copy = Copier

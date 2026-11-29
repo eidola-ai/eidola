@@ -239,6 +239,7 @@ fn a_keys_first_use_is_announced_and_its_second_is_not() {
             runtime
                 .block_on(core.authenticate_proxy_key(key.clone()))
                 .expect("auth")
+                .is_some()
         );
         let announced: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|e| e.change)
@@ -256,6 +257,7 @@ fn a_keys_first_use_is_announced_and_its_second_is_not() {
             runtime
                 .block_on(core.authenticate_proxy_key(key))
                 .expect("auth")
+                .is_some()
         );
         let announced: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|e| e.change)
@@ -1342,11 +1344,13 @@ fn a_key_is_shown_once_and_stored_only_as_a_digest() {
             runtime
                 .block_on(core.authenticate_proxy_key(minted.key.clone()))
                 .expect("auth")
+                .is_some()
         );
         assert!(
             !runtime
                 .block_on(core.authenticate_proxy_key(minted.info.prefix.clone()))
-                .expect("auth"),
+                .expect("auth")
+                .is_some(),
             "what the pane shows is not a key"
         );
 
@@ -4080,18 +4084,17 @@ fn a_stream_framed_with_bare_carriage_returns_is_split_into_its_events() {
     });
 }
 
-/// REGRESSION: **a proxied completion carries no prefix-cache key — not one of
-/// this app's, and not one its caller wrote.**
+/// REGRESSION: **a proxied completion that names no cache key carries none,
+/// and a caller's own `cache_key` never travels.**
 ///
-/// The proxy's turn has no lineage: no space, no participant, nothing that
-/// says two requests continue one conversation, so there is nothing for an
-/// app-minted key to be scoped to. And a downstream tool's `cache_key` is a
-/// body field outside the allowlist for the reason `traceparent` is a header
-/// outside its own: a value the caller picks and never rotates, linking every
-/// request it rides on for as long as the tool likes. So even for a model whose
-/// engine caches prefixes, the upstream sees no key either way.
+/// A request with no `prompt_cache_key`, from a key that does not key such
+/// requests, has no lineage to be scoped to. And `cache_key` — Eidola's own
+/// wire member — is outside the allowlist for the reason `traceparent` is a
+/// header outside its own: a value the caller picks and never rotates would
+/// link every request it rides on for as long as the tool likes. So even for a
+/// model whose engine caches prefixes, the upstream sees no key either way.
 #[test]
-fn a_proxied_completion_carries_no_cache_key_even_when_its_caller_sends_one() {
+fn a_proxied_completion_never_forwards_a_callers_cache_key() {
     run(|| {
         let (mock, core, _dir) = core_for(MockConfig {
             chat: ChatBehavior::OkBlocking,
@@ -4162,15 +4165,15 @@ fn a_proxied_completion_travels_padded_to_its_bucket() {
     });
 }
 
-/// **A proxied completion holds the request fee and never declares a cached
-/// prefix** — not one of this app's (it has no lineage, so it carries no key
-/// and has nothing to claim), and not one its caller wrote (`cached_prefix`
-/// is outside the body allowlist: a declaration is priced, and only this app
-/// may say what its own earlier requests left). Even for a model that sells
-/// a cached rate, every hold is the byte contract's, fee included, which the
-/// mock recomputes and would refuse otherwise.
+/// **An unkeyed proxied completion holds the request fee and declares no
+/// cached prefix** — not one of this app's (it names no cache key, so it has
+/// no lineage and nothing to claim), and not one its caller wrote
+/// (`cached_prefix` is outside the body allowlist: a declaration is priced,
+/// and only this app may say what its own earlier requests left). Even for a
+/// model that sells a cached rate, every hold is the byte contract's, fee
+/// included, which the mock recomputes and would refuse otherwise.
 #[test]
-fn a_proxied_completion_holds_the_fee_and_never_declares() {
+fn an_unkeyed_proxied_completion_holds_the_fee_and_never_declares() {
     run(|| {
         let (mock, core, _dir) = core_for(MockConfig {
             chat: ChatBehavior::OkBlocking,
@@ -4210,4 +4213,541 @@ fn a_proxied_completion_holds_the_fee_and_never_declares() {
         }
         assert_eq!(mock.hold_mismatches(), 0);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Prefix-cache keys
+// ---------------------------------------------------------------------------
+
+/// The cached-prompt rate the declaring catalog sells: a quarter credit a
+/// token.
+const CACHED_RATE: (u64, u64) = (1, 4);
+
+/// A catalog that declares MODEL's prefix cache and sells its cached rate,
+/// answered by the harness's caching engine.
+fn caching_config(chat: ChatBehavior) -> MockConfig {
+    MockConfig {
+        chat,
+        declared_prompt_cache: Some(chat_harness::supported_prompt_cache()),
+        cached_prompt_price: Some(CACHED_RATE),
+        engine_prompt_tokens: Some(0),
+        ..Default::default()
+    }
+}
+
+/// A user prompt long enough that a declared prefix has a few quanta to claim.
+fn long_prompt(tag: &str) -> String {
+    format!(
+        "{tag}: {}",
+        "the tide rises and falls twice a day. ".repeat(120)
+    )
+}
+
+/// A completion body for MODEL over `messages`, with `extra` members merged
+/// in.
+fn completion_body(messages: &serde_json::Value, extra: serde_json::Value) -> String {
+    let mut body = serde_json::json!({ "model": MODEL, "messages": messages });
+    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        for (k, v) in extra {
+            body.insert(k.clone(), v.clone());
+        }
+    }
+    body.to_string()
+}
+
+/// Send `body` with `key` and answer the parsed completion, asserting a 200.
+fn complete(core: &Arc<AppCore>, key: &str, body: &str) -> serde_json::Value {
+    let (status, answer) = core
+        .runtime()
+        .block_on(exchange(core, &post("/v1/chat/completions", key, body)));
+    assert_eq!(status, 200, "{answer}");
+    serde_json::from_str(&answer).expect("a JSON completion")
+}
+
+/// The text of an answered completion.
+fn answer_text(answer: &serde_json::Value) -> String {
+    answer["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A second key, for a second tool.
+fn second_key(core: &AppCore) -> (String, String) {
+    let minted = core
+        .runtime()
+        .block_on(core.create_proxy_key("another tool".to_string()))
+        .expect("mint");
+    (minted.info.id, minted.key)
+}
+
+/// The id of the key `armed` minted (the first one).
+fn first_key_id(core: &AppCore) -> String {
+    core.runtime()
+        .block_on(core.proxy_keys())
+        .expect("keys")
+        .into_iter()
+        .find(|k| k.label == "a tool")
+        .expect("the first key")
+        .id
+}
+
+fn sent_keys(mock: &chat_harness::MockServer) -> Vec<Option<String>> {
+    mock.chat_cache_keys()
+}
+
+/// **A request that names a `prompt_cache_key` is sent under a key of
+/// Eidola's own**: well-formed, the same for every request of the lineage,
+/// another for another cache key, and never the caller's value — which
+/// appears nowhere on the wire.
+#[test]
+fn a_request_naming_a_cache_key_is_sent_under_one_of_eidolas_own() {
+    run(|| {
+        let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let messages = serde_json::json!([{"role": "user", "content": "hello"}]);
+        let caller = "my-session-1";
+        for cache_key in [caller, caller, "my-session-2"] {
+            complete(
+                &core,
+                &key,
+                &completion_body(
+                    &messages,
+                    serde_json::json!({"prompt_cache_key": cache_key}),
+                ),
+            );
+        }
+        let keys = sent_keys(&mock);
+        assert_eq!(keys.len(), 3);
+        let keys: Vec<String> = keys.into_iter().map(|k| k.expect("keyed")).collect();
+        for k in &keys {
+            assert!(eidola_common::engine_protocol::is_cache_key_text(k), "{k}");
+            assert_ne!(k, caller);
+        }
+        assert_eq!(keys[0], keys[1], "one lineage, one key");
+        assert_ne!(keys[0], keys[2], "another cache key is another lineage");
+        for raw in mock.chat_raw_bodies() {
+            let text = String::from_utf8(raw).unwrap();
+            assert!(!text.contains(caller), "the caller's value never travels");
+            assert!(!text.contains("prompt_cache_key"), "nor its member");
+        }
+        // And the Record says a key was sent, never which.
+        for row in completion_rows(&core) {
+            let detail = core
+                .runtime()
+                .block_on(core.request_detail(row.id.clone()))
+                .expect("detail")
+                .expect("row");
+            let body = String::from_utf8(detail.request_body.expect("body")).unwrap();
+            for k in &keys {
+                assert!(!body.contains(k.as_str()), "{body}");
+            }
+            assert!(body.contains("withheld"), "{body}");
+        }
+    });
+}
+
+/// **Two tools never share a lineage**, whatever they call their caches: a
+/// lineage is scoped by the proxy key that authenticated it.
+#[test]
+fn two_tools_naming_one_cache_key_are_sent_two_keys() {
+    run(|| {
+        let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+        with_account(&core);
+        let first = armed(&core);
+        let (_, second) = second_key(&core);
+        let core = Arc::new(core);
+        let body = completion_body(
+            &serde_json::json!([{"role": "user", "content": "hello"}]),
+            serde_json::json!({"prompt_cache_key": "default"}),
+        );
+        complete(&core, &first, &body);
+        complete(&core, &second, &body);
+        let keys = sent_keys(&mock);
+        assert!(keys[0].is_some() && keys[1].is_some());
+        assert_ne!(keys[0], keys[1]);
+    });
+}
+
+/// **A request that names no cache key is keyed only where its proxy key
+/// says** — and then scoped by how its prompt begins: requests whose first
+/// message is the same share a key, one that begins otherwise gets another.
+/// Turning the setting off forgets every lineage it allowed.
+#[test]
+fn a_request_naming_no_cache_key_is_keyed_only_where_its_key_allows() {
+    run(|| {
+        let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+        with_account(&core);
+        let key = armed(&core);
+        let id = first_key_id(&core);
+        let core = Arc::new(core);
+        let session = |first: &str, second: &str| {
+            completion_body(
+                &serde_json::json!([
+                    {"role": "system", "content": first},
+                    {"role": "user", "content": second},
+                ]),
+                serde_json::json!({}),
+            )
+        };
+        complete(&core, &key, &session("you are a coder", "one"));
+        assert_eq!(sent_keys(&mock), vec![None], "off by default");
+
+        assert!(
+            core.runtime()
+                .block_on(core.set_proxy_key_auto_prompt_cache(id.clone(), true))
+                .expect("set")
+        );
+        let listed = core.runtime().block_on(core.proxy_keys()).expect("keys");
+        assert!(
+            listed
+                .iter()
+                .find(|k| k.id == id)
+                .unwrap()
+                .auto_prompt_cache
+        );
+        complete(&core, &key, &session("you are a coder", "one"));
+        complete(&core, &key, &session("you are a coder", "two"));
+        complete(&core, &key, &session("you are a poet", "one"));
+        let keys = sent_keys(&mock);
+        assert!(keys[1..].iter().all(Option::is_some), "{keys:?}");
+        assert_eq!(keys[1], keys[2], "one head, one lineage");
+        assert_ne!(keys[1], keys[3], "another head, another lineage");
+        assert_eq!(core.test_proxy_cache_lineages(), 2);
+
+        core.runtime()
+            .block_on(core.set_proxy_key_auto_prompt_cache(id, false))
+            .expect("unset");
+        assert_eq!(
+            core.test_proxy_cache_lineages(),
+            0,
+            "the lineages the setting allowed are forgotten with it"
+        );
+        complete(&core, &key, &session("you are a coder", "one"));
+        assert_eq!(sent_keys(&mock).last().unwrap(), &None);
+    });
+}
+
+/// **A lineage's key is rotated by the app's own rule**: idle past the
+/// catalog's idle limit, its next request carries a fresh key.
+#[test]
+fn a_proxied_lineages_key_is_replaced_once_idle() {
+    run(|| {
+        let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let body = completion_body(
+            &serde_json::json!([{"role": "user", "content": "hello"}]),
+            serde_json::json!({"prompt_cache_key": "s"}),
+        );
+        complete(&core, &key, &body);
+        core.test_advance_cache_clock(chat_harness::CACHE_IDLE_TTL_SECS * 1000);
+        complete(&core, &key, &body);
+        let keys = sent_keys(&mock);
+        assert!(keys[0].is_some() && keys[1].is_some());
+        assert_ne!(keys[0], keys[1], "an idle lineage gets a fresh key");
+    });
+}
+
+/// **A model whose catalog row declares no prefix cache is sent no key**,
+/// whatever its caller names.
+#[test]
+fn a_model_without_a_declared_prefix_cache_is_sent_no_key_by_the_proxy() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        complete(
+            &core,
+            &key,
+            &completion_body(
+                &serde_json::json!([{"role": "user", "content": "hello"}]),
+                serde_json::json!({"prompt_cache_key": "s"}),
+            ),
+        );
+        assert_eq!(sent_keys(&mock), vec![None]);
+        assert_eq!(core.test_proxy_cache_lineages(), 0);
+    });
+}
+
+/// **A lineage's next request declares what its last answered one left**, on
+/// both transports, and is held by the declaration — well under what the
+/// same body holds undeclared — at the engine's own arithmetic.
+#[test]
+fn a_proxied_request_declares_what_its_lineage_left() {
+    run(|| {
+        let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkStreaming));
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let cache = serde_json::json!({"prompt_cache_key": "s"});
+        let mut messages = vec![
+            serde_json::json!({"role": "system", "content": "you are a coder"}),
+            serde_json::json!({"role": "user", "content": long_prompt("one")}),
+        ];
+        let first = complete(
+            &core,
+            &key,
+            &completion_body(&messages.clone().into(), cache.clone()),
+        );
+        messages.push(serde_json::json!({"role": "assistant", "content": answer_text(&first)}));
+        messages.push(serde_json::json!({"role": "user", "content": "and why twice?"}));
+        complete(
+            &core,
+            &key,
+            &completion_body(&messages.clone().into(), cache.clone()),
+        );
+        // The streaming transport declares too.
+        messages.push(serde_json::json!({"role": "assistant", "content": "because of the moon"}));
+        messages.push(serde_json::json!({"role": "user", "content": "and at the poles?"}));
+        let mut streamed = cache.clone();
+        streamed["stream"] = serde_json::json!(true);
+        let (status, _) = core.runtime().block_on(exchange(
+            &core,
+            &post(
+                "/v1/chat/completions",
+                &key,
+                &completion_body(&messages.into(), streamed),
+            ),
+        ));
+        assert_eq!(status, 200);
+
+        let bodies = mock.chat_bodies();
+        let charges = mock.chat_charges();
+        assert_eq!(bodies.len(), 3);
+        assert!(
+            bodies[0].get("cached_prefix").is_none(),
+            "nothing to declare yet"
+        );
+        for (body, charge) in bodies.iter().zip(&charges).skip(1) {
+            let cached = body["cached_prefix"]["cached_tokens"]
+                .as_u64()
+                .expect("a declaration");
+            assert!(cached > 0 && cached % 256 == 0, "{cached}");
+            let held = charge.expect("a hold");
+            assert!(held < undeclared_hold(body), "{held} vs undeclared");
+        }
+        assert_eq!(mock.declaration_mismatches(), 0, "every declaration exact");
+        assert_eq!(mock.hold_mismatches(), 0, "every hold the worst case");
+        assert_eq!(mock.declared_refusals(), 0);
+    });
+}
+
+/// **A declaration the engine refuses is sent once more, undeclared**, and
+/// the caller sees only the answer: the refused exchange is in the Record,
+/// its hold settled, and nothing is left spending.
+#[test]
+fn a_refused_proxy_declaration_is_sent_again_undeclared() {
+    for stream in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkStreaming));
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let cache = serde_json::json!({"prompt_cache_key": "s", "stream": stream});
+            let mut messages =
+                vec![serde_json::json!({"role": "user", "content": long_prompt("one")})];
+            let (status, first) = core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &completion_body(&messages.clone().into(), cache.clone()),
+                ),
+            ));
+            assert_eq!(status, 200, "{first}");
+            messages.push(serde_json::json!({"role": "assistant", "content": "the moon"}));
+            messages.push(serde_json::json!({"role": "user", "content": "and why twice?"}));
+            mock.refuse_next_declared("cached_prefix_missing");
+            let (status, answer) = core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &completion_body(&messages.into(), cache),
+                ),
+            ));
+            assert_eq!(status, 200, "the caller sees the answer: {answer}");
+
+            let bodies = mock.chat_bodies();
+            assert_eq!(
+                bodies.len(),
+                3,
+                "one request, then the refused one and its resend"
+            );
+            assert!(
+                bodies[1].get("cached_prefix").is_some(),
+                "the refused one declared"
+            );
+            assert!(
+                bodies[2].get("cached_prefix").is_none(),
+                "the resend does not"
+            );
+            assert_eq!(mock.declared_refusals(), 1);
+            let keys = sent_keys(&mock);
+            assert_eq!(keys[1], keys[2], "the resend keeps the lineage's key");
+            let rows = completion_rows(&core);
+            assert_eq!(rows.len(), 3, "the refused exchange is recorded");
+            assert!(
+                rows.iter().any(|r| r.response_status == Some(409)
+                    && r.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("cached_prefix_missing"))),
+                "{rows:?}"
+            );
+            let wallet = core
+                .runtime()
+                .block_on(core.wallet_lifecycle())
+                .expect("wallet");
+            assert!(
+                wallet.iter().all(|c| c.state != "spending"),
+                "every hold settled: {wallet:?}"
+            );
+        });
+    }
+}
+
+/// **The undeclared resend never converts account credit.** A wallet that
+/// covers the declared hold but not the undeclared one, beside an account with
+/// plenty of credit: the refused request is charged its fee, the resend cannot
+/// be paid from what is held, and the caller is refused as unfunded — with no
+/// issuance asked for and no undeclared request sent. Whoever can empty an
+/// engine's cache must not choose when this client converts.
+#[test]
+fn the_proxys_undeclared_resend_never_converts() {
+    for stream in [false, true] {
+        run(move || {
+            let cache = serde_json::json!({"prompt_cache_key": "s", "stream": stream});
+            let first_body = completion_body(
+                &serde_json::json!([{"role": "user", "content": long_prompt("one")}]),
+                cache.clone(),
+            );
+            // The first request's hold, measured on a core of its own.
+            let first_hold = {
+                let (mock, core, _dir) =
+                    core_for(caching_config(ChatBehavior::StreamingWithMetadataRefund));
+                with_account(&core);
+                let key = armed(&core);
+                let core = Arc::new(core);
+                let (status, _) = core.runtime().block_on(exchange(
+                    &core,
+                    &post("/v1/chat/completions", &key, &first_body),
+                ));
+                assert_eq!(status, 200);
+                mock.chat_charges()[0].expect("a hold")
+            };
+            let (mock, core, _dir) =
+                core_for(caching_config(ChatBehavior::StreamingWithMetadataRefund));
+            with_account(&core);
+            core.runtime()
+                .block_on(core.account_allocate(first_hold as i64))
+                .expect("exactly the first request's hold");
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let (status, first) = core.runtime().block_on(exchange(
+                &core,
+                &post("/v1/chat/completions", &key, &first_body),
+            ));
+            assert_eq!(status, 200, "{first}");
+            let issuances = mock.issuance_requests();
+            mock.refuse_next_declared("cached_prefix_missing");
+            let second = completion_body(
+                &serde_json::json!([
+                    {"role": "user", "content": long_prompt("one")},
+                    {"role": "assistant", "content": "the moon"},
+                    {"role": "user", "content": "and why?"},
+                ]),
+                cache,
+            );
+            let (status, answer) = core.runtime().block_on(exchange(
+                &core,
+                &post("/v1/chat/completions", &key, &second),
+            ));
+            assert_eq!(status, 402, "refused as unfunded: {answer}");
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 2, "no undeclared request was sent");
+            assert!(bodies[1].get("cached_prefix").is_some());
+            assert_eq!(
+                mock.issuance_requests(),
+                issuances,
+                "nothing was asked of the account"
+            );
+        });
+    }
+}
+
+/// **A lineage's requests share one client while they share a key**, as a
+/// conversation's do, and its client is kept for its next request; another
+/// lineage's requests ride another.
+#[test]
+fn a_proxied_lineage_keeps_one_client_while_its_key_holds() {
+    run(|| {
+        let (_mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let body = |cache: &str| {
+            completion_body(
+                &serde_json::json!([{"role": "user", "content": "hello"}]),
+                serde_json::json!({"prompt_cache_key": cache}),
+            )
+        };
+        complete(&core, &key, &body("a"));
+        complete(&core, &key, &body("a"));
+        complete(&core, &key, &body("b"));
+        let pooled = core.test_pooled_clients();
+        assert_eq!(pooled.len(), 2, "{pooled:?}");
+        assert!(pooled.iter().all(|(kind, _, _)| kind == "proxy"));
+        assert_ne!(pooled[0].2, pooled[1].2, "two lineages, two clients");
+    });
+}
+
+/// **Revoking a key forgets its tool's lineages**, and withdrawing the
+/// backend forgets every lineage of it.
+#[test]
+fn a_revoked_key_or_a_withdrawn_backend_forgets_its_lineages() {
+    run(|| {
+        let (_mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+        with_account(&core);
+        let first = armed(&core);
+        let first_id = first_key_id(&core);
+        let (_, second) = second_key(&core);
+        let core = Arc::new(core);
+        let body = completion_body(
+            &serde_json::json!([{"role": "user", "content": "hello"}]),
+            serde_json::json!({"prompt_cache_key": "s"}),
+        );
+        complete(&core, &first, &body);
+        complete(&core, &second, &body);
+        assert_eq!(core.test_proxy_cache_lineages(), 2);
+        core.runtime()
+            .block_on(core.revoke_proxy_key(first_id))
+            .expect("revoke");
+        assert_eq!(core.test_proxy_cache_lineages(), 1);
+        core.runtime()
+            .block_on(core.set_proxy_backend_exposed("eidola".into(), false))
+            .expect("withdraw");
+        assert_eq!(core.test_proxy_cache_lineages(), 0);
+    });
+}
+
+/// The hold the byte contract gives `body` at the harness's rates (one credit
+/// a prompt and a completion token): the fee, the chargeable prompt, the
+/// ceiling.
+fn undeclared_hold(body: &serde_json::Value) -> u128 {
+    let messages = body["messages"].as_array().expect("messages array");
+    let tools = body
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(Vec::as_slice);
+    chat_harness::REQUEST_FEE
+        + u128::from(eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens())
+        + u128::from(body["max_completion_tokens"].as_u64().expect("ceiling"))
 }

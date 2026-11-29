@@ -64,6 +64,8 @@ pub enum ProxyOp {
     /// the operation itself have to mean the same slot.
     CreateKey,
     Revoke(String),
+    /// One key's "cache automatically" switch.
+    AutoCache(String),
 }
 
 /// What one settings write assigns — and, read back from a snapshot, what that
@@ -169,6 +171,11 @@ pub struct ProxyStore {
     /// superseded write in the chain lands accepted, and restored when the
     /// chain's current write is refused. See [`Self::settle_settings`].
     restore: HashMap<ProxyOp, SettingsEdit>,
+    /// **The same, for each key's "cache automatically" switch**: what the
+    /// database is known to hold for that key's flag, present exactly while a
+    /// chain of writes to it is in flight. See
+    /// [`Self::set_key_auto_prompt_cache`].
+    key_restore: HashMap<String, bool>,
     /// Why the listener is not running, when the reader asked for it to be.
     /// Separate from `op_errors` because the write succeeded — what failed is
     /// the socket, and the two want different words. Typed for the same
@@ -192,6 +199,7 @@ impl ProxyStore {
             next_op_gen: 0,
             op_errors: HashMap::new(),
             restore: HashMap::new(),
+            key_restore: HashMap::new(),
             listen_error: None,
             minted: None,
         }
@@ -218,6 +226,7 @@ impl ProxyStore {
             next_op_gen: 0,
             op_errors: HashMap::new(),
             restore: HashMap::new(),
+            key_restore: HashMap::new(),
             listen_error: None,
             minted: None,
         }
@@ -314,7 +323,7 @@ impl ProxyStore {
     ) {
         self.op_errors.retain(|op, _| match op {
             ProxyOp::Backend(id) => backends.is_none_or(|ids| ids.contains(id)),
-            ProxyOp::Revoke(id) => keys.is_none_or(|ids| ids.contains(id)),
+            ProxyOp::Revoke(id) | ProxyOp::AutoCache(id) => keys.is_none_or(|ids| ids.contains(id)),
             _ => true,
         });
     }
@@ -675,6 +684,72 @@ impl ProxyStore {
                 }
             },
         );
+    }
+
+    /// Set whether a key's requests that name no `prompt_cache_key` are sent
+    /// under a prefix-cache key anyway.
+    ///
+    /// **The row advances as the write leaves** (the settings controls' rule):
+    /// the switch derives its next press from the row it renders, so a row
+    /// left at the stored value until the round trip settled would make two
+    /// presses one. **And a refused write takes the row back itself**, before
+    /// the resolving read is issued, to what the database is known to hold
+    /// for that key's flag — captured when the chain's first write leaves and
+    /// advanced when a superseded write in it lands accepted — so a refusal
+    /// followed by a failed read never leaves a value on screen the database
+    /// refused.
+    pub fn set_key_auto_prompt_cache(&mut self, id: String, on: bool, cx: &mut Context<Self>) {
+        let op = ProxyOp::AutoCache(id.clone());
+        if let Some(current) = self.key_auto_prompt_cache(&id) {
+            self.key_restore.entry(id.clone()).or_insert(current);
+        }
+        self.set_key_flag(&id, on);
+        let landed_id = id.clone();
+        let landed = op.clone();
+        self.start_op(
+            op,
+            cx,
+            move |core| async move {
+                bridge(core, move |c| async move {
+                    c.set_proxy_key_auto_prompt_cache(id, on).await
+                })
+                .await
+            },
+            move |this, landing, result, _cx| match (landing, result) {
+                (Landing::Superseded, Ok(_)) => {
+                    this.key_restore.insert(landed_id, on);
+                }
+                (Landing::Superseded, Err(_)) => {}
+                (Landing::Current, Ok(_)) => {
+                    this.key_restore.remove(&landed_id);
+                }
+                (Landing::Current, Err(e)) => {
+                    if let Some(confirmed) = this.key_restore.remove(&landed_id) {
+                        this.set_key_flag(&landed_id, confirmed);
+                    }
+                    this.op_errors.insert(landed, e);
+                }
+            },
+        );
+    }
+
+    /// A key's flag as the cached listing holds it.
+    fn key_auto_prompt_cache(&self, id: &str) -> Option<bool> {
+        self.keys
+            .value()?
+            .iter()
+            .find(|key| key.id == id)
+            .map(|key| key.auto_prompt_cache)
+    }
+
+    fn set_key_flag(&mut self, id: &str, on: bool) {
+        if let Some(key) = self
+            .keys
+            .value_mut()
+            .and_then(|keys| keys.iter_mut().find(|key| key.id == id))
+        {
+            key.auto_prompt_cache = on;
+        }
     }
 
     /// A write through `update_proxy_settings`, which is column-partial: the

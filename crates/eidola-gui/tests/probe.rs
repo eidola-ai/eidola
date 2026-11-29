@@ -9983,6 +9983,7 @@ fn proxy_keys_fixture() -> Vec<eidola_app_core::proxy::ProxyKeyInfo> {
             created_at: 0,
             last_used_at: None,
             revoked_at: None,
+            auto_prompt_cache: false,
         },
         eidola_app_core::proxy::ProxyKeyInfo {
             id: "k-dead".into(),
@@ -9991,6 +9992,7 @@ fn proxy_keys_fixture() -> Vec<eidola_app_core::proxy::ProxyKeyInfo> {
             created_at: 0,
             last_used_at: Some(1),
             revoked_at: Some(2),
+            auto_prompt_cache: false,
         },
     ]
 }
@@ -10707,6 +10709,7 @@ fn a_key_waiting_to_be_read_withholds_the_verb_that_would_replace_it(cx: &mut Te
                 created_at: 0,
                 last_used_at: None,
                 revoked_at: None,
+                auto_prompt_cache: false,
             },
             key: "eid-Qq11Ww-the-whole-secret".into(),
         });

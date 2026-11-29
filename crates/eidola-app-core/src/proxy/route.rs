@@ -50,13 +50,16 @@ use super::LocalExposure;
 use crate::changes::Change;
 use crate::error::AppError;
 use crate::peer_read::MAX_RESPONSE_BYTES;
+use crate::prefix_cache::{CacheScope, KeyIdentity, ResumePoint};
+use crate::proxy_cache::{ProxyCacheStore, ProxyClaim, ProxyLineage};
 use crate::recorded::{RecordedBody, recorded_answer, recorded_cut_answer, recorded_request};
 use crate::whole_answer::WholeAnswer;
 use crate::{
-    ChargePricing, EidolaResolved, Inner, ModelInfo, backends, db, estimate_charge_credits,
-    fetch_models, find_event_boundary, flush_attestations, is_event_stream, local_models, now_ms,
-    parse_server_error_message,
+    ChargePricing, EidolaResolved, Inner, ModelInfo, backends, client_pool, db, fetch_models,
+    fetch_models_on, find_event_boundary, flush_attestations, is_event_stream, local_models,
+    now_ms, parse_server_error_message,
 };
+use eidola_common::engine_protocol::{CACHED_PREFIX_MEMBER, CachedPrefix};
 
 /// How long one backend has to answer `/v1/models` before it is treated as
 /// unavailable for this listing.
@@ -443,6 +446,15 @@ pub struct ProxyChatRequest {
     /// them to their rule, and an external backend to its own.
     pub continue_final_message: Option<Value>,
     pub add_generation_prompt: Option<Value>,
+    /// The caller's `prompt_cache_key` (the OpenAI field), when it sent a
+    /// string. **Never forwarded**: it names the caller's lineage
+    /// ([`crate::proxy_cache::ProxyLineage`]), whose own random key is what a
+    /// keyed request carries.
+    pub prompt_cache_key: Option<String>,
+    /// The tool that sent the request, as its proxy key authenticated it.
+    /// Not read from the body: the surface that authenticated the request
+    /// sets it. A request with none is never keyed.
+    pub caller: Option<super::ProxyCaller>,
 }
 
 impl ProxyChatRequest {
@@ -501,7 +513,30 @@ impl ProxyChatRequest {
                 .unwrap_or(false),
             continue_final_message: object.get("continue_final_message").cloned(),
             add_generation_prompt: object.get("add_generation_prompt").cloned(),
+            prompt_cache_key: object
+                .get("prompt_cache_key")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            caller: None,
         })
+    }
+
+    /// Whether this request asks for a new assistant turn, so that its
+    /// prompt ends at the template's generation prompt and its answered
+    /// prompt is an **anchor** a later request may declare
+    /// ([`crate::prefix_cache::ResumePoint`]): it does not continue a final
+    /// message, and does not ask to leave the generation prompt off. A value
+    /// other than the plain one in either field is no anchor.
+    fn asks_for_a_new_turn(&self) -> bool {
+        let continues = self
+            .continue_final_message
+            .as_ref()
+            .is_some_and(|v| v != &Value::Bool(false));
+        let no_generation_prompt = self
+            .add_generation_prompt
+            .as_ref()
+            .is_some_and(|v| v != &Value::Bool(true));
+        !continues && !no_generation_prompt
     }
 
     /// The tool schemas as the pricing contract wants them — an empty slice
@@ -550,6 +585,42 @@ struct ProxyRoute {
     /// it.
     #[allow(dead_code)]
     engine_lease: Option<local_models::EngineLease>,
+    /// The client a keyed request's lineage sends on ([`client_pool`]): its
+    /// pooled one while the lineage's key holds, otherwise a fresh one that
+    /// binds to the key its request claims. `None` for every other route,
+    /// which builds its own client with an attestation observer.
+    turn_client: Option<Arc<client_pool::TurnClient>>,
+    /// What a `turn_client` route needs to record the connections its
+    /// responses name, and to replace its client.
+    keyed_eidola: Option<KeyedEidola>,
+    /// The request's prefix-cache lineage and key scope, when it is sent
+    /// under a key.
+    cache: Option<RouteCache>,
+}
+
+/// The Eidola backend a `turn_client` route talks to, as it was resolved.
+struct KeyedEidola {
+    eidola: EidolaResolved,
+    provider_id: String,
+}
+
+/// A keyed request's prefix-cache scope and everything its claim needs
+/// ([`proxy_keyed_body`]).
+struct RouteCache {
+    lineage: ProxyLineage,
+    scope: CacheScope,
+    /// The weights the key is bound to ([`crate::prefix_cache::key_model`]).
+    key_model: String,
+    /// The store's epoch when the request was prepared.
+    epoch: u64,
+    /// The model's window, which bounds a declaration (`0` where unknown).
+    context_length: u64,
+    store: Arc<ProxyCacheStore>,
+    pool: Arc<client_pool::ClientPool>,
+    clock: crate::CacheClock,
+    /// Which of the lineage's keys the request's claim handed out, once the
+    /// transport has asked for its body.
+    claimed: Arc<Mutex<Option<KeyIdentity>>>,
 }
 
 /// A completion that has passed its preflight: a route, the body it will send,
@@ -563,6 +634,8 @@ struct ProxyPreflight {
     /// How a non-streamed completion gets its whole answer from this route's
     /// backend.
     whole: WholeAnswer,
+    /// The cached prefix `body` declares, if it declares one.
+    declared: Option<CachedPrefix>,
 }
 
 /// Everything a post-send attestation flush needs.
@@ -576,6 +649,43 @@ struct AttestationSink {
 }
 
 impl ProxyRoute {
+    /// Adopt the `connection` row of the connection that carried a response
+    /// (`connection`, as the response names it), or of any handshake since
+    /// the last flush — whichever way this route records. A `turn_client`
+    /// route's responses name their connection and the attestation it passed
+    /// ([`client_pool::TurnClient::connection_of`]), which may be one an
+    /// earlier request of the lineage opened; every other attested route
+    /// flushes its observer ([`Self::flush_new_attestations`]). Returns
+    /// whether the request now names another row, so the caller can
+    /// announce it.
+    async fn record_carrier(
+        &mut self,
+        db_conn: &turso::Connection,
+        connection: Option<crate::transport::ConnectionInfo>,
+    ) -> bool {
+        let (Some(client), Some(keyed)) = (&self.turn_client, &self.keyed_eidola) else {
+            return self.flush_new_attestations(db_conn).await;
+        };
+        match client
+            .connection_of(
+                connection,
+                db_conn,
+                &keyed.provider_id,
+                &self.base_url,
+                now_ms(),
+            )
+            .await
+        {
+            Ok(Some(row)) if self.connection_id.as_ref() != Some(&row) => {
+                self.connection_id = Some(row);
+                true
+            }
+            // The same row, no row (nothing the transport could name), or a
+            // failed write: best-effort like every other Record write here.
+            _ => false,
+        }
+    }
+
     /// Persist any attestation captured since the last flush, adopting the
     /// connection it opened.
     ///
@@ -825,6 +935,7 @@ impl Inner {
         &self,
         target: &crate::utility::UtilityTarget,
         epoch: local_models::BackendEpoch,
+        request: &ProxyChatRequest,
     ) -> Result<ProxyRoute, AppError> {
         let backend = &target.backend;
         let now = now_ms();
@@ -935,6 +1046,9 @@ impl Inner {
                     attestations: None,
                     declared_max_output: None,
                     engine_lease: Some(lease),
+                    turn_client: None,
+                    keyed_eidola: None,
+                    cache: None,
                 })
             }
             backends::BackendKind::OpenAi => {
@@ -966,6 +1080,9 @@ impl Inner {
                     attestations: None,
                     declared_max_output: None,
                     engine_lease: None,
+                    turn_client: None,
+                    keyed_eidola: None,
+                    cache: None,
                 })
             }
             backends::BackendKind::Eidola => {
@@ -976,6 +1093,28 @@ impl Inner {
                 )?;
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
+                // **A request that may be sent under a prefix-cache key goes
+                // out on its lineage's client**, as a turn's does.
+                if let Some(lineage) = request.caller.as_ref().and_then(|caller| {
+                    ProxyLineage::of(
+                        &caller.key_id,
+                        caller.auto_prompt_cache,
+                        &backend.id,
+                        &target.canonical,
+                        request.prompt_cache_key.as_deref(),
+                        request.tool_schemas(),
+                        &request.messages,
+                    )
+                }) {
+                    return Box::pin(self.open_keyed_eidola_route(
+                        target,
+                        eidola,
+                        &db_conn,
+                        provider_id,
+                        lineage,
+                    ))
+                    .await;
+                }
                 // **The observer is what makes this a recording route.** A
                 // chore's client is built without one, so the handshake is
                 // verified and then forgotten; here it becomes an
@@ -1077,9 +1216,161 @@ impl Inner {
                     }),
                     declared_max_output: entry.max_output_tokens,
                     engine_lease: None,
+                    turn_client: None,
+                    keyed_eidola: None,
+                    cache: None,
                 })
             }
         }
+    }
+
+    /// Open an Eidola route for a request that may be sent under a
+    /// prefix-cache key: one whose caller named a cache key, or whose proxy
+    /// key keys requests that name none ([`ProxyLineage::of`]).
+    ///
+    /// **Its requests go out on the lineage's client** ([`client_pool`]): the
+    /// pooled one while the lineage's key holds under this configuration, and
+    /// otherwise a fresh one, which the request's claim binds to the key it
+    /// is handed. So a lineage's requests share one isolation group, its
+    /// connections and (over Tor or a SOCKS pool) one circuit or proxy, while
+    /// they share a key, and no others ride it. The catalog fetch rides it
+    /// too, as a turn's does. Its connections are recorded as the responses
+    /// name them ([`ProxyRoute::record_carrier`]), so no observer is needed.
+    ///
+    /// Whether the request is keyed is known only from the catalog: a model
+    /// that declares no prefix cache is sent no key, on a client of its own
+    /// rather than the lineage's.
+    async fn open_keyed_eidola_route(
+        &self,
+        target: &crate::utility::UtilityTarget,
+        eidola: EidolaResolved,
+        db_conn: &turso::Connection,
+        provider_id: String,
+        lineage: ProxyLineage,
+    ) -> Result<ProxyRoute, AppError> {
+        let backend = &target.backend;
+        let now = now_ms();
+        let pooled = self
+            .client_pool
+            .checkout(
+                &client_pool::Lineage::Proxy(lineage.clone()),
+                &self.client_identity(&eidola),
+                db_conn,
+            )
+            .await;
+        let mut client = match pooled {
+            Some(client) => client,
+            None => self.fresh_turn_client(&eidola).await?,
+        };
+        // **The same deadline every other catalog read takes.**
+        let (models, carried_by) = match tokio::time::timeout(
+            model_list_timeout() + eidola.connection_allowance(),
+            fetch_models_on(client.client(), &eidola.base_url),
+        )
+        .await
+        {
+            Ok(fetched) => fetched?,
+            Err(_) => {
+                return Err(AppError::Network {
+                    message: format!("`{}` did not answer its model catalog in time", backend.id),
+                });
+            }
+        };
+        let connection_id = client
+            .connection_of(carried_by, db_conn, &provider_id, &eidola.base_url, now)
+            .await?;
+        if connection_id.is_some() {
+            self.bus.emit(Change::Record);
+        }
+        let entry = crate::find_catalog_entry(&models.data, &target.model).ok_or_else(|| {
+            AppError::ModelUnavailable {
+                model: target.canonical.clone(),
+            }
+        })?;
+        // Bound to the weights the catalog names now, as a turn's key is: a
+        // followed tag that moves is another model to its key.
+        let weights = entry
+            .sha256
+            .as_deref()
+            .filter(|hex| eidola_common::model_reference::is_digest_hex(hex));
+        let cache = entry.declared_prompt_cache().map(|policy| RouteCache {
+            lineage,
+            scope: CacheScope {
+                policy,
+                trust_domain: eidola.cache_trust_domain(),
+            },
+            key_model: crate::prefix_cache::key_model(&target.canonical, weights),
+            epoch: self.proxy_cache.epoch(),
+            context_length: entry.context_length,
+            store: Arc::clone(&self.proxy_cache),
+            pool: Arc::clone(&self.client_pool),
+            clock: self.cache_clock.clone(),
+            claimed: Arc::new(Mutex::new(None)),
+        });
+        // A request that turns out to carry no key never rides a client bound
+        // to one: only the catalog fetch of its own lineage did.
+        if cache.is_none() && client.carrying().is_some() {
+            client = self.fresh_turn_client(&eidola).await?;
+        }
+        Ok(ProxyRoute {
+            client: client.client().clone(),
+            base_url: eidola.base_url.clone(),
+            wire_model: target.model.clone(),
+            canonical: target.canonical.clone(),
+            backend_id: backend.id.clone(),
+            to_gateway: true,
+            pricing: Some(ChargePricing::from_catalog(&entry.pricing)),
+            external_auth: None,
+            transport: eidola.transport.clone(),
+            connection_id,
+            attestations: None,
+            declared_max_output: entry.max_output_tokens,
+            engine_lease: None,
+            turn_client: Some(client),
+            keyed_eidola: Some(KeyedEidola {
+                eidola,
+                provider_id,
+            }),
+            cache,
+        })
+    }
+
+    /// Make sure a keyed route's client may carry its next request, and give
+    /// the route a fresh one when it may not ([`client_pool::ClientPool::
+    /// may_carry`]): a pooled client whose key was replaced, has gone idle
+    /// past its limit or is due to rotate, or one retired by a trust change.
+    /// A no-op for every other route.
+    async fn ready_keyed_client(
+        &self,
+        route: &mut ProxyRoute,
+        db_conn: &turso::Connection,
+    ) -> Result<(), AppError> {
+        let (Some(current), Some(keyed)) = (&route.turn_client, &route.keyed_eidola) else {
+            return Ok(());
+        };
+        let carries = match &route.cache {
+            Some(cache) => {
+                self.client_pool
+                    .may_carry(
+                        current,
+                        db_conn,
+                        &client_pool::Lineage::Proxy(cache.lineage.clone()),
+                        Some(&cache.scope),
+                        &cache.key_model,
+                        self.cache_clock.now_ms(),
+                    )
+                    .await
+            }
+            None => current.carrying().is_none(),
+        };
+        if carries {
+            return Ok(());
+        }
+        self.client_pool.evict(current);
+        let fresh = self.fresh_turn_client(&keyed.eidola).await?;
+        route.client = fresh.client().clone();
+        route.turn_client = Some(fresh);
+        Ok(())
     }
 
     /// Give a plain route its `connection` row — **once a send is about to be
@@ -1312,41 +1603,47 @@ impl Inner {
         stream: bool,
     ) -> Result<ProxyPreflight, AppError> {
         let (target, epoch) = self.resolve_proxy_target(&request.model).await?;
-        let route = self.open_proxy_route(&target, epoch).await?;
+        let route = self.open_proxy_route(&target, epoch, request).await?;
         let max_completion_tokens =
             Self::proxy_completion_budget(request, route.declared_max_output);
         // A non-streamed completion from a backend that answers chat only as
         // a stream asks it for one, assembled into the answer
         // (`whole_answer`).
         let whole = WholeAnswer::for_backend(target.kind);
-        let body = Self::proxy_request_body(
+        let mut body = Self::proxy_request_body(
             request,
             &route.wire_model,
             max_completion_tokens,
             stream || whole.streams(),
         );
+        // A keyed request carries the placeholder until its key is claimed
+        // as the body is written ([`proxy_keyed_body`]); the body the Record
+        // keeps never holds a key.
+        if route.cache.is_some()
+            && let Some(object) = body.as_object_mut()
+        {
+            object.insert(
+                "cache_key".to_string(),
+                Value::String(crate::CACHE_KEY_PLACEHOLDER.to_string()),
+            );
+        }
 
-        let cfg = self.load_config();
-        let now = now_ms();
         let db_conn = self.db_conn().await?;
         let mut spend = None;
+        let mut declared = None;
         let auth_value = match route.pricing {
             None => route.external_auth.clone(),
             Some(pricing) => {
-                let charge = estimate_charge_credits(
-                    &request.messages,
-                    request.tool_schemas(),
-                    max_completion_tokens,
-                    pricing,
-                );
-                if charge == 0 {
-                    return Err(AppError::Credential {
-                        message: "computed charge is zero — model pricing may be missing".into(),
-                    });
-                }
+                declared = self.proxy_declaration(&route, pricing, &body);
                 spend = Some(
-                    self.acquire_spend(&cfg, &db_conn, charge, now, crate::Funding::MayConvert)
-                        .await?,
+                    self.fund_proxy_request(
+                        &db_conn,
+                        &mut body,
+                        pricing,
+                        declared,
+                        crate::Funding::MayConvert,
+                    )
+                    .await?,
                 );
                 None
             }
@@ -1358,7 +1655,93 @@ impl Inner {
             spend,
             auth_value,
             whole,
+            declared,
         })
+    }
+
+    /// The cached prefix a keyed request may declare, or `None`.
+    ///
+    /// **The app's rule for its own turns** (`TurnPrep::declarable_prefix`):
+    /// the request carries its lineage's key, the model sells a cached rate,
+    /// the lineage's key holds now, and the request's prompt begins with
+    /// exactly one of its lineage's anchors' prompts
+    /// ([`ProxyCacheStore::declaration`]) — never assumed, always compared.
+    /// Its budget for what the request adds stops at the model's window, and
+    /// it must lower the hold; otherwise the request declares nothing. The key
+    /// is judged again at the claim, after the connection is open; one that
+    /// rotated in between carries a declaration its engine refuses, and the
+    /// request is sent again undeclared.
+    fn proxy_declaration(
+        &self,
+        route: &ProxyRoute,
+        pricing: ChargePricing,
+        body: &Value,
+    ) -> Option<CachedPrefix> {
+        use eidola_common::pricing::Prompt;
+        let cache = route.cache.as_ref()?;
+        if !pricing.sells_cached_prompt() {
+            return None;
+        }
+        let (tools, messages, max_completion_tokens) = prompt_of(body);
+        let prefix = cache.store.declaration(
+            &cache.lineage,
+            &cache.key_model,
+            &cache.scope,
+            cache.clock.now_ms(),
+            tools,
+            messages,
+            cache.context_length,
+        )?;
+        let declared = pricing.hold(
+            Prompt::Declared {
+                cached_tokens: u64::from(prefix.cached_tokens),
+                new_tokens: u64::from(prefix.new_tokens),
+            },
+            max_completion_tokens,
+        );
+        let counted = pricing.hold(
+            crate::counted_prompt(messages, tools),
+            max_completion_tokens,
+        );
+        (declared != 0 && declared < counted).then_some(prefix)
+    }
+
+    /// Price `body` — by `declared` when it declares a cached prefix, which
+    /// goes into the body, and by the byte contract otherwise — and take its
+    /// hold under `funding`. The one place a proxied request's hold is sized,
+    /// so every request is priced by the rule its body states.
+    async fn fund_proxy_request(
+        &self,
+        db_conn: &turso::Connection,
+        body: &mut Value,
+        pricing: ChargePricing,
+        declared: Option<CachedPrefix>,
+        funding: crate::Funding,
+    ) -> Result<crate::SpendPrep, AppError> {
+        if let Some(object) = body.as_object_mut() {
+            object.remove(CACHED_PREFIX_MEMBER);
+        }
+        if let Some(prefix) = declared {
+            prefix.insert_into(body);
+        }
+        let (tools, messages, max_completion_tokens) = prompt_of(body);
+        let prompt = match declared {
+            Some(prefix) => eidola_common::pricing::Prompt::Declared {
+                cached_tokens: u64::from(prefix.cached_tokens),
+                new_tokens: u64::from(prefix.new_tokens),
+            },
+            None => crate::counted_prompt(messages, tools),
+        };
+        let charge = pricing.hold(prompt, max_completion_tokens);
+        if charge == 0 {
+            return Err(AppError::Credential {
+                message: "computed charge is zero — model pricing may be missing".into(),
+            });
+        }
+        let cfg = self.load_config();
+        // Boxed: the provisioning queue's own future is large, and this one
+        // sits inside each transport's.
+        Box::pin(self.acquire_spend(&cfg, db_conn, charge, now_ms(), funding)).await
     }
 
     /// [`Self::proxy_preflight`], with every refusal written into the Record
@@ -1443,243 +1826,301 @@ impl Inner {
     ) -> Result<ProxyChatResponse, AppError> {
         let ProxyPreflight {
             mut route,
-            body,
+            mut body,
             db_conn,
             mut spend,
             auth_value,
             whole,
+            mut declared,
         } = self.preflighted(&request, false).await?;
-        let nonce = spend.as_ref().map(|s| s.first_nonce().to_string());
-        // Materialised **once** for this attempt: the wire and the Record row
-        // then carry the same `traceparent`, which is the whole point of the
-        // set being a value rather than a recipe.
-        let headers = UpstreamHeaders {
-            authorization: auth_value.clone(),
-            streaming: whole.streams(),
-            trace: self.upstream_tracing(),
-        }
-        .materialize();
+        // **At most two attempts**: a request whose declared cached prefix the
+        // engine refused is sent once more undeclared ([`Self::resend_proxy_undeclared`]).
+        loop {
+            let nonce = spend.as_ref().map(|s| s.first_nonce().to_string());
+            // Materialised **once** for this attempt: the wire and the Record row
+            // then carry the same `traceparent`, which is the whole point of the
+            // set being a value rather than a recipe.
+            let headers = UpstreamHeaders {
+                authorization: auth_value.clone(),
+                streaming: whole.streams(),
+                trace: self.upstream_tracing(),
+            }
+            .materialize();
 
-        let request_at = now_ms();
-        // **A failure here is past the hold, so it settles like every other
-        // one.** The build can refuse — an external backend's key is user-typed
-        // and may not be a header value — and a `?` would have returned with a
-        // credential left `spending` and nothing in the Record to say why.
-        let outbound = match build_upstream_request(&route, &body, spend.as_ref(), &headers) {
-            Ok(outbound) => outbound,
-            Err(error) => {
-                self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
+            let request_at = now_ms();
+            // **A failure here is past the hold, so it settles like every other
+            // one.** The build can refuse — an external backend's key is user-typed
+            // and may not be a header value — and a `?` would have returned with a
+            // credential left `spending` and nothing in the Record to say why. So
+            // can giving a keyed route a fresh client when its pooled one may not
+            // carry the request.
+            let built = match self.ready_keyed_client(&mut route, &db_conn).await {
+                Ok(()) => build_upstream_request(&route, &body, spend.as_ref(), &headers),
+                Err(error) => Err(error),
+            };
+            let outbound = match built {
+                Ok(outbound) => outbound,
+                Err(error) => {
+                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
+                        .await;
+                    self.record_proxy_request(
+                        &route,
+                        &headers,
+                        &body,
+                        None,
+                        Vec::new(),
+                        Some(unsent_error(&route, &error)),
+                        nonce,
+                        request_at,
+                        now_ms(),
+                    )
                     .await;
-                self.record_proxy_request(
+                    return Err(error);
+                }
+            };
+            // A send is about to be attempted, so a plain route's destination is
+            // now a connection this request used.
+            self.attach_plain_connection(&mut route).await;
+            if let Some(cache) = &route.cache {
+                cache.clock.at_send();
+            }
+
+            let response = match route.client.execute(outbound).await {
+                Ok(response) => response,
+                Err(e) => {
+                    // A request that never left releases its hold at no cost.
+                    if e.never_left() {
+                        spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
+                    }
+                    let error = AppError::from_request(e);
+                    // **A send that failed may still have opened a connection.** The
+                    // handshake completes before a byte of the request is written,
+                    // so an attempt that dies before the response head can have
+                    // verified a fresh enclave the catalog fetch never reached —
+                    // and the row below would name the catalog's connection as the
+                    // one this prompt went down. Flushed before the settlement,
+                    // whose own recovery call may handshake again on a connection
+                    // that is not this request's. (A `turn_client` route has no
+                    // response to name its connection by, and records none.)
+                    if route.record_carrier(&db_conn, None).await {
+                        self.bus.emit(Change::Record);
+                    }
+                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
+                        .await;
+                    self.record_proxy_request(
+                        &route,
+                        &headers,
+                        &body,
+                        None,
+                        Vec::new(),
+                        Some(error.to_string()),
+                        nonce,
+                        request_at,
+                        now_ms(),
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+            // The completion may have opened a connection of its own; the Record
+            // must name the one it actually went down.
+            if route.record_carrier(&db_conn, response.connection()).await {
+                self.bus.emit(Change::Record);
+            }
+            let status = response.status();
+            // **An answer that did not arrive whole is the failure it is**: a
+            // read that failed, or an assembled stream cut short. The exchange
+            // happened, so the hold settles on the refunds it delivered (recovery
+            // for their absence), the Record keeps what arrived with the failure
+            // as its error, and the caller is answered the failure, as for every
+            // upstream failure on this route.
+            let (answer, recorded) = match whole
+                .read(response, MAX_RESPONSE_BYTES, &route.backend_id)
+                .await
+            {
+                Ok(crate::whole_answer::Answer { body, record }) => (body, record),
+                Err(failure) => {
+                    let error = failure.error;
+                    self.settle_proxy_refund(&db_conn, &mut spend, &route, failure.refund.as_ref())
+                        .await;
+                    self.record_proxy_request(
+                        &route,
+                        &headers,
+                        &body,
+                        Some(status.as_u16()),
+                        failure.record,
+                        Some(error.to_string()),
+                        nonce,
+                        request_at,
+                        now_ms(),
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+            let response_at = now_ms();
+            let text = answer.text();
+            // **A body that does not parse is not an answer.** Coercing it to JSON
+            // `null` and keeping the upstream's `2xx` would hand a downstream tool
+            // an apparent success carrying a fabricated body — a truncated
+            // response or an intermediary's HTML error page reads as "the model
+            // said nothing". The exchange is still recorded and the hold still
+            // settles below; only the *answer* becomes the gateway failure it is.
+            //
+            // **And a body the ceiling stopped is refused whatever it parses as**,
+            // which is not the same claim. "A fragment does not parse" is true of
+            // most oversized JSON and false of the case that matters: a *complete*
+            // object followed by enough whitespace to cross the ceiling parses
+            // perfectly, because trailing whitespace is valid — so the caller was
+            // handed a success while the Record row beside it said the read had
+            // stopped at this app's ceiling, the two describing one exchange
+            // differently. `over_ceiling` is the app's own decision to stop reading
+            // and is therefore asked *before* the parse rather than inferred from
+            // it — the `whole_text` rule (`peer_read`), on the one surface that
+            // keeps what it read instead of refusing outright.
+            let parsed: Option<Value> = (!answer.over_ceiling)
+                .then(|| serde_json::from_str::<Value>(&text).ok())
+                .flatten();
+            // **A refused declaration is no answer**: the round settles on the
+            // refunds its error carried (the request fee charged), is recorded as
+            // the exchange it was, and is sent once more undeclared.
+            if declared.is_some()
+                && let Some(refused) = declared_prefix_refusal(status.as_u16(), parsed.as_ref())
+            {
+                self.settle_proxy_refund(
+                    &db_conn,
+                    &mut spend,
                     &route,
-                    &headers,
-                    &body,
-                    None,
-                    Vec::new(),
-                    Some(unsent_error(&route, &error)),
-                    nonce,
-                    request_at,
-                    now_ms(),
+                    parsed.as_ref().and_then(crate::inline_refund),
                 )
                 .await;
-                return Err(error);
-            }
-        };
-        // A send is about to be attempted, so a plain route's destination is
-        // now a connection this request used.
-        self.attach_plain_connection(&mut route).await;
-
-        let response = match route.client.execute(outbound).await {
-            Ok(response) => response,
-            Err(e) => {
-                // A request that never left releases its hold at no cost.
-                if e.never_left() {
-                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
-                }
-                let error = AppError::from_request(e);
-                // **A send that failed may still have opened a connection.** The
-                // handshake completes before a byte of the request is written,
-                // so an attempt that dies before the response head can have
-                // verified a fresh enclave the catalog fetch never reached —
-                // and the row below would name the catalog's connection as the
-                // one this prompt went down. Flushed before the settlement,
-                // whose own recovery call may handshake again on a connection
-                // that is not this request's.
-                if route.flush_new_attestations(&db_conn).await {
-                    self.bus.emit(Change::Record);
-                }
-                self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
-                    .await;
-                self.record_proxy_request(
-                    &route,
-                    &headers,
-                    &body,
-                    None,
-                    Vec::new(),
-                    Some(error.to_string()),
-                    nonce,
-                    request_at,
-                    now_ms(),
-                )
-                .await;
-                return Err(error);
-            }
-        };
-        // The completion may have opened a connection of its own; the Record
-        // must name the one it actually went down.
-        if route.flush_new_attestations(&db_conn).await {
-            self.bus.emit(Change::Record);
-        }
-        let status = response.status();
-        // **An answer that did not arrive whole is the failure it is**: a
-        // read that failed, or an assembled stream cut short. The exchange
-        // happened, so the hold settles on the refunds it delivered (recovery
-        // for their absence), the Record keeps what arrived with the failure
-        // as its error, and the caller is answered the failure, as for every
-        // upstream failure on this route.
-        let (answer, recorded) = match whole
-            .read(response, MAX_RESPONSE_BYTES, &route.backend_id)
-            .await
-        {
-            Ok(crate::whole_answer::Answer { body, record }) => (body, record),
-            Err(failure) => {
-                let error = failure.error;
-                self.settle_proxy_refund(&db_conn, &mut spend, &route, failure.refund.as_ref())
-                    .await;
                 self.record_proxy_request(
                     &route,
                     &headers,
                     &body,
                     Some(status.as_u16()),
-                    failure.record,
-                    Some(error.to_string()),
+                    recorded,
+                    Some(refused),
                     nonce,
                     request_at,
-                    now_ms(),
+                    response_at,
                 )
                 .await;
-                return Err(error);
+                spend = Some(
+                    Box::pin(self.resend_proxy_undeclared(&route, &db_conn, &mut body, spend))
+                        .await?,
+                );
+                declared = None;
+                continue;
             }
-        };
-        let response_at = now_ms();
-        let text = answer.text();
-        // **A body that does not parse is not an answer.** Coercing it to JSON
-        // `null` and keeping the upstream's `2xx` would hand a downstream tool
-        // an apparent success carrying a fabricated body — a truncated
-        // response or an intermediary's HTML error page reads as "the model
-        // said nothing". The exchange is still recorded and the hold still
-        // settles below; only the *answer* becomes the gateway failure it is.
-        //
-        // **And a body the ceiling stopped is refused whatever it parses as**,
-        // which is not the same claim. "A fragment does not parse" is true of
-        // most oversized JSON and false of the case that matters: a *complete*
-        // object followed by enough whitespace to cross the ceiling parses
-        // perfectly, because trailing whitespace is valid — so the caller was
-        // handed a success while the Record row beside it said the read had
-        // stopped at this app's ceiling, the two describing one exchange
-        // differently. `over_ceiling` is the app's own decision to stop reading
-        // and is therefore asked *before* the parse rather than inferred from
-        // it — the `whole_text` rule (`peer_read`), on the one surface that
-        // keeps what it read instead of refusing outright.
-        let parsed: Option<Value> = (!answer.over_ceiling)
-            .then(|| serde_json::from_str::<Value>(&text).ok())
-            .flatten();
-        // **And syntax is not shape.** `{}`, `null`, and an upstream's error
-        // document all parse, so a check that ended at `from_str` handed a
-        // downstream tool a `200` carrying nothing it could read as an answer —
-        // with this app's own `model` inserted into it, which makes the
-        // fabrication look more like a completion rather than less. The floor
-        // is [`is_completion`]: exactly what this app's own turn path requires
-        // of a blocking answer, so the proxy refuses nothing its chat would
-        // have accepted.
-        //
-        // **A refusal this app made belongs in the row it made it about.** The
-        // upstream's status is the upstream's claim; a `2xx` this proxy would
-        // not accept is recorded as an error too, or the Record shows the
-        // exchange as the success the caller was explicitly not given. A
-        // non-2xx needs no such column — its status already says what happened.
-        //
-        // **And the ceiling refuses whatever the status.** A non-2xx is passed
-        // through as the upstream's own answer only when it arrived whole; a
-        // fragment of one is this app's refusal like any other
-        // (`answer_past_ceiling`).
-        let refusal = if answer.over_ceiling {
-            Some(crate::peer_read::answer_past_ceiling(&route.backend_id))
-        } else {
-            status
-                .is_success()
-                .then(|| match parsed.as_ref() {
-                    None => Some(malformed_json_answer(&route.backend_id, status.as_u16())),
-                    Some(body) if !is_completion(body) => {
-                        Some(shapeless_answer(&route.backend_id, status.as_u16()))
-                    }
-                    Some(_) => None,
-                })
-                .flatten()
-        };
-        self.settle_proxy_refund(
-            &db_conn,
-            &mut spend,
-            &route,
-            parsed.as_ref().and_then(crate::inline_refund),
-        )
-        .await;
-        self.record_proxy_request(
-            &route,
-            &headers,
-            &body,
-            Some(status.as_u16()),
-            recorded,
-            refusal.as_ref().map(ToString::to_string),
-            nonce,
-            request_at,
-            response_at,
-        )
-        .await;
+            // **And syntax is not shape.** `{}`, `null`, and an upstream's error
+            // document all parse, so a check that ended at `from_str` handed a
+            // downstream tool a `200` carrying nothing it could read as an answer —
+            // with this app's own `model` inserted into it, which makes the
+            // fabrication look more like a completion rather than less. The floor
+            // is [`is_completion`]: exactly what this app's own turn path requires
+            // of a blocking answer, so the proxy refuses nothing its chat would
+            // have accepted.
+            //
+            // **A refusal this app made belongs in the row it made it about.** The
+            // upstream's status is the upstream's claim; a `2xx` this proxy would
+            // not accept is recorded as an error too, or the Record shows the
+            // exchange as the success the caller was explicitly not given. A
+            // non-2xx needs no such column — its status already says what happened.
+            //
+            // **And the ceiling refuses whatever the status.** A non-2xx is passed
+            // through as the upstream's own answer only when it arrived whole; a
+            // fragment of one is this app's refusal like any other
+            // (`answer_past_ceiling`).
+            let refusal = if answer.over_ceiling {
+                Some(crate::peer_read::answer_past_ceiling(&route.backend_id))
+            } else {
+                status
+                    .is_success()
+                    .then(|| match parsed.as_ref() {
+                        None => Some(malformed_json_answer(&route.backend_id, status.as_u16())),
+                        Some(body) if !is_completion(body) => {
+                            Some(shapeless_answer(&route.backend_id, status.as_u16()))
+                        }
+                        Some(_) => None,
+                    })
+                    .flatten()
+            };
+            self.settle_proxy_refund(
+                &db_conn,
+                &mut spend,
+                &route,
+                parsed.as_ref().and_then(crate::inline_refund),
+            )
+            .await;
+            self.record_proxy_request(
+                &route,
+                &headers,
+                &body,
+                Some(status.as_u16()),
+                recorded,
+                refusal.as_ref().map(ToString::to_string),
+                nonce,
+                request_at,
+                response_at,
+            )
+            .await;
 
-        if answer.over_ceiling
-            && let Some(refusal) = refusal
-        {
-            return Err(refusal);
-        }
-        if !status.is_success() {
-            return Err(AppError::Server {
+            if answer.over_ceiling
+                && let Some(refusal) = refusal
+            {
+                return Err(refusal);
+            }
+            if !status.is_success() {
+                return Err(AppError::Server {
+                    status: status.as_u16(),
+                    message: parse_server_error_message(&text),
+                });
+            }
+
+            // This is the arm `refusal` was built for — the status is a success and
+            // there is no answer — so the caller is told exactly what the row says,
+            // by carrying the same value rather than rebuilding it. The settlement
+            // above ran first on purpose: a body this app will not accept can still
+            // carry the credential's successor, and the class rule is that whatever
+            // the server *hands* us settles, whatever else the body turns out to be.
+            if let Some(refusal) = refusal {
+                return Err(refusal);
+            }
+            // A success that reached here parsed and passed the shape check, so the
+            // `else` is unreachable — and refuses rather than inventing a body.
+            let Some(mut parsed) = parsed else {
+                return Err(malformed_json_answer(&route.backend_id, status.as_u16()));
+            };
+            // An answered keyed request that asked for a new turn is an anchor its
+            // lineage's later requests may declare.
+            note_proxy_answer(
+                &route,
+                &request,
+                &body,
+                parsed
+                    .get("usage")
+                    .and_then(|u| u.get("prompt_tokens"))
+                    .and_then(Value::as_i64),
+            );
+            if let Some(object) = parsed.as_object_mut() {
+                // **The credential artifact never reaches downstream.** Eidola's
+                // answer carries a `refund` this app consumes to mint the
+                // credential's successor; it is wallet material, not part of any
+                // OpenAI response, and a tool that saw it could do nothing with it
+                // but keep a copy.
+                object.remove(eidola_common::spend_credentials::REFUNDS_MEMBER);
+                // The caller asked for a model by the name this app gave it; the
+                // answer names it back. (Only an external OpenAI backend's wire id
+                // differs from the canonical one — an engine's alias *is* the
+                // canonical id, and an Eidola model is spelled bare either way.)
+                object.insert("model".to_string(), Value::String(route.canonical.clone()));
+            }
+            return Ok(ProxyChatResponse {
                 status: status.as_u16(),
-                message: parse_server_error_message(&text),
+                body: parsed,
             });
         }
-
-        // This is the arm `refusal` was built for — the status is a success and
-        // there is no answer — so the caller is told exactly what the row says,
-        // by carrying the same value rather than rebuilding it. The settlement
-        // above ran first on purpose: a body this app will not accept can still
-        // carry the credential's successor, and the class rule is that whatever
-        // the server *hands* us settles, whatever else the body turns out to be.
-        if let Some(refusal) = refusal {
-            return Err(refusal);
-        }
-        // A success that reached here parsed and passed the shape check, so the
-        // `else` is unreachable — and refuses rather than inventing a body.
-        let Some(mut parsed) = parsed else {
-            return Err(malformed_json_answer(&route.backend_id, status.as_u16()));
-        };
-        if let Some(object) = parsed.as_object_mut() {
-            // **The credential artifact never reaches downstream.** Eidola's
-            // answer carries a `refund` this app consumes to mint the
-            // credential's successor; it is wallet material, not part of any
-            // OpenAI response, and a tool that saw it could do nothing with it
-            // but keep a copy.
-            object.remove(eidola_common::spend_credentials::REFUNDS_MEMBER);
-            // The caller asked for a model by the name this app gave it; the
-            // answer names it back. (Only an external OpenAI backend's wire id
-            // differs from the canonical one — an engine's alias *is* the
-            // canonical id, and an Eidola model is spelled bare either way.)
-            object.insert("model".to_string(), Value::String(route.canonical.clone()));
-        }
-        Ok(ProxyChatResponse {
-            status: status.as_u16(),
-            body: parsed,
-        })
     }
 
     /// One streaming proxied completion. Events reach `sender`; the returned
@@ -1691,408 +2132,498 @@ impl Inner {
     ) -> Result<(), AppError> {
         let ProxyPreflight {
             mut route,
-            body,
+            mut body,
             db_conn,
             mut spend,
             auth_value,
             whole: _,
+            mut declared,
         } = self.preflighted(&request, true).await?;
-        let nonce = spend.as_ref().map(|s| s.first_nonce().to_string());
-        // Materialised **once** for this attempt: the wire and the Record row
-        // then carry the same `traceparent`, which is the whole point of the
-        // set being a value rather than a recipe.
-        let headers = UpstreamHeaders {
-            authorization: auth_value.clone(),
-            streaming: true,
-            trace: self.upstream_tracing(),
-        }
-        .materialize();
-
-        let request_at = now_ms();
-        // Past the hold, so a refusal settles it — the blocking transport's
-        // arm, for the same reason.
-        let outbound = match build_upstream_request(&route, &body, spend.as_ref(), &headers) {
-            Ok(outbound) => outbound,
-            Err(error) => {
-                self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
-                    .await;
-                self.record_proxy_request(
-                    &route,
-                    &headers,
-                    &body,
-                    None,
-                    Vec::new(),
-                    Some(unsent_error(&route, &error)),
-                    nonce,
-                    request_at,
-                    now_ms(),
-                )
-                .await;
-                return Err(error);
-            }
-        };
-        // A send is about to be attempted, so a plain route's destination is
-        // now a connection this request used.
-        self.attach_plain_connection(&mut route).await;
-
-        let response = match route.client.execute(outbound).await {
-            Ok(response) => response,
-            Err(e) => {
-                // A request that never left releases its hold at no cost.
-                if e.never_left() {
-                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
-                }
-                let error = AppError::from_request(e);
-                // **A send that failed may still have opened a connection.** The
-                // handshake completes before a byte of the request is written,
-                // so an attempt that dies before the response head can have
-                // verified a fresh enclave the catalog fetch never reached —
-                // and the row below would name the catalog's connection as the
-                // one this prompt went down. Flushed before the settlement,
-                // whose own recovery call may handshake again on a connection
-                // that is not this request's.
-                if route.flush_new_attestations(&db_conn).await {
-                    self.bus.emit(Change::Record);
-                }
-                self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
-                    .await;
-                self.record_proxy_request(
-                    &route,
-                    &headers,
-                    &body,
-                    None,
-                    Vec::new(),
-                    Some(error.to_string()),
-                    nonce,
-                    request_at,
-                    now_ms(),
-                )
-                .await;
-                return Err(error);
-            }
-        };
-        // Same as the blocking transport: the prompt may have travelled down a
-        // connection the catalog fetch never opened.
-        if route.flush_new_attestations(&db_conn).await {
-            self.bus.emit(Change::Record);
-        }
-        let status = response.status();
-        if !status.is_success() {
-            // Bounded like every other blocking read on this path: an error
-            // body is a body, and an intermediary's is the one most likely to
-            // be enormous.
-            // **A body that could not be read is a read failure, not an empty
-            // answer.** Defaulting it turned an upstream that reset mid-body
-            // into a clean read of nothing: the caller got the upstream's status
-            // (or a shape refusal) instead of the transport failure that really
-            // happened, and the Record row carried no error at all. The blocking
-            // transport's arm, for the same reason: settle, record the failure,
-            // return it.
-            let answer = match read_capped_body(response).await {
-                Ok(answer) => answer,
-                Err(failure) => {
-                    let error = failure.error;
-                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
-                        .await;
-                    self.record_proxy_request(
-                        &route,
-                        &headers,
-                        &body,
-                        Some(status.as_u16()),
-                        recorded_cut_answer(&failure.partial),
-                        Some(error.to_string()),
-                        nonce,
-                        request_at,
-                        now_ms(),
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
-            let text = answer.text();
-            // **A stream that never opened can still carry its refund.** The
-            // server spends the credential before it dispatches, so every
-            // failure after the nullifier is recorded — request validation,
-            // `send_stream`, a spend-proof re-encode — answers with a
-            // refund-bearing JSON error body rather than an SSE stream
-            // (`eidola-server-gateway/src/handlers.rs`: `error_response_with_refund`).
-            // Persisting that token for recovery is best-effort there, so the
-            // in-band value is again the only one that can answer for the arm
-            // where persistence failed. Third door, same rule: the refund the
-            // server *hands* us settles; recovery is what absence falls back
-            // to. This is the arm the blocking transport already covered by
-            // reading `refund` off the parsed body before it looks at the
-            // status.
-            // A body the ceiling stopped is never parsed (the `whole_text`
-            // rule) and is refused whatever its status.
-            let inline = (!answer.over_ceiling)
-                .then(|| serde_json::from_str::<Value>(&text).ok())
-                .flatten()
-                .and_then(|body| crate::inline_refund(&body).cloned());
-            let refusal = answer
-                .over_ceiling
-                .then(|| crate::peer_read::answer_past_ceiling(&route.backend_id));
-            self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
-                .await;
-            self.record_proxy_request(
-                &route,
-                &headers,
-                &body,
-                Some(status.as_u16()),
-                recorded_answer(&answer),
-                refusal.as_ref().map(ToString::to_string),
-                nonce,
-                request_at,
-                now_ms(),
-            )
-            .await;
-            return Err(refusal.unwrap_or_else(|| AppError::Server {
-                status: status.as_u16(),
-                message: parse_server_error_message(&text),
-            }));
-        }
-
-        // **A `200` is not an answer until it is the *shape* that was asked
-        // for.** Opening downstream commits this response to
-        // `200 text/event-stream`, and the head cannot be taken back — so a
-        // backend that ignored `stream: true` and answered a normal JSON
-        // completion, or an intermediary that answered an HTML page, would
-        // have its body forwarded as an unterminated SSE fragment under a
-        // status saying everything went well. That is the blocking transport's
-        // malformed-2xx rule (a `2xx` that is not JSON is a gateway failure)
-        // read on the other transport, where the wrong shape is *not* JSON.
-        //
-        // Strict when the header is present, permissive when it is absent: the
-        // two cases this exists for both name a content type (`application/json`
-        // and `text/html`), while a compliant SSE server always sets one, so
-        // refusing an unlabelled body would only break a server that is already
-        // unusual without catching anything the named cases do not.
-        //
-        // **And this is a fourth arm of the refund class**: a backend that
-        // ignored `stream: true` may well have answered with a whole
-        // completion, refund and all — the credential is spent either way, so
-        // the body is read for its token before this fails.
-        if !is_event_stream(response.headers()) {
-            // **A body that could not be read is a read failure, not an empty
-            // answer.** Defaulting it turned an upstream that reset mid-body
-            // into a clean read of nothing: the caller got the upstream's status
-            // (or a shape refusal) instead of the transport failure that really
-            // happened, and the Record row carried no error at all. The blocking
-            // transport's arm, for the same reason: settle, record the failure,
-            // return it.
-            let answer = match read_capped_body(response).await {
-                Ok(answer) => answer,
-                Err(failure) => {
-                    let error = failure.error;
-                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
-                        .await;
-                    self.record_proxy_request(
-                        &route,
-                        &headers,
-                        &body,
-                        Some(status.as_u16()),
-                        recorded_cut_answer(&failure.partial),
-                        Some(error.to_string()),
-                        nonce,
-                        request_at,
-                        now_ms(),
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
-            let text = answer.text();
-            let inline = (!answer.over_ceiling)
-                .then(|| serde_json::from_str::<Value>(&text).ok())
-                .flatten()
-                .and_then(|body| crate::inline_refund(&body).cloned());
-            // The refusal is this app's, so the row carries it: the upstream
-            // said `200` and nothing was forwarded, which a row holding only
-            // that status would present as an answered request. The ceiling,
-            // where it stopped the read, is the refusal that names it.
-            let refusal = if answer.over_ceiling {
-                crate::peer_read::answer_past_ceiling(&route.backend_id)
-            } else {
-                malformed_stream_answer(&route.backend_id, status.as_u16())
-            };
-            self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
-                .await;
-            self.record_proxy_request(
-                &route,
-                &headers,
-                &body,
-                Some(status.as_u16()),
-                recorded_answer(&answer),
-                Some(refusal.to_string()),
-                nonce,
-                request_at,
-                now_ms(),
-            )
-            .await;
-            return Err(refusal);
-        }
-
-        // Only now is there going to be a `200` downstream. **A caller that
-        // has already gone is noticed here rather than at the first chunk**:
-        // an upstream that answers and closes with nothing in it would
-        // otherwise leave the ending classified as a complete delivery to a
-        // caller who was not there.
-        let mut downstream_gone = false;
-        deliver(&sender, ProxyStreamEvent::Open, &mut downstream_gone).await;
-
-        let mut byte_stream = response.bytes_stream();
-        let mut buf: Vec<u8> = Vec::new();
-        // What the Record will keep, and how much really arrived — the two are
-        // not the same number, and the row says so when they differ.
-        let mut raw = RecordedBody::default();
-        let mut read_error: Option<AppError> = None;
-        // The refund the upstream closed the stream with, if it sent one.
-        let mut inline_refund: Option<Value> = None;
-        // **The caller has gone, and what that ends depends on what is owed.**
-        // A spending route's refund arrives at the *end* of the stream, so the
-        // upstream is drained to reach it — delivery is what a vanished caller
-        // loses, never this app's accounting. With nothing to settle there is
-        // nothing at the end worth reading, so the read stops with the caller.
-        // Whether the loop above stopped because the caller had gone rather
-        // than because the upstream had. The Record says which.
-        let mut read_ended_early = false;
-        let settling = spend.is_some();
+        // At most two attempts, as the blocking transport's.
         loop {
-            // **The caller is watched while nothing arrives**, or a silent
-            // upstream would hold this read — and the connection and engine
-            // lease behind it — long after there was anyone to deliver to.
-            // See [`next_chunk`] for why a spending route waits anyway.
-            let chunk = match next_chunk(&mut byte_stream, &sender, settling).await {
-                NextChunk::Chunk(chunk) => chunk,
-                NextChunk::UpstreamEnded => break,
-                NextChunk::CallerGone => {
-                    downstream_gone = true;
+            let nonce = spend.as_ref().map(|s| s.first_nonce().to_string());
+            // Materialised **once** for this attempt: the wire and the Record row
+            // then carry the same `traceparent`, which is the whole point of the
+            // set being a value rather than a recipe.
+            let headers = UpstreamHeaders {
+                authorization: auth_value.clone(),
+                streaming: true,
+                trace: self.upstream_tracing(),
+            }
+            .materialize();
+
+            let request_at = now_ms();
+            // Past the hold, so a refusal settles it — the blocking transport's
+            // arm, for the same reason.
+            let built = match self.ready_keyed_client(&mut route, &db_conn).await {
+                Ok(()) => build_upstream_request(&route, &body, spend.as_ref(), &headers),
+                Err(error) => Err(error),
+            };
+            let outbound = match built {
+                Ok(outbound) => outbound,
+                Err(error) => {
+                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
+                        .await;
+                    self.record_proxy_request(
+                        &route,
+                        &headers,
+                        &body,
+                        None,
+                        Vec::new(),
+                        Some(unsent_error(&route, &error)),
+                        nonce,
+                        request_at,
+                        now_ms(),
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+            // A send is about to be attempted, so a plain route's destination is
+            // now a connection this request used.
+            self.attach_plain_connection(&mut route).await;
+            if let Some(cache) = &route.cache {
+                cache.clock.at_send();
+            }
+
+            let response = match route.client.execute(outbound).await {
+                Ok(response) => response,
+                Err(e) => {
+                    // A request that never left releases its hold at no cost.
+                    if e.never_left() {
+                        spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
+                    }
+                    let error = AppError::from_request(e);
+                    // **A send that failed may still have opened a connection.** The
+                    // handshake completes before a byte of the request is written,
+                    // so an attempt that dies before the response head can have
+                    // verified a fresh enclave the catalog fetch never reached —
+                    // and the row below would name the catalog's connection as the
+                    // one this prompt went down. Flushed before the settlement,
+                    // whose own recovery call may handshake again on a connection
+                    // that is not this request's. (A `turn_client` route has no
+                    // response to name its connection by, and records none.)
+                    if route.record_carrier(&db_conn, None).await {
+                        self.bus.emit(Change::Record);
+                    }
+                    self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
+                        .await;
+                    self.record_proxy_request(
+                        &route,
+                        &headers,
+                        &body,
+                        None,
+                        Vec::new(),
+                        Some(error.to_string()),
+                        nonce,
+                        request_at,
+                        now_ms(),
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+            // Same as the blocking transport: the prompt may have travelled down a
+            // connection the catalog fetch never opened.
+            if route.record_carrier(&db_conn, response.connection()).await {
+                self.bus.emit(Change::Record);
+            }
+            let status = response.status();
+            if !status.is_success() {
+                // Bounded like every other blocking read on this path: an error
+                // body is a body, and an intermediary's is the one most likely to
+                // be enormous.
+                // **A body that could not be read is a read failure, not an empty
+                // answer.** Defaulting it turned an upstream that reset mid-body
+                // into a clean read of nothing: the caller got the upstream's status
+                // (or a shape refusal) instead of the transport failure that really
+                // happened, and the Record row carried no error at all. The blocking
+                // transport's arm, for the same reason: settle, record the failure,
+                // return it.
+                let answer = match read_capped_body(response).await {
+                    Ok(answer) => answer,
+                    Err(failure) => {
+                        let error = failure.error;
+                        self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
+                            .await;
+                        self.record_proxy_request(
+                            &route,
+                            &headers,
+                            &body,
+                            Some(status.as_u16()),
+                            recorded_cut_answer(&failure.partial),
+                            Some(error.to_string()),
+                            nonce,
+                            request_at,
+                            now_ms(),
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
+                let text = answer.text();
+                // **A stream that never opened can still carry its refund.** The
+                // server spends the credential before it dispatches, so every
+                // failure after the nullifier is recorded — request validation,
+                // `send_stream`, a spend-proof re-encode — answers with a
+                // refund-bearing JSON error body rather than an SSE stream
+                // (`eidola-server-gateway/src/handlers.rs`: `error_response_with_refund`).
+                // Persisting that token for recovery is best-effort there, so the
+                // in-band value is again the only one that can answer for the arm
+                // where persistence failed. Third door, same rule: the refund the
+                // server *hands* us settles; recovery is what absence falls back
+                // to. This is the arm the blocking transport already covered by
+                // reading `refund` off the parsed body before it looks at the
+                // status.
+                // A body the ceiling stopped is never parsed (the `whole_text`
+                // rule) and is refused whatever its status.
+                let parsed = (!answer.over_ceiling)
+                    .then(|| serde_json::from_str::<Value>(&text).ok())
+                    .flatten();
+                let inline = parsed
+                    .as_ref()
+                    .and_then(|body| crate::inline_refund(body).cloned());
+                // A refused declaration, answered before any stream opened: the
+                // blocking transport's arm, so a streaming caller sees nothing of
+                // it.
+                if declared.is_some()
+                    && let Some(refused) = declared_prefix_refusal(status.as_u16(), parsed.as_ref())
+                {
+                    self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
+                        .await;
+                    self.record_proxy_request(
+                        &route,
+                        &headers,
+                        &body,
+                        Some(status.as_u16()),
+                        recorded_answer(&answer),
+                        Some(refused),
+                        nonce,
+                        request_at,
+                        now_ms(),
+                    )
+                    .await;
+                    spend = Some(
+                        Box::pin(self.resend_proxy_undeclared(&route, &db_conn, &mut body, spend))
+                            .await?,
+                    );
+                    declared = None;
+                    continue;
+                }
+                let refusal = answer
+                    .over_ceiling
+                    .then(|| crate::peer_read::answer_past_ceiling(&route.backend_id));
+                self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
+                    .await;
+                self.record_proxy_request(
+                    &route,
+                    &headers,
+                    &body,
+                    Some(status.as_u16()),
+                    recorded_answer(&answer),
+                    refusal.as_ref().map(ToString::to_string),
+                    nonce,
+                    request_at,
+                    now_ms(),
+                )
+                .await;
+                return Err(refusal.unwrap_or_else(|| AppError::Server {
+                    status: status.as_u16(),
+                    message: parse_server_error_message(&text),
+                }));
+            }
+
+            // **A `200` is not an answer until it is the *shape* that was asked
+            // for.** Opening downstream commits this response to
+            // `200 text/event-stream`, and the head cannot be taken back — so a
+            // backend that ignored `stream: true` and answered a normal JSON
+            // completion, or an intermediary that answered an HTML page, would
+            // have its body forwarded as an unterminated SSE fragment under a
+            // status saying everything went well. That is the blocking transport's
+            // malformed-2xx rule (a `2xx` that is not JSON is a gateway failure)
+            // read on the other transport, where the wrong shape is *not* JSON.
+            //
+            // Strict when the header is present, permissive when it is absent: the
+            // two cases this exists for both name a content type (`application/json`
+            // and `text/html`), while a compliant SSE server always sets one, so
+            // refusing an unlabelled body would only break a server that is already
+            // unusual without catching anything the named cases do not.
+            //
+            // **And this is a fourth arm of the refund class**: a backend that
+            // ignored `stream: true` may well have answered with a whole
+            // completion, refund and all — the credential is spent either way, so
+            // the body is read for its token before this fails.
+            if !is_event_stream(response.headers()) {
+                // **A body that could not be read is a read failure, not an empty
+                // answer.** Defaulting it turned an upstream that reset mid-body
+                // into a clean read of nothing: the caller got the upstream's status
+                // (or a shape refusal) instead of the transport failure that really
+                // happened, and the Record row carried no error at all. The blocking
+                // transport's arm, for the same reason: settle, record the failure,
+                // return it.
+                let answer = match read_capped_body(response).await {
+                    Ok(answer) => answer,
+                    Err(failure) => {
+                        let error = failure.error;
+                        self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
+                            .await;
+                        self.record_proxy_request(
+                            &route,
+                            &headers,
+                            &body,
+                            Some(status.as_u16()),
+                            recorded_cut_answer(&failure.partial),
+                            Some(error.to_string()),
+                            nonce,
+                            request_at,
+                            now_ms(),
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
+                let text = answer.text();
+                let inline = (!answer.over_ceiling)
+                    .then(|| serde_json::from_str::<Value>(&text).ok())
+                    .flatten()
+                    .and_then(|body| crate::inline_refund(&body).cloned());
+                // The refusal is this app's, so the row carries it: the upstream
+                // said `200` and nothing was forwarded, which a row holding only
+                // that status would present as an answered request. The ceiling,
+                // where it stopped the read, is the refusal that names it.
+                let refusal = if answer.over_ceiling {
+                    crate::peer_read::answer_past_ceiling(&route.backend_id)
+                } else {
+                    malformed_stream_answer(&route.backend_id, status.as_u16())
+                };
+                self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
+                    .await;
+                self.record_proxy_request(
+                    &route,
+                    &headers,
+                    &body,
+                    Some(status.as_u16()),
+                    recorded_answer(&answer),
+                    Some(refusal.to_string()),
+                    nonce,
+                    request_at,
+                    now_ms(),
+                )
+                .await;
+                return Err(refusal);
+            }
+
+            // Only now is there going to be a `200` downstream. **A caller that
+            // has already gone is noticed here rather than at the first chunk**:
+            // an upstream that answers and closes with nothing in it would
+            // otherwise leave the ending classified as a complete delivery to a
+            // caller who was not there.
+            let mut downstream_gone = false;
+            deliver(&sender, ProxyStreamEvent::Open, &mut downstream_gone).await;
+
+            let mut byte_stream = response.bytes_stream();
+            let mut buf: Vec<u8> = Vec::new();
+            // What the Record will keep, and how much really arrived — the two are
+            // not the same number, and the row says so when they differ.
+            let mut raw = RecordedBody::default();
+            let mut read_error: Option<AppError> = None;
+            // The refund the upstream closed the stream with, if it sent one.
+            let mut inline_refund: Option<Value> = None;
+            // The prompt tokens the stream's usage reported, read only for a
+            // keyed request, whose answered prompt may be an anchor.
+            let mut prompt_tokens: Option<i64> = None;
+            // **The caller has gone, and what that ends depends on what is owed.**
+            // A spending route's refund arrives at the *end* of the stream, so the
+            // upstream is drained to reach it — delivery is what a vanished caller
+            // loses, never this app's accounting. With nothing to settle there is
+            // nothing at the end worth reading, so the read stops with the caller.
+            // Whether the loop above stopped because the caller had gone rather
+            // than because the upstream had. The Record says which.
+            let mut read_ended_early = false;
+            let settling = spend.is_some();
+            loop {
+                // **The caller is watched while nothing arrives**, or a silent
+                // upstream would hold this read — and the connection and engine
+                // lease behind it — long after there was anyone to deliver to.
+                // See [`next_chunk`] for why a spending route waits anyway.
+                let chunk = match next_chunk(&mut byte_stream, &sender, settling).await {
+                    NextChunk::Chunk(chunk) => chunk,
+                    NextChunk::UpstreamEnded => break,
+                    NextChunk::CallerGone => {
+                        downstream_gone = true;
+                        read_ended_early = true;
+                        break;
+                    }
+                };
+                let bytes = match chunk {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        read_error = Some(AppError::Network {
+                            message: format!("stream read failed: {e}"),
+                        });
+                        break;
+                    }
+                };
+                buf.extend_from_slice(&bytes);
+                let mut oversized = false;
+                while let Some((pos, boundary_len)) = find_event_boundary(&buf) {
+                    // The frame ceiling is asked of a complete event **before** it
+                    // is drained and forwarded (`peer_read::event_past_ceiling`).
+                    if crate::peer_read::event_past_ceiling(Some(pos), 0) {
+                        oversized = true;
+                        break;
+                    }
+                    let event: Vec<u8> = buf.drain(..pos).collect();
+                    let terminator: Vec<u8> = buf.drain(..boundary_len).collect();
+                    // Recorded event by event, so the server's stream padding is
+                    // counted rather than kept (`RecordedBody::push_event`). It is
+                    // still forwarded: the caller is on this machine, where there
+                    // is no network observer for it to hide anything from, and
+                    // every server-sent-events reader already ignores it.
+                    raw.push_event(&event, &terminator);
+                    if route.cache.is_some()
+                        && let Some(tokens) = usage_prompt_tokens(&event)
+                    {
+                        prompt_tokens = Some(tokens);
+                    }
+                    let (mut out, refund) = forward_sse_event(&event, &route.canonical);
+                    if refund.is_some() {
+                        inline_refund = refund;
+                    }
+                    if downstream_gone {
+                        // Still parsed, because the refund is in here somewhere;
+                        // no longer sent, because there is nobody to send it to.
+                        continue;
+                    }
+                    out.extend_from_slice(&terminator);
+                    // **Awaited, on a bounded queue** — that is what makes a
+                    // client which stops reading stop being served rather than be
+                    // buffered at, and it is what bounds what this process holds
+                    // for one connection. The pressure travels outward: the pump
+                    // waits on the queue, the queue waits on hyper, hyper waits on
+                    // the socket, and the only place that can relieve it is the
+                    // caller reading. Nothing waits on anything behind it.
+                    //
+                    // **It always terminates, and the taxonomy is three lines:** a
+                    // caller that goes away drops hyper's body, which drops the
+                    // receiver, which fails this send immediately — forwarding
+                    // ends here and now. A caller that stalls without going away
+                    // holds the pump, which is deliberate backpressure and delays
+                    // the settlement rather than losing it: the hold stays
+                    // `spending` with a live request behind it, which is exactly
+                    // what `LiveSpend` keeps recovery out of. And a caller that
+                    // went away on a route with a hold to settle leaves the drain
+                    // below running to the refund, on a body the cap bounds.
+                    deliver(&sender, ProxyStreamEvent::Chunk(out), &mut downstream_gone).await;
+                }
+                // **What is left over is an event still being accumulated**, and
+                // it is the one buffer on this path with no ceiling of its own: the
+                // retention cap bounds the Record and the queue bounds delivery,
+                // while a backend that never terminates an event grows this until
+                // the process dies. That residual half is measured after the drain;
+                // the complete half — an oversized event whose boundary arrived in
+                // the same read, which the drain would otherwise have taken whole —
+                // is refused before it (`oversized`). The residual overshoot is a
+                // single transport chunk, the transport's own bound rather than ours.
+                if oversized || crate::peer_read::event_past_ceiling(None, buf.len()) {
+                    read_error = Some(crate::peer_read::oversized_event(&route.backend_id));
+                    // Refused, so not forwarded: the tail below exists to hand a
+                    // downstream parser the bytes the upstream really sent, and
+                    // these are the bytes this app has just declined to accept.
+                    // They did arrive, so the Record keeps them.
+                    raw.push_event(&buf, &[]);
+                    buf.clear();
+                    break;
+                }
+                if downstream_gone && !settling {
                     read_ended_early = true;
                     break;
                 }
-            };
-            let bytes = match chunk {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    read_error = Some(AppError::Network {
-                        message: format!("stream read failed: {e}"),
-                    });
-                    break;
-                }
-            };
-            buf.extend_from_slice(&bytes);
-            let mut oversized = false;
-            while let Some((pos, boundary_len)) = find_event_boundary(&buf) {
-                // The frame ceiling is asked of a complete event **before** it
-                // is drained and forwarded (`peer_read::event_past_ceiling`).
-                if crate::peer_read::event_past_ceiling(Some(pos), 0) {
-                    oversized = true;
-                    break;
-                }
-                let event: Vec<u8> = buf.drain(..pos).collect();
-                let terminator: Vec<u8> = buf.drain(..boundary_len).collect();
-                // Recorded event by event, so the server's stream padding is
-                // counted rather than kept (`RecordedBody::push_event`). It is
-                // still forwarded: the caller is on this machine, where there
-                // is no network observer for it to hide anything from, and
-                // every server-sent-events reader already ignores it.
-                raw.push_event(&event, &terminator);
-                let (mut out, refund) = forward_sse_event(&event, &route.canonical);
+            }
+            // Whatever is left is a partial event; forward it so a downstream
+            // parser sees exactly the bytes the upstream sent — through the same
+            // door, because this send can fail for the same reason and its failure
+            // is the same fact: an unterminated tail nobody received is not a
+            // complete delivery, and discarding the result sealed the row as one.
+            if !buf.is_empty() {
+                raw.push_event(&buf, &[]);
+                let (out, refund) = forward_sse_event(&buf, &route.canonical);
                 if refund.is_some() {
                     inline_refund = refund;
                 }
-                if downstream_gone {
-                    // Still parsed, because the refund is in here somewhere;
-                    // no longer sent, because there is nobody to send it to.
-                    continue;
-                }
-                out.extend_from_slice(&terminator);
-                // **Awaited, on a bounded queue** — that is what makes a
-                // client which stops reading stop being served rather than be
-                // buffered at, and it is what bounds what this process holds
-                // for one connection. The pressure travels outward: the pump
-                // waits on the queue, the queue waits on hyper, hyper waits on
-                // the socket, and the only place that can relieve it is the
-                // caller reading. Nothing waits on anything behind it.
-                //
-                // **It always terminates, and the taxonomy is three lines:** a
-                // caller that goes away drops hyper's body, which drops the
-                // receiver, which fails this send immediately — forwarding
-                // ends here and now. A caller that stalls without going away
-                // holds the pump, which is deliberate backpressure and delays
-                // the settlement rather than losing it: the hold stays
-                // `spending` with a live request behind it, which is exactly
-                // what `LiveSpend` keeps recovery out of. And a caller that
-                // went away on a route with a hold to settle leaves the drain
-                // below running to the refund, on a body the cap bounds.
                 deliver(&sender, ProxyStreamEvent::Chunk(out), &mut downstream_gone).await;
             }
-            // **What is left over is an event still being accumulated**, and
-            // it is the one buffer on this path with no ceiling of its own: the
-            // retention cap bounds the Record and the queue bounds delivery,
-            // while a backend that never terminates an event grows this until
-            // the process dies. That residual half is measured after the drain;
-            // the complete half — an oversized event whose boundary arrived in
-            // the same read, which the drain would otherwise have taken whole —
-            // is refused before it (`oversized`). The residual overshoot is a
-            // single transport chunk, the transport's own bound rather than ours.
-            if oversized || crate::peer_read::event_past_ceiling(None, buf.len()) {
-                read_error = Some(crate::peer_read::oversized_event(&route.backend_id));
-                // Refused, so not forwarded: the tail below exists to hand a
-                // downstream parser the bytes the upstream really sent, and
-                // these are the bytes this app has just declined to accept.
-                // They did arrive, so the Record keeps them.
-                raw.push_event(&buf, &[]);
-                buf.clear();
-                break;
-            }
-            if downstream_gone && !settling {
-                read_ended_early = true;
-                break;
-            }
-        }
-        // Whatever is left is a partial event; forward it so a downstream
-        // parser sees exactly the bytes the upstream sent — through the same
-        // door, because this send can fail for the same reason and its failure
-        // is the same fact: an unterminated tail nobody received is not a
-        // complete delivery, and discarding the result sealed the row as one.
-        if !buf.is_empty() {
-            raw.push_event(&buf, &[]);
-            let (out, refund) = forward_sse_event(&buf, &route.canonical);
-            if refund.is_some() {
-                inline_refund = refund;
-            }
-            deliver(&sender, ProxyStreamEvent::Chunk(out), &mut downstream_gone).await;
-        }
 
-        // **The in-band token first, recovery only for its absence.** The
-        // server closes an Eidola stream with a metadata event carrying the
-        // refund, and sends it even when its own persistence of that token
-        // failed — the one case where recovery can never answer. See
-        // [`forward_sse_event`].
-        self.settle_proxy_refund(&db_conn, &mut spend, &route, inline_refund.as_ref())
+            // **The in-band token first, recovery only for its absence.** The
+            // server closes an Eidola stream with a metadata event carrying the
+            // refund, and sends it even when its own persistence of that token
+            // failed — the one case where recovery can never answer. See
+            // [`forward_sse_event`].
+            self.settle_proxy_refund(&db_conn, &mut spend, &route, inline_refund.as_ref())
+                .await;
+            // The read reached the upstream's own end only if nothing stopped it
+            // — neither the caller's departure nor a failure.
+            let read_to_end = !read_ended_early && read_error.is_none();
+            // A stream read to its end is an answer whatever the caller saw of
+            // it: the engine computed and holds the prompt either way.
+            if read_to_end {
+                note_proxy_answer(&route, &request, &body, prompt_tokens);
+            }
+            self.record_proxy_request(
+                &route,
+                &headers,
+                &body,
+                Some(status.as_u16()),
+                raw.seal_stream(stream_delivery(downstream_gone, !read_to_end), read_to_end),
+                read_error.as_ref().map(ToString::to_string),
+                nonce,
+                request_at,
+                now_ms(),
+            )
             .await;
-        self.record_proxy_request(
-            &route,
-            &headers,
-            &body,
-            Some(status.as_u16()),
-            {
-                // The read reached the upstream's own end only if nothing
-                // stopped it — neither the caller's departure nor a failure.
-                let read_to_end = !read_ended_early && read_error.is_none();
-                raw.seal_stream(stream_delivery(downstream_gone, !read_to_end), read_to_end)
-            },
-            read_error.as_ref().map(ToString::to_string),
-            nonce,
-            request_at,
-            now_ms(),
-        )
-        .await;
-        match read_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+            return match read_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
+    }
+
+    /// Take a fresh hold for a request whose declared cached prefix the
+    /// engine refused (`409 cached_prefix_missing` or
+    /// `prompt_budget_exceeded`), and take the declaration out of its body:
+    /// the lineage's anchors are forgotten (none of them is known to be held
+    /// any more), the refused request's hold must already be settled (it was
+    /// charged the request fee), and the undeclared request is priced by the
+    /// byte contract.
+    ///
+    /// **That hold never converts account credit** ([`crate::Funding::
+    /// HeldOnly`]): it is paid from what the wallet holds, or what a
+    /// settlement in flight returns, or the request fails with
+    /// [`AppError::UncachedRetryUnfunded`]. Whoever can empty an engine's
+    /// cache can cause this resend, and must not choose when this client
+    /// converts.
+    async fn resend_proxy_undeclared(
+        &self,
+        route: &ProxyRoute,
+        db_conn: &turso::Connection,
+        body: &mut Value,
+        refused: Option<crate::SpendPrep>,
+    ) -> Result<crate::SpendPrep, AppError> {
+        if let Some(cache) = &route.cache {
+            cache.store.forget_anchors(&cache.lineage);
+        }
+        if refused.as_ref().is_some_and(|s| !s.all_settled()) {
+            return Err(AppError::Credential {
+                message: "the refused request's credential could not be settled — its hold is \
+                          recoverable with `eidola wallet credentials recover`"
+                    .into(),
+            });
+        }
+        let pricing = route.pricing.ok_or_else(|| AppError::Internal {
+            message: "a declared request on a route that does not bill".into(),
+        })?;
+        self.fund_proxy_request(db_conn, body, pricing, None, crate::Funding::HeldOnly)
+            .await
     }
 
     /// Settle a proxied call's inputs: the inline refunds when the response
@@ -2162,6 +2693,78 @@ fn offers_running_engines_only(exposure: LocalExposure, starts_on_demand: bool) 
     exposure == LocalExposure::Loaded || !starts_on_demand
 }
 
+/// The Record's sentence for a declared cached prefix the engine refused,
+/// read from a non-2xx answer's status and its error document's `error.type`
+/// (`engine_protocol::declared_prefix_refusal`); `None` for every other
+/// answer.
+fn declared_prefix_refusal(status: u16, body: Option<&Value>) -> Option<String> {
+    let kind = body?.get("error")?.get("type")?.as_str()?;
+    eidola_common::engine_protocol::declared_prefix_refusal(status, kind)?;
+    Some(format!(
+        "the engine refused the declared cached prefix ({kind}); sent again without declaring \
+         one"
+    ))
+}
+
+/// Keep an answered keyed request's prompt as an anchor of its lineage
+/// ([`ProxyCacheStore::note_answered`]), **against the key that carried it**
+/// — when it asked for a new turn ([`ProxyChatRequest::asks_for_a_new_turn`])
+/// and its engine reported its prompt tokens. A no-op for every other
+/// request.
+fn note_proxy_answer(
+    route: &ProxyRoute,
+    request: &ProxyChatRequest,
+    body: &Value,
+    prompt_tokens: Option<i64>,
+) {
+    let Some(cache) = &route.cache else {
+        return;
+    };
+    if !request.asks_for_a_new_turn() {
+        return;
+    }
+    let Some(identity) = *cache.claimed.lock().expect("claimed key lock poisoned") else {
+        return;
+    };
+    let Some(prompt_tokens) = prompt_tokens.filter(|t| *t > 0) else {
+        return;
+    };
+    let (tools, messages, _) = prompt_of(body);
+    cache.store.note_answered(
+        &cache.lineage,
+        identity,
+        ResumePoint {
+            prompt_digest: crate::prefix_cache::prompt_digest(tools, messages),
+            message_count: messages.len() as i64,
+            prompt_tokens,
+        },
+    );
+}
+
+/// The prompt tokens an SSE event's `usage` reports, if it carries one.
+fn usage_prompt_tokens(event: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(event).ok()?;
+    let data = crate::sse_event_data(text)?;
+    let value: Value = serde_json::from_str(data.trim_start()).ok()?;
+    value.get("usage")?.get("prompt_tokens")?.as_i64()
+}
+
+/// A request body's `tools`, `messages` and completion ceiling, as the pricing
+/// contract reads them.
+fn prompt_of(body: &Value) -> (&[Value], &[Value], u32) {
+    let array = |name: &str| {
+        body.get(name)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    };
+    let max_completion_tokens = body
+        .get("max_completion_tokens")
+        .and_then(Value::as_u64)
+        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+    (array("tools"), array("messages"), max_completion_tokens)
+}
+
 /// Build the upstream request so its header set is **exactly** the allowlist.
 ///
 /// "These headers and nothing else" was untrue in three ways at once, and only
@@ -2180,7 +2783,10 @@ fn offers_running_engines_only(exposure: LocalExposure, starts_on_demand: bool) 
 /// An Eidola spend goes into the body here, in its `credentials` member
 /// ([`crate::body_with_spend`]), onto a copy: `body` is what the Record keeps,
 /// and it never holds a credential. On the way to Eidola's gateway the copy
-/// is padded to its size bucket ([`crate::wire_body`]).
+/// is padded to its size bucket ([`crate::wire_body`]). A keyed request's
+/// body claims its key as the transport writes it ([`proxy_keyed_body`]),
+/// and so is sent with the `Content-Length` it was sized for: framing, as
+/// hyper's own is, and not part of the set the Record shows.
 fn build_upstream_request(
     route: &ProxyRoute,
     body: &Value,
@@ -2188,17 +2794,25 @@ fn build_upstream_request(
     headers: &SentHeaders,
 ) -> Result<crate::transport::Request, AppError> {
     let sent = crate::body_with_spend(body, spend);
-    let mut request = route
+    let builder = route
         .client
-        .post(format!("{}/v1/chat/completions", route.base_url))
-        .body(crate::wire_body(&sent, route.to_gateway))
-        .build()
-        .map_err(|e| AppError::Network {
-            message: format!(
-                "building the upstream request: {}",
-                crate::error::request_error_text(e)
-            ),
-        })?;
+        .post(format!("{}/v1/chat/completions", route.base_url));
+    let (builder, keyed_length) = match (&route.cache, &route.turn_client) {
+        (Some(cache), Some(client)) => {
+            let (body, len) = proxy_keyed_body(cache, client, &sent, route.to_gateway);
+            (builder.body(body), Some(len))
+        }
+        _ => (
+            builder.body(crate::wire_body(&sent, route.to_gateway)),
+            None,
+        ),
+    };
+    let mut request = builder.build().map_err(|e| AppError::Network {
+        message: format!(
+            "building the upstream request: {}",
+            crate::error::request_error_text(e)
+        ),
+    })?;
     let out = request.headers_mut();
     out.clear();
     for (name, value) in headers.pairs() {
@@ -2214,7 +2828,91 @@ fn build_upstream_request(
         value.set_sensitive(is_secret_header(name.as_str()));
         out.insert(name, value);
     }
+    if let Some(len) = keyed_length {
+        out.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(len));
+    }
     Ok(request)
+}
+
+/// A keyed request's body, as the transport will write it: the serialized
+/// body with its lineage's key **claimed at the moment the transport first
+/// asks for the body's bytes** — after the connection is open, TLS is up and
+/// the gateway's attestation has passed. The app's `keyed_body`, against the
+/// proxy's store ([`ProxyCacheStore::claim`]) rather than the database, and
+/// for the same one invariant: a key is judged at the instant it becomes
+/// observable, and the claim is the use.
+///
+/// **The claim also binds the client** ([`client_pool`]): an unbound client
+/// is bound to the key it was handed and kept for the lineage's later
+/// requests; a client already bound is handed only that key, and is retired
+/// when the claim is [`ProxyClaim::Moved`]. A request whose lineage was
+/// forgotten after it was prepared ([`ProxyClaim::Unsendable`]), or that was
+/// moved, carries a one-use key — as unlinkable as none, and the same length.
+/// Only if the OS supplies no randomness at all does the body fail.
+fn proxy_keyed_body(
+    cache: &RouteCache,
+    client: &Arc<client_pool::TurnClient>,
+    sent: &Value,
+    to_gateway: bool,
+) -> (crate::transport::Body, usize) {
+    let mut bytes = crate::wire_body(sent, to_gateway);
+    // Members serialize sorted, and `cache_key` sorts first among a request
+    // body's, so the first occurrence is the member itself (a message's text
+    // holding the same characters is escaped).
+    let needle = format!("\"cache_key\":\"{}\"", crate::CACHE_KEY_PLACEHOLDER);
+    let at = bytes
+        .windows(needle.len())
+        .position(|w| w == needle.as_bytes())
+        .expect("a keyed body carries the placeholder")
+        + "\"cache_key\":\"".len();
+    let len = bytes.len();
+    let lineage = cache.lineage.clone();
+    let key_model = cache.key_model.clone();
+    let scope = cache.scope.clone();
+    let epoch = cache.epoch;
+    let store = Arc::clone(&cache.store);
+    let pool = Arc::clone(&cache.pool);
+    let clock = cache.clock.clone();
+    let claimed = Arc::clone(&cache.claimed);
+    *claimed.lock().expect("claimed key lock poisoned") = None;
+    let client = Arc::clone(client);
+    let chunk = async move {
+        let carrying = client.carrying();
+        let outcome = store.claim(
+            &lineage,
+            &key_model,
+            &scope,
+            epoch,
+            carrying,
+            clock.now_ms(),
+        );
+        let key = match outcome {
+            Some(ProxyClaim::Claimed(key, identity)) => {
+                *claimed.lock().expect("claimed key lock poisoned") = Some(identity);
+                if carrying.is_none()
+                    && client.bind(client_pool::Binding {
+                        lineage: client_pool::Lineage::Proxy(lineage),
+                        key: identity,
+                        key_model,
+                        scope,
+                    })
+                {
+                    pool.adopt(&client);
+                }
+                key
+            }
+            Some(ProxyClaim::Moved | ProxyClaim::Unsendable) => {
+                if carrying.is_some() {
+                    pool.evict(&client);
+                }
+                crate::one_use_key()?
+            }
+            None => crate::one_use_key()?,
+        };
+        bytes[at..at + crate::CACHE_KEY_PLACEHOLDER.len()].copy_from_slice(key.as_str().as_bytes());
+        Ok::<_, std::io::Error>(bytes::Bytes::from(bytes))
+    };
+    (crate::transport::deferred_body(chunk), len)
 }
 
 /// Send one event downstream, and let a failed send be the fact it is.
@@ -3269,6 +3967,9 @@ mod tests {
             }),
             declared_max_output: None,
             engine_lease: None,
+            turn_client: None,
+            keyed_eidola: None,
+            cache: None,
         }
     }
 
