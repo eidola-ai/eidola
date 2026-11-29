@@ -18,7 +18,7 @@ No privacy claim is meaningful without stating *who* you are defending against �
 
 **What stops them.** TLS terminated directly inside the gateway enclave protects message confidentiality and integrity. [Traffic shaping](architecture.md#traffic-shaping) — fixed-size frames on a fixed clock tick for streamed answers, size-bucketed non-streaming responses, and power-of-two size bucketing on every chat request sent by Eidola's own clients — hides individual token sizes, inter-token timing, and exact per-turn conversation growth on your connection to the gateway.
 
-**Residual exposure.** Network metadata remains visible: your IP address, when connections happen, coarse request size buckets as a long conversation grows (and exact request sizes on the gateway-to-engine hop, which is not padded yet), and how long each response runs. With the desktop app's Tor transport on, this observer sees only that you use Tor, and everything except your IP address stays visible further along the path ([The Tor transport](gaps.md#the-tor-transport)).
+**Residual exposure.** Network metadata remains visible: your IP address, when connections happen, coarse request size buckets as a long conversation grows, and how long each response runs. With the desktop app's Tor transport on, this observer sees only that you use Tor, and everything except your IP address stays visible further along the path ([The Tor transport](gaps.md#the-tor-transport)).
 
 ### An active network attacker (MITM)
 
@@ -80,7 +80,7 @@ Confidential-compute hardware isolates enclave memory from the host OS, but does
 
 ### Traffic analysis
 
-Beyond hiding individual token sizes, inter-token timing, and exact per-turn request sizes on the client hop via [traffic shaping](architecture.md#traffic-shaping), Eidola does not defend against network traffic analysis. Connection timing, IP addresses, coarse request buckets (and unpadded request sizes between the gateway and engines), and total response durations remain visible to network observers. The desktop app's Tor transport takes your IP address off that list, but nothing else ([Network and metadata](gaps.md#network-and-metadata)).
+Beyond hiding individual token sizes, inter-token timing, and exact per-turn request sizes on both network hops via [traffic shaping](architecture.md#traffic-shaping), Eidola does not defend against network traffic analysis. Connection timing, IP addresses, coarse request buckets, and total response durations remain visible to network observers. The desktop app's Tor transport takes your IP address off that list, but nothing else ([Network and metadata](gaps.md#network-and-metadata)).
 
 ### Voluntary user disclosure
 

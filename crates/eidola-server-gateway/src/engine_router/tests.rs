@@ -18,6 +18,7 @@ use tinfoil_shim_mock::{RunningShim, ShimConfig};
 use tinfoil_verifier::AllowedMeasurement;
 
 use super::*;
+use crate::engine_trust::protocol::engine_request_body;
 use crate::engine_trust::{PinnedWeights, PromptCachePolicy};
 use crate::types::{
     CacheKey, Capability, Model, ModelCapabilities, ModelPricing, OutputBudgetClass,
@@ -708,7 +709,7 @@ fn is_unavailable(result: &Result<Answered, ServerError>) -> bool {
 
 /// A new upstream takes nothing until a probe has verified it; then a
 /// request reaches it with the gateway's token, the compiled-in weights hash,
-/// and exactly the body `engine_request_body` builds, asking for a stream
+/// and exactly the body `engine_wire_body` builds, asking for a stream
 /// with its usage whatever stream options the client sent.
 #[tokio::test]
 async fn traffic_waits_for_a_probe_and_carries_the_pinned_headers() {
@@ -740,7 +741,7 @@ async fn traffic_waits_for_a_probe_and_carries_the_pinned_headers() {
         Some(format!("Bearer {TOKEN}").as_str())
     );
     assert_eq!(chats[0].weights.as_deref(), Some(WEIGHTS_A));
-    assert_eq!(chats[0].body, engine_request_body(&sent).to_vec());
+    assert_eq!(chats[0].body, engine_wire_body(&sent).to_vec());
     let body: serde_json::Value = serde_json::from_slice(&chats[0].body).unwrap();
     assert_eq!(body["stream"], true);
     assert_eq!(
@@ -748,6 +749,58 @@ async fn traffic_waits_for_a_probe_and_carries_the_pinned_headers() {
         serde_json::json!({"include_usage": true})
     );
     assert_eq!(body["cache_key"], key.as_str());
+}
+
+/// **A forwarded request travels padded to its size bucket**
+/// (`docs/privacy-guarantees.md` §3.8): the node receives
+/// `engine_request_body` and trailing spaces to
+/// `stream_shape::request_bucket` of its length, so two requests of
+/// different sizes within one bucket arrive the same size, and one past it
+/// arrives at the next. The node reads each as the body it pads.
+#[tokio::test]
+async fn a_forwarded_request_travels_padded_to_its_bucket() {
+    use eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES;
+    use eidola_common::stream_shape::{request_bucket, unpadded};
+
+    let a = engine(Identity::of(MODEL_A)).await;
+    let router = router_for(&[&a], models());
+    router
+        .apply_placement(&[a.row(MODEL_A, DEPLOYMENT_A)])
+        .await;
+    router.probe_due().await;
+
+    let saying = |content: &str| {
+        let text = request_text(MODEL_A, None, true, "")
+            .replace(r#""content":"hi""#, &format!(r#""content":"{content}""#));
+        ValidatedRequest::from_bytes(bytes::Bytes::from(text)).unwrap()
+    };
+    let sent = [
+        saying("hi"),
+        saying("a somewhat longer message, in the same bucket"),
+        saying(&"x".repeat(5_000)),
+    ];
+    for request in &sent {
+        router.send(request).await.unwrap();
+    }
+
+    let chats = a.chats();
+    assert_eq!(chats.len(), sent.len());
+    for (chat, request) in chats.iter().zip(&sent) {
+        let canonical = engine_request_body(request);
+        assert_eq!(
+            chat.body.len(),
+            request_bucket(canonical.len(), MAX_REQUEST_BODY_BYTES)
+        );
+        assert_eq!(unpadded(&chat.body), canonical.as_slice());
+        assert!(chat.body[canonical.len()..].iter().all(|b| *b == b' '));
+        let read: serde_json::Value = serde_json::from_slice(&chat.body).unwrap();
+        let unpadded: serde_json::Value = serde_json::from_slice(&canonical).unwrap();
+        assert_eq!(read, unpadded);
+        assert!(eidola_common::engine_protocol::check_request_json(&chat.body).is_ok());
+    }
+    assert_eq!(chats[0].body.len(), 4096);
+    assert_eq!(chats[1].body.len(), 4096);
+    assert_eq!(chats[2].body.len(), 8192);
 }
 
 /// Every request carrying one cache key lands on one engine, and keys spread
