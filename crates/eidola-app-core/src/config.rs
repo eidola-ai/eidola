@@ -703,6 +703,22 @@ pub fn measurement_key(pin: &TrustedMeasurement) -> String {
     format!("{measurement}:{config}")
 }
 
+/// Read a domain-separator override as it will be stored: trimmed, not
+/// empty, and in the shape issuance parameters are made from
+/// (`ACT-v1:<org>:<service>:<deployment>:<version>`). The one rule
+/// [`crate::AppCore::set_domain_separator`] applies, exposed so a caller
+/// validating its inputs before any write applies the same one.
+pub fn parse_domain_separator(spec: &str) -> Result<String, AppError> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(AppError::Config {
+            message: "a domain separator must not be empty".into(),
+        });
+    }
+    crate::params_from_domain_separator(spec)?;
+    Ok(spec.to_string())
+}
+
 /// Extract the key from an `--untrust_measurement` argument: either
 /// `<measurement>:<host_data>` or the full trust spec, of either TEE.
 pub fn parse_untrust_key(spec: &str) -> Result<String, AppError> {

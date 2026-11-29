@@ -272,7 +272,8 @@ impl Inner {
     }
 
     /// Set `backend`'s domain-separator override (`None` = the compiled-in
-    /// separator). Validated as issuance parameters before it is written.
+    /// separator). Read by [`config::parse_domain_separator`] before it is
+    /// written.
     /// Emits [`Change::Config`].
     pub(crate) async fn set_domain_separator(
         &self,
@@ -280,11 +281,9 @@ impl Inner {
         separator: Option<String>,
     ) -> Result<(), AppError> {
         let separator = separator
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Some(separator) = separator.as_deref() {
-            crate::params_from_domain_separator(separator)?;
-        }
+            .as_deref()
+            .map(config::parse_domain_separator)
+            .transpose()?;
         let conn = self.db_conn().await?;
         let held = self.registry_write.lock().await;
         self.require_eidola_backend(&conn, backend).await?;

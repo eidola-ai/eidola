@@ -2943,6 +2943,14 @@ async fn configure_trust(
         Some(spec) => Some(config::parse_untrust_key(spec)?),
         None => None,
     };
+    let separator = domain_separator
+        .as_deref()
+        .map(config::parse_domain_separator)
+        .transpose()?;
+    // The backend named must be an Eidola one, live: another kind would take
+    // some of these writes (an OpenAI-compatible backend's base URL) and
+    // refuse the rest, after the first had committed.
+    core.eidola_trust(backend).await?;
 
     if let Some(url) = base_url {
         core.set_base_url(backend, url.clone()).await?;
@@ -3003,7 +3011,7 @@ async fn configure_trust(
             println!("measurement not found ({key})");
         }
     }
-    if let Some(separator) = domain_separator {
+    if let Some(separator) = separator {
         core.set_domain_separator(backend, Some(separator.clone()))
             .await?;
         println!("domain_separator set to {separator}");
@@ -3978,6 +3986,124 @@ mod tests {
     fn run_cli(session: &Session, args: &[&str]) -> Result<(), Failure> {
         let cli = Cli::parse_from(args);
         session.runtime().block_on(run(session, cli))
+    }
+
+    /// **`configure` writes nothing unless every input is valid.** An
+    /// invalid domain separator beside a base URL is refused before the URL
+    /// is written, and a backend that is not an Eidola one is refused before
+    /// any of its fields is: an OpenAI-compatible backend's URL is not moved
+    /// by a trust command.
+    #[test]
+    fn configure_refuses_every_input_before_it_writes_any() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session =
+            Session::open(dir.path().into(), dir.path().join("data"), false).expect("embedded");
+        let core = session.local("the test").expect("embedded");
+        let base_url = |backend: &str| {
+            session
+                .runtime()
+                .block_on(core.list_backends())
+                .expect("backends")
+                .into_iter()
+                .find(|b| b.id == backend)
+                .and_then(|b| b.base_url)
+        };
+        let before = base_url("eidola");
+
+        for bad in ["bad", "ACT-v1:too:few", "   "] {
+            assert!(
+                run_cli(
+                    &session,
+                    &[
+                        "eidola",
+                        "configure",
+                        "--base-url",
+                        "https://moved.example",
+                        "--domain-separator",
+                        bad,
+                    ],
+                )
+                .is_err(),
+                "{bad:?} was taken as a domain separator"
+            );
+        }
+        assert_eq!(base_url("eidola"), before, "the base URL moved anyway");
+        let state = session
+            .runtime()
+            .block_on(core.account_state("eidola"))
+            .expect("account");
+        assert_eq!(
+            state.domain_separator,
+            eidola_app_core::config::DEFAULT_DOMAIN_SEPARATOR
+        );
+
+        session
+            .runtime()
+            .block_on(core.add_backend(eidola_app_core::NewBackend {
+                id: "my-openai".into(),
+                kind: eidola_app_core::BackendKind::OpenAi,
+                display_name: String::new(),
+                base_url: Some("https://openai.example".into()),
+                api_key: None,
+                model_overrides: None,
+            }))
+            .expect("an OpenAI-compatible backend");
+        assert!(
+            run_cli(
+                &session,
+                &[
+                    "eidola",
+                    "configure",
+                    "--backend",
+                    "my-openai",
+                    "--base-url",
+                    "https://moved.example",
+                    "--trust-measurement",
+                    "not-a-measurement",
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            run_cli(
+                &session,
+                &[
+                    "eidola",
+                    "configure",
+                    "--backend",
+                    "my-openai",
+                    "--base-url",
+                    "https://moved.example",
+                    "--clear-hardware-root-ca",
+                ],
+            )
+            .is_err(),
+            "a trust command was taken for an OpenAI-compatible backend"
+        );
+        assert_eq!(
+            base_url("my-openai").as_deref(),
+            Some("https://openai.example"),
+            "an OpenAI-compatible backend's URL was moved by a trust command"
+        );
+
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "configure",
+                "--domain-separator",
+                " ACT-v1:eidola:inference:staging:2026-03-05 ",
+            ],
+        )
+        .expect("a valid separator, trimmed");
+        let state = session
+            .runtime()
+            .block_on(core.account_state("eidola"))
+            .expect("account");
+        assert_eq!(
+            state.domain_separator,
+            "ACT-v1:eidola:inference:staging:2026-03-05"
+        );
     }
 
     /// `configure --transport` beside a running app is the app's to apply:
