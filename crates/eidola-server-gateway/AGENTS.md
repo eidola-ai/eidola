@@ -85,6 +85,7 @@ An OpenAI-compatible proxy that routes requests to Eidola's own inference engine
 - Is the ceiling the client asks for still a function of the request and public numbers alone?
 - Does every debit for an issuance still happen in the transaction that stores its response, after the stored lookup, under the account lock?
 - Does no idempotency key, request digest or stored response ever reach the inference surface or a log?
+- Is a hold released without recovery only for a request that certainly never left (failed before any byte of it was written)?
 
 Each issuer key has three instants: `issue_from` / `issue_until` (issuance) and `accept_until` (spending), all a function of its epoch on the public calendar (`eidola_common::issuer_calendar`: seven-day epochs from the Unix epoch, accepted for one more). Decrypted keys live in an in-memory `KeyCache` shared by every handler.
 

@@ -1,0 +1,44 @@
+[package]
+name = "eidola-tor"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Tor transport for Eidola's client: an Arti client with a Turso directory store, and a tinfoil-verifier dialer"
+
+# Native only: Arti needs sockets, a clock and a filesystem. On wasm32 the crate
+# compiles to nothing (`lib.rs`), so a workspace-wide wasm build skips it.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# Arti, from Eidola's fork (`DisableClient` and the pluggable directory store
+# sit on top of arti-v2.8.0). No default features: `tokio` + `rustls` is the
+# runtime, and `custom-dir-store` is the `Store` trait this crate implements.
+# `rustls` is non-additive in Arti: anything enabling `native-tls` changes the
+# runtime, which `deny.toml` bans. Left out on purpose: `sqlite` (the store is
+# Turso), `compression` (zstd and xz are C), and every onion-service,
+# vanguards, PoW or `experimental`/`full` feature.
+arti-client = { git = "https://github.com/eidola-ai/arti", rev = "8b007d372fd6a6e6357918e95c2db12f13fd89d0", default-features = false, features = ["tokio", "rustls", "custom-dir-store"] }
+# The runtime type a `TorClient` is generic over, which arti-client does not
+# re-export. The same features as arti-client's, so the runtime stays
+# tokio + rustls.
+tor-rtcompat = { git = "https://github.com/eidola-ai/arti", rev = "8b007d372fd6a6e6357918e95c2db12f13fd89d0", default-features = false, features = ["tokio", "rustls"] }
+# The permission checker Arti hands the store opener (`DirMgrConfig::cache_trust`).
+fs-mistrust = { git = "https://github.com/eidola-ai/arti", rev = "8b007d372fd6a6e6357918e95c2db12f13fd89d0", default-features = false }
+# The directory store's database: the same Turso as eidola-app-core's.
+turso = { git = "https://github.com/eidola-ai/turso", branch = "wasm-web-time-clock", default-features = false, features = ["pure-rust-crypto"] }
+# The process-default TLS provider Arti's rustls runtime reads.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.1.0-pre.0"
+# The dialer seam TLS and attestation run over.
+tinfoil-verifier = { path = "../tinfoil-verifier" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
+tracing = "0.1"
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+rustls-native-certs = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "time", "sync"] }

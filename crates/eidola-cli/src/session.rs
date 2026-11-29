@@ -628,6 +628,152 @@ impl Session {
         }
     }
 
+    /// What a backend's requests are carried over: the profile's transport,
+    /// or one of its own. In client mode the app sets it, since the Tor
+    /// client belongs to the process that holds the profile.
+    pub async fn set_backend_transport(
+        &self,
+        id: String,
+        transport: eidola_app_core::TransportSetting,
+    ) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.set_backend_transport(id, transport).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::BackendSetTransport { id, transport })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The profile's transport.
+    pub async fn transport_default(&self) -> Result<eidola_app_core::BackendTransport, Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.transport_default().await?),
+            Mode::Client { client, .. } => {
+                let r: eidola_app_core::ipc::TransportDefaultParams =
+                    client.lock().await.call(&Call::TransportDefault).await?;
+                Ok(r.transport)
+            }
+        }
+    }
+
+    /// Set the profile's transport, which the app applies in client mode.
+    pub async fn set_transport_default(
+        &self,
+        transport: eidola_app_core::BackendTransport,
+    ) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.set_transport_default(transport).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::TransportSetDefault { transport })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// What the Tor client of the process holding the profile is doing.
+    pub async fn tor_status(&self) -> Result<eidola_app_core::TorState, Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.tor_status().await?),
+            Mode::Client { client, .. } => {
+                let r: eidola_app_core::ipc::TorStatusResult =
+                    client.lock().await.call(&Call::TorStatus).await?;
+                Ok(r.state)
+            }
+        }
+    }
+
+    /// The SOCKS pool.
+    pub async fn socks_pool(&self) -> Result<eidola_app_core::SocksPoolInfo, Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.socks_pool().await?),
+            Mode::Client { client, .. } => Ok(client.lock().await.call(&Call::SocksPool).await?),
+        }
+    }
+
+    /// Add a proxy to the SOCKS pool, which the app applies in client mode.
+    pub async fn add_socks_proxy(
+        &self,
+        endpoint: eidola_app_core::SocksEndpoint,
+        credentials: Option<eidola_app_core::SocksCredentials>,
+    ) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.add_socks_proxy(endpoint, credentials).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::SocksAdd {
+                        endpoint,
+                        credentials,
+                    })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove a proxy from the SOCKS pool.
+    pub async fn remove_socks_proxy(
+        &self,
+        endpoint: eidola_app_core::SocksEndpoint,
+    ) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.remove_socks_proxy(endpoint).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::SocksRemove { endpoint })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Fill the SOCKS pool from a provider's list, or stop; in client mode
+    /// the app fetches it.
+    pub async fn set_socks_preset(
+        &self,
+        preset: Option<eidola_app_core::SocksPreset>,
+    ) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.set_socks_preset(preset).await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client
+                    .lock()
+                    .await
+                    .call(&Call::SocksSetPreset { preset })
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Fetch the SOCKS pool's provider list again.
+    pub async fn refresh_socks_preset(&self) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core.refresh_socks_preset().await?),
+            Mode::Client { client, .. } => {
+                let _: Done = client.lock().await.call(&Call::SocksRefresh).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether this process holds the profile itself.
+    pub fn is_embedded(&self) -> bool {
+        matches!(self.mode, Mode::Embedded(_))
+    }
+
     pub async fn backend_models(&self, id: String) -> Result<Vec<ModelInfo>, Failure> {
         match &self.mode {
             Mode::Embedded(core) => Ok(core.backend_models(id).await?),

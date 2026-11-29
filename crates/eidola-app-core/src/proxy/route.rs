@@ -529,6 +529,9 @@ struct ProxyRoute {
     pricing: Option<ChargePricing>,
     /// An external backend's own bearer key, when it has one.
     external_auth: Option<String>,
+    /// What the request is carried over, as a route no enclave vouches for
+    /// records it ([`Inner::record_plain_connection`]).
+    transport: crate::BackendTransport,
     /// The connection row this request will be recorded against — present
     /// only where an attestation was verified, which is the whole point of
     /// recording it. **Not final at open**: the completion can ride a *new*
@@ -567,6 +570,9 @@ struct AttestationSink {
     log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>>,
     provider_id: String,
     base_url: String,
+    /// The Record's name for the transport the route's connections went
+    /// over.
+    transport: &'static str,
 }
 
 impl ProxyRoute {
@@ -593,6 +599,7 @@ impl ProxyRoute {
             db_conn,
             &sink.provider_id,
             &sink.base_url,
+            sink.transport,
             now_ms(),
         )
         .await
@@ -707,11 +714,25 @@ impl Inner {
         //
         // [`MODEL_LIST_TIMEOUT`] is the per-backend bound; a timeout reads as
         // an unavailable backend, which is exactly what it is.
+        let default = match self.db_conn().await {
+            Ok(conn) => crate::backends::transport_default(&conn).await.ok(),
+            Err(_) => None,
+        }
+        .unwrap_or_default();
         let scans = futures_util::future::join_all(plans.iter().map(|(row, _, _, _)| async {
-            tokio::time::timeout(model_list_timeout(), self.backend_models_for_row(row))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
+            // A backend reached over Tor or a SOCKS proxy is given the longer
+            // time such a connection may take to open, on top of the bound.
+            let allowance = match crate::backends::resolved_transport(row, &default) {
+                Ok(transport) => crate::transport::Route::of(&transport, false).timeout_extension(),
+                Err(_) => std::time::Duration::ZERO,
+            };
+            tokio::time::timeout(
+                model_list_timeout() + allowance,
+                self.backend_models_for_row(row),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
         }))
         .await;
 
@@ -907,6 +928,7 @@ impl Inner {
                     to_gateway: false,
                     pricing: None,
                     external_auth: None,
+                    transport: crate::BackendTransport::Direct,
                     // Written once a send is attempted, never at open — see
                     // `attach_plain_connection`.
                     connection_id: None,
@@ -922,11 +944,14 @@ impl Inner {
                     .ok_or_else(|| AppError::NotConfigured {
                         message: format!("backend `{}` has no base URL", backend.id),
                     })?;
+                // Not `plain_client`: its builder adds a `User-Agent`, which
+                // would travel outside the enumerated header set the Record
+                // shows the reader (`local_models::proxy_http_client`).
+                let external = self
+                    .external_client(backend, crate::ExternalPurpose::Proxy)
+                    .await?;
                 Ok(ProxyRoute {
-                    // Not `plain_client`: its builder adds a `User-Agent`, which
-                    // would travel outside the enumerated header set the Record
-                    // shows the reader (`local_models::proxy_http_client`).
-                    client: self.proxy_client()?,
+                    client: external.client,
                     base_url,
                     wire_model: target.model.clone(),
                     canonical: target.canonical.clone(),
@@ -934,6 +959,7 @@ impl Inner {
                     to_gateway: false,
                     pricing: None,
                     external_auth: backend.api_key.as_ref().map(|k| format!("Bearer {k}")),
+                    transport: external.transport,
                     // Written once a send is attempted, never at open — see
                     // `attach_plain_connection`.
                     connection_id: None,
@@ -943,8 +969,11 @@ impl Inner {
                 })
             }
             backends::BackendKind::Eidola => {
-                let eidola = EidolaResolved::from_row(Some(backend))?;
                 let db_conn = self.db_conn().await?;
+                let eidola = EidolaResolved::from_row(
+                    Some(backend),
+                    &crate::backends::network(&db_conn).await?,
+                )?;
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
                 // **The observer is what makes this a recording route.** A
@@ -969,7 +998,7 @@ impl Inner {
                 // ever without the chat request ever being made. One deadline
                 // per catalog read, wherever the read happens.
                 let models = match tokio::time::timeout(
-                    model_list_timeout(),
+                    model_list_timeout() + eidola.connection_allowance(),
                     fetch_models(&client, &eidola.base_url),
                 )
                 .await
@@ -984,8 +1013,15 @@ impl Inner {
                         });
                     }
                 };
-                let connection_id =
-                    flush_attestations(&log, &db_conn, &provider_id, &eidola.base_url, now).await?;
+                let connection_id = flush_attestations(
+                    &log,
+                    &db_conn,
+                    &provider_id,
+                    &eidola.base_url,
+                    eidola.transport.record_name(),
+                    now,
+                )
+                .await?;
                 if connection_id.is_some() {
                     self.bus.emit(Change::Record);
                 }
@@ -1031,11 +1067,13 @@ impl Inner {
                     to_gateway: true,
                     pricing: Some(ChargePricing::from_catalog(&entry.pricing)),
                     external_auth: None,
+                    transport: eidola.transport.clone(),
                     connection_id,
                     attestations: Some(AttestationSink {
                         log,
                         provider_id,
                         base_url: eidola.base_url.clone(),
+                        transport: eidola.transport.record_name(),
                     }),
                     declared_max_output: entry.max_output_tokens,
                     engine_lease: None,
@@ -1063,7 +1101,12 @@ impl Inner {
             return;
         }
         match self
-            .record_plain_connection(&route.backend_id, &route.base_url, now_ms())
+            .record_plain_connection(
+                &route.backend_id,
+                &route.base_url,
+                &route.transport,
+                now_ms(),
+            )
             .await
         {
             Ok(id) => route.connection_id = Some(id),
@@ -1091,11 +1134,12 @@ impl Inner {
         &self,
         backend_id: &str,
         base_url: &str,
+        transport: &crate::BackendTransport,
         now: i64,
     ) -> Result<String, AppError> {
         let conn = self.db_conn().await?;
         let provider_id = db::ensure_provider(&conn, backend_id, "inference", now).await?;
-        crate::insert_plain_connection(&conn, &provider_id, base_url, now).await
+        crate::insert_plain_connection(&conn, &provider_id, base_url, transport, now).await
     }
 
     /// The completion ceiling this request asks for.
@@ -1448,6 +1492,10 @@ impl Inner {
         let response = match route.client.execute(outbound).await {
             Ok(response) => response,
             Err(e) => {
+                // A request that never left releases its hold at no cost.
+                if e.never_left() {
+                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
+                }
                 let error = AppError::from_request(e);
                 // **A send that failed may still have opened a connection.** The
                 // handshake completes before a byte of the request is written,
@@ -1690,6 +1738,10 @@ impl Inner {
         let response = match route.client.execute(outbound).await {
             Ok(response) => response,
             Err(e) => {
+                // A request that never left releases its hold at no cost.
+                if e.never_left() {
+                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
+                }
                 let error = AppError::from_request(e);
                 // **A send that failed may still have opened a connection.** The
                 // handshake completes before a byte of the request is written,
@@ -3206,12 +3258,14 @@ mod tests {
             to_gateway: true,
             pricing: None,
             external_auth: None,
+            transport: crate::BackendTransport::Direct,
             // What the *listing's* handshake wrote.
             connection_id: Some("listing-connection".into()),
             attestations: Some(AttestationSink {
                 log,
                 provider_id: provider_id.to_string(),
                 base_url: base_url.to_string(),
+                transport: "clearnet",
             }),
             declared_max_output: None,
             engine_lease: None,

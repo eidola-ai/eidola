@@ -1535,8 +1535,22 @@ async fn handle_proxy(
             // time it reaches the client; drop any upstream
             // content-length / transfer-encoding headers so axum's
             // body layer sets them correctly for the streamed body.
+            // The other hop-by-hop headers describe the upstream
+            // connection, not the client's (RFC 9110 §7.6.1): an upstream
+            // that closes after every answer must not make the client close
+            // its attested connection too.
             for (name, value) in &resp_headers {
-                if name == "content-length" || name == "transfer-encoding" {
+                if matches!(
+                    name.as_str(),
+                    "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "keep-alive"
+                        | "proxy-connection"
+                        | "te"
+                        | "trailer"
+                        | "upgrade"
+                ) {
                     continue;
                 }
                 response.headers_mut().insert(name, value.clone());

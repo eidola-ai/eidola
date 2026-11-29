@@ -3830,3 +3830,874 @@ fn a_refresh_leaves_a_correct_ipv6_listener_alone(cx: &mut TestAppContext) {
     handle.stop();
     cx.run_until_parked();
 }
+
+// ---------------------------------------------------------------------------
+// NetworkStore and each backend's transport
+// ---------------------------------------------------------------------------
+
+/// A stand-in for the Tor network: what a core with something on Tor builds
+/// its dialers from instead of an Arti client. Nothing here dials — the tests
+/// below are about the client being *started*, which is what constructing it
+/// is — so every dial fails.
+struct NoTorNetwork;
+
+impl eidola_app_core::tor::TestTorNetwork for NoTorNetwork {
+    fn dialer(&self) -> Arc<dyn eidola_app_core::transport::Dialer> {
+        Arc::new(NoDial)
+    }
+}
+
+struct NoDial;
+
+impl eidola_app_core::transport::Dialer for NoDial {
+    fn dial<'a>(
+        &'a self,
+        _host: &'a str,
+        _port: u16,
+    ) -> eidola_app_core::transport::BoxFuture<
+        'a,
+        std::io::Result<eidola_app_core::transport::PipeStream>,
+    > {
+        Box::pin(async { Err(std::io::Error::other("no network in this test")) })
+    }
+}
+
+/// A core with the stand-in Tor network installed. The client's status
+/// follower holds a weak reference to the client and the bus, never the core,
+/// and runs until the client goes — so the barrier is told not to wait for it.
+fn backed_stores_with_tor(cx: &mut TestAppContext) -> (Stores, Backing) {
+    let (stores, mut backing) = backed_stores(cx);
+    backing.core.test_use_tor_network(Arc::new(NoTorNetwork));
+    backing.excuse_ownerless_tasks(1);
+    (stores, backing)
+}
+
+fn tor_state(stores: &Stores, cx: &mut TestAppContext) -> Option<eidola_app_core::TorState> {
+    stores
+        .network
+        .read_with(cx, |s, _| s.tor().value().cloned())
+}
+
+fn settle_network(stores: &Stores, cx: &mut TestAppContext) {
+    stores.network.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the network settings stand still", |cx| {
+        stores.network.read_with(cx, |s, _| {
+            !s.writing()
+                && s.default_transport().value().is_some()
+                && !s.default_transport().is_stale()
+                && s.pool().value().is_some()
+                && !s.pool().is_stale()
+                && s.tor().value().is_some()
+                && !s.tor().is_stale()
+                && !s.warming_tor()
+        })
+    });
+}
+
+fn endpoint(host: &str) -> eidola_app_core::SocksEndpoint {
+    eidola_app_core::SocksEndpoint {
+        host: host.into(),
+        port: 1080,
+    }
+}
+
+fn pool_hosts(stores: &Stores, cx: &mut TestAppContext) -> Vec<(String, Option<String>)> {
+    stores.network.read_with(cx, |s, _| {
+        s.pool()
+            .value()
+            .expect("a pool snapshot")
+            .proxies
+            .iter()
+            .map(|p| (p.endpoint.host.clone(), p.username.clone()))
+            .collect()
+    })
+}
+
+/// REGRESSION: **choosing Tor as the default starts it, even when something
+/// already resolved to Tor and its status had nothing new to say.**
+///
+/// The status edge (`Off` → `NotStarted`) is one door; a reader choosing Tor
+/// over a client that already reads "not started" crosses no edge, so the
+/// accepted write is what starts it. Without it the pane sat on "Tor isn't
+/// running yet" until the first request paid the bootstrap.
+#[gpui::test]
+fn choosing_tor_as_the_default_starts_it(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendTransport, TorState, TransportSetting};
+    let (stores, backing) = backed_stores_with_tor(cx);
+    let core = backing.core.clone();
+    core.runtime()
+        .block_on(core.set_backend_transport("eidola".into(), TransportSetting::TOR))
+        .unwrap();
+    settle_network(&stores, cx);
+    assert_eq!(tor_state(&stores, cx), Some(TorState::NotStarted));
+    assert_eq!(
+        core.test_tor_constructions(),
+        0,
+        "reading the status starts nothing: a profile already on Tor starts it at its first request"
+    );
+
+    stores
+        .network
+        .update(cx, |s, cx| s.set_default(BackendTransport::Tor, cx));
+    wait_until(cx, "Tor is started", |cx| {
+        tor_state(&stores, cx) == Some(TorState::Ready)
+    });
+    assert_eq!(core.test_tor_constructions(), 1);
+}
+
+/// REGRESSION: **Tor coming into use anywhere starts it** — here a backend set
+/// to Tor through another door (the CLI, another window, the Backends pane),
+/// which the store only hears of as `Change::Backends`. The status read that
+/// follows finds Tor newly in use, and that edge warms it; no store
+/// orchestrates another's write to get there.
+#[gpui::test]
+fn tor_coming_into_use_anywhere_starts_it(cx: &mut TestAppContext) {
+    use eidola_app_core::{TorState, TransportSetting};
+    let (stores, backing) = backed_stores_with_tor(cx);
+    let core = backing.core.clone();
+    settle_network(&stores, cx);
+    assert_eq!(tor_state(&stores, cx), Some(TorState::Off));
+
+    core.runtime()
+        .block_on(core.set_backend_transport("eidola".into(), TransportSetting::TOR))
+        .unwrap();
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
+    wait_until(cx, "Tor is started", |cx| {
+        tor_state(&stores, cx) == Some(TorState::Ready)
+    });
+    assert_eq!(core.test_tor_constructions(), 1);
+}
+
+/// REGRESSION: **a refused add stands under the form and takes its own row
+/// back, and a sibling add beside it lands.** The two are writes about two
+/// addresses, so they run in two slots and neither can drop the other; the
+/// refusal is filed under the form, the control that made it, and nowhere
+/// else.
+#[gpui::test]
+fn a_refused_proxy_add_stands_under_the_form_and_a_sibling_lands(cx: &mut TestAppContext) {
+    use eidola_gui::stores::network::{NetworkError, NetworkOp};
+    let (stores, _backing) = backed_stores(cx);
+    settle_network(&stores, cx);
+
+    stores.network.update(cx, |s, cx| {
+        // Mullvad's in-tunnel address for the server the VPN is connected
+        // to: app-core refuses it, since its exit is everything else's.
+        s.add_proxy(endpoint("10.64.0.1"), None, cx);
+        s.add_proxy(endpoint("10.8.0.1"), None, cx);
+    });
+    assert_eq!(
+        pool_hosts(&stores, cx).len(),
+        2,
+        "both edits stand while their writes travel"
+    );
+    wait_until(cx, "both writes land and the pool is read", |cx| {
+        stores.network.read_with(cx, |s, _| {
+            !s.writing() && s.pool().value().is_some() && !s.pool().is_stale()
+        })
+    });
+    assert_eq!(
+        pool_hosts(&stores, cx),
+        vec![("10.8.0.1".to_string(), None)]
+    );
+    stores.network.read_with(cx, |s, _| {
+        assert!(
+            matches!(
+                s.op_error(&NetworkOp::AddProxy),
+                Some(NetworkError::Core(
+                    eidola_app_core::error::AppError::Config { .. }
+                ))
+            ),
+            "the refusal stands under the form"
+        );
+        assert!(s.op_error(&NetworkOp::Default).is_none());
+        assert!(
+            s.op_error(&NetworkOp::RemoveProxy(endpoint("10.64.0.1")))
+                .is_none()
+        );
+    });
+}
+
+/// REGRESSION: **a refused pool write is taken back before the resolving read
+/// is issued**, so a read that fails too keeps the database's pool on screen
+/// rather than the refused row. Staged: a real core neither refuses nor fails
+/// a read on demand at the moment the test needs.
+#[gpui::test]
+fn a_refused_pool_write_is_taken_back_before_a_failing_read(cx: &mut TestAppContext) {
+    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    let (stores, _backing) = backed_stores(cx);
+    settle_network(&stores, cx);
+    let row = |host: &str| eidola_app_core::SocksProxyInfo {
+        endpoint: endpoint(host),
+        username: None,
+        provider: None,
+    };
+    let refused = NetworkEdit::Proxy {
+        endpoint: endpoint("a.example"),
+        row: Some(row("a.example")),
+    };
+    stores.network.update(cx, |s, cx| {
+        s.begin_edit_for_test(refused.clone());
+        // A sibling's edit, still travelling.
+        s.begin_edit_for_test(NetworkEdit::Proxy {
+            endpoint: endpoint("b.example"),
+            row: Some(row("b.example")),
+        });
+        s.settle_for_test(
+            NetworkOp::AddProxy,
+            refused,
+            Landing::Current,
+            Err(eidola_app_core::error::AppError::Config {
+                message: "refused".into(),
+            }),
+            cx,
+        );
+        s.land_pool_read_for_test(
+            Err(eidola_app_core::error::AppError::Database {
+                message: "the read failed too".into(),
+            }),
+            cx,
+        );
+    });
+    assert_eq!(
+        pool_hosts(&stores, cx),
+        vec![("b.example".to_string(), None)],
+        "the refused row is gone and the sibling's pending one is not this refusal's to take"
+    );
+}
+
+/// REGRESSION: **a refused write restores its slot's confirmed value — the
+/// accepted predecessor in its chain — and nothing else.** Two presses on one
+/// address (credentials, then other credentials): the first lands accepted
+/// and is superseded, the second is refused. The database holds the first, so
+/// that is what comes back, not the row as it was before the chain.
+#[gpui::test]
+fn a_refused_pool_write_restores_its_chains_confirmed_value(cx: &mut TestAppContext) {
+    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    let (stores, _backing) = backed_stores(cx);
+    settle_network(&stores, cx);
+    let with = |user: &str| NetworkEdit::Proxy {
+        endpoint: endpoint("a.example"),
+        row: Some(eidola_app_core::SocksProxyInfo {
+            endpoint: endpoint("a.example"),
+            username: Some(user.into()),
+            provider: None,
+        }),
+    };
+    stores.network.update(cx, |s, cx| {
+        s.begin_edit_for_test(with("first"));
+        s.begin_edit_for_test(with("second"));
+        s.settle_for_test(
+            NetworkOp::AddProxy,
+            with("first"),
+            Landing::Superseded,
+            Ok(()),
+            cx,
+        );
+        s.settle_for_test(
+            NetworkOp::AddProxy,
+            with("second"),
+            Landing::Current,
+            Err(eidola_app_core::error::AppError::Config {
+                message: "refused".into(),
+            }),
+            cx,
+        );
+    });
+    assert_eq!(
+        pool_hosts(&stores, cx),
+        vec![("a.example".to_string(), Some("first".to_string()))]
+    );
+}
+
+/// REGRESSION: **a chain's restore point covers every cell any edit in it
+/// changes**, not only the cells its first edit did. A change of countries
+/// leaves the list's rows alone; a clear behind it in the same chain removes
+/// them. Both refused, and the resolving read failing too: the preset *and*
+/// its rows come back, so the pool does not read empty (and warn so) over
+/// rows the database still holds. And with the change of countries accepted
+/// and the clear refused, the accepted preset stands over the rows it left.
+#[gpui::test]
+fn a_refused_clear_behind_a_preset_change_brings_its_rows_back(cx: &mut TestAppContext) {
+    use eidola_app_core::{SocksPoolInfo, SocksPreset, SocksProvider, SocksProxyInfo};
+    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    let (stores, _backing) = backed_stores(cx);
+    settle_network(&stores, cx);
+    let mullvad = |countries: &[&str]| SocksPreset {
+        provider: SocksProvider::Mullvad,
+        countries: countries.iter().map(|c| c.to_string()).collect(),
+    };
+    let listed = SocksProxyInfo {
+        endpoint: endpoint("se-sto-wg-socks5-001.relays.mullvad.net"),
+        username: None,
+        provider: Some(SocksProvider::Mullvad),
+    };
+    let by_hand = SocksProxyInfo {
+        endpoint: endpoint("10.8.0.1"),
+        username: None,
+        provider: None,
+    };
+    let countries = NetworkEdit::Preset {
+        preset: Some(mullvad(&["nl"])),
+        provider_rows: None,
+    };
+    let clear = NetworkEdit::Preset {
+        preset: None,
+        provider_rows: Some(Vec::new()),
+    };
+    let refused = || {
+        Err(eidola_app_core::error::AppError::Network {
+            message: "Mullvad's list could not be fetched".into(),
+        })
+    };
+    let pool = |stores: &Stores, cx: &mut TestAppContext| {
+        stores.network.read_with(cx, |s, _| {
+            let pool = s.pool().value().expect("a pool snapshot").clone();
+            (pool.preset, pool.proxies)
+        })
+    };
+    let stored = SocksPoolInfo {
+        proxies: vec![by_hand.clone(), listed.clone()],
+        preset: Some(mullvad(&["se"])),
+        refreshed_at: Some(1),
+    };
+    let both_rows = vec![by_hand.clone(), listed.clone()];
+
+    for accepted_first in [false, true] {
+        stores.network.update(cx, |s, cx| {
+            s.land_pool_read_for_test(Ok(stored.clone()), cx);
+            s.begin_edit_for_test(countries.clone());
+            s.begin_edit_for_test(clear.clone());
+            s.settle_for_test(
+                NetworkOp::Preset,
+                countries.clone(),
+                Landing::Superseded,
+                if accepted_first { Ok(()) } else { refused() },
+                cx,
+            );
+            s.settle_for_test(
+                NetworkOp::Preset,
+                clear.clone(),
+                Landing::Current,
+                refused(),
+                cx,
+            );
+            s.land_pool_read_for_test(
+                Err(eidola_app_core::error::AppError::Database {
+                    message: "the read failed too".into(),
+                }),
+                cx,
+            );
+        });
+        let expected = if accepted_first {
+            mullvad(&["nl"])
+        } else {
+            mullvad(&["se"])
+        };
+        assert_eq!(
+            pool(&stores, cx),
+            (Some(expected), both_rows.clone()),
+            "the preset and the list's rows the clear removed come back \
+             (the change of countries accepted: {accepted_first})"
+        );
+    }
+}
+
+/// REGRESSION: **a proxy entered by hand at an address Mullvad's list also
+/// names, and a clear of the list, each take back only their own cells.** The
+/// add replaces the list's row there and the clear removes the list's rows, so
+/// one address holds a cell of each slot. Both writes are started (in either
+/// order) and land (in either order), each accepted or refused, and the
+/// resolving read fails: what stands is what the database holds. In
+/// particular an add refused and a clear accepted leaves no list row with the
+/// list switched off (so the pool reads empty, and warns so where it is in
+/// use), and an add accepted and a clear refused leaves the hand-entered row
+/// once, under the list that still stands.
+#[gpui::test]
+fn a_refused_proxy_add_and_a_clear_of_the_list_leave_each_others_rows_alone(
+    cx: &mut TestAppContext,
+) {
+    use eidola_app_core::{SocksPoolInfo, SocksPreset, SocksProvider, SocksProxyInfo};
+    use eidola_gui::stores::NetworkStore;
+    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    let (stores, _backing) = backed_stores(cx);
+    settle_network(&stores, cx);
+    let address = endpoint("se-sto-wg-socks5-001.relays.mullvad.net");
+    let mullvad = SocksPreset {
+        provider: SocksProvider::Mullvad,
+        countries: vec!["se".into()],
+    };
+    let listed = SocksProxyInfo {
+        endpoint: address.clone(),
+        username: None,
+        provider: Some(SocksProvider::Mullvad),
+    };
+    let by_hand = SocksProxyInfo {
+        endpoint: address.clone(),
+        username: Some("me".into()),
+        provider: None,
+    };
+    let add = NetworkEdit::Proxy {
+        endpoint: address.clone(),
+        row: Some(by_hand.clone()),
+    };
+    let clear = NetworkEdit::Preset {
+        preset: None,
+        provider_rows: Some(Vec::new()),
+    };
+    let stored = SocksPoolInfo {
+        proxies: vec![listed.clone()],
+        preset: Some(mullvad.clone()),
+        refreshed_at: Some(1),
+    };
+    let outcome = |accepted: bool| {
+        if accepted {
+            Ok(())
+        } else {
+            Err(eidola_app_core::error::AppError::Config {
+                message: "refused".into(),
+            })
+        }
+    };
+
+    for add_started_first in [true, false] {
+        for add_landed_first in [true, false] {
+            for (add_accepted, clear_accepted) in
+                [(false, true), (true, false), (false, false), (true, true)]
+            {
+                let case = format!(
+                    "add started first: {add_started_first}, landed first: \
+                     {add_landed_first}, add accepted: {add_accepted}, clear \
+                     accepted: {clear_accepted}"
+                );
+                stores.network.update(cx, |s, cx| {
+                    s.land_pool_read_for_test(Ok(stored.clone()), cx);
+                    if add_started_first {
+                        s.begin_edit_for_test(add.clone());
+                        s.begin_edit_for_test(clear.clone());
+                    } else {
+                        s.begin_edit_for_test(clear.clone());
+                        s.begin_edit_for_test(add.clone());
+                    }
+                    let settle_add =
+                        |s: &mut NetworkStore, cx: &mut gpui::Context<NetworkStore>| {
+                            s.settle_for_test(
+                                NetworkOp::AddProxy,
+                                add.clone(),
+                                Landing::Current,
+                                outcome(add_accepted),
+                                cx,
+                            )
+                        };
+                    let settle_clear =
+                        |s: &mut NetworkStore, cx: &mut gpui::Context<NetworkStore>| {
+                            s.settle_for_test(
+                                NetworkOp::Preset,
+                                clear.clone(),
+                                Landing::Current,
+                                outcome(clear_accepted),
+                                cx,
+                            )
+                        };
+                    if add_landed_first {
+                        settle_add(s, cx);
+                        settle_clear(s, cx);
+                    } else {
+                        settle_clear(s, cx);
+                        settle_add(s, cx);
+                    }
+                    s.land_pool_read_for_test(
+                        Err(eidola_app_core::error::AppError::Database {
+                            message: "the read failed too".into(),
+                        }),
+                        cx,
+                    );
+                });
+                let (preset, proxies) = stores.network.read_with(cx, |s, _| {
+                    let pool = s.pool().value().expect("a pool snapshot").clone();
+                    (pool.preset, pool.proxies)
+                });
+                let expected_preset = (!clear_accepted).then(|| mullvad.clone());
+                let expected_rows = match (add_accepted, clear_accepted) {
+                    (true, _) => vec![by_hand.clone()],
+                    (false, false) => vec![listed.clone()],
+                    (false, true) => vec![],
+                };
+                assert_eq!(preset, expected_preset, "the preset ({case})");
+                assert_eq!(proxies, expected_rows, "the pool's rows ({case})");
+                if preset.is_none() {
+                    assert!(
+                        proxies.iter().all(|p| p.provider.is_none()),
+                        "no list row survives with the list switched off ({case})"
+                    );
+                }
+                if !add_accepted && clear_accepted {
+                    assert!(
+                        proxies.is_empty(),
+                        "the pool reads empty, which is what the empty-pool \
+                         warning reads ({case})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// REGRESSION: **a refused default goes back to what the database holds, and
+/// its refusal stands under the choice** — taken back before the resolving
+/// read, so a failing one cannot keep it.
+#[gpui::test]
+fn a_refused_default_is_taken_back_and_reported_under_the_choice(cx: &mut TestAppContext) {
+    use eidola_app_core::BackendTransport;
+    use eidola_gui::stores::network::{Landing, NetworkEdit, NetworkOp};
+    let (stores, _backing) = backed_stores(cx);
+    settle_network(&stores, cx);
+    stores.network.update(cx, |s, cx| {
+        let edit = NetworkEdit::Default(BackendTransport::Tor);
+        s.begin_edit_for_test(edit.clone());
+        s.settle_for_test(
+            NetworkOp::Default,
+            edit,
+            Landing::Current,
+            Err(eidola_app_core::error::AppError::TransportUnsupported {
+                transport: BackendTransport::Tor,
+            }),
+            cx,
+        );
+    });
+    stores.network.read_with(cx, |s, _| {
+        assert_eq!(
+            s.default_transport().value(),
+            Some(&BackendTransport::Direct)
+        );
+        assert!(s.op_error(&NetworkOp::Default).is_some());
+        assert!(s.op_error(&NetworkOp::AddProxy).is_none());
+    });
+}
+
+/// REGRESSION: **a refresh signalled while a pool write is travelling waits
+/// for it.** Every write emits its own `Change::Backends`; a read issued
+/// between two writes lands after the second with the first's pool. The
+/// deferral is observable synchronously: the cell does not go stale.
+#[gpui::test]
+fn a_network_refresh_waits_for_the_write_in_flight(cx: &mut TestAppContext) {
+    let (stores, _backing) = backed_stores(cx);
+    settle_network(&stores, cx);
+    stores.network.update(cx, |s, cx| {
+        s.add_proxy(endpoint("10.8.0.1"), None, cx);
+        s.refresh(cx);
+    });
+    stores.network.read_with(cx, |s, _| {
+        assert!(s.writing());
+        assert!(
+            !s.pool().is_stale(),
+            "no read was issued over the write in flight"
+        );
+    });
+    wait_until(
+        cx,
+        "the write lands and the batch-end read resolves",
+        |cx| {
+            stores.network.read_with(cx, |s, _| {
+                !s.writing() && s.pool().value().is_some() && !s.pool().is_stale()
+            })
+        },
+    );
+    assert_eq!(
+        pool_hosts(&stores, cx),
+        vec![("10.8.0.1".to_string(), None)]
+    );
+}
+
+/// A Mullvad-shaped server list on this machine naming one Swedish relay,
+/// counting its requests. While `hold` is set, the next request to arrive
+/// waits until the sender is dropped or sent on.
+fn serve_held_list(
+    hold: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let url = format!("http://{}/relays", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let held = hold.lock().unwrap().take();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if let Some(held) = held {
+                    let _ = held.recv();
+                }
+                let body = r#"[{"hostname":"se-sto-wg-001","country_code":"se","active":true,"type":"wireguard","socks_name":"se-sto-wg-socks5-001.relays.mullvad.net","socks_port":1080}]"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (url, hits)
+}
+
+/// REGRESSION: **a refresh of the preset's list runs in the preset's chain,
+/// and each keeps its own report.** A refresh pressed while a choice of the
+/// preset is still fetching waits for it, so it fetches for the preset that
+/// will stand — run beside it, it read the pool before the choice landed and
+/// was refused for want of a preset. And a refused change of the preset
+/// ahead of a refresh still stands under the preset's controls, though the
+/// refresh behind it is the chain's last write.
+#[gpui::test]
+fn a_preset_refresh_waits_for_the_preset_change_ahead_of_it(cx: &mut TestAppContext) {
+    use eidola_app_core::error::AppError;
+    use eidola_gui::stores::network::{NetworkError, NetworkOp};
+    use std::sync::atomic::Ordering;
+    let (stores, backing) = backed_stores(cx);
+    let hold = Arc::new(std::sync::Mutex::new(None));
+    let (url, hits) = serve_held_list(hold.clone());
+    backing.core.test_set_socks_list_url(url);
+    settle_network(&stores, cx);
+
+    let (release, held) = std::sync::mpsc::channel();
+    *hold.lock().unwrap() = Some(held);
+    stores.network.update(cx, |s, cx| {
+        s.use_mullvad(Vec::new(), cx);
+        s.refresh_preset(cx);
+        assert!(s.refreshing_preset());
+    });
+    wait_until(cx, "the choice's fetch is held at the list", |_| {
+        hits.load(Ordering::SeqCst) == 1
+    });
+    // Time for a refresh running beside the choice to read the pool and be
+    // refused; one in the chain is still waiting.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    release.send(()).unwrap();
+    wait_until(cx, "both land and the pool is read", |cx| {
+        stores.network.read_with(cx, |s, _| {
+            !s.writing() && s.pool().value().is_some() && !s.pool().is_stale()
+        })
+    });
+    stores.network.read_with(cx, |s, _| {
+        assert!(
+            s.op_error(&NetworkOp::RefreshPreset).is_none(),
+            "the refresh ran after the preset it refreshes was chosen: {:?}",
+            s.op_error(&NetworkOp::RefreshPreset)
+        );
+        assert!(s.op_error(&NetworkOp::Preset).is_none());
+        assert!(!s.refreshing_preset());
+        assert!(s.pool().value().unwrap().preset.is_some());
+    });
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "the list fetched twice, in turn"
+    );
+
+    // A country the list does not name is refused (nothing written), and the
+    // refresh behind it lands.
+    stores.network.update(cx, |s, cx| {
+        s.use_mullvad(vec!["de".into()], cx);
+        s.refresh_preset(cx);
+    });
+    wait_until(cx, "both land again", |cx| {
+        stores.network.read_with(cx, |s, _| {
+            !s.writing() && s.pool().value().is_some() && !s.pool().is_stale()
+        })
+    });
+    stores.network.read_with(cx, |s, _| {
+        assert!(
+            matches!(
+                s.op_error(&NetworkOp::Preset),
+                Some(NetworkError::Core(AppError::NotConfigured { .. }))
+            ),
+            "the preset's refusal stands under the preset: {:?}",
+            s.op_error(&NetworkOp::Preset)
+        );
+        assert!(s.op_error(&NetworkOp::RefreshPreset).is_none());
+        assert_eq!(
+            s.pool()
+                .value()
+                .unwrap()
+                .preset
+                .as_ref()
+                .map(|p| p.countries.clone()),
+            Some(Vec::new()),
+            "the refused countries were taken back"
+        );
+    });
+}
+
+fn backend_row(stores: &Stores, cx: &mut TestAppContext, id: &str) -> eidola_app_core::BackendInfo {
+    stores
+        .backends
+        .read_with(cx, |s, _| s.get(id).cloned())
+        .unwrap_or_else(|| panic!("{id} listed"))
+}
+
+/// REGRESSION: **each backend's transport is its own write, its refusal
+/// stands under its own row in its typed form, and a sibling beside it
+/// lands.** A server at a plain local URL cannot be reached over Tor (app-core
+/// refuses it, `TransportTargetRefused`), while the Eidola service can.
+#[gpui::test]
+fn a_backends_transport_refusal_stands_under_its_row_and_a_sibling_lands(cx: &mut TestAppContext) {
+    use eidola_app_core::error::AppError;
+    use eidola_app_core::{
+        BackendKind, BackendTransport, NewBackend, TransportSetting, TransportTargetRefusal,
+    };
+    let (stores, backing) = backed_stores(cx);
+    let core = backing.core.clone();
+    core.runtime()
+        .block_on(core.add_backend(NewBackend {
+            id: "plain".into(),
+            kind: BackendKind::OpenAi,
+            display_name: String::new(),
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            api_key: None,
+            models_dir: None,
+            model_overrides: None,
+            engine_path: None,
+            auto_start: true,
+        }))
+        .unwrap();
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry loads", |cx| {
+        stores
+            .backends
+            .read_with(cx, |s, _| s.get("plain").is_some() && !s.state().is_stale())
+    });
+
+    stores.backends.update(cx, |s, cx| {
+        s.set_transport(
+            "plain".into(),
+            TransportSetting::TOR,
+            BackendTransport::Direct,
+            cx,
+        );
+        s.set_transport(
+            "eidola".into(),
+            TransportSetting::TOR,
+            BackendTransport::Direct,
+            cx,
+        );
+    });
+    for id in ["plain", "eidola"] {
+        let row = backend_row(&stores, cx, id);
+        assert_eq!(row.transport, TransportSetting::TOR, "{id}'s edit stands");
+        assert_eq!(row.resolved_transport, BackendTransport::Tor);
+    }
+    wait_until(cx, "both writes land and the registry is read", |cx| {
+        stores
+            .backends
+            .read_with(cx, |s, _| !s.transport_writing() && !s.state().is_stale())
+    });
+    assert_eq!(
+        backend_row(&stores, cx, "plain").transport,
+        TransportSetting::DIRECT
+    );
+    assert_eq!(
+        backend_row(&stores, cx, "eidola").transport,
+        TransportSetting::TOR
+    );
+    stores.backends.read_with(cx, |s, _| {
+        assert!(matches!(
+            s.transport_error("plain"),
+            Some(AppError::TransportTargetRefused {
+                transport: BackendTransport::Tor,
+                refusal: TransportTargetRefusal::NotHttps,
+            })
+        ));
+        assert!(s.transport_error("eidola").is_none());
+    });
+}
+
+/// REGRESSION: **a refused transport choice is taken back before the
+/// resolving read**, so a failing read keeps the row's stored setting rather
+/// than the refused one. Staged.
+#[gpui::test]
+fn a_refused_transport_choice_is_taken_back_before_a_failing_read(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendTransport, TransportSetting};
+    let (stores, _backing) = backed_stores(cx);
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry loads", |cx| {
+        stores.backends.read_with(cx, |s, _| {
+            s.get("eidola").is_some() && !s.state().is_stale()
+        })
+    });
+    let before = backend_row(&stores, cx, "eidola");
+    stores.backends.update(cx, |s, cx| {
+        s.begin_transport_edit_for_test(
+            "eidola",
+            TransportSetting::SOCKS5H,
+            BackendTransport::Direct,
+        );
+        s.settle_transport_for_test(
+            "eidola",
+            TransportSetting::SOCKS5H,
+            BackendTransport::Direct,
+            true,
+            Err(eidola_app_core::error::AppError::Config {
+                message: "refused".into(),
+            }),
+            cx,
+        );
+        s.land_read_for_test(
+            Err(eidola_app_core::error::AppError::Database {
+                message: "the read failed too".into(),
+            }),
+            cx,
+        );
+    });
+    let after = backend_row(&stores, cx, "eidola");
+    assert_eq!(after.transport, before.transport);
+    assert_eq!(after.resolved_transport, before.resolved_transport);
+}
+
+/// REGRESSION: **two choices on one row land in the order they were made** —
+/// the second is chained behind the first rather than replacing it, so the
+/// database ends on the second.
+#[gpui::test]
+fn the_second_transport_choice_on_a_row_is_the_one_that_stands(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendTransport, TransportSetting};
+    let (stores, backing) = backed_stores(cx);
+    let core = backing.core.clone();
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry loads", |cx| {
+        stores.backends.read_with(cx, |s, _| {
+            s.get("eidola").is_some() && !s.state().is_stale()
+        })
+    });
+    stores.backends.update(cx, |s, cx| {
+        s.set_transport(
+            "eidola".into(),
+            TransportSetting::TOR,
+            BackendTransport::Direct,
+            cx,
+        );
+        s.set_transport(
+            "eidola".into(),
+            TransportSetting::SOCKS5H,
+            BackendTransport::Direct,
+            cx,
+        );
+    });
+    wait_until(cx, "both writes land", |cx| {
+        stores
+            .backends
+            .read_with(cx, |s, _| !s.transport_writing() && !s.state().is_stale())
+    });
+    let stored = core
+        .runtime()
+        .block_on(core.list_backends())
+        .unwrap()
+        .into_iter()
+        .find(|b| b.id == "eidola")
+        .unwrap();
+    assert_eq!(stored.transport, TransportSetting::SOCKS5H);
+    assert_eq!(
+        backend_row(&stores, cx, "eidola").transport,
+        TransportSetting::SOCKS5H
+    );
+}

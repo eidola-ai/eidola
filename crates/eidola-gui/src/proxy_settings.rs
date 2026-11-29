@@ -22,7 +22,7 @@
 //!    stored, so the pane cannot show a key again and says so where the key
 //!    appears rather than in a note nobody reads afterwards.
 //!
-//! The pane's *nav* label is an English literal beside the other five (the nav
+//! The pane's *nav* label is an English literal beside the others (the nav
 //! row's probe name derives from it, and a probe name is a stable selector that
 //! must never localize); everything the pane itself says is Fluent.
 

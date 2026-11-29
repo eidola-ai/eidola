@@ -74,21 +74,96 @@ pub trait Dialer: Send + Sync {
     fn dial<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, std::io::Result<PipeStream>>;
 }
 
-/// A [`Dialer`] over tokio's `TcpStream`: for native tests and tools.
+/// The direct [`Dialer`]: a TCP connection from this machine — what a native
+/// client reaches an endpoint through when nothing else carries its
+/// connections.
+///
+/// A name with addresses of both families is dialed as Happy Eyeballs
+/// (RFC 8305), by `hyper-util`'s connector, the one `reqwest` uses: the
+/// preferred family first, the other started [`HAPPY_EYEBALLS_DELAY`] later,
+/// the first to connect kept. A family whose packets are silently dropped
+/// therefore costs that delay, not the caller's whole connect bound.
+///
+/// Nagle off, and TCP keepalive on ([`TCP_KEEPALIVE`], [`TCP_KEEPALIVE_PROBES`]),
+/// so a peer that vanishes without closing an idle or long-waiting connection
+/// is a connection error within a minute. It bounds no step itself: the
+/// caller bounds the dial with the rest of its connect.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TcpDialer;
+
+/// How long a connection may sit with nothing to send before TCP starts
+/// probing whether its peer is still there, and the interval between probes;
+/// [`TCP_KEEPALIVE_PROBES`] unanswered probes close it.
+///
+/// A connection waiting on a long answer (a blocking completion, which sends
+/// nothing until it is done) or idle in a pool carries no bytes of its own,
+/// so a peer that vanished without closing it (a host gone, a path cut) is
+/// noticed only this way: within a minute (15 s, then three probes 15 s
+/// apart), as a connection error rather than a wait to the caller's own
+/// deadline. Shorter costs a probe every few seconds on every idle
+/// connection; longer keeps a dead connection, and what waits on it, longer.
+/// The values are `reqwest`'s defaults, set here so no client depends on them.
+#[cfg(not(target_family = "wasm"))]
+pub const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// See [`TCP_KEEPALIVE`].
+#[cfg(not(target_family = "wasm"))]
+pub const TCP_KEEPALIVE_PROBES: u32 = 3;
+
+/// How long [`TcpDialer`] waits on one address family before also trying the
+/// other: `reqwest`'s value, and within RFC 8305's recommended range.
+#[cfg(not(target_family = "wasm"))]
+pub const HAPPY_EYEBALLS_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 #[cfg(not(target_family = "wasm"))]
 impl Dialer for TcpDialer {
     fn dial<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, std::io::Result<PipeStream>> {
         Box::pin(async move {
+            use tower::Service as _;
+
             let host = host.trim_start_matches('[').trim_end_matches(']');
-            let stream = tokio::net::TcpStream::connect((host, port)).await?;
-            stream.set_nodelay(true)?;
-            Ok(Box::new(stream) as PipeStream)
+            let uri: http::Uri = if host.contains(':') {
+                format!("http://[{host}]:{port}")
+            } else {
+                format!("http://{host}:{port}")
+            }
+            .parse()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+
+            let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
+            connector.set_happy_eyeballs_timeout(Some(HAPPY_EYEBALLS_DELAY));
+            connector.set_nodelay(true);
+            connector.set_keepalive(Some(TCP_KEEPALIVE));
+            connector.set_keepalive_interval(Some(TCP_KEEPALIVE));
+            connector.set_keepalive_retries(Some(TCP_KEEPALIVE_PROBES));
+            std::future::poll_fn(|cx| connector.poll_ready(cx))
+                .await
+                .map_err(connect_error)?;
+            let stream = connector.call(uri).await.map_err(connect_error)?;
+            Ok(Box::new(stream.into_inner()) as PipeStream)
         })
     }
+}
+
+/// A connector failure as the `io::Error` a dialer returns, keeping the kind
+/// of the I/O error beneath it (refused, unreachable, a name that does not
+/// resolve) where there is one.
+#[cfg(not(target_family = "wasm"))]
+fn connect_error<E>(error: E) -> std::io::Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&error);
+    let mut kind = std::io::ErrorKind::Other;
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            kind = io.kind();
+            break;
+        }
+        source = cause.source();
+    }
+    std::io::Error::new(kind, error)
 }
 
 /// An attested endpoint reached over dialed streams.
@@ -136,13 +211,19 @@ pub struct Handshaken {
 impl Handshaken {
     /// Run the attestation check over this session, with the vendor
     /// collateral's validity windows checked at `now` (Unix seconds), and
-    /// hand the stream back for the application request. The caller bounds
+    /// hand the stream back for the application request, with the
+    /// attestation it passed: what this connection is vouched for by, for a
+    /// caller that records which connection carried what. The caller bounds
     /// this with [`ATTESTATION_DEADLINE`].
-    pub async fn attest(mut self, now: u64) -> Result<TlsStream, Error> {
-        self.check
+    pub async fn attest(
+        mut self,
+        now: u64,
+    ) -> Result<(TlsStream, crate::VerifiedAttestation), Error> {
+        let attestation = self
+            .check
             .attest_stream(&mut self.stream, &self.peer_cert_der, now)
             .await?;
-        Ok(self.stream)
+        Ok((self.stream, attestation))
     }
 }
 
@@ -188,7 +269,10 @@ async fn tls_connect(
     let tcp = dialer
         .dial(host, port)
         .await
-        .map_err(|e| Error::Connect(format!("dial {host}:{port}: {e}")))?;
+        .map_err(|source| Error::Dial {
+            target: format!("{host}:{port}"),
+            source,
+        })?;
     let stream = tokio_rustls::TlsConnector::from(config.clone())
         .connect(server_name, tcp)
         .await

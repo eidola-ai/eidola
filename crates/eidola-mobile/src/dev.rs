@@ -91,6 +91,7 @@ pub fn fixture_update_check(url: String) -> CheckUpdate {
         Box::pin(async move {
             let fetcher = core
                 .update_fetcher()
+                .await
                 .map_err(|e| ReleaseCheckError::Unreachable(e.to_string()))?;
             let bytes = fetcher
                 .fetch_url_bounded(&url, "the development update fixture", 1 << 20)

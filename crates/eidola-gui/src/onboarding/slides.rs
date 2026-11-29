@@ -287,7 +287,16 @@ impl RenderOnce for CreateAccount {
         if let Some(err) = self.documents_error {
             let retry = crate::i18n::msg::onboarding_terms_retry(cx);
             extras = extras
-                .child(error_line("terms", err.to_string(), cx))
+                .child(error_line(
+                    "terms",
+                    crate::network_copy::error_or_display(
+                        &err,
+                        crate::network_copy::Voice::Active,
+                        cx,
+                    )
+                    .to_string(),
+                    cx,
+                ))
                 .child(
                     div()
                         .id("onboarding-terms-retry")

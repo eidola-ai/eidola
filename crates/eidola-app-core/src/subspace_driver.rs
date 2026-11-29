@@ -340,6 +340,10 @@ impl DelegationFailure {
         match error {
             AppError::Network { .. }
             | AppError::Attestation { .. }
+            // Tor could not carry the request to the model's endpoint.
+            | AppError::Tor { .. }
+            // Nor could the SOCKS pool.
+            | AppError::Socks { .. }
             | AppError::Server { .. }
             | AppError::Credential { .. } => Self::Upstream,
             AppError::NoAccount
@@ -367,6 +371,11 @@ impl DelegationFailure {
             | AppError::SpawnRefused { .. }
             | AppError::NotJoined { .. }
             | AppError::DrivenConversation { .. }
+            // Unreachable from a driven turn (only a transport setting raises
+            // it); a transport this build cannot carry is a setup matter.
+            | AppError::TransportUnsupported { .. }
+            // An external backend whose URL its transport cannot reach.
+            | AppError::TransportTargetRefused { .. }
             | AppError::SpaceArchived { .. } => Self::Configuration,
             // Unreachable from a driven turn (no turn writes proxy settings).
             #[cfg(feature = "desktop")]

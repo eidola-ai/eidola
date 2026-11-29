@@ -1,5 +1,6 @@
 pub mod backends;
 pub mod changes;
+mod client_pool;
 pub mod config;
 pub mod db;
 pub mod decline;
@@ -19,11 +20,13 @@ mod recorded;
 pub mod router;
 mod rt;
 pub mod search;
+pub mod socks;
 pub mod storage;
 pub mod subspace_driver;
 pub mod subspaces;
 pub mod summaries;
 pub mod tools;
+pub mod tor;
 pub mod transport;
 pub mod trust_root;
 pub mod updater;
@@ -50,8 +53,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub use backends::{
-    BackendInfo, BackendKind, BackendUpdate, EIDOLA_BACKEND_ID, LOCAL_BACKEND_ID, ModelRef,
-    NewBackend, parse_model_ref, qualified_model_id,
+    BackendInfo, BackendKind, BackendTransport, BackendUpdate, EIDOLA_BACKEND_ID, LOCAL_BACKEND_ID,
+    ModelRef, NewBackend, TransportSetting, TransportTargetRefusal, parse_model_ref,
+    qualified_model_id,
 };
 use changes::{BroadcastSource, Change, ChangeSource};
 use config::Config;
@@ -66,6 +70,10 @@ pub use local_models::{
     LocalModelStatus, LocalModelsState, ModelDownloadTarget, RunningEngine,
     catalog_entry_for_model_ref, resolve_model_download,
 };
+pub use socks::{
+    SocksCredentials, SocksEndpoint, SocksFailure, SocksPoolInfo, SocksPreset, SocksProvider,
+    SocksProxyInfo,
+};
 pub use subspace_driver::{
     ANCHOR_WAIT_GRACE, DelegationEnd, DelegationFailure, MAX_ATTEMPTS_PER_TAIL,
     MAX_CONCURRENT_WALKS, MAX_DELEGATION_TURNS,
@@ -74,6 +82,7 @@ pub use subspaces::{
     MAX_LIVE_SUBSPACES_PER_OWNER, MAX_SPAWN_DEPTH, MAX_SUBAGENTS_PER_SPAWN, SpaceCapability,
     SpawnRefusal, SpawnedSubspace, SubspaceInfo,
 };
+pub use tor::{TorBlockReason, TorFailure, TorState};
 use utility::clip_middle;
 
 // ============================================================================
@@ -2583,6 +2592,22 @@ struct Inner {
     /// How this core's requests reach the network: natively, or through the
     /// embedding app's dialer ([`AppCore::with_host_network`]).
     transport: transport::Transport,
+    /// The Tor client anything resolving to Tor is reached through,
+    /// constructed at its first use and never otherwise ([`tor`]).
+    #[cfg(not(target_family = "wasm"))]
+    tor: tor::TorSlot,
+    /// The dialer each external backend reached over Tor or the SOCKS pool
+    /// sends on, by backend id, with what it was made for: what it is
+    /// reached over and its URL ([`Inner::external_dialer`]).
+    #[cfg(not(target_family = "wasm"))]
+    external_dialers: Mutex<std::collections::HashMap<String, KeptDialer>>,
+    /// The SOCKS pool's live isolation groups ([`socks`]).
+    #[cfg(not(target_family = "wasm"))]
+    socks: socks::SocksSlot,
+    /// **Test-only seam.** Where a provider's list is fetched from instead
+    /// of the provider (`AppCore::test_set_socks_list_url`).
+    #[cfg(feature = "test-support")]
+    socks_list_url: Mutex<Option<String>>,
     /// **Test-only seam.** Makes the eidola backend's declarations count as
     /// authoritative even though the harness reaches it through a base-URL
     /// override.
@@ -2598,6 +2623,15 @@ struct Inner {
     trust_declared_capabilities: std::sync::atomic::AtomicBool,
     /// The clock the prefix-cache rotation rule reads ([`CacheClock`]).
     cache_clock: CacheClock,
+    /// The attested clients kept for a lineage's later requests while its
+    /// prefix-cache key holds ([`client_pool`]).
+    client_pool: Arc<client_pool::ClientPool>,
+    /// The serial the next turn client takes.
+    client_serials: std::sync::atomic::AtomicU64,
+    /// How many clients [`Inner::build_client`] has built: the seam a test
+    /// observes a fresh client per operation through.
+    #[cfg(feature = "test-support")]
+    client_builds: std::sync::atomic::AtomicU64,
     /// Make the key cleanup inside an eidola configuration write fail, so a
     /// test can hold the write and its cleanup to one transaction.
     #[cfg(feature = "test-support")]
@@ -2872,7 +2906,7 @@ impl Inner {
         #[cfg(not(feature = "desktop"))]
         let installed_git_commit = None;
 
-        let outcome = match updater::build_http_client(&self.transport) {
+        let outcome = match self.update_client().await {
             Ok(client) => {
                 let mut ctx = updates::CheckContext::new(releases_url, env!("CARGO_PKG_VERSION"));
                 ctx.installed_git_commit = installed_git_commit;
@@ -2991,7 +3025,8 @@ impl Inner {
         let forgotten = async {
             let conn = db::connect(database).await?;
             let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID).await?;
-            let domain = EidolaResolved::from_row(row.as_ref())?.cache_trust_domain();
+            let network = backends::network(&conn).await?;
+            let domain = EidolaResolved::from_row(row.as_ref(), &network)?.cache_trust_domain();
             db::begin_write(&conn).await?;
             let forgotten = match db::forget_cache_keys_outside(&conn, &domain).await {
                 Ok(n) => {
@@ -3049,7 +3084,7 @@ impl Inner {
     async fn eidola_resolved(&self) -> Result<EidolaResolved, AppError> {
         let conn = self.db_conn().await?;
         let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID).await?;
-        EidolaResolved::from_row(row.as_ref())
+        EidolaResolved::from_row(row.as_ref(), &backends::network(&conn).await?)
     }
 
     /// The public [`EidolaTrust`] DTO: the resolved bundle plus the
@@ -3173,11 +3208,21 @@ impl Inner {
             .await
     }
 
+    /// **The one constructor of every client that talks to the Eidola
+    /// gateway** — a turn's ([`Self::fresh_turn_client`]), a chore's, an
+    /// account call's, a recovery's, the proxy's — built from `eidola` and
+    /// nothing else, so anything that shapes how the gateway is reached
+    /// arrives through the resolved configuration and reaches every caller
+    /// here. Each call builds a new client; none is ever handed out twice
+    /// (the pool keeps turn clients, never this).
     async fn build_client(
         &self,
         eidola: &EidolaResolved,
         attestation_observer: Option<tinfoil_verifier::AttestationObserver>,
     ) -> Result<crate::transport::Client, AppError> {
+        #[cfg(feature = "test-support")]
+        self.client_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Test seam: a plain-HTTP client injected via
         // `AppCore::with_test_http_client` short-circuits attestation so
         // integration tests can drive the HTTP paths against a mock upstream.
@@ -3207,6 +3252,7 @@ impl Inner {
             .collect();
         transport::attesting_client(
             &self.transport,
+            self.via(&eidola.transport, &eidola.network)?,
             &allowed,
             &eidola.base_url,
             hardware_root_der.as_deref(),
@@ -3214,6 +3260,193 @@ impl Inner {
             attestation_observer,
         )
         .await
+        .map(|(client, _)| client)
+    }
+
+    /// What a client of a backend reached over `transport` opens its
+    /// connections with. **A backend that resolves to Tor gets a Tor dialer,
+    /// and only a Tor dialer**: an isolation group of the core's Tor client
+    /// (the client is constructed here, at its first use), or a refusal where
+    /// this core cannot carry Tor. **One that resolves to `socks5h` gets a
+    /// dialer through one proxy of `network`'s pool**, and only that: an
+    /// isolation group of its own ([`socks::SocksSlot::dialer`]), or a
+    /// refusal where this core cannot carry it or the pool is empty. There is
+    /// no arm that hands either the direct route. Every call is a new
+    /// isolation group.
+    fn via(
+        &self,
+        transport: &backends::BackendTransport,
+        network: &backends::Network,
+    ) -> Result<transport::Via, AppError> {
+        match transport {
+            backends::BackendTransport::Direct => Ok(transport::Via::Native),
+            backends::BackendTransport::Tor => {
+                self.check_transport_supported(transport)?;
+                #[cfg(not(target_family = "wasm"))]
+                return Ok(transport::Via::Tor(self.tor.dialer()?));
+                #[cfg(target_family = "wasm")]
+                Err(AppError::TransportUnsupported {
+                    transport: transport.clone(),
+                })
+            }
+            backends::BackendTransport::Socks5h => {
+                self.check_transport_supported(transport)?;
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.refresh_socks_preset_if_stale(&network.socks);
+                    Ok(transport::Via::Socks(self.socks.dialer(&network.socks)?))
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    let _ = network;
+                    Err(AppError::TransportUnsupported {
+                        transport: transport.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    /// Whether this core can carry `transport`: Tor and a SOCKS pool need a
+    /// desktop build whose network and files are its own (not a host's, as
+    /// the mobile app's are).
+    pub(crate) fn check_transport_supported(
+        &self,
+        transport: &backends::BackendTransport,
+    ) -> Result<(), AppError> {
+        match transport {
+            backends::BackendTransport::Direct => Ok(()),
+            backends::BackendTransport::Tor | backends::BackendTransport::Socks5h => {
+                let on_host = self.transport.has_host()
+                    || matches!(self.files, storage::ProfileFiles::Host(_));
+                if cfg!(target_family = "wasm") || on_host {
+                    Err(AppError::TransportUnsupported {
+                        transport: transport.clone(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// The profile's transport: what every backend set to follow it, and the
+    /// updater, are reached over.
+    pub(crate) async fn transport_default(&self) -> Result<backends::BackendTransport, AppError> {
+        let conn = self.db_conn().await?;
+        backends::transport_default(&conn).await
+    }
+
+    /// The updater's client, over the profile's transport: with Tor on, every
+    /// request the updater makes goes over Tor, on a circuit of its own.
+    pub(crate) async fn update_client(&self) -> Result<crate::transport::Client, AppError> {
+        let network = self.network().await?;
+        updater::build_http_client(&self.transport, self.via(&network.transport, &network)?)
+    }
+
+    /// The profile's transport and SOCKS pool.
+    pub(crate) async fn network(&self) -> Result<backends::Network, AppError> {
+        let conn = self.db_conn().await?;
+        backends::network(&conn).await
+    }
+
+    /// What some backend, or the profile, resolves to moved: an external
+    /// backend's kept dialer whose transport or URL is no longer its row's is
+    /// dropped at its next use, and with nothing resolving to Tor any longer
+    /// the Tor client (if one was constructed) is put to sleep now.
+    pub(crate) async fn transport_changed(&self) {
+        #[cfg(not(target_family = "wasm"))]
+        if !self.tor_in_use().await.unwrap_or(true) {
+            self.tor.sleep();
+        }
+    }
+
+    /// Whether anything resolves to Tor: the profile's transport (the updater
+    /// follows it), or any backend's.
+    async fn tor_in_use(&self) -> Result<bool, AppError> {
+        let conn = self.db_conn().await?;
+        let default = backends::transport_default(&conn).await?;
+        if default == backends::BackendTransport::Tor {
+            return Ok(true);
+        }
+        for row in db::list_backends(&conn).await? {
+            if backends::resolved_transport(&row, &default)? == backends::BackendTransport::Tor {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The Tor client's state: [`TorState::Off`] while nothing resolves to
+    /// Tor.
+    async fn tor_state(&self) -> Result<TorState, AppError> {
+        if !self.tor_in_use().await? {
+            return Ok(TorState::Off);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        return Ok(self.tor.state());
+        #[cfg(target_family = "wasm")]
+        Ok(TorState::Off)
+    }
+
+    /// Start the Tor client ahead of use, when something resolves to Tor,
+    /// and wait (bounded) for it to bootstrap.
+    async fn tor_bootstrap(&self) -> Result<TorState, AppError> {
+        if !self.tor_in_use().await? {
+            return Err(AppError::NotConfigured {
+                message: "nothing is set to go over Tor".into(),
+            });
+        }
+        self.check_transport_supported(&backends::BackendTransport::Tor)?;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.tor.bootstrap().await?;
+            Ok(self.tor.state())
+        }
+        #[cfg(target_family = "wasm")]
+        Err(AppError::TransportUnsupported {
+            transport: backends::BackendTransport::Tor,
+        })
+    }
+
+    /// A fresh attested client for a turn's requests to the Eidola gateway
+    /// ([`client_pool::TurnClient`]). A turn takes one when its lineage has no
+    /// pooled client that may carry its requests, and whenever the one it
+    /// holds stops being able to. It needs no attestation observer: every
+    /// response names the connection that carried it and the attestation that
+    /// connection passed.
+    async fn fresh_turn_client(
+        &self,
+        eidola: &EidolaResolved,
+    ) -> Result<Arc<client_pool::TurnClient>, AppError> {
+        let client = self.build_client(eidola, None).await?;
+        Ok(client_pool::TurnClient::attested(
+            self.next_client_serial(),
+            client,
+            self.client_identity(eidola),
+            eidola.route(&self.transport).connection_budget(),
+        ))
+    }
+
+    /// What a client [`Self::build_client`] builds for `eidola` is built from,
+    /// as one value: a pooled client ([`client_pool`]) is handed out only
+    /// under the identity it was built under. **Everything `build_client`
+    /// reads belongs in it** — the endpoint, the trust bundle and the
+    /// transport (exactly [`EidolaResolved::cache_trust_domain`]) and the
+    /// dialer its connections are opened by
+    /// ([`transport::Transport::eidola_dialer_identity`]) — so a change to any
+    /// of them never leaves a client built under the old one in use.
+    fn client_identity(&self, eidola: &EidolaResolved) -> String {
+        format!(
+            "{}/{}",
+            eidola.cache_trust_domain(),
+            self.transport.eidola_dialer_identity(&eidola.transport)
+        )
+    }
+
+    fn next_client_serial(&self) -> u64 {
+        self.client_serials
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The plain-HTTP client used for local-engine and generic
@@ -3257,6 +3490,152 @@ impl Inner {
         local_models::proxy_http_client(&self.transport)
     }
 
+    /// **The one place an external (OpenAI-compatible) backend's client is
+    /// chosen**, from the transport its row resolves to now
+    /// ([`backends::resolved_transport`]) — a turn's, a chore's, its catalog's
+    /// and a proxied request's alike.
+    ///
+    /// Reached directly, it is the plain client of `purpose` (and a test's
+    /// injected client under `test-support`). Reached any other way, its URL
+    /// must be `https` on a public host ([`backends::check_external_target`],
+    /// checked here because the profile's transport can move under the row),
+    /// and the client is the pipe client over the backend's own dialer
+    /// ([`Self::external_dialer`]), so nothing it sends can leave any other
+    /// way: there is no arm that hands a backend resolving to Tor a direct
+    /// client.
+    pub(crate) async fn external_client(
+        &self,
+        row: &db::BackendRow,
+        purpose: ExternalPurpose,
+    ) -> Result<ExternalClient, AppError> {
+        let network = self.network().await?;
+        let transport = backends::resolved_transport(row, &network.transport)?;
+        if transport.is_direct() {
+            let client = match purpose {
+                ExternalPurpose::Catalog => self.plain_client()?,
+                ExternalPurpose::Completion => self.completion_client()?,
+                #[cfg(feature = "desktop")]
+                ExternalPurpose::Proxy => self.proxy_client()?,
+            };
+            return Ok(ExternalClient { client, transport });
+        }
+        self.check_transport_supported(&transport)?;
+        backends::check_external_target(&transport, row.base_url.as_deref())?;
+        let client = self.external_client_over(row, &transport, &network, purpose)?;
+        Ok(ExternalClient { client, transport })
+    }
+
+    /// An external backend's client over a transport that is not direct.
+    #[cfg(not(target_family = "wasm"))]
+    fn external_client_over(
+        &self,
+        row: &db::BackendRow,
+        transport: &backends::BackendTransport,
+        network: &backends::Network,
+        purpose: ExternalPurpose,
+    ) -> Result<crate::transport::Client, AppError> {
+        let (dialer, route) = self.external_dialer(row, transport, network)?;
+        let (user_agent, redirects) = purpose.shape();
+        transport::external_dialed_client(&self.transport, dialer, route, user_agent, redirects)
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn external_client_over(
+        &self,
+        _row: &db::BackendRow,
+        transport: &backends::BackendTransport,
+        _network: &backends::Network,
+        _purpose: ExternalPurpose,
+    ) -> Result<crate::transport::Client, AppError> {
+        Err(AppError::TransportUnsupported {
+            transport: transport.clone(),
+        })
+    }
+
+    /// **One isolation group per external backend**: the dialer its every
+    /// request goes out on, kept until what it is reached over (the
+    /// transport, and for `socks5h` the pool) or its URL changes. An external
+    /// backend's API key already links its requests to one another, so a
+    /// circuit or a proxy per request would hide nothing, while one group
+    /// keeps them off every other backend's circuits and proxies.
+    #[cfg(not(target_family = "wasm"))]
+    fn external_dialer(
+        &self,
+        row: &db::BackendRow,
+        transport: &backends::BackendTransport,
+        network: &backends::Network,
+    ) -> Result<(Arc<dyn transport::Dialer>, transport::Route), AppError> {
+        let identity = format!(
+            "{}/{}",
+            network.identity(transport),
+            row.base_url.as_deref().unwrap_or_default()
+        );
+        let mut kept = self
+            .external_dialers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = kept.get(&row.id)
+            && held.identity == identity
+        {
+            // A kept group is drawn from the pool no more, so the pool's
+            // list is checked for its age here, as `via` checks it for a
+            // new group: an external backend may be all that uses the pool.
+            if held.route == transport::Route::Socks {
+                self.refresh_socks_preset_if_stale(&network.socks);
+            }
+            return Ok((Arc::clone(&held.dialer), held.route));
+        }
+        let (dialer, route) = match self.via(transport, network)? {
+            transport::Via::Tor(dialer) => (dialer, transport::Route::Tor),
+            transport::Via::Socks(dialer) => (dialer, transport::Route::Socks),
+            transport::Via::Native => {
+                return Err(AppError::Internal {
+                    message: format!("backend `{}` resolved to no dialer of its own", row.id),
+                });
+            }
+        };
+        kept.insert(
+            row.id.clone(),
+            KeptDialer {
+                identity,
+                route,
+                dialer: Arc::clone(&dialer),
+            },
+        );
+        Ok((dialer, route))
+    }
+
+    /// Forget the dialer kept for external backend `id` (every one, for
+    /// `None`): its transport, its URL or the profile's transport moved, or
+    /// it was removed.
+    pub(crate) fn forget_external_dialers(&self, id: Option<&str>) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut kept = self
+                .external_dialers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match id {
+                Some(id) => {
+                    kept.remove(id);
+                }
+                None => kept.clear(),
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = id;
+    }
+
+    /// Forget every external backend's dialer through the SOCKS pool: the
+    /// pool changed, and a group holds its proxy only while it lives.
+    pub(crate) fn forget_socks_external_dialers(&self) {
+        #[cfg(not(target_family = "wasm"))]
+        self.external_dialers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, held| held.route != transport::Route::Socks);
+    }
+
     /// Is what this eidola connection says about its models a fact this
     /// client may act on, or merely a hint?
     ///
@@ -3283,10 +3662,54 @@ impl Inner {
     }
 }
 
+/// An external backend's kept dialer, with what it was made for: what it is
+/// reached over and its URL ([`Inner::external_dialer`]), and its route.
+#[cfg(not(target_family = "wasm"))]
+struct KeptDialer {
+    identity: String,
+    route: transport::Route,
+    dialer: Arc<dyn transport::Dialer>,
+}
+
+/// What an external backend's client is for: the `User-Agent` and redirect
+/// rule of the plain client a direct connection uses for it, which a client
+/// over another transport keeps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExternalPurpose {
+    /// Its catalog ([`local_models::plain_http_client`]).
+    Catalog,
+    /// A turn's or a chore's completion
+    /// ([`local_models::completion_http_client`]).
+    Completion,
+    /// A proxied request ([`local_models::proxy_http_client`]).
+    #[cfg(feature = "desktop")]
+    Proxy,
+}
+
+impl ExternalPurpose {
+    #[cfg(not(target_family = "wasm"))]
+    fn shape(self) -> (Option<&'static str>, transport::Redirects) {
+        let agent = Some(concat!("eidola-app-core/", env!("CARGO_PKG_VERSION")));
+        match self {
+            ExternalPurpose::Catalog => (agent, transport::Redirects::Follow),
+            ExternalPurpose::Completion => (agent, transport::Redirects::Refuse),
+            #[cfg(feature = "desktop")]
+            ExternalPurpose::Proxy => (None, transport::Redirects::Refuse),
+        }
+    }
+}
+
+/// An external backend's client, and the transport it was built for.
+pub(crate) struct ExternalClient {
+    pub(crate) client: crate::transport::Client,
+    pub(crate) transport: backends::BackendTransport,
+}
+
 /// The `eidola` backend's resolved connection + trust bundle. Overrides come
 /// from the eidola row; NULL columns fall back to the embedded trust-root
 /// pin. Built once per operation and shared by [`Inner::build_client`] and
 /// the request-URL construction so both agree on where they're talking.
+#[derive(Clone)]
 struct EidolaResolved {
     base_url: String,
     base_url_is_override: bool,
@@ -3294,12 +3717,22 @@ struct EidolaResolved {
     measurements_are_override: bool,
     hardware_root_ca: Option<String>,
     hardware_intermediate_ca: Option<String>,
+    /// What every request to the backend is carried over: its row's
+    /// setting, resolved against the profile's transport.
+    transport: backends::BackendTransport,
+    /// The profile's network as it was read with the row: the SOCKS pool a
+    /// `socks5h` resolution draws its dialer from, the pool its trust domain
+    /// names.
+    network: backends::Network,
 }
 
 impl EidolaResolved {
     /// The trust domain a prefix-cache key minted for this connection belongs
-    /// to ([`prefix_cache::trust_domain`]): the resolved base URL and every
-    /// member of the trust bundle, pinned or overridden alike.
+    /// to ([`prefix_cache::trust_domain`]): the resolved base URL, every
+    /// member of the trust bundle, pinned or overridden alike, and what the
+    /// connection is carried over ([`backends::Network::identity`]: the
+    /// transport, and the SOCKS pool's digest), so no key travels both over
+    /// Tor and directly, or through two pools.
     fn cache_trust_domain(&self) -> String {
         let measurements =
             serde_json::to_string(&self.measurements).unwrap_or_else(|_| String::new());
@@ -3308,10 +3741,29 @@ impl EidolaResolved {
             &measurements,
             self.hardware_root_ca.as_deref(),
             self.hardware_intermediate_ca.as_deref(),
+            &self.network.identity(&self.transport),
         )
     }
 
-    fn from_row(row: Option<&db::BackendRow>) -> Result<Self, AppError> {
+    /// How much longer than a direct connection one to this backend may take
+    /// to open and attest: what a caller's own bound on an exchange adds.
+    fn connection_allowance(&self) -> std::time::Duration {
+        transport::Route::of(&self.transport, false).timeout_extension()
+    }
+
+    /// Which way a client of this backend on a core reaching the network
+    /// through `core` goes.
+    fn route(&self, core: &transport::Transport) -> transport::Route {
+        transport::Route::of(&self.transport, core.has_host())
+    }
+
+    /// The row's bundle, its transport resolved against the profile's
+    /// (`network.transport`): a missing row follows the profile's.
+    fn from_row(
+        row: Option<&db::BackendRow>,
+        network: &backends::Network,
+    ) -> Result<Self, AppError> {
+        let default = &network.transport;
         let base_url_override = row.and_then(|r| r.base_url.clone());
         let base_url_is_override = base_url_override.is_some();
         let base_url = base_url_override.unwrap_or_else(|| trust_root::SERVER_URL.to_string());
@@ -3341,6 +3793,11 @@ impl EidolaResolved {
             measurements_are_override,
             hardware_root_ca: row.and_then(|r| r.hardware_root_ca.clone()),
             hardware_intermediate_ca: row.and_then(|r| r.hardware_intermediate_ca.clone()),
+            transport: match row {
+                Some(row) => backends::resolved_transport(row, default)?,
+                None => backends::TransportSetting::Default.resolve(default),
+            },
+            network: network.clone(),
         })
     }
 }
@@ -3934,11 +4391,17 @@ impl Inner {
 
     /// The account balance, read under the issuance deadline.
     async fn account_balances_bounded(&self) -> Result<BalancesResult, AppError> {
-        rt::timeout(self.issuance_request_timeout(), self.account_balances())
-            .await
-            .map_err(|_| AppError::Network {
-                message: "timed out reading the account balance".into(),
-            })?
+        // The bound is sized for a direct connection, and a connection the
+        // backend's transport takes longer to open must not spend it.
+        let allowance = self.eidola_resolved().await?.connection_allowance();
+        rt::timeout(
+            self.issuance_request_timeout() + allowance,
+            self.account_balances(),
+        )
+        .await
+        .map_err(|_| AppError::Network {
+            message: "timed out reading the account balance".into(),
+        })?
     }
 
     /// Whether the Eidola backend is configured to be used at all.
@@ -4608,7 +5071,7 @@ impl Inner {
             let presented =
                 PresentedSpend::new(&issuer_key_hash, &spend_proof_cbor, &row.pre_refund_data);
             let answer = rt::timeout(
-                SPEND_RECOVERY_REQUEST_TIMEOUT,
+                SPEND_RECOVERY_REQUEST_TIMEOUT + client.connection_allowance(),
                 recover_refund(&client, base_url, &presented, Some(row.spend_until)),
             )
             .await;
@@ -4941,14 +5404,15 @@ impl Inner {
     /// This is what keeps a plain model pick working while turns are
     /// participant-aware: an explicit participant never routes here (its config
     /// is read directly in `prepare_turn`); only `TurnSelector::Model` does.
-    async fn resolve_or_mint_agent_by_model(
+    /// The space's agent answering with `canonical_model`, without minting
+    /// one: the half of [`Self::resolve_or_mint_agent_by_model`] that only
+    /// reads.
+    async fn find_agent_by_model(
         &self,
         conn: &turso::Connection,
         space_id: &str,
         canonical_model: &str,
-        provider_id: &str,
-        now: i64,
-    ) -> Result<(String, String, Option<String>), AppError> {
+    ) -> Result<Option<(String, String, Option<String>)>, AppError> {
         for m in db::space_participants(conn, space_id).await? {
             if m.kind != "agent" {
                 continue;
@@ -4960,8 +5424,25 @@ impl Inner {
                 .as_deref()
                 == Some(canonical_model);
             if matches {
-                return Ok((m.participant_id, m.scope, m.system_prompt));
+                return Ok(Some((m.participant_id, m.scope, m.system_prompt)));
             }
+        }
+        Ok(None)
+    }
+
+    async fn resolve_or_mint_agent_by_model(
+        &self,
+        conn: &turso::Connection,
+        space_id: &str,
+        canonical_model: &str,
+        provider_id: &str,
+        now: i64,
+    ) -> Result<(String, String, Option<String>), AppError> {
+        if let Some(found) = self
+            .find_agent_by_model(conn, space_id, canonical_model)
+            .await?
+        {
+            return Ok(found);
         }
         // No matching member — mint a fresh SPACE-OWNED agent for the model.
         let pid = Uuid::now_v7().to_string();
@@ -7570,9 +8051,6 @@ impl Inner {
             });
         }
 
-        let attestation_log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>> =
-            Arc::new(Mutex::new(Vec::new()));
-
         // Resolve the turn's participant. An explicit participant supplies its
         // effective model + system prompt directly; a bare model string is the
         // compatibility path resolved (or minted) against the space's agents
@@ -7673,6 +8151,16 @@ impl Inner {
         }
 
         let mut engine_lease: Option<local_models::EngineLease> = None;
+        // An Eidola turn's connection + trust bundle, kept so a fresh client
+        // can be built for it mid-turn ([`TurnPrep::send`]).
+        let mut turn_eidola: Option<EidolaResolved> = None;
+        // The space's agent for a bare model selection, found before the
+        // catalog fetch so the turn knows its lineage — and so whether a
+        // pooled client may carry it — before its first request.
+        let mut found_agent: Option<(String, String, Option<String>)> = None;
+        // What the turn's requests are carried over, for the Record of a
+        // route no enclave vouches for; an engine is always reached directly.
+        let mut route_transport = backends::BackendTransport::Direct;
         let (
             provider_id,
             client,
@@ -7725,7 +8213,10 @@ impl Inner {
                 engine_lease = Some(lease);
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                let client = self.completion_client()?;
+                let client = client_pool::TurnClient::plain(
+                    self.next_client_serial(),
+                    self.completion_client()?,
+                );
                 (
                     provider_id,
                     client,
@@ -7748,7 +8239,12 @@ impl Inner {
                     })?;
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                let client = self.completion_client()?;
+                let external = self
+                    .external_client(&backend, ExternalPurpose::Completion)
+                    .await?;
+                route_transport = external.transport;
+                let client =
+                    client_pool::TurnClient::plain(self.next_client_serial(), external.client);
                 let auth = backend.api_key.as_ref().map(|k| format!("Bearer {k}"));
                 // Context length is unknown for a generic server — 0
                 // resolves to the fallback completion ceiling below.
@@ -7770,23 +8266,53 @@ impl Inner {
                 // above — resolve its connection + trust bundle straight from
                 // it (base URL / measurements / hardware CAs, falling back to
                 // the embedded pin per column).
-                let eidola = EidolaResolved::from_row(Some(&backend))?;
+                let eidola =
+                    EidolaResolved::from_row(Some(&backend), &backends::network(&db_conn).await?)?;
                 let base_url = eidola.base_url.clone();
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
-                let log_clone = attestation_log.clone();
-                let observer: Option<tinfoil_verifier::AttestationObserver> = Some(Arc::new(
-                    move |att: tinfoil_verifier::VerifiedAttestation| {
-                        log_clone.lock().unwrap().push(att);
-                    },
-                ));
 
-                let client = self.build_client(&eidola, observer).await?;
+                // **The client this turn's requests go out on** (see
+                // [`client_pool`]): its lineage's pooled one, if it has one
+                // whose prefix-cache key still holds under this trust
+                // configuration, and otherwise a fresh one. Whether the turn
+                // is keyed at all is known only from the catalog below; a
+                // turn that turns out not to be gives up a pooled client
+                // before its first completion request
+                // ([`client_pool::may_carry`] in [`TurnPrep::send`]), so only
+                // the catalog fetch of its own lineage rides it.
+                let lineage_participant = match &explicit_participant {
+                    Some(row) => Some(row.participant_id.clone()),
+                    None => {
+                        found_agent = self.find_agent_by_model(&db_conn, space_id, model).await?;
+                        found_agent.as_ref().map(|(pid, _, _)| pid.clone())
+                    }
+                };
+                let pooled = match lineage_participant {
+                    Some(participant_id) => {
+                        self.client_pool
+                            .checkout(
+                                &client_pool::Lineage {
+                                    space_id: space_id.to_string(),
+                                    participant_id,
+                                },
+                                &self.client_identity(&eidola),
+                                &db_conn,
+                            )
+                            .await
+                    }
+                    None => None,
+                };
+                let client = match pooled {
+                    Some(client) => client,
+                    None => self.fresh_turn_client(&eidola).await?,
+                };
 
-                let models = fetch_models(&client, &base_url).await?;
-                let connection_id =
-                    flush_attestations(&attestation_log, &db_conn, &provider_id, &base_url, now)
-                        .await?;
+                let (models, carried_by) = fetch_models_on(client.client(), &base_url).await?;
+                let connection_id = client
+                    .connection_of(carried_by, &db_conn, &provider_id, &base_url, now)
+                    .await?;
+                turn_eidola = Some(eidola.clone());
 
                 // The catalog is allowed to shrink, and removing a row does not
                 // un-pick the participant, router or recorded model that names
@@ -7909,16 +8435,19 @@ impl Inner {
                     row.scope.clone(),
                     row.system_prompt.clone(),
                 ),
-                None => {
-                    self.resolve_or_mint_agent_by_model(
-                        &db_conn,
-                        space_id,
-                        model,
-                        &provider_id,
-                        now,
-                    )
-                    .await?
-                }
+                None => match found_agent {
+                    Some(found) => found,
+                    None => {
+                        self.resolve_or_mint_agent_by_model(
+                            &db_conn,
+                            space_id,
+                            model,
+                            &provider_id,
+                            now,
+                        )
+                        .await?
+                    }
+                },
             };
         let space_id = space_id.to_string();
 
@@ -8580,8 +9109,14 @@ impl Inner {
             provider_id,
             backend_id: backend.id,
             engine_lease,
-            attestation_log,
-            client,
+            client_slot: Arc::new(Mutex::new(client)),
+            pool: Arc::clone(&self.client_pool),
+            lineage: client_pool::Lineage {
+                space_id: space_id.clone(),
+                participant_id: model_participant_id.clone(),
+            },
+            eidola: turn_eidola,
+            inner: self.self_ref.clone(),
             connection_id,
             base_url,
             now,
@@ -8626,6 +9161,7 @@ impl Inner {
             spend: None,
             external_auth: auth_value,
             plain_route: backend_kind != BackendKind::Eidola,
+            route_transport,
             whole: whole_answer::WholeAnswer::for_backend(backend_kind),
             bus: self.bus.clone(),
         };
@@ -9244,7 +9780,7 @@ impl Inner {
         // propagating the error so the credential isn't abandoned. Local
         // turns carry no Authorization header — there is nothing to spend.
         let mut post = prep
-            .client
+            .client()
             .post(format!("{}/v1/chat/completions", prep.base_url));
         if prep.whole.streams() {
             post = post.header("Accept", "text/event-stream");
@@ -9256,7 +9792,7 @@ impl Inner {
 
         let (status, response_text, body, response_record) = match chat_result {
             Ok(resp) => {
-                prep.flush_new_attestations()
+                prep.flush_new_attestations(&resp)
                     .await
                     .inspect_err(|_| emit_user_turn())?;
 
@@ -9353,17 +9889,18 @@ impl Inner {
                 };
                 (status, text, parsed, response_record)
             }
-            Err(e) => {
-                // Network error — the server may or may not have received the
-                // request. Try to recover the refund token; a written successor
-                // credential is a wallet change.
-                let original_err = AppError::from_request(e);
-                let _ = prep.try_refund_recovery().await;
+            Err(failure) => {
+                // A request that never left releases its hold at no cost; one
+                // the server may have received is recovered. Either writes a
+                // credential, which is a wallet change.
+                // Boxed, like the round itself: a recovery is a request of its
+                // own, and the round's state machine is the crate's largest.
+                Box::pin(prep.settle_failed_send(failure.never_left)).await;
                 // The user turn (space row + user-message, auto-title) is
                 // already committed — emit it so other windows see the persisted
                 // turn, then wrap with the space id for blank-space adoption.
                 emit_user_turn();
-                return Err(original_err);
+                return Err(failure.error);
             }
         };
 
@@ -10155,7 +10692,7 @@ impl Inner {
         let request_at = now_ms();
 
         let mut request = prep.with_body(
-            prep.client
+            prep.client()
                 .post(format!("{}/v1/chat/completions", prep.base_url))
                 .header("Accept", "text/event-stream"),
             &request_body_json,
@@ -10165,17 +10702,18 @@ impl Inner {
 
         let resp = match chat_result {
             Ok(resp) => {
-                prep.flush_new_attestations()
+                prep.flush_new_attestations(&resp)
                     .await
                     .inspect_err(|_| emit_user_turn())?;
                 resp
             }
-            Err(e) => {
-                let original_err = AppError::from_request(e);
-                let _ = prep.try_refund_recovery().await;
+            Err(failure) => {
+                // Boxed, like the round itself: a recovery is a request of its
+                // own, and the round's state machine is the crate's largest.
+                Box::pin(prep.settle_failed_send(failure.never_left)).await;
                 // User turn is committed — emit it, then wrap with the space id.
                 emit_user_turn();
-                return Err(original_err);
+                return Err(failure.error);
             }
         };
 
@@ -11833,6 +12371,134 @@ impl AppCore {
             .map_err(join_err)?
     }
 
+    /// **Test-only seam.** How many HTTP clients the core has built for the
+    /// Eidola gateway, every purpose counted: a turn's, a chore's, an account
+    /// call's, a recovery's. What an operation that gets a fresh client per
+    /// call is observed by.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_client_builds(&self) -> u64 {
+        self.inner
+            .client_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// **Test-only seam.** Every chat request a turn sent, in order, as
+    /// `(space, participant, client)`: which client carried it, by the serial
+    /// the core gave the client when it built it. Two requests with one
+    /// serial shared a client and its pooled connections.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_turn_client_sends(&self) -> Vec<(String, String, u64)> {
+        self.inner.client_pool.sends()
+    }
+
+    /// **Test-only seam.** The lineages holding a pooled client now, as
+    /// `(space, participant, client)`, sorted.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_pooled_clients(&self) -> Vec<(String, String, u64)> {
+        self.inner.client_pool.pooled()
+    }
+
+    /// **Test-only seam.** Trust `der` as a TLS root on the direct route to
+    /// the Eidola backend, beside the platform's, so a core built without the
+    /// plain-HTTP override can reach an in-process attestation shim through
+    /// the direct dialer and attest it for real. Only the TLS root is added:
+    /// the attestation itself is verified as in production, against the
+    /// eidola row's measurements and hardware roots.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_trust_tls_root(&self, der: Vec<u8>) {
+        self.inner.transport.test_trust_tls_root(der);
+    }
+
+    /// **Test-only seam.** Open the direct route's connections to the Eidola
+    /// backend with `dialer` instead of a TCP connection from this machine —
+    /// a dialer that fails loudly is how a test proves an Eidola backend
+    /// resolving to Tor never dials directly.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    pub fn test_set_direct_dialer(&self, dialer: Arc<dyn transport::Dialer>) {
+        self.inner.transport.test_set_direct_dialer(dialer);
+    }
+
+    /// **Test-only seam.** Build every Tor dialer from `network`
+    /// instead of an Arti client, so a test sees every isolation group the
+    /// core asks for, and every dial each makes, without the Tor network.
+    /// Set before the first Tor request.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    pub fn test_use_tor_network(&self, network: Arc<dyn tor::TestTorNetwork>) {
+        self.inner.tor.test_use_network(network);
+    }
+
+    /// **Test-only seam.** How many Tor clients this core has constructed
+    /// (real or the test network's): at most one, and none while nothing
+    /// resolves to Tor.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    pub fn test_tor_constructions(&self) -> u64 {
+        self.inner.tor.constructions()
+    }
+
+    /// **Test-only seam.** Fetch a provider's list from `url` instead of
+    /// the provider's own.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_set_socks_list_url(&self, url: String) {
+        *self
+            .inner
+            .socks_list_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(url);
+    }
+
+    /// **Test-only seam.** Make the SOCKS preset's list `age` old, as if it
+    /// were last fetched that long ago; nothing else about the pool moves.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_age_socks_list(&self, age: std::time::Duration) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                let conn = inner.db_conn().await?;
+                let at =
+                    now_ms().saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
+                conn.execute(
+                    "UPDATE network_settings SET socks_refreshed_at = ?1 WHERE id = 1",
+                    (at,),
+                )
+                .await
+                .map_err(AppError::db)?;
+                Ok(())
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// **Test-only seam.** How many live isolation groups hold each proxy of
+    /// the SOCKS pool, by its `host:port`.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    pub fn test_socks_live_groups(&self) -> std::collections::BTreeMap<String, usize> {
+        self.inner
+            .socks
+            .live()
+            .into_iter()
+            .map(|(endpoint, n)| (endpoint.to_string(), n))
+            .collect()
+    }
+
+    /// **Test-only seam.** Put the Tor client to sleep after `idle` unused
+    /// instead of [`tor::TOR_IDLE_BEFORE_DORMANT`]. Set before the first Tor
+    /// request.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    pub fn test_set_tor_idle_before_dormant(&self, idle: std::time::Duration) {
+        self.inner.tor.test_set_idle_before_dormant(idle);
+    }
+
     /// **Test-only seam.** Stop the clock the prefix-cache rotation rule reads
     /// at its current reading: from then on it moves only by
     /// [`Self::test_advance_cache_clock`] and
@@ -11918,6 +12584,9 @@ impl AppCore {
             message: format!("failed to create tokio runtime: {e}"),
         })?;
         let bus = BroadcastSource::new();
+        let cache_clock = CacheClock::default();
+        #[cfg(not(target_family = "wasm"))]
+        let tor = tor::TorSlot::new(&data_dir, bus.clone());
         Ok(Self {
             runtime,
             bus: bus.clone(),
@@ -11931,7 +12600,7 @@ impl AppCore {
                 update_state: Mutex::new(UpdateStateCell::default()),
                 update_checks_started: std::sync::atomic::AtomicU64::new(0),
                 update_polling: std::sync::atomic::AtomicBool::new(false),
-                bus,
+                bus: bus.clone(),
                 local: Arc::new(local_models::LocalRuntime::default()),
                 spend_gate: tokio::sync::Mutex::new(()),
                 issuance_gate: tokio::sync::Mutex::new(()),
@@ -11999,9 +12668,25 @@ impl AppCore {
                 #[cfg(feature = "test-support")]
                 http_override,
                 transport,
+                #[cfg(not(target_family = "wasm"))]
+                tor,
+                #[cfg(not(target_family = "wasm"))]
+                external_dialers: Mutex::new(std::collections::HashMap::new()),
+                #[cfg(not(target_family = "wasm"))]
+                socks: socks::SocksSlot::default(),
+                #[cfg(feature = "test-support")]
+                socks_list_url: Mutex::new(None),
                 #[cfg(feature = "test-support")]
                 trust_declared_capabilities: std::sync::atomic::AtomicBool::new(false),
-                cache_clock: CacheClock::default(),
+                cache_clock: cache_clock.clone(),
+                client_pool: client_pool::ClientPool::new(
+                    bus.clone(),
+                    cache_clock,
+                    self_ref.clone(),
+                ),
+                client_serials: std::sync::atomic::AtomicU64::new(1),
+                #[cfg(feature = "test-support")]
+                client_builds: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "test-support")]
                 fail_cache_key_cleanup: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "test-support")]
@@ -12497,6 +13182,7 @@ impl AppCore {
         let releases_url = self.inner.load_config().update_releases_url();
         let fetcher = self
             .update_fetcher()
+            .await
             .map_err(|e| updater::ReleaseCheckError::Unreachable(e.to_string()))?;
         // No installed commit: as for every install the updater has not yet
         // recorded, continuity is not checked and the next release along the
@@ -12520,15 +13206,21 @@ impl AppCore {
         pending: updater::mobile::PendingBundleUpdate,
         store: &dyn updater::mobile::BundleStore,
     ) -> Result<updater::mobile::ActivatedBundle, AppError> {
-        Ok(pending.approve(&self.update_fetcher()?, store).await?)
+        Ok(pending
+            .approve(&self.update_fetcher().await?, store)
+            .await?)
     }
 
     /// The updater's byte source over this core's transport: plain WebPKI
-    /// TLS, natively through reqwest and on a host through its socket.
-    pub fn update_fetcher(&self) -> Result<updater::Fetcher, AppError> {
-        Ok(updater::Fetcher::Network(updater::build_http_client(
-            &self.inner.transport,
-        )?))
+    /// TLS, natively through reqwest and on a host through its socket, and
+    /// over Tor when the profile's transport is Tor (the updater follows
+    /// it, whatever the `eidola` backend's own setting).
+    pub async fn update_fetcher(&self) -> Result<updater::Fetcher, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { Ok(updater::Fetcher::Network(inner.update_client().await?)) })
+            .await
+            .map_err(join_err)?
     }
 
     /// Start the background poll loop: one check immediately, then one
@@ -12987,6 +13679,192 @@ impl AppCore {
         let inner = self.inner.clone();
         self.runtime
             .spawn(async move { inner.set_backend_enabled(&id, enabled).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Set what a backend's requests are carried over ([`TransportSetting`]):
+    /// the profile's transport ([`TransportSetting::Default`], the Eidola
+    /// backend's own default), or a transport of its own. **Over Tor, every
+    /// request to the backend goes over Tor** — for the Eidola backend its
+    /// turns, catalog, account, issuance, provisioning, recovery, chores and
+    /// the local proxy's turns; for an external one its turns, chores,
+    /// catalog and proxied requests, on one Tor circuit group of its own —
+    /// with no fallback. A change to what the Eidola backend resolves to
+    /// retires every pooled client and every prefix-cache key of it (the
+    /// transport is part of a key's trust domain); an external backend's kept
+    /// dialer is dropped. Emits [`Change::Backends`].
+    ///
+    /// Refused before anything is written: with
+    /// [`AppError::TransportUnsupported`] where this core cannot carry what
+    /// the setting resolves to (Tor on a host's network or files, or on
+    /// wasm32); with [`AppError::TransportTargetRefused`] for an external
+    /// backend that would be reached other than directly at an `http` URL or
+    /// a local host; and with [`AppError::Config`] for a local engine
+    /// (`llamacpp`, `local`), which is always reached directly. The Tor
+    /// client is not started by this: the first request starts it, or
+    /// [`Self::tor_bootstrap`] ahead of one.
+    pub async fn set_backend_transport(
+        &self,
+        id: String,
+        transport: TransportSetting,
+    ) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                inner
+                    .update_backend(
+                        &id,
+                        BackendUpdate {
+                            transport: Some(transport),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// The profile's transport: what the Eidola backend (unless its row
+    /// names its own), every external backend set to follow it, and the
+    /// updater are reached over. [`BackendTransport::Direct`] until it is
+    /// set.
+    pub async fn transport_default(&self) -> Result<BackendTransport, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.transport_default().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Set the profile's transport. A change moves every backend that
+    /// follows it as a write of each one's row would — pooled clients
+    /// retired, prefix-cache keys of the trust domain left forgotten, an
+    /// external backend's kept dialer dropped, Tor put to sleep once nothing
+    /// resolves to it — and emits [`Change::Backends`]. Refused with
+    /// [`AppError::TransportUnsupported`], before anything is written, where
+    /// this core cannot carry `transport` (Tor on a host's network or files,
+    /// or on wasm32). An external backend that follows the setting and
+    /// cannot be reached over it (an `http` or local URL) is not a refusal
+    /// here: its requests fail with [`AppError::TransportTargetRefused`]
+    /// until it is reached directly again. The Tor client is not started by
+    /// this.
+    pub async fn set_transport_default(&self, transport: BackendTransport) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.set_transport_default(transport).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// What the Tor client is doing: [`TorState::Off`] while nothing
+    /// resolves to Tor, [`TorState::NotStarted`] until something uses it.
+    /// [`Change::Tor`] announces every change a surface would show.
+    pub async fn tor_status(&self) -> Result<TorState, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.tor_state().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Start the Tor client ahead of a request, when something resolves to
+    /// Tor, and wait for it to bootstrap — at most
+    /// [`tor::TOR_BOOTSTRAP_WAIT`]; the bootstrap carries on after that. For
+    /// a surface that has just turned Tor on and wants to show its progress.
+    /// [`AppError::Tor`] says why it could not; [`AppError::NotConfigured`]
+    /// that nothing resolves to Tor.
+    pub async fn tor_bootstrap(&self) -> Result<TorState, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.tor_bootstrap().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// The SOCKS pool a `socks5h` resolution draws its proxies from: every
+    /// proxy (its username, never its password), and the provider whose list
+    /// fills it.
+    pub async fn socks_pool(&self) -> Result<SocksPoolInfo, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.socks_pool_info().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Add a proxy to the SOCKS pool, or replace the credentials of the one
+    /// at its address. Without credentials, each isolation group offers fresh
+    /// ones of its own beside no authentication; with them, they are used as
+    /// given. A change of the pool is a change of the transport for
+    /// everything resolving to `socks5h`: every prefix-cache key outside the
+    /// trust domain it leaves is forgotten, and every pooled client and kept
+    /// dialer through the pool is retired. Refused ([`AppError::Config`]) for
+    /// the proxy of the VPN server this machine is connected to, and with
+    /// [`AppError::TransportUnsupported`] where this core cannot carry the
+    /// transport. Emits [`Change::Backends`].
+    pub async fn add_socks_proxy(
+        &self,
+        endpoint: SocksEndpoint,
+        credentials: Option<SocksCredentials>,
+    ) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                inner
+                    .write_socks_pool(socks::PoolWrite::Put {
+                        endpoint,
+                        credentials,
+                    })
+                    .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Remove a proxy from the SOCKS pool, as [`Self::add_socks_proxy`]
+    /// changes it. [`AppError::NotConfigured`] when it is not there. A proxy
+    /// a provider's list put there comes back with the list's next fetch.
+    pub async fn remove_socks_proxy(&self, endpoint: SocksEndpoint) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                inner
+                    .write_socks_pool(socks::PoolWrite::Remove(endpoint))
+                    .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Fill the SOCKS pool from a provider's list (`Some`): fetched now by
+    /// the plain client, then again at most daily while something uses the
+    /// pool, or on demand ([`Self::refresh_socks_preset`]); the proxy of the
+    /// server a VPN is connected to is never among them. Nothing is written
+    /// when the fetch fails or names no proxies. `None` removes the preset
+    /// and every proxy its list put there; proxies entered by hand stay. A
+    /// change of the pool's membership is a change of the transport, as for
+    /// [`Self::add_socks_proxy`].
+    pub async fn set_socks_preset(&self, preset: Option<SocksPreset>) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                match preset {
+                    Some(preset) => inner.set_socks_preset(preset).await,
+                    None => inner.write_socks_pool(socks::PoolWrite::ClearPreset).await,
+                }
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Fetch the preset's list again now. [`AppError::NotConfigured`] when no
+    /// provider's list fills the pool.
+    pub async fn refresh_socks_preset(&self) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.refresh_socks_preset().await })
             .await
             .map_err(join_err)?
     }
@@ -15160,13 +16038,22 @@ const CACHE_KEY_PLACEHOLDER: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 /// lineage's idle clock where it was; one that asked may have been delivered,
 /// and is counted at that instant.
 ///
+/// **The claim is also what binds a client to a key** ([`client_pool`]). A
+/// request on a client that carries none yet claims as above, and the client
+/// is then bound to the key it was handed and kept for the lineage's later
+/// requests. A request on a client already bound may be handed only that key
+/// ([`db::ClaimOutcome::Moved`] otherwise), and a client whose key has moved,
+/// or whose lineage can no longer send, is retired, so the lineage's next key
+/// is claimed on a fresh client.
+///
 /// The body is one chunk of a length known up front ([`CACHE_KEY_PLACEHOLDER`]
 /// is a key's length), so it is sent with a `Content-Length` exactly as the
 /// unkeyed body is. If the lineage can no longer send
-/// ([`db::ClaimOutcome::Unsendable`]) or its key cannot be read or written,
-/// the body carries a fresh random key that is stored nowhere and used once —
-/// exactly as unlinkable as no key, and the same length. Only if the OS cannot
-/// supply randomness at all does the body fail, and the request with it.
+/// ([`db::ClaimOutcome::Unsendable`]), its key has moved past the client
+/// carrying the request, or its key cannot be read or written, the body
+/// carries a fresh random key that is stored nowhere and used once — exactly
+/// as unlinkable as no key, and the same length. Only if the OS cannot supply
+/// randomness at all does the body fail, and the request with it.
 fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::Body, usize) {
     // Padded before the key goes in, which is the placeholder's length: the
     // padding trails the value, so the member is found where it always was.
@@ -15193,7 +16080,14 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
     let clock = prep.cache_clock.clone();
     let claimed_key = Arc::clone(&prep.claimed_key);
     *claimed_key.lock().expect("claimed key lock poisoned") = None;
+    let client_slot = Arc::clone(&prep.client_slot);
+    let pool = Arc::clone(&prep.pool);
+    let lineage = prep.lineage.clone();
     let chunk = async move {
+        // The client sending this body: [`TurnPrep::send`] has chosen it by
+        // now, and the transport asks for the body only once it is executing.
+        let client = Arc::clone(&client_slot.lock().expect("turn client lock poisoned"));
+        let carrying = client.carrying();
         let claimed = db::claim_prefix_cache_key(
             &conn,
             &space_id,
@@ -15201,15 +16095,31 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
             &model,
             weights.as_deref(),
             &scope,
+            carrying,
             clock.now_ms(),
         )
         .await;
         let key = match claimed {
             Ok(db::ClaimOutcome::Claimed(key, identity)) => {
                 *claimed_key.lock().expect("claimed key lock poisoned") = Some(identity);
+                if carrying.is_none()
+                    && client.bind(client_pool::Binding {
+                        lineage,
+                        key: identity,
+                        key_model: prefix_cache::key_model(&model, weights.as_deref()),
+                        scope,
+                    })
+                {
+                    pool.adopt(&client);
+                }
                 key
             }
-            Ok(db::ClaimOutcome::Unsendable) => one_use_key()?,
+            Ok(db::ClaimOutcome::Unsendable | db::ClaimOutcome::Moved) => {
+                if carrying.is_some() {
+                    pool.evict(&client);
+                }
+                one_use_key()?
+            }
             Err(_) => {
                 eprintln!(
                     "warning: a turn's prefix-cache key could not be claimed; sending a one-use key"
@@ -15315,16 +16225,35 @@ struct TurnPrep {
     /// never auto-unloaded mid-request; dropping releases it.
     #[allow(dead_code)]
     engine_lease: Option<local_models::EngineLease>,
-    attestation_log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>>,
-    client: crate::transport::Client,
-    /// The `connection` row the request rows record: adopted from the most
-    /// recent attestation flush on an attested route, or written once before
-    /// the first send on a plain one ([`Self::attach_plain_connection`]).
+    /// The client the turn's next request goes out on
+    /// ([`client_pool::TurnClient`]): its lineage's pooled one, or one of its
+    /// own. Replaced by a fresh one in [`Self::send`] whenever it may no
+    /// longer carry the turn's requests, and read by [`keyed_body`] at the
+    /// claim, so the key a request claims is judged against the client that
+    /// is actually sending it.
+    client_slot: Arc<Mutex<Arc<client_pool::TurnClient>>>,
+    /// Where pooled clients are kept and retired.
+    pool: Arc<client_pool::ClientPool>,
+    /// The lineage this turn answers in: the scope its key, and so any
+    /// client it shares, belongs to.
+    lineage: client_pool::Lineage,
+    /// An Eidola turn's connection + trust bundle, which a fresh client for
+    /// it is built from; `None` on a plain route.
+    eidola: Option<EidolaResolved>,
+    /// What builds that fresh client ([`Inner::fresh_turn_client`]).
+    inner: std::sync::Weak<Inner>,
+    /// The `connection` row the request rows record: on an attested route,
+    /// the row of the connection that carried the latest response
+    /// ([`client_pool::TurnClient::connection_of`]); on a plain one, written
+    /// once before the first send ([`Self::attach_plain_connection`]).
     connection_id: Option<String>,
     /// Whether this turn's route is one **no enclave vouches for** — an
     /// engine or an external backend — so its destination is recorded by a
     /// plain `connection` row rather than by a handshake.
     plain_route: bool,
+    /// What a plain route's requests are carried over, as its `connection`
+    /// row records it.
+    route_transport: backends::BackendTransport,
     /// How this turn's blocking rounds get one whole answer from its backend
     /// (`whole_answer`): the completion itself, or a stream assembled into
     /// one.
@@ -15542,6 +16471,34 @@ impl Drop for LiveSpend {
     }
 }
 
+impl Inner {
+    /// Release the hold of a chore's or a proxied request that never left
+    /// ([`SpendPrep::release_unsent`]). Returns what is left to settle: nothing
+    /// once released, the hold itself if the release could not commit.
+    pub(crate) async fn release_unsent_spend(
+        &self,
+        db_conn: &turso::Connection,
+        spend: Option<SpendPrep>,
+    ) -> Option<SpendPrep> {
+        let spend = spend?;
+        match spend.release_unsent(db_conn, &self.bus).await {
+            Ok(()) => None,
+            Err((spend, e)) => {
+                eprintln!("warning: an unsent request's hold was not released: {e}");
+                Some(spend)
+            }
+        }
+    }
+}
+
+/// A turn's request that failed to send ([`TurnPrep::send`]).
+struct SendFailure {
+    error: AppError,
+    /// It certainly never left this process: nothing of it, its spend
+    /// included, reached any server.
+    never_left: bool,
+}
+
 /// The credential-spend half of a prepared (remote) request: its inputs, in
 /// the order the request presents them (one credential, or a drain and a
 /// fill), each with its proof materials and pending-refund row.
@@ -15591,6 +16548,36 @@ impl SpendPrep {
     /// Whether every input's successor is written.
     fn all_settled(&self) -> bool {
         self.inputs.iter().all(|input| input.settled.is_some())
+    }
+
+    /// **A request that never left costs nothing**: release its holds, so
+    /// each input's credential is `active` again with its whole balance, and
+    /// nothing is asked of the server. Only for a request the transport proved
+    /// was never written to any connection
+    /// (`crate::transport::Error::never_left`): no server saw the spend proof,
+    /// so the nullifier it would have revealed is still unrecorded, and the
+    /// credential's next spend is its first as far as any server can tell.
+    /// Recovery would instead record the nullifier as a request that never
+    /// arrived, and charge the request fee for it. The materials are dropped
+    /// with `self`. Announces [`Change::Wallet`] once the release commits.
+    async fn release_unsent(
+        self,
+        db_conn: &turso::Connection,
+        bus: &BroadcastSource,
+    ) -> Result<(), (Self, AppError)> {
+        let ids: Vec<String> = self
+            .inputs
+            .iter()
+            .filter(|input| input.settled.is_none())
+            .map(|input| input.pre_cred_id.clone())
+            .collect();
+        match db::release_unsent_spend(db_conn, &ids).await {
+            Ok(_) => {
+                bus.emit(Change::Wallet);
+                Ok(())
+            }
+            Err(e) => Err((self, e)),
+        }
     }
 
     /// Settle every input not yet settled: from `inline`, the `refunds`
@@ -16149,20 +17136,27 @@ impl TurnPrep {
             .body(stream)
     }
 
-    /// Flush attestations captured since the last flush (a fresh handshake
-    /// during the request), adopting the new connection id if one was
-    /// recorded.
-    async fn flush_new_attestations(&mut self) -> Result<(), AppError> {
-        if let Some(new_cid) = flush_attestations(
-            &self.attestation_log,
-            &self.db_conn,
-            &self.provider_id,
-            &self.base_url,
-            self.now,
-        )
-        .await?
+    /// Record the attestations the turn's client observed since the last
+    /// recording, and adopt the `connection` row of the connection that
+    /// carried `response` — which may be one an earlier turn of the lineage
+    /// opened, when the client is pooled. Leaves a plain route's row as it
+    /// is.
+    async fn flush_new_attestations(
+        &mut self,
+        response: &crate::transport::Response,
+    ) -> Result<(), AppError> {
+        if let Some(cid) = self
+            .turn_client()
+            .connection_of(
+                response.connection(),
+                &self.db_conn,
+                &self.provider_id,
+                &self.base_url,
+                self.now,
+            )
+            .await?
         {
-            self.connection_id = Some(new_cid);
+            self.connection_id = Some(cid);
         }
         Ok(())
     }
@@ -16198,16 +17192,34 @@ impl TurnPrep {
         self.settle_spend(None).await.is_ok()
     }
 
+    /// Settle the hold of a request whose send failed: **released at no cost
+    /// when the request never left** ([`SpendPrep::release_unsent`]), and
+    /// otherwise recovered, since the server may have received it. A release
+    /// that fails to commit falls back to recovery.
+    async fn settle_failed_send(&mut self, never_left: bool) {
+        if never_left && let Some(spend) = self.spend.take() {
+            match spend.release_unsent(&self.db_conn, &self.bus).await {
+                Ok(()) => return,
+                Err((spend, e)) => {
+                    eprintln!("warning: an unsent request's hold was not released: {e}");
+                    self.spend = Some(spend);
+                }
+            }
+        }
+        let _ = self.try_refund_recovery().await;
+    }
+
     /// [`SpendPrep::settle`] for this turn's spend, which emits
     /// `Change::Wallet` at each successor it writes. `Ok` once every input is
     /// settled.
     async fn settle_spend(&mut self, inline: Option<&serde_json::Value>) -> Result<(), AppError> {
+        let client = self.client();
         let Some(spend) = self.spend.as_mut() else {
             return Ok(());
         };
         let (_, error) = spend
             .settle(
-                &self.client,
+                &client,
                 &self.base_url,
                 &self.db_conn,
                 &self.bus,
@@ -16228,14 +17240,85 @@ impl TurnPrep {
     /// the one door both transports send a round through, so the destination
     /// row is written exactly between a build that succeeded and a send that
     /// was attempted ([`Self::attach_plain_connection`]).
+    ///
+    /// **It is also where the turn's client is chosen for the request**
+    /// ([`Self::ready_client`]), so no request of a turn goes out on a client
+    /// that may not carry it, whichever round or continuation sends it.
+    ///
+    /// A failure says whether the request **never left**
+    /// ([`SendFailure::never_left`]): everything before the transport writes
+    /// a byte of it — building it, choosing its client, opening and attesting
+    /// a connection — fails that way.
     async fn send(
         &mut self,
         request: crate::transport::RequestBuilder,
-    ) -> Result<crate::transport::Response, crate::transport::Error> {
-        let request = request.build()?;
+    ) -> Result<crate::transport::Response, SendFailure> {
+        let unsent = |error| SendFailure {
+            error,
+            never_left: true,
+        };
+        let request = request
+            .build()
+            .map_err(|e| unsent(AppError::from_request(e)))?;
+        self.ready_client().await.map_err(unsent)?;
         self.attach_plain_connection().await;
         self.cache_clock.at_send();
-        self.client.execute(request).await
+        let client = self.turn_client();
+        #[cfg(feature = "test-support")]
+        self.pool.note_send(&self.lineage, &client);
+        client
+            .client()
+            .execute(request)
+            .await
+            .map_err(|e| SendFailure {
+                never_left: e.never_left(),
+                error: AppError::from_request(e),
+            })
+    }
+
+    /// The client the turn's next request goes out on.
+    fn turn_client(&self) -> Arc<client_pool::TurnClient> {
+        Arc::clone(&self.client_slot.lock().expect("turn client lock poisoned"))
+    }
+
+    /// The HTTP client the turn's next request goes out on.
+    fn client(&self) -> crate::transport::Client {
+        self.turn_client().client().clone()
+    }
+
+    /// Make sure the turn's client may carry its next request, and give the
+    /// turn a fresh one when it may not ([`client_pool::may_carry`]): a pooled
+    /// client whose key was replaced, has gone idle past its limit or is due
+    /// to rotate, one retired by a trust change, one bound to another
+    /// lineage's key or to another model's, and any pooled client at all on a
+    /// turn that sends no key. A pooled client of this lineage that fails is
+    /// retired, so the lineage's next turn opens a fresh one too. A plain
+    /// route's client is never pooled and is always the turn's own.
+    async fn ready_client(&mut self) -> Result<(), AppError> {
+        let Some(eidola) = &self.eidola else {
+            return Ok(());
+        };
+        let current = self.turn_client();
+        let key_model = prefix_cache::key_model(&self.model, self.resolved_sha256.as_deref());
+        if client_pool::may_carry(
+            &current,
+            &self.db_conn,
+            &self.lineage,
+            self.cache_scope.as_ref(),
+            &key_model,
+            self.cache_clock.now_ms(),
+        )
+        .await
+        {
+            return Ok(());
+        }
+        self.pool.evict(&current);
+        let inner = self.inner.upgrade().ok_or_else(|| AppError::Internal {
+            message: "the core closed while a turn was sending".into(),
+        })?;
+        let fresh = inner.fresh_turn_client(eidola).await?;
+        *self.client_slot.lock().expect("turn client lock poisoned") = fresh;
+        Ok(())
     }
 
     /// Settle this round's hold: **the refund the server handed us first, and
@@ -16292,8 +17375,14 @@ impl TurnPrep {
         if !self.plain_route || self.connection_id.is_some() {
             return;
         }
-        match insert_plain_connection(&self.db_conn, &self.provider_id, &self.base_url, now_ms())
-            .await
+        match insert_plain_connection(
+            &self.db_conn,
+            &self.provider_id,
+            &self.base_url,
+            &self.route_transport,
+            now_ms(),
+        )
+        .await
         {
             Ok(id) => self.connection_id = Some(id),
             Err(e) => eprintln!("warning: a turn's destination was not recorded: {e}"),
@@ -21369,23 +22458,39 @@ async fn fetch_models(
     client: &crate::transport::Client,
     base_url: &str,
 ) -> Result<ModelsResponseInfo, AppError> {
+    fetch_models_on(client, base_url)
+        .await
+        .map(|(models, _)| models)
+}
+
+/// [`fetch_models`], and the connection that carried the answer.
+async fn fetch_models_on(
+    client: &crate::transport::Client,
+    base_url: &str,
+) -> Result<(ModelsResponseInfo, Option<transport::ConnectionInfo>), AppError> {
     let resp = client
         .get(format!("{base_url}/v1/models"))
         .send()
         .await
         .map_err(AppError::from_request)?;
+    let connection = resp.connection();
     let (status, body) = read_response(resp).await?;
     check_status(status, &body)?;
-    serde_json::from_str(&body).map_err(|e| AppError::Network {
+    let models = serde_json::from_str(&body).map_err(|e| AppError::Network {
         message: format!("failed to parse models response: {e}"),
-    })
+    })?;
+    Ok((models, connection))
 }
 
+/// Record the attestations a client's observer captured as `connection`
+/// rows: the proxy's record of its one request's handshakes.
+#[cfg(feature = "desktop")]
 async fn flush_attestations(
     attestation_log: &Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>,
     db_conn: &turso::Connection,
     provider_id: &str,
     base_url: &str,
+    transport: &str,
     now: i64,
 ) -> Result<Option<String>, AppError> {
     let attestations: Vec<_> = attestation_log.lock().unwrap().drain(..).collect();
@@ -21405,7 +22510,7 @@ async fn flush_attestations(
             &cid,
             provider_id,
             base_url,
-            "clearnet",
+            transport,
             Some(&att.attestation_hash),
             now,
             now,
@@ -21418,7 +22523,8 @@ async fn flush_attestations(
 
 /// Record the destination of a route **no enclave vouches for** — an engine or
 /// an external backend: a `connection` row naming the URL a request is about to
-/// be sent to, transport `clearnet`, and **no** `attestation_hash`.
+/// be sent to, the transport it goes over (`clearnet` for a direct connection,
+/// `tor`), and **no** `attestation_hash`.
 ///
 /// The schema already admits the honest shape, so nothing is claimed that did
 /// not happen: a row with no attestation is the statement that nothing was
@@ -21429,6 +22535,7 @@ async fn insert_plain_connection(
     db_conn: &turso::Connection,
     provider_id: &str,
     base_url: &str,
+    transport: &backends::BackendTransport,
     now: i64,
 ) -> Result<String, AppError> {
     let id = Uuid::now_v7().to_string();
@@ -21437,7 +22544,7 @@ async fn insert_plain_connection(
         &id,
         provider_id,
         base_url,
-        "clearnet",
+        transport.record_name(),
         None,
         now,
         now,
@@ -22231,9 +23338,10 @@ mod tests {
             let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID)
                 .await
                 .unwrap();
-            let here = EidolaResolved::from_row(row.as_ref())
-                .unwrap()
-                .cache_trust_domain();
+            let here =
+                EidolaResolved::from_row(row.as_ref(), &backends::network(&conn).await.unwrap())
+                    .unwrap()
+                    .cache_trust_domain();
             let mut keys = Vec::new();
             // A lineage keyed by a build that resolved another domain, never
             // used since; and one keyed under this build's.
@@ -22262,6 +23370,7 @@ mod tests {
                     &model,
                     None,
                     &scope,
+                    None,
                     now_ms(),
                 )
                 .await

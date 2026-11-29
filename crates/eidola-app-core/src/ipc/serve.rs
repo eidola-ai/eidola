@@ -775,6 +775,48 @@ async fn answer(
                 .map_err(failed)?;
             ok(super::Done {})
         }
+        Call::BackendSetTransport { id, transport } => {
+            core.set_backend_transport(id, transport)
+                .await
+                .map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::TransportDefault => {
+            let transport = core.transport_default().await.map_err(failed)?;
+            ok(super::TransportDefaultParams { transport })
+        }
+        Call::TransportSetDefault { transport } => {
+            core.set_transport_default(transport)
+                .await
+                .map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::TorStatus => {
+            let state = core.tor_status().await.map_err(failed)?;
+            ok(super::TorStatusResult { state })
+        }
+        Call::SocksPool => ok(core.socks_pool().await.map_err(failed)?),
+        Call::SocksAdd {
+            endpoint,
+            credentials,
+        } => {
+            core.add_socks_proxy(endpoint, credentials)
+                .await
+                .map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::SocksRemove { endpoint } => {
+            core.remove_socks_proxy(endpoint).await.map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::SocksSetPreset { preset } => {
+            core.set_socks_preset(preset).await.map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::SocksRefresh => {
+            core.refresh_socks_preset().await.map_err(failed)?;
+            ok(super::Done {})
+        }
         Call::BackendModels { id } => {
             let models = core.backend_models(id).await.map_err(failed)?;
             ok(super::BackendModelsResult { models })

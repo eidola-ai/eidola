@@ -133,7 +133,7 @@ impl AttestationCheck {
         io: &mut S,
         peer_cert_der: &[u8],
         now: u64,
-    ) -> Result<(), Error>
+    ) -> Result<crate::VerifiedAttestation, Error>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -205,7 +205,7 @@ impl AttestationCheck {
         peer_spki: &[u8; 32],
         sent_nonce: &[u8; bundle::NONCE_LEN],
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::VerifiedAttestation, Error> {
         // These envelope checks are not authentication by themselves. The
         // platform path must prove the signed report carries the same
         // recomputed REPORT_DATA before the document is trusted.
@@ -286,7 +286,7 @@ impl AttestationCheck {
         peer_spki: &[u8; 32],
         candidates: &[&CompiledPin],
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::VerifiedAttestation, Error> {
         let report = sevsnp::parse_report(&resolved.report_bytes)?;
 
         // Structural field checks the launch measurement does not cover —
@@ -389,18 +389,19 @@ impl AttestationCheck {
             "SEV-SNP attestation verified for new connection",
         );
 
+        let verified = crate::VerifiedAttestation {
+            platform: Platform::SevSnp,
+            matched_measurement: matched,
+            attestation_hash: hex::encode(sha2::Sha256::digest(&resolved.report_bytes)),
+            attestation_doc: resolved.report_bytes.clone(),
+            pcr_digest,
+            peer_spki_hash: hex::encode(peer_spki),
+        };
         if let Some(observer) = &self.attestation_observer {
-            observer(crate::VerifiedAttestation {
-                platform: Platform::SevSnp,
-                matched_measurement: matched,
-                attestation_hash: hex::encode(sha2::Sha256::digest(&resolved.report_bytes)),
-                attestation_doc: resolved.report_bytes.clone(),
-                pcr_digest,
-                peer_spki_hash: hex::encode(peer_spki),
-            });
+            observer(verified.clone());
         }
 
-        Ok(())
+        Ok(verified)
     }
 
     /// Authenticate a TDX quote with the document's captured Intel
@@ -411,7 +412,7 @@ impl AttestationCheck {
         peer_spki: &[u8; 32],
         candidates: &[&CompiledPin],
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::VerifiedAttestation, Error> {
         let responses = resolved.intel_pcs.as_deref().ok_or_else(|| {
             Error::Bundle("TDX document carries no Intel PCS collateral".to_string())
         })?;
@@ -429,7 +430,7 @@ impl AttestationCheck {
         peer_spki: &[u8; 32],
         candidates: &[&CompiledPin],
         quote: &tdx::AuthenticatedQuote,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::VerifiedAttestation, Error> {
         let observed = TdxLaunchMeasurement {
             mrtd: hex::encode(quote.report.mr_td),
             mrconfigid: hex::encode(quote.report.mr_config_id),
@@ -482,17 +483,18 @@ impl AttestationCheck {
             "TDX attestation verified for new connection",
         );
 
+        let verified = crate::VerifiedAttestation {
+            platform: Platform::Tdx,
+            matched_measurement: matched,
+            attestation_hash: hex::encode(sha2::Sha256::digest(&resolved.report_bytes)),
+            attestation_doc: resolved.report_bytes.clone(),
+            pcr_digest,
+            peer_spki_hash: hex::encode(peer_spki),
+        };
         if let Some(observer) = &self.attestation_observer {
-            observer(crate::VerifiedAttestation {
-                platform: Platform::Tdx,
-                matched_measurement: matched,
-                attestation_hash: hex::encode(sha2::Sha256::digest(&resolved.report_bytes)),
-                attestation_doc: resolved.report_bytes.clone(),
-                pcr_digest,
-                peer_spki_hash: hex::encode(peer_spki),
-            });
+            observer(verified.clone());
         }
-        Ok(())
+        Ok(verified)
     }
 }
 
@@ -804,7 +806,7 @@ mod tests {
             resolved: &bundle::ResolvedAttestation,
             peer_spki: &[u8; 32],
             sent_nonce: &[u8; bundle::NONCE_LEN],
-        ) -> Result<(), Error> {
+        ) -> Result<crate::VerifiedAttestation, Error> {
             self.verify_at(resolved, peer_spki, sent_nonce, sevsnp_crl::unix_now()?)
         }
     }
@@ -1305,7 +1307,7 @@ mod tests {
         check: &AttestationCheck,
         doc: &bundle::ResolvedAttestation,
         quote: &tdx::AuthenticatedQuote,
-    ) -> Result<(), Error> {
+    ) -> Result<crate::VerifiedAttestation, Error> {
         let candidates: Vec<&CompiledPin> = check.allowed_measurements.iter().collect();
         check.verify_tdx_authenticated(doc, &PEER_SPKI, &candidates, quote)
     }

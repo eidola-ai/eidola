@@ -991,6 +991,51 @@ fn settings_stores(cx: &mut App) -> Stores {
 
 /// `settings_stores` plus a populated backend registry and local-model
 /// state, so the Backends pane's three tabs render with content.
+/// The registry the Network scenes share: the Eidola service following the
+/// default, one OpenAI-compatible server reached directly, and the on-device
+/// engine (which offers no choice).
+fn network_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
+    use eidola_app_core::{BackendInfo, BackendKind, BackendTransport, TransportSetting};
+    let row = |id: &str, kind, name: &str, url: Option<&str>, transport| BackendInfo {
+        id: id.into(),
+        kind,
+        display_name: name.into(),
+        enabled: true,
+        base_url: url.map(Into::into),
+        has_api_key: false,
+        models_dir: None,
+        model_overrides: None,
+        engine_path: None,
+        auto_start: true,
+        transport,
+        resolved_transport: BackendTransport::Direct,
+        created_at: 0,
+    };
+    vec![
+        row(
+            "eidola",
+            BackendKind::Eidola,
+            "Eidola",
+            None,
+            TransportSetting::Default,
+        ),
+        row(
+            "local",
+            BackendKind::Local,
+            "Local",
+            None,
+            TransportSetting::DIRECT,
+        ),
+        row(
+            "my-server",
+            BackendKind::OpenAi,
+            "My server",
+            Some("https://llm.example.com/v1"),
+            TransportSetting::DIRECT,
+        ),
+    ]
+}
+
 /// The registry the Backends and Proxy scenes share: the two singletons plus
 /// one user-owned llama.cpp install.
 fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
@@ -1007,6 +1052,8 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
         BackendInfo {
@@ -1020,6 +1067,8 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
         BackendInfo {
@@ -1033,6 +1082,8 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: false,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 1,
         },
     ]
@@ -1207,6 +1258,8 @@ fn register_settings(s: &mut Snapshots) {
                         model_overrides: None,
                         engine_path: None,
                         auto_start: true,
+                        transport: eidola_app_core::TransportSetting::DIRECT,
+                        resolved_transport: eidola_app_core::BackendTransport::Direct,
                         created_at: 0,
                     },
                     BackendInfo {
@@ -1220,6 +1273,8 @@ fn register_settings(s: &mut Snapshots) {
                         model_overrides: None,
                         engine_path: None,
                         auto_start: true,
+                        transport: eidola_app_core::TransportSetting::DIRECT,
+                        resolved_transport: eidola_app_core::BackendTransport::Direct,
                         created_at: 0,
                     },
                 ];
@@ -1389,6 +1444,104 @@ fn register_settings(s: &mut Snapshots) {
         view
     });
 
+    // Network pane, the resting state: Direct, nothing on Tor (so no Tor
+    // section), an empty pool and Mullvad's list off.
+    s.add(
+        "settings_network",
+        size(px(620.), px(1100.)),
+        |window, cx| {
+            let core = stub_stores(cx, |s| {
+                s.config_state = Some(stub_config_state(true));
+                s.backends = network_backends_fixture();
+                s.transport_default = Some(eidola_app_core::BackendTransport::Direct);
+                s.socks_pool = Some(eidola_app_core::SocksPoolInfo {
+                    proxies: Vec::new(),
+                    preset: None,
+                    refreshed_at: None,
+                });
+                s.tor_state = Some(eidola_app_core::TorState::Off);
+            });
+            let view = cx.new(|cx| SettingsView::new(core, window, cx));
+            view.update(cx, |v, cx| v.select(SettingsPane::Network, cx));
+            view
+        },
+    );
+
+    // Network pane on Tor while Tor is blocked, with a pool already filled:
+    // two hand-entered proxies (one with a username) and Mullvad's list.
+    s.add(
+        "settings_network_tor",
+        size(px(620.), px(1600.)),
+        |window, cx| {
+            use eidola_app_core::{SocksEndpoint, SocksPreset, SocksProvider, SocksProxyInfo};
+            let core = stub_stores(cx, |s| {
+                s.config_state = Some(stub_config_state(true));
+                s.backends = network_backends_fixture();
+                s.transport_default = Some(eidola_app_core::BackendTransport::Tor);
+                let row = |host: &str, username: Option<&str>, provider| SocksProxyInfo {
+                    endpoint: SocksEndpoint {
+                        host: host.into(),
+                        port: 1080,
+                    },
+                    username: username.map(Into::into),
+                    provider,
+                };
+                s.socks_pool = Some(eidola_app_core::SocksPoolInfo {
+                    proxies: vec![
+                        row("10.8.0.1", None, None),
+                        row("socks5.nl1.wg.ivpn.net", Some("reader"), None),
+                        row(
+                            "se-sto-wg-socks5-001.relays.mullvad.net",
+                            None,
+                            Some(SocksProvider::Mullvad),
+                        ),
+                        row(
+                            "se-sto-wg-socks5-002.relays.mullvad.net",
+                            None,
+                            Some(SocksProvider::Mullvad),
+                        ),
+                    ],
+                    preset: Some(SocksPreset {
+                        provider: SocksProvider::Mullvad,
+                        countries: vec!["se".into()],
+                    }),
+                    refreshed_at: Some(0),
+                });
+                s.tor_state = Some(eidola_app_core::TorState::Blocked {
+                    reason: eidola_app_core::TorBlockReason::Filtered,
+                    percent: 20,
+                    message: String::new(),
+                });
+            });
+            let view = cx.new(|cx| SettingsView::new(core, window, cx));
+            view.update(cx, |v, cx| v.select(SettingsPane::Network, cx));
+            view
+        },
+    );
+
+    // SOCKS proxies chosen over an empty pool: the warning that every request
+    // through them fails until one is added.
+    s.add(
+        "settings_network_socks_empty",
+        size(px(620.), px(1100.)),
+        |window, cx| {
+            let core = stub_stores(cx, |s| {
+                s.config_state = Some(stub_config_state(true));
+                s.backends = network_backends_fixture();
+                s.transport_default = Some(eidola_app_core::BackendTransport::Socks5h);
+                s.socks_pool = Some(eidola_app_core::SocksPoolInfo {
+                    proxies: Vec::new(),
+                    preset: None,
+                    refreshed_at: None,
+                });
+                s.tor_state = Some(eidola_app_core::TorState::Off);
+            });
+            let view = cx.new(|cx| SettingsView::new(core, window, cx));
+            view.update(cx, |v, cx| v.select(SettingsPane::Network, cx));
+            view
+        },
+    );
+
     // Account pane (top-level again): balance + pools + plans, shown while
     // the eidola backend is enabled.
     s.add("settings_account", settings_size, |window, cx| {
@@ -1425,6 +1578,8 @@ fn register_settings(s: &mut Snapshots) {
                     model_overrides: None,
                     engine_path: None,
                     auto_start: true,
+                    transport: eidola_app_core::TransportSetting::DIRECT,
+                    resolved_transport: eidola_app_core::BackendTransport::Direct,
                     created_at: 0,
                 },
                 BackendInfo {
@@ -1438,6 +1593,8 @@ fn register_settings(s: &mut Snapshots) {
                     model_overrides: None,
                     engine_path: None,
                     auto_start: true,
+                    transport: eidola_app_core::TransportSetting::DIRECT,
+                    resolved_transport: eidola_app_core::BackendTransport::Direct,
                     created_at: 0,
                 },
             ];

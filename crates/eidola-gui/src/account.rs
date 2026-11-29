@@ -216,7 +216,19 @@ impl AccountView {
                     self.checkout_error = Some(STALE_MINT.to_string());
                 }
             }
-            Err(e) => self.checkout_error = Some(e.to_string()),
+            // The page is English, so the transport's words are pinned to
+            // English with it (`network_copy::Voice::english`) — held as a
+            // string here only because the whole page still is.
+            Err(e) => {
+                self.checkout_error = Some(
+                    crate::network_copy::error_or_display(
+                        &e,
+                        crate::network_copy::Voice::english(),
+                        cx,
+                    )
+                    .to_string(),
+                )
+            }
         }
         cx.notify();
     }
@@ -275,7 +287,16 @@ impl AccountView {
             // relationship, which is not a state this door is offered in —
             // so anything landing here is the mint itself failing, and the
             // error says so.
-            Err(e) => self.manage_error = Some(e.to_string()),
+            Err(e) => {
+                self.manage_error = Some(
+                    crate::network_copy::error_or_display(
+                        &e,
+                        crate::network_copy::Voice::english(),
+                        cx,
+                    )
+                    .to_string(),
+                )
+            }
         }
         cx.notify();
     }
@@ -414,7 +435,14 @@ impl Render for AccountView {
         let prices = account.prices().value().cloned().unwrap_or_default();
         let busy = account.is_loading();
         let subscription = account.subscription().value().cloned();
-        let subscription_error = account.subscription().error().map(|e| e.to_string());
+        // Every error this pane shows goes through the transport's words
+        // first — an account read over Tor or the SOCKS pool fails in their
+        // terms — pinned to English with the rest of the page.
+        let english = crate::network_copy::Voice::english();
+        let subscription_error = account
+            .subscription()
+            .error()
+            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
         let subscription_loading = account.subscription().is_loading();
         // Only an answered *and* affirmative read filters the plans. An
         // unanswered or failed one leaves every plan offered: the server is
@@ -428,10 +456,12 @@ impl Render for AccountView {
             .balances()
             .error()
             .or_else(|| account.prices().error())
-            .map(|e| e.to_string());
+            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
         // The last account create/reset failure, if any — surfaced so the
         // Settings button never silently does nothing (honest-states rule).
-        let account_op_error = account.account_op_error().map(|e| e.to_string());
+        let account_op_error = account
+            .account_op_error()
+            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
 
         let mut col = v_flex().px_6().py_5().gap_4().w_full();
 

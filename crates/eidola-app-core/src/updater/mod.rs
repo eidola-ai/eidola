@@ -92,10 +92,13 @@ pub enum Fetcher {
 }
 
 impl Fetcher {
-    /// Construct the default network fetcher (rustls + native roots).
+    /// Construct a network fetcher outside any core: a direct connection
+    /// from this machine (rustls + native roots). It reads no profile, so it
+    /// does not follow the profile's transport; a core's own fetcher does ([`crate::AppCore::update_fetcher`]).
     pub fn network() -> Result<Self, AppError> {
         Ok(Fetcher::Network(build_http_client(
             &crate::transport::Transport::default(),
+            crate::transport::Via::Native,
         )?))
     }
 
@@ -271,7 +274,8 @@ pub(crate) enum FetchFailure {
     /// The server answered that there is no such file (404 or 410).
     Missing(String),
     /// The server answered with something this will not read: a body over
-    /// the bound, or a request that could not be formed.
+    /// the bound, a request that could not be formed, or a URL (a redirect's
+    /// included) that its route will not carry — a plain one over Tor.
     Refused(String),
 }
 
@@ -1381,24 +1385,31 @@ async fn fetch_url_network_with(
     // handshake and then never send a status line. `send()` resolves when
     // the *headers* arrive, so that wait needs the same silence bound —
     // and not a whole-request timeout, which would cut off a large
-    // container that is still arriving.
-    let resp =
-        match crate::rt::timeout(stall, client.get(url).header("Accept", accept).send()).await {
-            Ok(sent) => sent.map_err(|e| {
-                let malformed = e.is_builder();
-                let message = format!("GET {label}: {}", crate::error::request_error_text(e));
-                if malformed {
-                    FetchFailure::Refused(message)
-                } else {
-                    FetchFailure::Unreachable(message)
-                }
-            })?,
-            Err(_) => {
-                return Err(FetchFailure::Unreachable(format!(
-                    "{label} sent no response headers within {stall:?}"
-                )));
+    // container that is still arriving. That wait includes opening the
+    // connection, which over Tor may take longer than the bound allows a
+    // direct one.
+    let headers_within = stall + client.connection_allowance();
+    let resp = match crate::rt::timeout(
+        headers_within,
+        client.get(url).header("Accept", accept).send(),
+    )
+    .await
+    {
+        Ok(sent) => sent.map_err(|e| {
+            let malformed = e.is_builder() || e.target_refusal().is_some();
+            let message = format!("GET {label}: {}", crate::error::request_error_text(e));
+            if malformed {
+                FetchFailure::Refused(message)
+            } else {
+                FetchFailure::Unreachable(message)
             }
-        };
+        })?,
+        Err(_) => {
+            return Err(FetchFailure::Unreachable(format!(
+                "{label} sent no response headers within {headers_within:?}"
+            )));
+        }
+    };
     let status = resp.status();
 
     if let Some(claimed) = resp.content_length()
@@ -1458,8 +1469,9 @@ async fn fetch_url_network_with(
 
 pub(crate) fn build_http_client(
     transport: &crate::transport::Transport,
+    via: crate::transport::Via,
 ) -> Result<crate::transport::Client, AppError> {
-    crate::transport::update_client(transport)
+    crate::transport::update_client(transport, via)
 }
 
 #[cfg(test)]
@@ -1552,7 +1564,11 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let client = build_http_client(&crate::transport::Transport::default()).unwrap();
+            let client = build_http_client(
+                &crate::transport::Transport::default(),
+                crate::transport::Via::Native,
+            )
+            .unwrap();
             let err = fetch_url_network(&client, &format!("{}/big", server.uri()), "a payload", 64)
                 .await
                 .expect_err("an oversized body must be refused");
@@ -1573,7 +1589,11 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let client = build_http_client(&crate::transport::Transport::default()).unwrap();
+            let client = build_http_client(
+                &crate::transport::Transport::default(),
+                crate::transport::Via::Native,
+            )
+            .unwrap();
             let err =
                 fetch_url_network(&client, &format!("{}/big", server.uri()), "a payload", 100)
                     .await
@@ -1755,7 +1775,11 @@ mod tests {
         }
 
         fn client_for_test() -> crate::transport::Client {
-            build_http_client(&crate::transport::Transport::default()).unwrap()
+            build_http_client(
+                &crate::transport::Transport::default(),
+                crate::transport::Via::Native,
+            )
+            .unwrap()
         }
     }
 

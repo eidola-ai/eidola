@@ -103,6 +103,370 @@ impl BackendKind {
     }
 }
 
+/// A way requests are carried to a backend: what a backend's setting
+/// resolves to ([`TransportSetting::resolve`]), and what the profile's
+/// transport, which a backend set to [`TransportSetting::Default`] follows,
+/// is.
+///
+/// **A transport is all or nothing for its backend, with no fallback.** With
+/// [`Self::Tor`] or [`Self::Socks5h`], every request to a backend that
+/// resolves to it goes that way: for the Eidola backend a turn's, the
+/// catalog's, the account's, issuance, provisioning, recovery, a chore's and
+/// the local proxy's; for an external one its turns, chores, catalog and
+/// proxied requests. The updater follows the profile's transport. A request
+/// whose backend resolves to one can only be carried by that transport's
+/// dialer: a dial it cannot complete fails the request, and nothing falls
+/// back to a direct connection.
+///
+/// **Serialized by the local control protocol** ([`crate::ipc`]) and stored
+/// by [`Self::as_str`]. [`Self::Socks5h`] carries no settings: its pool is
+/// the profile's ([`crate::socks`]), one for every backend that resolves to
+/// it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BackendTransport {
+    /// A connection from this machine (or, on a core with a host's network,
+    /// the host's socket).
+    #[default]
+    Direct,
+    /// Tor: requests on circuits of their client's own isolation group,
+    /// names resolved by the exit, no fallback. Desktop builds only: a core
+    /// on a host's network, and the wasm32 build, refuse it
+    /// ([`AppError::TransportUnsupported`]).
+    Tor,
+    /// The profile's pool of SOCKS5 proxies ([`crate::socks`]): each
+    /// isolation group through one proxy of the pool, names resolved by the
+    /// proxy, no fallback. Desktop builds only, as Tor.
+    Socks5h,
+}
+
+impl BackendTransport {
+    /// The column's spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BackendTransport::Direct => "direct",
+            BackendTransport::Tor => "tor",
+            BackendTransport::Socks5h => "socks5h",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "direct" => Some(BackendTransport::Direct),
+            "tor" => Some(BackendTransport::Tor),
+            "socks5h" => Some(BackendTransport::Socks5h),
+            _ => None,
+        }
+    }
+
+    /// Whether requests carried this way leave from this machine's own
+    /// address.
+    pub fn is_direct(&self) -> bool {
+        matches!(self, BackendTransport::Direct)
+    }
+
+    /// The Record's name for a connection carried this way
+    /// (`connection.transport`).
+    pub(crate) fn record_name(&self) -> &'static str {
+        match self {
+            BackendTransport::Direct => "clearnet",
+            BackendTransport::Tor => "tor",
+            BackendTransport::Socks5h => "socks5h",
+        }
+    }
+
+    /// The profile's transport as stored: no row is `direct`, and a value
+    /// this build does not know is a database error, never read as some
+    /// other transport.
+    pub(crate) fn of_setting(stored: Option<&str>) -> Result<Self, AppError> {
+        match stored {
+            None => Ok(BackendTransport::Direct),
+            Some(s) => Self::parse(s).ok_or_else(|| AppError::Database {
+                message: format!("unknown transport `{s}` in the network settings"),
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for BackendTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What a backend's row says its requests are carried over: the profile's
+/// transport, or one of its own.
+///
+/// **The Eidola backend follows the profile's transport by default; an
+/// external backend is reached directly by default** and follows it only
+/// when it is set to [`Self::Default`]: turning Tor on for the profile never
+/// moves an OpenAI-compatible server the reader configured onto Tor unasked.
+/// Local engines (`local`, `llamacpp`) run on this machine and are always
+/// direct. An external backend reached any way but directly must be an
+/// `https` URL on a public host ([`check_external_target`]).
+///
+/// **Serialized by the local control protocol** ([`crate::ipc`]) and stored
+/// in the row by [`Self::as_str`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "setting", content = "transport", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TransportSetting {
+    /// Follow the profile's transport (`AppCore::transport_default`).
+    Default,
+    /// This transport, whatever the profile's.
+    Fixed(BackendTransport),
+}
+
+impl TransportSetting {
+    /// Directly, whatever the profile's transport.
+    pub const DIRECT: TransportSetting = TransportSetting::Fixed(BackendTransport::Direct);
+    /// Over Tor, whatever the profile's transport.
+    pub const TOR: TransportSetting = TransportSetting::Fixed(BackendTransport::Tor);
+    /// Through the profile's SOCKS pool, whatever the profile's transport.
+    pub const SOCKS5H: TransportSetting = TransportSetting::Fixed(BackendTransport::Socks5h);
+
+    /// **The one resolution rule**: what a backend with this setting is
+    /// reached over while the profile's transport is `default`.
+    pub fn resolve(&self, default: &BackendTransport) -> BackendTransport {
+        match self {
+            TransportSetting::Default => default.clone(),
+            TransportSetting::Fixed(transport) => transport.clone(),
+        }
+    }
+
+    /// The row's spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TransportSetting::Default => "default",
+            TransportSetting::Fixed(transport) => transport.as_str(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "default" => Some(TransportSetting::Default),
+            other => BackendTransport::parse(other).map(TransportSetting::Fixed),
+        }
+    }
+
+    /// A row's setting, read strictly: a value this build does not know is
+    /// a database error, never read as some other transport.
+    pub(crate) fn of_row(row: &db::BackendRow) -> Result<Self, AppError> {
+        Self::parse(&row.transport).ok_or_else(|| AppError::Database {
+            message: format!(
+                "unknown transport `{}` for backend `{}`",
+                row.transport, row.id
+            ),
+        })
+    }
+}
+
+impl std::fmt::Display for TransportSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why an external backend cannot be reached over a transport other than a
+/// direct connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TransportTargetRefusal {
+    /// Its URL is not `https`: the transport's exit is a party of its own,
+    /// and nothing but TLS keeps the prompt and the API key from it.
+    NotHttps,
+    /// Its host is this machine or its local network (a loopback, private,
+    /// link-local or unspecified address, `localhost` or a `.local` name):
+    /// a relay cannot reach it, and asking one to would tell it what is on
+    /// the reader's network.
+    LocalHost,
+    /// It has no URL, or one that does not parse.
+    NoUrl,
+}
+
+impl std::fmt::Display for TransportTargetRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TransportTargetRefusal::NotHttps => "its URL must be https://",
+            TransportTargetRefusal::LocalHost => {
+                "its host is this machine or the local network, which is reached only directly"
+            }
+            TransportTargetRefusal::NoUrl => "it has no valid URL",
+        })
+    }
+}
+
+/// Whether an external backend at `base_url` may be reached over
+/// `transport`: anything may be reached directly; any other transport needs
+/// an `https` URL whose host is neither this machine nor its local network.
+/// Checked when a setting or a URL is written and again whenever a client is
+/// built, since the profile's transport can change under a row.
+pub(crate) fn check_external_target(
+    transport: &BackendTransport,
+    base_url: Option<&str>,
+) -> Result<(), AppError> {
+    if transport.is_direct() {
+        return Ok(());
+    }
+    let refused = |refusal| AppError::TransportTargetRefused {
+        transport: transport.clone(),
+        refusal,
+    };
+    let url = base_url
+        .and_then(|u| url::Url::parse(u.trim()).ok())
+        .ok_or_else(|| refused(TransportTargetRefusal::NoUrl))?;
+    if url.scheme() != "https" {
+        return Err(refused(TransportTargetRefusal::NotHttps));
+    }
+    let Some(host) = url.host() else {
+        return Err(refused(TransportTargetRefusal::NoUrl));
+    };
+    if host_is_local(host) {
+        return Err(refused(TransportTargetRefusal::LocalHost));
+    }
+    Ok(())
+}
+
+/// Whether `host` is this machine or its local network, as
+/// [`check_external_target`] judges a non-direct target: a loopback, private,
+/// shared, link-local, unspecified or broadcast address (an IPv4-mapped one
+/// included), `localhost`, `local` and names under either. The pipe client
+/// holds every redirect hop of an external backend's non-direct client to it.
+pub(crate) fn host_is_local(host: url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(name) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost"
+                || name.ends_with(".localhost")
+                || name == "local"
+                || name.ends_with(".local")
+        }
+        url::Host::Ipv4(ip) => ipv4_is_local(ip),
+        url::Host::Ipv6(ip) => match ip.to_ipv4_mapped() {
+            Some(v4) => ipv4_is_local(v4),
+            None => {
+                let first = ip.segments()[0];
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    // Unique local, fc00::/7.
+                    || (first & 0xfe00) == 0xfc00
+                    // Link-local, fe80::/10.
+                    || (first & 0xffc0) == 0xfe80
+            }
+        },
+    }
+}
+
+/// The profile's transport, as stored ([`BackendTransport::of_setting`]).
+pub(crate) async fn transport_default(
+    conn: &turso::Connection,
+) -> Result<BackendTransport, AppError> {
+    BackendTransport::of_setting(db::get_network_transport(conn).await?.as_deref())
+}
+
+/// How the profile reaches the network: its transport, and the SOCKS pool a
+/// `socks5h` resolution draws its proxies from. Read in one place
+/// ([`network`]), so a client's dialer is drawn from the pool its identity
+/// names.
+#[derive(Clone)]
+pub(crate) struct Network {
+    /// The profile's transport ([`transport_default`]).
+    pub(crate) transport: BackendTransport,
+    /// The SOCKS pool.
+    pub(crate) socks: crate::socks::SocksPool,
+}
+
+impl Network {
+    /// What a connection carried over `transport` is, as one value: the
+    /// transport's name, and for `socks5h` the pool's digest — part of a
+    /// prefix-cache key's trust domain and of a client's identity, so a key
+    /// never travels two ways or through two pools, and a client or a kept
+    /// dialer made for one pool is never used for another.
+    pub(crate) fn identity(&self, transport: &BackendTransport) -> String {
+        match transport {
+            BackendTransport::Socks5h => format!("socks5h:{}", self.socks.digest()),
+            other => other.as_str().to_string(),
+        }
+    }
+}
+
+/// The profile's transport and SOCKS pool, as stored.
+pub(crate) async fn network(conn: &turso::Connection) -> Result<Network, AppError> {
+    Ok(Network {
+        transport: transport_default(conn).await?,
+        socks: socks_pool(conn).await?,
+    })
+}
+
+/// The SOCKS pool, as stored: a value this build does not know is a
+/// database error, never read as something else.
+pub(crate) async fn socks_pool(
+    conn: &turso::Connection,
+) -> Result<crate::socks::SocksPool, AppError> {
+    use crate::socks::{SocksCredentials, SocksEndpoint, SocksPreset, SocksProvider, SocksProxy};
+    let bad = |what: String| AppError::Database {
+        message: format!("the SOCKS pool holds {what}"),
+    };
+    let mut proxies = Vec::new();
+    for row in db::list_socks_proxies(conn).await? {
+        let port = u16::try_from(row.port).map_err(|_| bad(format!("port {}", row.port)))?;
+        proxies.push(SocksProxy {
+            endpoint: SocksEndpoint {
+                host: row.host,
+                port,
+            },
+            credentials: match (row.username, row.password) {
+                (Some(username), Some(password)) => Some(SocksCredentials { username, password }),
+                _ => None,
+            },
+        });
+    }
+    let stored = db::get_socks_preset(conn).await?;
+    let preset = match stored.provider.as_deref() {
+        None => None,
+        Some(name) => Some(SocksPreset {
+            provider: SocksProvider::parse(name)
+                .ok_or_else(|| bad(format!("an unknown provider `{name}`")))?,
+            countries: match stored.countries.as_deref() {
+                Some(json) => serde_json::from_str(json)
+                    .map_err(|e| bad(format!("unreadable countries: {e}")))?,
+                None => Vec::new(),
+            },
+        }),
+    };
+    Ok(crate::socks::SocksPool::new(
+        proxies,
+        preset,
+        stored.refreshed_at,
+    ))
+}
+
+/// **What `row`'s requests are carried over**: its setting, resolved against
+/// the profile's transport (`default`). Every client, a pooled client's
+/// identity, a prefix-cache key's trust domain and the question of whether
+/// Tor is in use read a backend's transport through this, and nothing reads
+/// the row's column any other way.
+pub(crate) fn resolved_transport(
+    row: &db::BackendRow,
+    default: &BackendTransport,
+) -> Result<BackendTransport, AppError> {
+    Ok(TransportSetting::of_row(row)?.resolve(default))
+}
+
+/// Loopback, RFC 1918 private, link-local, shared (RFC 6598, a carrier's or
+/// an overlay network's), unspecified or broadcast.
+fn ipv4_is_local(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (a == 100 && (b & 0xc0) == 64)
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+}
+
 /// One configured backend, as surfaced to the CLI/GUI. The api key itself
 /// is never carried — only whether one is set (replacing it is write-only).
 /// **Serialized by the local control protocol** ([`crate::ipc`]): a field
@@ -123,14 +487,25 @@ pub struct BackendInfo {
     /// `llamacpp` only: may a request auto-start an engine on demand? The
     /// `local` backend always auto-starts (it's Eidola's own engine).
     pub auto_start: bool,
+    /// What its row says its requests are carried over: the profile's
+    /// transport, or one of its own.
+    pub transport: TransportSetting,
+    /// What that resolves to now: what its requests are carried over.
+    pub resolved_transport: BackendTransport,
     pub created_at: i64,
 }
 
 impl BackendInfo {
-    pub(crate) fn from_row(row: &db::BackendRow) -> Result<Self, AppError> {
+    /// The row as surfaced, its transport resolved against the profile's
+    /// (`default`).
+    pub(crate) fn from_row(
+        row: &db::BackendRow,
+        default: &BackendTransport,
+    ) -> Result<Self, AppError> {
         let kind = BackendKind::parse(&row.kind).ok_or_else(|| AppError::Database {
             message: format!("unknown backend kind `{}` for `{}`", row.kind, row.id),
         })?;
+        let setting = TransportSetting::of_row(row)?;
         Ok(BackendInfo {
             id: row.id.clone(),
             kind,
@@ -142,6 +517,8 @@ impl BackendInfo {
             model_overrides: parse_overrides(row.model_overrides.as_deref())?,
             engine_path: row.engine_path.clone(),
             auto_start: row.auto_start,
+            transport: setting.clone(),
+            resolved_transport: setting.resolve(default),
             created_at: row.created_at,
         })
     }
@@ -278,6 +655,12 @@ pub struct BackendUpdate {
     pub trusted_measurements: Option<Option<String>>,
     /// `eidola` only: set/clear the PEM ARK certificate override.
     pub hardware_root_ca: Option<Option<String>>,
+    /// What its requests are carried over: the profile's transport, or one
+    /// of its own (`eidola` and `openai` only; a local engine is always
+    /// direct). For the `eidola` row, a change of what it resolves to retires
+    /// every pooled client and every prefix-cache key of the backend: the
+    /// transport is part of a key's trust domain.
+    pub transport: Option<TransportSetting>,
     /// `eidola` only: set/clear the PEM ASK certificate override.
     pub hardware_intermediate_ca: Option<Option<String>>,
 }
@@ -316,7 +699,7 @@ impl Inner {
     /// filesystem and no subprocess, and the gate is per backend. Loads do not
     /// take it at all — a load that read a stale row is a different axis,
     /// closed by [`crate::local_models::BackendEpoch`].
-    async fn lock_backend_config(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock_backend_config(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut gates = self
                 .backend_config_gates
@@ -329,8 +712,11 @@ impl Inner {
 
     pub(crate) async fn list_backends(&self) -> Result<Vec<BackendInfo>, AppError> {
         let conn = self.db_conn().await?;
+        let default = transport_default(&conn).await?;
         let rows = db::list_backends(&conn).await?;
-        rows.iter().map(BackendInfo::from_row).collect()
+        rows.iter()
+            .map(|row| BackendInfo::from_row(row, &default))
+            .collect()
     }
 
     /// The live, *enabled* backend a turn may route through. Distinguishes
@@ -439,14 +825,19 @@ impl Inner {
             trusted_measurements: None,
             hardware_root_ca: None,
             hardware_intermediate_ca: None,
+            // An external backend is reached directly until the reader sets
+            // otherwise: turning Tor on for the profile never moves it unasked.
+            transport: TransportSetting::DIRECT.as_str().to_string(),
             created_at: now,
             updated_at: now,
             removed_at: None,
         };
         let conn = self.db_conn().await?;
         db::insert_backend(&conn, &row).await?;
+        // A revived row may have been reached over Tor before its removal.
+        self.forget_external_dialers(Some(&row.id));
         self.bus.emit(Change::Backends);
-        BackendInfo::from_row(&row)
+        BackendInfo::from_row(&row, &transport_default(&conn).await?)
     }
 
     /// Enable/disable any backend, singletons included — disabling `eidola`
@@ -465,8 +856,12 @@ impl Inner {
         }
         if !enabled {
             // A disabled backend cannot serve a turn, so nothing may keep
-            // running under its id.
+            // running under its id — and no client kept for one of its
+            // lineages may stay open.
             self.retire_engines_for(id).await;
+            if id == EIDOLA_BACKEND_ID {
+                self.client_pool.retire_all();
+            }
         }
         self.bus.emit(Change::Backends);
         Ok(())
@@ -475,9 +870,11 @@ impl Inner {
     /// Update a backend's configuration. Per-kind field validation: the
     /// `eidola` row accepts exactly its connection + trust bundle
     /// (base_url / trusted_measurements / hardware CAs — each clearable back
-    /// to NULL = the embedded pin); `local` is built in and accepts nothing;
-    /// `openai` / `llamacpp` accept their own fields but never the trust
-    /// bundle. Emits [`Change::Backends`] on success.
+    /// to NULL = the embedded pin) and its transport; `local` is built in and
+    /// accepts nothing; `openai` / `llamacpp` accept their own fields but
+    /// never the trust bundle; `openai` accepts a transport, judged with its
+    /// URL ([`check_external_target`]), and `llamacpp` only `direct`. Emits
+    /// [`Change::Backends`] on success.
     pub(crate) async fn update_backend(
         &self,
         id: &str,
@@ -496,6 +893,7 @@ impl Inner {
         let kind = BackendKind::parse(&row.kind).ok_or_else(|| AppError::Database {
             message: format!("unknown backend kind `{}`", row.kind),
         })?;
+        let default = transport_default(&conn).await?;
 
         let touches_trust = update.trusted_measurements.is_some()
             || update.hardware_root_ca.is_some()
@@ -531,8 +929,46 @@ impl Inner {
                         });
                     }
                 }
+                // Refused before anything is written where this core has no
+                // way to carry it, so a row never says a transport its core
+                // cannot honour.
+                if let Some(setting) = update.transport.as_ref() {
+                    self.check_transport_supported(&setting.resolve(&default))?;
+                }
             }
             BackendKind::OpenAi | BackendKind::LlamaCpp => {
+                // A local engine runs on this machine: it is reached
+                // directly, and its row says so.
+                if kind == BackendKind::LlamaCpp
+                    && update
+                        .transport
+                        .as_ref()
+                        .is_some_and(|t| *t != TransportSetting::DIRECT)
+                {
+                    return Err(AppError::Config {
+                        message: "a llama.cpp backend runs on this machine and is reached only \
+                                  directly"
+                            .into(),
+                    });
+                }
+                // An external backend reached any way but directly needs an
+                // https URL on a public host, judged against the setting and
+                // the URL as they will stand after this write.
+                if kind == BackendKind::OpenAi
+                    && (update.transport.is_some() || update.base_url.is_some())
+                {
+                    let setting = match update.transport.as_ref() {
+                        Some(setting) => setting.clone(),
+                        None => TransportSetting::of_row(&row)?,
+                    };
+                    let resolved = setting.resolve(&default);
+                    self.check_transport_supported(&resolved)?;
+                    let url = match update.base_url.as_ref() {
+                        Some(url) => url.as_deref().map(|u| u.trim()),
+                        None => row.base_url.as_deref(),
+                    };
+                    check_external_target(&resolved, url)?;
+                }
                 // The trust bundle is the eidola row's alone.
                 if touches_trust {
                     return Err(AppError::Config {
@@ -608,6 +1044,7 @@ impl Inner {
                     .hardware_intermediate_ca
                     .as_ref()
                     .map(|o| o.as_deref()),
+                update.transport.as_ref().map(TransportSetting::as_str),
                 now_ms(),
             )
             .await?;
@@ -624,7 +1061,9 @@ impl Inner {
                 });
             }
             let current = db::get_backend(&conn, id).await?;
-            let domain = crate::EidolaResolved::from_row(current.as_ref())?.cache_trust_domain();
+            let network = network(&conn).await?;
+            let domain =
+                crate::EidolaResolved::from_row(current.as_ref(), &network)?.cache_trust_domain();
             Ok((true, db::forget_cache_keys_outside(&conn, &domain).await?))
         }
         .await;
@@ -643,11 +1082,90 @@ impl Inner {
                 message: format!("no backend named `{id}` is configured"),
             });
         }
+        // **No pooled client outlives the configuration it was built under**
+        // (`crate::client_pool`): every client kept for a lineage was built
+        // from the eidola row's connection + trust bundle as it stood, so a
+        // write to that row retires all of them, and the next request of
+        // every lineage opens a fresh client under the row as written.
+        if kind == BackendKind::Eidola {
+            self.client_pool.retire_all();
+        }
+        // An external backend's kept dialer belongs to the transport and URL
+        // it was made for.
+        if kind == BackendKind::OpenAi && (update.transport.is_some() || update.base_url.is_some())
+        {
+            self.forget_external_dialers(Some(id));
+        }
+        if update.transport.is_some() {
+            self.transport_changed().await;
+        }
         if forgotten > 0 {
             db::truncate_log_after_forgetting_keys(&conn).await;
         }
         if repointed {
             self.retire_engines_for(id).await;
+        }
+        self.bus.emit(Change::Backends);
+        Ok(())
+    }
+
+    /// Set the profile's transport: what the Eidola backend (while its row
+    /// says `default`), every external backend set to follow it, and the
+    /// updater are reached over.
+    ///
+    /// **A change is a change of every backend that follows it**, and is
+    /// treated exactly as a write of each of those rows would be: in one
+    /// transaction with the setting, every prefix-cache key outside the
+    /// Eidola backend's trust domain as it resolves now is forgotten; every
+    /// pooled client and every external backend's kept dialer is retired;
+    /// and Tor, if nothing resolves to it any longer, is put to sleep.
+    /// Nothing is refused for an external backend that follows the setting:
+    /// one that cannot be reached over the new transport (an `http` or local
+    /// URL) fails each request with [`AppError::TransportTargetRefused`]
+    /// until it is reached directly again. Refused with
+    /// [`AppError::TransportUnsupported`], before anything is written, where
+    /// this core cannot carry `transport`. Emits [`Change::Backends`] when it
+    /// changed: what backends resolve to moved.
+    pub(crate) async fn set_transport_default(
+        &self,
+        transport: BackendTransport,
+    ) -> Result<(), AppError> {
+        self.check_transport_supported(&transport)?;
+        // The Eidola row's gate: its trust domain is a function of this
+        // setting as much as of the row.
+        let _config = self.lock_backend_config(EIDOLA_BACKEND_ID).await;
+        let conn = self.db_conn().await?;
+        db::begin_write(&conn).await?;
+        let written = async {
+            if transport_default(&conn).await? == transport {
+                return Ok(None);
+            }
+            db::set_network_transport(&conn, transport.as_str(), now_ms()).await?;
+            let eidola = db::get_backend(&conn, EIDOLA_BACKEND_ID).await?;
+            let domain = crate::EidolaResolved::from_row(eidola.as_ref(), &network(&conn).await?)?
+                .cache_trust_domain();
+            Ok(Some(db::forget_cache_keys_outside(&conn, &domain).await?))
+        }
+        .await;
+        let forgotten = match written {
+            Ok(Some(forgotten)) => {
+                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+                forgotten
+            }
+            Ok(None) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(e);
+            }
+        };
+        self.client_pool.retire_all();
+        self.forget_external_dialers(None);
+        self.transport_changed().await;
+        if forgotten > 0 {
+            db::truncate_log_after_forgetting_keys(&conn).await;
         }
         self.bus.emit(Change::Backends);
         Ok(())
@@ -668,6 +1186,8 @@ impl Inner {
             });
         }
         self.retire_engines_for(id).await;
+        self.forget_external_dialers(Some(id));
+        self.transport_changed().await;
         self.bus.emit(Change::Backends);
         // The removal took any proxy exposure with it (`db::remove_backend`),
         // so the stored proxy settings moved and every reader of them is stale.
@@ -750,8 +1270,12 @@ impl Inner {
 
         match kind {
             BackendKind::Eidola => {
-                self.eidola_models(&crate::EidolaResolved::from_row(Some(row))?)
-                    .await
+                let conn = self.db_conn().await?;
+                self.eidola_models(&crate::EidolaResolved::from_row(
+                    Some(row),
+                    &network(&conn).await?,
+                )?)
+                .await
             }
             BackendKind::OpenAi => {
                 if let Some(pinned) = parse_overrides(row.model_overrides.as_deref())? {
@@ -763,7 +1287,10 @@ impl Inner {
                 let base_url = row.base_url.as_deref().ok_or_else(|| AppError::Config {
                     message: format!("backend `{id}` has no base URL"),
                 })?;
-                let client = self.plain_client()?;
+                let client = self
+                    .external_client(row, crate::ExternalPurpose::Catalog)
+                    .await?
+                    .client;
                 let mut req = client.get(format!("{base_url}/v1/models"));
                 if let Some(key) = &row.api_key {
                     req = req.bearer_auth(key);
@@ -901,6 +1428,163 @@ struct OpenAiModelEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A setting resolves to its own transport, or the profile's**, and
+    /// every spelling round-trips through the row and the wire.
+    #[test]
+    fn a_setting_resolves_to_its_own_transport_or_the_profiles() {
+        for default in [
+            BackendTransport::Direct,
+            BackendTransport::Tor,
+            BackendTransport::Socks5h,
+        ] {
+            assert_eq!(TransportSetting::Default.resolve(&default), default);
+            assert_eq!(
+                TransportSetting::DIRECT.resolve(&default),
+                BackendTransport::Direct
+            );
+            assert_eq!(
+                TransportSetting::TOR.resolve(&default),
+                BackendTransport::Tor
+            );
+            assert_eq!(
+                TransportSetting::SOCKS5H.resolve(&default),
+                BackendTransport::Socks5h
+            );
+        }
+        for setting in [
+            TransportSetting::Default,
+            TransportSetting::DIRECT,
+            TransportSetting::TOR,
+            TransportSetting::SOCKS5H,
+        ] {
+            assert_eq!(
+                TransportSetting::parse(setting.as_str()),
+                Some(setting.clone())
+            );
+            let wire = serde_json::to_value(&setting).unwrap();
+            assert_eq!(
+                serde_json::from_value::<TransportSetting>(wire).unwrap(),
+                setting
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(TransportSetting::TOR).unwrap(),
+            serde_json::json!({ "setting": "fixed", "transport": { "kind": "tor" } })
+        );
+        assert_eq!(
+            serde_json::to_value(TransportSetting::SOCKS5H).unwrap(),
+            serde_json::json!({ "setting": "fixed", "transport": { "kind": "socks5h" } })
+        );
+        assert_eq!(TransportSetting::parse("socks"), None);
+        assert_eq!(
+            BackendTransport::of_setting(None).unwrap(),
+            BackendTransport::Direct
+        );
+        assert!(BackendTransport::of_setting(Some("default")).is_err());
+    }
+
+    /// **What a connection is carried over names the SOCKS pool**: a
+    /// `socks5h` identity changes with the pool's digest, and no other
+    /// transport's does.
+    #[test]
+    fn a_socks_identity_names_the_pool() {
+        use crate::socks::{SocksEndpoint, SocksPool, SocksProxy};
+        let network = |hosts: &[&str]| Network {
+            transport: BackendTransport::Direct,
+            socks: SocksPool::new(
+                hosts
+                    .iter()
+                    .map(|h| SocksProxy {
+                        endpoint: SocksEndpoint {
+                            host: (*h).into(),
+                            port: 1080,
+                        },
+                        credentials: None,
+                    })
+                    .collect(),
+                None,
+                None,
+            ),
+        };
+        let (one, two) = (network(&["a"]), network(&["a", "b"]));
+        assert_ne!(
+            one.identity(&BackendTransport::Socks5h),
+            two.identity(&BackendTransport::Socks5h)
+        );
+        for other in [BackendTransport::Direct, BackendTransport::Tor] {
+            assert_eq!(one.identity(&other), two.identity(&other));
+            assert_eq!(one.identity(&other), other.as_str());
+        }
+    }
+
+    /// **Any target may be reached directly; any other way needs https on a
+    /// public host.**
+    #[test]
+    fn a_non_direct_target_must_be_https_on_a_public_host() {
+        let tor = BackendTransport::Tor;
+        let refusal = |url: &str| match check_external_target(&tor, Some(url)) {
+            Ok(()) => None,
+            Err(AppError::TransportTargetRefused { refusal, .. }) => Some(refusal),
+            Err(other) => panic!("{url}: {other:?}"),
+        };
+        for url in [
+            "https://api.example.com/v1",
+            "https://8.8.8.8",
+            "https://[2001:db8::1]:8443",
+            "https://172.32.0.1",
+            "https://100.128.0.1",
+            "https://localhost.example.com",
+        ] {
+            assert_eq!(refusal(url), None, "{url}");
+        }
+        for url in ["http://api.example.com", "ftp://api.example.com"] {
+            assert_eq!(
+                refusal(url),
+                Some(TransportTargetRefusal::NotHttps),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://localhost",
+            "https://LocalHost.",
+            "https://a.localhost",
+            "https://nas.local",
+            "https://127.0.0.2",
+            "https://10.0.0.1",
+            "https://172.31.255.255",
+            "https://192.168.0.1",
+            "https://169.254.169.254",
+            "https://100.64.0.1",
+            "https://100.127.255.255",
+            "https://0.0.0.0",
+            "https://255.255.255.255",
+            "https://[::1]",
+            "https://[::]",
+            "https://[fc00::1]",
+            "https://[fdff::1]",
+            "https://[fe80::1]",
+            "https://[febf::1]",
+            "https://[::ffff:10.0.0.1]",
+        ] {
+            assert_eq!(
+                refusal(url),
+                Some(TransportTargetRefusal::LocalHost),
+                "{url}"
+            );
+        }
+        assert_eq!(refusal("not a url"), Some(TransportTargetRefusal::NoUrl));
+        assert!(matches!(
+            check_external_target(&tor, None),
+            Err(AppError::TransportTargetRefused {
+                refusal: TransportTargetRefusal::NoUrl,
+                ..
+            })
+        ));
+        for url in [Some("http://127.0.0.1:8080"), None] {
+            assert!(check_external_target(&BackendTransport::Direct, url).is_ok());
+        }
+    }
 
     #[test]
     fn parse_bare_model_routes_to_eidola() {

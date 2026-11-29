@@ -14,10 +14,10 @@
 //! streaming is first-class here rather than a contortion:
 //!
 //! ```text
-//! → {"v":1,"id":7,"verb":"chat.stream","params":{…}}
-//! ← {"v":1,"id":7,"kind":"chunk","data":{…}}   (0..n)
-//! ← {"v":1,"id":7,"kind":"end","data":{…}}     (terminal)
-//! ← {"v":1,"id":7,"kind":"err","error":{"type":"InsufficientBalance",…}}  (terminal)
+//! → {"v":3,"id":7,"verb":"chat.stream","params":{…}}
+//! ← {"v":3,"id":7,"kind":"chunk","data":{…}}   (0..n)
+//! ← {"v":3,"id":7,"kind":"end","data":{…}}     (terminal)
+//! ← {"v":3,"id":7,"kind":"err","error":{"type":"InsufficientBalance",…}}  (terminal)
 //! ```
 //!
 //! Exactly one terminal frame per request id. `id` is the caller's, echoed
@@ -59,7 +59,12 @@
 //! reached. Trust-bundle mutation (base URL, hardware roots, trusted
 //! measurements) is deliberately absent — it is the one surface that rewrites
 //! what the client will believe about an enclave, and it stays a same-process
-//! operation until there is a per-client consent layer to gate it.
+//! operation until there is a per-client consent layer to gate it. A
+//! backend's transport (`backend.set_transport`), the profile's
+//! (`transport.set_default`) and the SOCKS pool (`socks.*`) are not part of
+//! that bundle: they change the path a request takes, never what is believed
+//! about the enclave at its end, so they are verbs like
+//! `backend.set_enabled`.
 //!
 //! [`AppCore`]: crate::AppCore
 //! [`AppError::DatabaseInUse`]: crate::error::AppError::DatabaseInUse
@@ -74,7 +79,7 @@ pub use serve::{Shutdown, serve_connection, serve_connection_with_shutdown};
 
 /// The protocol this build speaks. Bumped only for a breaking change to the
 /// frames or to an existing verb's shape; new verbs are additive.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The largest **request** line the app will read, in bytes.
 ///
@@ -262,6 +267,21 @@ pub enum Call {
     BackendList,
     /// `AppCore::set_backend_enabled`.
     BackendSetEnabled { id: String, enabled: bool },
+    /// `AppCore::set_backend_transport` — what a backend's requests are
+    /// carried over: the profile's transport, or one of its own. A privacy
+    /// setting, not part of the trust bundle: it changes the path a request
+    /// takes, never what the client believes about the enclave.
+    BackendSetTransport {
+        id: String,
+        transport: crate::backends::TransportSetting,
+    },
+    /// `AppCore::transport_default` — the profile's transport.
+    TransportDefault,
+    /// `AppCore::set_transport_default` — set the profile's transport, which
+    /// every backend set to follow it, and the updater, are reached over.
+    TransportSetDefault {
+        transport: crate::backends::BackendTransport,
+    },
     /// `AppCore::backend_models`.
     BackendModels { id: String },
     /// `AppCore::local_models_state`, beside `AppCore::running_engines`.
@@ -306,6 +326,30 @@ pub enum Call {
     /// first, then what the model adds, with the finished
     /// [`crate::ChatResult`] as its `end`.
     ChatContinue { action_id: String },
+    /// `AppCore::tor_status` — what the answering process's Tor client is
+    /// doing; the client belongs to the process that holds the profile.
+    TorStatus,
+    /// `AppCore::socks_pool` — the SOCKS pool: every proxy (its username,
+    /// never its password) and the provider whose list fills it.
+    SocksPool,
+    /// `AppCore::add_socks_proxy` — add a proxy, or replace the credentials
+    /// of the one at its address. Like the transports, a path setting, not
+    /// part of the trust bundle.
+    SocksAdd {
+        endpoint: crate::socks::SocksEndpoint,
+        credentials: Option<crate::socks::SocksCredentials>,
+    },
+    /// `AppCore::remove_socks_proxy`.
+    SocksRemove {
+        endpoint: crate::socks::SocksEndpoint,
+    },
+    /// `AppCore::set_socks_preset` — fill the pool from a provider's list,
+    /// fetched by the answering process, or (`None`) stop.
+    SocksSetPreset {
+        preset: Option<crate::socks::SocksPreset>,
+    },
+    /// `AppCore::refresh_socks_preset` — fetch the provider's list again.
+    SocksRefresh,
 }
 
 /// Every verb this build serves, in the order they appear in [`Call`].
@@ -327,6 +371,9 @@ pub const VERBS: &[&str] = &[
     "wallet.recover",
     "backend.list",
     "backend.set_enabled",
+    "backend.set_transport",
+    "transport.default",
+    "transport.set_default",
     "backend.models",
     "model.list",
     "model.download",
@@ -338,6 +385,12 @@ pub const VERBS: &[&str] = &[
     "chat.default_model",
     "chat.stream",
     "chat.continue",
+    "tor.status",
+    "socks.pool",
+    "socks.add",
+    "socks.remove",
+    "socks.set_preset",
+    "socks.refresh",
 ];
 
 /// Parameters of `spaces.list`.
@@ -390,6 +443,47 @@ pub struct BackendSetEnabledParams {
     pub enabled: bool,
 }
 
+/// Parameters of `backend.set_transport`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackendSetTransportParams {
+    pub id: String,
+    pub transport: crate::backends::TransportSetting,
+}
+
+/// Parameters of `transport.set_default`, and the result of
+/// `transport.default`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransportDefaultParams {
+    pub transport: crate::backends::BackendTransport,
+}
+
+/// The result of `tor.status`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TorStatusResult {
+    pub state: crate::tor::TorState,
+}
+
+/// Parameters of `socks.add`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SocksAddParams {
+    pub endpoint: crate::socks::SocksEndpoint,
+    #[serde(default)]
+    pub credentials: Option<crate::socks::SocksCredentials>,
+}
+
+/// Parameters of `socks.remove`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SocksRemoveParams {
+    pub endpoint: crate::socks::SocksEndpoint,
+}
+
+/// Parameters of `socks.set_preset`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SocksSetPresetParams {
+    #[serde(default)]
+    pub preset: Option<crate::socks::SocksPreset>,
+}
+
 /// Parameters of the verbs that name one backend (`backend.models`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackendIdParams {
@@ -438,6 +532,9 @@ impl Call {
             Call::WalletRecover => "wallet.recover",
             Call::BackendList => "backend.list",
             Call::BackendSetEnabled { .. } => "backend.set_enabled",
+            Call::BackendSetTransport { .. } => "backend.set_transport",
+            Call::TransportDefault => "transport.default",
+            Call::TransportSetDefault { .. } => "transport.set_default",
             Call::BackendModels { .. } => "backend.models",
             Call::ModelList => "model.list",
             Call::ModelDownload { .. } => "model.download",
@@ -449,6 +546,12 @@ impl Call {
             Call::ChatDefaultModel => "chat.default_model",
             Call::ChatStream { .. } => "chat.stream",
             Call::ChatContinue { .. } => "chat.continue",
+            Call::TorStatus => "tor.status",
+            Call::SocksPool => "socks.pool",
+            Call::SocksAdd { .. } => "socks.add",
+            Call::SocksRemove { .. } => "socks.remove",
+            Call::SocksSetPreset { .. } => "socks.set_preset",
+            Call::SocksRefresh => "socks.refresh",
         }
     }
 
@@ -466,6 +569,10 @@ impl Call {
             | Call::BackendList
             | Call::ModelList
             | Call::UpdateCheck
+            | Call::TorStatus
+            | Call::SocksPool
+            | Call::SocksRefresh
+            | Call::TransportDefault
             | Call::ChatDefaultModel => serde_json::json!({}),
             Call::SpacesList { include_archived } => {
                 serde_json::json!({ "include_archived": include_archived })
@@ -478,6 +585,18 @@ impl Call {
             Call::BackendSetEnabled { id, enabled } => {
                 serde_json::json!({ "id": id, "enabled": enabled })
             }
+            Call::BackendSetTransport { id, transport } => {
+                serde_json::json!({ "id": id, "transport": transport })
+            }
+            Call::TransportSetDefault { transport } => {
+                serde_json::json!({ "transport": transport })
+            }
+            Call::SocksAdd {
+                endpoint,
+                credentials,
+            } => serde_json::json!({ "endpoint": endpoint, "credentials": credentials }),
+            Call::SocksRemove { endpoint } => serde_json::json!({ "endpoint": endpoint }),
+            Call::SocksSetPreset { preset } => serde_json::json!({ "preset": preset }),
             Call::BackendModels { id }
             | Call::ModelDelete { id }
             | Call::ModelLoad { id }
@@ -623,9 +742,55 @@ impl Call {
                     enabled: p.enabled,
                 })
             }
+            "backend.set_transport" => {
+                let p: BackendSetTransportParams = of(verb, params)?;
+                Ok(Call::BackendSetTransport {
+                    id: p.id,
+                    transport: p.transport,
+                })
+            }
+            "transport.default" => {
+                none(verb, params)?;
+                Ok(Call::TransportDefault)
+            }
+            "transport.set_default" => {
+                let p: TransportDefaultParams = of(verb, params)?;
+                Ok(Call::TransportSetDefault {
+                    transport: p.transport,
+                })
+            }
             "backend.models" => {
                 let p: BackendIdParams = of(verb, params)?;
                 Ok(Call::BackendModels { id: p.id })
+            }
+            "tor.status" => {
+                none(verb, params)?;
+                Ok(Call::TorStatus)
+            }
+            "socks.pool" => {
+                none(verb, params)?;
+                Ok(Call::SocksPool)
+            }
+            "socks.add" => {
+                let p: SocksAddParams = of(verb, params)?;
+                Ok(Call::SocksAdd {
+                    endpoint: p.endpoint,
+                    credentials: p.credentials,
+                })
+            }
+            "socks.remove" => {
+                let p: SocksRemoveParams = of(verb, params)?;
+                Ok(Call::SocksRemove {
+                    endpoint: p.endpoint,
+                })
+            }
+            "socks.set_preset" => {
+                let p: SocksSetPresetParams = of(verb, params)?;
+                Ok(Call::SocksSetPreset { preset: p.preset })
+            }
+            "socks.refresh" => {
+                none(verb, params)?;
+                Ok(Call::SocksRefresh)
             }
             "model.list" => {
                 none(verb, params)?;
@@ -1089,6 +1254,15 @@ impl WireError {
             AppError::ProxyRefused { .. } => ("ProxyRefused", json!({})),
             AppError::Network { message } => ("Network", json!({ "message": message })),
             AppError::Attestation { message } => ("Attestation", json!({ "message": message })),
+            AppError::Tor { failure } => ("Tor", json!({ "failure": failure })),
+            AppError::Socks { failure } => ("Socks", json!({ "failure": failure })),
+            AppError::TransportUnsupported { transport } => {
+                ("TransportUnsupported", json!({ "transport": transport }))
+            }
+            AppError::TransportTargetRefused { transport, refusal } => (
+                "TransportTargetRefused",
+                json!({ "transport": transport, "refusal": refusal }),
+            ),
             AppError::Server { status, message } => {
                 ("Server", json!({ "status": status, "message": message }))
             }
@@ -1211,6 +1385,19 @@ impl WireError {
             "WrongPostKind" => AppError::WrongPostKind { message: msg() },
             "Network" => AppError::Network { message: msg() },
             "Attestation" => AppError::Attestation { message: msg() },
+            "Tor" => AppError::Tor {
+                failure: serde_json::from_value(f.get("failure")?.clone()).ok()?,
+            },
+            "Socks" => AppError::Socks {
+                failure: serde_json::from_value(f.get("failure")?.clone()).ok()?,
+            },
+            "TransportUnsupported" => AppError::TransportUnsupported {
+                transport: serde_json::from_value(f.get("transport")?.clone()).ok()?,
+            },
+            "TransportTargetRefused" => AppError::TransportTargetRefused {
+                transport: serde_json::from_value(f.get("transport")?.clone()).ok()?,
+                refusal: serde_json::from_value(f.get("refusal")?.clone()).ok()?,
+            },
             "Server" => AppError::Server {
                 status: u16::try_from(i("status")?).ok()?,
                 message: msg(),
@@ -1720,7 +1907,7 @@ mod tests {
         );
         let line = String::from_utf8(encode_line(&req)).unwrap();
         let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
-        assert_eq!(value["v"], 1);
+        assert_eq!(value["v"], 3);
         assert_eq!(value["id"], 7);
         assert_eq!(value["verb"], "chat.stream");
         assert_eq!(value["params"]["prompt"], "hi");
@@ -1810,6 +1997,14 @@ mod tests {
                 id: "eidola".into(),
                 enabled: false,
             },
+            Call::BackendSetTransport {
+                id: "eidola".into(),
+                transport: crate::backends::TransportSetting::TOR,
+            },
+            Call::TransportDefault,
+            Call::TransportSetDefault {
+                transport: crate::backends::BackendTransport::Tor,
+            },
             Call::BackendModels {
                 id: "eidola".into(),
             },
@@ -1840,7 +2035,35 @@ mod tests {
             Call::ChatContinue {
                 action_id: "a".into(),
             },
+            Call::TorStatus,
+            Call::SocksPool,
+            Call::SocksAdd {
+                endpoint: crate::socks::SocksEndpoint {
+                    host: "socks5.nl1.wg.ivpn.net".into(),
+                    port: 1080,
+                },
+                credentials: Some(crate::socks::SocksCredentials {
+                    username: "u".into(),
+                    password: "p".into(),
+                }),
+            },
+            Call::SocksRemove {
+                endpoint: crate::socks::SocksEndpoint {
+                    host: "::1".into(),
+                    port: 9050,
+                },
+            },
+            Call::SocksSetPreset {
+                preset: Some(crate::socks::SocksPreset {
+                    provider: crate::socks::SocksProvider::Mullvad,
+                    countries: vec!["se".into()],
+                }),
+            },
+            Call::SocksRefresh,
         ];
+        let cleared = Call::SocksSetPreset { preset: None };
+        let req = Request::new(1, &cleared);
+        assert_eq!(Call::parse(&req.verb, &req.params).unwrap(), cleared);
         for call in &calls {
             let req = Request::new(1, call);
             let back = Call::parse(&req.verb, &req.params).expect("parse");

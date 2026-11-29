@@ -109,6 +109,8 @@ fn redirect(status: &'static str, location: String) -> Answer {
 }
 
 fn pipe_client(redirects: Redirects) -> Client {
+    // What `AppCore::new` installs, so a test run alone has a provider too.
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
     let host = HostNetwork {
         dialer: Arc::new(TcpDialer),
         extra_tls_roots: Vec::new(),
@@ -205,6 +207,30 @@ async fn a_deferred_body_is_produced_after_the_connection_opens() {
         .expect("refused");
     assert!(!err.is_builder());
     assert!(!*asked.lock().unwrap());
+
+    // A body that fails to be produced, however long it takes to, leaves
+    // nothing of its request on the connection it was asked for on, not even
+    // the head.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let read = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        let _ = socket.read_to_end(&mut received).await;
+        received
+    });
+    let err = pipe_client(Redirects::Refuse)
+        .post(format!("http://127.0.0.1:{port}/x"))
+        .body(deferred_body(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Err(std::io::Error::other("the body failed"))
+        }))
+        .send()
+        .await
+        .err()
+        .expect("refused");
+    assert!(err.to_string().contains("the body failed"), "{err}");
+    assert!(read.await.unwrap().is_empty());
 }
 
 /// `303` (and a `POST` answered `301`/`302`) is followed with a `GET` and
@@ -421,4 +447,211 @@ async fn url_credentials_do_not_follow_a_cross_origin_redirect() {
         elsewhere_seen.lock().unwrap()[0].header("authorization"),
         None
     );
+}
+
+/// **The Eidola backend is reached through a dialer, natively too**: the
+/// attested client of a core with no host is the pipe client over the direct
+/// dialer, never reqwest's connector, so the one route's dialer is the only
+/// thing that opens a socket to the gateway; and which dialer it is is part
+/// of what the client is built from. **A Tor route has only its Tor dialer**:
+/// it is the route a Tor dialer builds, its timeouts are Tor's, and a core on
+/// a host's network refuses it rather than reach the host's socket.
+#[tokio::test]
+async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
+    use crate::backends::BackendTransport;
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let pins = [crate::trust_root::server_pin()];
+    let host = || HostNetwork {
+        dialer: Arc::new(TcpDialer),
+        extra_tls_roots: Vec::new(),
+    };
+    let pins = &pins;
+    let build = |transport: Transport, via: Via| async move {
+        attesting_client(
+            &transport,
+            via,
+            pins,
+            "https://127.0.0.1:1",
+            None,
+            None,
+            None,
+        )
+        .await
+    };
+    for (transport, route) in [
+        (Transport::default(), Route::Direct),
+        (Transport::new(Some(host())), Route::Host),
+    ] {
+        let (client, built) = build(transport, Via::Native)
+            .await
+            .expect("an attested client");
+        assert_eq!(built, route);
+        assert!(
+            matches!(client.kind, ClientKind::Pipe(ref pipe) if pipe.idle.is_some()),
+            "a dialed client that keeps its own connections"
+        );
+    }
+    let (client, built) = build(Transport::default(), Via::Tor(Arc::new(TcpDialer)))
+        .await
+        .expect("a Tor client");
+    assert_eq!(built, Route::Tor);
+    match client.kind {
+        ClientKind::Pipe(pipe) => {
+            assert_eq!(pipe.route, Route::Tor);
+            assert_eq!(pipe.connect_timeout, Some(crate::tor::TOR_CONNECT_TIMEOUT));
+            assert_eq!(
+                pipe.attestation_deadline,
+                crate::tor::TOR_ATTESTATION_DEADLINE
+            );
+            assert!(pipe.timeout_extension > Duration::ZERO);
+        }
+        #[allow(unreachable_patterns)]
+        _ => panic!("a dialed client"),
+    }
+    assert!(
+        matches!(
+            build(Transport::new(Some(host())), Via::Tor(Arc::new(TcpDialer))).await,
+            Err(AppError::TransportUnsupported { .. })
+        ),
+        "a host's core never carries Tor"
+    );
+    let (client, built) = build(Transport::default(), Via::Socks(Arc::new(TcpDialer)))
+        .await
+        .expect("a SOCKS client");
+    assert_eq!(built, Route::Socks);
+    assert_eq!(built.record_name(), "socks5h");
+    match client.kind {
+        ClientKind::Pipe(pipe) => {
+            assert_eq!(pipe.route, Route::Socks);
+            assert_eq!(
+                pipe.connect_timeout,
+                Some(crate::socks::SOCKS_CONNECT_TIMEOUT)
+            );
+            assert_eq!(
+                pipe.attestation_deadline,
+                crate::socks::SOCKS_ATTESTATION_DEADLINE
+            );
+            assert!(pipe.timeout_extension > Duration::ZERO);
+            assert!(pipe.timeout_extension < Route::Tor.timeout_extension());
+        }
+        #[allow(unreachable_patterns)]
+        _ => panic!("a dialed client"),
+    }
+    assert!(
+        matches!(
+            build(
+                Transport::new(Some(host())),
+                Via::Socks(Arc::new(TcpDialer))
+            )
+            .await,
+            Err(AppError::TransportUnsupported {
+                transport: BackendTransport::Socks5h
+            })
+        ),
+        "a host's core never carries the SOCKS pool"
+    );
+    let identities = [
+        Transport::default().eidola_dialer_identity(&BackendTransport::Direct),
+        Transport::new(Some(host())).eidola_dialer_identity(&BackendTransport::Direct),
+        Transport::default().eidola_dialer_identity(&BackendTransport::Tor),
+        Transport::default().eidola_dialer_identity(&BackendTransport::Socks5h),
+    ];
+    for (i, a) in identities.iter().enumerate() {
+        for b in &identities[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
+/// A dialer that records the port of every dial it makes over TCP.
+struct Recording(Arc<Mutex<Vec<u16>>>);
+
+impl Dialer for Recording {
+    fn dial<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, std::io::Result<PipeStream>> {
+        self.0.lock().unwrap().push(port);
+        TcpDialer.dial(host, port)
+    }
+}
+
+/// **A relayed route sends nothing that is not `https`**: the updater's
+/// client over Tor or the SOCKS pool, which follows redirects, refuses a plain URL before
+/// dialing anything, and a hop from an `https` URL to a plain one before
+/// dialing it — the exit or the proxy would read that request and could
+/// rewrite its answer.
+#[tokio::test]
+async fn a_relayed_client_sends_nothing_but_https() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let upstream = MockServer::start().await;
+    let plain = format!("{}/plain", upstream.uri());
+    Mock::given(matchers::path("/release"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", plain.as_str()))
+        .mount(&upstream)
+        .await;
+    Mock::given(matchers::path("/plain"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("plain"))
+        .mount(&upstream)
+        .await;
+    let roots = tempfile::tempdir().unwrap();
+    tinfoil_shim_mock::ensure_persistent_material(roots.path()).unwrap();
+    let front = tinfoil_shim_mock::start(tinfoil_shim_mock::ShimConfig {
+        upstream_url: upstream.uri(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        measurement: vec![0x11; 48],
+        host_data: [0x22; 32],
+        cert_dir: roots.path().to_path_buf(),
+        gpus: 0,
+        extra_tls_names: Vec::new(),
+        misbind: None,
+    })
+    .await
+    .unwrap();
+    let transport = Transport::default();
+    transport.test_trust_tls_root(front.tls_ca_der.clone());
+    type Relay = fn(Arc<dyn Dialer>) -> Via;
+    let relays: [(Relay, crate::backends::BackendTransport); 2] = [
+        (Via::Tor, crate::backends::BackendTransport::Tor),
+        (Via::Socks, crate::backends::BackendTransport::Socks5h),
+    ];
+    for (via, expected) in relays {
+        let dials = Arc::new(Mutex::new(Vec::new()));
+        let client = update_client(&transport, via(Arc::new(Recording(dials.clone())))).unwrap();
+        let refused = Some((
+            expected.clone(),
+            crate::backends::TransportTargetRefusal::NotHttps,
+        ));
+
+        let err = client
+            .get(plain.clone())
+            .send()
+            .await
+            .err()
+            .expect("a plain URL over a relay is refused");
+        assert_eq!(err.target_refusal(), refused, "{expected:?}");
+        assert!(err.never_left());
+        assert!(dials.lock().unwrap().is_empty(), "nothing dialed for it");
+
+        let before = upstream.received_requests().await.unwrap().len();
+        let err = client
+            .get(format!(
+                "https://127.0.0.1:{}/release",
+                front.local_addr.port()
+            ))
+            .send()
+            .await
+            .err()
+            .expect("a redirect to a plain URL over a relay is refused");
+        assert_eq!(err.target_refusal(), refused, "{expected:?}");
+        assert!(!err.never_left(), "its first hop was sent");
+        assert_eq!(
+            *dials.lock().unwrap(),
+            vec![front.local_addr.port()],
+            "only the https hop was dialed"
+        );
+        let asked: Vec<String> = upstream.received_requests().await.unwrap()[before..]
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(asked, vec!["/release"], "the plain URL was never asked for");
+    }
 }

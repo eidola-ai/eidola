@@ -76,29 +76,34 @@ impl PromptCachePolicy {
 }
 
 /// The digest naming the trust domain a key is minted under: the eidola
-/// backend's resolved base URL and its whole trust bundle (accepted
-/// measurements, hardware root and intermediate CA overrides).
+/// backend's resolved base URL, its whole trust bundle (accepted
+/// measurements, hardware root and intermediate CA overrides), and the
+/// transport its requests are carried over.
 ///
 /// A key is a linking identifier, so it must never be seen by two servers
 /// that answer to different trust: pointing the client at a dev stack and back
 /// (`just client-local` / `client-reset`), or at any other endpoint, would
 /// otherwise carry one secret into both and link the lineage across them.
-/// Domain-separated and length-prefixed, so no two bundles share a digest by
-/// concatenation.
+/// **Nor may one key travel two ways**: a key sent over Tor and then directly
+/// would link the lineage's Tor requests to the address its direct ones came
+/// from, so switching the transport mints new keys too. Domain-separated and
+/// length-prefixed, so no two bundles share a digest by concatenation.
 pub(crate) fn trust_domain(
     base_url: &str,
     measurements_json: &str,
     hardware_root_ca: Option<&str>,
     hardware_intermediate_ca: Option<&str>,
+    transport: &str,
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"eidola/prefix-cache/trust-domain/v1");
+    h.update(b"eidola/prefix-cache/trust-domain/v2");
     for part in [
         Some(base_url),
         Some(measurements_json),
         hardware_root_ca,
         hardware_intermediate_ca,
+        Some(transport),
     ] {
         match part {
             Some(s) => {
@@ -560,21 +565,22 @@ mod tests {
 
     #[test]
     fn a_trust_domain_names_the_whole_bundle() {
-        let base = trust_domain("https://a", "[]", None, None);
-        assert_eq!(base, trust_domain("https://a", "[]", None, None));
+        let base = trust_domain("https://a", "[]", None, None, "direct");
+        assert_eq!(base, trust_domain("https://a", "[]", None, None, "direct"));
         for other in [
-            trust_domain("https://b", "[]", None, None),
-            trust_domain("https://a", "[1]", None, None),
-            trust_domain("https://a", "[]", Some(""), None),
-            trust_domain("https://a", "[]", None, Some("ask")),
-            trust_domain("https://a", "[]", Some("ask"), None),
+            trust_domain("https://b", "[]", None, None, "direct"),
+            trust_domain("https://a", "[1]", None, None, "direct"),
+            trust_domain("https://a", "[]", Some(""), None, "direct"),
+            trust_domain("https://a", "[]", None, Some("ask"), "direct"),
+            trust_domain("https://a", "[]", Some("ask"), None, "direct"),
+            trust_domain("https://a", "[]", None, None, "tor"),
         ] {
             assert_ne!(base, other);
         }
         // Length-prefixed: moving a boundary changes the digest.
         assert_ne!(
-            trust_domain("https://ab", "c", None, None),
-            trust_domain("https://a", "bc", None, None)
+            trust_domain("https://ab", "c", None, None, "direct"),
+            trust_domain("https://a", "bc", None, None, "direct")
         );
     }
 

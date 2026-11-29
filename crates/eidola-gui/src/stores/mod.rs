@@ -25,6 +25,7 @@ pub mod backends;
 pub mod config;
 pub mod local_models;
 pub mod models;
+pub mod network;
 pub mod participants;
 pub mod proxy;
 pub mod record;
@@ -47,6 +48,7 @@ pub use backends::BackendsStore;
 pub use config::ConfigStore;
 pub use local_models::LocalModelsStore;
 pub use models::{BackendCatalog, ModelsStore};
+pub use network::NetworkStore;
 pub use participants::ParticipantsStore;
 pub use proxy::ProxyStore;
 pub use record::RecordStore;
@@ -97,6 +99,10 @@ pub struct Stores {
     /// question asked twice (see `stores/proxy.rs`). Refreshed on
     /// `Change::Proxy`.
     pub proxy: Entity<ProxyStore>,
+    /// How this profile's requests reach the network: the default transport,
+    /// Tor's status and the SOCKS pool (see `stores/network.rs`). Refreshed on
+    /// `Change::Backends`, and Tor's status on `Change::Tor` too.
+    pub network: Entity<NetworkStore>,
     /// Bus-relay only — owns no rows. Record listings live in window-scoped
     /// reader entities (`RecordView`), which observe this store to learn
     /// that the local trail grew (see `stores/record.rs`).
@@ -229,6 +235,13 @@ impl Stores {
         let agents = cx.new(|_| AgentsStore::stub(fixture.agents));
         let space_settings = cx.new(|_| SpaceSettingsStore::stub(fixture.space_settings));
         let proxy = cx.new(|_| ProxyStore::stub(fixture.proxy_settings, fixture.proxy_keys));
+        let network = cx.new(|_| {
+            NetworkStore::stub(
+                fixture.transport_default,
+                fixture.socks_pool,
+                fixture.tor_state,
+            )
+        });
         let record = cx.new(|_| RecordStore::new());
         Self {
             app_core: None,
@@ -246,6 +259,7 @@ impl Stores {
             agents,
             space_settings,
             proxy,
+            network,
             record,
         }
     }
@@ -272,6 +286,7 @@ impl Stores {
         let agents = cx.new(|_| AgentsStore::new(app_core.clone()));
         let space_settings = cx.new(|_| SpaceSettingsStore::new(app_core.clone()));
         let proxy = cx.new(|_| ProxyStore::new(app_core.clone()));
+        let network = cx.new(|_| NetworkStore::new(app_core.clone()));
         let record = cx.new(|_| RecordStore::new());
         Self {
             app_core,
@@ -289,6 +304,7 @@ impl Stores {
             agents,
             space_settings,
             proxy,
+            network,
             record,
         }
     }
@@ -368,6 +384,13 @@ pub struct StoresStub {
     pub proxy_settings: Option<eidola_app_core::proxy::ProxySettings>,
     /// Fixture proxy keys. An empty list leaves the listing `NotLoaded`.
     pub proxy_keys: Vec<eidola_app_core::proxy::ProxyKeyInfo>,
+    /// The profile's default transport (the Network pane's scene). `None`
+    /// leaves the cell `NotLoaded`.
+    pub transport_default: Option<eidola_app_core::BackendTransport>,
+    /// The SOCKS pool. `None` leaves the cell `NotLoaded`.
+    pub socks_pool: Option<eidola_app_core::SocksPoolInfo>,
+    /// Tor's status. `None` leaves the cell `NotLoaded`.
+    pub tor_state: Option<eidola_app_core::TorState>,
     /// The Eidola model catalog the scene reads identities and pins from
     /// (empty, like the shipped one, by default).
     pub model_catalog: &'static [eidola_app_core::model_catalog::CatalogRow],
@@ -619,6 +642,10 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
             stores.backends.update(cx, |s, cx| s.refresh(cx));
             stores.models.update(cx, |s, cx| s.refresh(cx));
             stores.local_models.update(cx, |s, cx| s.refresh(cx));
+            // The default transport and the SOCKS pool emit this, and so does
+            // any row's transport — which moves whether Tor is in use, and so
+            // what its status reads.
+            stores.network.update(cx, |s, cx| s.refresh(cx));
         }
         // Participants v1 domains. A template change can also move the resolved
         // default model (the default template's agent), so refresh the config
@@ -664,6 +691,10 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
         Change::Proxy => {
             stores.proxy.update(cx, |s, cx| s.refresh(cx));
         }
+        // The Tor client's status moved in a way a surface would show.
+        Change::Tor => {
+            stores.network.update(cx, |s, cx| s.refresh_tor(cx));
+        }
     }
 }
 
@@ -694,6 +725,7 @@ fn refresh_everything(stores: &Stores, cx: &mut App) {
     stores.agents.update(cx, |s, cx| s.refresh(cx));
     stores.space_settings.update(cx, |s, cx| s.refresh_all(cx));
     stores.proxy.update(cx, |s, cx| s.refresh(cx));
+    stores.network.update(cx, |s, cx| s.refresh(cx));
     // A dropped change may have been a Record write — let open Record
     // windows mark themselves stale.
     stores.record.update(cx, |s, cx| s.notify_changed(cx));

@@ -1164,6 +1164,7 @@ fn settings_nav_gates_account_wallet_on_eidola(cx: &mut TestAppContext) {
             vec![
                 SettingsPane::General,
                 SettingsPane::Backends,
+                SettingsPane::Network,
                 SettingsPane::Templates,
                 SettingsPane::Agents,
                 SettingsPane::Proxy,
@@ -1188,6 +1189,9 @@ fn settings_nav_gates_account_wallet_on_eidola(cx: &mut TestAppContext) {
             vec![
                 SettingsPane::General,
                 SettingsPane::Backends,
+                // **Nor is the network**: on-device models never use it, but
+                // an external server's transport is chosen against it.
+                SettingsPane::Network,
                 SettingsPane::Templates,
                 SettingsPane::Agents,
                 // **The proxy is not gated on the account.** It can serve
@@ -1595,6 +1599,8 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
                 model_overrides: None,
                 engine_path: None,
                 auto_start: true,
+                transport: eidola_app_core::TransportSetting::DIRECT,
+                resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 0,
             },
             eidola_app_core::BackendInfo {
@@ -1608,6 +1614,8 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
                 model_overrides: None,
                 engine_path: None,
                 auto_start: true,
+                transport: eidola_app_core::TransportSetting::DIRECT,
+                resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 1,
             },
         ];
@@ -1798,6 +1806,8 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         }];
     });
@@ -1856,6 +1866,8 @@ fn settings_backends_pane_auto_start_toggle(cx: &mut TestAppContext) {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         }];
     });
@@ -2822,6 +2834,8 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
         BackendInfo {
@@ -2835,6 +2849,8 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         },
     ]
@@ -7841,6 +7857,8 @@ fn onboarding_skip_account_disables_eidola_and_hands_off_to_a_space(cx: &mut Tes
             model_overrides: None,
             engine_path: None,
             auto_start: true,
+            transport: eidola_app_core::TransportSetting::DIRECT,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
         }];
     });
@@ -17745,6 +17763,79 @@ async fn a_refused_issuer_key_says_so_in_the_readers_language(cx: &mut gpui::Tes
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
 
+/// **A request its transport could not carry says why, in the reader's
+/// language — and that it was sent no other way.**
+///
+/// app-core hands over `AppError::Tor`, `AppError::Socks` and
+/// `AppError::TransportTargetRefused` as data (`TorFailure`, `SocksFailure`,
+/// `TransportTargetRefusal`); their `Display` is an English log line. The
+/// conversation's notice words each through `network_copy` at render, so a
+/// locale change repaints it without the failure being emitted again, and the
+/// no-fallback promise is part of every sentence.
+#[gpui::test]
+async fn a_request_its_transport_could_not_carry_says_why_in_the_readers_language(
+    cx: &mut gpui::TestAppContext,
+) {
+    use eidola_app_core::{BackendTransport, SocksFailure, TorFailure, TransportTargetRefusal};
+    for (error, english, french) in [
+        (
+            AppError::Tor {
+                failure: TorFailure::Bootstrapping { percent: 40 },
+            },
+            "Tor couldn't carry this request: Tor was still starting (40%) — try again in a moment. It wasn't sent, over Tor or any other way.",
+            "Tor n'a pas pu acheminer cette requête : Tor démarrait encore (40 %)",
+        ),
+        (
+            AppError::Socks {
+                failure: SocksFailure::Unreachable {
+                    proxy: "10.8.0.1:1080".into(),
+                    message: "connection refused".into(),
+                },
+            },
+            "The SOCKS proxy couldn't carry this request: 10.8.0.1:1080 couldn't be reached; if it is your VPN's, check that the VPN is connected. It wasn't sent, through another proxy or any other way.",
+            "Le proxy SOCKS n'a pas pu acheminer cette requête : 10.8.0.1:1080 est injoignable",
+        ),
+        (
+            AppError::TransportTargetRefused {
+                transport: BackendTransport::Tor,
+                refusal: TransportTargetRefusal::NotHttps,
+            },
+            "Requests can go over Tor only to a server whose address starts with https://.",
+            "Les requêtes ne peuvent passer par Tor que vers un serveur",
+        ),
+    ] {
+        cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+        let stores = stub_stores_with_agents(cx, "s");
+        let (window, view) = open_space(cx, &stores, Some("s".into()));
+        let space = view.read_with(cx, |v, _| v.space().clone());
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.set_post_tree_for_test(vec![fixture_user_post("a1", "the only post")], cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let display = error.to_string();
+        let label = format!("{error:?}");
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_failure_for_test("agent-b", "a1", error, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let shown = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"));
+        assert!(shown.starts_with(english), "{label}: {shown}");
+        assert_ne!(shown, display, "the raw Display is not what a reader sees");
+        cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+        cx.run_until_parked();
+        let shown = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"));
+        assert!(shown.starts_with(french), "{label}: {shown}");
+    }
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+}
+
 /// **A selection that has gone stale fails honestly, by name, and nothing
 /// answers in its place.**
 ///
@@ -25774,4 +25865,279 @@ fn the_window_chrome_follows_the_palette_not_the_system(cx: &mut TestAppContext)
         None,
         "system follows the OS again"
     );
+}
+
+/// **Every verb on Settings ▸ Network that takes itself off the screen hands
+/// the keyboard back to the pane** — a proxy's Remove (its whole row goes),
+/// Start now (replaced by the status it starts), and a refusal's × (its band
+/// goes) — and only from where the keyboard was: a reader standing elsewhere
+/// keeps their place. The pane is a named region, so the handback lands on a
+/// node the reader is told about.
+#[gpui::test]
+fn network_verbs_that_unmount_themselves_hand_the_keyboard_back(cx: &mut TestAppContext) {
+    use eidola_app_core::{
+        BackendTransport, SocksEndpoint, SocksPoolInfo, SocksProxyInfo, TorState,
+    };
+    use eidola_gui::network_settings::{
+        FOLLOWS_RETRY_SLOT, NetworkSettingsView, TOR_RETRY_SLOT, TOR_START_SLOT,
+    };
+    use eidola_gui::stores::network::{InputRefusal, NetworkOp};
+
+    let endpoint = |host: &str| SocksEndpoint {
+        host: host.into(),
+        port: 1080,
+    };
+    let row = |host: &str| SocksProxyInfo {
+        endpoint: endpoint(host),
+        username: None,
+        provider: None,
+    };
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.backends = backends_fixture(true);
+        s.transport_default = Some(BackendTransport::Tor);
+        s.socks_pool = Some(SocksPoolInfo {
+            proxies: vec![row("10.8.0.1"), row("10.8.0.2")],
+            preset: None,
+            refreshed_at: None,
+        });
+        s.tor_state = Some(TorState::NotStarted);
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.network_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Network, cx))
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let root = cx.update(|cx| gpui::Focusable::focus_handle(pane.read(cx), cx));
+    let slot = |cx: &mut TestAppContext, key: &str| {
+        pane.read_with(cx, |p, _| p.slot_focus_for_test(key))
+            .unwrap_or_else(|| panic!("{key} painted"))
+    };
+    let pane_focused = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| root.is_focused(window))
+            .unwrap()
+    };
+
+    // Remove: the row goes with its only verb.
+    let first = slot(
+        cx,
+        &NetworkSettingsView::proxy_slot_for_test("10.8.0.1:1080"),
+    );
+    cx.update_window(window, |_, window, cx| window.focus(&first, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.remove_proxy(endpoint("10.8.0.1"), window, cx))
+    })
+    .unwrap();
+    assert!(
+        pane_focused(cx),
+        "Remove took its row away and owed the keyboard back"
+    );
+
+    // Standing on another row, the same press takes nothing.
+    draw_window(cx, window);
+    let second = slot(
+        cx,
+        &NetworkSettingsView::proxy_slot_for_test("10.8.0.2:1080"),
+    );
+    cx.update_window(window, |_, window, cx| window.focus(&second, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.remove_proxy(endpoint("10.8.0.9"), window, cx))
+    })
+    .unwrap();
+    assert!(
+        cx.update_window(window, |_, window, _| second.is_focused(window))
+            .unwrap(),
+        "a reader standing on another row keeps their place"
+    );
+
+    // Start now: replaced by the status it starts.
+    let start = slot(cx, TOR_START_SLOT);
+    cx.update_window(window, |_, window, cx| window.focus(&start, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.warm_tor(window, cx))
+    })
+    .unwrap();
+    assert!(pane_focused(cx), "Start now owed the keyboard back");
+
+    // A failed status read's Retry: the panel goes as the read restarts.
+    cx.update(|cx| {
+        stores.network.update(cx, |s, cx| {
+            let (default, pool) = (s.default_transport().clone(), s.pool().clone());
+            s.set_cells_for_test(
+                default,
+                pool,
+                eidola_gui::loadable::Loadable::Failed {
+                    error: eidola_app_core::error::AppError::Network {
+                        message: "unread".into(),
+                    },
+                    prior: None,
+                },
+                cx,
+            )
+        })
+    });
+    draw_window(cx, window);
+    let retry = slot(cx, TOR_RETRY_SLOT);
+    cx.update_window(window, |_, window, cx| window.focus(&retry, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.retry_tor_status(window, cx))
+    })
+    .unwrap();
+    assert!(
+        pane_focused(cx),
+        "the Tor status Retry owed the keyboard back"
+    );
+
+    // A refusal's ×: its band goes.
+    cx.update(|cx| {
+        stores.network.update(cx, |s, cx| {
+            s.refuse(NetworkOp::AddProxy, InputRefusal::HalfCredentials, cx)
+        })
+    });
+    draw_window(cx, window);
+    let band = "settings/network/socks/add/error";
+    let band_focus = slot(cx, band);
+    cx.update_window(window, |_, window, cx| window.focus(&band_focus, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.dismiss_refusal(NetworkOp::AddProxy, band, window, cx)
+        })
+    })
+    .unwrap();
+    assert!(pane_focused(cx), "the band's × owed the keyboard back");
+
+    // A failed registry read's Retry under "What uses it": the panel goes as
+    // the read restarts.
+    let registry_failed = |prior| eidola_gui::loadable::Loadable::Failed {
+        error: eidola_app_core::error::AppError::Database {
+            message: "unread".into(),
+        },
+        prior,
+    };
+    stores.backends.update(cx, |s, cx| {
+        s.set_state_for_test(registry_failed(None));
+        cx.notify();
+    });
+    draw_window(cx, window);
+    let retry = slot(cx, FOLLOWS_RETRY_SLOT);
+    cx.update_window(window, |_, window, cx| window.focus(&retry, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.refresh_backends(FOLLOWS_RETRY_SLOT, window, cx)
+        })
+    })
+    .unwrap();
+    assert!(
+        pane_focused(cx),
+        "the registry's Retry owed the keyboard back"
+    );
+
+    // And a failed re-read's stale strip: the strip goes as the read restarts.
+    stores.backends.update(cx, |s, cx| {
+        s.set_state_for_test(registry_failed(Some(backends_fixture(true))));
+        cx.notify();
+    });
+    draw_window(cx, window);
+    let strip = "settings/network/follows/stale";
+    let strip_focus = slot(cx, strip);
+    cx.update_window(window, |_, window, cx| window.focus(&strip_focus, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.refresh_backends(strip, window, cx))
+    })
+    .unwrap();
+    assert!(
+        pane_focused(cx),
+        "the registry's stale strip retry owed the keyboard back"
+    );
+}
+
+/// REGRESSION: **the retries under "What uses it" read the registry again**,
+/// not the network settings: pressed for real, over a real core, each takes
+/// the registry's cell out of `Failed` (a refresh marks its cell before it
+/// spawns). The panel's Retry after a failed first read, and the stale
+/// strip's after a failed re-read.
+#[gpui::test]
+fn the_network_panes_registry_retries_read_the_registry(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendTransport, SocksPoolInfo, TorState};
+    use eidola_gui::loadable::Loadable;
+    use eidola_gui::network_settings::NetworkSettingsView;
+
+    let _probes = probes_on();
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    core.runtime()
+        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .unwrap();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core, dir, cx);
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx))
+    });
+    // Nothing of the registry's may be travelling into a press: a read that
+    // landed after it would take the cell out of `Failed` whatever the
+    // press did.
+    let registry_read = |cx: &mut TestAppContext| {
+        stores.backends.read_with(cx, |s, _| {
+            matches!(s.state(), Loadable::Loaded { stale: false, .. })
+        })
+    };
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry is read", registry_read);
+    for (prior, control) in [
+        (None, "settings/network/follows/retry"),
+        (Some(Vec::new()), "settings/network/follows/stale-retry"),
+    ] {
+        stores.network.update(cx, |s, cx| {
+            s.set_cells_for_test(
+                Loadable::loaded(BackendTransport::Direct),
+                Loadable::loaded(SocksPoolInfo {
+                    proxies: Vec::new(),
+                    preset: None,
+                    refreshed_at: None,
+                }),
+                Loadable::loaded(TorState::Off),
+                cx,
+            )
+        });
+        stores.backends.update(cx, |s, cx| {
+            s.set_state_for_test(Loadable::Failed {
+                error: eidola_app_core::error::AppError::Database {
+                    message: "unread".into(),
+                },
+                prior,
+            });
+            cx.notify();
+        });
+        eidola_gui::probe::clear_window(window.window_id().as_u64());
+        draw_window(cx, window);
+        let entries = eidola_gui::probe::window_entries(window.window_id().as_u64());
+        let (_, button) = entries
+            .iter()
+            .find(|(n, _)| n == control)
+            .unwrap_or_else(|| panic!("{control} painted"));
+        let mut vcx = VisualTestContext::from_window(window, cx);
+        vcx.simulate_click(button.bounds.center(), Modifiers::default());
+        stores.backends.read_with(cx, |s, _| {
+            assert!(
+                !matches!(s.state(), Loadable::Failed { .. }),
+                "{control} read the registry again"
+            );
+        });
+        wait_until(cx, "the registry read lands", registry_read);
+    }
 }

@@ -1233,7 +1233,12 @@ pub(crate) fn verify_error_copy(failure: &VerifyFailure, cx: &App) -> SharedStri
         VerifyFailure::Refused(AppError::Server {
             status: 401 | 403, ..
         }) => crate::i18n::msg::onboarding_verify_unverifiable(cx),
-        VerifyFailure::Refused(other) => SharedString::from(other.to_string()),
+        // A transport's refusal has words of its own (`network_copy`): the
+        // account calls go over Tor or the SOCKS pool when the Eidola service
+        // is set to.
+        VerifyFailure::Refused(other) => {
+            crate::network_copy::error_or_display(other, crate::network_copy::Voice::Active, cx)
+        }
     }
 }
 
@@ -1247,7 +1252,10 @@ pub(super) fn create_error_copy(error: &AppError, cx: &App) -> String {
         AppError::AccountNotSaved { reason, .. } => {
             crate::i18n::msg::onboarding_create_not_saved(cx, reason.as_str()).to_string()
         }
-        other => other.to_string(),
+        other => {
+            crate::network_copy::error_or_display(other, crate::network_copy::Voice::Active, cx)
+                .to_string()
+        }
     }
 }
 
@@ -1272,6 +1280,8 @@ pub(super) fn create_recovery_file_copy(error: &AppError, cx: &App) -> Option<Sh
 pub(crate) fn checkout_error_copy(failure: &CheckoutFailure, cx: &App) -> SharedString {
     match failure {
         CheckoutFailure::StaleMint => crate::i18n::msg::onboarding_checkout_stale_mint(cx),
-        CheckoutFailure::Refused(e) => SharedString::from(e.to_string()),
+        CheckoutFailure::Refused(e) => {
+            crate::network_copy::error_or_display(e, crate::network_copy::Voice::Active, cx)
+        }
     }
 }

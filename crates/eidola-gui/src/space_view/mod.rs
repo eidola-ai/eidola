@@ -2921,7 +2921,13 @@ fn error_copy(e: &AppError, cx: &gpui::App) -> String {
                 crate::i18n::msg::space_error_issuer_key_reused(cx).to_string()
             }
         },
-        other => other.to_string(),
+        // A request its transport could not carry — Tor, the SOCKS pool, or
+        // an external server the chosen transport cannot reach — has words of
+        // its own, shared with every surface that can meet one.
+        other => {
+            crate::network_copy::error_or_display(other, crate::network_copy::Voice::Active, cx)
+                .to_string()
+        }
     }
 }
 

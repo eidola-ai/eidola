@@ -199,6 +199,10 @@ pub(crate) struct EventsRead {
     pub(crate) refund: Option<Value>,
 }
 
+/// How long a stream that has said `[DONE]` is given to end its body before
+/// its connection is dropped unread ([`read_events`]).
+const END_OF_STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Read a server-sent event stream to its end, handing each event's JSON
 /// data to `on_event` (`[DONE]` is [`EventsRead::finished`]).
 ///
@@ -309,8 +313,28 @@ pub(crate) async fn read_events(
             break;
         }
     }
+    // **A finished stream is read to the end of its body**, so its
+    // connection goes back to its client's pool rather than being closed with
+    // bytes unread: after `[DONE]` only the end of the body is due (the last
+    // frame's padding, the chunked terminator). Bounded twice, because a peer
+    // could keep sending — no more than one event's worth, and for no longer
+    // than [`END_OF_STREAM_WAIT`]; past either the connection is dropped, as
+    // every finished stream's was before.
+    if finished && read_error.is_none() {
+        let _ = crate::rt::timeout(END_OF_STREAM_WAIT, async {
+            let mut tail = 0usize;
+            while let Some(Ok(bytes)) = byte_stream.next().await {
+                tail += bytes.len();
+                buf.extend_from_slice(&bytes);
+                if tail > peer_read::MAX_SSE_EVENT_BYTES {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
     // Whatever arrived and was not drained as an event (a partial event, or
-    // what followed `[DONE]` in its read) is recorded as it came.
+    // what followed `[DONE]`) is recorded as it came.
     raw.push_event(&buf, &[]);
 
     // An unterminated final event is not an event the format delivers, so

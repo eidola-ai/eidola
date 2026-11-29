@@ -31,6 +31,106 @@ struct Cli {
     lock_wait: u64,
 }
 
+/// `eidola configure --transport`: the default transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TransportArg {
+    Direct,
+    Tor,
+    /// The SOCKS5 proxy pool (`eidola transport socks`)
+    Socks5h,
+}
+
+impl TransportArg {
+    fn transport(self) -> eidola_app_core::BackendTransport {
+        match self {
+            TransportArg::Direct => eidola_app_core::BackendTransport::Direct,
+            TransportArg::Tor => eidola_app_core::BackendTransport::Tor,
+            TransportArg::Socks5h => eidola_app_core::BackendTransport::Socks5h,
+        }
+    }
+}
+
+/// `eidola backend transport`: a backend's own setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TransportSettingArg {
+    /// Follow the default transport (`eidola configure --transport`)
+    Default,
+    Direct,
+    Tor,
+    /// The SOCKS5 proxy pool (`eidola transport socks`)
+    Socks5h,
+}
+
+impl TransportSettingArg {
+    fn setting(self) -> eidola_app_core::TransportSetting {
+        use eidola_app_core::TransportSetting;
+        match self {
+            TransportSettingArg::Default => TransportSetting::Default,
+            TransportSettingArg::Direct => TransportSetting::DIRECT,
+            TransportSettingArg::Tor => TransportSetting::TOR,
+            TransportSettingArg::Socks5h => TransportSetting::SOCKS5H,
+        }
+    }
+}
+
+/// `eidola transport socks preset`: the provider whose list fills the pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SocksPresetArg {
+    /// Mullvad's servers' SOCKS5 proxies (reachable inside a Mullvad tunnel)
+    Mullvad,
+    /// No provider's list: remove the proxies one put in the pool
+    None,
+}
+
+#[derive(Subcommand)]
+enum TransportCommand {
+    /// The SOCKS5 proxy pool the `socks5h` transport draws from: each
+    /// isolation group goes through one proxy of it, and names are resolved
+    /// by the proxy
+    Socks {
+        #[command(subcommand)]
+        command: SocksCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SocksCommand {
+    /// List the pool's proxies and the provider list that fills it
+    List,
+    /// Add a proxy (host:port), or replace the credentials of the one at
+    /// that address. Without credentials, each isolation group offers fresh
+    /// random ones beside no authentication (a Tor daemon's SOCKS port
+    /// isolates circuits by them; a VPN's proxy ignores them)
+    Add {
+        /// host:port, or [v6]:port
+        endpoint: String,
+        /// Username (RFC 1929), with --password
+        #[arg(long, requires = "password")]
+        username: Option<String>,
+        /// Password (RFC 1929), with --username
+        #[arg(long, requires = "username")]
+        password: Option<String>,
+    },
+    /// Remove a proxy (host:port)
+    Remove {
+        /// host:port, or [v6]:port
+        endpoint: String,
+    },
+    /// Fill the pool from a provider's server list, fetched now and again
+    /// at most daily while something uses the pool (`none` stops, removing
+    /// the proxies the list put there). IVPN publishes no list of its
+    /// proxies: add its servers' (`socks5.<server>.wg.ivpn.net:1080`) by hand
+    Preset {
+        #[arg(value_enum)]
+        provider: SocksPresetArg,
+        /// Only these countries' servers (two-letter codes, comma-separated)
+        #[arg(long = "country", value_delimiter = ',')]
+        countries: Vec<String>,
+    },
+    /// Fetch the provider's list again now
+    Refresh,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Set the server base URL
@@ -67,6 +167,13 @@ enum Command {
         /// Remove the ASK override (revert to the production AMD chain)
         #[arg(long, conflicts_with = "hardware_intermediate_ca")]
         clear_hardware_intermediate_ca: bool,
+        /// The default transport: what the Eidola backend (unless
+        /// `eidola backend transport eidola` gives it its own), every backend
+        /// set to `default`, and the updater are carried over: `direct`,
+        /// `tor`, or `socks5h` (the pool of `eidola transport socks`), the
+        /// last two with no fallback
+        #[arg(long, value_enum)]
+        transport: Option<TransportArg>,
     },
     /// Manage account
     Account {
@@ -114,6 +221,11 @@ enum Command {
     Backend {
         #[command(subcommand)]
         command: BackendCommand,
+    },
+    /// Configure the transports requests are carried over
+    Transport {
+        #[command(subcommand)]
+        command: TransportCommand,
     },
     /// Check for and verify newer releases
     Update {
@@ -323,6 +435,17 @@ enum BackendCommand {
     Models {
         /// Backend id
         id: String,
+    },
+    /// Set what a backend's requests are carried over: `default` follows the
+    /// default transport (`eidola configure --transport`), as the Eidola
+    /// backend does unless set otherwise; an OpenAI-compatible backend is
+    /// `direct` until set otherwise, and needs an https URL on a public host
+    /// for anything else
+    Transport {
+        /// Backend id
+        id: String,
+        #[arg(value_enum)]
+        setting: TransportSettingArg,
     },
 }
 
@@ -844,102 +967,54 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             clear_base_url,
             clear_hardware_root_ca,
             clear_hardware_intermediate_ca,
+            transport,
         }) => {
-            let core = session.local("`eidola configure`")?;
-            if base_url.is_none()
-                && hardware_root_ca.is_none()
-                && hardware_intermediate_ca.is_none()
-                && trust_measurement.is_none()
-                && untrust_measurement.is_none()
-                && !clear_trusted_measurements
-                && !clear_base_url
-                && !clear_hardware_root_ca
-                && !clear_hardware_intermediate_ca
-            {
+            let touches_trust = base_url.is_some()
+                || hardware_root_ca.is_some()
+                || hardware_intermediate_ca.is_some()
+                || trust_measurement.is_some()
+                || untrust_measurement.is_some()
+                || clear_trusted_measurements
+                || clear_base_url
+                || clear_hardware_root_ca
+                || clear_hardware_intermediate_ca;
+            if !touches_trust && transport.is_none() {
                 return Err(AppError::Config {
                     message: "specify at least one option (see --help)".into(),
                 }
                 .into());
             }
-            // ── Resolve and validate every input before applying any of
-            // them. `configure` writes the trust bundle one column at a
-            // time, so a late parse failure used to leave the client
-            // half-redirected — base URL committed, measurement rejected,
-            // exit 1. Every input-shaped failure now happens here, before
-            // the first write. (`--base-url` is validated by its own setter,
-            // which is the first write, so an invalid URL still commits
-            // nothing.) What this does not cover is a *write* failing
-            // mid-sequence — a local DB error, not an input shape.
-            let root_ca_pem = read_ca_pem(hardware_root_ca.as_deref(), "hardware_root_ca")?;
-            let intermediate_ca_pem = read_ca_pem(
-                hardware_intermediate_ca.as_deref(),
-                "hardware_intermediate_ca",
-            )?;
-            let trust_entry = match trust_measurement.as_deref() {
-                Some(spec) => Some(config::parse_trust_measurement(spec)?),
-                None => None,
-            };
-            let untrust_key = match untrust_measurement.as_deref() {
-                Some(spec) => Some(config::parse_untrust_key(spec)?),
-                None => None,
-            };
-
-            if let Some(url) = base_url {
-                core.set_base_url(url.clone()).await?;
-                println!("base_url set to {url}");
+            // The trust bundle is written only by the process holding the
+            // profile. The transport is a setting the running app takes over
+            // the control socket like any other, so `--transport` alone works
+            // in both modes.
+            if touches_trust {
+                let core = session.local("`eidola configure` (the trust bundle)")?;
+                configure_trust(
+                    core,
+                    ConfigureTrust {
+                        base_url,
+                        hardware_root_ca,
+                        hardware_intermediate_ca,
+                        trust_measurement,
+                        untrust_measurement,
+                        clear_trusted_measurements,
+                        clear_base_url,
+                        clear_hardware_root_ca,
+                        clear_hardware_intermediate_ca,
+                    },
+                )
+                .await?;
             }
-            if clear_base_url {
-                core.clear_base_url_override().await?;
-                println!("base_url override removed (using the trust-root pin)");
-            }
-            if clear_hardware_root_ca {
-                core.clear_hardware_root_ca().await?;
-                println!("hardware_root_ca override removed (production AMD chain)");
-            }
-            if clear_hardware_intermediate_ca {
-                core.clear_hardware_intermediate_ca().await?;
-                println!("hardware_intermediate_ca override removed (production AMD chain)");
-            }
-            if let Some(pem) = root_ca_pem {
-                core.set_hardware_root_ca(pem).await?;
+            if let Some(transport) = transport {
+                let transport = transport.transport();
+                session.set_transport_default(transport.clone()).await?;
+                println!("default transport set to {transport}");
                 println!(
-                    "hardware_root_ca set from {}",
-                    hardware_root_ca.unwrap_or_default()
+                    "the Eidola backend (unless it has its own), every backend set to \
+                     `default`, and the updater follow it; `eidola backend list` shows what \
+                     each is reached over"
                 );
-            }
-            if let Some(pem) = intermediate_ca_pem {
-                core.set_hardware_intermediate_ca(pem).await?;
-                println!(
-                    "hardware_intermediate_ca set from {}",
-                    hardware_intermediate_ca.unwrap_or_default()
-                );
-            }
-            if let (Some(m), Some(spec)) = (trust_entry, trust_measurement.as_deref()) {
-                let added = core.trust_measurement_spec(spec.to_string()).await?;
-                let (measurement, config_hash) = m.identity();
-                if added {
-                    println!(
-                        "added trusted measurement: measurement={measurement}, \
-                         config_hash={config_hash}"
-                    );
-                } else {
-                    println!(
-                        "measurement already trusted (measurement={measurement}, \
-                         config_hash={config_hash})"
-                    );
-                }
-            }
-            if clear_trusted_measurements {
-                core.clear_trusted_measurements().await?;
-                println!("trusted_measurements override removed (using the trust-root pin)");
-            }
-            if let Some(key) = untrust_key {
-                let removed = core.untrust_measurement(key.clone()).await?;
-                if removed {
-                    println!("removed trusted measurement ({key})");
-                } else {
-                    println!("measurement not found ({key})");
-                }
             }
             Ok(())
         }
@@ -1536,6 +1611,12 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                             if b.has_api_key { "  (api key set)" } else { "" }
                         );
                     }
+                    if matches!(
+                        b.kind,
+                        eidola_app_core::BackendKind::Eidola | eidola_app_core::BackendKind::OpenAi
+                    ) {
+                        println!("    transport: {}", transport_line(b));
+                    }
                     if let Some(dir) = &b.models_dir {
                         println!("    models dir: {dir}");
                     }
@@ -1552,6 +1633,27 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     if let Some(pinned) = &b.model_overrides {
                         println!("    pinned models: {}", pinned.join(", "));
                     }
+                }
+                let profile = session.transport_default().await?;
+                println!("default transport: {profile}");
+                // Tor's status, from the process that holds the profile (and
+                // so the Tor client), whenever anything resolves to Tor: a
+                // backend, or the profile (the updater follows it).
+                if profile == eidola_app_core::BackendTransport::Tor
+                    || backends
+                        .iter()
+                        .any(|b| b.resolved_transport == eidola_app_core::BackendTransport::Tor)
+                {
+                    let state = session.tor_status().await?;
+                    println!("tor: {}", tor_state_line(&state));
+                }
+                if profile == eidola_app_core::BackendTransport::Socks5h
+                    || backends
+                        .iter()
+                        .any(|b| b.resolved_transport == eidola_app_core::BackendTransport::Socks5h)
+                {
+                    let pool = session.socks_pool().await?;
+                    println!("socks5h: {}", socks_pool_line(&pool));
                 }
                 Ok(())
             }
@@ -1617,6 +1719,22 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     println!(
                         "asks now route only to local / configured backends (no account needed)"
                     );
+                }
+                Ok(())
+            }
+            BackendCommand::Transport { id, setting } => {
+                session
+                    .set_backend_transport(id.clone(), setting.setting())
+                    .await?;
+                let resolved = session
+                    .list_backends()
+                    .await?
+                    .into_iter()
+                    .find(|b| b.id == id)
+                    .map(|b| transport_line(&b));
+                match resolved {
+                    Some(line) => println!("backend `{id}` transport: {line}"),
+                    None => println!("backend `{id}` transport set"),
                 }
                 Ok(())
             }
@@ -1710,9 +1828,27 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             }
             eprintln!();
 
+            // The updater follows the profile's transport. With the profile
+            // here, its own fetcher does; a direct fetch from beside a running
+            // app is made only while the profile is direct, because only the
+            // process holding the profile may run its Tor client or draw on
+            // its SOCKS pool.
             let fetcher = match fixtures_dir.as_deref() {
                 Some(dir) => eidola_app_core::updater::Fetcher::fixtures(dir),
-                None => eidola_app_core::updater::Fetcher::network()?,
+                None if session.is_embedded() => {
+                    session
+                        .local("`eidola update verify`")?
+                        .update_fetcher()
+                        .await?
+                }
+                None => {
+                    if !session.transport_default().await?.is_direct() {
+                        return Err(Failure::EmbeddedOnly {
+                            what: "`eidola update verify` while the default transport is not direct",
+                        });
+                    }
+                    eidola_app_core::updater::Fetcher::network()?
+                }
             };
             let opts = eidola_app_core::updater::VerifyOptions { verbose };
             let summary = eidola_app_core::updater::check_for_update_with(
@@ -1733,6 +1869,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         }
         // Handled in `main` before the core is built — `service stop` has to
         // work while the running service holds the database lock.
+        Some(Command::Transport {
+            command: TransportCommand::Socks { command },
+        }) => socks_command(session, command).await,
         Some(Command::Service { .. }) => Ok(()),
     }
 }
@@ -1870,6 +2009,21 @@ fn format_expiry(expires_at_ms: i64) -> String {
         "expires tomorrow".to_string()
     } else {
         format!("expires in {days}d")
+    }
+}
+
+/// How long ago `at_ms` (epoch milliseconds) was, roughly.
+fn fetched_ago(at_ms: i64) -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let minutes = (now_ms - at_ms).max(0) / 60_000;
+    match minutes {
+        0 => "just now".to_string(),
+        m if m < 60 => format!("{m} min ago"),
+        m if m < 48 * 60 => format!("{} h ago", m / 60),
+        m => format!("{} days ago", m / (24 * 60)),
     }
 }
 
@@ -2410,6 +2564,254 @@ impl CreateConsent {
     fn creates(self) -> bool {
         matches!(self, Self::Nothing | Self::ShowThenCreate)
     }
+}
+
+/// A backend's transport for `eidola backend list`: its setting, and what a
+/// `default` resolves to now.
+fn transport_line(b: &eidola_app_core::BackendInfo) -> String {
+    match &b.transport {
+        eidola_app_core::TransportSetting::Default => {
+            format!("default ({})", b.resolved_transport)
+        }
+        setting => setting.to_string(),
+    }
+}
+
+/// The SOCKS pool in one line, for `eidola backend list`.
+fn socks_pool_line(pool: &eidola_app_core::SocksPoolInfo) -> String {
+    let count = match pool.proxies.len() {
+        0 => "no proxies: every request over it fails (see `eidola transport socks`)".to_string(),
+        1 => "1 proxy".to_string(),
+        n => format!("{n} proxies"),
+    };
+    match &pool.preset {
+        Some(preset) => format!("{count}, from {}", preset_line(preset)),
+        None => count,
+    }
+}
+
+/// A provider list as `mullvad (se, nl)`.
+fn preset_line(preset: &eidola_app_core::SocksPreset) -> String {
+    if preset.countries.is_empty() {
+        format!("{}'s list", preset.provider)
+    } else {
+        format!(
+            "{}'s list ({})",
+            preset.provider,
+            preset.countries.join(", ")
+        )
+    }
+}
+
+/// `eidola transport socks …`.
+async fn socks_command(session: &Session, command: SocksCommand) -> Result<(), Failure> {
+    let endpoint = |s: &str| eidola_app_core::SocksEndpoint::parse(s);
+    match command {
+        SocksCommand::List => {
+            let pool = session.socks_pool().await?;
+            if pool.proxies.is_empty() {
+                println!("The SOCKS pool has no proxies.");
+            }
+            for proxy in &pool.proxies {
+                let auth = match &proxy.username {
+                    Some(user) => format!("credentials of its own ({user})"),
+                    None => "fresh credentials per isolation group, or none".to_string(),
+                };
+                let from = match proxy.provider {
+                    Some(provider) => format!(", from {provider}'s list"),
+                    None => String::new(),
+                };
+                println!("  {}  {auth}{from}", proxy.endpoint);
+            }
+            if let Some(preset) = &pool.preset {
+                let when = pool
+                    .refreshed_at
+                    .map(|ms| format!(", fetched {}", fetched_ago(ms)))
+                    .unwrap_or_default();
+                println!("filled from {}{when}", preset_line(preset));
+            }
+            Ok(())
+        }
+        SocksCommand::Add {
+            endpoint: spec,
+            username,
+            password,
+        } => {
+            let endpoint = endpoint(&spec)?;
+            let credentials = match (username, password) {
+                (Some(username), Some(password)) => {
+                    Some(eidola_app_core::SocksCredentials { username, password })
+                }
+                _ => None,
+            };
+            session
+                .add_socks_proxy(endpoint.clone(), credentials)
+                .await?;
+            println!("added {endpoint} to the SOCKS pool");
+            Ok(())
+        }
+        SocksCommand::Remove { endpoint: spec } => {
+            let endpoint = endpoint(&spec)?;
+            session.remove_socks_proxy(endpoint.clone()).await?;
+            println!("removed {endpoint} from the SOCKS pool");
+            Ok(())
+        }
+        SocksCommand::Preset {
+            provider,
+            countries,
+        } => {
+            let preset = match provider {
+                SocksPresetArg::Mullvad => Some(eidola_app_core::SocksPreset {
+                    provider: eidola_app_core::SocksProvider::Mullvad,
+                    countries,
+                }),
+                SocksPresetArg::None => None,
+            };
+            session.set_socks_preset(preset).await?;
+            let pool = session.socks_pool().await?;
+            println!("SOCKS pool: {}", socks_pool_line(&pool));
+            Ok(())
+        }
+        SocksCommand::Refresh => {
+            session.refresh_socks_preset().await?;
+            let pool = session.socks_pool().await?;
+            println!("SOCKS pool: {}", socks_pool_line(&pool));
+            Ok(())
+        }
+    }
+}
+
+/// One line of Tor's status, for `eidola backend list`.
+fn tor_state_line(state: &eidola_app_core::TorState) -> String {
+    use eidola_app_core::TorState as S;
+    match state {
+        S::Off => "off".into(),
+        S::NotStarted => "not started (it starts with the first request)".into(),
+        S::Bootstrapping { percent } => format!("starting ({percent}%)"),
+        S::Ready => "ready".into(),
+        S::Blocked {
+            reason,
+            percent,
+            message,
+        } => format!("blocked at {percent}% ({reason:?}): {message}"),
+        S::Failed { message } => format!("failed to start: {message}"),
+        S::UpdateRequired => {
+            "the Tor network no longer supports this version; update Eidola to use Tor".into()
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// `eidola configure`'s trust-bundle options.
+struct ConfigureTrust {
+    base_url: Option<String>,
+    hardware_root_ca: Option<String>,
+    hardware_intermediate_ca: Option<String>,
+    trust_measurement: Option<String>,
+    untrust_measurement: Option<String>,
+    clear_trusted_measurements: bool,
+    clear_base_url: bool,
+    clear_hardware_root_ca: bool,
+    clear_hardware_intermediate_ca: bool,
+}
+
+/// Write `eidola configure`'s trust-bundle options to the eidola row.
+async fn configure_trust(
+    core: &eidola_app_core::AppCore,
+    options: ConfigureTrust,
+) -> Result<(), Failure> {
+    let ConfigureTrust {
+        base_url,
+        hardware_root_ca,
+        hardware_intermediate_ca,
+        trust_measurement,
+        untrust_measurement,
+        clear_trusted_measurements,
+        clear_base_url,
+        clear_hardware_root_ca,
+        clear_hardware_intermediate_ca,
+    } = options;
+    // ── Resolve and validate every input before applying any of
+    // them. `configure` writes the trust bundle one column at a
+    // time, so a late parse failure used to leave the client
+    // half-redirected — base URL committed, measurement rejected,
+    // exit 1. Every input-shaped failure now happens here, before
+    // the first write. (`--base-url` is validated by its own setter,
+    // which is the first write, so an invalid URL still commits
+    // nothing.) What this does not cover is a *write* failing
+    // mid-sequence — a local DB error, not an input shape.
+    let root_ca_pem = read_ca_pem(hardware_root_ca.as_deref(), "hardware_root_ca")?;
+    let intermediate_ca_pem = read_ca_pem(
+        hardware_intermediate_ca.as_deref(),
+        "hardware_intermediate_ca",
+    )?;
+    let trust_entry = match trust_measurement.as_deref() {
+        Some(spec) => Some(config::parse_trust_measurement(spec)?),
+        None => None,
+    };
+    let untrust_key = match untrust_measurement.as_deref() {
+        Some(spec) => Some(config::parse_untrust_key(spec)?),
+        None => None,
+    };
+
+    if let Some(url) = base_url {
+        core.set_base_url(url.clone()).await?;
+        println!("base_url set to {url}");
+    }
+    if clear_base_url {
+        core.clear_base_url_override().await?;
+        println!("base_url override removed (using the trust-root pin)");
+    }
+    if clear_hardware_root_ca {
+        core.clear_hardware_root_ca().await?;
+        println!("hardware_root_ca override removed (production AMD chain)");
+    }
+    if clear_hardware_intermediate_ca {
+        core.clear_hardware_intermediate_ca().await?;
+        println!("hardware_intermediate_ca override removed (production AMD chain)");
+    }
+    if let Some(pem) = root_ca_pem {
+        core.set_hardware_root_ca(pem).await?;
+        println!(
+            "hardware_root_ca set from {}",
+            hardware_root_ca.unwrap_or_default()
+        );
+    }
+    if let Some(pem) = intermediate_ca_pem {
+        core.set_hardware_intermediate_ca(pem).await?;
+        println!(
+            "hardware_intermediate_ca set from {}",
+            hardware_intermediate_ca.unwrap_or_default()
+        );
+    }
+    if let (Some(m), Some(spec)) = (trust_entry, trust_measurement.as_deref()) {
+        let added = core.trust_measurement_spec(spec.to_string()).await?;
+        let (measurement, config_hash) = m.identity();
+        if added {
+            println!(
+                "added trusted measurement: measurement={measurement}, \
+                     config_hash={config_hash}"
+            );
+        } else {
+            println!(
+                "measurement already trusted (measurement={measurement}, \
+                     config_hash={config_hash})"
+            );
+        }
+    }
+    if clear_trusted_measurements {
+        core.clear_trusted_measurements().await?;
+        println!("trusted_measurements override removed (using the trust-root pin)");
+    }
+    if let Some(key) = untrust_key {
+        let removed = core.untrust_measurement(key.clone()).await?;
+        if removed {
+            println!("removed trusted measurement ({key})");
+        } else {
+            println!("measurement not found ({key})");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3365,6 +3767,208 @@ mod tests {
             format!("account_id = \"{id}\"\naccount_secret = \"{secret}\"\n"),
         )
         .expect("write config");
+    }
+
+    fn run_cli(session: &Session, args: &[&str]) -> Result<(), Failure> {
+        let cli = Cli::parse_from(args);
+        session.runtime().block_on(run(session, cli))
+    }
+
+    /// `configure --transport` beside a running app is the app's to apply:
+    /// it sets the profile's transport, as `transport.set_default` and
+    /// nothing else.
+    #[test]
+    fn configure_transport_goes_to_the_running_app() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (server, seen) = scripted_app(dir.path(), |request| {
+            vec![Response::end(request.id, &eidola_app_core::ipc::Done {})]
+        });
+        let session = client_session(dir.path());
+        run_cli(&session, &["eidola", "configure", "--transport", "tor"]).expect("configured");
+        assert_eq!(verbs(&seen), vec!["hello", "transport.set_default"]);
+        assert_eq!(
+            params_of(&seen, "transport.set_default"),
+            serde_json::json!({ "transport": { "kind": "tor" } })
+        );
+        drop(session);
+        server.join().expect("the server ends with the connection");
+    }
+
+    /// `backend transport` beside a running app is the app's to apply, as
+    /// `backend.set_transport` with the backend's setting.
+    #[test]
+    fn backend_transport_goes_to_the_running_app() {
+        for (arg, wire) in [
+            ("default", serde_json::json!({ "setting": "default" })),
+            (
+                "direct",
+                serde_json::json!({ "setting": "fixed", "transport": { "kind": "direct" } }),
+            ),
+            (
+                "tor",
+                serde_json::json!({ "setting": "fixed", "transport": { "kind": "tor" } }),
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (server, seen) =
+                scripted_app(dir.path(), move |request| match request.verb.as_str() {
+                    "backend.list" => vec![Response::end(
+                        request.id,
+                        &eidola_app_core::ipc::BackendListResult {
+                            backends: Vec::new(),
+                        },
+                    )],
+                    _ => vec![Response::end(request.id, &eidola_app_core::ipc::Done {})],
+                });
+            let session = client_session(dir.path());
+            run_cli(&session, &["eidola", "backend", "transport", "ext", arg]).expect("set");
+            assert_eq!(
+                verbs(&seen),
+                vec!["hello", "backend.set_transport", "backend.list"]
+            );
+            assert_eq!(
+                params_of(&seen, "backend.set_transport"),
+                serde_json::json!({ "id": "ext", "transport": wire })
+            );
+            drop(session);
+            server.join().expect("the server ends with the connection");
+        }
+    }
+
+    /// The trust bundle still needs the profile in this process: beside a
+    /// running app a `configure` that touches it is refused by name before
+    /// anything is sent, the transport beside it included.
+    #[test]
+    fn configure_with_the_trust_bundle_beside_a_running_app_sends_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (server, seen) = scripted_app(dir.path(), |request| {
+            vec![Response::end(request.id, &eidola_app_core::ipc::Done {})]
+        });
+        let session = client_session(dir.path());
+        match run_cli(
+            &session,
+            &[
+                "eidola",
+                "configure",
+                "--transport",
+                "tor",
+                "--base-url",
+                "https://gateway.example",
+            ],
+        ) {
+            Err(Failure::EmbeddedOnly { what }) => {
+                assert!(what.contains("trust bundle"), "{what}")
+            }
+            other => panic!("refused by name: {:?}", other.map(|_| ())),
+        }
+        assert_eq!(verbs(&seen), vec!["hello"], "nothing was sent");
+        drop(session);
+        server.join().expect("the server ends with the connection");
+    }
+
+    /// `backend list` shows each row's setting and what it resolves to, and
+    /// the profile's transport; it asks the app holding the profile what its
+    /// Tor client is doing whenever anything resolves to Tor (a backend, or
+    /// the profile), and only then.
+    #[test]
+    fn backend_list_shows_tors_status_when_anything_resolves_to_it() {
+        use eidola_app_core::{BackendTransport as T, TransportSetting as S};
+        for (setting, profile, resolved, asks) in [
+            (S::Default, T::Direct, T::Direct, false),
+            (S::Default, T::Tor, T::Tor, true),
+            (S::DIRECT, T::Tor, T::Direct, true),
+            (S::TOR, T::Direct, T::Tor, true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let row = eidola_app_core::BackendInfo {
+                id: "eidola".into(),
+                kind: eidola_app_core::BackendKind::Eidola,
+                display_name: "Eidola".into(),
+                enabled: true,
+                base_url: None,
+                has_api_key: false,
+                models_dir: None,
+                model_overrides: None,
+                engine_path: None,
+                auto_start: true,
+                transport: setting.clone(),
+                resolved_transport: resolved.clone(),
+                created_at: 0,
+            };
+            let answered = profile.clone();
+            let (server, seen) =
+                scripted_app(dir.path(), move |request| match request.verb.as_str() {
+                    "backend.list" => vec![Response::end(
+                        request.id,
+                        &eidola_app_core::ipc::BackendListResult {
+                            backends: vec![row.clone()],
+                        },
+                    )],
+                    "transport.default" => vec![Response::end(
+                        request.id,
+                        &eidola_app_core::ipc::TransportDefaultParams {
+                            transport: answered.clone(),
+                        },
+                    )],
+                    _ => vec![Response::end(
+                        request.id,
+                        &eidola_app_core::ipc::TorStatusResult {
+                            state: eidola_app_core::TorState::Ready,
+                        },
+                    )],
+                });
+            let session = client_session(dir.path());
+            run_cli(&session, &["eidola", "backend", "list"]).expect("listed");
+            let mut expected = vec!["hello", "backend.list", "transport.default"];
+            if asks {
+                expected.push("tor.status");
+            }
+            assert_eq!(verbs(&seen), expected, "{setting} under {profile}");
+            drop(session);
+            server.join().expect("the server ends with the connection");
+        }
+    }
+
+    #[test]
+    fn a_backends_transport_line_says_what_a_default_resolves_to() {
+        let mut row = eidola_app_core::BackendInfo {
+            id: "ext".into(),
+            kind: eidola_app_core::BackendKind::OpenAi,
+            display_name: "ext".into(),
+            enabled: true,
+            base_url: Some("https://api.example".into()),
+            has_api_key: false,
+            models_dir: None,
+            model_overrides: None,
+            engine_path: None,
+            auto_start: true,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Tor,
+            created_at: 0,
+        };
+        assert_eq!(transport_line(&row), "default (tor)");
+        row.transport = eidola_app_core::TransportSetting::DIRECT;
+        row.resolved_transport = eidola_app_core::BackendTransport::Direct;
+        assert_eq!(transport_line(&row), "direct");
+    }
+
+    #[test]
+    fn tors_status_reads_as_a_line() {
+        use eidola_app_core::{TorBlockReason, TorState};
+        assert_eq!(tor_state_line(&TorState::Ready), "ready");
+        assert_eq!(
+            tor_state_line(&TorState::Bootstrapping { percent: 40 }),
+            "starting (40%)"
+        );
+        assert!(
+            tor_state_line(&TorState::Blocked {
+                reason: TorBlockReason::Filtered,
+                percent: 10,
+                message: "filtered".into(),
+            })
+            .starts_with("blocked at 10%")
+        );
+        assert!(tor_state_line(&TorState::UpdateRequired).contains("update Eidola"));
     }
 
     fn checkout(session: &Session) -> Result<(), Failure> {

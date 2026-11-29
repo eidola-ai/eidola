@@ -51,6 +51,7 @@ One gpui entity per domain, created at startup, held by `AppGlobal`, observed by
 | `SpaceSettingsStore` | per-space settings (cascade limit, router model) | Keyed per space; refreshed on `Change::Space` for **cached** spaces only (every post emits it); write-through with the ordered refresh/mutation slot split, each setter advancing the cached snapshot as its write leaves |
 | `UpdateStore` | `UpdateCheckSnapshot`, polling, accept-claims | Mostly exists already; the pattern to which everything else converges |
 | `ProxyStore` | the local inference proxy's stored configuration **and** its listener | Refreshed on `Proxy`, and the refresh is what reconciles the socket with the settings; writes take the keyed, chained shape (see `crates/eidola-gui/AGENTS.md` → Stores) |
+| `NetworkStore` | the profile's default transport, the Tor client's status, the SOCKS pool | Refreshed on `Backends`, the status on `Tor` too; writes keyed and chained, slots keyed by the cell a write assigns (the preset's refresh in the preset's chain) and refusals by the control that made it, each control's newest write reporting, and each chain's restore point covering every cell any edit in it changes; choosing Tor (or a status read finding Tor newly in use) warms the client, whose landing re-reads rather than adopts. Each backend's own transport is `BackendsStore`'s (`set_transport`, the same keyed shape over one column) |
 
 Store method shape (the only sanctioned async idiom):
 
@@ -145,6 +146,7 @@ pub enum Change {
     Participants,       // a space's membership / participant config
     Templates,          // the space-template registry
     Proxy,              // the local proxy's settings, exposed backends, keys
+    Tor,                // the Tor client's status moved (in memory, not a durable write)
 }
 ```
 
@@ -174,6 +176,7 @@ Any list that can exceed roughly one screen renders through gpui's virtualized p
 | Transcript, streaming turns (keyed fan-out), submit, failed-turn record | per-space, shared | `Space` entity (registry) |
 | Update check state | global | `UpdateStore` |
 | Local inference proxy (settings, exposed backends, keys, listener) | global | `ProxyStore` |
+| Default transport, Tor's status, SOCKS pool | global | `NetworkStore` |
 | Record listings, cursors, detail | per-window | reader entity |
 | Checkout balance poll | per-window task | initiating view (dies with window; outcome lands in `AccountStore` via the bus) |
 | Per-space settings (cascade limit, router model) | global, keyed per space | `SpaceSettingsStore` |

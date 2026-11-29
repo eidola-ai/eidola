@@ -1,4 +1,4 @@
-# Manual verification — macOS status item, the background app, login item, the command-line link, the startup dialog
+# Manual verification — macOS status item, the background app, login item, the command-line link, the startup dialog, the network pane
 
 The AppKit half of the app lifecycle (task 17, waves 3 and 3b) is a live-system surface no test platform reaches (see AGENTS.md → App lifecycle → "What only a human can verify"). This is the release-verification procedure for it. The cheap oracle for the activation policy:
 
@@ -79,9 +79,26 @@ The other AppKit surface no test platform reaches: it is an `NSAlert` presented 
 39. An ordinary launch with nothing else holding the database is unchanged: no dialog, no extra window, the usual first window.
 40. **A refused schema reaches the same dialog.** Hard to stage by hand — turso keeps `user_version` in the WAL, so patching the `.db` header does nothing — so this one is normally taken on trust from `a_refused_schema_surfaces_at_open_database_not_at_construction`. If you do end up with a database from an older build (a `git checkout` across a `LATEST_VERSION` bump), the launch must show "Eidola can't start" quoting the "delete your dev database" message, **not** a window full of failed panes.
 
+## Settings → Network against the real network
+
+Tests drive this pane over stub stores, a real database, and a stand-in Tor network that never dials; nothing in them touches the Tor network, a VPN or Mullvad's servers. These steps do, so they are a person's.
+
+41. **Tor's status moves.** With Settings → Network open on Direct, choose **Tor**. Within a second the Tor section appears reading "Tor is starting (…%)" and the percentage climbs in steps, then "Tor is connected." — without sending a message first. Open a conversation and send one; the Record's connection row says `tor`.
+42. **Blocked.** Block outbound Tor (for example a firewall rule refusing everything but DNS, or a network known to filter it) and quit and reopen Eidola with Tor chosen. Open Settings → Network: the status reads one of the "Tor isn't making progress (…%): …" sentences with a reason that matches the cause, and a message sent meanwhile fails with "Tor couldn't carry this request: … It wasn't sent, over Tor or any other way." Lift the block; the status reaches "connected" by itself.
+43. **Start now.** Set only the Eidola backend to Tor in Settings → Backends → Eidola (the default stays Direct), quit and reopen Eidola, open Settings → Network: it reads "Tor isn't running yet" with **Start now**. Press it from the keyboard (Tab to it, Space): the verb goes, the status starts moving, and the keyboard lands on the pane rather than the window root (VoiceOver announces the Network region).
+44. **Mullvad's list.** Turn on **Mullvad's list** with `se` in Countries. Within a few seconds the summary reads "N proxies from Mullvad's list. Fetched just now." with N in the dozens, and no Mullvad row is listed one by one. **Fetch again** reads "Fetching…" while it runs. Change the countries to `se, nl` and **Apply**: N grows. Turn the list off: the summary goes and the pool keeps any hand-entered proxies.
+45. **The VPN off.** Connected to Mullvad, choose **SOCKS proxies** with the list filled and send a message: the Record's connection row says `socks5h`. Disconnect the VPN and send another: it fails with "The SOCKS proxy couldn't carry this request: … couldn't be reached; if it is your VPN's, check that the VPN is connected. It wasn't sent, through another proxy or any other way." — and nothing reaches Eidola from your own address (a packet capture on the default interface shows no connection to the gateway).
+46. **IVPN by hand.** Connected to IVPN, add `socks5.<server>.wg.ivpn.net:1080` for a server other than the one you are connected to; a message goes through it. The row reads "… · no username" and never shows a password, here or in `eidola transport socks list`.
+47. **The connected server's proxy is refused.** Add `10.64.0.1:1080` (Mullvad's address for the server you are connected to): the band under the form explains it, in English (app-core's own words), and the pool is unchanged.
+48. **An empty pool.** Remove every proxy and turn the list off with SOCKS proxies chosen: the red warning reads "SOCKS proxies are chosen, but the pool is empty…", and a message sent fails with "there are no proxies in the pool — add one in Settings ▸ Network".
+49. **An external server over Tor.** Add an OpenAI-compatible server at an `http://` or LAN address, then pick **Tor** on its Network row in Settings → Backends → External: the choice springs back to Direct and the band under the row explains why. At an `https://` public address the choice stands and its requests go over Tor.
+50. **Another door.** With Settings → Network open, run `eidola configure --transport tor` in a terminal: the pane moves to Tor and Tor starts, without touching the window.
+51. **VoiceOver.** Each default chip reads "Default transport: …" with its selected state; each refusal band is read with the control's name first; the Mullvad switch reads its name and state.
+52. **Locale.** With `language = "fr"` (or `zh-Hans`) in `config.toml`, Settings → Network reads wholly in that language, the paths "Settings ▸ …" excepted; the Network row in Settings → Backends stays English with the rest of that page.
+
 ## Regression sweep (nothing here should have moved)
 
-41. Every window still opens and closes normally: space, Library, Record, Settings, Participants, About, Updates, onboarding.
-42. Dock right-click → New Space / Library… still works while a window is open.
-43. `--windowless` still runs with no window and quits on `SIGTERM`. On macOS it starts retired (`UIElement`) with a status item, and its status-menu Quit is a full shutdown.
-44. **Linux is unchanged:** no tray, the windowed app quits with its last window / Ctrl+Q (a full shutdown), and the background layer is `eidola service` + `--windowless`.
+53. Every window still opens and closes normally: space, Library, Record, Settings, Participants, About, Updates, onboarding.
+54. Dock right-click → New Space / Library… still works while a window is open.
+55. `--windowless` still runs with no window and quits on `SIGTERM`. On macOS it starts retired (`UIElement`) with a status item, and its status-menu Quit is a full shutdown.
+56. **Linux is unchanged:** no tray, the windowed app quits with its last window / Ctrl+Q (a full shutdown), and the background layer is `eidola service` + `--windowless`.

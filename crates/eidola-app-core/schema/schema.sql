@@ -194,9 +194,72 @@ CREATE TABLE backend (
     trusted_measurements     TEXT,             -- eidola: JSON array of measurement overrides
     hardware_root_ca         TEXT,             -- eidola: PEM ARK override
     hardware_intermediate_ca TEXT,             -- eidola: PEM ASK override
+    -- What every request to the backend is carried over. `default`
+    -- follows the profile's transport (`network_settings.transport`);
+    -- `direct` is a connection from this machine; `tor` is Tor, and
+    -- `socks5h` the profile's pool of SOCKS5 proxies (`socks_proxy`),
+    -- each with no fallback. The eidola row starts at `default` and an
+    -- openai row at `direct`; local engines (`local`, `llamacpp`) run on
+    -- this machine and are always `direct`.
+    transport       TEXT NOT NULL DEFAULT 'direct' CHECK (transport IN (
+                        'default', 'direct', 'tor', 'socks5h'
+                    )),
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL,
-    removed_at      INTEGER
+    removed_at      INTEGER,
+    CHECK (kind IN ('eidola', 'openai') OR transport = 'direct')
+);
+
+-- ============================================================
+-- Network settings: the profile's transport, the singleton row
+-- every backend whose own `transport` is `default` follows, and
+-- the updater with them.
+--
+-- It lives here rather than in config.toml for the proxy
+-- settings' reason: it is configuration about how destinations
+-- are reached, and changing it forgets the prefix-cache keys of
+-- the trust domain it leaves in the same transaction.
+--
+-- No row reads as `direct`. `tor` and `socks5h` are written only by
+-- a core that can carry them (never the mobile app's).
+--
+-- `socks_preset` names the provider whose server list fills the
+-- SOCKS pool (`socks_proxy` rows of that provider), with the
+-- countries it is filtered to (a JSON array; empty = every one) and
+-- when the list was last fetched.
+-- ============================================================
+CREATE TABLE network_settings (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),  -- singleton
+    transport   TEXT NOT NULL DEFAULT 'direct' CHECK (transport IN (
+                    'direct', 'tor', 'socks5h'
+                )),
+    socks_preset            TEXT CHECK (socks_preset IN ('mullvad')),
+    socks_preset_countries  TEXT,
+    socks_refreshed_at      INTEGER,
+    updated_at  INTEGER NOT NULL
+);
+
+-- ============================================================
+-- The SOCKS pool: every proxy a `socks5h` resolution draws an
+-- isolation group's proxy from. A proxy is its address; `provider`
+-- says which provider's list it came from (NULL = entered by hand),
+-- and a fetch of that list replaces exactly its rows. Credentials are
+-- both set or both absent; without them each isolation group offers
+-- fresh ones of its own.
+--
+-- Changing the pool changes what a connection over it is, so a write
+-- here forgets, in its own transaction, every prefix-cache key outside
+-- the trust domain the eidola backend resolves to after it.
+-- ============================================================
+CREATE TABLE socks_proxy (
+    host        TEXT NOT NULL,
+    port        INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    username    TEXT,
+    password    TEXT,
+    provider    TEXT CHECK (provider IN ('mullvad')),
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (host, port),
+    CHECK ((username IS NULL) = (password IS NULL))
 );
 
 -- The eidola and local backends are singletons; externally
@@ -226,7 +289,7 @@ CREATE TABLE connection (
     provider_id       TEXT NOT NULL REFERENCES provider(id),
     base_url          TEXT NOT NULL,
     transport         TEXT NOT NULL CHECK (transport IN (
-                          'tor', 'clearnet', 'ohttp'
+                          'tor', 'clearnet', 'ohttp', 'socks5h'
                       )),
     attestation_hash  TEXT REFERENCES attestation(hash),
     opened_at         INTEGER NOT NULL,

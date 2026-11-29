@@ -78,8 +78,20 @@ pub enum Error {
     #[error("TLS configuration error: {0}")]
     Tls(String),
 
-    /// Dialing a host-provided stream, or the TLS handshake over it, failed
-    /// (`pipe`): nothing was attested.
+    /// The dialer could not open a stream (`pipe`): nothing was sent and
+    /// nothing was attested. The dialer's own error is kept as the source, so
+    /// a caller can read a dialer's typed reason out of it
+    /// (`source.get_ref()` and a downcast to the dialer's error type).
+    #[error("connection failed: dial {target}: {source}")]
+    Dial {
+        /// `host:port`, as dialed.
+        target: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The TLS handshake over a dialed stream failed (`pipe`): nothing was
+    /// attested.
     #[error("connection failed: {0}")]
     Connect(String),
 

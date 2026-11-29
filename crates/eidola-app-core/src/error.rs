@@ -97,6 +97,45 @@ pub enum AppError {
     #[error("attestation failed: {message}")]
     Attestation { message: String },
 
+    /// A request to a backend whose transport resolves to Tor (or the
+    /// updater's, under the profile's transport) could not be carried by
+    /// Tor, for the reason given. Nothing of the request was sent, and
+    /// nothing fell back to another transport. Typed so a surface can say
+    /// what is wrong (an update required, Tor still starting or blocked, a
+    /// refusal at the exit) in its own words.
+    #[error("{failure}")]
+    Tor { failure: crate::tor::TorFailure },
+
+    /// A request to a backend whose transport resolves to `socks5h` (or the
+    /// updater's, under the profile's transport) could not be carried by the
+    /// SOCKS pool, for the reason given: no proxies, a proxy unreachable (as
+    /// a VPN's in-tunnel proxies are with the VPN off), its authentication
+    /// or the connection refused, or a timeout. Nothing of the request was
+    /// sent, nothing was retried through another proxy, and nothing fell back
+    /// to another transport.
+    #[error("{failure}")]
+    Socks { failure: crate::socks::SocksFailure },
+
+    /// A transport this core cannot carry was asked of a backend: Tor or the
+    /// SOCKS pool on a core whose network or files its host owns (the mobile
+    /// app), or on the wasm32 build. Refused before anything was written.
+    #[error("this build of Eidola cannot reach a backend over {transport}")]
+    TransportUnsupported {
+        transport: crate::backends::BackendTransport,
+    },
+
+    /// An external backend cannot be reached over `transport`, for the
+    /// reason given: anything but a direct connection needs an `https` URL
+    /// whose host is neither this machine nor its local network. Refused when
+    /// the setting or the URL is written, and at every request while the row
+    /// resolves to such a transport (the profile's transport can change
+    /// under it); nothing was sent.
+    #[error("this backend cannot be reached over {transport}: {refusal}")]
+    TransportTargetRefused {
+        transport: crate::backends::BackendTransport,
+        refusal: crate::backends::TransportTargetRefusal,
+    },
+
     /// This wasm32 core was built without a host's dialer
     /// (`AppCore::with_host_network`), the only transport that target has, so
     /// no client could be built and nothing was sent.
@@ -415,6 +454,15 @@ impl std::fmt::Display for IssuerKeyRefusal {
 impl AppError {
     /// Classify a transport error, surfacing attestation failures explicitly.
     pub(crate) fn from_request(e: crate::transport::Error) -> Self {
+        if let Some(failure) = e.tor_failure() {
+            return AppError::Tor { failure };
+        }
+        if let Some(failure) = e.socks_failure() {
+            return AppError::Socks { failure };
+        }
+        if let Some((transport, refusal)) = e.target_refusal() {
+            return AppError::TransportTargetRefused { transport, refusal };
+        }
         let chain = request_error_text(e);
         if chain.contains("measurement") && chain.contains("allowed") {
             return AppError::Attestation {

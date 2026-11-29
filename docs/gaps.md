@@ -46,17 +46,46 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 **Why it matters.** Even with strong encryption, network observers (ISPs, Wi-Fi operators, transit providers, or the hosting network) can infer a lot from packet sizes and timing — when you are active, roughly how long conversations run, and how much text you send.
 
-**Where things stand today.** Eidola's [traffic shaping](architecture.md#traffic-shaping) hides individual token sizes and inter-token rhythm on both network hops by sending fixed-size frames on a fixed clock tick and padding non-streaming responses to size buckets. On the client-to-gateway hop, Eidola's own clients also pad every chat request with trailing spaces to power-of-two size buckets (at least 4 KiB, capped at the gateway's request limit), hiding exact per-turn byte growth — including automatic continuations and tool loops — except when a conversation crosses into a larger bucket. However, connection patterns, total response duration, coarse bucket climbs on long conversations, and **unpadded requests on the gateway-to-engine hop** remain visible (and third-party clients calling the gateway's OpenAI-compatible endpoint directly are padded only if they pad themselves). Users who need stronger metadata protection today can route Eidola through Tor.
+**Where things stand today.** Eidola's [traffic shaping](architecture.md#traffic-shaping) hides individual token sizes and inter-token rhythm on both network hops by sending fixed-size frames on a fixed clock tick and padding non-streaming responses to size buckets. On the client-to-gateway hop, Eidola's own clients also pad every chat request with trailing spaces to power-of-two size buckets (at least 4 KiB, capped at the gateway's request limit), hiding exact per-turn byte growth — including automatic continuations and tool loops — except when a conversation crosses into a larger bucket. However, connection patterns, total response duration, coarse bucket climbs on long conversations, and **unpadded requests on the gateway-to-engine hop** remain visible (and third-party clients calling the gateway's OpenAI-compatible endpoint directly are padded only if they pad themselves). The desktop app's [Tor transport](#the-tor-transport) changes who can observe this, not what they see.
 
-**Direction.** Extending request-body padding to the gateway-to-engine hop (tracked in issue [#620](https://github.com/eidola-ai/eidola/issues/620)) is the most straightforward next step for closing the remaining request-size leak between enclaves. Over the longer term, we are considering transport options such as a Tor hidden service or independent oblivious HTTP (oHTTP) relays to obscure broader traffic patterns.
+**Direction.** Extending request-body padding to the gateway-to-engine hop (tracked in issue [#620](https://github.com/eidola-ai/eidola/issues/620)) is the most straightforward next step for closing the remaining request-size leak between enclaves. Over the longer term, we are considering transport options such as a Tor onion service or independent oblivious HTTP (oHTTP) relays to obscure broader traffic patterns.
 
 ### Network identity
 
 **Why it matters.** Your IP address is itself an identifier. Even if Eidola's servers never log IP addresses, a network observer watching traffic into our infrastructure could see the same IP address authenticate to the linked account surface (or visit Stripe checkout) and shortly afterward make anonymous inference requests — undermining application-layer unlinkability at the network layer.
 
-**Where things stand today.** Eidola never persists or logs client IP addresses in application code, but cannot hide your IP from the internet path between you and our servers. Users who want network-identity separation today should connect through Tor or a reputable, high-traffic VPN.
+**Where things stand today.** Eidola never persists or logs client IP addresses in application code, but cannot hide your IP from the internet path between you and our servers on its own. The desktop app can reach Eidola over [Tor](#the-tor-transport), which hides your address from Eidola on every request, your account's included; a reputable, high-traffic VPN separates it too.
 
 **Direction.** We are interested in partnering with independent organizations to operate network-terminating relays — such as oHTTP or MASQUE — so that no single party, Eidola included, sees both your network identity and your requests.
+
+### The Tor transport
+
+**Why it matters.** With Tor turned on for the Eidola service, the desktop app sends every request to Eidola over Tor, on circuits that follow what is already linked: one conversation's requests may share a circuit while they share a prefix-cache key, and everything else — every account request, issuance and recovery included — gets a circuit of its own ([Architecture](architecture.md#reaching-eidola-over-tor)). Tor hides where you are, but not everything about what you do.
+
+**Where things stand today.** Several things remain visible:
+
+- **Timing and sizes.** When requests happen, their size buckets, and how long answers run are visible at the Tor exit and at the gateway, just as they are directly. Anyone who can watch both your traffic into Tor and requests arriving at Eidola can correlate them.
+- **A small crowd.** Your anonymity is that of the Tor users of Eidola active at the same time, which may be few.
+- **Just-in-time conversion.** A token converted immediately before the request it pays for is paired with that request by timing, whatever the transport ([Just-in-time issuance timing](#just-in-time-issuance-timing)).
+- **Your own network** can see that you use Tor, and the app offers no bridges for networks that block it.
+- **Desktop only.** The mobile app's network belongs to its native shell, and it does not offer Tor.
+
+**Direction.** An onion service for the gateway would keep requests inside Tor end to end. A VPN provider's SOCKS proxies are supported as an alternative for people who already pay for one ([SOCKS proxies](#socks-proxies)).
+
+### SOCKS proxies
+
+**Why it matters.** With the SOCKS transport, the desktop app sends Eidola's traffic through a pool of SOCKS5 proxies, usually your VPN provider's in-tunnel proxies, one proxy per isolation group ([Architecture](architecture.md#reaching-eidola-through-socks-proxies)). Eidola sees the proxies' exit addresses instead of yours, but your provider is in a position Tor spreads across several relays.
+
+**Where things stand today.** What Tor leaves visible stays visible here too: timing, size buckets, and a small crowd of people using the same exits. Beyond that:
+
+- **Your provider sees everything around the traffic.** It knows your account, your real address, and every connection you make through its proxies: when, to where, and how much. It cannot read your requests, which TLS protects end to end with the gateway's enclave, but it can link all your groups to you.
+- **Exits vary only by server.** Each proxy has one exit address. Your requests leave from different addresses only because their groups were given different servers' proxies, so a small pool gives Eidola few addresses to tell your groups apart by, and a pool of one gives it one.
+- **Groups can share an exit.** When more groups are active than the pool has proxies, some share a proxy, and Eidola sees their requests come from one address at the same time.
+- **The proxy is not authenticated.** The app reaches a proxy by its address and checks nothing about it. Turning your VPN off makes in-tunnel proxies unreachable, so requests fail rather than leave from your address, but something on your local network that answers at a proxy's address would carry your traffic and see where it goes.
+- **No retry.** A request whose proxy fails is not moved to another; it fails, and the next group may be given another proxy.
+- **Desktop only**, as for Tor.
+
+**Direction.** Retrying a failed connection through another proxy, and a pool that learns which proxies are down, would make the transport less brittle without sending anything another way.
 
 ## Anonymous credits
 

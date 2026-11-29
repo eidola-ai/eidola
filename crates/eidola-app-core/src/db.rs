@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 23;
+const LATEST_VERSION: i64 = 26;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -612,8 +612,9 @@ async fn ensure_default_template_tx_body(conn: &Connection, now: i64) -> Result<
 async fn ensure_default_backends(conn: &Connection) -> Result<(), AppError> {
     let now = crate::now_ms();
     conn.execute(
-        "INSERT OR IGNORE INTO backend (id, kind, display_name, enabled, created_at, updated_at) \
-         VALUES ('eidola', 'eidola', 'Eidola', 1, ?1, ?1)",
+        "INSERT OR IGNORE INTO backend \
+         (id, kind, display_name, enabled, transport, created_at, updated_at) \
+         VALUES ('eidola', 'eidola', 'Eidola', 1, 'default', ?1, ?1)",
         (Value::Integer(now),),
     )
     .await
@@ -896,6 +897,43 @@ pub async fn list_pending_issuances(
         });
     }
     Ok(out)
+}
+
+/// Release the holds of a request that **never left**: delete each input's
+/// spend row (`pre_credential`, type `refund`) that has no successor yet, so
+/// its credential reads `active` again. Only for a request the transport
+/// proved was never written to any connection — then no server saw its spend
+/// proof or the nullifier it reveals, and the credential is as it was before
+/// the spend began. All inputs in one transaction. Returns how many were
+/// released.
+pub async fn release_unsent_spend(conn: &Connection, ids: &[String]) -> Result<usize, AppError> {
+    begin_write(conn).await?;
+    let released = async {
+        let mut n = 0;
+        for id in ids {
+            n += conn
+                .execute(
+                    "DELETE FROM pre_credential WHERE id = ?1 AND type = 'refund' \
+                     AND NOT EXISTS (SELECT 1 FROM credential c \
+                                     WHERE c.pre_credential_id = pre_credential.id)",
+                    (Value::Text(id.clone()),),
+                )
+                .await
+                .map_err(AppError::db)? as usize;
+        }
+        Ok::<usize, AppError>(n)
+    }
+    .await;
+    match released {
+        Ok(n) => {
+            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
 }
 
 /// Mark an issuance the server answered as debiting nothing, so recovery
@@ -1333,6 +1371,10 @@ pub struct BackendRow {
     pub hardware_root_ca: Option<String>,
     /// `eidola` only: PEM ASK certificate override; `None` = vendor chain.
     pub hardware_intermediate_ca: Option<String>,
+    /// What its requests are carried over, as the column spells it
+    /// (`crate::backends::TransportSetting`): `default`, `direct` or `tor`;
+    /// always `direct` for a local engine.
+    pub transport: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub removed_at: Option<i64>,
@@ -1356,12 +1398,13 @@ fn backend_row_from(row: &turso::Row) -> Result<BackendRow, AppError> {
         created_at: row.get::<i64>(13).map_err(AppError::db)?,
         updated_at: row.get::<i64>(14).map_err(AppError::db)?,
         removed_at: row.get::<Option<i64>>(15).map_err(AppError::db)?,
+        transport: row.get::<String>(16).map_err(AppError::db)?,
     })
 }
 
 const BACKEND_COLUMNS: &str = "id, kind, display_name, enabled, base_url, api_key, \
      models_dir, model_overrides, engine_path, auto_start, trusted_measurements, \
-     hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, removed_at";
+     hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, removed_at, transport";
 
 /// List backends, soft-removed rows excluded. Singletons first (eidola,
 /// then local), then externals in creation order — the stable presentation
@@ -1418,7 +1461,8 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
             "UPDATE backend SET kind = ?2, display_name = ?3, enabled = ?4, base_url = ?5, \
              api_key = ?6, models_dir = ?7, model_overrides = ?8, engine_path = ?9, \
              auto_start = ?10, trusted_measurements = ?11, hardware_root_ca = ?12, \
-             hardware_intermediate_ca = ?13, updated_at = ?14, removed_at = NULL WHERE id = ?1",
+             hardware_intermediate_ca = ?13, updated_at = ?14, transport = ?15, \
+             removed_at = NULL WHERE id = ?1",
             (
                 Value::Text(row.id.clone()),
                 Value::Text(row.kind.clone()),
@@ -1434,6 +1478,7 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
                 opt_text(&row.hardware_root_ca),
                 opt_text(&row.hardware_intermediate_ca),
                 Value::Integer(row.updated_at),
+                Value::Text(row.transport.clone()),
             ),
         )
         .await
@@ -1443,8 +1488,8 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
     conn.execute(
         "INSERT INTO backend (id, kind, display_name, enabled, base_url, api_key, \
          models_dir, model_overrides, engine_path, auto_start, trusted_measurements, \
-         hardware_root_ca, hardware_intermediate_ca, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+         hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, transport) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         (
             Value::Text(row.id.clone()),
             Value::Text(row.kind.clone()),
@@ -1461,6 +1506,7 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
             opt_text(&row.hardware_intermediate_ca),
             Value::Integer(row.created_at),
             Value::Integer(row.updated_at),
+            Value::Text(row.transport.clone()),
         ),
     )
     .await
@@ -1507,6 +1553,7 @@ pub async fn update_backend_config(
     trusted_measurements: Option<Option<&str>>,
     hardware_root_ca: Option<Option<&str>>,
     hardware_intermediate_ca: Option<Option<&str>>,
+    transport: Option<&str>,
     now: i64,
 ) -> Result<bool, AppError> {
     // Build the SET list dynamically; every branch binds positionally.
@@ -1616,6 +1663,14 @@ pub async fn update_backend_config(
                 Some(c) => Value::Text(c.to_string()),
                 None => Value::Null,
             },
+            &mut params,
+            &mut sets,
+        );
+    }
+    if let Some(transport) = transport {
+        bind(
+            "transport",
+            Value::Text(transport.to_string()),
             &mut params,
             &mut sets,
         );
@@ -1876,6 +1931,12 @@ pub(crate) enum ClaimOutcome {
     /// participant answers there with another model than the request's:
     /// nothing was stored, and the request carries no key of the lineage's.
     Unsendable,
+    /// The request goes out on a client that carries one of the lineage's
+    /// keys (`crate::client_pool`), and that key is no longer the one the
+    /// rotation rule would send: nothing was stored or stamped, and the
+    /// request carries no key of the lineage's. The lineage's next key is
+    /// minted on a fresh client, so no connection carries two keys.
+    Moved,
 }
 
 #[cfg(test)]
@@ -1883,7 +1944,7 @@ impl ClaimOutcome {
     fn claimed(self) -> Option<crate::prefix_cache::CacheKey> {
         match self {
             ClaimOutcome::Claimed(key, _) => Some(key),
-            ClaimOutcome::Unsendable => None,
+            ClaimOutcome::Unsendable | ClaimOutcome::Moved => None,
         }
     }
 }
@@ -1924,6 +1985,14 @@ impl ClaimOutcome {
 /// that model a fresh key after the change, for a return to it to find
 /// standing.
 ///
+/// **A request on a client that already carries one of the lineage's keys
+/// (`carrying`) is handed that key or none.** The client's connections have
+/// carried that key's requests, so a successor sent on them would link the
+/// two keys through the connection. If the stored key is still `carrying` and
+/// the rotation rule keeps it, it is reused as usual; otherwise the claim is
+/// [`ClaimOutcome::Moved`] and writes nothing, and the lineage's next key is
+/// minted by a request on a fresh client (`carrying` `None`).
+///
 /// Decided at the write, in one `BEGIN IMMEDIATE`: two turns of one lineage
 /// racing each other (a regeneration beside a reply, a driven turn beside a
 /// human's) both read the row the other wrote, so they share a key or one of
@@ -1931,6 +2000,7 @@ impl ClaimOutcome {
 /// different keys each believes current. An error only when the store fails
 /// or a fresh key was due and the OS could not supply randomness. Emits
 /// nothing: no surface reads a key.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn claim_prefix_cache_key(
     conn: &Connection,
     space_id: &str,
@@ -1938,6 +2008,7 @@ pub(crate) async fn claim_prefix_cache_key(
     selection: &str,
     weights: Option<&str>,
     scope: &crate::prefix_cache::CacheScope,
+    carrying: Option<crate::prefix_cache::KeyIdentity>,
     now: i64,
 ) -> Result<ClaimOutcome, AppError> {
     begin_write(conn).await?;
@@ -1948,6 +2019,7 @@ pub(crate) async fn claim_prefix_cache_key(
         selection,
         weights,
         scope,
+        carrying,
         now,
     )
     .await;
@@ -1967,6 +2039,7 @@ pub(crate) async fn claim_prefix_cache_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn claim_prefix_cache_key_body(
     conn: &Connection,
     space_id: &str,
@@ -1974,6 +2047,7 @@ async fn claim_prefix_cache_key_body(
     selection: &str,
     weights: Option<&str>,
     scope: &crate::prefix_cache::CacheScope,
+    carrying: Option<crate::prefix_cache::KeyIdentity>,
     now: i64,
 ) -> Result<(ClaimOutcome, bool), AppError> {
     use crate::prefix_cache::{CacheKey, Claim, StoredKeyAge, decide, key_model, mint};
@@ -2041,6 +2115,20 @@ async fn claim_prefix_cache_key_body(
         stored = Some((age, generation, bytes));
     }
     drop(rows);
+
+    if let Some(carrying) = carrying {
+        let still_carried = stored.as_ref().is_some_and(|(age, generation, _)| {
+            KeyIdentity {
+                generation: *generation,
+                created_at: age.created_at,
+            } == carrying
+                && decide(Some(age), &model, &scope.trust_domain, &scope.policy, now)
+                    == Claim::Reuse
+        });
+        if !still_carried {
+            return Ok((ClaimOutcome::Moved, false));
+        }
+    }
 
     if let Some((age, generation, bytes)) = &stored
         && decide(Some(age), &model, &scope.trust_domain, &scope.policy, now) == Claim::Reuse
@@ -10059,6 +10147,186 @@ pub async fn list_credential_lifecycle(
 }
 
 // ---------------------------------------------------------------------------
+// Network settings
+// ---------------------------------------------------------------------------
+
+/// The profile's transport (`network_settings.transport`), as the column
+/// spells it, or `None` when the singleton has never been written (which
+/// reads as `direct`).
+pub async fn get_network_transport(conn: &Connection) -> Result<Option<String>, AppError> {
+    let mut stmt = conn
+        .prepare("SELECT transport FROM network_settings WHERE id = 1")
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    match rows.next().await.map_err(AppError::db)? {
+        Some(row) => Ok(Some(row.get::<String>(0).map_err(AppError::db)?)),
+        None => Ok(None),
+    }
+}
+
+/// Write the profile's transport.
+pub async fn set_network_transport(
+    conn: &Connection,
+    transport: &str,
+    now: i64,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO network_settings (id, transport, updated_at) VALUES (1, ?1, ?2) \
+         ON CONFLICT(id) DO UPDATE SET transport = ?1, updated_at = ?2",
+        (Value::Text(transport.to_string()), Value::Integer(now)),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+/// The SOCKS pool's preset, as stored: the provider, its countries (a JSON
+/// array) and when its list was last fetched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SocksPresetRow {
+    pub provider: Option<String>,
+    pub countries: Option<String>,
+    pub refreshed_at: Option<i64>,
+}
+
+/// The SOCKS pool's preset (all `None` when none was ever set).
+pub async fn get_socks_preset(conn: &Connection) -> Result<SocksPresetRow, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT socks_preset, socks_preset_countries, socks_refreshed_at \
+             FROM network_settings WHERE id = 1",
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    match rows.next().await.map_err(AppError::db)? {
+        Some(row) => Ok(SocksPresetRow {
+            provider: row.get::<Option<String>>(0).map_err(AppError::db)?,
+            countries: row.get::<Option<String>>(1).map_err(AppError::db)?,
+            refreshed_at: row.get::<Option<i64>>(2).map_err(AppError::db)?,
+        }),
+        None => Ok(SocksPresetRow::default()),
+    }
+}
+
+/// Write the SOCKS pool's preset.
+pub async fn set_socks_preset(
+    conn: &Connection,
+    preset: &SocksPresetRow,
+    now: i64,
+) -> Result<(), AppError> {
+    let text = |v: &Option<String>| v.clone().map(Value::Text).unwrap_or(Value::Null);
+    conn.execute(
+        "INSERT INTO network_settings \
+           (id, socks_preset, socks_preset_countries, socks_refreshed_at, updated_at) \
+         VALUES (1, ?1, ?2, ?3, ?4) \
+         ON CONFLICT(id) DO UPDATE SET socks_preset = ?1, socks_preset_countries = ?2, \
+           socks_refreshed_at = ?3, updated_at = ?4",
+        (
+            text(&preset.provider),
+            text(&preset.countries),
+            preset
+                .refreshed_at
+                .map(Value::Integer)
+                .unwrap_or(Value::Null),
+            Value::Integer(now),
+        ),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+/// One `socks_proxy` row.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SocksProxyRow {
+    pub host: String,
+    pub port: i64,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub provider: Option<String>,
+}
+
+/// Every proxy of the SOCKS pool, by address.
+pub async fn list_socks_proxies(conn: &Connection) -> Result<Vec<SocksProxyRow>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT host, port, username, password, provider FROM socks_proxy \
+             ORDER BY host, port",
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        out.push(SocksProxyRow {
+            host: row.get::<String>(0).map_err(AppError::db)?,
+            port: row.get::<i64>(1).map_err(AppError::db)?,
+            username: row.get::<Option<String>>(2).map_err(AppError::db)?,
+            password: row.get::<Option<String>>(3).map_err(AppError::db)?,
+            provider: row.get::<Option<String>>(4).map_err(AppError::db)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Add a proxy, or replace the one at its address.
+pub async fn put_socks_proxy(
+    conn: &Connection,
+    proxy: &SocksProxyRow,
+    now: i64,
+) -> Result<(), AppError> {
+    let text = |v: &Option<String>| v.clone().map(Value::Text).unwrap_or(Value::Null);
+    conn.execute(
+        "INSERT INTO socks_proxy (host, port, username, password, provider, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(host, port) DO UPDATE SET username = ?3, password = ?4, provider = ?5",
+        (
+            Value::Text(proxy.host.clone()),
+            Value::Integer(proxy.port),
+            text(&proxy.username),
+            text(&proxy.password),
+            text(&proxy.provider),
+            Value::Integer(now),
+        ),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+/// Remove the proxy at `host:port`; whether there was one.
+pub async fn remove_socks_proxy(
+    conn: &Connection,
+    host: &str,
+    port: i64,
+) -> Result<bool, AppError> {
+    let removed = conn
+        .execute(
+            "DELETE FROM socks_proxy WHERE host = ?1 AND port = ?2",
+            (Value::Text(host.to_string()), Value::Integer(port)),
+        )
+        .await
+        .map_err(AppError::db)?;
+    Ok(removed > 0)
+}
+
+/// Remove every proxy that came from `provider`'s list.
+pub async fn remove_provider_socks_proxies(
+    conn: &Connection,
+    provider: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "DELETE FROM socks_proxy WHERE provider = ?1",
+        (Value::Text(provider.to_string()),),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // The local inference proxy
 // ---------------------------------------------------------------------------
 
@@ -10480,6 +10748,7 @@ mod tests {
                 trusted_measurements: None,
                 hardware_root_ca: None,
                 hardware_intermediate_ca: None,
+                transport: "direct".into(),
                 created_at: 1,
                 updated_at: 1,
                 removed_at: None,
@@ -10660,7 +10929,7 @@ mod tests {
         // back over where the old key lay.
         let selection = "a-model-with-a-long-name/".repeat(8);
         set_agent_model(&conn, &agent, &selection).await;
-        claim_prefix_cache_key(&conn, "s", &agent, &selection, None, &scope, 10_000)
+        claim_prefix_cache_key(&conn, "s", &agent, &selection, None, &scope, None, 10_000)
             .await
             .unwrap()
             .claimed()
@@ -10676,6 +10945,7 @@ mod tests {
             &selection,
             Some(&weights),
             &scope,
+            None,
             10_001,
         )
         .await
@@ -10728,7 +10998,7 @@ mod tests {
             .id
             .clone();
         set_agent_model(&conn, &agent, "m").await;
-        claim_prefix_cache_key(&conn, "p", &agent, "m", None, &cache_scope("d"), 10)
+        claim_prefix_cache_key(&conn, "p", &agent, "m", None, &cache_scope("d"), None, 10)
             .await
             .unwrap()
             .claimed()
@@ -10761,7 +11031,7 @@ mod tests {
         set_agent_model(&conn, &agent, "m").await;
         let scope = cache_scope("d");
         assert!(
-            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, 10)
+            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, None, 10)
                 .await
                 .unwrap()
                 .claimed()
@@ -10776,7 +11046,7 @@ mod tests {
             "the archival forgot the key"
         );
         assert!(matches!(
-            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, 30)
+            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, None, 30)
                 .await
                 .unwrap(),
             ClaimOutcome::Unsendable
@@ -10798,7 +11068,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(
-            claim_prefix_cache_key(&conn, "o", &agent, "m", None, &scope, 40)
+            claim_prefix_cache_key(&conn, "o", &agent, "m", None, &scope, None, 40)
                 .await
                 .unwrap(),
             ClaimOutcome::Unsendable
@@ -10832,7 +11102,7 @@ mod tests {
         let claim = |model: &'static str, now: i64| {
             let (conn, agent, scope) = (conn.clone(), agent.clone(), scope.clone());
             async move {
-                claim_prefix_cache_key(&conn, "s", &agent, model, None, &scope, now)
+                claim_prefix_cache_key(&conn, "s", &agent, model, None, &scope, None, now)
                     .await
                     .unwrap()
             }
@@ -10893,7 +11163,7 @@ mod tests {
         let claim_in = |space: &'static str, model: &'static str| {
             let (conn, agent, scope) = (conn.clone(), agent.clone(), scope.clone());
             async move {
-                claim_prefix_cache_key(&conn, space, &agent, model, None, &scope, 50)
+                claim_prefix_cache_key(&conn, space, &agent, model, None, &scope, None, 50)
                     .await
                     .unwrap()
             }
@@ -10930,12 +11200,30 @@ mod tests {
             .clone();
         set_agent_model(&conn, &agent_a, "m").await;
         set_agent_model(&conn, &agent_b, "m").await;
-        claim_prefix_cache_key(&conn, "a", &agent_a, "m", None, &cache_scope("old"), 10)
-            .await
-            .unwrap();
-        claim_prefix_cache_key(&conn, "b", &agent_b, "m", None, &cache_scope("new"), 10)
-            .await
-            .unwrap();
+        claim_prefix_cache_key(
+            &conn,
+            "a",
+            &agent_a,
+            "m",
+            None,
+            &cache_scope("old"),
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+        claim_prefix_cache_key(
+            &conn,
+            "b",
+            &agent_b,
+            "m",
+            None,
+            &cache_scope("new"),
+            None,
+            10,
+        )
+        .await
+        .unwrap();
         begin_write(&conn).await.unwrap();
         assert_eq!(forget_cache_keys_outside(&conn, "new").await.unwrap(), 1);
         conn.execute("COMMIT", ()).await.unwrap();

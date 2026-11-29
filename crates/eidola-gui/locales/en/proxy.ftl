@@ -6,7 +6,7 @@
 # exists only in another locale is a build error.
 #
 # The pane's *nav* label is deliberately not here: it is an English literal
-# beside the other five, and it is also what the nav row's probe name derives
+# beside the others, and it is also what the nav row's probe name derives
 # from — and a probe name is a stable selector that must never localize.
 
 # What the pane is for, above everything else on it. The Record claim is

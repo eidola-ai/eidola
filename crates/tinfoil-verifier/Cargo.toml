@@ -102,7 +102,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 # freshly handshaked connection into the stream the check drives.
 tower = { version = "0.5", default-features = false }
 hyper = { version = "1", default-features = false }
-hyper-util = { version = "0.1", default-features = false }
+# The direct dialer (`pipe::TcpDialer`) connects through hyper-util's
+# connector, for its Happy Eyeballs and socket options; reqwest already
+# brings in hyper-util with these features.
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "tokio"] }
 http = "1"
 
 # Async runtime; `net` for the native `pipe::TcpDialer`.
