@@ -20,6 +20,7 @@ use pulldown_cmark::{
 
 use crate::content::{Heading, docs_route};
 use crate::diagram;
+use crate::render::escape_html;
 
 const GITHUB_BLOB_BASE: &str = "https://github.com/eidola-ai/eidola/blob/main";
 
@@ -256,6 +257,49 @@ fn mark_ordered_list_widths(events: &mut [Event]) {
     }
 }
 
+/// Write each code block as the app draws one: a label row naming the
+/// language (the whole info string, as the editor shows it), the code,
+/// and an empty closing row. `site.css` styles `.code-block`.
+fn frame_code_blocks(events: &mut Vec<Event>) {
+    let mut i = 0;
+    while i < events.len() {
+        let info = match &events[i] {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => info.to_string(),
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => String::new(),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let end = events[i..]
+            .iter()
+            .position(|e| matches!(e, Event::End(TagEnd::CodeBlock)))
+            .map(|off| i + off)
+            .unwrap_or(events.len() - 1);
+        let code: String = events[i + 1..end]
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text(t) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let lang = info.split_whitespace().next().unwrap_or("");
+        let class = if lang.is_empty() {
+            String::new()
+        } else {
+            format!(" class=\"language-{}\"", escape_html(lang))
+        };
+        let html = format!(
+            "<div class=\"code-block\"><div class=\"code-label\">{}</div>\
+             <pre><code{class}>{}</code></pre><div class=\"code-label\"></div></div>\n",
+            escape_html(info.trim()),
+            escape_html(&code),
+        );
+        events.splice(i..=end, [Event::Html(CowStr::from(html))]);
+        i += 1;
+    }
+}
+
 /// pulldown-cmark aligns a table column with a `style` attribute on each
 /// cell, which the page's content security policy refuses, so no column
 /// was ever aligned; a class `site.css` styles does the same work.
@@ -397,6 +441,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
     }
 
     mark_ordered_list_widths(&mut events);
+    frame_code_blocks(&mut events);
 
     let mut out = String::new();
     html::push_html(&mut out, events.into_iter());
@@ -558,6 +603,27 @@ mod tests {
         );
         assert!(r.html.contains("<td class=\"align-center\">2</td>"));
         assert!(r.html.contains("<th class=\"align-right\">c</th>"));
+    }
+
+    #[test]
+    fn a_code_block_is_framed_with_its_language() {
+        let r = render("```rust title=x\nfn main() { 1 < 2 }\n```\n", "").unwrap();
+        assert!(
+            r.html.contains(
+                "<div class=\"code-block\"><div class=\"code-label\">rust title=x</div>\
+                 <pre><code class=\"language-rust\">fn main() { 1 &lt; 2 }\n</code></pre>\
+                 <div class=\"code-label\"></div></div>"
+            ),
+            "{}",
+            r.html
+        );
+        let r = render("```\nplain\n```\n", "").unwrap();
+        assert!(
+            r.html
+                .contains("<div class=\"code-label\"></div><pre><code>plain\n</code></pre>"),
+            "{}",
+            r.html
+        );
     }
 
     #[test]

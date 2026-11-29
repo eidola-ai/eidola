@@ -84,6 +84,7 @@ body {
   :root.circadian-ready .site-header,
   :root.circadian-ready a,
   :root.circadian-ready pre,
+  :root.circadian-ready .code-block,
   :root.circadian-ready code,
   :root.circadian-ready blockquote,
   :root.circadian-ready blockquote::before,
@@ -290,19 +291,43 @@ main.prose {
   font-size: 1em;
 }
 
-/* Fenced blocks keep the data-mono face. */
-.prose pre {
-  font-family: ui-monospace, Menlo, Consolas, monospace;
-  font-size: 13px;
-  line-height: 1.55;
-  padding: 14px 16px;
-  overflow-x: auto;
+/* A code block as the app draws one (the editor's code block in read
+ * mode): Menlo at the app's 14px mono size on the body's leading, on the
+ * muted ground with rounded corners, a label row naming the language
+ * above the code and an empty row below it, and the code itself on a
+ * strip 4% darker (`code_block_content_background`) running the block's
+ * full width. 12px pads the block and the strip (`code_block_padding`,
+ * `code_block_content_padding_y`). The generator writes the markup. */
+.prose .code-block {
+  margin: var(--block-gap) 0;
   background: var(--muted);
-  border: 1px solid var(--border);
   border-radius: var(--radius);
+  font-family: Menlo, ui-monospace, Consolas, monospace;
+  font-size: 14px;
+  line-height: 1.65;
 }
 
-.prose pre code {
+.prose .code-label {
+  box-sizing: border-box;
+  height: calc(12px + 1.65em);
+  padding: 12px 12px 0;
+  white-space: pre;
+  overflow: hidden;
+}
+
+.prose .code-label:last-child {
+  padding: 0 12px 12px;
+}
+
+.prose .code-block pre {
+  margin: 0;
+  padding: 12px;
+  overflow-x: auto;
+  background: hsl(from var(--muted) h s calc(l - 4));
+  font: inherit;
+}
+
+.prose .code-block code {
   font: inherit;
 }
 
