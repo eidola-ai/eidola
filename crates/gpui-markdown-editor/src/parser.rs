@@ -69,6 +69,10 @@ pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     // its own over the source bytes it replaces, which the walker keeps
     // as `NodeKind::Typographic` (`typographic_display`).
     opts.insert(Options::ENABLE_SMART_PUNCTUATION);
+    // Heading attributes (`# Title {#id .class}`), as the website takes
+    // them: the walker hides the attribute block with the `#`s
+    // (`mark_heading_attributes`).
+    opts.insert(Options::ENABLE_HEADING_ATTRIBUTES);
 
     let mut walker = Walker::new(markdown);
     let frontmatter = frontmatter(markdown, opts);
@@ -186,8 +190,17 @@ impl<'a> Walker<'a> {
     fn start(&mut self, tag: Tag<'_>, range: Range<usize>) {
         match tag {
             Tag::Paragraph => self.push_frame(SyntaxNode::new(NodeKind::Paragraph, range)),
-            Tag::Heading { level, .. } => {
-                let kind = self.heading_kind(level as u8, &range);
+            Tag::Heading {
+                level,
+                id,
+                classes,
+                attrs,
+            } => {
+                let has_attributes = id.is_some() || !classes.is_empty() || !attrs.is_empty();
+                let mut kind = self.heading_kind(level as u8, &range);
+                if has_attributes {
+                    self.mark_heading_attributes(&mut kind, &range);
+                }
                 self.push_frame(SyntaxNode::new(kind, range));
             }
             Tag::CodeBlock(CodeBlockKind::Fenced(lang)) => {
@@ -364,6 +377,38 @@ impl<'a> Walker<'a> {
         let end = r.end.min(self.source.len());
         let start = r.start.min(end);
         &self.source[start..end]
+    }
+
+    /// A heading's attribute block (`# Title {#id .class}`) is markup, as
+    /// the website treats it (it becomes the heading's id and class): a
+    /// delimiter hidden with the `#`s, its leading whitespace included,
+    /// and taken out of the content.
+    fn mark_heading_attributes(&self, kind: &mut NodeKind, range: &Range<usize>) {
+        let NodeKind::Heading {
+            content_range,
+            delimiter_ranges,
+            ..
+        } = kind
+        else {
+            return;
+        };
+        let line_end = self
+            .slice(range)
+            .find('\n')
+            .map_or(range.end, |i| range.start + i);
+        let line = &self.source[content_range.start.min(line_end)..line_end];
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        if !trimmed.ends_with('}') {
+            return;
+        }
+        let Some(open) = trimmed.rfind('{') else {
+            return;
+        };
+        let base = content_range.start.min(line_end);
+        let block_end = base + trimmed.len();
+        let ws_start = base + trimmed[..open].trim_end_matches([' ', '\t']).len();
+        delimiter_ranges.push(ws_start..block_end);
+        content_range.end = content_range.end.min(ws_start);
     }
 
     fn heading_kind(&self, level: u8, range: &Range<usize>) -> NodeKind {
@@ -767,10 +812,20 @@ impl<'a> Walker<'a> {
     fn link_delimiters(&self, range: &Range<usize>) -> (Vec<Range<usize>>, Range<usize>) {
         let bytes = self.source.as_bytes();
         let len = range.end.saturating_sub(range.start);
+        // An autolink (`<https://…>`, `<a@b.c>`): its angle brackets
+        // are its delimiters, so they hide as the website drops them.
+        if len >= 2
+            && bytes.get(range.start).copied() == Some(b'<')
+            && bytes.get(range.end - 1).copied() == Some(b'>')
+        {
+            return (
+                vec![range.start..range.start + 1, range.end - 1..range.end],
+                range.start + 1..range.end - 1,
+            );
+        }
         if len < 2 || bytes.get(range.start).copied() != Some(b'[') {
-            // Autolinks (`<https://…>`) and other unusual shapes —
-            // fall back to a no-delimiter span so cursor geometry
-            // still works on the bytes.
+            // Other unusual shapes fall back to a no-delimiter span so
+            // cursor geometry still works on the bytes.
             return (Vec::new(), range.clone());
         }
         // Find the matching `]` — first unescaped `]` after the

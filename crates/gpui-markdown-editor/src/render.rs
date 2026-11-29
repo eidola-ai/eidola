@@ -4932,6 +4932,34 @@ mod tests {
     }
 
     #[test]
+    fn a_headings_attribute_block_is_markup() {
+        let src = "## Section {#anchor .wide}\n\nbody";
+        let spec = render_with_cursor(src, src.len());
+        let heading = &spec.blocks[0];
+        let block = src.find(" {#").unwrap();
+        assert!(heading.has_hidden_range(block..block + " {#anchor .wide}".len()));
+        // The title itself stays.
+        let title = src.find("Section").unwrap();
+        assert!(!heading.has_hidden_range(title..title + 7));
+        // A brace that is just text is text.
+        let src = "## Sets like {a}\n";
+        let spec = render_with_cursor(src, src.len());
+        let brace = src.find('{').unwrap();
+        assert!(!spec.blocks[0].has_hidden_range(brace..brace + 3));
+    }
+
+    #[test]
+    fn an_autolinks_brackets_hide_as_delimiters() {
+        let src = "see <https://example.com> now";
+        let spec = render_with_cursor(src, src.len());
+        let open = src.find('<').unwrap();
+        let close = src.find('>').unwrap();
+        assert!(spec.blocks[0].has_hidden_range(open..open + 1));
+        assert!(spec.blocks[0].has_hidden_range(close..close + 1));
+        assert!(!spec.blocks[0].has_hidden_range(open + 1..close));
+    }
+
+    #[test]
     fn two_quotes_side_by_side_are_two_containers() {
         // A blank line ends a quote, so these are two `<blockquote>`s,
         // and each block's chain names its own: the element draws two
