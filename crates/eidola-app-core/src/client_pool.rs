@@ -91,7 +91,9 @@ pub(crate) enum Lineage {
         participant_id: String,
     },
     /// A downstream tool's requests through the local inference proxy, whose
-    /// key the proxy holds in memory ([`crate::proxy::cache`]).
+    /// key the proxy holds in memory ([`crate::proxy_cache`]). Only the
+    /// desktop's proxy makes one.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     Proxy(crate::proxy_cache::ProxyLineage),
 }
 

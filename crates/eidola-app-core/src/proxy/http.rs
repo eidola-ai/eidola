@@ -902,6 +902,7 @@ mod tests {
         let caller = super::super::ProxyCaller {
             key_id: "k".into(),
             auto_prompt_cache: false,
+            epoch: 0,
         };
         assert!(matches!(admit(Some(Ok(Some(caller)))), Admission::Admit(_)));
         assert!(matches!(admit(Some(Ok(None))), Admission::InvalidKey));

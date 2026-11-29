@@ -4751,3 +4751,163 @@ fn undeclared_hold(body: &serde_json::Value) -> u128 {
         + u128::from(eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens())
         + u128::from(body["max_completion_tokens"].as_u64().expect("ceiling"))
 }
+
+/// REGRESSION: **a lineage withdrawn while its request was in flight is not
+/// claimed again by that request.**
+///
+/// A request is authenticated, and only then resolved, its body read and the
+/// catalog fetched. The store's epoch was read at the end of that, so a
+/// withdrawal in between — the key's automatic caching turned off, or the key
+/// revoked — forgot the lineage and moved the epoch *before* the request read
+/// it: its claim then succeeded and kept a reusable key the reader had just
+/// taken away. The epoch is now read before the key's row, so the withdrawal
+/// is seen as a moved epoch. The resolve window stages the interleaving.
+#[test]
+fn a_lineage_withdrawn_mid_request_is_not_claimed_again() {
+    for revoke in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+            with_account(&core);
+            let key = armed(&core);
+            let id = first_key_id(&core);
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            assert!(
+                runtime
+                    .block_on(core.set_proxy_key_auto_prompt_cache(id.clone(), true))
+                    .expect("set")
+            );
+            // Automatic caching keys a request that names none; a revoked
+            // key's tool loses even the lineages it named.
+            let extra = if revoke {
+                serde_json::json!({"prompt_cache_key": "s"})
+            } else {
+                serde_json::json!({})
+            };
+            let body = completion_body(
+                &serde_json::json!([{"role": "user", "content": "hello"}]),
+                extra,
+            );
+
+            let mut window = core.test_open_proxy_resolve_window();
+            let asking = {
+                let core = Arc::clone(&core);
+                let request = post("/v1/chat/completions", &key, &body);
+                runtime.spawn(async move { exchange(&core, &request).await })
+            };
+            let (status, answer) = runtime.block_on(async {
+                let resume = window.recv().await.expect("the request reaches the window");
+                if revoke {
+                    assert!(core.revoke_proxy_key(id.clone()).await.expect("revoke"));
+                } else {
+                    core.set_proxy_key_auto_prompt_cache(id.clone(), false)
+                        .await
+                        .expect("unset");
+                }
+                let _ = resume.send(());
+                asking.await.expect("the request finishes")
+            });
+
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(
+                core.test_proxy_cache_lineages(),
+                0,
+                "the withdrawn lineage is not kept by the request already admitted (revoke: {revoke})"
+            );
+            assert!(
+                sent_keys(&mock)[0].is_some(),
+                "sent once, under a key used once"
+            );
+        });
+    }
+}
+
+/// REGRESSION: **a keyed request whose send failed is not recorded against
+/// the catalog's connection.**
+///
+/// A keyed route records the connection each response names. A send that
+/// failed before any response named nothing, and the route kept the row its
+/// catalog fetch had written — though the completion may have gone down
+/// another connection (a fresh client's, or one opened anew), so the Record
+/// claimed an attestation that never carried the prompt. No row is the honest
+/// answer. The seam makes the catalog's connection an attested one.
+#[test]
+fn a_keyed_send_that_failed_names_no_catalog_connection() {
+    for streaming in [false, true] {
+        run(move || {
+            let (_mock, core, _dir) = core_for(caching_config(ChatBehavior::DropBeforeResponse));
+            with_account(&core);
+            let key = armed(&core);
+            core.test_plant_proxy_completion_handshake("catalog-handshake");
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            let body = completion_body(
+                &serde_json::json!([{"role": "user", "content": "hi"}]),
+                serde_json::json!({"prompt_cache_key": "s", "stream": streaming}),
+            );
+            let (status, answer) =
+                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_ne!(status, 200, "the send failed: {answer}");
+            let row = runtime
+                .block_on(core.list_requests(20, 0))
+                .expect("record")
+                .into_iter()
+                .find(|r| r.path == "/v1/chat/completions")
+                .expect("a failed send is still recorded");
+            assert!(row.error.is_some());
+            let detail = runtime
+                .block_on(core.request_detail(row.id))
+                .expect("detail")
+                .expect("a recorded row");
+            assert_eq!(
+                detail.attestation_hash, None,
+                "the catalog's connection is not evidence of the failed send's (streaming: {streaming})"
+            );
+        });
+    }
+}
+
+/// REGRESSION: **a keyed request names the weights its key is bound to.**
+///
+/// The key is bound to the weights the catalog named, but the request was sent
+/// under the bare tag, which the gateway resolves again: a release moving the
+/// tag between the catalog read and the completion would have sent the key,
+/// and any declaration of what those weights cached, to other weights. The
+/// request is pinned to the catalog's hash, as a turn's is; the tool still
+/// reads the model it asked for.
+#[test]
+fn a_keyed_request_is_pinned_to_the_catalogs_weights() {
+    run(|| {
+        let config = caching_config(ChatBehavior::OkBlocking);
+        let sha = "a".repeat(64);
+        *config.published_sha256.lock().unwrap() = Some(sha.clone());
+        let (mock, core, _dir) = core_for(config);
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let answer = complete(
+            &core,
+            &key,
+            &completion_body(
+                &serde_json::json!([{"role": "user", "content": "hello"}]),
+                serde_json::json!({"prompt_cache_key": "s"}),
+            ),
+        );
+        let sent = mock.chat_bodies();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]["model"].as_str(),
+            Some(format!("{MODEL}@sha256:{sha}").as_str()),
+            "{:?}",
+            sent[0]["model"]
+        );
+        assert!(
+            !answer["model"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("sha256:"),
+            "the tool reads its own model name: {}",
+            answer["model"]
+        );
+    });
+}

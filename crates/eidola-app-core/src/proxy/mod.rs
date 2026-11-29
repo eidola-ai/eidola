@@ -222,6 +222,13 @@ pub struct ProxyCaller {
     /// under a prefix-cache key anyway, scoped by how their prompt begins.
     /// Off unless the reader turned it on for this key.
     pub auto_prompt_cache: bool,
+    /// The proxy cache store's epoch, read **before** the key's row was:
+    /// every forget that could withdraw what the row granted — its
+    /// revocation, its automatic caching turned off, a backend withdrawn —
+    /// commits its write and then moves the epoch, so a request authenticated
+    /// on the old grant can never claim a key after it was withdrawn
+    /// ([`crate::proxy_cache::ProxyCacheStore::claim`]).
+    pub(crate) epoch: u64,
 }
 
 impl ProxyKeyInfo {
@@ -596,6 +603,9 @@ impl Inner {
         &self,
         presented: &str,
     ) -> Result<Option<ProxyCaller>, AppError> {
+        // Read ahead of the row, so a withdrawal that lands after the row
+        // was read is seen as a moved epoch (`ProxyCaller::epoch`).
+        let epoch = self.proxy_cache.epoch();
         let conn = self.db_conn().await?;
         let Some((id, last_used_at, auto_prompt_cache)) =
             db::find_live_proxy_key(&conn, &key_digest(presented)).await?
@@ -609,6 +619,7 @@ impl Inner {
         Ok(Some(ProxyCaller {
             key_id: id,
             auto_prompt_cache,
+            epoch,
         }))
     }
 }

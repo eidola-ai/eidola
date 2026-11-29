@@ -655,9 +655,10 @@ impl ProxyRoute {
     /// route's responses name their connection and the attestation it passed
     /// ([`client_pool::TurnClient::connection_of`]), which may be one an
     /// earlier request of the lineage opened; every other attested route
-    /// flushes its observer ([`Self::flush_new_attestations`]). Returns
-    /// whether the request now names another row, so the caller can
-    /// announce it.
+    /// flushes its observer ([`Self::flush_new_attestations`]). A
+    /// `turn_client` route whose carrier the transport could not name names
+    /// no row. Returns whether the request now names another row, so the
+    /// caller can announce it.
     async fn record_carrier(
         &mut self,
         db_conn: &turso::Connection,
@@ -666,7 +667,13 @@ impl ProxyRoute {
         let (Some(client), Some(keyed)) = (&self.turn_client, &self.keyed_eidola) else {
             return self.flush_new_attestations(db_conn).await;
         };
-        match client
+        // **No row rather than a wrong one.** A send that failed before its
+        // response named a connection, or whose row could not be written
+        // (best-effort like every other Record write here), may have gone
+        // down a connection other than the catalog's — a fresh client's, or
+        // one the server opened anew — so the catalog's row is not evidence
+        // of what carried it.
+        let row = client
             .connection_of(
                 connection,
                 db_conn,
@@ -675,15 +682,13 @@ impl ProxyRoute {
                 now_ms(),
             )
             .await
-        {
-            Ok(Some(row)) if self.connection_id.as_ref() != Some(&row) => {
-                self.connection_id = Some(row);
-                true
-            }
-            // The same row, no row (nothing the transport could name), or a
-            // failed write: best-effort like every other Record write here.
-            _ => false,
+            .ok()
+            .flatten();
+        if self.connection_id == row {
+            return false;
         }
+        self.connection_id = row;
+        true
     }
 
     /// Persist any attestation captured since the last flush, adopting the
@@ -1095,7 +1100,7 @@ impl Inner {
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
                 // **A request that may be sent under a prefix-cache key goes
                 // out on its lineage's client**, as a turn's does.
-                if let Some(lineage) = request.caller.as_ref().and_then(|caller| {
+                if let Some((lineage, cache_epoch)) = request.caller.as_ref().and_then(|caller| {
                     ProxyLineage::of(
                         &caller.key_id,
                         caller.auto_prompt_cache,
@@ -1105,6 +1110,7 @@ impl Inner {
                         request.tool_schemas(),
                         &request.messages,
                     )
+                    .map(|lineage| (lineage, caller.epoch))
                 }) {
                     return Box::pin(self.open_keyed_eidola_route(
                         target,
@@ -1112,6 +1118,7 @@ impl Inner {
                         &db_conn,
                         provider_id,
                         lineage,
+                        cache_epoch,
                     ))
                     .await;
                 }
@@ -1247,6 +1254,7 @@ impl Inner {
         db_conn: &turso::Connection,
         provider_id: String,
         lineage: ProxyLineage,
+        cache_epoch: u64,
     ) -> Result<ProxyRoute, AppError> {
         let backend = &target.backend;
         let now = now_ms();
@@ -1279,6 +1287,36 @@ impl Inner {
         let connection_id = client
             .connection_of(carried_by, db_conn, &provider_id, &eidola.base_url, now)
             .await?;
+        // The catalog's attested connection, as the plain test client can
+        // never produce one: a row the completion's own record must not
+        // inherit unless the completion went down it.
+        #[cfg(feature = "test-support")]
+        let planted = self
+            .proxy_planted_handshake
+            .lock()
+            .expect("planted handshake lock poisoned")
+            .take();
+        #[cfg(feature = "test-support")]
+        let connection_id = match planted {
+            Some(hash) => {
+                db::upsert_attestation(db_conn, &hash, b"report", Some(&"b".repeat(96)), now)
+                    .await?;
+                let row = Uuid::now_v7().to_string();
+                db::insert_connection(
+                    db_conn,
+                    &row,
+                    &provider_id,
+                    &eidola.base_url,
+                    "clearnet",
+                    Some(&hash),
+                    now,
+                    now,
+                )
+                .await?;
+                Some(row)
+            }
+            None => connection_id,
+        };
         if connection_id.is_some() {
             self.bus.emit(Change::Record);
         }
@@ -1293,6 +1331,20 @@ impl Inner {
             .sha256
             .as_deref()
             .filter(|hex| eidola_common::model_reference::is_digest_hex(hex));
+        // **And the request names those weights**, as a turn's does: a tag
+        // left unpinned is resolved again at the gateway, so a release that
+        // moved it between this read and the completion would send the key
+        // bound to these weights, and a declaration of what they cached, to
+        // others.
+        let wire_model = match (
+            weights,
+            eidola_common::model_reference::ModelReference::parse(&target.model),
+        ) {
+            (Some(sha256), Ok(reference)) => {
+                eidola_common::model_reference::pinned(reference.tag(), sha256)
+            }
+            _ => target.model.clone(),
+        };
         let cache = entry.declared_prompt_cache().map(|policy| RouteCache {
             lineage,
             scope: CacheScope {
@@ -1300,7 +1352,11 @@ impl Inner {
                 trust_domain: eidola.cache_trust_domain(),
             },
             key_model: crate::prefix_cache::key_model(&target.canonical, weights),
-            epoch: self.proxy_cache.epoch(),
+            // The epoch the caller was authenticated at, not now: a
+            // withdrawal while the body uploaded or the catalog was read has
+            // already forgotten this lineage, and must not see it claimed
+            // again (`ProxyCaller::epoch`).
+            epoch: cache_epoch,
             context_length: entry.context_length,
             store: Arc::clone(&self.proxy_cache),
             pool: Arc::clone(&self.client_pool),
@@ -1315,7 +1371,7 @@ impl Inner {
         Ok(ProxyRoute {
             client: client.client().clone(),
             base_url: eidola.base_url.clone(),
-            wire_model: target.model.clone(),
+            wire_model,
             canonical: target.canonical.clone(),
             backend_id: backend.id.clone(),
             to_gateway: true,

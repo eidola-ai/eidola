@@ -14448,7 +14448,9 @@ impl AppCore {
     /// Test-only seam: the next proxied Eidola route observes one more
     /// handshake, named `attestation_hash`, after its catalog fetch was
     /// recorded — as though the completion opened a fresh connection (see
-    /// `Inner::proxy_planted_handshake`).
+    /// `Inner::proxy_planted_handshake`). On a keyed route, whose responses
+    /// name their own connection, it is instead the attested connection its
+    /// catalog fetch went down.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub fn test_plant_proxy_completion_handshake(&self, attestation_hash: &str) {
