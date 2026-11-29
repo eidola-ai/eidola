@@ -3704,6 +3704,128 @@ fn the_local_detail_shows_states_hashes_detection_and_refusals(cx: &mut TestAppC
     );
 }
 
+/// **Refusals that stand together each stand under a name of their own.** A
+/// band's probe name is its element id, and its × derives its own from it, so
+/// two bands under one name are one element to gpui (shared interaction state,
+/// so one × can go inert) and one node to AT. Two refused downloads no row
+/// remembers each stand under the URL row, and a failed row can carry a
+/// refused verb and a refused re-download at once: four bands, four names,
+/// and each × dismisses its own.
+#[gpui::test]
+fn local_refusals_that_stand_together_each_have_a_name_of_their_own(cx: &mut TestAppContext) {
+    use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState};
+    use eidola_gui::backends_settings::BackendsSettingsView;
+    use eidola_gui::stores::{LocalModelsStore, LocalOp};
+
+    let _guard = probes_on();
+    let url = "https://example.com/wisp.gguf";
+    let failed = LocalModelInfo {
+        id: "wisp@local".into(),
+        slug: "wisp".into(),
+        display_name: "Wisp".into(),
+        file_name: "wisp.gguf".into(),
+        size_bytes: None,
+        source_url: Some(url.into()),
+        status: LocalModelStatus::Available,
+        last_error: Some("HTTP 500".into()),
+        on_disk: false,
+        spec: None,
+        origin: eidola_app_core::LocalModelOrigin::Managed,
+        path: None,
+        sha256: None,
+        integrity: None,
+    };
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = backends_fixture();
+        s.local_models = Some(LocalModelsState {
+            engine_path: None,
+            models: vec![failed],
+            folders: Vec::new(),
+        });
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| v.open_backend("local", cx));
+    let refusal = |what: &str| AppError::LocalModel {
+        message: format!("{what} was refused"),
+    };
+    // Listed in the store's order, which is by transfer identity.
+    let unclaimed = [
+        LocalOp::Download(LocalModelsStore::download_key("nor this")),
+        LocalOp::Download(LocalModelsStore::download_key("not a url")),
+    ];
+    cx.update(|cx| {
+        stores.local_models.update(cx, |s, cx| {
+            s.set_op_error_for_test(LocalOp::Model("wisp@local".into()), refusal("Dismiss"), cx);
+            s.set_op_error_for_test(
+                LocalOp::Download(LocalModelsStore::download_key(url)),
+                refusal("Retry"),
+                cx,
+            );
+            for op in &unclaimed {
+                s.set_op_error_for_test(op.clone(), refusal("A download"), cx);
+            }
+        })
+    });
+
+    let entries = fresh_entries(cx, window);
+    let alerts: Vec<&String> = entries
+        .iter()
+        .filter(|(n, e)| e.role == gpui::Role::Alert && n.contains("/refused"))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(
+        alerts,
+        [
+            "settings/backends/local/installed/0/download/refused",
+            "settings/backends/local/installed/0/refused",
+            "settings/backends/local/url/refused/0",
+            "settings/backends/local/url/refused/1",
+        ],
+        "every band that stands has a name, and so an element, of its own"
+    );
+    let dismissals = entries
+        .iter()
+        .filter(|(n, _)| n.contains("/refused") && n.ends_with("/dismiss"))
+        .count();
+    assert_eq!(dismissals, 4, "and so does each band's ×");
+
+    // Each × dismisses its own band, and only its own.
+    click_probe(cx, window, "settings/backends/local/url/refused/1/dismiss");
+    stores.local_models.read_with(cx, |s, _| {
+        assert!(s.op_error(&unclaimed[0]).is_some(), "the other band stands");
+        assert!(
+            s.op_error(&unclaimed[1]).is_none(),
+            "the second band's × dismissed the second band"
+        );
+    });
+    click_probe(cx, window, "settings/backends/local/url/refused/0/dismiss");
+    stores.local_models.read_with(cx, |s, _| {
+        assert!(
+            s.op_error(&unclaimed[0]).is_none(),
+            "and the first's, the first"
+        );
+    });
+    click_probe(
+        cx,
+        window,
+        "settings/backends/local/installed/0/download/refused/dismiss",
+    );
+    stores.local_models.read_with(cx, |s, _| {
+        assert!(
+            s.op_error(&LocalOp::Download(LocalModelsStore::download_key(url)))
+                .is_none(),
+            "the row's download band goes"
+        );
+        assert!(
+            s.op_error(&LocalOp::Model("wisp@local".into())).is_some(),
+            "and its verb's band stands"
+        );
+    });
+}
+
 /// **Nothing added is said, not shown as a blank**, and the Local detail
 /// still offers every way to add one.
 #[gpui::test]

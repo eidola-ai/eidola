@@ -253,7 +253,7 @@ impl BackendsSettingsView {
                 window,
                 |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.submit_add_measurement(window, cx);
+                        this.submit_add_measurement_from(window, cx);
                     }
                 },
             ),
@@ -329,6 +329,25 @@ impl BackendsSettingsView {
             };
             window.focus(target, cx);
         }
+    }
+
+    /// A press on a verb whose own control may not survive it: run `act`,
+    /// and when the subtree `key` tracks held the keyboard and `act` answers
+    /// that the control went, hand the keyboard back.
+    ///
+    /// `act` answers because some presses leave their control standing — an
+    /// empty field submits nothing, a refused parse keeps its editor — and a
+    /// press that unmounted nothing has no place to take a reader from.
+    fn press_unmounting(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        act: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> bool,
+    ) {
+        let held = self.row_focus(key, cx).contains_focused(window, cx);
+        let went = act(self, window, cx);
+        self.hand_back_focus(held && went, window, cx);
     }
 
     // -- Navigation ----------------------------------------------------------
@@ -549,12 +568,22 @@ impl BackendsSettingsView {
     /// Submit the add form. Validation lives in app-core; the form stays (its
     /// fields with it) while the add is in flight, closes once it has landed,
     /// and keeps the fields with the refusal beneath them when it is refused.
-    pub fn submit_add(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// Add becomes "Adding…" — a state, not a control — so a press from it
+    /// hands the keyboard to the page, which the form stands in.
+    pub fn submit_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.press_unmounting(ADD_SUBMIT_KEY, window, cx, |this, _, cx| {
+            this.submit_add_form(cx)
+        });
+    }
+
+    /// Hand the open form's backend to the store; whether it was handed.
+    fn submit_add_form(&mut self, cx: &mut Context<Self>) -> bool {
         let Page::Add(form) = &mut self.page else {
-            return;
+            return false;
         };
         if form.submitted.is_some() {
-            return;
+            return false;
         }
         let id = form.id_state.read(cx).value().trim().to_string();
         let new = match form.kind {
@@ -574,6 +603,13 @@ impl BackendsSettingsView {
         form.submitted = Some(id);
         self.backends.update(cx, |s, cx| s.add(new, cx));
         cx.notify();
+        true
+    }
+
+    /// Test seam: the handle the add form's Add verb tracks, once painted.
+    #[doc(hidden)]
+    pub fn add_submit_focus_for_test(&self) -> Option<FocusHandle> {
+        self.row_focus.borrow().get(ADD_SUBMIT_KEY).cloned()
     }
 
     /// The open add form's kind, if any (test accessor).
@@ -1174,12 +1210,18 @@ impl BackendsSettingsView {
                         )
                     } else {
                         row.child(
-                            quiet_verb("add-submit", msg::backends_add_submit(cx), cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.submit_add(cx)))
-                                .probe(
-                                    "settings/backends/add/submit",
-                                    gpui::Role::Button,
-                                    msg::backends_add_submit_name(cx),
+                            div()
+                                .track_focus(&self.row_focus(ADD_SUBMIT_KEY, cx))
+                                .child(
+                                    quiet_verb("add-submit", msg::backends_add_submit(cx), cx)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_add(window, cx)
+                                        }))
+                                        .probe(
+                                            "settings/backends/add/submit",
+                                            gpui::Role::Button,
+                                            msg::backends_add_submit_name(cx),
+                                        ),
                                 ),
                         )
                     }
@@ -1421,6 +1463,8 @@ fn list_row_key(id: &str) -> String {
 
 /// The focus key of the Add backend… verb.
 const ADD_VERB_KEY: &str = "list-add";
+/// The focus key of the add form's Add verb.
+const ADD_SUBMIT_KEY: &str = "add-submit";
 
 /// The focus key of whichever registry retry is painted (the failure panel or
 /// the stale strip; never both).

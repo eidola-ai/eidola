@@ -41,6 +41,8 @@ const INSTALLED: &str = "settings/backends/local/installed";
 const STATE_RETRY_KEY: &str = "local-state-retry";
 /// The focus key of whichever retry detection paints.
 const DETECT_RETRY_KEY: &str = "local-detect-retry";
+/// The focus key of the folders' Add verb.
+const FOLDER_ADD_KEY: &str = "local-folder-add";
 
 impl BackendsSettingsView {
     /// Run one verb on a model row, handing the keyboard back when the row
@@ -158,14 +160,34 @@ impl BackendsSettingsView {
 
     /// Add the folder in the folder field. Cleared once handed off; a refusal
     /// stands under the folders.
+    ///
+    /// **Add does not survive its own press**: while the write is out the verb
+    /// stands aside for "Saving…", so a press from it hands the keyboard to the
+    /// page. Enter in the field leaves the field standing, and a submit that
+    /// started nothing (an empty field, a store with no core) replaces nothing.
     pub fn submit_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.folder_state.read(cx).value().trim().to_string();
-        if path.is_empty() {
-            return;
-        }
-        self.local_models.update(cx, |s, cx| s.add_folder(path, cx));
-        let folder_state = self.folder_state.clone();
-        folder_state.update(cx, |s, cx| s.set_value("", window, cx));
+        self.press_unmounting(FOLDER_ADD_KEY, window, cx, |this, window, cx| {
+            let path = this.folder_state.read(cx).value().trim().to_string();
+            if path.is_empty() {
+                return false;
+            }
+            this.local_models.update(cx, |s, cx| s.add_folder(path, cx));
+            let folder_state = this.folder_state.clone();
+            folder_state.update(cx, |s, cx| s.set_value("", window, cx));
+            this.local_models.read(cx).folder_op_pending()
+        });
+    }
+
+    /// Test seam: the handle the folders' Add verb tracks, once painted.
+    #[doc(hidden)]
+    pub fn folder_add_focus_for_test(&self) -> Option<gpui::FocusHandle> {
+        self.row_focus.borrow().get(FOLDER_ADD_KEY).cloned()
+    }
+
+    /// Test seam: the folder path field.
+    #[doc(hidden)]
+    pub fn folder_input_for_test(&self) -> gpui::Entity<gpui_component::input::InputState> {
+        self.folder_state.clone()
     }
 
     /// Stop detection looking in one folder. Its row goes with it.
@@ -632,15 +654,17 @@ impl BackendsSettingsView {
         }
 
         // A refused verb on this row, or a refused download of what it
-        // remembers.
-        let mut ops = vec![LocalOp::Model(id.clone())];
+        // remembers — two controls, so two bands that can stand together,
+        // each under a name (and so an element id) of its own.
+        let mut ops = vec![(LocalOp::Model(id.clone()), format!("{base}/refused"))];
         if let Some(url) = &model.source_url {
-            ops.push(LocalOp::Download(LocalModelsStore::download_key(url)));
+            ops.push((
+                LocalOp::Download(LocalModelsStore::download_key(url)),
+                format!("{base}/download/refused"),
+            ));
         }
-        for op in ops {
-            if let Some(band) =
-                self.local_band(&op, &format!("{base}/refused"), name.clone().into(), cx)
-            {
+        for (op, probe_name) in ops {
+            if let Some(band) = self.local_band(&op, &probe_name, name.clone().into(), cx) {
                 row = row.child(div().pt_1().child(band));
             }
         }
@@ -956,12 +980,20 @@ impl BackendsSettingsView {
                         .child(msg::backends_local_folder_saving(cx))
                         .into_any_element()
                 } else {
-                    quiet_verb("folder-add", msg::backends_local_folder_add(cx), cx)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit_folder(window, cx)))
-                        .probe(
-                            "settings/backends/local/folders/add",
-                            gpui::Role::Button,
-                            msg::backends_local_folder_add_name(cx),
+                    div()
+                        .track_focus(&self.row_focus(FOLDER_ADD_KEY, cx))
+                        .child(
+                            quiet_verb("folder-add", msg::backends_local_folder_add(cx), cx)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.submit_folder(window, cx)
+                                    }),
+                                )
+                                .probe(
+                                    "settings/backends/local/folders/add",
+                                    gpui::Role::Button,
+                                    msg::backends_local_folder_add_name(cx),
+                                ),
                         )
                         .into_any_element()
                 })
@@ -1025,18 +1057,23 @@ impl BackendsSettingsView {
                 .into_any_element(),
         );
         // A refused download whose transfer no row remembers stands here.
+        // Several can stand at once (each URL is its own transfer), so each
+        // is indexed among them, in the store's order: the probe name is the
+        // band's element id, and two bands under one name would be one
+        // element to gpui and one node to AT.
         let claimed: Vec<String> = store
             .models()
             .iter()
             .filter_map(|m| m.source_url.as_deref().map(LocalModelsStore::download_key))
             .collect();
-        for key in store.download_refusals() {
-            if claimed.contains(&key) {
-                continue;
-            }
+        let unclaimed = store
+            .download_refusals()
+            .into_iter()
+            .filter(|key| !claimed.contains(key));
+        for (i, key) in unclaimed.enumerate() {
             if let Some(band) = self.local_band(
-                &LocalOp::Download(key.clone()),
-                "settings/backends/local/url/refused",
+                &LocalOp::Download(key),
+                &format!("settings/backends/local/url/refused/{i}"),
                 msg::backends_local_url_heading(cx),
                 cx,
             ) {

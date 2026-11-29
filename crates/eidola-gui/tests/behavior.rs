@@ -1852,7 +1852,11 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
     pane.read_with(cx, |p, _| assert_eq!(p.adding(), None));
 
     // Submitting with no form open is a quiet no-op.
-    pane.update(cx, |p, cx| p.submit_add(cx));
+    _window
+        .update(cx, |_, window, cx| {
+            pane.update(cx, |p, cx| p.submit_add(window, cx))
+        })
+        .unwrap();
     pane.read_with(cx, |p, _| assert_eq!(p.adding(), None));
 
     // Disabling the eidola backend flips the cached row immediately (the
@@ -18479,7 +18483,7 @@ fn backends_the_add_flow_keeps_its_fields_until_the_add_lands(cx: &mut TestAppCo
             let (id_in, url_in, _) = pane.read(cx).add_inputs_for_test().expect("the form");
             id_in.update(cx, |s, cx| s.set_value(id, window, cx));
             url_in.update(cx, |s, cx| s.set_value("http://127.0.0.1:9/v1", window, cx));
-            pane.update(cx, |p, cx| p.submit_add(cx));
+            pane.update(cx, |p, cx| p.submit_add(window, cx));
         })
         .unwrap();
     };
@@ -18524,6 +18528,282 @@ fn backends_the_add_flow_keeps_its_fields_until_the_add_lands(cx: &mut TestAppCo
             .backends
             .read_with(cx, |b, _| b.get("my-box").is_some())
     });
+}
+
+/// Press a probed control with the pointer, at its centre, after a fresh frame
+/// has recorded where it is.
+fn press_probe(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, name: &str) {
+    use eidola_gui::probe;
+    probe::clear_window(window.window_id().as_u64());
+    draw_window(cx, window);
+    let entries = probe::window_entries(window.window_id().as_u64());
+    let (_, control) = entries
+        .iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("{name} painted"));
+    let centre = control.bounds.center();
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_click(centre, gpui::Modifiers::default());
+}
+
+/// **A submit that replaces its own verb hands the keyboard back.** The
+/// folders' Add stands aside for "Saving…" while its write is out, and the
+/// add form's Add becomes "Adding…": a reader who pressed either from the
+/// keyboard is otherwise left on a handle nobody paints. Each press reaches the
+/// verb through its real listener, with the keyboard on the verb's own subtree.
+/// (Real core: the replacement *is* the live op slot, which a stub store never
+/// occupies.)
+///
+/// And Enter in the folder field submits without unmounting the field, so the
+/// keyboard stays where it is.
+#[gpui::test]
+fn backends_a_submit_that_replaces_its_verb_hands_the_keyboard_back(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::AddKind;
+
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("models");
+    std::fs::create_dir_all(&folder).unwrap();
+    let other_folder = dir.path().join("more-models");
+    std::fs::create_dir_all(&other_folder).unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    load_the_registry(cx, &stores);
+    stores.local_models.update(cx, |s, _| {
+        s.set_state_for_test(eidola_app_core::LocalModelsState {
+            engine_path: None,
+            folders: Vec::new(),
+            models: Vec::new(),
+        })
+    });
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
+    })
+    .unwrap();
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let focused = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, _| h.is_focused(window))
+            .unwrap()
+    };
+
+    // The folders' Add, from the keyboard.
+    let field = pane.read_with(cx, |p, _| p.folder_input_for_test());
+    let path = folder.to_string_lossy().into_owned();
+    cx.update_window(window, |_, window, cx| {
+        field.update(cx, |s, cx| s.set_value(&path, window, cx))
+    })
+    .unwrap();
+    let add = pane
+        .read_with(cx, |p, _| p.folder_add_focus_for_test())
+        .expect("the folders' Add painted");
+    cx.update_window(window, |_, window, cx| window.focus(&add, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/local/folders/add");
+    assert!(
+        stores
+            .local_models
+            .read_with(cx, |s, _| s.folder_op_pending()),
+        "the press started the write, so Add stands aside for \"Saving…\""
+    );
+    assert!(
+        focused(cx, &page),
+        "Add took itself away under the keyboard, so it owed the keyboard back"
+    );
+    wait_until(cx, "the folder write lands", |cx| {
+        !stores
+            .local_models
+            .read_with(cx, |s, _| s.folder_op_pending())
+    });
+
+    // Enter in the field: the field stands, and keeps the keyboard.
+    let path = other_folder.to_string_lossy().into_owned();
+    cx.update_window(window, |_, window, cx| {
+        field.update(cx, |s, cx| {
+            s.set_value(&path, window, cx);
+            s.focus(window, cx);
+        })
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.submit_folder(window, cx))
+    })
+    .unwrap();
+    assert!(
+        cx.update_window(window, |_, window, cx| {
+            field.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .unwrap(),
+        "a submit from the field leaves the reader in the field"
+    );
+    wait_until(cx, "the second folder write lands", |cx| {
+        !stores
+            .local_models
+            .read_with(cx, |s, _| s.folder_op_pending())
+    });
+
+    // The add form's Add, from the keyboard.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_add(AddKind::OpenAi, window, cx));
+        let (id_in, url_in, _) = pane.read(cx).add_inputs_for_test().expect("the form");
+        id_in.update(cx, |s, cx| s.set_value("Not An Id!", window, cx));
+        url_in.update(cx, |s, cx| s.set_value("http://127.0.0.1:9/v1", window, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let submit = pane
+        .read_with(cx, |p, _| p.add_submit_focus_for_test())
+        .expect("the form's Add painted");
+    cx.update_window(window, |_, window, cx| window.focus(&submit, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/add/submit");
+    assert!(
+        stores.backends.read_with(cx, |b, _| b.add_pending()),
+        "the press handed the add off, so Add reads \"Adding…\""
+    );
+    assert!(
+        focused(cx, &page),
+        "Add became a state under the keyboard, so it owed the keyboard back"
+    );
+    wait_until(cx, "the refusal lands", |cx| {
+        stores.backends.read_with(cx, |b, _| {
+            b.op_error(&eidola_gui::stores::BackendOp::Add).is_some()
+        })
+    });
+}
+
+/// **The Eidola trust rows' verbs hand the keyboard back when they take their
+/// own control away**: Save and Cancel end the base-URL editor, Cancel ends
+/// the measurement field, and a CA row's Cancel ends its textarea. Each press
+/// goes through its real listener with the keyboard on the row; one that
+/// leaves its control standing (Save with nothing typed) moves nothing.
+#[gpui::test]
+fn backends_a_trust_row_verb_that_unmounts_itself_hands_the_keyboard_back(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::CaKind;
+
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends_fixture(true);
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.open_backend("eidola", cx));
+    })
+    .unwrap();
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let row = |cx: &mut TestAppContext, name: &str| {
+        pane.read_with(cx, |p, _| p.trust_row_focus_for_test(name))
+            .unwrap_or_else(|| panic!("the {name} row painted"))
+    };
+    let focused = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, _| h.is_focused(window))
+            .unwrap()
+    };
+    let stand_on = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, cx| window.focus(h, cx))
+            .unwrap()
+    };
+
+    // Save with an empty field saves nothing and leaves the editor standing.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_base_url(window, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let url_row = row(cx, "url");
+    let url_field = pane.read_with(cx, |p, _| p.base_url_input_for_test());
+    cx.update_window(window, |_, window, cx| {
+        url_field.update(cx, |s, cx| s.set_value("", window, cx))
+    })
+    .unwrap();
+    stand_on(cx, &url_row);
+    press_probe(cx, window, "settings/backends/eidola/url/save");
+    assert!(
+        pane.read_with(cx, |p, _| p.editing_base_url()),
+        "nothing to save"
+    );
+    assert!(
+        focused(cx, &url_row),
+        "a press that unmounted nothing takes nobody's place"
+    );
+
+    // Save: the editor goes.
+    cx.update_window(window, |_, window, cx| {
+        url_field.update(cx, |s, cx| s.set_value("https://example.test", window, cx))
+    })
+    .unwrap();
+    stand_on(cx, &url_row);
+    press_probe(cx, window, "settings/backends/eidola/url/save");
+    assert!(!pane.read_with(cx, |p, _| p.editing_base_url()));
+    assert!(
+        focused(cx, &page),
+        "Save ended the editor under the keyboard"
+    );
+
+    // Cancel: the editor goes.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_base_url(window, cx))
+    })
+    .unwrap();
+    stand_on(cx, &url_row);
+    press_probe(cx, window, "settings/backends/eidola/url/cancel");
+    assert!(!pane.read_with(cx, |p, _| p.editing_base_url()));
+    assert!(
+        focused(cx, &page),
+        "Cancel ended the editor under the keyboard"
+    );
+
+    // The measurement field's Cancel.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_add_measurement(window, cx))
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let measurements = row(cx, "measurements");
+    stand_on(cx, &measurements);
+    press_probe(
+        cx,
+        window,
+        "settings/backends/eidola/measurements/add/cancel",
+    );
+    assert!(!pane.read_with(cx, |p, _| p.adding_measurement()));
+    assert!(
+        focused(cx, &page),
+        "Cancel ended the field under the keyboard"
+    );
+
+    // A CA row's Cancel.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_ca(CaKind::Root, window, cx))
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let ca = row(cx, "ca/root");
+    stand_on(cx, &ca);
+    press_probe(cx, window, "settings/backends/eidola/ca/root/cancel");
+    assert_eq!(pane.read_with(cx, |p, _| p.editing_ca()), None);
+    assert!(
+        focused(cx, &page),
+        "Cancel ended the textarea under the keyboard"
+    );
 }
 
 /// The pane lists the registry, so the seeded singletons have to be in it

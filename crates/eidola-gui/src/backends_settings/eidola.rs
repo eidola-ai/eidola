@@ -35,6 +35,19 @@ enum MeasurementRole {
     PinNotTrusted,
 }
 
+/// The focus key of the base-URL row's value column.
+const URL_ROW_KEY: &str = "eidola-url-row";
+/// The focus key of the trusted-measurements row's value column.
+const MEASUREMENTS_ROW_KEY: &str = "eidola-measurements-row";
+
+/// The focus key of one hardware-CA row's value column.
+fn ca_row_key(kind: CaKind) -> &'static str {
+    match kind {
+        CaKind::Root => "eidola-ca-root-row",
+        CaKind::Intermediate => "eidola-ca-intermediate-row",
+    }
+}
+
 impl BackendsSettingsView {
     /// Whether the trusted-measurements row is showing its add input (test
     /// accessor).
@@ -105,6 +118,12 @@ impl BackendsSettingsView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window)
+    }
+
+    /// Test seam: the base-URL editor's field.
+    #[doc(hidden)]
+    pub fn base_url_input_for_test(&self) -> Entity<InputState> {
+        self.base_url_state.clone()
     }
 
     /// Whether the base-URL row is in its edit state (test accessor).
@@ -201,6 +220,30 @@ impl BackendsSettingsView {
             self.adding_measurement = false;
         }
         cx.notify();
+    }
+
+    /// The add field's submit, from its Add verb or Enter in the field: on
+    /// success the field and both its verbs go, so a press from inside the
+    /// row hands the keyboard back; a refused spec keeps them all standing.
+    pub fn submit_add_measurement_from(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.press_unmounting(MEASUREMENTS_ROW_KEY, window, cx, |this, window, cx| {
+            this.submit_add_measurement(window, cx);
+            !this.adding_measurement
+        });
+    }
+
+    /// Test seam: the handle a trust row's value column tracks, once painted
+    /// — `"url"`, `"measurements"`, `"ca/root"` or `"ca/intermediate"`.
+    #[doc(hidden)]
+    pub fn trust_row_focus_for_test(&self, row: &str) -> Option<gpui::FocusHandle> {
+        let key = match row {
+            "url" => URL_ROW_KEY,
+            "measurements" => MEASUREMENTS_ROW_KEY,
+            "ca/root" => ca_row_key(CaKind::Root),
+            "ca/intermediate" => ca_row_key(CaKind::Intermediate),
+            _ => return None,
+        };
+        self.row_focus.borrow().get(key).cloned()
     }
 
     /// Untrust a single measurement (by its SNP key). Removing the last one
@@ -317,7 +360,13 @@ impl BackendsSettingsView {
         }
 
         // --- Base URL: honest about override vs pin --------------------
-        let mut base_value = v_flex().flex_1().gap_1();
+        // Every verb here but Change… (which focuses the field it reveals)
+        // swaps its own control away, so each press asks this column whether
+        // it held the keyboard.
+        let mut base_value = v_flex()
+            .track_focus(&self.row_focus(URL_ROW_KEY, cx))
+            .flex_1()
+            .gap_1();
         if self.editing_base_url {
             let label = msg::backends_eidola_url(cx);
             base_value = base_value
@@ -352,7 +401,12 @@ impl BackendsSettingsView {
                                     gpui::Role::Button,
                                     msg::backends_save(cx),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| this.save_base_url(cx)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.press_unmounting(URL_ROW_KEY, window, cx, |this, _, cx| {
+                                        this.save_base_url(cx);
+                                        !this.editing_base_url
+                                    })
+                                }))
                                 .child(
                                     Button::new("eidola-save-base-url")
                                         .role(RoleOverride::Presentational)
@@ -370,9 +424,12 @@ impl BackendsSettingsView {
                                     gpui::Role::Button,
                                     msg::backends_cancel(cx),
                                 )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.cancel_edit_base_url(cx)),
-                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.press_unmounting(URL_ROW_KEY, window, cx, |this, _, cx| {
+                                        this.cancel_edit_base_url(cx);
+                                        true
+                                    })
+                                }))
                                 .child(
                                     Button::new("eidola-cancel-base-url")
                                         .role(RoleOverride::Presentational)
@@ -419,7 +476,12 @@ impl BackendsSettingsView {
                         gpui::Role::Button,
                         msg::backends_eidola_url_revert_name(cx),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.revert_base_url(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.press_unmounting(URL_ROW_KEY, window, cx, |this, _, cx| {
+                            this.revert_base_url(cx);
+                            true
+                        })
+                    })),
                 );
             }
             links = links.child(
@@ -504,7 +566,13 @@ impl BackendsSettingsView {
         let is_override = trust.trusted_measurements_are_override;
         let count = trust.trusted_measurements.len();
 
-        let mut value = v_flex().flex_1().gap_1();
+        // Revert, Untrust, Trust, the add field's Add and Cancel each take
+        // their own control away, so each press asks this column whether it
+        // held the keyboard.
+        let mut value = v_flex()
+            .track_focus(&self.row_focus(MEASUREMENTS_ROW_KEY, cx))
+            .flex_1()
+            .gap_1();
 
         // Status line — danger when overriding the pin.
         let summary = if is_override {
@@ -562,7 +630,12 @@ impl BackendsSettingsView {
                     gpui::Role::Button,
                     msg::backends_eidola_measurements_revert_name(cx),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.revert_measurements(cx))),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.press_unmounting(MEASUREMENTS_ROW_KEY, window, cx, |this, _, cx| {
+                        this.revert_measurements(cx);
+                        true
+                    })
+                })),
             );
         }
         if !self.adding_measurement {
@@ -620,7 +693,7 @@ impl BackendsSettingsView {
                                     msg::backends_eidola_add_measurement_submit_name(cx),
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_add_measurement(window, cx)
+                                    this.submit_add_measurement_from(window, cx)
                                 })),
                         )
                         .child(
@@ -635,9 +708,19 @@ impl BackendsSettingsView {
                                 gpui::Role::Button,
                                 msg::backends_eidola_add_measurement_cancel_name(cx),
                             )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.cancel_add_measurement(cx)),
-                            ),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.press_unmounting(
+                                        MEASUREMENTS_ROW_KEY,
+                                        window,
+                                        cx,
+                                        |this, _, cx| {
+                                            this.cancel_add_measurement(cx);
+                                            true
+                                        },
+                                    )
+                                },
+                            )),
                         ),
                 );
         }
@@ -710,24 +793,27 @@ impl BackendsSettingsView {
                 // string as an accessible *name* is read out character by
                 // character every time the element is focused.
                 let aria = msg::backends_eidola_untrust_name(cx, measurement_summary(m));
-                verbs =
-                    verbs.child(
-                        quiet_verb(
-                            SharedString::from(format!("eidola-untrust-{idx}")),
-                            msg::backends_eidola_untrust(cx),
-                            cx,
-                        )
-                        .text_xs()
-                        .probe(
-                            format!("settings/backends/eidola/measurements/{idx}/untrust"),
-                            gpui::Role::Button,
-                            aria,
-                        )
-                        .aria_value(key.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.untrust_measurement(key.clone(), cx)
-                        })),
-                    );
+                verbs = verbs.child(
+                    quiet_verb(
+                        SharedString::from(format!("eidola-untrust-{idx}")),
+                        msg::backends_eidola_untrust(cx),
+                        cx,
+                    )
+                    .text_xs()
+                    .probe(
+                        format!("settings/backends/eidola/measurements/{idx}/untrust"),
+                        gpui::Role::Button,
+                        aria,
+                    )
+                    .aria_value(key.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let key = key.clone();
+                        this.press_unmounting(MEASUREMENTS_ROW_KEY, window, cx, |this, _, cx| {
+                            this.untrust_measurement(key, cx);
+                            true
+                        })
+                    })),
+                );
             }
             MeasurementRole::PinNotTrusted => {
                 verbs = verbs.child(
@@ -738,8 +824,17 @@ impl BackendsSettingsView {
                             gpui::Role::Button,
                             msg::backends_eidola_trust_pin_name(cx),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.trust_measurement_spec(triple.clone(), cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let triple = triple.clone();
+                            this.press_unmounting(
+                                MEASUREMENTS_ROW_KEY,
+                                window,
+                                cx,
+                                |this, _, cx| {
+                                    this.trust_measurement_spec(triple, cx);
+                                    true
+                                },
+                            )
                         })),
                 );
             }
@@ -790,19 +885,25 @@ impl BackendsSettingsView {
         let editing = self.editing_ca == Some(kind);
         let subject = label.to_string();
 
-        let mut value = v_flex().flex_1().gap_1().child(
-            div()
-                .text_color(if is_override {
-                    theme.danger
-                } else {
-                    theme.muted_foreground
-                })
-                .child(if is_override {
-                    msg::backends_eidola_ca_override(cx)
-                } else {
-                    msg::backends_eidola_ca_pin(cx)
-                }),
-        );
+        // Set, Cancel and Clear each take their own control away, so each
+        // press asks this column whether it held the keyboard.
+        let mut value = v_flex()
+            .track_focus(&self.row_focus(ca_row_key(kind), cx))
+            .flex_1()
+            .gap_1()
+            .child(
+                div()
+                    .text_color(if is_override {
+                        theme.danger
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(if is_override {
+                        msg::backends_eidola_ca_override(cx)
+                    } else {
+                        msg::backends_eidola_ca_pin(cx)
+                    }),
+            );
 
         if editing {
             let state = match kind {
@@ -840,7 +941,17 @@ impl BackendsSettingsView {
                                 msg::backends_eidola_ca_set_name(cx, subject.clone()),
                             )
                             .on_click(cx.listener(
-                                move |this, _, window, cx| this.submit_ca(kind, window, cx),
+                                move |this, _, window, cx| {
+                                    this.press_unmounting(
+                                        ca_row_key(kind),
+                                        window,
+                                        cx,
+                                        |this, window, cx| {
+                                            this.submit_ca(kind, window, cx);
+                                            this.editing_ca != Some(kind)
+                                        },
+                                    )
+                                },
                             )),
                         )
                         .child(
@@ -855,7 +966,19 @@ impl BackendsSettingsView {
                                 gpui::Role::Button,
                                 msg::backends_eidola_ca_cancel_name(cx, subject.clone()),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_edit_ca(cx))),
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.press_unmounting(
+                                        ca_row_key(kind),
+                                        window,
+                                        cx,
+                                        |this, _, cx| {
+                                            this.cancel_edit_ca(cx);
+                                            true
+                                        },
+                                    )
+                                },
+                            )),
                         ),
                 );
         } else {
@@ -897,7 +1020,19 @@ impl BackendsSettingsView {
                             gpui::Role::Button,
                             msg::backends_eidola_ca_clear_name(cx, subject.clone()),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.clear_ca(kind, cx))),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.press_unmounting(
+                                    ca_row_key(kind),
+                                    window,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.clear_ca(kind, cx);
+                                        true
+                                    },
+                                )
+                            },
+                        )),
                     );
             } else {
                 verbs =
