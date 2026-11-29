@@ -328,11 +328,17 @@ async fn first_launch<T: Transport>(
     report.measure(env, "network reachable", reached);
 
     let trusted = async {
-        core.set_base_url(config.good_url.clone()).await?;
-        core.set_hardware_root_ca(config.ark_pem.clone()).await?;
-        core.set_hardware_intermediate_ca(config.ask_pem.clone())
+        core.set_base_url(eidola_app_core::EIDOLA_BACKEND_ID, config.good_url.clone())
             .await?;
+        core.set_hardware_root_ca(eidola_app_core::EIDOLA_BACKEND_ID, config.ark_pem.clone())
+            .await?;
+        core.set_hardware_intermediate_ca(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            config.ask_pem.clone(),
+        )
+        .await?;
         core.trust_measurement(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             config.measurement.clone(),
             config.host_data.clone(),
             config.guest_policy.clone(),
@@ -352,7 +358,7 @@ async fn first_launch<T: Transport>(
     client.start_trace();
     let created = core.create_space(Some(title.clone())).await;
     let started = (env.now_ms)();
-    let terms = core.current_terms().await;
+    let terms = core.current_terms(eidola_app_core::EIDOLA_BACKEND_ID).await;
     let attested_ms = (env.now_ms)() - started;
     let trace = client.take_trace();
     let syncs = if shell_log {
@@ -379,9 +385,11 @@ async fn first_launch<T: Transport>(
         }),
     );
     let refused = async {
-        core.set_base_url(config.bad_url.clone()).await?;
-        let refused = core.current_terms().await;
-        core.set_base_url(config.good_url.clone()).await?;
+        core.set_base_url(eidola_app_core::EIDOLA_BACKEND_ID, config.bad_url.clone())
+            .await?;
+        let refused = core.current_terms(eidola_app_core::EIDOLA_BACKEND_ID).await;
+        core.set_base_url(eidola_app_core::EIDOLA_BACKEND_ID, config.good_url.clone())
+            .await?;
         Ok::<_, AppError>(refused)
     }
     .await;
@@ -455,7 +463,7 @@ async fn relaunch<T: Transport>(
         }),
     );
     // The trust settings survived too: attested again, configuring nothing.
-    let terms = core.current_terms().await;
+    let terms = core.current_terms(eidola_app_core::EIDOLA_BACKEND_ID).await;
     report.check(
         env,
         "trust settings survived the relaunch",

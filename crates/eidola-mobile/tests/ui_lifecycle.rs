@@ -430,7 +430,7 @@ fn a_refused_link_is_rolled_back_with_no_screen_holding_it(cx: &mut TestAppConte
     let core = stores.core.clone();
     // Nothing answers here: the check fails.
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1".into()))
         .unwrap();
 
     assert!(

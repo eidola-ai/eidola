@@ -3,11 +3,13 @@
 //! (`crates/eidola-gui/src/stores/account.rs`, `wallet.rs`), cut to what the
 //! phone offers.
 //!
-//! - **The configured account** is a snapshot of the profile's config
+//! - **The configured account** is a snapshot of the default Eidola
+//!   backend's account as app-core's config state carries it
 //!   ([`AccountStore::config`]), re-read on `Change::Config`. It is a cache:
 //!   anything deciding whether a credential-bearing round trip still belongs
 //!   to the account configured *now* asks [`AccountStore::mint_is_current`],
-//!   which reads app-core's config past it (the desktop's rule).
+//!   which reads app-core's own copy of the account past it (the desktop's
+//!   rule).
 //! - **Balances, prices, the subscription and the terms** are live server
 //!   reads, each a [`Loadable`] with its own supersede slot. Nothing on the
 //!   bus invalidates them; the screens that show them ask on every visit.
@@ -31,8 +33,8 @@ use gpui::{Context, Task};
 
 use super::loadable::Loadable;
 
-/// The backend id the account belongs to.
-pub const EIDOLA_BACKEND: &str = "eidola";
+/// The backend id the account belongs to: the default Eidola backend.
+pub const EIDOLA_BACKEND: &str = eidola_app_core::EIDOLA_BACKEND_ID;
 
 pub struct AccountStore {
     core: Rc<AppCore>,
@@ -57,6 +59,7 @@ pub struct AccountStore {
     checkout_out: bool,
     create_task: Option<Task<()>>,
     create_outcome: Option<Result<CreatedAccount, AppError>>,
+    reset_task: Option<Task<()>>,
     link_task: Option<Task<()>>,
     link_outcome: Option<Result<i64, AppError>>,
     accept_task: Option<Task<()>>,
@@ -95,6 +98,7 @@ impl AccountStore {
             checkout_out: false,
             create_task: None,
             create_outcome: None,
+            reset_task: None,
             link_task: None,
             link_outcome: None,
             accept_task: None,
@@ -181,7 +185,7 @@ impl AccountStore {
         self.balances = std::mem::replace(&mut self.balances, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.balances_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.account_balances().await;
+            let result = core.account_balances(EIDOLA_BACKEND).await;
             this.update(cx, |this, cx| {
                 this.balances_task = None;
                 this.balances =
@@ -207,7 +211,7 @@ impl AccountStore {
         self.prices = std::mem::replace(&mut self.prices, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.prices_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.account_prices().await;
+            let result = core.account_prices(EIDOLA_BACKEND).await;
             this.update(cx, |this, cx| {
                 this.prices_task = None;
                 this.prices =
@@ -228,7 +232,7 @@ impl AccountStore {
             std::mem::replace(&mut self.subscription, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.subscription_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.account_subscription().await;
+            let result = core.account_subscription(EIDOLA_BACKEND).await;
             this.update(cx, |this, cx| {
                 this.subscription_task = None;
                 this.subscription =
@@ -246,7 +250,7 @@ impl AccountStore {
         self.terms = std::mem::replace(&mut self.terms, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.terms_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.current_terms().await;
+            let result = core.current_terms(EIDOLA_BACKEND).await;
             this.update(cx, |this, cx| {
                 this.terms_task = None;
                 this.terms =
@@ -311,7 +315,7 @@ impl AccountStore {
         let core = self.core.clone();
         let agreed = accepted.clone();
         self.create_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.account_create(accepted).await;
+            let result = core.account_create(EIDOLA_BACKEND, accepted).await;
             if result.is_ok()
                 && let Err(e) = core.set_backend_enabled(EIDOLA_BACKEND.into(), true).await
             {
@@ -361,11 +365,12 @@ impl AccountStore {
         let core = self.core.clone();
         self.link_task = Some(cx.spawn(async move |this, cx| {
             let result = async {
-                core.set_account_credentials(id, secret)?;
-                match core.account_balances().await {
+                core.set_account_credentials(EIDOLA_BACKEND, id, secret)
+                    .await?;
+                match core.account_balances(EIDOLA_BACKEND).await {
                     Ok(balances) => Ok(balances),
                     Err(e) => {
-                        if let Err(reset) = core.reset_account() {
+                        if let Err(reset) = core.reset_account(EIDOLA_BACKEND).await {
                             log::error!("could not roll back a refused link: {reset}");
                         }
                         Err(e)
@@ -422,7 +427,7 @@ impl AccountStore {
         self.accept_outcome = None;
         let core = self.core.clone();
         self.accept_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.accept_terms(presented).await;
+            let result = core.accept_terms(EIDOLA_BACKEND, presented).await;
             this.update(cx, |this, cx| {
                 this.accept_task = None;
                 this.accept_outcome = Some(result);
@@ -470,7 +475,7 @@ impl AccountStore {
         price_id: String,
     ) -> impl std::future::Future<Output = Result<CheckoutMint, AppError>> + 'static {
         let core = self.core.clone();
-        async move { core.account_checkout(price_id).await }
+        async move { core.account_checkout(EIDOLA_BACKEND, price_id).await }
     }
 
     /// Mint a billing-portal session at the moment of use (it is short-lived).
@@ -478,14 +483,14 @@ impl AccountStore {
         &self,
     ) -> impl std::future::Future<Output = Result<PortalMint, AppError>> + 'static {
         let core = self.core.clone();
-        async move { core.account_portal().await }
+        async move { core.account_portal(EIDOLA_BACKEND).await }
     }
 
     /// Whether a link minted for `minted_for` belongs to the account this
-    /// profile holds **now**: app-core's config, read past this store's
-    /// snapshot, which lags it by a bus tick.
+    /// profile holds **now**: app-core's own copy of the account, read past
+    /// this store's snapshot, which lags it by a bus tick.
     pub fn mint_is_current(&self, minted_for: &str) -> bool {
-        self.core.account_fingerprint().as_deref() == Some(minted_for)
+        self.core.account_fingerprint(EIDOLA_BACKEND).as_deref() == Some(minted_for)
     }
 
     /// A checkout link went to the browser.
@@ -504,16 +509,26 @@ impl AccountStore {
 
     /// Forget this profile's account credentials. The wallet's credentials
     /// stay (they are spendable without an account); the balance and the
-    /// subscription go with the account they described.
+    /// subscription go with the account they described. A database write, so
+    /// it runs as a task of the store's; its outcome lands when it commits.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.op_error = None;
-        match self.core.reset_account() {
-            Ok(()) => {
-                self.config = self.core.config_state();
-                self.forget_account_scoped_state();
-            }
-            Err(e) => self.op_error = Some(e),
-        }
+        let core = self.core.clone();
+        self.reset_task = Some(cx.spawn(async move |this, cx| {
+            let result = core.reset_account(EIDOLA_BACKEND).await;
+            this.update(cx, |this, cx| {
+                this.reset_task = None;
+                match result {
+                    Ok(()) => {
+                        this.config = this.core.config_state();
+                        this.forget_account_scoped_state();
+                    }
+                    Err(e) => this.op_error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 }
@@ -542,7 +557,7 @@ impl WalletStore {
         self.lifecycle = std::mem::replace(&mut self.lifecycle, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result = core.wallet_lifecycle().await;
+            let result = core.wallet_lifecycle(EIDOLA_BACKEND).await;
             this.update(cx, |this, cx| {
                 this.task = None;
                 this.lifecycle =

@@ -723,7 +723,9 @@ fn a_proxied_completion_pays_records_and_creates_no_conversation() {
         // off the wallet rather than off the recovery endpoint: nothing is left
         // `spending`, which is what "the hold settled rather than being
         // abandoned" means.
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             wallet.iter().any(|c| c.state == "spent"),
             "the credential this turn spent settled into its successor: {wallet:?}"
@@ -808,7 +810,9 @@ fn a_non_streamed_answer_cut_short_fails_and_settles_in_band() {
         assert_eq!(mock.blocking_asks(), 0);
 
         assert_eq!(mock.refund_hits(), 0, "settled from the refund in band");
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             !wallet.iter().any(|c| c.state == "spending"),
             "nothing is stranded: {wallet:?}"
@@ -993,7 +997,9 @@ fn a_streaming_refund_that_arrives_in_band_is_the_one_that_settles() {
             "no credential material travels downstream: {body}"
         );
 
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             wallet.iter().any(|c| c.state == "spent"),
             "the in-band token settled the hold: {wallet:?}"
@@ -1049,7 +1055,9 @@ fn a_padded_stream_is_forwarded_whole_and_recorded_without_its_padding() {
             "no credential travels downstream"
         );
 
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(wallet.iter().any(|c| c.state == "spent"), "{wallet:?}");
         assert!(!wallet.iter().any(|c| c.state == "spending"), "{wallet:?}");
         assert_eq!(mock.refund_hits(), 0, "settled in-band");
@@ -1403,7 +1411,9 @@ fn a_pre_stream_failure_still_settles_from_the_refund_it_carried() {
             "no credential material travels downstream, on this arm either: {body}"
         );
 
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             wallet.iter().any(|c| c.state == "spent"),
             "the token in the error body settled the hold: {wallet:?}"
@@ -1722,7 +1732,9 @@ fn a_streamed_ask_answered_with_json_is_a_gateway_failure() {
 
         // The exchange is still evidence, and the credential still settles from
         // the token that body carried.
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             wallet.iter().any(|c| c.state == "spent"),
             "the completion the backend did send carried the refund: {wallet:?}"
@@ -2193,7 +2205,7 @@ fn a_backend_that_stalls_on_pricing_does_not_hold_the_completion() {
         with_account(&core);
         let key = armed(&core);
         core.runtime()
-            .block_on(core.set_base_url(format!("http://127.0.0.1:{wedged_port}")))
+            .block_on(core.set_base_url("eidola", format!("http://127.0.0.1:{wedged_port}")))
             .expect("point the eidola backend at the wedged listener");
         let core = Arc::new(core);
         let runtime = core.runtime();
@@ -2524,7 +2536,7 @@ fn an_enormous_prompt_is_recorded_as_the_truncation_it_is() {
         // The prompt holds more than one denomination, so the wallet starts
         // with one: drained beside a fresh one, the two pay it.
         core.runtime()
-            .block_on(core.account_allocate(eidola_app_core::DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", eidola_app_core::DEFAULT_ALLOCATION_CREDITS))
             .expect("an allocation");
         let key = armed(&core);
         let core = Arc::new(core);
@@ -2936,7 +2948,9 @@ fn a_payload_split_across_data_fields_is_rewritten_and_settles() {
             !body.contains("\"refund\""),
             "and no credential material travels downstream: {body}"
         );
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             !wallet.iter().any(|c| c.state == "spending"),
             "the split refund was found and settled the hold: {wallet:?}"
@@ -2975,7 +2989,9 @@ fn a_cut_pre_stream_body(status: u16, content_type: &'static str) -> (u16, Strin
         .into_iter()
         .find(|r| r.path == "/v1/chat/completions")
         .expect("the exchange is recorded");
-    let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+    let wallet = runtime
+        .block_on(core.wallet_lifecycle("eidola"))
+        .expect("wallet");
     assert!(
         !wallet.iter().any(|c| c.state == "spending"),
         "a failed read still settles the hold: {wallet:?}"
@@ -4437,7 +4453,7 @@ fn a_refused_proxy_declaration_is_sent_again_undeclared() {
             );
             let wallet = core
                 .runtime()
-                .block_on(core.wallet_lifecycle())
+                .block_on(core.wallet_lifecycle("eidola"))
                 .expect("wallet");
             assert!(
                 wallet.iter().all(|c| c.state != "spending"),
@@ -4480,7 +4496,7 @@ fn the_proxys_undeclared_resend_never_converts() {
                 core_for(caching_config(ChatBehavior::StreamingWithMetadataRefund));
             with_account(&core);
             core.runtime()
-                .block_on(core.account_allocate(first_hold as i64))
+                .block_on(core.account_allocate("eidola", first_hold as i64))
                 .expect("exactly the first request's hold");
             let key = armed(&core);
             let core = Arc::new(core);

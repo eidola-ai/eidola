@@ -1475,11 +1475,12 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     // A configured account is what makes the balance and subscription reads
     // meaningful; the pane gates them on exactly this.
-    core.set_account_credentials("acct".into(), "secret".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "acct".into(), "secret".into()))
         .unwrap();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
     let _backing = Backing::with_app(core, dir, cx);
@@ -2025,9 +2026,10 @@ fn a_reset_disowns_a_pending_link_before_the_bus_catches_up(cx: &mut TestAppCont
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
-    core.set_account_credentials("acct-a".into(), "secret-a".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "acct-a".into(), "secret-a".into()))
         .unwrap();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
     let _backing = Backing::with_app(core.clone(), dir, cx);
@@ -2042,7 +2044,9 @@ fn a_reset_disowns_a_pending_link_before_the_bus_catches_up(cx: &mut TestAppCont
 
     // The account is forgotten. Nothing is pumped, so the cache still says
     // "acct-a" — which is precisely the state a cache-reading guard trusts.
-    core.reset_account().expect("reset");
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .expect("reset");
     stores.config.read_with(cx, |c, _| {
         assert_eq!(
             c.state().and_then(|s| s.account_id.as_deref()),
@@ -2679,7 +2683,7 @@ fn record_refresh_supersedes_in_flight_fetch(cx: &mut TestAppContext) {
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
     // The drain barrier. Each page fetch — including the one `refresh`
@@ -8663,7 +8667,7 @@ fn participants_scene(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     let space = core
         .runtime()
@@ -25765,7 +25769,7 @@ fn the_network_panes_registry_retries_read_the_registry(cx: &mut TestAppContext)
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
     let _backing = Backing::with_app(core, dir, cx);

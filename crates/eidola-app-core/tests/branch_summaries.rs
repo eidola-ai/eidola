@@ -841,7 +841,7 @@ fn a_remote_utility_model_summarizes_and_spends() {
         );
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("wallet lifecycle");
         assert!(
             !lifecycle.iter().any(|c| c.state == "spending"),
@@ -1027,7 +1027,7 @@ fn a_summary_answer_past_the_ceiling_is_refused_rather_than_parsed() {
         // And the hold settles on that exit like every other one.
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("wallet lifecycle");
         assert!(
             !lifecycle.iter().any(|c| c.state == "spending"),

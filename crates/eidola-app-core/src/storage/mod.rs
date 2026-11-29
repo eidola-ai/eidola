@@ -204,6 +204,16 @@ impl ProfileFiles {
         }
     }
 
+    /// [`config::save_private_file`] of `contents` to `path`; on a host, one
+    /// atomic replacement in the stream.
+    pub(crate) fn save_private_file(&self, path: &Path, contents: String) -> Result<(), AppError> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::Disk => crate::config::save_private_file(path, &contents),
+            Self::Host(image) => image.replace(&image_name(path), contents.into_bytes()),
+        }
+    }
+
     /// Wait until every write made before the call is durable, within the
     /// durability barrier's bound: at once on the filesystem, whose writes
     /// are durable when they return; on a host, its flush

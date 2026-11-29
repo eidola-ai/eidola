@@ -470,7 +470,7 @@ fn blocking_chat_recovers_refund_when_no_inline_refund() {
         // A successor credential exists and is active/spendable.
         let creds = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             !creds.is_empty(),
@@ -553,7 +553,7 @@ fn a_provisional_refund_is_settled_on_only_when_the_gateway_calls_it_final() {
         );
         let spending = |core: &AppCore| {
             core.runtime()
-                .block_on(core.wallet_lifecycle())
+                .block_on(core.wallet_lifecycle("eidola"))
                 .expect("lifecycle")
                 .into_iter()
                 .filter(|c| c.state == "spending")
@@ -572,7 +572,7 @@ fn a_provisional_refund_is_settled_on_only_when_the_gateway_calls_it_final() {
         let mut rx = core.subscribe_changes();
         let recovered = core
             .runtime()
-            .block_on(core.recover_spending_credentials())
+            .block_on(core.recover_spending_credentials("eidola"))
             .expect("sweep");
         assert!(recovered.is_empty(), "{recovered:?}");
         assert_eq!(spending(&core).len(), 1);
@@ -582,14 +582,14 @@ fn a_provisional_refund_is_settled_on_only_when_the_gateway_calls_it_final() {
         // settlement.
         let recovered = core
             .runtime()
-            .block_on(core.recover_spending_credentials())
+            .block_on(core.recover_spending_credentials("eidola"))
             .expect("sweep");
         assert_eq!(recovered.len(), 1);
         assert!(spending(&core).is_empty());
         assert!(drain(&mut rx).contains(&Change::Wallet));
         let creds = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             creds.iter().any(|c| c.credits == before - hold),
@@ -615,7 +615,7 @@ fn active_balances(core: &AppCore) -> Vec<i64> {
 /// The credentials still `spending`, as `(balance, share)`.
 fn spending_credentials(core: &AppCore) -> Vec<(i64, i64)> {
     core.runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("lifecycle")
         .into_iter()
         .filter(|c| c.state == "spending")
@@ -642,7 +642,7 @@ fn a_credential_short_of_the_hold_is_drained_and_the_rest_filled() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
 
@@ -704,7 +704,7 @@ fn a_drain_with_change_is_drained_again_on_the_next_request() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         // Each turn charged 400: the drain pays first, the fill only once the
@@ -739,7 +739,7 @@ fn a_new_credential_fills_what_the_wallet_cannot() {
         let (mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("a small allocation");
         core.runtime()
             .block_on(core.chat("hello".into(), MODEL.into(), None))
@@ -771,7 +771,7 @@ fn a_prompt_past_one_denomination() -> String {
 fn wallet_states(core: &AppCore) -> Vec<(String, i64)> {
     let mut states: Vec<(String, i64)> = core
         .runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("lifecycle")
         .into_iter()
         .map(|c| (c.state, c.credits))
@@ -798,7 +798,7 @@ fn a_large_hold_is_issued_one_denomination_and_paid_by_a_drain_and_a_fill() {
         with_account(&core);
         for amount in [100_000, 600_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
 
@@ -892,7 +892,7 @@ fn a_hold_past_a_residual_and_one_denomination_is_refused_before_anything_is_iss
         });
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(100_000))
+            .block_on(core.account_allocate("eidola", 100_000))
             .expect("an allocation");
         let issuance_requests = mock.issuance_requests();
         let before = wallet_states(&core);
@@ -1020,7 +1020,7 @@ fn every_exit_of_a_two_input_round_settles_every_input() {
             with_account(&core);
             for amount in [1_000_000, 1_000] {
                 core.runtime()
-                    .block_on(core.account_allocate(amount))
+                    .block_on(core.account_allocate("eidola", amount))
                     .expect("an allocation");
             }
             if streaming {
@@ -1067,7 +1067,7 @@ fn a_later_pair_pays_when_the_first_credential_has_no_fill() {
         with_account(&core);
         for amount in [1_000, 3_000, 3_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         core.runtime()
@@ -1107,20 +1107,20 @@ fn an_older_keys_residual_is_drained_into_a_newer_keys_fill() {
         let (boundary, _) = deadline.issuing_ends_in(&core, 6, WEEK_SECS as u64, false);
         let old = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the residual, under the epoch's key");
 
         key_swap.swap();
         sleep_past_unix_secs(boundary);
         let new = core
             .runtime()
-            .block_on(core.account_allocate(1_000_000))
+            .block_on(core.account_allocate("eidola", 1_000_000))
             .expect("the next epoch's key issues");
         assert_ne!(old.issuer_key_id, new.issuer_key_id);
         // Smaller than the residual, but under the key that lapses later: by
         // balance alone it would be drained first.
         core.runtime()
-            .block_on(core.account_allocate(500))
+            .block_on(core.account_allocate("eidola", 500))
             .expect("a small credential under the new key");
 
         core.runtime()
@@ -1154,7 +1154,7 @@ fn one_inputs_recovery_waits_while_the_others_is_final() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         core.runtime()
@@ -1169,7 +1169,7 @@ fn one_inputs_recovery_waits_while_the_others_is_final() {
 
         let recovered = core
             .runtime()
-            .block_on(core.recover_spending_credentials())
+            .block_on(core.recover_spending_credentials("eidola"))
             .expect("sweep");
         assert_eq!(recovered.len(), 1);
         assert!(spending_credentials(&core).is_empty());
@@ -1192,7 +1192,7 @@ fn a_settled_input_is_announced_while_the_other_still_waits() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         let mut rx = core.subscribe_changes();
@@ -1246,7 +1246,7 @@ fn concurrent_turns_never_share_an_input() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         // The second turn chooses its inputs while the first is held at the
@@ -1305,7 +1305,7 @@ fn recovery_presents_the_refund_key_its_spend_carried() {
         );
         let creds = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             !creds.is_empty(),
@@ -1705,7 +1705,7 @@ fn auto_provisioning_empty_wallet_funded_account_succeeds() {
         // Wallet starts empty.
         let before = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(before.is_empty(), "wallet should start empty");
 
@@ -1728,7 +1728,7 @@ fn auto_provisioning_empty_wallet_funded_account_succeeds() {
         // After the spend, a successor credential remains.
         let after = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             !after.is_empty(),
@@ -1752,7 +1752,7 @@ fn an_issuance_naming_another_key_is_refused() {
         let mut rx = core.subscribe_changes();
         let err = core
             .runtime()
-            .block_on(core.account_allocate(100_000))
+            .block_on(core.account_allocate("eidola", 100_000))
             .expect_err("an issuance naming another key must be refused");
         assert!(
             matches!(err, AppError::Credential { .. }),
@@ -1765,7 +1765,7 @@ fn an_issuance_naming_another_key_is_refused() {
         );
         let wallet = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(wallet.is_empty(), "nothing may be stored: {wallet:?}");
     });
@@ -1796,7 +1796,7 @@ fn a_refund_naming_another_key_is_not_stored() {
         }
         let wallet = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             wallet.is_empty(),
@@ -1804,7 +1804,7 @@ fn a_refund_naming_another_key_is_not_stored() {
         );
         let spending = core
             .runtime()
-            .block_on(core.wallet_spending_credentials())
+            .block_on(core.wallet_spending_credentials("eidola"))
             .expect("spending");
         assert_eq!(spending.len(), 1, "the spent credential stays in flight");
     });
@@ -1838,7 +1838,7 @@ fn an_issuance_that_could_mark_its_credential_is_refused() {
             with_account(&core);
             let err = core
                 .runtime()
-                .block_on(core.account_allocate(100_000))
+                .block_on(core.account_allocate("eidola", 100_000))
                 .expect_err(what);
             assert!(
                 matches!(err, AppError::Credential { .. }),
@@ -1846,7 +1846,7 @@ fn an_issuance_that_could_mark_its_credential_is_refused() {
             );
             let wallet = core
                 .runtime()
-                .block_on(core.wallet_credentials())
+                .block_on(core.wallet_credentials("eidola"))
                 .expect("wallet");
             assert!(wallet.is_empty(), "{what}: stored {wallet:?}");
         });
@@ -1880,7 +1880,7 @@ fn margin_secs() -> i64 {
 
 fn credential_states(core: &AppCore) -> Vec<(String, i64)> {
     core.runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("lifecycle")
         .into_iter()
         .map(|c| (c.state, c.generation))
@@ -2079,7 +2079,7 @@ fn the_production_calendars_current_epoch_is_accepted() {
         let (_mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the current epoch's key on the production calendar issues");
     });
 }
@@ -2102,7 +2102,7 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
 
         let first = core
             .runtime()
-            .block_on(core.account_allocate(1_000_000))
+            .block_on(core.account_allocate("eidola", 1_000_000))
             .expect("the epoch's first key issues");
         let before = credential_states(&core).len();
         assert_eq!(before, 1);
@@ -2110,7 +2110,7 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
         key_swap.swap();
         let err = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect_err("a second key for the epoch is refused");
         let epoch = calendar
             .epoch_at(u64::try_from(boundary - 1).unwrap())
@@ -2137,7 +2137,9 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
 
         // Asking again is refused the same way: nothing about the refusal
         // wears off within the epoch.
-        let refused_again = core.runtime().block_on(core.account_allocate(1_000));
+        let refused_again = core
+            .runtime()
+            .block_on(core.account_allocate("eidola", 1_000));
         assert!(
             matches!(refused_again, Err(AppError::IssuerKeyRefused { .. })),
             "got {refused_again:?}"
@@ -2146,7 +2148,7 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
         sleep_past_unix_secs(boundary);
         let next = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the next epoch's key issues");
         assert_eq!(next.issuer_key_id, key_swap.second_key_id());
         assert_ne!(next.issuer_key_id, first.issuer_key_id);
@@ -2166,13 +2168,13 @@ fn a_key_kept_across_an_epoch_boundary_is_refused() {
         with_account(&core);
         let (boundary, _) = deadline.issuing_ends_in(&core, 6, WEEK_SECS as u64, false);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the epoch's key issues");
 
         sleep_past_unix_secs(boundary);
         let err = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect_err("the same key for the next epoch is refused");
         assert!(
             matches!(
@@ -2200,14 +2202,14 @@ fn a_key_seen_for_one_epoch_is_refused_for_the_next() {
         with_account(&core);
         let (boundary, _) = deadline.issuing_ends_in(&core, 6, WEEK_SECS as u64, false);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the epoch's key issues");
 
         omit.store(true, std::sync::atomic::Ordering::SeqCst);
         sleep_past_unix_secs(boundary);
         let err = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect_err("a key already seen for the previous epoch is refused");
         assert!(
             matches!(
@@ -2236,11 +2238,11 @@ fn the_key_seen_for_an_epoch_survives_a_restart() {
         let mock = mock_rt.block_on(chat_harness::start(config.clone()));
         let (_unused, core, dir) = setup(config);
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("point at the lasting upstream");
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the epoch's first key issues");
         drop(core);
 
@@ -2248,7 +2250,7 @@ fn the_key_seen_for_an_epoch_survives_a_restart() {
         let core = chat_harness::reopen_core(&dir, &mock.base_url);
         let err = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect_err("a second key for the epoch is refused after a restart");
         assert!(
             matches!(
@@ -3881,7 +3883,7 @@ fn a_plain_text_rejection_degrades_on_the_streaming_path_too() {
         // Nothing stranded on the spend path either.
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         assert!(
             lifecycle.iter().all(|c| c.state != "spending"),
@@ -3949,7 +3951,7 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
 
         let credits_before: i64 = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet")
             .iter()
             .map(|c| c.credits)
@@ -4061,7 +4063,7 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
         // Nothing stranded: no credential is still holding.
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         assert!(
             lifecycle.iter().all(|c| c.state != "spending"),
@@ -4074,7 +4076,7 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
         // here as a larger shortfall.
         let credits_after: i64 = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet")
             .iter()
             .map(|c| c.credits)
@@ -4120,7 +4122,7 @@ fn a_retry_will_not_take_a_hold_while_the_last_one_is_unsettled() {
 
         let holding_before = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle")
             .iter()
             .filter(|c| c.state == "spending")
@@ -4146,7 +4148,7 @@ fn a_retry_will_not_take_a_hold_while_the_last_one_is_unsettled() {
         // a second `acquire_spend` here would have stranded the first.
         let holding_after = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle")
             .iter()
             .filter(|c| c.state == "spending")
@@ -4320,7 +4322,7 @@ fn a_declaration_from_an_override_reached_backend_is_only_a_hint() {
 /// reached the wire and was charged for.
 fn settled_credentials(core: &AppCore) -> usize {
     core.runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("lifecycle")
         .iter()
         .filter(|c| c.state == "spent")
@@ -5156,7 +5158,7 @@ fn a_stream_cut_short_settles_on_what_was_generated() {
         with_account(&core);
         let lifecycle = |core: &AppCore| {
             core.runtime()
-                .block_on(core.wallet_lifecycle())
+                .block_on(core.wallet_lifecycle("eidola"))
                 .expect("lifecycle")
         };
         let mut rx = core.subscribe_changes();
@@ -5232,7 +5234,7 @@ fn a_blocking_turn_cut_short_settles_in_band_and_keeps_what_arrived() {
         assert_settled(&core);
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         let spent = lifecycle
             .iter()
@@ -5800,7 +5802,7 @@ fn non_2xx_with_refund_recovery_emits_wallet_for_successor() {
         assert!(mock.refund_hits() >= 1);
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         // At least one credential should now be active (the recovered successor).
         assert!(
@@ -5839,7 +5841,7 @@ fn non_2xx_with_failed_refund_recovery_still_errors_and_emits_record() {
         // The spending credential never recovered → it stays in `spending`.
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         assert!(
             lifecycle.iter().any(|c| c.state == "spending"),
@@ -6561,7 +6563,7 @@ fn a_settlement_that_lands_before_a_failed_round_still_emits_wallet() {
         // And the durable half agrees: nothing is left holding.
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         assert!(
             lifecycle.iter().all(|c| c.state != "spending"),
@@ -9782,11 +9784,11 @@ fn a_hold_a_live_turn_is_flying_with_is_not_recovered() {
                 // Let the turn take its hold and get its request out.
                 until_upstream_reached(&mock, 0).await;
                 let in_flight = core
-                    .wallet_spending_credentials()
+                    .wallet_spending_credentials("eidola")
                     .await
                     .expect("the wallet reads");
                 let recovered = core
-                    .recover_spending_credentials()
+                    .recover_spending_credentials("eidola")
                     .await
                     .expect("recovery runs");
                 (in_flight, recovered)
@@ -9836,11 +9838,11 @@ fn a_hold_whose_turn_ended_without_settling_it_is_recovered() {
 
         let (in_flight, recovered) = core.runtime().block_on(async {
             let in_flight = core
-                .wallet_spending_credentials()
+                .wallet_spending_credentials("eidola")
                 .await
                 .expect("the wallet reads");
             let recovered = core
-                .recover_spending_credentials()
+                .recover_spending_credentials("eidola")
                 .await
                 .expect("recovery runs");
             (in_flight, recovered)
@@ -9879,7 +9881,7 @@ fn stream_once(core: &AppCore, prompt: &str) -> Result<eidola_app_core::ChatResu
 fn assert_settled(core: &AppCore) {
     let wallet = core
         .runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("wallet");
     assert!(
         wallet.iter().any(|c| c.state == "spent"),
@@ -10709,7 +10711,7 @@ fn an_enormous_prompt_is_recorded_as_the_truncation_it_is() {
         // The prompt holds more than one denomination, so the wallet starts
         // with one: drained beside a fresh one, the two pay it.
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect("an allocation");
         let prompt = "x".repeat(2 * 1024 * 1024);
         core.runtime()
@@ -11499,7 +11501,7 @@ fn a_lineage_keeps_its_key_across_a_restart() {
         let mock = mock_rt.block_on(chat_harness::start(config.clone()));
         let (_unused, core, dir) = setup(config);
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("point at the lasting upstream");
         with_account(&core);
         let first = turn(&core, "How do tides work?", None, None);
@@ -11900,7 +11902,7 @@ fn a_key_never_crosses_from_one_trust_domain_to_another() {
         let space = first.space_id.clone();
 
         core.runtime()
-            .block_on(core.set_base_url(local.base_url.clone()))
+            .block_on(core.set_base_url("eidola", local.base_url.clone()))
             .expect("point at the local stack");
         assert!(
             lineages(&core).is_empty(),
@@ -11909,7 +11911,7 @@ fn a_key_never_crosses_from_one_trust_domain_to_another() {
         turn(&core, "Against the local stack.", Some(space.clone()), None);
 
         core.runtime()
-            .block_on(core.set_base_url(pinned.base_url.clone()))
+            .block_on(core.set_base_url("eidola", pinned.base_url.clone()))
             .expect("point back");
         assert!(lineages(&core).is_empty());
         turn(&core, "Back again.", Some(space.clone()), None);
@@ -11928,7 +11930,7 @@ fn a_key_never_crosses_from_one_trust_domain_to_another() {
 
         // Re-asserting the same configuration is not a change.
         core.runtime()
-            .block_on(core.set_base_url(pinned.base_url.clone()))
+            .block_on(core.set_base_url("eidola", pinned.base_url.clone()))
             .expect("same URL");
         assert_eq!(
             lineages(&core).len(),
@@ -12073,15 +12075,15 @@ fn never_left_releases_its_hold(streaming: bool, socks: bool) {
             .runtime()
             .block_on(chat_harness::start(MockConfig::default()));
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("base url");
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(1_000_000))
+            .block_on(core.account_allocate("eidola", 1_000_000))
             .expect("funded");
         let before = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         let refunds = mock.refund_hits();
 
@@ -12131,14 +12133,14 @@ fn never_left_releases_its_hold(streaming: bool, socks: bool) {
         );
         assert!(
             core.runtime()
-                .block_on(core.wallet_spending_credentials())
+                .block_on(core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .is_empty(),
             "no hold is left in flight"
         );
         let after = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         let total =
             |c: &[eidola_app_core::CredentialInfo]| c.iter().map(|c| c.credits).sum::<i64>();
@@ -12349,7 +12351,7 @@ fn a_configuration_write_and_its_key_cleanup_are_one_transaction() {
         core.test_fail_cache_key_cleanup(true);
         let mut rx = core.subscribe_changes();
         core.runtime()
-            .block_on(core.set_base_url(elsewhere.base_url.clone()))
+            .block_on(core.set_base_url("eidola", elsewhere.base_url.clone()))
             .expect_err("the cleanup failed, so the write did too");
         assert!(
             !drain(&mut rx).contains(&Change::Backends),
@@ -12364,7 +12366,7 @@ fn a_configuration_write_and_its_key_cleanup_are_one_transaction() {
         assert_eq!(sent[0], sent[1], "and the lineage kept its key");
 
         core.runtime()
-            .block_on(core.set_base_url(elsewhere.base_url.clone()))
+            .block_on(core.set_base_url("eidola", elsewhere.base_url.clone()))
             .expect("without the fault, the write lands");
         assert!(lineages(&core).is_empty());
     });
@@ -12379,7 +12381,7 @@ fn a_configuration_write_and_its_key_cleanup_are_one_transaction() {
 fn spend_from_a_small_credential(core: &AppCore, credits: i64) {
     with_account(core);
     core.runtime()
-        .block_on(core.account_allocate(credits))
+        .block_on(core.account_allocate("eidola", credits))
         .expect("a small explicit allocation");
     core.runtime()
         .block_on(core.chat("hello".into(), MODEL.into(), None))
@@ -12388,7 +12390,7 @@ fn spend_from_a_small_credential(core: &AppCore, credits: i64) {
 
 fn active_credentials(core: &AppCore) -> Vec<(i64, i64)> {
     core.runtime()
-        .block_on(core.wallet_credentials())
+        .block_on(core.wallet_credentials("eidola"))
         .expect("active credentials")
         .into_iter()
         .map(|c| (c.credits, c.generation))
@@ -12410,7 +12412,7 @@ fn mid_epoch() -> MockConfig {
 
 fn provision(core: &AppCore) -> ProvisionOutcome {
     core.runtime()
-        .block_on(core.test_provision_once())
+        .block_on(core.test_provision_once("eidola"))
         .expect("a provisioner pass")
 }
 
@@ -12496,7 +12498,7 @@ fn a_pair_interrupted_by_a_lost_response_is_finished_later() {
         sleep_past_unix_secs(boundary);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("the first issuance's response was lost");
         assert_eq!(mock.issuance_debits(), 2);
 
@@ -12690,12 +12692,12 @@ fn a_lost_issuance_response_is_recovered_without_a_second_debit() {
         let mock = mock_rt.block_on(chat_harness::start(MockConfig::default()));
         let (_unused, core, dir) = setup(MockConfig::default());
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("point at the lasting upstream");
         with_account(&core);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("the response never arrived");
         assert_eq!(mock.issuance_debits(), 1);
         assert!(credential_states(&core).is_empty());
@@ -12704,7 +12706,7 @@ fn a_lost_issuance_response_is_recovered_without_a_second_debit() {
         // in flight on the server.
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -12718,7 +12720,7 @@ fn a_lost_issuance_response_is_recovered_without_a_second_debit() {
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         let recovered = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery")
             .recovered;
         assert_eq!(recovered.len(), 1, "the lost issuance came back");
@@ -12732,7 +12734,7 @@ fn a_lost_issuance_response_is_recovered_without_a_second_debit() {
         // Recovered once, it is never asked for again.
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -12750,7 +12752,7 @@ fn the_provisioner_recovers_a_lost_issuance_instead_of_issuing_again() {
         spend_from_a_small_credential(&core, 100_000);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("the background issuance's response was lost");
         assert_eq!(mock.issuance_debits(), 2);
 
@@ -12771,13 +12773,13 @@ fn a_refused_issuance_is_not_asked_for_again() {
         with_account(&core);
         knobs.refuse_with(Some(402));
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("refused");
         knobs.refuse_with(None);
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -12794,18 +12796,22 @@ fn a_pending_issuance_is_never_retried_for_another_account() {
         with_account(&core);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("lost");
-        core.reset_account().expect("sign out");
-        core.set_account_credentials(
-            "00000000-0000-0000-0000-000000000002".into(),
-            "other-secret".into(),
-        )
-        .expect("switch account");
+        core.runtime()
+            .block_on(core.reset_account("eidola"))
+            .expect("sign out");
+        core.runtime()
+            .block_on(core.set_account_credentials(
+                "eidola",
+                "00000000-0000-0000-0000-000000000002".into(),
+                "other-secret".into(),
+            ))
+            .expect("switch account");
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -12830,7 +12836,7 @@ fn what_is_held_stays_within_the_threshold_plus_two_allocations() {
 
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("the background issuance's response was lost");
         assert_eq!(mock.issuance_debits(), 2);
 
@@ -12839,7 +12845,7 @@ fn what_is_held_stays_within_the_threshold_plus_two_allocations() {
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         mock.issuance_knobs().fail_retries(true);
         for _ in 0..6 {
-            let _ = core.runtime().block_on(core.test_provision_once());
+            let _ = core.runtime().block_on(core.test_provision_once("eidola"));
             assert!(
                 mock.issuance_debited_credits() <= bound,
                 "{} credits converted, past the bound of {bound}",
@@ -12866,7 +12872,7 @@ fn an_unresolved_issuance_holds_off_a_fresh_one() {
         spend_from_a_small_credential(&core, 50_000);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(50_000))
+            .block_on(core.account_allocate("eidola", 50_000))
             .expect_err("lost");
         assert_eq!(mock.issuance_debits(), 2);
 
@@ -12887,7 +12893,7 @@ fn the_provisioner_leaves_a_disabled_backend_alone() {
         spend_from_a_small_credential(&core, 100_000);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(50_000))
+            .block_on(core.account_allocate("eidola", 50_000))
             .expect_err("lost");
         let requests = mock.issuance_requests();
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
@@ -12915,7 +12921,7 @@ fn a_stalled_issuance_gives_up_at_its_deadline() {
         mock.issuance_knobs().stall(true);
         let started = std::time::Instant::now();
         core.runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("the stalled request is cut off");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
@@ -12952,7 +12958,7 @@ fn a_turn_waiting_on_a_stalled_issuance_times_out() {
             let holder = scope.spawn(|| {
                 let _ = core
                     .runtime()
-                    .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS));
+                    .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS));
             });
             while mock.issuance_requests() == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -12990,7 +12996,7 @@ fn a_retry_refused_at_authentication_is_kept_until_the_secret_is_right() {
         with_account(&core);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("lost");
         assert_eq!(mock.issuance_debits(), 1);
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
@@ -12999,7 +13005,7 @@ fn a_retry_refused_at_authentication_is_kept_until_the_secret_is_right() {
         mock.issuance_knobs().unauthorized(true);
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -13014,7 +13020,7 @@ fn a_retry_refused_at_authentication_is_kept_until_the_secret_is_right() {
         mock.issuance_knobs().unauthorized(false);
         let recovered = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery")
             .recovered;
         assert_eq!(recovered.len(), 1, "the paid issuance was not abandoned");
@@ -13039,7 +13045,7 @@ fn a_retry_refused_while_its_original_may_still_land_is_kept() {
         with_account(&core);
         mock.issuance_knobs().hold_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("no answer");
         assert_eq!(mock.issuance_debits(), 0, "the original has not landed");
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
@@ -13049,7 +13055,7 @@ fn a_retry_refused_while_its_original_may_still_land_is_kept() {
             let requests = mock.issuance_requests();
             assert!(
                 core.runtime()
-                    .block_on(core.recover_pending_issuances())
+                    .block_on(core.recover_pending_issuances("eidola"))
                     .expect("recovery")
                     .recovered
                     .is_empty()
@@ -13068,7 +13074,7 @@ fn a_retry_refused_while_its_original_may_still_land_is_kept() {
 
         let recovered = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery")
             .recovered;
         assert_eq!(recovered.len(), 1, "the paid issuance was not abandoned");
@@ -13098,7 +13104,7 @@ fn recovering_a_stranded_hold_sends_nothing_to_the_account_surface() {
             .expect("the turn answers though its hold did not settle");
         assert_eq!(
             core.runtime()
-                .block_on(core.wallet_spending_credentials())
+                .block_on(core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .len(),
             1
@@ -13116,14 +13122,14 @@ fn recovering_a_stranded_hold_sends_nothing_to_the_account_surface() {
             let holder = scope.spawn(|| {
                 let _ = core
                     .runtime()
-                    .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS));
+                    .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS));
             });
             while mock.issuance_requests() == requests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let recovered = core
                 .runtime()
-                .block_on(core.recover_spending_credentials())
+                .block_on(core.recover_spending_credentials("eidola"))
                 .expect("the issuance gate is not this recovery's to wait on");
             assert_eq!(recovered.len(), 1, "the hold was settled");
             mock.issuance_knobs().stall(false);
@@ -13135,7 +13141,7 @@ fn recovering_a_stranded_hold_sends_nothing_to_the_account_surface() {
         let requests = mock.issuance_requests();
         assert!(
             core.runtime()
-                .block_on(core.recover_spending_credentials())
+                .block_on(core.recover_spending_credentials("eidola"))
                 .expect("recovery")
                 .is_empty()
         );
@@ -13165,7 +13171,7 @@ fn a_stranded_hold_is_asked_for_again_before_anything_is_converted() {
         assert_eq!(mock.issuance_debits(), 1);
         assert_eq!(
             core.runtime()
-                .block_on(core.wallet_spending_credentials())
+                .block_on(core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .len(),
             1,
@@ -13198,7 +13204,7 @@ fn a_waiting_request_asks_again_in_time_for_the_answer() {
         });
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect("the wallet's one credential");
         core.runtime()
             .block_on(core.chat("hello".into(), MODEL.into(), None))
@@ -13235,7 +13241,7 @@ fn the_long_lived_process_asks_again_for_a_stranded_hold() {
             .expect("the turn answers though its hold did not settle");
         let spending = |core: &AppCore| {
             core.runtime()
-                .block_on(core.wallet_spending_credentials())
+                .block_on(core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .len()
         };
@@ -13300,7 +13306,7 @@ fn a_turn_retried_after_a_lost_conversion_never_converts_again() {
 
         let recovery = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery");
         assert_eq!(recovery.recovered.len(), 1);
         core.runtime()
@@ -13326,7 +13332,7 @@ fn a_request_never_retries_an_issuance_beside_a_spend_recovery() {
         with_account(&core);
         let allocate = |core: &AppCore| {
             core.runtime()
-                .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+                .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
         };
         allocate(&core).expect("the wallet's one credential");
         core.runtime()
@@ -13374,7 +13380,7 @@ fn a_pending_issuance_does_not_stop_a_request_waiting_for_a_refund() {
         with_account(&core);
         let allocate = |core: &AppCore| {
             core.runtime()
-                .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+                .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
         };
         allocate(&core).expect("the wallet's one credential");
         mock.issuance_knobs().lose_next(1);
@@ -13410,7 +13416,7 @@ fn an_explicit_conversion_repeated_after_a_lost_answer_recovers_it_instead() {
         mock.issuance_knobs().lose_next(1);
         let allocate = |core: &AppCore| {
             core.runtime()
-                .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+                .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
         };
         allocate(&core).expect_err("lost");
         let err = allocate(&core).expect_err("unresolved");
@@ -13444,13 +13450,13 @@ fn a_first_attempt_refused_by_something_else_stays_pending() {
         with_account(&core);
         mock.issuance_knobs().refuse_with(Some(404));
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("refused");
         mock.issuance_knobs().refuse_with(None);
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         let recovery = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery");
         assert_eq!(recovery.recovered.len(), 1, "the issuance was abandoned");
     });
@@ -13470,7 +13476,7 @@ fn the_provisioner_never_issues_under_a_refused_key() {
         swap.swap();
         let err = core
             .runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("a second key for the epoch is refused");
         assert!(
             matches!(
@@ -13502,7 +13508,7 @@ fn a_pending_issuance_is_retried_under_its_own_key_after_the_epoch_moves() {
         let (boundary, _) = deadline.issuing_ends_in(&core, 3, 20 * 60, false);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("lost");
 
         sleep_past_unix_secs(boundary);
@@ -13511,7 +13517,7 @@ fn a_pending_issuance_is_retried_under_its_own_key_after_the_epoch_moves() {
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         let recovered = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery")
             .recovered;
         assert_eq!(
@@ -13963,7 +13969,7 @@ fn a_models_identity_and_pins_come_from_the_catalog() {
         assert_eq!(pinned.lifecycle, "deprecated");
         assert!(core.model_identity("gemma-4-e2b@local").is_none());
         assert_eq!(
-            core.model_pins(),
+            core.model_pins("eidola"),
             vec![(MODEL.to_string(), format!("{MODEL}@sha256:{HASH_2}@eidola"))]
         );
     });
@@ -13983,7 +13989,7 @@ fn the_shipped_catalogs_models_have_identities_and_pins() {
             .filter(|r| !matches!(r.lifecycle, Lifecycle::Retired { .. }))
             .collect();
         assert!(!served.is_empty(), "the shipped catalog serves a model");
-        let pins = core.model_pins();
+        let pins = core.model_pins("eidola");
         for row in served {
             for tag in row.tags {
                 let pin = format!("{tag}@sha256:{}@eidola", row.sha256);
@@ -14735,7 +14741,7 @@ fn a_refused_declaration_is_sent_once_more_undeclared() {
                 let space = first.space_id.clone();
                 let before: i64 = core
                     .runtime()
-                    .block_on(core.wallet_credentials())
+                    .block_on(core.wallet_credentials("eidola"))
                     .expect("wallet")
                     .iter()
                     .map(|c| c.credits)
@@ -14777,7 +14783,7 @@ fn a_refused_declaration_is_sent_once_more_undeclared() {
                 assert!(spending_credentials(&core).is_empty(), "{kind}");
                 let after: i64 = core
                     .runtime()
-                    .block_on(core.wallet_credentials())
+                    .block_on(core.wallet_credentials("eidola"))
                     .expect("wallet")
                     .iter()
                     .map(|c| c.credits)
@@ -14839,7 +14845,7 @@ fn the_undeclared_resend_never_converts() {
             };
             let (mock, core, _dir) = declaring_setup(ChatBehavior::StreamingWithMetadataRefund);
             core.runtime()
-                .block_on(core.account_allocate(first_hold as i64))
+                .block_on(core.account_allocate("eidola", first_hold as i64))
                 .expect("exactly the first turn's hold");
             let first = turn(&core, &long_prompt("one"), None, None);
             assert_eq!(mock.chat_charges()[0], Some(first_hold));
@@ -14914,7 +14920,7 @@ fn a_resend_past_what_one_denomination_pays_is_refused_as_the_requests_problem()
         // One credential that pays the first turn alone.
         let held = 2_100_000;
         core.runtime()
-            .block_on(core.account_allocate(held))
+            .block_on(core.account_allocate("eidola", held))
             .expect("an allocation");
         let first = turn(&core, &"x".repeat(3_000_000), None, None);
         let space = first.space_id.clone();
@@ -15038,7 +15044,7 @@ fn add_model_agent(core: &AppCore, space: &str, label: &str, policy: &str) -> St
 fn fund_two_turns_at_once(core: &AppCore) {
     for amount in [1_000_000, 1_000_000] {
         core.runtime()
-            .block_on(core.account_allocate(amount))
+            .block_on(core.account_allocate("eidola", amount))
             .expect("an allocation");
     }
 }
@@ -15322,7 +15328,7 @@ fn a_trust_change_retires_every_pooled_client() {
         // Re-asserting the same base URL changes no trust domain, so every
         // key is kept; the clients are retired anyway.
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("write the eidola row");
         assert!(
             core.test_pooled_clients().is_empty(),
@@ -15366,12 +15372,12 @@ fn chores_recovery_issuance_and_account_calls_build_their_own_clients() {
 
         let builds = core.test_client_builds();
         core.runtime()
-            .block_on(core.account_balances())
+            .block_on(core.account_balances("eidola"))
             .expect("an account call");
         assert_eq!(core.test_client_builds(), builds + 1, "the account call");
         let recovered = core
             .runtime()
-            .block_on(core.recover_spending_credentials())
+            .block_on(core.recover_spending_credentials("eidola"))
             .expect("recovery");
         assert_eq!(recovered.len(), 1, "the turn's stranded hold");
         assert_eq!(core.test_client_builds(), builds + 2, "the recovery");
@@ -15671,13 +15677,13 @@ fn chores_recovery_issuance_and_account_calls_attest_connections_of_their_own() 
         };
         opens("the account call", &|| {
             core.runtime()
-                .block_on(core.account_balances())
+                .block_on(core.account_balances("eidola"))
                 .expect("an account call");
         });
         opens("the recovery", &|| {
             let recovered = core
                 .runtime()
-                .block_on(core.recover_spending_credentials())
+                .block_on(core.recover_spending_credentials("eidola"))
                 .expect("recovery");
             assert_eq!(recovered.len(), 1, "the turn's stranded hold");
         });

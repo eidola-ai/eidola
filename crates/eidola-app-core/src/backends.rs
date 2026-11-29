@@ -385,6 +385,42 @@ impl Network {
     }
 }
 
+/// Every live Eidola backend's prefix-cache trust domain as it resolves now,
+/// by id.
+pub(crate) async fn eidola_domains(
+    conn: &turso::Connection,
+) -> Result<std::collections::BTreeMap<String, String>, AppError> {
+    let network = network(conn).await?;
+    let mut out = std::collections::BTreeMap::new();
+    for row in crate::accounts::eidola_backends(conn).await? {
+        let domain =
+            crate::EidolaResolved::from_row(&row.id, Some(&row), &network)?.cache_trust_domain();
+        out.insert(row.id, domain);
+    }
+    Ok(out)
+}
+
+/// Inside the caller's transaction, after a write to what backends resolve
+/// through (the profile's transport, the SOCKS pool): forget each Eidola
+/// backend's keys outside the trust domain it resolves to now. Returns how
+/// many were forgotten and the backends whose domain is not the one `before`
+/// recorded — the backends that resolve through what was written, whose
+/// pooled clients the caller retires.
+pub(crate) async fn forget_keys_outside_current_domains(
+    conn: &turso::Connection,
+    before: &std::collections::BTreeMap<String, String>,
+) -> Result<(u64, Vec<String>), AppError> {
+    let mut forgotten = 0;
+    let mut moved = Vec::new();
+    for (backend, domain) in eidola_domains(conn).await? {
+        forgotten += db::forget_cache_keys_outside(conn, &backend, &domain).await?;
+        if before.get(&backend) != Some(&domain) {
+            moved.push(backend);
+        }
+    }
+    Ok((forgotten, moved))
+}
+
 /// The profile's transport and SOCKS pool, as stored.
 pub(crate) async fn network(conn: &turso::Connection) -> Result<Network, AppError> {
     Ok(Network {
@@ -775,6 +811,7 @@ impl Inner {
         db::insert_backend(&conn, &row).await?;
         // A revived row may have been reached over Tor before its removal.
         self.forget_external_dialers(Some(&row.id));
+        self.refresh_registry(&conn).await;
         self.bus.emit(Change::Backends);
         BackendInfo::from_row(&row, &transport_default(&conn).await?)
     }
@@ -798,10 +835,9 @@ impl Inner {
             // running under its id — and no client kept for one of its
             // lineages may stay open.
             self.retire_engines_for(id).await;
-            if id == EIDOLA_BACKEND_ID {
-                self.client_pool.retire_all();
-            }
+            self.client_pool.retire_backend(id);
         }
+        self.refresh_registry(&conn).await;
         self.bus.emit(Change::Backends);
         Ok(())
     }
@@ -951,9 +987,12 @@ impl Inner {
             }
             let current = db::get_backend(&conn, id).await?;
             let network = network(&conn).await?;
-            let domain =
-                crate::EidolaResolved::from_row(current.as_ref(), &network)?.cache_trust_domain();
-            Ok((true, db::forget_cache_keys_outside(&conn, &domain).await?))
+            let domain = crate::EidolaResolved::from_row(id, current.as_ref(), &network)?
+                .cache_trust_domain();
+            Ok((
+                true,
+                db::forget_cache_keys_outside(&conn, id, &domain).await?,
+            ))
         }
         .await;
         let (updated, forgotten) = match written {
@@ -972,12 +1011,14 @@ impl Inner {
             });
         }
         // **No pooled client outlives the configuration it was built under**
-        // (`crate::client_pool`): every client kept for a lineage was built
-        // from the eidola row's connection + trust bundle as it stood, so a
-        // write to that row retires all of them, and the next request of
-        // every lineage opens a fresh client under the row as written.
+        // (`crate::client_pool`): every client kept for one of this
+        // backend's lineages was built from its row's connection + trust
+        // bundle as it stood, so a write to that row retires all of them, and
+        // the next request of each of those lineages opens a fresh client
+        // under the row as written. Another backend's clients were built from
+        // its own row and stay.
         if kind == BackendKind::Eidola {
-            self.client_pool.retire_all();
+            self.client_pool.retire_backend(id);
         }
         // An external backend's kept dialer belongs to the transport and URL
         // it was made for.
@@ -991,6 +1032,7 @@ impl Inner {
         if forgotten > 0 {
             db::truncate_log_after_forgetting_keys(&conn).await;
         }
+        self.refresh_registry(&conn).await;
         self.bus.emit(Change::Backends);
         Ok(())
     }
@@ -1001,10 +1043,11 @@ impl Inner {
     ///
     /// **A change is a change of every backend that follows it**, and is
     /// treated exactly as a write of each of those rows would be: in one
-    /// transaction with the setting, every prefix-cache key outside the
+    /// transaction with the setting, every prefix-cache key outside its
     /// Eidola backend's trust domain as it resolves now is forgotten; every
-    /// pooled client and every external backend's kept dialer is retired;
-    /// and Tor, if nothing resolves to it any longer, is put to sleep.
+    /// pooled client of an Eidola backend whose trust domain moved, and every
+    /// external backend's kept dialer, is retired; and Tor, if nothing
+    /// resolves to it any longer, is put to sleep.
     /// Nothing is refused for an external backend that follows the setting:
     /// one that cannot be reached over the new transport (an `http` or local
     /// URL) fails each request with [`AppError::TransportTargetRefused`]
@@ -1026,17 +1069,17 @@ impl Inner {
             if transport_default(&conn).await? == transport {
                 return Ok(None);
             }
+            let before = eidola_domains(&conn).await?;
             db::set_network_transport(&conn, transport.as_str(), now_ms()).await?;
-            let eidola = db::get_backend(&conn, EIDOLA_BACKEND_ID).await?;
-            let domain = crate::EidolaResolved::from_row(eidola.as_ref(), &network(&conn).await?)?
-                .cache_trust_domain();
-            Ok(Some(db::forget_cache_keys_outside(&conn, &domain).await?))
+            Ok(Some(
+                forget_keys_outside_current_domains(&conn, &before).await?,
+            ))
         }
         .await;
-        let forgotten = match written {
-            Ok(Some(forgotten)) => {
+        let (forgotten, moved) = match written {
+            Ok(Some(done)) => {
                 conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                forgotten
+                done
             }
             Ok(None) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -1047,7 +1090,9 @@ impl Inner {
                 return Err(e);
             }
         };
-        self.client_pool.retire_all();
+        for backend in &moved {
+            self.client_pool.retire_backend(backend);
+        }
         self.forget_external_dialers(None);
         self.transport_changed().await;
         if forgotten > 0 {
@@ -1074,6 +1119,7 @@ impl Inner {
         self.retire_engines_for(id).await;
         self.forget_external_dialers(Some(id));
         self.transport_changed().await;
+        self.refresh_registry(&conn).await;
         self.bus.emit(Change::Backends);
         // The removal took any proxy exposure with it (`db::remove_backend`),
         // so the stored proxy settings moved and every reader of them is stale.
@@ -1158,6 +1204,7 @@ impl Inner {
             BackendKind::Eidola => {
                 let conn = self.db_conn().await?;
                 self.eidola_models(&crate::EidolaResolved::from_row(
+                    &row.id,
                     Some(row),
                     &network(&conn).await?,
                 )?)

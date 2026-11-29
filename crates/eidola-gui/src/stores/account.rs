@@ -30,6 +30,8 @@ use crate::loadable::Loadable;
 
 pub struct AccountStore {
     app_core: Option<Arc<AppCore>>,
+    /// The Eidola backend whose account this is: the default one.
+    backend: String,
     balances: Loadable<BalancesResult>,
     prices: Loadable<Vec<PriceInfo>>,
     /// The account's subscription standing. Core-side this is a live read
@@ -58,6 +60,7 @@ impl AccountStore {
     pub fn new(app_core: Option<Arc<AppCore>>) -> Self {
         Self {
             app_core,
+            backend: eidola_app_core::EIDOLA_BACKEND_ID.to_string(),
             balances: Loadable::NotLoaded,
             prices: Loadable::NotLoaded,
             subscription: Loadable::NotLoaded,
@@ -78,6 +81,7 @@ impl AccountStore {
     ) -> Self {
         Self {
             app_core: None,
+            backend: eidola_app_core::EIDOLA_BACKEND_ID.to_string(),
             balances: match balances {
                 Some(b) => Loadable::loaded(b),
                 None => Loadable::NotLoaded,
@@ -135,9 +139,10 @@ impl AccountStore {
         let Some(core) = self.app_core.clone() else {
             return;
         };
+        let backend = self.backend.clone();
         self.balances = std::mem::take(&mut self.balances).to_loading();
         self.balances_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.account_balances().await }).await;
+            let result = bridge(core, |c| async move { c.account_balances(&backend).await }).await;
             let _ = this.update(cx, |this, cx| {
                 this.balances = std::mem::take(&mut this.balances).resolve(result);
                 this.balances_task = None;
@@ -151,9 +156,10 @@ impl AccountStore {
         let Some(core) = self.app_core.clone() else {
             return;
         };
+        let backend = self.backend.clone();
         self.prices = std::mem::take(&mut self.prices).to_loading();
         self.prices_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.account_prices().await }).await;
+            let result = bridge(core, |c| async move { c.account_prices(&backend).await }).await;
             let _ = this.update(cx, |this, cx| {
                 this.prices = std::mem::take(&mut this.prices).resolve(result);
                 this.prices_task = None;
@@ -169,9 +175,14 @@ impl AccountStore {
         let Some(core) = self.app_core.clone() else {
             return;
         };
+        let backend = self.backend.clone();
         self.subscription = std::mem::take(&mut self.subscription).to_loading();
         self.subscription_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.account_subscription().await }).await;
+            let result = bridge(
+                core,
+                |c| async move { c.account_subscription(&backend).await },
+            )
+            .await;
             let _ = this.update(cx, |this, cx| {
                 this.subscription = std::mem::take(&mut this.subscription).resolve(result);
                 this.subscription_task = None;
@@ -191,9 +202,10 @@ impl AccountStore {
         let Some(core) = self.app_core.clone() else {
             return;
         };
+        let backend = self.backend.clone();
         self.terms = std::mem::take(&mut self.terms).to_loading();
         self.terms_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.current_terms().await }).await;
+            let result = bridge(core, |c| async move { c.current_terms(&backend).await }).await;
             let _ = this.update(cx, |this, cx| {
                 this.terms = std::mem::take(&mut this.terms).resolve(result);
                 this.terms_task = None;
@@ -265,11 +277,13 @@ impl AccountStore {
     /// **The pair, not the account id.** A profile can be reset and
     /// reconfigured with the same id under a different secret, and an id-only
     /// answer calls those two the same thing — so the name is
-    /// [`eidola_app_core::config::account_fingerprint`], which is also the
-    /// name the mint reports itself by, making the two comparable.
+    /// [`eidola_app_core::config::fingerprint_of`], which is also the
+    /// name the mint reports itself by, making the two comparable. Read from
+    /// app-core's own copy of the account, which each account write
+    /// refreshes as it commits.
     pub fn account_fingerprint(&self, fallback: Option<(&str, &str)>) -> Option<String> {
         match self.app_core.as_ref() {
-            Some(core) => core.account_fingerprint(),
+            Some(core) => core.account_fingerprint(&self.backend),
             None => fallback.map(|(id, secret)| config::fingerprint_of(id, secret)),
         }
     }
@@ -316,9 +330,10 @@ impl AccountStore {
         price_id: String,
     ) -> Option<oneshot::Receiver<Result<CheckoutMint, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = self.backend.clone();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
-            let _ = tx.send(core.account_checkout(price_id).await);
+            let _ = tx.send(core.account_checkout(&backend, price_id).await);
         });
         Some(rx)
     }
@@ -338,9 +353,10 @@ impl AccountStore {
         accepted_terms: Vec<TermsDocument>,
     ) -> Option<oneshot::Receiver<Result<AccountCreateResult, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = self.backend.clone();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
-            let _ = tx.send(core.account_create(accepted_terms).await);
+            let _ = tx.send(core.account_create(&backend, accepted_terms).await);
         });
         Some(rx)
     }
@@ -357,16 +373,17 @@ impl AccountStore {
         secret: String,
     ) -> Option<oneshot::Receiver<Result<BalancesResult, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = self.backend.clone();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
             let result = async {
-                core.set_account_credentials(id, secret)?;
-                match core.account_balances().await {
+                core.set_account_credentials(&backend, id, secret).await?;
+                match core.account_balances(&backend).await {
                     Ok(balances) => Ok(balances),
                     Err(e) => {
-                        // Undo the just-written credentials so the config is
+                        // Undo the just-written credentials so the profile is
                         // unchanged after a failed verification attempt.
-                        let _ = core.reset_account();
+                        let _ = core.reset_account(&backend).await;
                         Err(e)
                     }
                 }
@@ -385,9 +402,10 @@ impl AccountStore {
     /// `None` on a stub.
     pub fn request_portal(&self) -> Option<oneshot::Receiver<Result<PortalMint, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = self.backend.clone();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
-            let _ = tx.send(core.account_portal().await);
+            let _ = tx.send(core.account_portal(&backend).await);
         });
         Some(rx)
     }
@@ -396,9 +414,10 @@ impl AccountStore {
     /// `None` on a stub.
     pub fn request_balances(&self) -> Option<oneshot::Receiver<Result<BalancesResult, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = self.backend.clone();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
-            let _ = tx.send(core.account_balances().await);
+            let _ = tx.send(core.account_balances(&backend).await);
         });
         Some(rx)
     }
@@ -423,16 +442,17 @@ impl AccountStore {
         cx.notify();
     }
 
-    /// Reset the account (forget local keys). Synchronous core write; refreshes
-    /// the local cells to their now-empty state on the next bus tick. A failed
-    /// reset is stored (the honest-states treatment) and rendered.
+    /// Reset the account (forget local keys). A database write, waited for
+    /// on the core's runtime; refreshes the local cells to their now-empty
+    /// state on the next bus tick. A failed reset is stored (the
+    /// honest-states treatment) and rendered.
     pub fn reset_account(&mut self, cx: &mut Context<Self>) {
         self.account_op_error = None;
         let Some(core) = self.app_core.as_ref() else {
             cx.notify();
             return;
         };
-        match core.reset_account() {
+        match core.runtime().block_on(core.reset_account(&self.backend)) {
             Ok(()) => {
                 self.balances = Loadable::NotLoaded;
                 self.balances_task = None;

@@ -75,10 +75,13 @@ impl PromptCachePolicy {
     }
 }
 
-/// The digest naming the trust domain a key is minted under: the eidola
-/// backend's resolved base URL, its whole trust bundle (accepted
+/// The digest naming the trust domain a key is minted under: the Eidola
+/// backend (its id), its resolved base URL, its whole trust bundle (accepted
 /// measurements, hardware root and intermediate CA overrides), and the
 /// transport its requests are carried over.
+///
+/// The backend is part of it, so no key minted for one backend is ever sent
+/// to another, even one configured identically.
 ///
 /// A key is a linking identifier, so it must never be seen by two servers
 /// that answer to different trust: pointing the client at a dev stack and back
@@ -89,6 +92,7 @@ impl PromptCachePolicy {
 /// from, so switching the transport mints new keys too. Domain-separated and
 /// length-prefixed, so no two bundles share a digest by concatenation.
 pub(crate) fn trust_domain(
+    backend_id: &str,
     base_url: &str,
     measurements_json: &str,
     hardware_root_ca: Option<&str>,
@@ -97,8 +101,9 @@ pub(crate) fn trust_domain(
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"eidola/prefix-cache/trust-domain/v2");
+    h.update(b"eidola/prefix-cache/trust-domain/v3");
     for part in [
+        Some(backend_id),
         Some(base_url),
         Some(measurements_json),
         hardware_root_ca,
@@ -117,12 +122,13 @@ pub(crate) fn trust_domain(
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What a turn's requests may be keyed under: the model's retention and the
-/// trust domain this turn talks to.
+/// What a turn's requests may be keyed under: the model's retention, the
+/// Eidola backend this turn talks to and that backend's trust domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CacheScope {
     pub policy: PromptCachePolicy,
     pub trust_domain: String,
+    pub backend_id: String,
 }
 
 /// The model a key is bound to: **the weights hash the turn resolved to**,
@@ -565,22 +571,26 @@ mod tests {
 
     #[test]
     fn a_trust_domain_names_the_whole_bundle() {
-        let base = trust_domain("https://a", "[]", None, None, "direct");
-        assert_eq!(base, trust_domain("https://a", "[]", None, None, "direct"));
+        let base = trust_domain("eidola", "https://a", "[]", None, None, "direct");
+        assert_eq!(
+            base,
+            trust_domain("eidola", "https://a", "[]", None, None, "direct")
+        );
         for other in [
-            trust_domain("https://b", "[]", None, None, "direct"),
-            trust_domain("https://a", "[1]", None, None, "direct"),
-            trust_domain("https://a", "[]", Some(""), None, "direct"),
-            trust_domain("https://a", "[]", None, Some("ask"), "direct"),
-            trust_domain("https://a", "[]", Some("ask"), None, "direct"),
-            trust_domain("https://a", "[]", None, None, "tor"),
+            trust_domain("eidola", "https://b", "[]", None, None, "direct"),
+            trust_domain("eidola", "https://a", "[1]", None, None, "direct"),
+            trust_domain("eidola", "https://a", "[]", Some(""), None, "direct"),
+            trust_domain("eidola", "https://a", "[]", None, Some("ask"), "direct"),
+            trust_domain("eidola", "https://a", "[]", Some("ask"), None, "direct"),
+            trust_domain("eidola", "https://a", "[]", None, None, "tor"),
+            trust_domain("gateway-2", "https://a", "[]", None, None, "direct"),
         ] {
             assert_ne!(base, other);
         }
         // Length-prefixed: moving a boundary changes the digest.
         assert_ne!(
-            trust_domain("https://ab", "c", None, None, "direct"),
-            trust_domain("https://a", "bc", None, None, "direct")
+            trust_domain("eidola", "https://ab", "c", None, None, "direct"),
+            trust_domain("eidola", "https://a", "bc", None, None, "direct")
         );
     }
 

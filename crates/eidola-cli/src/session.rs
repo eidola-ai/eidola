@@ -53,6 +53,7 @@
 
 use std::path::PathBuf;
 
+use eidola_app_core::accounts::backend_or_default;
 use eidola_app_core::backends::BackendInfo;
 use eidola_app_core::db::{self, LockHolder};
 use eidola_app_core::error::AppError;
@@ -121,11 +122,6 @@ const MAX_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(250)
 /// The session a command runs against.
 pub struct Session {
     mode: Mode,
-    /// This profile's `config.toml`. Held in both modes, because in client
-    /// mode it is the *same file* the answering app reads — the handshake
-    /// refuses an app composed from another config root, so whoever answers
-    /// this session shares this path.
-    config_path: PathBuf,
 }
 
 /// Why no session could be opened.
@@ -250,7 +246,6 @@ impl Session {
         lock_wait: std::time::Duration,
         on_wait: &mut dyn FnMut(Option<u32>),
     ) -> Result<Session, Startup> {
-        let config_path = config_dir.join("config.toml");
         let runtime = if embedded {
             None
         } else {
@@ -283,7 +278,6 @@ impl Session {
                                 runtime: runtime.expect("dialled through it"),
                                 client: tokio::sync::Mutex::new(client),
                             },
-                            config_path,
                         });
                     }
                     Err(Dial::NoListener) => {}
@@ -298,7 +292,7 @@ impl Session {
                 }
             }
             match AppCore::new_for_command(config_dir.clone(), data_dir.clone()) {
-                Ok(core) => return Ok(Session::from_core(core, config_path)),
+                Ok(core) => return Ok(Session::from_core(core)),
                 Err(AppError::DatabaseInUse { pid, message }) => {
                     if db::lock_holder(&data_dir) == Some(LockHolder::Command) {
                         app_held_since = None;
@@ -366,35 +360,50 @@ impl Session {
     /// sweep picks it up exactly as it picks up any room a previous run left
     /// mid-delegation. In client mode the room is driven immediately, because
     /// the process answering is the one running the driver.
-    fn from_core(core: AppCore, config_path: PathBuf) -> Session {
+    fn from_core(core: AppCore) -> Session {
         Session {
             mode: Mode::Embedded(core),
-            config_path,
         }
     }
 
-    /// The credentials this profile holds **right now**, named by
-    /// [`eidola_app_core::config::account_fingerprint`].
+    /// The credentials Eidola backend `backend` (`None`: the default one)
+    /// holds **right now**, named by [`eidola_app_core::config::fingerprint_of`]
+    /// — never the credentials themselves.
     ///
-    /// Read from `config.toml` on every call, in both modes, because the
-    /// question it answers is about *now* rather than about when the session
-    /// opened. It needs no lock — the file is the same one `AppCore` itself
-    /// re-reads per call, and reading it is what the app does too — and in
-    /// client mode it is authoritative precisely because the handshake
-    /// refuses an app composed from another config root.
+    /// Asked of whichever process holds the profile, on every call, because
+    /// the question it answers is about *now* rather than about when the
+    /// session opened: embedded, this process's own read of the database; in
+    /// client mode, the app's (`account.fingerprint`), which is authoritative
+    /// precisely because it holds the profile's one writer lock and the
+    /// handshake refuses an app composed from another config root.
     ///
     /// The **pair**, not the account id: a profile can be reset and
     /// reconfigured with the same id and a different secret, and an id-only
     /// answer would call those two the same thing.
     ///
-    /// `None` is a real answer (no account configured), and so is the answer
-    /// after a torn write, which decodes as a default config: either way the
+    /// `None` is a real answer (no account linked): either way the
     /// credentials on record are not the ones a caller captured, which is the
     /// conservative direction for the one thing this is used for.
-    pub fn account_fingerprint(&self) -> Option<String> {
-        eidola_app_core::config::account_fingerprint(&eidola_app_core::config::Config::load_from(
-            &self.config_path,
-        ))
+    pub async fn account_fingerprint(
+        &self,
+        backend: Option<&str>,
+    ) -> Result<Option<String>, Failure> {
+        match &self.mode {
+            Mode::Embedded(core) => Ok(core
+                .account_state(backend_or_default(backend))
+                .await?
+                .fingerprint),
+            Mode::Client { client, .. } => {
+                let r: eidola_app_core::ipc::AccountFingerprintResult = client
+                    .lock()
+                    .await
+                    .call(&Call::AccountFingerprint {
+                        backend: backend.map(str::to_string),
+                    })
+                    .await?;
+                Ok(r.fingerprint)
+            }
+        }
     }
 
     /// The runtime this session's work runs on.
@@ -493,29 +502,45 @@ impl Session {
         }
     }
 
-    pub async fn account_show(&self) -> Result<AccountShowResult, Failure> {
+    pub async fn account_show(&self, backend: Option<&str>) -> Result<AccountShowResult, Failure> {
         match &self.mode {
-            Mode::Embedded(core) => Ok(core.account_show().await?),
-            Mode::Client { client, .. } => Ok(client.lock().await.call(&Call::AccountShow).await?),
+            Mode::Embedded(core) => Ok(core.account_show(backend_or_default(backend)).await?),
+            Mode::Client { client, .. } => Ok(client
+                .lock()
+                .await
+                .call(&Call::AccountShow {
+                    backend: backend.map(str::to_string),
+                })
+                .await?),
         }
     }
 
-    pub async fn account_prices(&self) -> Result<Vec<PriceInfo>, Failure> {
+    pub async fn account_prices(&self, backend: Option<&str>) -> Result<Vec<PriceInfo>, Failure> {
         match &self.mode {
-            Mode::Embedded(core) => Ok(core.account_prices().await?),
+            Mode::Embedded(core) => Ok(core.account_prices(backend_or_default(backend)).await?),
             Mode::Client { client, .. } => {
-                let r: AccountPricesResult = client.lock().await.call(&Call::AccountPrices).await?;
+                let r: AccountPricesResult = client
+                    .lock()
+                    .await
+                    .call(&Call::AccountPrices {
+                        backend: backend.map(str::to_string),
+                    })
+                    .await?;
                 Ok(r.prices)
             }
         }
     }
 
-    pub async fn account_balances(&self) -> Result<BalancesResult, Failure> {
+    pub async fn account_balances(&self, backend: Option<&str>) -> Result<BalancesResult, Failure> {
         match &self.mode {
-            Mode::Embedded(core) => Ok(core.account_balances().await?),
-            Mode::Client { client, .. } => {
-                Ok(client.lock().await.call(&Call::AccountBalances).await?)
-            }
+            Mode::Embedded(core) => Ok(core.account_balances(backend_or_default(backend)).await?),
+            Mode::Client { client, .. } => Ok(client
+                .lock()
+                .await
+                .call(&Call::AccountBalances {
+                    backend: backend.map(str::to_string),
+                })
+                .await?),
         }
     }
 
@@ -528,11 +553,14 @@ impl Session {
     /// agreeing about a link minted for something else in between.
     pub async fn account_checkout(
         &self,
+        backend: Option<&str>,
         price_id: String,
     ) -> Result<AccountCheckoutResult, Failure> {
         match &self.mode {
             Mode::Embedded(core) => {
-                let mint = core.account_checkout(price_id).await?;
+                let mint = core
+                    .account_checkout(backend_or_default(backend), price_id)
+                    .await?;
                 Ok(AccountCheckoutResult {
                     url: mint.url,
                     minted_for: Some(mint.minted_for),
@@ -541,7 +569,10 @@ impl Session {
             Mode::Client { client, .. } => Ok(client
                 .lock()
                 .await
-                .call(&Call::AccountCheckout { price_id })
+                .call(&Call::AccountCheckout {
+                    price_id,
+                    backend: backend.map(str::to_string),
+                })
                 .await?),
         }
     }
@@ -557,12 +588,20 @@ impl Session {
     /// coherent only because nothing else holds the profile to write during a
     /// one-shot command, which is a fact about deployment rather than a
     /// property of the code.
-    pub async fn wallet_lifecycle(&self) -> Result<Vec<CredentialLifecycleInfo>, Failure> {
+    pub async fn wallet_lifecycle(
+        &self,
+        backend: Option<&str>,
+    ) -> Result<Vec<CredentialLifecycleInfo>, Failure> {
         match &self.mode {
-            Mode::Embedded(core) => Ok(core.wallet_lifecycle().await?),
+            Mode::Embedded(core) => Ok(core.wallet_lifecycle(backend_or_default(backend)).await?),
             Mode::Client { client, .. } => {
-                let r: WalletLifecycleResult =
-                    client.lock().await.call(&Call::WalletLifecycle).await?;
+                let r: WalletLifecycleResult = client
+                    .lock()
+                    .await
+                    .call(&Call::WalletLifecycle {
+                        backend: backend.map(str::to_string),
+                    })
+                    .await?;
                 Ok(r.credentials)
             }
         }
@@ -570,12 +609,20 @@ impl Session {
 
     pub async fn wallet_spending_credentials(
         &self,
+        backend: Option<&str>,
     ) -> Result<Vec<InFlightCredentialInfo>, Failure> {
         match &self.mode {
-            Mode::Embedded(core) => Ok(core.wallet_spending_credentials().await?),
+            Mode::Embedded(core) => Ok(core
+                .wallet_spending_credentials(backend_or_default(backend))
+                .await?),
             Mode::Client { client, .. } => {
-                let r: WalletSpendingResult =
-                    client.lock().await.call(&Call::WalletSpending).await?;
+                let r: WalletSpendingResult = client
+                    .lock()
+                    .await
+                    .call(&Call::WalletSpending {
+                        backend: backend.map(str::to_string),
+                    })
+                    .await?;
                 Ok(r.credentials)
             }
         }
@@ -587,18 +634,33 @@ impl Session {
     /// sent on a caller's behalf beside the recovery of a spend.
     pub async fn recover_pending_issuances(
         &self,
+        backend: Option<&str>,
     ) -> Result<Option<eidola_app_core::IssuanceRecovery>, Failure> {
         match &self.mode {
-            Mode::Embedded(core) => Ok(Some(core.recover_pending_issuances().await?)),
+            Mode::Embedded(core) => Ok(Some(
+                core.recover_pending_issuances(backend_or_default(backend))
+                    .await?,
+            )),
             Mode::Client { .. } => Ok(None),
         }
     }
 
-    pub async fn recover_spending_credentials(&self) -> Result<Vec<String>, Failure> {
+    pub async fn recover_spending_credentials(
+        &self,
+        backend: Option<&str>,
+    ) -> Result<Vec<String>, Failure> {
         match &self.mode {
-            Mode::Embedded(core) => Ok(core.recover_spending_credentials().await?),
+            Mode::Embedded(core) => Ok(core
+                .recover_spending_credentials(backend_or_default(backend))
+                .await?),
             Mode::Client { client, .. } => {
-                let r: WalletRecoverResult = client.lock().await.call(&Call::WalletRecover).await?;
+                let r: WalletRecoverResult = client
+                    .lock()
+                    .await
+                    .call(&Call::WalletRecover {
+                        backend: backend.map(str::to_string),
+                    })
+                    .await?;
                 Ok(r.recovered)
             }
         }
@@ -1165,7 +1227,7 @@ mod tests {
 
         let wallet = session
             .runtime()
-            .block_on(crate::wallet_listing(&session))
+            .block_on(crate::wallet_listing(&session, None))
             .expect("the listing reads");
         let (spending, active) = crate::wallet_sections(&wallet);
         assert!(
@@ -1301,59 +1363,140 @@ mod tests {
         assert!(rendered.contains("different profile"), "{rendered}");
     }
 
+    /// An app answering `account.fingerprint` from a pair it holds, which the
+    /// test changes between asks; every ask's backend is recorded.
+    fn fingerprint_app(
+        dir: &std::path::Path,
+        held: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) -> std::thread::JoinHandle<()> {
+        let config_dir = eidola_app_core::ipc::path_bytes(dir);
+        let listener =
+            std::os::unix::net::UnixListener::bind(socket_path(dir)).expect("bind the socket");
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                listener.set_nonblocking(true).expect("nonblocking");
+                let listener = tokio::net::UnixListener::from_std(listener).expect("adopt");
+                let (stream, _) = listener.accept().await.expect("accept");
+                let (reader, mut writer) = stream.into_split();
+                let mut frames =
+                    eidola_app_core::ipc::FrameReader::new(tokio::io::BufReader::new(reader));
+                while let Ok(Some(line)) = frames.next_line().await {
+                    let request = decode_request(line).expect("a frame");
+                    let answer = match request.verb.as_str() {
+                        "hello" => Response::end(
+                            request.id,
+                            &HelloResult {
+                                protocol: PROTOCOL_VERSION,
+                                app_version: "9.9.9".into(),
+                                config_dir: Some(config_dir.clone()),
+                            },
+                        ),
+                        "account.fingerprint" => {
+                            let backend = request.params["backend"].as_str().map(str::to_string);
+                            asked.lock().expect("asked").push(backend);
+                            let fingerprint =
+                                held.lock().expect("held").as_ref().map(|(id, secret)| {
+                                    eidola_app_core::config::fingerprint_of(id, secret)
+                                });
+                            Response::end(
+                                request.id,
+                                &eidola_app_core::ipc::AccountFingerprintResult { fingerprint },
+                            )
+                        }
+                        other => panic!("unexpected verb {other}"),
+                    };
+                    use tokio::io::AsyncWriteExt;
+                    if writer.write_all(&encode_line(&answer)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        })
+    }
+
+    /// **In client mode the fingerprint is the app's, asked fresh each time**:
+    /// the app holds the profile, so nothing captured when the session opened
+    /// can answer it, and the backend the caller names travels with the ask.
+    #[test]
+    fn the_account_fingerprint_is_asked_of_the_app_each_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let held = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _server = fingerprint_app(dir.path(), held.clone(), asked.clone());
+        let session =
+            Session::open(dir.path().into(), dir.path().into(), false).expect("client mode");
+        let ask = |backend: Option<&str>| {
+            session
+                .runtime()
+                .block_on(session.account_fingerprint(backend))
+                .expect("the app answers")
+        };
+
+        assert_eq!(ask(None), None, "nothing linked yet");
+        *held.lock().unwrap() = Some(("acct".into(), "one".into()));
+        let first = ask(None).expect("linked");
+        *held.lock().unwrap() = Some(("acct".into(), "two".into()));
+        let second = ask(Some("gateway-2")).expect("linked");
+        assert_ne!(
+            first, second,
+            "a new secret under the same id is new credentials"
+        );
+        assert!(!second.contains("two"), "{second}");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![None, None, Some("gateway-2".to_string())]
+        );
+    }
+
+    /// **Embedded, the fingerprint is this process's read of the database**,
+    /// on every ask: linked, reset and relinked under the same id with another
+    /// secret, each answer names the pair held at that moment.
     #[test]
     fn the_account_fingerprint_is_read_fresh_and_names_the_pair() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let _server = greeter(dir.path());
         let session =
-            Session::open(dir.path().into(), dir.path().into(), false).expect("client mode");
-        let write = |id: &str, secret: &str| {
-            std::fs::write(
-                dir.path().join("config.toml"),
-                format!("account_id = \"{id}\"\naccount_secret = \"{secret}\"\n"),
-            )
-            .expect("write config");
+            Session::open(dir.path().into(), dir.path().join("data"), false).expect("embedded");
+        let core = session.local("the test").expect("embedded");
+        let ask = || {
+            session
+                .runtime()
+                .block_on(session.account_fingerprint(None))
+                .expect("read")
         };
-
+        assert_eq!(ask(), None, "nothing configured yet");
+        session
+            .runtime()
+            .block_on(core.set_account_credentials("eidola", "acct".into(), "one".into()))
+            .expect("link");
+        let first = ask().expect("configured");
         assert_eq!(
-            session.account_fingerprint(),
-            None,
-            "nothing configured yet"
+            first,
+            eidola_app_core::config::fingerprint_of("acct", "one")
         );
-
-        // The app owns the profile in client mode, so the answer has to come
-        // off disk each time it is asked rather than from anything captured
-        // when the session opened.
-        write("acct", "one");
-        let first = session.account_fingerprint().expect("configured");
-        write("acct", "one");
-        assert_eq!(
-            session.account_fingerprint().as_deref(),
-            Some(first.as_str()),
-            "the same pair is the same answer"
-        );
-
-        // Reset and reconfigured under the same id: a different credential
-        // pair, and an id-only answer would call it the same one.
-        write("acct", "two");
+        session
+            .runtime()
+            .block_on(core.reset_account("eidola"))
+            .expect("reset");
+        assert_eq!(ask(), None, "reset is no answer");
+        session
+            .runtime()
+            .block_on(core.set_account_credentials("eidola", "acct".into(), "two".into()))
+            .expect("relink");
+        let named = ask().expect("configured");
         assert_ne!(
-            session.account_fingerprint().as_deref(),
-            Some(first.as_str()),
+            named, first,
             "a new secret under the same id is not the same credentials"
         );
-
-        // And the secret itself never appears in what travels.
-        let named = session.account_fingerprint().expect("configured");
         assert!(!named.contains("two"), "{named}");
         assert!(
             named.len() == 64 && named.chars().all(|c| c.is_ascii_hexdigit()),
             "{named}"
         );
-
-        // No secret is no answer: there is nothing to mint under.
-        std::fs::write(dir.path().join("config.toml"), "account_id = \"acct\"\n")
-            .expect("write config");
-        assert_eq!(session.account_fingerprint(), None);
     }
 
     #[test]

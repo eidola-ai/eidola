@@ -7326,7 +7326,7 @@ fn each_failed_section_gets_a_retry_of_its_own(cx: &mut TestAppContext) {
             .expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     let space = core
         .runtime()

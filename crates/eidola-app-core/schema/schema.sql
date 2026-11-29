@@ -4,8 +4,15 @@ PRAGMA foreign_keys = ON;
 -- #  LAYER 0 — WALLET                                        #
 -- ############################################################
 
+-- Every wallet row belongs to the Eidola backend that issued it
+-- (`backend_id`), and the foreign keys below carry that backend through
+-- every link: a key, the issuances and spends made under it, the
+-- credentials they produced and the inputs of one request all name one
+-- backend, so a credential issued by one gateway can never be spent at,
+-- refunded by or recorded against another.
 CREATE TABLE issuer_key (
-    id              TEXT PRIMARY KEY,
+    backend_id      TEXT NOT NULL REFERENCES backend(id),
+    id              TEXT NOT NULL,
     params_hash     TEXT NOT NULL,
     public_key_data BLOB NOT NULL,
     params_data     BLOB NOT NULL,
@@ -23,32 +30,48 @@ CREATE TABLE issuer_key (
     accept_until    INTEGER NOT NULL,
     created_at      INTEGER NOT NULL,
 
+    PRIMARY KEY (backend_id, id),
     CHECK (spend_until <= accept_until)
 );
 
 -- The issuer key this client has seen for each epoch of the public issuer
--- calendar, per server (`scope`: the eidola backend's base URL). The first
--- key seen for an epoch is the only one this client will issue under for
--- it: an honest server has exactly one key per epoch and never rotates
--- within one, so a second key for an epoch already recorded is refused
--- (`AppError::IssuerKeyRefused`). Written from every `GET /v1/keys` listing
--- the client acts on, which includes the next epoch's key a whole epoch
--- before it issues. Rows whose epoch can no longer be listed are pruned.
+-- calendar, per backend and server (`scope`: the base URL the backend
+-- resolved to when the listing was read). The first key seen for an epoch
+-- is the only one this client will issue under for it: an honest server has
+-- exactly one key per epoch and never rotates within one, so a second key
+-- for an epoch already recorded is refused (`AppError::IssuerKeyRefused`).
+-- Written from every `GET /v1/keys` listing the client acts on, which
+-- includes the next epoch's key a whole epoch before it issues. Rows whose
+-- epoch can no longer be listed are pruned.
 CREATE TABLE issuer_key_epoch (
+    backend_id    TEXT NOT NULL REFERENCES backend(id),
     scope         TEXT NOT NULL,
     epoch         INTEGER NOT NULL,
     issuer_key_id TEXT NOT NULL,
     -- ms since epoch; for the reader, nothing decides on it.
     first_seen    INTEGER NOT NULL,
 
-    PRIMARY KEY (scope, epoch)
+    PRIMARY KEY (backend_id, scope, epoch)
+);
+
+-- The inputs one request presents: one credential, or a drain and a fill.
+-- Each input's spend row names its group, and the group names the backend
+-- the request goes to, so every input of one request is a credential of
+-- that backend.
+CREATE TABLE spend_group (
+    id          TEXT PRIMARY KEY,                  -- UUIDv7
+    backend_id  TEXT NOT NULL REFERENCES backend(id),
+    created_at  INTEGER NOT NULL,
+
+    UNIQUE (id, backend_id)
 );
 
 CREATE TABLE pre_credential (
     id               TEXT PRIMARY KEY,         -- UUIDv7
+    backend_id       TEXT NOT NULL,
     type             TEXT NOT NULL CHECK (type IN ('issuance', 'refund')),
-    credential_nonce TEXT REFERENCES credential(nonce),
-    issuer_key_id    TEXT NOT NULL REFERENCES issuer_key(id),
+    credential_nonce TEXT,
+    issuer_key_id    TEXT NOT NULL,
     data             BLOB NOT NULL,
     credits          INTEGER,
     spend_amount     INTEGER,
@@ -76,6 +99,10 @@ CREATE TABLE pre_credential (
     abandoned_at     INTEGER,
     created_at       INTEGER NOT NULL,
 
+    UNIQUE (id, backend_id),
+    FOREIGN KEY (backend_id, issuer_key_id) REFERENCES issuer_key(backend_id, id),
+    FOREIGN KEY (backend_id, credential_nonce) REFERENCES credential(backend_id, nonce),
+    FOREIGN KEY (spend_group, backend_id) REFERENCES spend_group(id, backend_id),
     CHECK (
         (type = 'issuance'
             AND credential_nonce IS NULL
@@ -111,14 +138,17 @@ CREATE INDEX idx_spend_group
 
 CREATE TABLE credential (
     nonce             TEXT PRIMARY KEY,
-    pre_credential_id TEXT NOT NULL UNIQUE
-                      REFERENCES pre_credential(id),
-    issuer_key_id     TEXT NOT NULL
-                      REFERENCES issuer_key(id),
+    backend_id        TEXT NOT NULL,
+    pre_credential_id TEXT NOT NULL UNIQUE,
+    issuer_key_id     TEXT NOT NULL,
     data              BLOB NOT NULL,
     credits           INTEGER NOT NULL,
     generation        INTEGER NOT NULL DEFAULT 0,
-    created_at        INTEGER NOT NULL
+    created_at        INTEGER NOT NULL,
+
+    UNIQUE (backend_id, nonce),
+    FOREIGN KEY (pre_credential_id, backend_id) REFERENCES pre_credential(id, backend_id),
+    FOREIGN KEY (backend_id, issuer_key_id) REFERENCES issuer_key(backend_id, id)
 );
 
 
@@ -247,11 +277,50 @@ CREATE TABLE socks_proxy (
     CHECK ((username IS NULL) = (password IS NULL))
 );
 
--- The eidola and local backends are singletons; externally
--- configured kinds may have any number of rows.
+-- The local backend is a singleton; every other kind may have any
+-- number of rows. The registry seeds the one `eidola` row and adds no
+-- other (`backends::add_backend`), so a profile holds one Eidola
+-- backend, while nothing below the registry assumes it.
 CREATE UNIQUE INDEX idx_backend_singleton
     ON backend (kind)
-    WHERE kind IN ('eidola', 'local');
+    WHERE kind = 'local';
+
+-- What `backend_account` names a backend by: an account belongs only to an
+-- Eidola backend.
+CREATE UNIQUE INDEX idx_backend_id_kind ON backend (id, kind);
+
+-- ============================================================
+-- An Eidola backend's account: the credentials its account
+-- surface is called with, and the domain separator its issuer
+-- keys are checked under. Beside the backend row, never on it:
+-- the row travels over the control socket and the secret never
+-- does (no control-protocol verb reads this table).
+--
+-- account_id / account_secret: both set or both NULL. A linked
+-- account is never overwritten — `db::link_account` writes only
+-- where none is set — so the one copy of a secret is replaced
+-- only by an explicit reset.
+--
+-- domain_separator: NULL = the compiled-in separator.
+--
+-- The row outlives a soft-removed backend: it may hold the only
+-- copy of a secret. Reviving a backend whose id still holds an
+-- account is refused rather than handing the old account to a
+-- new configuration (`db::insert_backend`).
+-- ============================================================
+CREATE TABLE backend_account (
+    backend_id       TEXT PRIMARY KEY,
+    backend_kind     TEXT NOT NULL DEFAULT 'eidola' CHECK (backend_kind = 'eidola'),
+    account_id       TEXT,
+    account_secret   TEXT,
+    domain_separator TEXT,
+    updated_at       INTEGER NOT NULL,
+
+    FOREIGN KEY (backend_id, backend_kind) REFERENCES backend(id, kind),
+    CHECK ((account_id IS NULL) = (account_secret IS NULL)),
+    CHECK (account_id IS NULL OR length(account_id) > 0),
+    CHECK (account_secret IS NULL OR length(account_secret) > 0)
+);
 
 -- ============================================================
 -- Local models: one row per model the reader ADDED to the local
@@ -1120,8 +1189,11 @@ CREATE TABLE request (
 
     -- The configured backend this request was routed through, when the
     -- request belongs to one (chat turns; NULL for traffic that isn't
-    -- addressed to a configured backend).
-    backend_id        TEXT REFERENCES backend(id)
+    -- addressed to a configured backend). A request that spent a credential
+    -- spent one of this backend's.
+    backend_id        TEXT REFERENCES backend(id),
+
+    FOREIGN KEY (backend_id, credential_nonce) REFERENCES credential(backend_id, nonce)
 );
 
 CREATE INDEX idx_request_action
@@ -1157,10 +1229,12 @@ CREATE INDEX idx_request_credential
 -- older than `max_age_secs` — or when it would cross a boundary:
 -- a different `model` (the weights hash the turn resolved to,
 -- `sha256:<hex>`, or the selection where the catalog publishes
--- none), a different `trust_domain` (the digest of the eidola
--- endpoint and trust bundle it was minted under), or a clock
--- that ran backwards. So no key outlives the cache it
--- unlocks, and none reaches two trust domains.
+-- none), a different `trust_domain` (the digest of the Eidola
+-- backend, its endpoint and trust bundle it was minted under), or
+-- a clock that ran backwards. So no key outlives the cache it
+-- unlocks, and none reaches two trust domains. `backend_id` names
+-- the backend whose trust domain it is, so a write to one backend
+-- forgets only that backend's keys.
 --
 -- A key is overwritten in place before it is replaced or
 -- deleted, and deleted as soon as its lineage can no longer send
@@ -1210,6 +1284,7 @@ CREATE TABLE model_update_ack (
 CREATE TABLE prefix_cache_key (
     space_id        TEXT NOT NULL REFERENCES space(id),
     participant_id  TEXT NOT NULL REFERENCES participant(id),
+    backend_id      TEXT NOT NULL REFERENCES backend(id),
     model           TEXT NOT NULL,
     trust_domain    TEXT NOT NULL,
     generation      INTEGER NOT NULL,
@@ -1375,6 +1450,7 @@ SELECT
     c.generation,
     c.created_at,
     c.issuer_key_id,
+    c.backend_id,
     -- `expired` is reached two ways. A credential with no spend begun lapses
     -- at its key's `spend_until`: no new spend may start under it. One with a
     -- spend in flight (or settled) lapses only at `accept_until`, so recovery
@@ -1395,7 +1471,8 @@ SELECT
     c_next.nonce            AS successor_nonce
 FROM credential c
 JOIN issuer_key ik
-    ON  ik.id = c.issuer_key_id
+    ON  ik.backend_id = c.backend_id
+    AND ik.id = c.issuer_key_id
 LEFT JOIN pre_credential pc_spend
     ON  pc_spend.credential_nonce = c.nonce
     AND pc_spend.type = 'refund'

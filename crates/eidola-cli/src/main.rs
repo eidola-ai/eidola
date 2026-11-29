@@ -5,6 +5,8 @@ mod session;
 use std::io::{IsTerminal, Write};
 
 use clap::{Parser, Subcommand};
+use eidola_app_core::EIDOLA_BACKEND_ID;
+use eidola_app_core::accounts::backend_or_default;
 use eidola_app_core::error::AppError;
 use eidola_app_core::ipc::ProtocolError;
 use eidola_app_core::{ChatStreamEvent, TermsAcceptance, TermsDocument, config};
@@ -135,6 +137,11 @@ enum SocksCommand {
 enum Command {
     /// Set the server base URL
     Configure {
+        /// The Eidola backend whose trust bundle and domain separator are set
+        /// (the default one, `eidola`, when not named). `--transport` is the
+        /// profile's, whichever backend is named.
+        #[arg(long)]
+        backend: Option<String>,
         #[arg(long)]
         base_url: Option<String>,
         /// Path to PEM-encoded SEV-SNP ARK (Root CA) certificate
@@ -174,14 +181,29 @@ enum Command {
         /// last two with no fallback
         #[arg(long, value_enum)]
         transport: Option<TransportArg>,
+        /// The domain separator the backend's issuer keys are checked under,
+        /// in place of the built-in one
+        #[arg(long)]
+        domain_separator: Option<String>,
+        /// Remove the domain-separator override (revert to the built-in one)
+        #[arg(long, conflicts_with = "domain_separator")]
+        clear_domain_separator: bool,
     },
     /// Manage account
     Account {
+        /// The Eidola backend whose account this is (the default one,
+        /// `eidola`, when not named)
+        #[arg(long, global = true)]
+        backend: Option<String>,
         #[command(subcommand)]
         command: Option<AccountCommand>,
     },
     /// Manage local wallet
     Wallet {
+        /// The Eidola backend whose credentials these are (the default one,
+        /// `eidola`, when not named)
+        #[arg(long, global = true)]
+        backend: Option<String>,
         #[command(subcommand)]
         command: WalletCommand,
     },
@@ -926,8 +948,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             // half of `configure`.
             let core = session.local("reading the trust bundle")?;
             let state = core.config_state();
+            let account = core.account_state(EIDOLA_BACKEND_ID).await?;
             let default_model = core.default_model().await?;
-            let trust = core.eidola_trust().await?;
+            let trust = core.eidola_trust(EIDOLA_BACKEND_ID).await?;
             println!("config path: {:?}", config::default_config_path());
             println!(
                 "base_url: {}{}",
@@ -942,7 +965,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             println!("default_model: {default_model}");
             println!(
                 "account_id: {}",
-                if state.has_account {
+                if account.account_id.is_some() {
                     "<set>"
                 } else {
                     "<not set>"
@@ -950,7 +973,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             );
             println!(
                 "account_secret: {}",
-                if state.has_account_secret {
+                if account.account_secret.is_some() {
                     "<set>"
                 } else {
                     "<not set>"
@@ -996,6 +1019,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             Ok(())
         }
         Some(Command::Configure {
+            backend,
             base_url,
             hardware_root_ca,
             hardware_intermediate_ca,
@@ -1006,7 +1030,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             clear_hardware_root_ca,
             clear_hardware_intermediate_ca,
             transport,
+            domain_separator,
+            clear_domain_separator,
         }) => {
+            let backend = backend_or_default(backend.as_deref());
             let touches_trust = base_url.is_some()
                 || hardware_root_ca.is_some()
                 || hardware_intermediate_ca.is_some()
@@ -1015,7 +1042,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 || clear_trusted_measurements
                 || clear_base_url
                 || clear_hardware_root_ca
-                || clear_hardware_intermediate_ca;
+                || clear_hardware_intermediate_ca
+                || domain_separator.is_some()
+                || clear_domain_separator;
             if !touches_trust && transport.is_none() {
                 return Err(AppError::Config {
                     message: "specify at least one option (see --help)".into(),
@@ -1030,6 +1059,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 let core = session.local("`eidola configure` (the trust bundle)")?;
                 configure_trust(
                     core,
+                    backend,
                     ConfigureTrust {
                         base_url,
                         hardware_root_ca,
@@ -1040,6 +1070,8 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         clear_base_url,
                         clear_hardware_root_ca,
                         clear_hardware_intermediate_ca,
+                        domain_separator,
+                        clear_domain_separator,
                     },
                 )
                 .await?;
@@ -1056,244 +1088,256 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             }
             Ok(())
         }
-        Some(Command::Account { command }) => match command {
-            None => {
-                let info = session.account_show().await?;
-                println!("id: {}", info.id);
-                if let Some(customer_id) = &info.stripe_customer_id {
-                    println!("stripe_customer_id: {customer_id}");
-                }
-                println!("created_at: {}", info.created_at);
-                Ok(())
-            }
-            Some(AccountCommand::Create { accept_terms }) => {
-                let core = session.local("`eidola account create`")?;
-                // Consent is captured here, not in app-core: creating an
-                // account records acceptance of the terms/privacy versions,
-                // so the documents must be surfaced first. This exact
-                // snapshot is then what `account_create` submits.
-                let docs = core.current_terms().await?;
-                let consent = CreateConsent::decide(!docs.is_empty(), accept_terms);
-                if consent.displays() {
-                    // **Printed on every path that submits.** `--accept-terms`
-                    // skips the second invocation, never the display: the flag
-                    // claims agreement to these documents, and it could not
-                    // claim it about text this run never showed. Fetching once
-                    // and printing what is submitted also closes the rerun
-                    // race — read version 1, rerun with the flag after version
-                    // 2 is published, and version 2 is what gets printed.
-                    eprintln!("creating an account means agreeing to:");
-                    for line in terms_lines(&docs) {
-                        eprintln!("{line}");
+        Some(Command::Account { backend, command }) => {
+            let backend = backend.as_deref();
+            match command {
+                None => {
+                    let info = session.account_show(backend).await?;
+                    println!("id: {}", info.id);
+                    if let Some(customer_id) = &info.stripe_customer_id {
+                        println!("stripe_customer_id: {customer_id}");
                     }
+                    println!("created_at: {}", info.created_at);
+                    Ok(())
                 }
-                if !consent.creates() {
-                    eprintln!("re-run with --accept-terms to agree and create the account");
-                    std::process::exit(2);
-                }
-                let result = match core.account_create(docs).await {
-                    Ok(result) => result,
-                    // The server kept only the secret's hash: this is the one
-                    // chance to see it. Print it where the person is looking,
-                    // with the command that links it once the profile is fixed.
-                    Err(AppError::AccountNotSaved { account, reason }) => {
-                        eprintln!(
-                            "the account was created, but this profile could not save it: {reason}"
-                        );
-                        eprintln!("this is the only copy of its secret; save both lines now:");
-                        eprintln!("id: {}", account.account_id);
-                        eprintln!("secret: {}", account.secret.expose());
-                        eprintln!(
-                            "once the profile is fixed, link it with: eidola account configure --id <id> --secret <secret>"
-                        );
-                        if let Some(file) = &account.recovery_file {
-                            eprintln!(
-                                "a copy is also in {} (owner-only); delete it once the account is linked",
-                                file.display()
-                            );
+                Some(AccountCommand::Create { accept_terms }) => {
+                    let core = session.local("`eidola account create`")?;
+                    // Consent is captured here, not in app-core: creating an
+                    // account records acceptance of the terms/privacy versions,
+                    // so the documents must be surfaced first. This exact
+                    // snapshot is then what `account_create` submits.
+                    let docs = core.current_terms(backend_or_default(backend)).await?;
+                    let consent = CreateConsent::decide(!docs.is_empty(), accept_terms);
+                    if consent.displays() {
+                        // **Printed on every path that submits.** `--accept-terms`
+                        // skips the second invocation, never the display: the flag
+                        // claims agreement to these documents, and it could not
+                        // claim it about text this run never showed. Fetching once
+                        // and printing what is submitted also closes the rerun
+                        // race — read version 1, rerun with the flag after version
+                        // 2 is published, and version 2 is what gets printed.
+                        eprintln!("creating an account means agreeing to:");
+                        for line in terms_lines(&docs) {
+                            eprintln!("{line}");
                         }
-                        report_terms_standing(&account.terms);
-                        std::process::exit(1);
                     }
-                    Err(e) => return Err(e.into()),
-                };
-                println!("account created");
-                println!("id: {}", result.id);
-                println!("created_at: {}", result.created_at);
-                report_terms_standing(&result.terms);
-                Ok(())
-            }
-            Some(AccountCommand::AcceptTerms { yes }) => {
-                let core = session.local("`eidola account accept-terms`")?;
-                let docs = core.current_terms().await?;
-                if docs.is_empty() {
-                    println!("the server requires no terms acceptance");
-                    return Ok(());
-                }
-                // Unconditional, above the `--yes` branch: that flag skips
-                // the *prompt*, never the display.
-                println!("the server requires acceptance of:");
-                for line in terms_lines(&docs) {
-                    println!("{line}");
-                }
-                if !yes {
-                    use std::io::Write;
-                    print!("accept these documents? [y/N] ");
-                    std::io::stdout().flush().ok();
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer).ok();
-                    let answer = answer.trim().to_lowercase();
-                    if answer != "y" && answer != "yes" {
-                        eprintln!("not accepted");
+                    if !consent.creates() {
+                        eprintln!("re-run with --accept-terms to agree and create the account");
                         std::process::exit(2);
                     }
-                }
-                // The displayed snapshot is what gets submitted. If a
-                // version advanced while the prompt was open, the server
-                // refuses the pair rather than recording agreement to text
-                // that was never printed.
-                let count = docs.len();
-                let standing = core.accept_terms(docs).await?;
-                println!("accepted {count} document(s)");
-                // Accepting every printed document is not the same as having
-                // nothing left to accept — a document that became required
-                // while the prompt was open was in no snapshot and refused by
-                // no submission. Say so rather than let the next purchase be
-                // the first the reader hears of it.
-                report_terms_standing(&standing);
-                Ok(())
-            }
-            Some(AccountCommand::Reset) => {
-                session.local("`eidola account reset`")?.reset_account()?;
-                println!("account credentials removed");
-                Ok(())
-            }
-            Some(AccountCommand::Configure { id, secret }) => {
-                session
-                    .local("`eidola account configure`")?
-                    .set_account_credentials(id, secret)?;
-                println!("account configured");
-                Ok(())
-            }
-            Some(AccountCommand::Prices) => {
-                let prices = session.account_prices().await?;
-                if prices.is_empty() {
-                    println!("no prices available");
-                    return Ok(());
-                }
-                for p in &prices {
-                    println!(
-                        "{}: {} ({}{}, {} credits)",
-                        p.id, p.product_name, p.amount_display, p.recurrence, p.credits
-                    );
-                    if let Some(desc) = &p.product_description {
-                        println!("  {desc}");
-                    }
-                }
-                Ok(())
-            }
-            Some(AccountCommand::Checkout {
-                price_id,
-                no_browser,
-            }) => {
-                // The link is minted against the credentials held when the
-                // request goes out, and that round trip is long enough for the
-                // account to be replaced under it — reset or reconfigured in
-                // the running app, which owns the profile in client mode.
-                // Printing it then would put a checkout that funds an account
-                // this machine no longer holds the secret for in front of the
-                // reader under the current account's name.
-                //
-                // **The answering side says which credentials it signed
-                // with**, and that is what the profile is checked against,
-                // because it is the only answer an account replaced and
-                // replaced back inside the round trip cannot fool. An answer
-                // that does not say is refused rather than fallen back on:
-                // there is nothing weaker to fall back *to* that this process
-                // could trust, since every look it can take of its own is the
-                // one that swap defeats.
-                let mint = session.account_checkout(price_id).await?;
-                let Some(minted_for) = mint.minted_for.as_deref() else {
-                    return Err(Failure::Incomplete {
-                        what: "which account it minted that link for",
-                    });
-                };
-                if session.account_fingerprint().as_deref() != Some(minted_for) {
-                    return Err(Failure::AccountReplaced {
-                        what: "that checkout link",
-                    });
-                }
-                let url = mint.url;
-                let should_open = !no_browser && std::io::stdout().is_terminal();
-                println!("{url}");
-                if should_open {
-                    let _ = open::that(&url);
-                }
-                Ok(())
-            }
-            Some(AccountCommand::Balances) => {
-                let balances = session.account_balances().await?;
-                println!("available: {} credits", balances.available);
-                for pool in &balances.pools {
-                    let expires = pool
-                        .expires_at
-                        .map(|e| format!(", {}", format_expiry(e)))
-                        .unwrap_or_default();
-                    println!("  {} credits ({}{})", pool.amount, pool.source, expires);
-                }
-                Ok(())
-            }
-            Some(AccountCommand::Allocate { credits }) => {
-                let result = session
-                    .local("`eidola account allocate`")?
-                    .account_allocate(credits)
-                    .await?;
-                println!("credential allocated: {}", result.nonce);
-                println!("credits: {}", result.credits);
-                println!("issuer_key_id: {}", result.issuer_key_id);
-                Ok(())
-            }
-        },
-        Some(Command::Wallet { command }) => match command {
-            WalletCommand::Credentials { command } => match command {
-                CredentialsCommand::List => {
-                    let wallet = wallet_listing(session).await?;
-                    let (spending, credentials) = wallet_sections(&wallet);
-                    if !spending.is_empty() {
-                        println!("in-flight credentials:");
-                        for c in &spending {
-                            println!("  {}", in_flight_line(c));
+                    let result = match core.account_create(backend_or_default(backend), docs).await
+                    {
+                        Ok(result) => result,
+                        // The server kept only the secret's hash: this is the one
+                        // chance to see it. Print it where the person is looking,
+                        // with the command that links it once the profile is fixed.
+                        Err(AppError::AccountNotSaved { account, reason }) => {
+                            eprintln!(
+                                "the account was created, but this profile could not save it: {reason}"
+                            );
+                            eprintln!("this is the only copy of its secret; save both lines now:");
+                            eprintln!("id: {}", account.account_id);
+                            eprintln!("secret: {}", account.secret.expose());
+                            eprintln!(
+                                "once the profile is fixed, link it with: eidola account configure --id <id> --secret <secret>"
+                            );
+                            if let Some(file) = &account.recovery_file {
+                                eprintln!(
+                                    "a copy is also in {} (owner-only); delete it once the account is linked",
+                                    file.display()
+                                );
+                            }
+                            report_terms_standing(&account.terms);
+                            std::process::exit(1);
                         }
-                        println!();
-                    }
-                    if credentials.is_empty() && spending.is_empty() {
-                        println!("no credentials");
+                        Err(e) => return Err(e.into()),
+                    };
+                    println!("account created");
+                    println!("id: {}", result.id);
+                    println!("created_at: {}", result.created_at);
+                    report_terms_standing(&result.terms);
+                    Ok(())
+                }
+                Some(AccountCommand::AcceptTerms { yes }) => {
+                    let core = session.local("`eidola account accept-terms`")?;
+                    let docs = core.current_terms(backend_or_default(backend)).await?;
+                    if docs.is_empty() {
+                        println!("the server requires no terms acceptance");
                         return Ok(());
                     }
-                    if !credentials.is_empty() {
-                        println!("active credentials:");
-                        for c in &credentials {
-                            println!(
-                                "  {}: {} credits (gen {})",
-                                c.nonce, c.credits, c.generation
-                            );
+                    // Unconditional, above the `--yes` branch: that flag skips
+                    // the *prompt*, never the display.
+                    println!("the server requires acceptance of:");
+                    for line in terms_lines(&docs) {
+                        println!("{line}");
+                    }
+                    if !yes {
+                        use std::io::Write;
+                        print!("accept these documents? [y/N] ");
+                        std::io::stdout().flush().ok();
+                        let mut answer = String::new();
+                        std::io::stdin().read_line(&mut answer).ok();
+                        let answer = answer.trim().to_lowercase();
+                        if answer != "y" && answer != "yes" {
+                            eprintln!("not accepted");
+                            std::process::exit(2);
+                        }
+                    }
+                    // The displayed snapshot is what gets submitted. If a
+                    // version advanced while the prompt was open, the server
+                    // refuses the pair rather than recording agreement to text
+                    // that was never printed.
+                    let count = docs.len();
+                    let standing = core.accept_terms(backend_or_default(backend), docs).await?;
+                    println!("accepted {count} document(s)");
+                    // Accepting every printed document is not the same as having
+                    // nothing left to accept — a document that became required
+                    // while the prompt was open was in no snapshot and refused by
+                    // no submission. Say so rather than let the next purchase be
+                    // the first the reader hears of it.
+                    report_terms_standing(&standing);
+                    Ok(())
+                }
+                Some(AccountCommand::Reset) => {
+                    session
+                        .local("`eidola account reset`")?
+                        .reset_account(backend_or_default(backend))
+                        .await?;
+                    println!("account credentials removed");
+                    Ok(())
+                }
+                Some(AccountCommand::Configure { id, secret }) => {
+                    session
+                        .local("`eidola account configure`")?
+                        .set_account_credentials(backend_or_default(backend), id, secret)
+                        .await?;
+                    println!("account configured");
+                    Ok(())
+                }
+                Some(AccountCommand::Prices) => {
+                    let prices = session.account_prices(backend).await?;
+                    if prices.is_empty() {
+                        println!("no prices available");
+                        return Ok(());
+                    }
+                    for p in &prices {
+                        println!(
+                            "{}: {} ({}{}, {} credits)",
+                            p.id, p.product_name, p.amount_display, p.recurrence, p.credits
+                        );
+                        if let Some(desc) = &p.product_description {
+                            println!("  {desc}");
                         }
                     }
                     Ok(())
                 }
-                CredentialsCommand::Recover => {
-                    // Both doors, always: a conversion whose answer was lost
-                    // leaves nothing in flight to announce it.
-                    let spends = session.recover_spending_credentials().await?;
-                    let still_spending = session.wallet_spending_credentials().await?.len();
-                    let issuances = session.recover_pending_issuances().await?;
-                    for line in recovery_report(&spends, still_spending, issuances.as_ref()) {
-                        println!("{line}");
+                Some(AccountCommand::Checkout {
+                    price_id,
+                    no_browser,
+                }) => {
+                    // The link is minted against the credentials held when the
+                    // request goes out, and that round trip is long enough for the
+                    // account to be replaced under it — reset or reconfigured in
+                    // the running app, which owns the profile in client mode.
+                    // Printing it then would put a checkout that funds an account
+                    // this machine no longer holds the secret for in front of the
+                    // reader under the current account's name.
+                    //
+                    // **The answering side says which credentials it signed
+                    // with**, and that is what the profile is checked against,
+                    // because it is the only answer an account replaced and
+                    // replaced back inside the round trip cannot fool. An answer
+                    // that does not say is refused rather than fallen back on:
+                    // there is nothing weaker to fall back *to* that this process
+                    // could trust, since every look it can take of its own is the
+                    // one that swap defeats.
+                    let mint = session.account_checkout(backend, price_id).await?;
+                    let Some(minted_for) = mint.minted_for.as_deref() else {
+                        return Err(Failure::Incomplete {
+                            what: "which account it minted that link for",
+                        });
+                    };
+                    if session.account_fingerprint(backend).await?.as_deref() != Some(minted_for) {
+                        return Err(Failure::AccountReplaced {
+                            what: "that checkout link",
+                        });
+                    }
+                    let url = mint.url;
+                    let should_open = !no_browser && std::io::stdout().is_terminal();
+                    println!("{url}");
+                    if should_open {
+                        let _ = open::that(&url);
                     }
                     Ok(())
                 }
-            },
-        },
+                Some(AccountCommand::Balances) => {
+                    let balances = session.account_balances(backend).await?;
+                    println!("available: {} credits", balances.available);
+                    for pool in &balances.pools {
+                        let expires = pool
+                            .expires_at
+                            .map(|e| format!(", {}", format_expiry(e)))
+                            .unwrap_or_default();
+                        println!("  {} credits ({}{})", pool.amount, pool.source, expires);
+                    }
+                    Ok(())
+                }
+                Some(AccountCommand::Allocate { credits }) => {
+                    let result = session
+                        .local("`eidola account allocate`")?
+                        .account_allocate(backend_or_default(backend), credits)
+                        .await?;
+                    println!("credential allocated: {}", result.nonce);
+                    println!("credits: {}", result.credits);
+                    println!("issuer_key_id: {}", result.issuer_key_id);
+                    Ok(())
+                }
+            }
+        }
+        Some(Command::Wallet { backend, command }) => {
+            let backend = backend.as_deref();
+            match command {
+                WalletCommand::Credentials { command } => match command {
+                    CredentialsCommand::List => {
+                        let wallet = wallet_listing(session, backend).await?;
+                        let (spending, credentials) = wallet_sections(&wallet);
+                        if !spending.is_empty() {
+                            println!("in-flight credentials:");
+                            for c in &spending {
+                                println!("  {}", in_flight_line(c));
+                            }
+                            println!();
+                        }
+                        if credentials.is_empty() && spending.is_empty() {
+                            println!("no credentials");
+                            return Ok(());
+                        }
+                        if !credentials.is_empty() {
+                            println!("active credentials:");
+                            for c in &credentials {
+                                println!(
+                                    "  {}: {} credits (gen {})",
+                                    c.nonce, c.credits, c.generation
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                    CredentialsCommand::Recover => {
+                        // Both doors, always: a conversion whose answer was lost
+                        // leaves nothing in flight to announce it.
+                        let spends = session.recover_spending_credentials(backend).await?;
+                        let still_spending =
+                            session.wallet_spending_credentials(backend).await?.len();
+                        let issuances = session.recover_pending_issuances(backend).await?;
+                        for line in recovery_report(&spends, still_spending, issuances.as_ref()) {
+                            println!("{line}");
+                        }
+                        Ok(())
+                    }
+                },
+            }
+        }
         Some(Command::Chat {
             prompt,
             model,
@@ -1938,8 +1982,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
 /// why more than one read cannot be made coherent.
 async fn wallet_listing(
     session: &Session,
+    backend: Option<&str>,
 ) -> Result<Vec<eidola_app_core::CredentialLifecycleInfo>, Failure> {
-    session.wallet_lifecycle().await
+    session.wallet_lifecycle(backend).await
 }
 
 /// The two sections `eidola wallet credentials list` prints, split out of one
@@ -2852,11 +2897,15 @@ struct ConfigureTrust {
     clear_base_url: bool,
     clear_hardware_root_ca: bool,
     clear_hardware_intermediate_ca: bool,
+    domain_separator: Option<String>,
+    clear_domain_separator: bool,
 }
 
-/// Write `eidola configure`'s trust-bundle options to the eidola row.
+/// Write `eidola configure`'s trust-bundle options to Eidola backend
+/// `backend`'s row, and its domain separator beside it.
 async fn configure_trust(
     core: &eidola_app_core::AppCore,
+    backend: &str,
     options: ConfigureTrust,
 ) -> Result<(), Failure> {
     let ConfigureTrust {
@@ -2869,6 +2918,8 @@ async fn configure_trust(
         clear_base_url,
         clear_hardware_root_ca,
         clear_hardware_intermediate_ca,
+        domain_separator,
+        clear_domain_separator,
     } = options;
     // ── Resolve and validate every input before applying any of
     // them. `configure` writes the trust bundle one column at a
@@ -2894,37 +2945,39 @@ async fn configure_trust(
     };
 
     if let Some(url) = base_url {
-        core.set_base_url(url.clone()).await?;
+        core.set_base_url(backend, url.clone()).await?;
         println!("base_url set to {url}");
     }
     if clear_base_url {
-        core.clear_base_url_override().await?;
+        core.clear_base_url_override(backend).await?;
         println!("base_url override removed (using the trust-root pin)");
     }
     if clear_hardware_root_ca {
-        core.clear_hardware_root_ca().await?;
+        core.clear_hardware_root_ca(backend).await?;
         println!("hardware_root_ca override removed (production AMD chain)");
     }
     if clear_hardware_intermediate_ca {
-        core.clear_hardware_intermediate_ca().await?;
+        core.clear_hardware_intermediate_ca(backend).await?;
         println!("hardware_intermediate_ca override removed (production AMD chain)");
     }
     if let Some(pem) = root_ca_pem {
-        core.set_hardware_root_ca(pem).await?;
+        core.set_hardware_root_ca(backend, pem).await?;
         println!(
             "hardware_root_ca set from {}",
             hardware_root_ca.unwrap_or_default()
         );
     }
     if let Some(pem) = intermediate_ca_pem {
-        core.set_hardware_intermediate_ca(pem).await?;
+        core.set_hardware_intermediate_ca(backend, pem).await?;
         println!(
             "hardware_intermediate_ca set from {}",
             hardware_intermediate_ca.unwrap_or_default()
         );
     }
     if let (Some(m), Some(spec)) = (trust_entry, trust_measurement.as_deref()) {
-        let added = core.trust_measurement_spec(spec.to_string()).await?;
+        let added = core
+            .trust_measurement_spec(backend, spec.to_string())
+            .await?;
         let (measurement, config_hash) = m.identity();
         if added {
             println!(
@@ -2939,16 +2992,25 @@ async fn configure_trust(
         }
     }
     if clear_trusted_measurements {
-        core.clear_trusted_measurements().await?;
+        core.clear_trusted_measurements(backend).await?;
         println!("trusted_measurements override removed (using the trust-root pin)");
     }
     if let Some(key) = untrust_key {
-        let removed = core.untrust_measurement(key.clone()).await?;
+        let removed = core.untrust_measurement(backend, key.clone()).await?;
         if removed {
             println!("removed trusted measurement ({key})");
         } else {
             println!("measurement not found ({key})");
         }
+    }
+    if let Some(separator) = domain_separator {
+        core.set_domain_separator(backend, Some(separator.clone()))
+            .await?;
+        println!("domain_separator set to {separator}");
+    }
+    if clear_domain_separator {
+        core.set_domain_separator(backend, None).await?;
+        println!("domain_separator override removed (using the built-in one)");
     }
     Ok(())
 }
@@ -3882,20 +3944,35 @@ mod tests {
             .clone()
     }
 
-    /// The credentials `config.toml` holds at this instant, named the way the
-    /// answering side names them.
-    fn fingerprint_at(config: &std::path::Path) -> Option<String> {
-        eidola_app_core::config::account_fingerprint(&eidola_app_core::config::Config::load_from(
-            config,
-        ))
+    /// The account a scripted app holds: the pair it answers
+    /// `account.fingerprint` from, which a test changes mid-round-trip.
+    type Held = Arc<Mutex<Option<(String, String)>>>;
+
+    fn held(id: &str, secret: &str) -> Held {
+        Arc::new(Mutex::new(Some((id.into(), secret.into()))))
     }
 
-    fn write_account(config: &std::path::Path, id: &str, secret: &str) {
-        std::fs::write(
-            config,
-            format!("account_id = \"{id}\"\naccount_secret = \"{secret}\"\n"),
-        )
-        .expect("write config");
+    /// The credentials `held` holds at this instant, named the way the
+    /// answering side names them.
+    fn fingerprint_at(held: &Held) -> Option<String> {
+        held.lock()
+            .expect("held")
+            .as_ref()
+            .map(|(id, secret)| eidola_app_core::config::fingerprint_of(id, secret))
+    }
+
+    fn write_account(held: &Held, id: &str, secret: &str) {
+        *held.lock().expect("held") = Some((id.into(), secret.into()));
+    }
+
+    /// The scripted app's answer to `account.fingerprint`: what it holds now.
+    fn fingerprint_answer(request: &Request, held: &Held) -> Vec<Response> {
+        vec![Response::end(
+            request.id,
+            &eidola_app_core::ipc::AccountFingerprintResult {
+                fingerprint: fingerprint_at(held),
+            },
+        )]
     }
 
     fn run_cli(session: &Session, args: &[&str]) -> Result<(), Failure> {
@@ -4107,11 +4184,13 @@ mod tests {
         // configured when it went out; printing it would offer to fund an
         // account whose secret this machine no longer holds.
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("config.toml");
-        write_account(&config, "before", "s1");
+        let config = held("before", "s1");
         let minted_for = fingerprint_at(&config);
         let replaced = config.clone();
         let (server, seen) = scripted_app(dir.path(), move |request| {
+            if request.verb == "account.fingerprint" {
+                return fingerprint_answer(request, &replaced);
+            }
             if request.verb == "account.checkout" {
                 write_account(&replaced, "after", "s2");
             }
@@ -4132,7 +4211,10 @@ mod tests {
                 other.map(|_| ())
             ),
         }
-        assert_eq!(verbs(&seen), vec!["hello", "account.checkout"]);
+        assert_eq!(
+            verbs(&seen),
+            vec!["hello", "account.checkout", "account.fingerprint"]
+        );
         drop(session);
         server.join().expect("the server ends with the connection");
     }
@@ -4146,11 +4228,12 @@ mod tests {
         // the side that signed the request knows what it signed with, so that
         // is what the profile is checked against.
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("config.toml");
-        write_account(&config, "ours", "s1");
-        let restored = std::fs::read(&config).expect("the account we start and end with");
+        let config = held("ours", "s1");
         let swap = config.clone();
         let (server, _seen) = scripted_app(dir.path(), move |request| {
+            if request.verb == "account.fingerprint" {
+                return fingerprint_answer(request, &swap);
+            }
             let mut minted_for = None;
             if request.verb == "account.checkout" {
                 // Someone else's account was configured when the request was
@@ -4158,7 +4241,7 @@ mod tests {
                 write_account(&swap, "theirs", "s2");
                 minted_for = fingerprint_at(&swap);
                 // … and ours was put back before the answer arrived.
-                std::fs::write(&swap, &restored).expect("restore the account");
+                write_account(&swap, "ours", "s1");
             }
             vec![Response::end(
                 request.id,
@@ -4171,7 +4254,10 @@ mod tests {
 
         let session = client_session(dir.path());
         assert_eq!(
-            session.account_fingerprint(),
+            session
+                .runtime()
+                .block_on(session.account_fingerprint(None))
+                .expect("the app answers"),
             fingerprint_at(&config),
             "the profile ends where it started, which is the whole trap"
         );
@@ -4190,10 +4276,12 @@ mod tests {
     #[test]
     fn a_checkout_link_for_the_account_still_configured_is_offered() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("config.toml");
-        write_account(&config, "same", "s1");
+        let config = held("same", "s1");
         let minted_for = fingerprint_at(&config);
         let (server, _seen) = scripted_app(dir.path(), move |request| {
+            if request.verb == "account.fingerprint" {
+                return fingerprint_answer(request, &config);
+            }
             vec![Response::end(
                 request.id,
                 &AccountCheckoutResult {
@@ -4219,9 +4307,11 @@ mod tests {
         // defeats. So the link is not exposed, and the reason is the build,
         // not the account.
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("config.toml");
-        write_account(&config, "ours", "s1");
+        let config = held("ours", "s1");
         let (server, _seen) = scripted_app(dir.path(), move |request| {
+            if request.verb == "account.fingerprint" {
+                return fingerprint_answer(request, &config);
+            }
             vec![Response::end(
                 request.id,
                 &AccountCheckoutResult {

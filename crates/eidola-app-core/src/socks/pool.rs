@@ -155,10 +155,11 @@ impl crate::Inner {
 
     /// **Every write to the pool**, as a change of the transport is: in one
     /// transaction with the write, every prefix-cache key outside the trust
-    /// domain the Eidola backend resolves to after it is forgotten (the
+    /// domain its Eidola backend resolves to after it is forgotten (the
     /// pool's digest is part of a `socks5h` domain); after commit, if the
-    /// pool's membership or credentials moved, every pooled client is
-    /// retired and every external backend's dialer through the pool dropped,
+    /// pool's membership or credentials moved, every pooled client of an
+    /// Eidola backend reached through the pool is retired and every external
+    /// backend's dialer through the pool dropped,
     /// and [`Change::Backends`] is emitted. A write that changes nothing
     /// (a list fetched again with the same servers) keeps every key and
     /// client, and only notes the fetch. A refresh whose preset no longer
@@ -183,6 +184,7 @@ impl crate::Inner {
         db::begin_write(&conn).await?;
         let written = async {
             let before = backends::socks_pool(&conn).await?;
+            let domains_before = backends::eidola_domains(&conn).await?;
             // Read in the write's own transaction, so no preset can land
             // between the check and the write.
             if let PoolWrite::Refresh { preset, .. } = &write
@@ -277,18 +279,15 @@ impl crate::Inner {
             }
             let after = backends::network(&conn).await?;
             let moved = after.socks.digest() != before.digest();
-            let forgotten = if moved {
-                let eidola = db::get_backend(&conn, EIDOLA_BACKEND_ID).await?;
-                let domain =
-                    crate::EidolaResolved::from_row(eidola.as_ref(), &after)?.cache_trust_domain();
-                db::forget_cache_keys_outside(&conn, &domain).await?
+            let (forgotten, retired) = if moved {
+                backends::forget_keys_outside_current_domains(&conn, &domains_before).await?
             } else {
-                0
+                (0, Vec::new())
             };
-            Ok(Some((moved, forgotten)))
+            Ok(Some((moved, forgotten, retired)))
         }
         .await;
-        let (moved, forgotten) = match written {
+        let (moved, forgotten, retired) = match written {
             Ok(Some(done)) => {
                 conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
                 done
@@ -302,8 +301,10 @@ impl crate::Inner {
                 return Err(e);
             }
         };
+        for backend in &retired {
+            self.client_pool.retire_backend(backend);
+        }
         if moved {
-            self.client_pool.retire_all();
             self.forget_socks_external_dialers();
         }
         if forgotten > 0 {

@@ -197,7 +197,7 @@ impl Harness {
             }
         });
         core.runtime()
-            .block_on(core.set_base_url(server.uri()))
+            .block_on(core.set_base_url("eidola", server.uri()))
             .expect("set base url");
 
         Self {
@@ -214,7 +214,12 @@ impl Harness {
 
     fn with_credentials(self) -> Self {
         self.core
-            .set_account_credentials(ACCOUNT_ID.into(), "mock-secret".into())
+            .runtime()
+            .block_on(self.core.set_account_credentials(
+                "eidola",
+                ACCOUNT_ID.into(),
+                "mock-secret".into(),
+            ))
             .expect("configure credentials");
         self
     }
@@ -230,21 +235,21 @@ impl Harness {
     fn current_terms(&self) -> Vec<TermsDocument> {
         self.core
             .runtime()
-            .block_on(self.core.current_terms())
+            .block_on(self.core.current_terms("eidola"))
             .expect("fetch current terms")
     }
 
     fn accept(&self, presented: Vec<TermsDocument>) -> Result<TermsAcceptance, String> {
         self.core
             .runtime()
-            .block_on(self.core.accept_terms(presented))
+            .block_on(self.core.accept_terms("eidola", presented))
             .map_err(|e| e.to_string())
     }
 
     fn create_account(&self, presented: Vec<TermsDocument>) -> TermsAcceptance {
         self.core
             .runtime()
-            .block_on(self.core.account_create(presented))
+            .block_on(self.core.account_create("eidola", presented))
             .expect("the account is created regardless — acceptance is best-effort")
             .terms
     }

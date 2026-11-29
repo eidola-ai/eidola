@@ -132,11 +132,17 @@ pub async fn seed(core: &AppCore, config: &DevConfig) -> Result<(), AppError> {
     )
     .await?;
     if let Some(eidola) = &config.eidola {
-        core.set_base_url(eidola.base_url.clone()).await?;
-        core.set_hardware_root_ca(eidola.ark_pem.clone()).await?;
-        core.set_hardware_intermediate_ca(eidola.ask_pem.clone())
+        core.set_base_url(eidola_app_core::EIDOLA_BACKEND_ID, eidola.base_url.clone())
             .await?;
+        core.set_hardware_root_ca(eidola_app_core::EIDOLA_BACKEND_ID, eidola.ark_pem.clone())
+            .await?;
+        core.set_hardware_intermediate_ca(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            eidola.ask_pem.clone(),
+        )
+        .await?;
         core.trust_measurement(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             eidola.measurement.clone(),
             eidola.host_data.clone(),
             eidola.guest_policy.clone(),

@@ -400,30 +400,16 @@ require_certs() {
 # ── Server-bound profile state ───────────────────────────────────────────────
 #
 # Only the connection + trust bundle is per-column overridable; the account
-# (config.toml) and the wallet (local DB) are not, and neither recipe moves
-# them. That is not fixable from a script — a profile carries one account and
-# one credential set — so the honest thing is to say precisely what stays
-# behind and how to get out of each consequence.
+# and the wallet are not, and neither recipe moves them. Both belong to the
+# `eidola` backend (the account beside its row in the local database, the
+# wallet's credentials scoped to it), not to the URL it points at, so they
+# stay with the row whichever server it names. That is not fixable from a
+# script, so the honest thing is to say precisely what stays behind and how
+# to get out of each consequence.
 #
-# Both reads below are local (config.toml + local DB) with no network, so the
+# Both reads below are local (the local database) with no network, so the
 # pre-flight works with no stack running — verified by running them against an
 # unreachable base URL.
-
-# The config file, taken from the CLI's own answer rather than guessed.
-# `dirs::config_dir()` resolves somewhere different on every platform, and
-# this file holds the only copy of an account secret the user is about to be
-# told to destroy — naming the wrong one sends a Linux user to `account
-# reset` without ever finding their id/secret. Falls back to naming the
-# command when the CLI reports no resolvable path (`None`).
-config_path_from_status() {
-    local path
-    path="$(printf '%s\n' "$1" | sed -n 's/^config path: Some("\(.*\)")$/\1/p')"
-    if [ -n "$path" ]; then
-        printf '%s' "$path"
-    else
-        printf '%s' '(run `eidola` — its "config path" line names the file)'
-    fi
-}
 
 # Prints "<in-flight> <active>" — the two sections of `wallet credentials
 # list`, counted.
@@ -445,8 +431,7 @@ warn_server_bound_state() {
     status="$(cli)"
 
     if printf '%s\n' "$status" | grep -q '^account_id: <set>'; then
-        # Quoted heredocs (the literal backticks are prose, not commands),
-        # with the resolved path echoed between them.
+        # A quoted heredoc: the literal backticks are prose, not commands.
         cat <<'EOF'
 ==> WARNING: this profile has an account, and it belongs to the server you
     are leaving. The local stack has never heard of it.
@@ -454,11 +439,9 @@ warn_server_bound_state() {
     `eidola account create` REFUSES while one is configured ("account
     credentials already configured — reset first"), so making an account on
     the local stack means running `eidola account reset` first — and that
-    DISCARDS the id and secret from config.toml. Copy them somewhere first:
-
-EOF
-        echo "        $(config_path_from_status "$status")"
-        cat <<'EOF'
+    DISCARDS the id and secret from the profile's database. Copy them
+    somewhere first: Settings ▸ Account in the app shows both, with copy
+    buttons.
 
     `eidola account configure --id <id> --secret <secret>` puts them back.
 
@@ -468,9 +451,10 @@ EOF
     if [ "${active:-0}" -gt 0 ]; then
         cat <<EOF
 ==> WARNING: $active active credential(s) in this wallet were issued by the
-    server you are leaving. Credential selection has no issuer filter, so a
-    turn against the local stack can pick one, mark it in-flight, and then
-    fail — the local issuer cannot verify a credential it never minted.
+    server you are leaving. Credentials belong to the \`eidola\` backend, not
+    to the URL it names, so a turn against the local stack can pick one, mark
+    it in-flight, and then fail — the local issuer cannot verify a credential
+    it never minted.
 
     Such a credential is parked, not lost: after \`just client-reset\` run
         eidola wallet credentials recover

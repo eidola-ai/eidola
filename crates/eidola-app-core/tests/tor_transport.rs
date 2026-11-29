@@ -245,7 +245,7 @@ fn every_request_to_a_tor_backend_goes_over_tor() {
         };
 
         over_tor("an issuance", &|| {
-            t.block_on(t.core.account_allocate(100_000))
+            t.block_on(t.core.account_allocate("eidola", 100_000))
                 .expect("a small allocation");
         });
         over_tor("a turn", &|| {
@@ -253,17 +253,18 @@ fn every_request_to_a_tor_backend_goes_over_tor() {
                 .expect("a turn over Tor");
         });
         over_tor("an account call", &|| {
-            t.block_on(t.core.account_balances()).expect("balances");
+            t.block_on(t.core.account_balances("eidola"))
+                .expect("balances");
         });
         over_tor("a recovery", &|| {
             let recovered = t
-                .block_on(t.core.recover_spending_credentials())
+                .block_on(t.core.recover_spending_credentials("eidola"))
                 .expect("recovery");
             assert_eq!(recovered.len(), 1, "the turn's stranded hold");
         });
         over_tor("issuance ahead of need", &|| {
             let outcome = t
-                .block_on(t.core.test_provision_once())
+                .block_on(t.core.test_provision_once("eidola"))
                 .expect("a provisioning pass");
             assert!(
                 matches!(outcome, eidola_app_core::ProvisionOutcome::Issued { .. }),
@@ -346,7 +347,7 @@ fn every_client_has_an_isolation_group_of_its_own() {
             ..MockConfig::default()
         });
         // Funded first, so the turns below convert nothing.
-        t.block_on(t.core.account_allocate(1_000_000))
+        t.block_on(t.core.account_allocate("eidola", 1_000_000))
             .expect("an allocation");
 
         let first_dials = std::cell::RefCell::new(Vec::new());
@@ -381,26 +382,28 @@ fn every_client_has_an_isolation_group_of_its_own() {
             (
                 "an account call",
                 Box::new(|| {
-                    t.block_on(t.core.account_balances()).expect("balances");
+                    t.block_on(t.core.account_balances("eidola"))
+                        .expect("balances");
                 }) as Box<dyn Fn()>,
             ),
             (
                 "another account call",
                 Box::new(|| {
-                    t.block_on(t.core.account_balances()).expect("balances");
+                    t.block_on(t.core.account_balances("eidola"))
+                        .expect("balances");
                 }),
             ),
             (
                 "an issuance",
                 Box::new(|| {
-                    t.block_on(t.core.account_allocate(1_000_000))
+                    t.block_on(t.core.account_allocate("eidola", 1_000_000))
                         .expect("an allocation");
                 }),
             ),
             (
                 "a recovery",
                 Box::new(|| {
-                    t.block_on(t.core.recover_spending_credentials())
+                    t.block_on(t.core.recover_spending_credentials("eidola"))
                         .expect("recovery");
                 }),
             ),
@@ -503,7 +506,7 @@ fn a_failed_tor_dial_fails_with_its_reason_and_sends_nothing() {
         assert_eq!(t.mock.chat_hits(), 0);
         assert_eq!(t.mock.issuance_requests(), 0, "nothing converted");
         assert!(
-            t.block_on(t.core.wallet_spending_credentials())
+            t.block_on(t.core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .is_empty(),
             "nothing spent"
@@ -511,11 +514,11 @@ fn a_failed_tor_dial_fails_with_its_reason_and_sends_nothing() {
         for (what, result) in [
             (
                 "an account call",
-                t.block_on(t.core.account_balances()).err(),
+                t.block_on(t.core.account_balances("eidola")).err(),
             ),
             (
                 "an issuance",
-                t.block_on(t.core.account_allocate(1_000)).err(),
+                t.block_on(t.core.account_allocate("eidola", 1_000)).err(),
             ),
         ] {
             assert!(
@@ -640,7 +643,7 @@ fn a_direct_backend_never_constructs_tor() {
             .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
             .expect("a direct turn");
         core.runtime()
-            .block_on(core.account_balances())
+            .block_on(core.account_balances("eidola"))
             .expect("balances");
         let _ = core.runtime().block_on(core.update_check());
         assert_eq!(core.test_tor_constructions(), 0, "no Tor client");
@@ -669,10 +672,10 @@ fn a_direct_backend_never_constructs_tor() {
         assert_eq!(status(&core), TorState::NotStarted);
 
         core.runtime()
-            .block_on(core.account_balances())
+            .block_on(core.account_balances("eidola"))
             .expect("balances over Tor");
         core.runtime()
-            .block_on(core.account_balances())
+            .block_on(core.account_balances("eidola"))
             .expect("balances over Tor");
         assert_eq!(
             core.test_tor_constructions(),
@@ -774,7 +777,8 @@ fn an_idle_tor_client_sleeps_and_a_request_wakes_it() {
         let t = tor_core(MockConfig::default());
         t.core
             .test_set_tor_idle_before_dormant(std::time::Duration::from_millis(100));
-        t.block_on(t.core.account_balances()).expect("balances");
+        t.block_on(t.core.account_balances("eidola"))
+            .expect("balances");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while t.net.dormancy.lock().unwrap().last() != Some(&true) {
             assert!(
@@ -783,7 +787,8 @@ fn an_idle_tor_client_sleeps_and_a_request_wakes_it() {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        t.block_on(t.core.account_balances()).expect("balances");
+        t.block_on(t.core.account_balances("eidola"))
+            .expect("balances");
         assert!(
             t.net.dormancy.lock().unwrap().contains(&false),
             "the request woke it"
@@ -884,7 +889,7 @@ fn the_eidola_backend_follows_the_profiles_transport_unless_it_names_its_own() {
         let reached = |core: &AppCore| {
             let (tor, dir) = (net.dials().len(), direct.load(Ordering::SeqCst));
             core.runtime()
-                .block_on(core.account_balances())
+                .block_on(core.account_balances("eidola"))
                 .expect("balances");
             (net.dials().len() > tor, direct.load(Ordering::SeqCst) > dir)
         };
@@ -1193,7 +1198,7 @@ fn an_external_backend_over_tor_keeps_one_isolation_group() {
         let account = t.groups_dialed(|| {
             t.core
                 .runtime()
-                .block_on(t.core.account_balances())
+                .block_on(t.core.account_balances("eidola"))
                 .expect("balances");
         });
         assert!(
@@ -1539,7 +1544,7 @@ fn backends_that_resolve_direct_construct_no_tor() {
         t.turn("qwen3-8b@ext").expect("an external turn");
         t.core
             .runtime()
-            .block_on(t.core.account_balances())
+            .block_on(t.core.account_balances("eidola"))
             .expect("balances");
         t.core
             .runtime()

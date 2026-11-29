@@ -347,7 +347,7 @@ fn a_request_leaves_only_after_the_commit_before_it_is_synced() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let port = rt.block_on(silent_peer());
     core.runtime()
-        .block_on(core.set_base_url(format!("https://127.0.0.1:{port}")))
+        .block_on(core.set_base_url("eidola", format!("https://127.0.0.1:{port}")))
         .unwrap();
     core.runtime().block_on(core.flush_storage()).unwrap();
     // Every file reply now takes a while, so a request that did not wait for
@@ -361,7 +361,7 @@ fn a_request_leaves_only_after_the_commit_before_it_is_synced() {
     // The request fails (the peer never answers TLS); only its departure
     // matters.
     let _ = core.runtime().block_on(async {
-        tokio::time::timeout(Duration::from_secs(3), core.current_terms()).await
+        tokio::time::timeout(Duration::from_secs(3), core.current_terms("eidola")).await
     });
 
     let log = shell.log()[mark..].to_vec();
@@ -471,16 +471,17 @@ fn attestation_runs_over_the_shells_pipe_and_refuses_another_measurement() {
     let core = &booted.core;
     let url = |port: u16| format!("https://127.0.0.1:{port}");
     core.runtime().block_on(async {
-        core.set_base_url(url(trusted.local_addr.port()))
+        core.set_base_url("eidola", url(trusted.local_addr.port()))
             .await
             .unwrap();
-        core.set_hardware_root_ca(pem(&trusted.ark_der))
+        core.set_hardware_root_ca("eidola", pem(&trusted.ark_der))
             .await
             .unwrap();
-        core.set_hardware_intermediate_ca(pem(&trusted.ask_der))
+        core.set_hardware_intermediate_ca("eidola", pem(&trusted.ask_der))
             .await
             .unwrap();
         core.trust_measurement(
+            "eidola",
             hex::encode(MEASUREMENT),
             hex::encode([0u8; 32]),
             format!("{:#x}", tinfoil_shim_mock::MOCK_GUEST_POLICY),
@@ -489,15 +490,21 @@ fn attestation_runs_over_the_shells_pipe_and_refuses_another_measurement() {
         .unwrap();
     });
 
-    let terms = core.runtime().block_on(core.current_terms()).unwrap();
+    let terms = core
+        .runtime()
+        .block_on(core.current_terms("eidola"))
+        .unwrap();
     assert!(terms.is_empty());
     assert_eq!(trusted.attestations(), 1);
     assert!(shell.log().iter().any(|l| l.starts_with("-> tcp.send")));
 
     core.runtime()
-        .block_on(core.set_base_url(url(untrusted.local_addr.port())))
+        .block_on(core.set_base_url("eidola", url(untrusted.local_addr.port())))
         .unwrap();
-    let refused = core.runtime().block_on(core.current_terms()).unwrap_err();
+    let refused = core
+        .runtime()
+        .block_on(core.current_terms("eidola"))
+        .unwrap_err();
     assert!(
         matches!(&refused, AppError::Attestation { message } if message.contains("trusted_measurements")),
         "{refused:?}"

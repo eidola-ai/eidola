@@ -1091,6 +1091,7 @@ impl Inner {
             backends::BackendKind::Eidola => {
                 let db_conn = self.db_conn().await?;
                 let eidola = EidolaResolved::from_row(
+                    &backend.id,
                     Some(backend),
                     &crate::backends::network(&db_conn).await?,
                 )?;
@@ -1348,6 +1349,7 @@ impl Inner {
             scope: CacheScope {
                 policy,
                 trust_domain: eidola.cache_trust_domain(),
+                backend_id: eidola.backend_id.clone(),
             },
             key_model: crate::prefix_cache::key_model(&target.canonical, weights),
             // The epoch the caller was authenticated at, not now: a
@@ -1691,6 +1693,7 @@ impl Inner {
                 declared = self.proxy_declaration(&route, pricing, &body);
                 spend = Some(
                     self.fund_proxy_request(
+                        &route.backend_id,
                         &db_conn,
                         &mut body,
                         pricing,
@@ -1766,6 +1769,7 @@ impl Inner {
     /// so every request is priced by the rule its body states.
     async fn fund_proxy_request(
         &self,
+        backend: &str,
         db_conn: &turso::Connection,
         body: &mut Value,
         pricing: ChargePricing,
@@ -1792,10 +1796,9 @@ impl Inner {
                 message: "computed charge is zero — model pricing may be missing".into(),
             });
         }
-        let cfg = self.load_config();
         // Boxed: the provisioning queue's own future is large, and this one
         // sits inside each transport's.
-        Box::pin(self.acquire_spend(&cfg, db_conn, charge, now_ms(), funding)).await
+        Box::pin(self.acquire_spend(backend, db_conn, charge, now_ms(), funding)).await
     }
 
     /// [`Self::proxy_preflight`], with every refusal written into the Record
@@ -2676,8 +2679,15 @@ impl Inner {
         let pricing = route.pricing.ok_or_else(|| AppError::Internal {
             message: "a declared request on a route that does not bill".into(),
         })?;
-        self.fund_proxy_request(db_conn, body, pricing, None, crate::Funding::HeldOnly)
-            .await
+        self.fund_proxy_request(
+            &route.backend_id,
+            db_conn,
+            body,
+            pricing,
+            None,
+            crate::Funding::HeldOnly,
+        )
+        .await
     }
 
     /// Settle a proxied call's inputs: the inline refunds when the response

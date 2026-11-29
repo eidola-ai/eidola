@@ -4919,7 +4919,7 @@ pub fn core_for(config: MockConfig) -> (MockServer, AppCore, tempfile::TempDir) 
     }
     let mock = core.runtime().block_on(async { start(config).await });
     core.runtime()
-        .block_on(core.set_base_url(mock.base_url.clone()))
+        .block_on(core.set_base_url("eidola", mock.base_url.clone()))
         .expect("set base url");
     seat_default_agent_on_mock(&core);
     (mock, core, dir)
@@ -4941,7 +4941,7 @@ pub fn core_on_host(
     }
     let mock = core.runtime().block_on(async { start(config).await });
     core.runtime()
-        .block_on(core.set_base_url(mock.base_url.clone()))
+        .block_on(core.set_base_url("eidola", mock.base_url.clone()))
         .expect("set base url");
     seat_default_agent_on_mock(&core);
     (mock, core)
@@ -5011,20 +5011,24 @@ pub fn core_behind_shim(
         .expect("start the attestation shim");
     core.test_trust_tls_root(shim.tls_ca_der.clone());
     core.runtime()
-        .block_on(core.set_base_url(format!("https://127.0.0.1:{}", shim.local_addr.port())))
+        .block_on(core.set_base_url(
+            "eidola",
+            format!("https://127.0.0.1:{}", shim.local_addr.port()),
+        ))
         .expect("point the client at the shim");
     core.runtime()
         .block_on(core.trust_measurement(
+            "eidola",
             hex::encode(measurement),
             hex::encode(host_data),
             format!("{:#x}", tinfoil_shim_mock::MOCK_GUEST_POLICY),
         ))
         .expect("trust the shim's launch identity");
     core.runtime()
-        .block_on(core.set_hardware_root_ca(pem_certificate(&shim.ark_der)))
+        .block_on(core.set_hardware_root_ca("eidola", pem_certificate(&shim.ark_der)))
         .expect("trust the mock ARK");
     core.runtime()
-        .block_on(core.set_hardware_intermediate_ca(pem_certificate(&shim.ask_der)))
+        .block_on(core.set_hardware_intermediate_ca("eidola", pem_certificate(&shim.ask_der)))
         .expect("trust the mock ASK");
     seat_default_agent_on_mock(&core);
     (mock, shim, core, dir)
@@ -5112,7 +5116,7 @@ pub fn reopen_core(dir: &tempfile::TempDir, base_url: &str) -> AppCore {
     let core =
         AppCore::with_test_http_client(config_dir, data_dir, test_client()).expect("reopen core");
     core.runtime()
-        .block_on(core.set_base_url(base_url.to_string()))
+        .block_on(core.set_base_url("eidola", base_url.to_string()))
         .expect("set base url");
     core
 }
@@ -5128,7 +5132,8 @@ pub fn distinct_context() -> Scalar {
 }
 
 pub fn with_account(core: &AppCore) {
-    core.set_account_credentials(uuid_account_id(), "mock-secret".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", uuid_account_id(), "mock-secret".into()))
         .expect("set account credentials");
 }
 

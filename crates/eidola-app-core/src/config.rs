@@ -137,8 +137,7 @@ pub enum LightCharacter {
     Warm,
 }
 
-/// A stable, non-revealing name for the credentials a profile holds **right
-/// now** — `None` when no account is configured.
+/// A stable, non-revealing name for an account's credential pair.
 ///
 /// Two questions get confused if only the account id is compared: "is this
 /// the same account?" and "is this the same credential pair?". A profile can
@@ -152,16 +151,6 @@ pub enum LightCharacter {
 /// over a server-generated, high-entropy secret, and it is compared, never
 /// reversed — which is what lets the answer travel to a caller that has no
 /// business holding credentials.
-pub fn account_fingerprint(cfg: &Config) -> Option<String> {
-    let (id, secret) = (cfg.account_id.as_ref()?, cfg.account_secret.as_ref()?);
-    Some(fingerprint_of(id, secret))
-}
-
-/// [`account_fingerprint`] over a pair held somewhere other than a [`Config`]
-/// — same digest, same domain separation, so the two answers are comparable.
-///
-/// A caller that already holds the pair (a client's own credential snapshot)
-/// needs the name without assembling a config around it.
 pub fn fingerprint_of(id: &str, secret: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -181,6 +170,28 @@ pub fn fingerprint_of(id: &str, secret: &str) -> String {
     out
 }
 
+/// What an account's recovery file holds (`account-recovery-<id>.toml`,
+/// beside the config): a created account the profile could not keep, written
+/// owner-only and whole ([`save_private_file`]) so the secret outlives a
+/// caller that dropped the error carrying it. The keys are the ones the
+/// account is linked with (`eidola account configure <account_id>
+/// <account_secret>`); `backend` names the Eidola backend it was created at.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AccountRecovery {
+    pub backend: String,
+    pub account_id: String,
+    pub account_secret: String,
+}
+
+impl AccountRecovery {
+    /// The file's text.
+    pub(crate) fn to_toml(&self) -> Result<String, AppError> {
+        toml::to_string_pretty(self).map_err(|e| AppError::Config {
+            message: format!("failed to serialize an account recovery file: {e}"),
+        })
+    }
+}
+
 /// Returns the default config file path: `<config_dir>/eidola/config.toml`.
 pub fn default_config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("eidola").join("config.toml"))
@@ -196,10 +207,16 @@ pub fn default_data_dir() -> Option<PathBuf> {
 /// values are exposed through resolver methods that fall back to a
 /// compiled-in default when no override is set.
 ///
-/// The eidola connection + trust bundle (base URL, trusted measurements,
-/// hardware CAs) does **not** live here — it moved to the `eidola` backend
-/// row (see `backends.rs` / `AppCore::eidola_trust`). Config is now purely
-/// config-backed, resolvable without the database.
+/// Neither an Eidola backend's connection + trust bundle (base URL, trusted
+/// measurements, hardware CAs) nor its account lives here: the bundle is on
+/// the backend's row and the account beside it, in the database
+/// (`backend_account`). Config is purely the client's preferences,
+/// resolvable without the database.
+///
+/// Keys this build does not read are kept as they were across every
+/// rewrite ([`Config::unrecognized`]), so a key written by another build —
+/// an account an older one kept here among them — is never lost to a
+/// preference change.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     /// The UUID of the `space_template` new spaces are instantiated from.
@@ -211,12 +228,6 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub default_template_override: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account_secret: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub domain_separator: Option<String>,
     /// An alternate releases location, for dev/test fixture servers: a URL
     /// that serves `<url>/latest/download/release.json` the way a GitHub
     /// repository's releases do. Same `*_override` pattern as `base_url`:
@@ -279,17 +290,13 @@ pub struct Config {
     /// ever be a presentation-layer decision, never a load failure here.
     #[serde(rename = "language", default, skip_serializing_if = "Option::is_none")]
     pub language_override: Option<String>,
+    /// Every key this build does not read, as the file had it, written back
+    /// unchanged.
+    #[serde(flatten)]
+    pub unrecognized: std::collections::BTreeMap<String, toml::Value>,
 }
 
 impl Config {
-    /// Returns the domain separator to enforce, falling back to the
-    /// compiled-in default.
-    pub fn domain_separator(&self) -> &str {
-        self.domain_separator
-            .as_deref()
-            .unwrap_or(DEFAULT_DOMAIN_SEPARATOR)
-    }
-
     /// The space template new spaces are instantiated from: the user's
     /// `default_template` override if set, otherwise the seeded "Default"
     /// template ([`DEFAULT_TEMPLATE_ID`]). Callers should still verify the
@@ -369,10 +376,11 @@ impl Config {
 
     /// Load config from `path` **to write it back**: a missing file is the
     /// defaults, but one that cannot be read or parsed is an error. Every
-    /// setter rewrites the whole file, account secret included, so reading an
-    /// unparseable file as defaults (what [`Config::load_from`] does, which is
-    /// right for display) would save those defaults over the only copy of
-    /// the credentials on the next preference change.
+    /// setter rewrites the whole file, keys this build does not read
+    /// included, so reading an unparseable file as defaults (what
+    /// [`Config::load_from`] does, which is right for display) would save
+    /// those defaults over every preference — and over whatever another build
+    /// kept here — on the next preference change.
     pub fn load_for_update(path: &Path) -> Result<Config, AppError> {
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
@@ -390,11 +398,11 @@ impl Config {
     /// the file in an error.
     pub(crate) fn parse_for_update(contents: &str, path: &Path) -> Result<Config, AppError> {
         // Where, never what: the parser's `Display` quotes the failing source
-        // line and its message can quote a value, and this file's lines
-        // include the account secret (a partial sync write that leaves
-        // `account_secret = "…` unterminated fails on exactly that line). The
-        // text reaches a settings alert and `AccountNotSaved`'s reason, so it
-        // names the position only.
+        // line and its message can quote a value, and this file may hold a
+        // secret (a key an older build kept here, kept as it was; a partial
+        // write that leaves `account_secret = "…` unterminated fails on
+        // exactly that line). The text reaches a settings alert, so it names
+        // the position only.
         toml::from_str(contents).map_err(|e| {
             let at = e
                 .span()
@@ -424,7 +432,8 @@ impl Config {
     /// Serialize and write the config to `path`, creating parent directories
     /// as needed. The file is replaced whole — written beside it, synced, then
     /// renamed over — so a reader or a crash never sees it truncated, and on
-    /// Unix it is created owner-only, since it holds the account secret.
+    /// Unix it is created owner-only, since it may hold a secret a build kept
+    /// here.
     ///
     /// `Ok` means the new file is in place: the rename is the commit. The
     /// directory syncs that follow it make the rename crash-durable; one that
@@ -432,98 +441,106 @@ impl Config {
     /// replaced and an `Err` would tell the caller its bytes were not saved
     /// when every later read will find them.
     pub fn save_to(&self, path: &Path) -> Result<(), AppError> {
-        use std::io::Write;
-
-        // Directories created here are synced in *their* parents below, after
-        // the rename: a directory's own entry lives one level up, and the
-        // parent sync at the end covers only entries inside the config
-        // directory. On a fresh profile that is the whole `eidola` directory.
-        let mut created_dirs = Vec::new();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let mut dir = Some(parent);
-            while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
-                created_dirs.push(d.to_path_buf());
-                dir = d.parent();
-            }
-            fs::create_dir_all(parent).map_err(|e| AppError::Config {
-                message: format!("failed to create config directory: {e}"),
-            })?;
-        }
-        let contents = self.to_toml()?;
-        let write_err = |e: std::io::Error| AppError::Config {
-            message: format!("failed to write config: {e}"),
-        };
-        // One temporary file per call, never a shared name: two saves can
-        // overlap (a background account create against a GUI preference
-        // write), and with one shared sibling the second could unlink the
-        // first's open file and the first then rename the second's
-        // half-written one into place — a torn file, and possibly the only
-        // copy of the account secret. With its own name, a call can only
-        // publish the bytes it wrote and synced; `create_new` makes that a
-        // guarantee rather than a convention. A crash between create and
-        // rename leaves a `config.toml.<id>.tmp` behind, owner-only;
-        // [`sweep_stale_temporaries`] removes it under the update lock.
-        let tmp = path.with_extension(format!("toml.{}.tmp", uuid::Uuid::new_v4().simple()));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        // The file is closed at the end of this block, before it is removed
-        // or renamed.
-        let written = {
-            let mut file = options.open(&tmp).map_err(write_err)?;
-            file.write_all(contents.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(write_err)
-        };
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            write_err(e)
-        })?;
-        // `sync_all` above made the temporary's *contents* durable; the
-        // rename is an entry in the parent directory, which is its own
-        // metadata and on most filesystems is not durable until the directory
-        // is synced too. Without this, a crash right after the first account
-        // save returns could lose the file — the only copy of the secret —
-        // despite the successful result.
-        #[cfg(unix)]
-        {
-            let sync_dir = |dir: &Path| {
-                let dir = if dir.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    dir
-                };
-                if let Err(e) = fs::File::open(dir).and_then(|dir| dir.sync_all()) {
-                    eprintln!(
-                        "eidola: saved {} but could not sync {}: {e}",
-                        path.display(),
-                        dir.display()
-                    );
-                }
-            };
-            sync_dir(path.parent().unwrap_or(Path::new(".")));
-            // Deepest first is not required; each created directory's entry
-            // is made durable in the directory that holds it.
-            for created in &created_dirs {
-                if let Some(holder) = created.parent() {
-                    sync_dir(holder);
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = created_dirs;
-        Ok(())
+        save_private_file(path, &self.to_toml()?)
     }
+}
+
+/// Replace the file at `path` with `contents`, whole — written beside it,
+/// synced, then renamed over, owner-only on Unix — so a reader or a crash
+/// never sees it truncated: [`Config::save_to`]'s write, for any file that
+/// may hold a secret (the config, an account's recovery file). `Ok` means
+/// the new file is in place.
+pub(crate) fn save_private_file(path: &Path, contents: &str) -> Result<(), AppError> {
+    use std::io::Write;
+
+    // Directories created here are synced in *their* parents below, after
+    // the rename: a directory's own entry lives one level up, and the
+    // parent sync at the end covers only entries inside the config
+    // directory. On a fresh profile that is the whole `eidola` directory.
+    let mut created_dirs = Vec::new();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut dir = Some(parent);
+        while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+            created_dirs.push(d.to_path_buf());
+            dir = d.parent();
+        }
+        fs::create_dir_all(parent).map_err(|e| AppError::Config {
+            message: format!("failed to create config directory: {e}"),
+        })?;
+    }
+    let write_err = |e: std::io::Error| AppError::Config {
+        message: format!("failed to write config: {e}"),
+    };
+    // One temporary file per call, never a shared name: two saves can
+    // overlap (a background account create against a GUI preference
+    // write), and with one shared sibling the second could unlink the
+    // first's open file and the first then rename the second's
+    // half-written one into place — a torn file, and possibly the only
+    // copy of the account secret. With its own name, a call can only
+    // publish the bytes it wrote and synced; `create_new` makes that a
+    // guarantee rather than a convention. A crash between create and
+    // rename leaves a `config.toml.<id>.tmp` behind, owner-only;
+    // [`sweep_stale_temporaries`] removes it under the update lock.
+    let tmp = path.with_extension(format!("toml.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // The file is closed at the end of this block, before it is removed
+    // or renamed.
+    let written = {
+        let mut file = options.open(&tmp).map_err(write_err)?;
+        file.write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(write_err)
+    };
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        write_err(e)
+    })?;
+    // `sync_all` above made the temporary's *contents* durable; the
+    // rename is an entry in the parent directory, which is its own
+    // metadata and on most filesystems is not durable until the directory
+    // is synced too. Without this, a crash right after the first account
+    // save returns could lose the file — the only copy of the secret —
+    // despite the successful result.
+    #[cfg(unix)]
+    {
+        let sync_dir = |dir: &Path| {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            if let Err(e) = fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+                eprintln!(
+                    "eidola: saved {} but could not sync {}: {e}",
+                    path.display(),
+                    dir.display()
+                );
+            }
+        };
+        sync_dir(path.parent().unwrap_or(Path::new(".")));
+        // Deepest first is not required; each created directory's entry
+        // is made durable in the directory that holds it.
+        for created in &created_dirs {
+            if let Some(holder) = created.parent() {
+                sync_dir(holder);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = created_dirs;
+    Ok(())
 }
 
 /// Remove the temporaries a crashed [`Config::save_to`] of `path` left behind
 /// (`<name>.<32 hex>.tmp` beside it — owner-only, and holding whatever the
-/// file held, account secret included).
+/// file held, any secret included).
 ///
 /// Only safe where no save of `path` can be in flight: the caller holds the
 /// lock every save of `path` is made under (`Inner::update_config`), and that
@@ -1000,6 +1017,30 @@ mod tests {
         assert_eq!(cfg.update_releases_url(), "http://127.0.0.1:9999");
     }
 
+    /// **A key this build does not read survives every rewrite**: an account
+    /// an older build kept in the file (the only copy of its secret, for all
+    /// this build knows) is written back exactly as it was by a preference
+    /// change.
+    #[test]
+    fn a_key_this_build_does_not_read_survives_a_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "account_id = \"acct-1\"\naccount_secret = \"s3cret\"\n\n[future]\nflag = true\n",
+        )
+        .unwrap();
+        let mut cfg = Config::load_for_update(&path).unwrap();
+        cfg.language_override = Some("de".into());
+        cfg.save_to(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["account_id"].as_str(), Some("acct-1"));
+        assert_eq!(table["account_secret"].as_str(), Some("s3cret"));
+        assert_eq!(table["future"]["flag"].as_bool(), Some(true));
+        assert_eq!(table["language"].as_str(), Some("de"));
+    }
+
     #[test]
     fn update_feed_override_round_trips_via_toml() {
         let cfg = Config {
@@ -1034,8 +1075,7 @@ mod tests {
         // directory anyway; there is nothing to observe then.
         let refused = fs::File::open(&profile).is_err();
         let cfg = Config {
-            account_id: Some("acct-1".into()),
-            account_secret: Some("s3cret".into()),
+            language_override: Some("de".into()),
             ..Config::default()
         };
         let saved = cfg.save_to(&path);
@@ -1045,7 +1085,7 @@ mod tests {
         }
         saved.expect("the rename succeeded, so the save did");
         let on_disk = Config::load_for_update(&path).unwrap();
-        assert_eq!(on_disk.account_secret.as_deref(), Some("s3cret"));
+        assert_eq!(on_disk.language(), Some("de"));
     }
 
     /// Saves can overlap (a background account create against a GUI
@@ -1061,8 +1101,8 @@ mod tests {
                 let path = path.clone();
                 std::thread::spawn(move || {
                     let cfg = Config {
-                        account_id: Some(format!("account-{i}")),
-                        account_secret: Some(format!("secret-{i}")),
+                        language_override: Some(format!("language-{i}")),
+                        update_feed_override: Some(format!("http://feed-{i}")),
                         ..Config::default()
                     };
                     for _ in 0..50 {
@@ -1076,11 +1116,11 @@ mod tests {
         }
 
         let saved = Config::load_for_update(&path).expect("the file on disk is whole");
-        let id = saved.account_id.expect("one save's account");
-        let secret = saved.account_secret.expect("with its secret");
+        let language = saved.language_override.expect("one save's language");
+        let feed = saved.update_feed_override.expect("with its feed");
         assert_eq!(
-            id.strip_prefix("account-"),
-            secret.strip_prefix("secret-"),
+            language.strip_prefix("language-"),
+            feed.strip_prefix("http://feed-"),
             "the file is one save's output, not two interleaved"
         );
         let leftovers: Vec<_> = fs::read_dir(dir.path())

@@ -45,7 +45,7 @@ fn test_core() -> (Arc<AppCore>, tempfile::TempDir) {
     let data_dir = dir.path().join("data");
     let core = AppCore::new(config_dir, data_dir).expect("open core");
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     (Arc::new(core), dir)
 }

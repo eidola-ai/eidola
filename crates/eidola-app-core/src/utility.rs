@@ -218,8 +218,11 @@ impl Inner {
             }
             backends::BackendKind::Eidola => {
                 let conn = self.db_conn().await?;
-                let eidola =
-                    EidolaResolved::from_row(Some(backend), &backends::network(&conn).await?)?;
+                let eidola = EidolaResolved::from_row(
+                    &backend.id,
+                    Some(backend),
+                    &backends::network(&conn).await?,
+                )?;
                 // No attestation observer: the handshake is still verified,
                 // but a chore call writes no rows to hang a record from.
                 let client = self.build_client(&eidola, None).await?;
@@ -264,7 +267,6 @@ impl Inner {
         user: &str,
         max_completion_tokens: u32,
     ) -> Result<String, AppError> {
-        let cfg = self.load_config();
         let now = now_ms();
         let route = self.open_utility_route(target).await?;
 
@@ -291,8 +293,14 @@ impl Inner {
                     });
                 }
                 spend = Some(
-                    self.acquire_spend(&cfg, db_conn, charge, now, crate::Funding::MayConvert)
-                        .await?,
+                    self.acquire_spend(
+                        &target.backend.id,
+                        db_conn,
+                        charge,
+                        now,
+                        crate::Funding::MayConvert,
+                    )
+                    .await?,
                 );
                 None
             }

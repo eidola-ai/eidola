@@ -88,6 +88,7 @@
 //! | `update_backend` on the **eidola** row (base URL, measurements, hardware CAs) | In one transaction with the configuration write, every key minted under another trust domain (`db::forget_cache_keys_outside`), overwritten first; the log emptied after commit when any went. A write that changed nothing keeps every key; a failure in either step rolls both back | `Backends` after commit, as before; **nothing** when the transaction rolled back | `chat_path.rs` (`a_key_never_crosses_from_one_trust_domain_to_another`, `a_configuration_write_and_its_key_cleanup_are_one_transaction`) |
 //! | `chat`/`chat_stream` (and a chore, and a proxied turn) — the send fails **before any byte of the request was written** (`transport::Error::never_left`: no connection opened — a dial Tor, a SOCKS proxy or TCP could not complete, a TLS handshake or an attestation refused, a client that could not be built (the SOCKS pool empty included) — or the barrier or the deferred body refused it) | The posted user turn; the round's hold **released**: each input's spend row deleted in one transaction (`db::release_unsent_spend`), so its credential is `active` again with its whole balance and nothing is asked of the gateway (no recovery, no fee). A release that fails to commit falls back to recovery | `Wallet` (at the spend start, and again at the release), `Space(id)`. Error is the transport's, `AppError::Tor` when Tor could not carry it, `AppError::Socks` when the SOCKS pool could not | `chat_path.rs` (`a_request_that_never_left_releases_its_hold`, blocking and streaming, a Tor and a SOCKS dial failure); `tor_transport.rs` (`a_failed_tor_dial_fails_with_its_reason_and_sends_nothing`); `socks_transport.rs` (`a_failed_socks_dial_fails_with_its_reason_and_sends_nothing`) |
 //! | `set_backend_transport` (`update_backend` with a `transport`) on the **eidola** row, or `set_transport_default` (the profile's transport, which the eidola row follows while it says `default`) | The setting, in one transaction with the forgetting of every prefix-cache key minted under another trust domain (the resolved transport is part of it); every pooled client retired after commit; the Tor client, if one exists and nothing resolves to Tor any longer, put in soft dormancy. Refused before anything is written where the core cannot carry Tor (`AppError::TransportUnsupported`); a profile change that changes nothing writes nothing | `Backends`; **nothing** on a refusal | `tor_transport.rs` (`a_transport_change_retires_pooled_clients_and_rotates_keys`, `a_change_of_the_profiles_transport_retires_pooled_clients_and_rotates_keys`, `tor_is_refused_where_the_core_cannot_carry_it`) |
+//! | `set_account_credentials(backend, …)` / `reset_account(backend)` / `set_domain_separator(backend, …)` (the account beside an Eidola backend's row) | The `backend_account` row and the core's copy of it, in one step; a link only where none is linked | `Config` when a link, a reset of a linked account or a separator write committed; **nothing** for a refused link (one already linked, or a backend that is not an Eidola one) or a reset of nothing | `set_account_credentials_emits_config`, `reset_account_emits_config`, `an_account_write_that_changes_nothing_emits_nothing`, `set_domain_separator_emits_config` |
 //! | `set_backend_transport` / `update_backend` on an **openai** row (its transport or URL) | The row; its kept Tor dialer dropped after commit, Tor put to sleep if nothing resolves to it any longer. Refused before anything is written for a non-direct resolution at a plain or local URL (`AppError::TransportTargetRefused`) or one the core cannot carry (`TransportUnsupported`); the `local` row refuses any transport (`Config`) | `Backends`; **nothing** on a refusal | `tor_transport.rs` (`a_non_direct_external_backend_refuses_plain_and_local_urls`, `an_external_backend_over_tor_keeps_one_isolation_group`) |
 //! | The Tor client's status moves in a way a surface would show (its state, a blockage's reason, progress by ten points) | Nothing durable: the state is held in memory | `Tor` — **`Unattended`** | `tor.rs` (`a_status_change_is_announced_only_when_a_surface_would_show_it`) |
 //! | A write to the **SOCKS pool** (`add_socks_proxy`, `remove_socks_proxy`, `set_socks_preset`, `refresh_socks_preset`, and the background fetch of a preset's list a day old, which is **`Unattended`**) | The pool's rows and the preset, in one transaction with the forgetting of every prefix-cache key outside the trust domain the eidola backend resolves to after it (the pool's digest is part of a `socks5h` domain); when the pool's membership or credentials moved, every pooled client retired and every external backend's dialer through the pool dropped after commit. Refused before anything is written for the connected VPN server's proxy (`Config`), where the core cannot carry the transport (`TransportUnsupported`), or when a provider's list fails to fetch or names no proxies | `Backends`; **nothing** on a refusal | `socks_transport.rs` (`a_pool_change_retires_pooled_clients_and_rotates_keys`, `a_preset_fills_the_pool_from_the_providers_list`, `the_connected_servers_proxy_is_never_added`, `socks_is_refused_where_the_core_cannot_carry_it`) |
@@ -377,7 +378,7 @@ fn set_base_url_emits_backends() {
         let mut rx = core.subscribe_changes();
 
         core.runtime()
-            .block_on(core.set_base_url("https://example.com".into()))
+            .block_on(core.set_base_url("eidola", "https://example.com".into()))
             .unwrap();
         let changes = drain(&mut rx);
         assert!(
@@ -560,12 +561,12 @@ fn clear_base_url_override_emits_backends() {
     run_in_thread(|| {
         let (core, _dir) = make_core();
         core.runtime()
-            .block_on(core.set_base_url("https://example.com".into()))
+            .block_on(core.set_base_url("eidola", "https://example.com".into()))
             .unwrap();
 
         let mut rx = core.subscribe_changes();
         core.runtime()
-            .block_on(core.clear_base_url_override())
+            .block_on(core.clear_base_url_override("eidola"))
             .unwrap();
         let changes = drain(&mut rx);
         assert!(
@@ -580,7 +581,8 @@ fn set_account_credentials_emits_config() {
     let (core, _dir) = make_core();
     let mut rx = core.subscribe_changes();
 
-    core.set_account_credentials("id123".into(), "secret456".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "id123".into(), "secret456".into()))
         .unwrap();
     let changes = drain(&mut rx);
     assert!(
@@ -589,14 +591,68 @@ fn set_account_credentials_emits_config() {
     );
 }
 
+/// A link refused because an account is already linked writes nothing and
+/// emits nothing; nor does a reset with nothing linked, nor a link to a
+/// backend that is not an Eidola one.
+#[test]
+fn an_account_write_that_changes_nothing_emits_nothing() {
+    let (core, _dir) = make_core();
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "id123".into(), "secret456".into()))
+        .unwrap();
+    let mut rx = core.subscribe_changes();
+    assert!(
+        core.runtime()
+            .block_on(core.set_account_credentials("eidola", "id2".into(), "s2".into()))
+            .is_err()
+    );
+    assert!(
+        core.runtime()
+            .block_on(core.set_account_credentials("local", "id2".into(), "s2".into()))
+            .is_err()
+    );
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .unwrap();
+    let _ = drain(&mut rx);
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .unwrap();
+    assert!(drain(&mut rx).is_empty(), "a reset of nothing emitted");
+}
+
+/// The domain-separator override is an account write: it emits `Config`.
+#[test]
+fn set_domain_separator_emits_config() {
+    let (core, _dir) = make_core();
+    let mut rx = core.subscribe_changes();
+    core.runtime()
+        .block_on(core.set_domain_separator(
+            "eidola",
+            Some("ACT-v1:eidola:inference:staging:2026-03-05".into()),
+        ))
+        .unwrap();
+    assert!(drain(&mut rx).contains(&Change::Config));
+    assert_eq!(
+        core.runtime()
+            .block_on(core.account_state("eidola"))
+            .unwrap()
+            .domain_separator,
+        "ACT-v1:eidola:inference:staging:2026-03-05"
+    );
+}
+
 #[test]
 fn reset_account_emits_config() {
     let (core, _dir) = make_core();
-    core.set_account_credentials("id123".into(), "secret456".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "id123".into(), "secret456".into()))
         .unwrap();
 
     let mut rx = core.subscribe_changes();
-    core.reset_account().unwrap();
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .unwrap();
     let changes = drain(&mut rx);
     assert!(
         changes.contains(&Change::Config),
@@ -1563,9 +1619,12 @@ fn set_account_credentials_followed_by_reset_emits_config_each_time() {
     let (core, _dir) = make_core();
     let mut rx = core.subscribe_changes();
 
-    core.set_account_credentials("id1".into(), "sec1".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "id1".into(), "sec1".into()))
         .unwrap();
-    core.reset_account().unwrap();
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .unwrap();
 
     let changes = drain(&mut rx);
     let config_count = changes.iter().filter(|c| **c == Change::Config).count();

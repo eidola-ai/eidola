@@ -171,7 +171,10 @@ fn eidola_row_owns_connection_and_trust_bundle() {
         let mut rx = core.subscribe_changes();
 
         // Defaults: the embedded pin, no overrides.
-        let trust = core.runtime().block_on(core.eidola_trust()).unwrap();
+        let trust = core
+            .runtime()
+            .block_on(core.eidola_trust("eidola"))
+            .unwrap();
         assert!(!trust.base_url_is_override);
         assert_eq!(trust.base_url, trust.base_url_pin);
         assert!(!trust.trusted_measurements_are_override);
@@ -180,19 +183,25 @@ fn eidola_row_owns_connection_and_trust_bundle() {
 
         // Base URL override → Backends emission, honest override flag.
         core.runtime()
-            .block_on(core.set_base_url("https://staging.example/v1".into()))
+            .block_on(core.set_base_url("eidola", "https://staging.example/v1".into()))
             .unwrap();
         assert_eq!(drain(&mut rx), vec![Change::Backends]);
-        let trust = core.runtime().block_on(core.eidola_trust()).unwrap();
+        let trust = core
+            .runtime()
+            .block_on(core.eidola_trust("eidola"))
+            .unwrap();
         assert!(trust.base_url_is_override);
         assert_eq!(trust.base_url, "https://staging.example/v1");
 
         // Revert to pin.
         core.runtime()
-            .block_on(core.clear_base_url_override())
+            .block_on(core.clear_base_url_override("eidola"))
             .unwrap();
         assert_eq!(drain(&mut rx), vec![Change::Backends]);
-        let trust = core.runtime().block_on(core.eidola_trust()).unwrap();
+        let trust = core
+            .runtime()
+            .block_on(core.eidola_trust("eidola"))
+            .unwrap();
         assert!(!trust.base_url_is_override);
 
         // Trust a measurement (idempotent), then untrust back to pin.
@@ -202,6 +211,7 @@ fn eidola_row_owns_connection_and_trust_bundle() {
         let added = core
             .runtime()
             .block_on(core.trust_measurement(
+                "eidola",
                 measurement.clone(),
                 host_data.clone(),
                 policy.clone(),
@@ -211,18 +221,31 @@ fn eidola_row_owns_connection_and_trust_bundle() {
         assert_eq!(drain(&mut rx), vec![Change::Backends]);
         let again = core
             .runtime()
-            .block_on(core.trust_measurement(measurement.clone(), host_data.clone(), policy))
+            .block_on(core.trust_measurement(
+                "eidola",
+                measurement.clone(),
+                host_data.clone(),
+                policy,
+            ))
             .unwrap();
         assert!(!again, "idempotent: no second write");
         assert_eq!(drain(&mut rx), vec![]);
         // A debug policy is no pin at all: refused before any write.
         let err = core
             .runtime()
-            .block_on(core.trust_measurement(measurement.clone(), "c".repeat(64), "0xb0133".into()))
+            .block_on(core.trust_measurement(
+                "eidola",
+                measurement.clone(),
+                "c".repeat(64),
+                "0xb0133".into(),
+            ))
             .expect_err("debug policy");
         assert!(matches!(err, AppError::Config { .. }), "{err}");
         assert_eq!(drain(&mut rx), vec![]);
-        let trust = core.runtime().block_on(core.eidola_trust()).unwrap();
+        let trust = core
+            .runtime()
+            .block_on(core.eidola_trust("eidola"))
+            .unwrap();
         assert!(trust.trusted_measurements_are_override);
         assert_eq!(trust.trusted_measurements.len(), 1);
         assert_eq!(trust.trusted_measurements[0].measurement, measurement);
@@ -230,11 +253,14 @@ fn eidola_row_owns_connection_and_trust_bundle() {
 
         let removed = core
             .runtime()
-            .block_on(core.untrust_measurement(format!("{measurement}:{host_data}")))
+            .block_on(core.untrust_measurement("eidola", format!("{measurement}:{host_data}")))
             .unwrap();
         assert!(removed);
         assert_eq!(drain(&mut rx), vec![Change::Backends]);
-        let trust = core.runtime().block_on(core.eidola_trust()).unwrap();
+        let trust = core
+            .runtime()
+            .block_on(core.eidola_trust("eidola"))
+            .unwrap();
         assert!(
             !trust.trusted_measurements_are_override,
             "emptying the override list reverts to the pin"
@@ -243,7 +269,7 @@ fn eidola_row_owns_connection_and_trust_bundle() {
         // A malformed base URL never lands (validated before write).
         let err = core
             .runtime()
-            .block_on(core.set_base_url("not-a-url".into()))
+            .block_on(core.set_base_url("eidola", "not-a-url".into()))
             .expect_err("bad url");
         assert!(matches!(err, AppError::Config { .. }), "{err}");
         assert_eq!(drain(&mut rx), vec![]);

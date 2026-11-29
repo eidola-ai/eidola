@@ -1,0 +1,287 @@
+//! Eidola backends' accounts, and what the core keeps in memory of the
+//! backend registry for its synchronous readers.
+//!
+//! **An account belongs to one Eidola backend** and lives in the database
+//! beside that backend's row (`backend_account`), never on it: the row
+//! travels over the control socket and the secret never does. Every read
+//! that signs a request with an account reads it from the database
+//! ([`Inner::require_credentials`]); every write goes through one door here,
+//! under one lock, and refreshes the in-memory copy in the same step
+//! ([`Inner::refresh_registry`]).
+//!
+//! **The in-memory copy is for the synchronous readers only** —
+//! [`crate::AppCore::config_state`] and [`crate::AppCore::account_fingerprint`],
+//! which a surface takes on its own thread, and the catalog's per-backend
+//! questions ([`Inner::catalog_describes`]). This process holds the
+//! profile's one writer lock, so nothing else writes the rows it copies, and
+//! it is refreshed after every commit that changes them: it is never behind
+//! the database while this process answers. Before the database has opened
+//! it holds nothing, which reads as no account — the safe answer for its one
+//! money question (a payment link minted for an account is opened only while
+//! that account is the one linked).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::backends::{self, BackendKind};
+use crate::changes::Change;
+use crate::db;
+use crate::error::{AccountSecret, AppError};
+use crate::{Inner, config, now_ms};
+
+/// One Eidola backend's account, as a trusted in-process surface shows it:
+/// the account id and secret it is linked with (the secret prints redacted),
+/// the domain separator its issuer keys are checked under, and the
+/// credentials' fingerprint ([`config::fingerprint_of`]). In-process only:
+/// no control-protocol verb carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountState {
+    pub backend_id: String,
+    pub account_id: Option<String>,
+    pub account_secret: Option<AccountSecret>,
+    pub domain_separator: String,
+    pub fingerprint: Option<String>,
+}
+
+impl AccountState {
+    fn of(backend_id: &str, row: Option<&db::AccountRow>) -> Self {
+        let credentials = row.and_then(|r| r.credentials.as_ref());
+        AccountState {
+            backend_id: backend_id.to_string(),
+            account_id: credentials.map(|(id, _)| id.clone()),
+            account_secret: credentials.map(|(_, secret)| secret.clone()),
+            domain_separator: row
+                .and_then(|r| r.domain_separator.clone())
+                .unwrap_or_else(|| config::DEFAULT_DOMAIN_SEPARATOR.to_string()),
+            fingerprint: credentials
+                .map(|(id, secret)| config::fingerprint_of(id, secret.expose())),
+        }
+    }
+
+    /// Whether an account is linked.
+    pub fn has_account(&self) -> bool {
+        self.account_id.is_some()
+    }
+}
+
+/// The registry as this process last committed it: every account row, and
+/// the Eidola backends the compiled model catalog describes.
+#[derive(Default)]
+pub(crate) struct RegistryMirror {
+    accounts: BTreeMap<String, db::AccountRow>,
+    catalog_backends: BTreeSet<String>,
+}
+
+/// Whether the model catalog compiled into this build describes what
+/// `row` serves: an Eidola backend on this build's own measurements. The
+/// catalog is bound to the engine pins this build's gateway serves; a gateway
+/// trusted under other measurements may serve other weights under the same
+/// tags, so nothing the catalog says about a tag is said of it.
+pub(crate) fn catalog_describes(row: &db::BackendRow) -> bool {
+    row.kind == BackendKind::Eidola.as_str()
+        && row
+            .trusted_measurements
+            .as_deref()
+            .is_none_or(|m| m.trim().is_empty())
+}
+
+/// The Eidola backends not removed, in id order.
+pub(crate) async fn eidola_backends(
+    conn: &turso::Connection,
+) -> Result<Vec<db::BackendRow>, AppError> {
+    Ok(db::list_backends(conn)
+        .await?
+        .into_iter()
+        .filter(|r| r.kind == BackendKind::Eidola.as_str() && r.removed_at.is_none())
+        .collect())
+}
+
+impl Inner {
+    fn registry(&self) -> std::sync::RwLockReadGuard<'_, RegistryMirror> {
+        self.registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Re-read the rows [`RegistryMirror`] copies. Called with the database's
+    /// first open and after every commit that writes an account or a backend
+    /// row. A read that fails leaves the copy as it was and is warned about.
+    pub(crate) async fn refresh_registry(&self, conn: &turso::Connection) {
+        let read = async {
+            let accounts = db::list_accounts(conn).await?;
+            let backends = db::list_backends(conn).await?;
+            Ok::<_, AppError>((accounts, backends))
+        }
+        .await;
+        match read {
+            Ok((accounts, backends)) => {
+                let mut mirror = self
+                    .registry
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                mirror.accounts = accounts
+                    .into_iter()
+                    .map(|a| (a.backend_id.clone(), a))
+                    .collect();
+                mirror.catalog_backends = backends
+                    .iter()
+                    .filter(|r| r.removed_at.is_none() && catalog_describes(r))
+                    .map(|r| r.id.clone())
+                    .collect();
+            }
+            Err(e) => eprintln!("warning: could not re-read the backend registry: {e}"),
+        }
+    }
+
+    /// `backend`'s account as this process last committed it
+    /// ([`RegistryMirror`]).
+    pub(crate) fn mirrored_account(&self, backend: &str) -> AccountState {
+        AccountState::of(backend, self.registry().accounts.get(backend))
+    }
+
+    /// Whether the compiled model catalog describes `backend`
+    /// ([`catalog_describes`]), as this process last committed the registry.
+    pub(crate) fn catalog_describes_backend(&self, backend: &str) -> bool {
+        self.registry().catalog_backends.contains(backend)
+    }
+
+    /// `backend`'s account, read from the database.
+    pub(crate) async fn account_state(&self, backend: &str) -> Result<AccountState, AppError> {
+        let conn = self.db_conn().await?;
+        Ok(AccountState::of(
+            backend,
+            db::get_account(&conn, backend).await?.as_ref(),
+        ))
+    }
+
+    /// The credentials `backend`'s account surface is called with, read from
+    /// the database; [`AppError::NotConfigured`] when none are linked.
+    pub(crate) async fn require_credentials(
+        &self,
+        backend: &str,
+    ) -> Result<(String, AccountSecret), AppError> {
+        let conn = self.db_conn().await?;
+        db::get_account(&conn, backend)
+            .await?
+            .and_then(|a| a.credentials)
+            .ok_or_else(|| AppError::NotConfigured {
+                message: "account not configured".into(),
+            })
+    }
+
+    /// The domain separator `backend`'s issuer keys are checked under: its
+    /// override, else the compiled-in one.
+    pub(crate) async fn domain_separator(&self, backend: &str) -> Result<String, AppError> {
+        Ok(self.account_state(backend).await?.domain_separator)
+    }
+
+    /// Link `id` / `secret` to `backend` where it holds no account. `Ok(false)`
+    /// when one is linked already: it is never overwritten. Refused for a
+    /// backend that is not an Eidola one. Emits [`Change::Config`] (the
+    /// surfaces that show an account read it with the config) when it linked.
+    pub(crate) async fn link_account(
+        &self,
+        backend: &str,
+        id: &str,
+        secret: &str,
+    ) -> Result<bool, AppError> {
+        if id.is_empty() || secret.is_empty() {
+            return Err(AppError::Config {
+                message: "an account id and secret are both required".into(),
+            });
+        }
+        let _writing = self.account_write.lock().await;
+        let conn = self.db_conn().await?;
+        self.require_eidola_backend(&conn, backend).await?;
+        #[cfg(feature = "test-support")]
+        if self
+            .fail_account_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(AppError::Database {
+                message: "injected failure writing an account".into(),
+            });
+        }
+        let linked = db::link_account(&conn, backend, id, secret, now_ms()).await?;
+        self.refresh_registry(&conn).await;
+        if linked {
+            self.bus.emit(Change::Config);
+        }
+        Ok(linked)
+    }
+
+    /// Unlink `backend`'s account. Its credentials in the wallet stay (they
+    /// are spendable without an account). Emits [`Change::Config`] when one
+    /// was linked.
+    pub(crate) async fn reset_account(&self, backend: &str) -> Result<(), AppError> {
+        let _writing = self.account_write.lock().await;
+        let conn = self.db_conn().await?;
+        let reset = db::reset_account(&conn, backend, now_ms()).await?;
+        self.refresh_registry(&conn).await;
+        if reset {
+            self.bus.emit(Change::Config);
+        }
+        Ok(())
+    }
+
+    /// Set `backend`'s domain-separator override (`None` = the compiled-in
+    /// separator). Validated as issuance parameters before it is written.
+    /// Emits [`Change::Config`].
+    pub(crate) async fn set_domain_separator(
+        &self,
+        backend: &str,
+        separator: Option<String>,
+    ) -> Result<(), AppError> {
+        let separator = separator
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(separator) = separator.as_deref() {
+            crate::params_from_domain_separator(separator)?;
+        }
+        let _writing = self.account_write.lock().await;
+        let conn = self.db_conn().await?;
+        self.require_eidola_backend(&conn, backend).await?;
+        db::set_domain_separator(&conn, backend, separator.as_deref(), now_ms()).await?;
+        self.refresh_registry(&conn).await;
+        self.bus.emit(Change::Config);
+        Ok(())
+    }
+
+    /// Refuse `backend` unless it is a configured Eidola backend.
+    async fn require_eidola_backend(
+        &self,
+        conn: &turso::Connection,
+        backend: &str,
+    ) -> Result<(), AppError> {
+        match db::get_backend(conn, backend).await? {
+            Some(row) if row.kind == BackendKind::Eidola.as_str() && row.removed_at.is_none() => {
+                Ok(())
+            }
+            Some(_) => Err(AppError::Config {
+                message: format!("backend `{backend}` is not an Eidola backend"),
+            }),
+            None => Err(AppError::NotConfigured {
+                message: format!("no backend named `{backend}` is configured"),
+            }),
+        }
+    }
+
+    /// The Eidola backends the long-lived process looks after, in turn: live
+    /// and enabled. Each provisioner pass and stranded-hold sweep runs for one
+    /// of them alone (an account is not needed to recover a hold; a pass
+    /// without one issues nothing).
+    pub(crate) async fn swept_backends(&self) -> Result<Vec<String>, AppError> {
+        let conn = self.db_conn().await?;
+        Ok(eidola_backends(&conn)
+            .await?
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.id)
+            .collect())
+    }
+}
+
+/// `backend`, or the default Eidola backend when none is named: the rule
+/// every surface that takes an optional backend reads its argument by.
+pub fn backend_or_default(backend: Option<&str>) -> &str {
+    backend.unwrap_or(backends::EIDOLA_BACKEND_ID)
+}

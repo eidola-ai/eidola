@@ -238,19 +238,28 @@ pub enum Call {
     SpacesArchive { space_id: String },
     /// `AppCore::rename_space`.
     SpacesRename { space_id: String, title: String },
-    /// `AppCore::account_show`.
-    AccountShow,
+    /// `AppCore::account_show`. Every account and wallet verb names the
+    /// Eidola backend it is about (`backend`); `None` is the default one,
+    /// `eidola`.
+    AccountShow { backend: Option<String> },
     /// `AppCore::account_prices`.
-    AccountPrices,
+    AccountPrices { backend: Option<String> },
     /// `AppCore::account_balances`.
-    AccountBalances,
+    AccountBalances { backend: Option<String> },
     /// `AppCore::account_checkout` — the payment link. Opening it is the
     /// caller's business; a browser belongs to whoever the human is looking at.
-    AccountCheckout { price_id: String },
+    AccountCheckout {
+        price_id: String,
+        backend: Option<String>,
+    },
+    /// `AppCore::account_fingerprint` — the name of the credential pair the
+    /// backend holds now ([`crate::config::fingerprint_of`]), never the pair:
+    /// what a caller compares a checkout's `minted_for` against.
+    AccountFingerprint { backend: Option<String> },
     /// `AppCore::wallet_credentials`.
-    WalletCredentials,
+    WalletCredentials { backend: Option<String> },
     /// `AppCore::wallet_spending_credentials`.
-    WalletSpending,
+    WalletSpending { backend: Option<String> },
     /// `AppCore::wallet_lifecycle` — every credential with its lifecycle
     /// state, from **one** read of the `credential_lifecycle` view.
     ///
@@ -260,9 +269,9 @@ pub enum Call {
     /// successor atomically, so two reads either side of it can show a
     /// credential in flight *and* the successor it turned into — a pair that
     /// never existed. One view, one read, one answer.
-    WalletLifecycle,
+    WalletLifecycle { backend: Option<String> },
     /// `AppCore::recover_spending_credentials`.
-    WalletRecover,
+    WalletRecover { backend: Option<String> },
     /// `AppCore::list_backends`.
     BackendList,
     /// `AppCore::set_backend_enabled`.
@@ -384,6 +393,7 @@ pub const VERBS: &[&str] = &[
     "account.prices",
     "account.balances",
     "account.checkout",
+    "account.fingerprint",
     "wallet.credentials",
     "wallet.spending",
     "wallet.lifecycle",
@@ -460,6 +470,23 @@ pub struct SpacesRenameParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AccountCheckoutParams {
     pub price_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+}
+
+/// Parameters of the account and wallet verbs that name nothing but the
+/// Eidola backend they are about: absent (or `None`) is the default one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AccountBackendParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+}
+
+/// The result of `account.fingerprint`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccountFingerprintResult {
+    /// `None` when the backend holds no account.
+    pub fingerprint: Option<String>,
 }
 
 /// Parameters of `backend.set_enabled`.
@@ -556,14 +583,15 @@ impl Call {
             Call::SpacesList { .. } => "spaces.list",
             Call::SpacesArchive { .. } => "spaces.archive",
             Call::SpacesRename { .. } => "spaces.rename",
-            Call::AccountShow => "account.show",
-            Call::AccountPrices => "account.prices",
-            Call::AccountBalances => "account.balances",
+            Call::AccountShow { .. } => "account.show",
+            Call::AccountPrices { .. } => "account.prices",
+            Call::AccountBalances { .. } => "account.balances",
             Call::AccountCheckout { .. } => "account.checkout",
-            Call::WalletCredentials => "wallet.credentials",
-            Call::WalletSpending => "wallet.spending",
-            Call::WalletLifecycle => "wallet.lifecycle",
-            Call::WalletRecover => "wallet.recover",
+            Call::AccountFingerprint { .. } => "account.fingerprint",
+            Call::WalletCredentials { .. } => "wallet.credentials",
+            Call::WalletSpending { .. } => "wallet.spending",
+            Call::WalletLifecycle { .. } => "wallet.lifecycle",
+            Call::WalletRecover { .. } => "wallet.recover",
             Call::BackendList => "backend.list",
             Call::BackendSetEnabled { .. } => "backend.set_enabled",
             Call::BackendSetTransport { .. } => "backend.set_transport",
@@ -599,14 +627,18 @@ impl Call {
     /// The call's parameters, as the frame carries them.
     pub fn params(&self) -> serde_json::Value {
         match self {
+            Call::AccountShow { backend }
+            | Call::AccountPrices { backend }
+            | Call::AccountBalances { backend }
+            | Call::AccountFingerprint { backend }
+            | Call::WalletCredentials { backend }
+            | Call::WalletSpending { backend }
+            | Call::WalletLifecycle { backend }
+            | Call::WalletRecover { backend } => serde_json::to_value(AccountBackendParams {
+                backend: backend.clone(),
+            })
+            .unwrap_or_else(|_| serde_json::json!({})),
             Call::Hello
-            | Call::AccountShow
-            | Call::AccountPrices
-            | Call::AccountBalances
-            | Call::WalletCredentials
-            | Call::WalletSpending
-            | Call::WalletLifecycle
-            | Call::WalletRecover
             | Call::BackendList
             | Call::ModelList
             | Call::ModelScan
@@ -623,7 +655,13 @@ impl Call {
             Call::SpacesRename { space_id, title } => {
                 serde_json::json!({ "space_id": space_id, "title": title })
             }
-            Call::AccountCheckout { price_id } => serde_json::json!({ "price_id": price_id }),
+            Call::AccountCheckout { price_id, backend } => {
+                serde_json::to_value(AccountCheckoutParams {
+                    price_id: price_id.clone(),
+                    backend: backend.clone(),
+                })
+                .unwrap_or_else(|_| serde_json::json!({ "price_id": price_id }))
+            }
             Call::BackendSetEnabled { id, enabled } => {
                 serde_json::json!({ "id": id, "enabled": enabled })
             }
@@ -746,39 +784,35 @@ impl Call {
                     title: p.title,
                 })
             }
-            "account.show" => {
+            "account.show"
+            | "account.prices"
+            | "account.balances"
+            | "account.fingerprint"
+            | "wallet.credentials"
+            | "wallet.spending"
+            | "wallet.lifecycle"
+            | "wallet.recover" => {
+                // An object or nothing, as for a verb with no parameters;
+                // then the one field these verbs read.
                 none(verb, params)?;
-                Ok(Call::AccountShow)
-            }
-            "account.prices" => {
-                none(verb, params)?;
-                Ok(Call::AccountPrices)
-            }
-            "account.balances" => {
-                none(verb, params)?;
-                Ok(Call::AccountBalances)
+                let backend = of::<AccountBackendParams>(verb, params)?.backend;
+                Ok(match verb {
+                    "account.show" => Call::AccountShow { backend },
+                    "account.prices" => Call::AccountPrices { backend },
+                    "account.balances" => Call::AccountBalances { backend },
+                    "account.fingerprint" => Call::AccountFingerprint { backend },
+                    "wallet.credentials" => Call::WalletCredentials { backend },
+                    "wallet.spending" => Call::WalletSpending { backend },
+                    "wallet.lifecycle" => Call::WalletLifecycle { backend },
+                    _ => Call::WalletRecover { backend },
+                })
             }
             "account.checkout" => {
                 let p: AccountCheckoutParams = of(verb, params)?;
                 Ok(Call::AccountCheckout {
                     price_id: p.price_id,
+                    backend: p.backend,
                 })
-            }
-            "wallet.credentials" => {
-                none(verb, params)?;
-                Ok(Call::WalletCredentials)
-            }
-            "wallet.spending" => {
-                none(verb, params)?;
-                Ok(Call::WalletSpending)
-            }
-            "wallet.lifecycle" => {
-                none(verb, params)?;
-                Ok(Call::WalletLifecycle)
-            }
-            "wallet.recover" => {
-                none(verb, params)?;
-                Ok(Call::WalletRecover)
             }
             "backend.list" => {
                 none(verb, params)?;
@@ -2082,6 +2116,48 @@ mod tests {
         }
     }
 
+    /// **An account or wallet verb that names no backend is about the default
+    /// one**, and says nothing on the wire when none is named, so a caller
+    /// that never names one sends exactly what it always did; one that names
+    /// a backend is about that backend.
+    #[test]
+    fn an_account_verb_names_its_backend_or_none() {
+        let bare = Call::AccountBalances { backend: None };
+        assert_eq!(bare.params(), serde_json::json!({}));
+        assert_eq!(
+            Call::parse("account.balances", &serde_json::Value::Null).unwrap(),
+            bare
+        );
+        assert_eq!(
+            Call::parse(
+                "wallet.lifecycle",
+                &serde_json::json!({ "backend": "gateway-2" })
+            )
+            .unwrap(),
+            Call::WalletLifecycle {
+                backend: Some("gateway-2".into())
+            }
+        );
+        assert_eq!(
+            Call::AccountCheckout {
+                price_id: "p".into(),
+                backend: None
+            }
+            .params(),
+            serde_json::json!({ "price_id": "p" })
+        );
+        for shape in [
+            serde_json::json!("eidola"),
+            serde_json::json!(["eidola"]),
+            serde_json::json!(1),
+        ] {
+            assert!(
+                Call::parse("wallet.credentials", &shape).is_err(),
+                "{shape} read as parameters"
+            );
+        }
+    }
+
     #[test]
     fn every_call_round_trips_through_its_verb_and_params() {
         let calls = [
@@ -2096,16 +2172,22 @@ mod tests {
                 space_id: "sp".into(),
                 title: "a title".into(),
             },
-            Call::AccountShow,
-            Call::AccountPrices,
-            Call::AccountBalances,
+            Call::AccountShow { backend: None },
+            Call::AccountPrices {
+                backend: Some("gateway-2".into()),
+            },
+            Call::AccountBalances { backend: None },
             Call::AccountCheckout {
                 price_id: "price_1".into(),
+                backend: Some("gateway-2".into()),
             },
-            Call::WalletCredentials,
-            Call::WalletSpending,
-            Call::WalletLifecycle,
-            Call::WalletRecover,
+            Call::AccountFingerprint { backend: None },
+            Call::WalletCredentials { backend: None },
+            Call::WalletSpending {
+                backend: Some("gateway-2".into()),
+            },
+            Call::WalletLifecycle { backend: None },
+            Call::WalletRecover { backend: None },
             Call::BackendList,
             Call::BackendSetEnabled {
                 id: "eidola".into(),

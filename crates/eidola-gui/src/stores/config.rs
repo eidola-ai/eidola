@@ -18,6 +18,9 @@ use gpui::Context;
 
 pub struct ConfigStore {
     app_core: Option<Arc<AppCore>>,
+    /// The Eidola backend whose trust bundle this store reads and writes:
+    /// the default one.
+    backend: String,
     /// The current config snapshot. `Some` on a backed store (seeded at
     /// construction, refreshed on `Change::Config`); `None` on a stub until a
     /// test installs one.
@@ -40,14 +43,16 @@ pub struct ConfigStore {
 impl ConfigStore {
     pub fn new(app_core: Option<Arc<AppCore>>) -> Self {
         let state = app_core.as_ref().map(|c| c.config_state());
+        let backend = eidola_app_core::EIDOLA_BACKEND_ID.to_string();
         let trust = app_core
             .as_ref()
-            .and_then(|c| c.runtime().block_on(c.eidola_trust()).ok());
+            .and_then(|c| c.runtime().block_on(c.eidola_trust(&backend)).ok());
         let default_model = app_core
             .as_ref()
             .and_then(|c| c.runtime().block_on(c.default_model()).ok());
         Self {
             app_core,
+            backend,
             state,
             trust,
             default_model,
@@ -59,6 +64,7 @@ impl ConfigStore {
     pub fn stub(state: Option<ConfigState>) -> Self {
         Self {
             app_core: None,
+            backend: eidola_app_core::EIDOLA_BACKEND_ID.to_string(),
             state,
             trust: None,
             default_model: None,
@@ -112,20 +118,30 @@ impl ConfigStore {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if let Some(core) = self.app_core.as_ref() {
             self.state = Some(core.config_state());
-            self.trust = core.runtime().block_on(core.eidola_trust()).ok();
+            self.trust = core
+                .runtime()
+                .block_on(core.eidola_trust(&self.backend))
+                .ok();
             self.default_model = core.runtime().block_on(core.default_model()).ok();
             cx.notify();
         }
     }
 
-    fn write(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&AppCore) -> Result<(), AppError>) {
+    fn write(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&AppCore, &str) -> Result<(), AppError>,
+    ) {
         let Some(core) = self.app_core.as_ref() else {
             return;
         };
-        match f(core) {
+        match f(core, &self.backend) {
             Ok(()) => {
                 self.state = Some(core.config_state());
-                self.trust = core.runtime().block_on(core.eidola_trust()).ok();
+                self.trust = core
+                    .runtime()
+                    .block_on(core.eidola_trust(&self.backend))
+                    .ok();
                 self.default_model = core.runtime().block_on(core.default_model()).ok();
                 self.error = None;
             }
@@ -137,11 +153,13 @@ impl ConfigStore {
     pub fn set_base_url(&mut self, url: String, cx: &mut Context<Self>) {
         // The setter moved to the eidola backend row (async); block on the
         // core runtime off the gpui main thread.
-        self.write(cx, |c| c.runtime().block_on(c.set_base_url(url)));
+        self.write(cx, |c, b| c.runtime().block_on(c.set_base_url(b, url)));
     }
 
     pub fn clear_base_url_override(&mut self, cx: &mut Context<Self>) {
-        self.write(cx, |c| c.runtime().block_on(c.clear_base_url_override()));
+        self.write(cx, |c, b| {
+            c.runtime().block_on(c.clear_base_url_override(b))
+        });
     }
 
     /// Revert the trusted-measurements override back to the built-in pin.
@@ -151,14 +169,14 @@ impl ConfigStore {
     /// untrusts each. Writes through the eidola backend row; emits
     /// `Change::Backends`.
     pub fn revert_trusted_measurements(&mut self, cx: &mut Context<Self>) {
-        self.write(cx, |c| {
+        self.write(cx, |c, b| {
             let keys: Vec<String> = c
                 .runtime()
-                .block_on(c.eidola_trust())
+                .block_on(c.eidola_trust(b))
                 .map(|t| t.trusted_measurements.iter().map(|m| m.key()).collect())
                 .unwrap_or_default();
             for key in keys {
-                c.runtime().block_on(c.untrust_measurement(key))?;
+                c.runtime().block_on(c.untrust_measurement(b, key))?;
             }
             Ok(())
         });
@@ -171,9 +189,9 @@ impl ConfigStore {
     /// than silently dropped. Writes through the backend row; emits
     /// `Change::Backends`.
     pub fn trust_measurement(&mut self, spec: String, cx: &mut Context<Self>) {
-        self.write(cx, |c| {
+        self.write(cx, |c, b| {
             c.runtime()
-                .block_on(c.trust_measurement_spec(spec.trim().to_string()))
+                .block_on(c.trust_measurement_spec(b, spec.trim().to_string()))
                 .map(|_| ())
         });
     }
@@ -183,33 +201,37 @@ impl ConfigStore {
     /// override list. Clearing the last one reverts to the pin. Writes through
     /// the backend row; emits `Change::Backends`.
     pub fn untrust_measurement(&mut self, key: String, cx: &mut Context<Self>) {
-        self.write(cx, |c| {
-            c.runtime().block_on(c.untrust_measurement(key)).map(|_| ())
+        self.write(cx, |c, b| {
+            c.runtime()
+                .block_on(c.untrust_measurement(b, key))
+                .map(|_| ())
         });
     }
 
     /// Set the eidola hardware root CA (ARK) PEM override. PEM validation
     /// lives in app-core; a failure lands in the op-error banner.
     pub fn set_hardware_root_ca(&mut self, pem: String, cx: &mut Context<Self>) {
-        self.write(cx, |c| c.runtime().block_on(c.set_hardware_root_ca(pem)));
+        self.write(cx, |c, b| {
+            c.runtime().block_on(c.set_hardware_root_ca(b, pem))
+        });
     }
 
     /// Set the eidola hardware intermediate CA (ASK) PEM override.
     pub fn set_hardware_intermediate_ca(&mut self, pem: String, cx: &mut Context<Self>) {
-        self.write(cx, |c| {
-            c.runtime().block_on(c.set_hardware_intermediate_ca(pem))
+        self.write(cx, |c, b| {
+            c.runtime().block_on(c.set_hardware_intermediate_ca(b, pem))
         });
     }
 
     /// Remove the eidola hardware root CA override (row column back to NULL).
     pub fn clear_hardware_root_ca(&mut self, cx: &mut Context<Self>) {
-        self.write(cx, |c| c.runtime().block_on(c.clear_hardware_root_ca()));
+        self.write(cx, |c, b| c.runtime().block_on(c.clear_hardware_root_ca(b)));
     }
 
     /// Remove the eidola hardware intermediate CA override.
     pub fn clear_hardware_intermediate_ca(&mut self, cx: &mut Context<Self>) {
-        self.write(cx, |c| {
-            c.runtime().block_on(c.clear_hardware_intermediate_ca())
+        self.write(cx, |c, b| {
+            c.runtime().block_on(c.clear_hardware_intermediate_ca(b))
         });
     }
 
@@ -220,7 +242,7 @@ impl ConfigStore {
         appearance: eidola_app_core::config::AppearanceSetting,
         cx: &mut Context<Self>,
     ) {
-        self.write(cx, |c| c.set_appearance(appearance));
+        self.write(cx, |c, _| c.set_appearance(appearance));
     }
 
     /// Circadian time-of-day axis (`time_of_day_tint`).
@@ -229,7 +251,7 @@ impl ConfigStore {
         tint: eidola_app_core::config::TimeOfDayTint,
         cx: &mut Context<Self>,
     ) {
-        self.write(cx, |c| c.set_time_of_day_tint(tint));
+        self.write(cx, |c, _| c.set_time_of_day_tint(tint));
     }
 
     /// Circadian fixed light character (`light_character`, used while the
@@ -239,7 +261,7 @@ impl ConfigStore {
         character: eidola_app_core::config::LightCharacter,
         cx: &mut Context<Self>,
     ) {
-        self.write(cx, |c| c.set_light_character(character));
+        self.write(cx, |c, _| c.set_light_character(character));
     }
 
     /// The current resolved type-scale factor (Actual Size = `1.0`); `1.0` on a
@@ -254,7 +276,7 @@ impl ConfigStore {
     /// Persist an explicit type-scale factor (clamped in app-core). The theme
     /// reacts via its config observation (`theme::wire_config`), not from here.
     pub fn set_font_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        self.write(cx, |c| c.set_font_scale(scale));
+        self.write(cx, |c, _| c.set_font_scale(scale));
     }
 
     /// View → Zoom In: step the type scale up one ladder rung (saturating at the
@@ -280,7 +302,7 @@ impl ConfigStore {
     /// template `New Space` / ⌘N instantiates. `AppCore::set_default_template`
     /// emits both `Change::Config` and `Change::Templates`.
     pub fn set_default_template(&mut self, template_id: String, cx: &mut Context<Self>) {
-        self.write(cx, |c| c.set_default_template(template_id));
+        self.write(cx, |c, _| c.set_default_template(template_id));
     }
 
     /// The current default template id (from the config snapshot).
@@ -290,6 +312,9 @@ impl ConfigStore {
 
     #[allow(dead_code)]
     pub fn set_account_credentials(&mut self, id: String, secret: String, cx: &mut Context<Self>) {
-        self.write(cx, |c| c.set_account_credentials(id, secret));
+        self.write(cx, |c, b| {
+            c.runtime()
+                .block_on(c.set_account_credentials(b, id, secret))
+        });
     }
 }

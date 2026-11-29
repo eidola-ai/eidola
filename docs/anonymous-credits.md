@@ -176,6 +176,6 @@ Because Postgres is the one place both sides of Eidola touch, the schema keeps t
 
 ### Your local wallet
 
-Your device is the one place where your account, your anonymous tokens, your in-flight spend recovery keys, and your conversation history are meant to live together. Your app takes spends one at a time inside a local lock so concurrent requests never accidentally spend the same token twice, and persists every pre-issuance and pre-spend recovery record to durable storage *before* a single byte leaves your device.
+Your device is the one place where your account, your anonymous tokens, your in-flight spend recovery keys, and your conversation history are meant to live together. Your app takes spends one at a time inside a local lock so concurrent requests never accidentally spend the same token twice, and persists every pre-issuance and pre-spend recovery record to durable storage *before* a single byte leaves your device. Tokens are kept per gateway: your app spends at a gateway only tokens that gateway issued, recovers a refund or a lost issuance only from the gateway it belongs to, and never shows one gateway another's token.
 
 That local database is yours alone — it is never uploaded or included in telemetry, and its protection is the security of your own device ([Privacy guarantees §8.1](privacy-guarantees.md#8-bounded-claims-what-this-document-does-not-promise)).

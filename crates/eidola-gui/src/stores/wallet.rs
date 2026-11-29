@@ -20,6 +20,8 @@ use crate::loadable::Loadable;
 
 pub struct WalletStore {
     app_core: Option<Arc<AppCore>>,
+    /// The Eidola backend whose credentials these are: the default one.
+    backend: String,
     lifecycle: Loadable<Vec<CredentialLifecycleInfo>>,
     credentials: Loadable<Vec<CredentialInfo>>,
     /// Supersede slot for the combined refresh.
@@ -33,6 +35,7 @@ impl WalletStore {
     pub fn new(app_core: Option<Arc<AppCore>>) -> Self {
         Self {
             app_core,
+            backend: eidola_app_core::EIDOLA_BACKEND_ID.to_string(),
             lifecycle: Loadable::NotLoaded,
             credentials: Loadable::NotLoaded,
             task: None,
@@ -44,6 +47,7 @@ impl WalletStore {
     pub fn stub(lifecycle: Vec<CredentialLifecycleInfo>, credentials: Vec<CredentialInfo>) -> Self {
         Self {
             app_core: None,
+            backend: eidola_app_core::EIDOLA_BACKEND_ID.to_string(),
             lifecycle: if lifecycle.is_empty() {
                 Loadable::NotLoaded
             } else {
@@ -92,12 +96,13 @@ impl WalletStore {
         let Some(core) = self.app_core.clone() else {
             return;
         };
+        let backend = self.backend.clone();
         self.lifecycle = std::mem::take(&mut self.lifecycle).to_loading();
         self.credentials = std::mem::take(&mut self.credentials).to_loading();
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = bridge(core, |c| async move {
-                let lifecycle = c.wallet_lifecycle().await?;
-                let active = c.wallet_credentials().await?;
+                let lifecycle = c.wallet_lifecycle(&backend).await?;
+                let active = c.wallet_credentials(&backend).await?;
                 Ok((lifecycle, active))
             })
             .await;
@@ -131,11 +136,12 @@ impl WalletStore {
         let Some(core) = self.app_core.clone() else {
             return;
         };
+        let backend = self.backend.clone();
         self.recover_task = Some(cx.spawn(async move |this, cx| {
             let result = bridge(core, |c| async move {
-                let recovered = c.recover_spending_credentials().await?;
-                let lifecycle = c.wallet_lifecycle().await?;
-                let active = c.wallet_credentials().await?;
+                let recovered = c.recover_spending_credentials(&backend).await?;
+                let lifecycle = c.wallet_lifecycle(&backend).await?;
+                let active = c.wallet_credentials(&backend).await?;
                 Ok((recovered, lifecycle, active))
             })
             .await;
