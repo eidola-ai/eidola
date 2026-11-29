@@ -203,3 +203,32 @@ backends-local-url-lead = 貼上 .gguf 直接連結或 Hugging Face 檔案頁面
 backends-local-url-name = 模型 URL
 backends-local-download = 下載
 backends-local-download-name = 從該 URL 下載
+
+## 加入的 Eidola 閘道
+
+backends-kind-gateway = Eidola 閘道
+backends-add-gateway-url-hint = 選填。留空即使用 Eidola 自己的位址。
+backends-add-gateway-note = 其他一切（用於核對的度量值、硬體憑證）都沿用此版本應用程式的設定，直到你在該閘道自己的設定中變更。
+backends-add-restore = 還原 { $backend }
+backends-gateway-subtitle = 一個 Eidola 閘道，除非在下方另行設定，否則依此版本的度量值核對。它的模型以 <model>@{ $backend } 的形式指定。
+backends-gateway-disabled = 此閘道已關閉：不會傳送任何內容給它，它的帳戶和錢包維持不變。
+backends-eidola-url-gateway = 此閘道的位址。Eidola 自己的位址是 { $pin }。
+backends-holding-account = 一個帳戶
+backends-holding-credits = { $credits } 額度
+backends-holding-spending = { $count } 個進行中的請求或待退款
+backends-holding-issuances = { $count } 筆仍在等待答覆的額度購買
+backends-holding-history = { $count } 個憑證的歷史紀錄
+backends-removal-checking = 正在檢查此閘道持有的內容…
+backends-removal-name = 移除 { $name }
+backends-removal-title = { $name } 持有移除後仍會保留的內容
+backends-removal-body = 移除後，這些內容都會保留在這台電腦上。如果你再次加入名為 { $backend } 的後端，它會原樣回來。
+backends-removal-export = 儲存帳戶的還原檔案
+backends-removal-export-name = 將此閘道的帳戶儲存到還原檔案
+backends-removal-saving = 正在儲存…
+backends-removal-saved = 已儲存到 { $path }。請妥善保管：其中包含帳戶的密鑰。
+backends-removal-confirm = 移除並保留它們
+backends-removal-confirm-name = 移除 { $name }，保留其帳戶和錢包
+backends-removal-keep = 保留此閘道
+backends-removal-cancel-name = 保留 { $name }
+backends-refused-held = { $backend } 現在持有 { $holdings }。打開它並再次選擇移除，檢視移除後會保留什麼。
+backends-refused-restorable = 一個已移除、名為 { $backend } 的後端仍持有 { $holdings }。還原它即可找回這些內容，或者用其他名稱加入這個後端。

@@ -211,3 +211,41 @@ backends-local-url-lead = Collez un lien direct vers un .gguf ou la page d'un fi
 backends-local-url-name = URL du modèle
 backends-local-download = Télécharger
 backends-local-download-name = Télécharger depuis l'URL
+
+## Passerelles Eidola ajoutées
+
+backends-kind-gateway = Passerelle Eidola
+backends-add-gateway-url-hint = Facultatif. Laissez vide pour utiliser l'adresse d'Eidola.
+backends-add-gateway-note = Tout le reste (les mesures auxquelles elle est confrontée, les certificats matériels) suit cette version de l'app jusqu'à ce que vous le changiez dans les réglages de la passerelle.
+backends-add-restore = Restaurer { $backend }
+backends-gateway-subtitle = Une passerelle Eidola, vérifiée avec les mesures de cette version sauf indication contraire ci-dessous. Ses modèles s'adressent sous la forme <model>@{ $backend }.
+backends-gateway-disabled = Cette passerelle est désactivée : rien ne lui est envoyé, et son compte et son portefeuille restent tels quels.
+backends-eidola-url-gateway = L'adresse de cette passerelle. Celle d'Eidola est { $pin }.
+backends-holding-account = Un compte
+backends-holding-credits = { $credits } crédits
+backends-holding-spending = { $count ->
+        [one] { $count } requête en cours ou remboursement à venir
+       *[other] { $count } requêtes en cours ou remboursements à venir
+    }
+backends-holding-issuances = { $count ->
+        [one] { $count } achat de crédits encore sans réponse
+       *[other] { $count } achats de crédits encore sans réponse
+    }
+backends-holding-history = { $count ->
+        [one] L'historique de { $count } jeton
+       *[other] L'historique de { $count } jetons
+    }
+backends-removal-checking = Vérification de ce que détient cette passerelle…
+backends-removal-name = Retirer { $name }
+backends-removal-title = { $name } détient des éléments qu'un retrait conserverait
+backends-removal-body = La retirer conserve tout cela sur cet ordinateur. Elle revient, telle quelle, si vous ajoutez à nouveau un backend nommé { $backend }.
+backends-removal-export = Enregistrer le fichier de récupération du compte
+backends-removal-export-name = Enregistrer le compte de cette passerelle dans un fichier de récupération
+backends-removal-saving = Enregistrement…
+backends-removal-saved = Enregistré dans { $path }. Conservez-le en lieu sûr : il contient le secret du compte.
+backends-removal-confirm = Retirer en les conservant
+backends-removal-confirm-name = Retirer { $name } en conservant son compte et son portefeuille
+backends-removal-keep = Garder la passerelle
+backends-removal-cancel-name = Garder { $name }
+backends-refused-held = { $backend } détient désormais { $holdings }. Ouvrez-la et choisissez à nouveau Retirer pour voir ce qu'un retrait conserverait.
+backends-refused-restorable = Un backend retiré nommé { $backend } détient encore { $holdings }. Restaurez-le pour les récupérer, ou ajoutez celui-ci sous un autre nom.

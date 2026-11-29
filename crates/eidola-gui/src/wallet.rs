@@ -8,6 +8,11 @@
 //! recoverable), **spent** (settled into a successor), **expired** (issuer
 //! key lapsed). No active/in-flight split into separate lists; one history,
 //! newest first, hairline rules between rows.
+//!
+//! **One gateway's wallet at a time**, chosen as the Account pane chooses
+//! (`crate::gateway_switch`): no switcher with one gateway enabled, a quiet
+//! one with more. The store keys its cells by gateway, so a listing read for
+//! the gateway just left lands in that gateway's cell, never on this page.
 
 use eidola_app_core::CredentialLifecycleInfo;
 use gpui::{
@@ -25,10 +30,15 @@ use gpui_component::{
 
 use crate::plans::format_credits;
 use crate::probe::Probe as _;
-use crate::stores::WalletStore;
+use crate::stores::{BackendsStore, WalletStore};
 
 pub struct WalletView {
     wallet: Entity<WalletStore>,
+    backends: Entity<BackendsStore>,
+    /// The gateway the reader chose (view-local); see `backend`.
+    selected: String,
+    /// The gateway the page last read for.
+    shown: String,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -39,18 +49,54 @@ impl WalletView {
         cx: &mut Context<Self>,
     ) -> Self {
         let wallet = stores.wallet.clone();
-        let _subscriptions = vec![cx.observe(&wallet, |_, _, cx| cx.notify())];
-        wallet.update(cx, |s, cx| s.refresh(cx));
+        let backends = stores.backends.clone();
+        let _subscriptions = vec![
+            cx.observe(&wallet, |_, _, cx| cx.notify()),
+            // A chosen gateway that is disabled or removed falls back to the
+            // first enabled one, which is then read.
+            cx.observe(&backends, |this, _, cx| {
+                this.sync_selection(cx);
+                cx.notify();
+            }),
+        ];
+        let seeded = eidola_app_core::EIDOLA_BACKEND_ID.to_string();
+        wallet.update(cx, |s, cx| s.refresh(&seeded, cx));
         Self {
             wallet,
+            backends,
+            selected: seeded.clone(),
+            shown: seeded,
             _subscriptions,
         }
     }
 
+    /// The gateway whose wallet the page shows.
+    pub fn backend(&self, cx: &gpui::App) -> String {
+        crate::gateway_switch::effective(self.backends.read(cx), &self.selected)
+    }
+
+    /// Choose the gateway whose wallet the page shows.
+    pub fn select_gateway(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.selected = id.to_string();
+        self.sync_selection(cx);
+        cx.notify();
+    }
+
+    /// Read the gateway the page has come to show, once.
+    fn sync_selection(&mut self, cx: &mut Context<Self>) {
+        let now = self.backend(cx);
+        if now == self.shown {
+            return;
+        }
+        self.shown = now.clone();
+        self.wallet.update(cx, |s, cx| s.refresh(&now, cx));
+    }
+
     fn recover_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak_window = window.window_handle();
+        let backend = self.backend(cx);
         self.wallet.update(cx, |s, cx| {
-            s.recover(cx, move |_, recovered, cx| {
+            s.recover(&backend, cx, move |_, recovered, cx| {
                 let message = if recovered.is_empty() {
                     "No credentials could be recovered.".to_string()
                 } else {
@@ -133,18 +179,30 @@ impl WalletView {
 impl Render for WalletView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let backend = self.backend(cx);
+        let switcher = crate::gateway_switch::switcher(
+            "settings/wallet/gateway",
+            self.backends.read(cx),
+            &backend,
+            crate::gateway_switch::Surface::Wallet,
+            cx.listener(|this, id: &String, _, cx| this.select_gateway(id, cx)),
+            cx,
+        );
         let store = self.wallet.read(cx);
-        let busy = store.is_loading();
+        let busy = store.is_loading(&backend);
         // A recovery over Tor or the SOCKS pool fails in their terms; the page
         // is English, so their words are pinned to English with it.
-        let error = store.lifecycle().error().map(|e| {
+        let error = store.lifecycle(&backend).error().map(|e| {
             crate::network_copy::error_or_display(e, crate::network_copy::Voice::english(), cx)
                 .to_string()
         });
-        let rows = store.lifecycle_rows().to_vec();
+        let rows = store.lifecycle_rows(&backend).to_vec();
         let any_spending = rows.iter().any(|r| r.state == "spending");
 
         let mut col = v_flex().px_6().py_5().gap_3().w_full();
+        if let Some(switcher) = switcher {
+            col = col.child(switcher);
+        }
 
         let mut header = h_flex().w_full().justify_between().items_center().child(
             div()
@@ -199,7 +257,8 @@ impl Render for WalletView {
                     "Refresh credentials",
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.wallet.update(cx, |s, cx| s.refresh(cx));
+                    let backend = this.backend(cx);
+                    this.wallet.update(cx, |s, cx| s.refresh(&backend, cx));
                 }))
                 .child(
                     Button::new("refresh-credentials")

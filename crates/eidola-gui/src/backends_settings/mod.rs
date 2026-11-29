@@ -44,6 +44,9 @@
 mod eidola;
 mod local;
 mod openai;
+mod removal;
+
+pub use removal::{ExportState, RemovalState};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -82,27 +85,30 @@ pub enum CaKind {
     Intermediate,
 }
 
-/// A kind of backend the add flow can make. Today only an OpenAI-compatible
-/// server; another kind is one more variant here, its label, and its fields
-/// in `add_page`.
+/// A kind of backend the add flow can make: an OpenAI-compatible server, or
+/// another Eidola gateway. A further kind is one more variant here, its
+/// label, its fields in `add_page` and what `submit_add` makes of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AddKind {
     OpenAi,
+    EidolaGateway,
 }
 
 impl AddKind {
     /// Every kind the add flow offers, in the order its choice lists them.
-    pub const ALL: [AddKind; 1] = [AddKind::OpenAi];
+    pub const ALL: [AddKind; 2] = [AddKind::OpenAi, AddKind::EidolaGateway];
 
     fn slug(self) -> &'static str {
         match self {
             AddKind::OpenAi => "openai",
+            AddKind::EidolaGateway => "eidola",
         }
     }
 
     fn label(self, cx: &App) -> SharedString {
         match self {
             AddKind::OpenAi => msg::backends_kind_openai(cx),
+            AddKind::EidolaGateway => msg::backends_kind_gateway(cx),
         }
     }
 }
@@ -142,6 +148,9 @@ pub struct BackendsSettingsView {
     /// to, read here so a default just chosen moves every follower at once.
     network: Entity<NetworkStore>,
     page: Page,
+    /// An added gateway's removal while it is asked what the gateway holds and
+    /// then waits for the reader's second, explicit action.
+    removal: Option<removal::Removal>,
     /// The paste-a-URL input (the Local detail's download row).
     url_state: Entity<InputState>,
     /// The Local detail's add-a-folder input.
@@ -265,6 +274,7 @@ impl BackendsSettingsView {
             config,
             network,
             page: Page::List,
+            removal: None,
             url_state,
             folder_state,
             base_url_state,
@@ -367,6 +377,14 @@ impl BackendsSettingsView {
         if self.backends.read(cx).get(&id).map(|b| b.kind) == Some(BackendKind::Local) {
             self.local_models.update(cx, |s, cx| s.scan(cx));
         }
+        // The trust editors and a removal belong to the detail they were
+        // opened in.
+        self.editing_base_url = false;
+        self.adding_measurement = false;
+        self.editing_ca = None;
+        if self.removal.as_ref().is_some_and(|r| !r.is_for(&id)) {
+            self.removal = None;
+        }
         self.page = Page::Backend(id);
         cx.notify();
     }
@@ -394,6 +412,7 @@ impl BackendsSettingsView {
             Page::List => None,
         };
         self.page = Page::List;
+        self.removal = None;
         if held {
             let target = from
                 .filter(|k| {
@@ -456,16 +475,6 @@ impl BackendsSettingsView {
     pub fn toggle_backend(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
         self.backends
             .update(cx, |s, cx| s.set_enabled(id, enabled, cx));
-    }
-
-    /// Remove an added backend. Its detail goes with it, so the keyboard goes
-    /// back to the list.
-    pub fn remove_backend(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let held = self.page_focus.contains_focused(window, cx);
-        self.backends.update(cx, |s, cx| s.remove(id, cx));
-        self.page = Page::List;
-        self.hand_back_focus(held, window, cx);
-        cx.notify();
     }
 
     /// Acknowledge one registry refusal. Its × is a tab stop inside the band
@@ -540,9 +549,12 @@ impl BackendsSettingsView {
         if matches!(&self.page, Page::Add(f) if f.kind == kind) {
             return;
         }
-        let id_state = cx.new(|cx| InputState::new(window, cx).placeholder("my-server"));
-        let url_state =
-            cx.new(|cx| InputState::new(window, cx).placeholder("http://192.168.1.20:8000"));
+        let (id_hint, url_hint) = match kind {
+            AddKind::OpenAi => ("my-server", "http://192.168.1.20:8000"),
+            AddKind::EidolaGateway => ("staging", "https://…"),
+        };
+        let id_state = cx.new(|cx| InputState::new(window, cx).placeholder(id_hint));
+        let url_state = cx.new(|cx| InputState::new(window, cx).placeholder(url_hint));
         let key_state = cx.new(|cx| InputState::new(window, cx).placeholder(""));
         // **A reveal focuses what it revealed**: the verb that opened the flow
         // unmounts as the list becomes the form.
@@ -599,6 +611,19 @@ impl BackendsSettingsView {
                     model_overrides: None,
                 }
             }
+            // Everything but the address follows this build until the
+            // gateway's own detail overrides it.
+            AddKind::EidolaGateway => {
+                let url = form.url_state.read(cx).value().trim().to_string();
+                NewBackend {
+                    id: id.clone(),
+                    kind: BackendKind::Eidola,
+                    display_name: String::new(),
+                    base_url: (!url.is_empty()).then_some(url),
+                    api_key: None,
+                    model_overrides: None,
+                }
+            }
         };
         form.submitted = Some(id);
         self.backends.update(cx, |s, cx| s.add(new, cx));
@@ -610,6 +635,21 @@ impl BackendsSettingsView {
     #[doc(hidden)]
     pub fn add_submit_focus_for_test(&self) -> Option<FocusHandle> {
         self.row_focus.borrow().get(ADD_SUBMIT_KEY).cloned()
+    }
+
+    /// Restore the removed backend an add was refused for
+    /// (`AppError::BackendRestorable`), in place: the form waits for it as it
+    /// waits for an add, and closes once it has landed.
+    pub fn restore_from_add(&mut self, id: String, cx: &mut Context<Self>) {
+        let Page::Add(form) = &mut self.page else {
+            return;
+        };
+        if form.submitted.is_some() {
+            return;
+        }
+        form.submitted = Some(id.clone());
+        self.backends.update(cx, |s, cx| s.restore(id, cx));
+        cx.notify();
     }
 
     /// The open add form's kind, if any (test accessor).
@@ -841,12 +881,16 @@ impl BackendsSettingsView {
                         .count();
                     msg::backends_state_local(cx, added as i64, loaded as i64)
                 }
-                BackendKind::OpenAi => backend
+                // An added gateway, like a server, is told apart by where it
+                // is; the seeded one's address is the build's own.
+                BackendKind::Eidola if backend.id == eidola_app_core::EIDOLA_BACKEND_ID => {
+                    msg::backends_state_on(cx)
+                }
+                BackendKind::OpenAi | BackendKind::Eidola => backend
                     .base_url
                     .clone()
                     .map(SharedString::from)
                     .unwrap_or_else(|| msg::backends_state_on(cx)),
-                _ => msg::backends_state_on(cx),
             }
         };
         let attention = if !backend.enabled {
@@ -856,13 +900,8 @@ impl BackendsSettingsView {
                 BackendKind::Eidola => self
                     .config
                     .read(cx)
-                    .eidola_trust()
-                    .filter(|t| {
-                        t.base_url_is_override
-                            || t.trusted_measurements_are_override
-                            || t.has_hardware_root_ca
-                            || t.has_hardware_intermediate_ca
-                    })
+                    .eidola_trust(&backend.id)
+                    .filter(|t| !eidola::overridden(t, &backend.id, cx).is_empty())
                     .map(|_| (msg::backends_attention_overrides(cx), true)),
                 BackendKind::Local => {
                     let n = self
@@ -1075,14 +1114,46 @@ impl BackendsSettingsView {
     fn add_band(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
         let error = self.backends.read(cx).op_error(&BackendOp::Add)?;
         let message = refusal_text(error, cx);
-        Some(self.refusal_band(
+        let band = self.refusal_band(
             "settings/backends/add/error",
             &backend_band_key(&BackendOp::Add),
             msg::backends_add_heading(cx),
             message,
             |this, window, cx| this.dismiss_backend_error(&BackendOp::Add, window, cx),
             cx,
-        ))
+        );
+        // A removed backend that still holds an account or a wallet is not
+        // handed to a new configuration; the way on is to bring it back, so
+        // the band offers that in place (where a form is open to wait on it).
+        let restorable = match error {
+            AppError::BackendRestorable { backend, .. } if matches!(self.page, Page::Add(_)) => {
+                Some(backend.clone())
+            }
+            _ => None,
+        };
+        let Some(id) = restorable else {
+            return Some(band);
+        };
+        Some(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(band)
+                .child(
+                    h_flex().child(
+                        quiet_verb("add-restore", msg::backends_add_restore(cx, id.clone()), cx)
+                            .probe(
+                                "settings/backends/add/restore",
+                                gpui::Role::Button,
+                                msg::backends_add_restore(cx, id.clone()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.restore_from_add(id.clone(), cx)
+                            })),
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The shared shape of a refusal standing under its control: the message
@@ -1195,6 +1266,23 @@ impl BackendsSettingsView {
                         &form.key_state,
                         cx,
                     ));
+            }
+            AddKind::EidolaGateway => {
+                col = col
+                    .child(labeled_input(
+                        msg::backends_add_url(cx),
+                        "settings/backends/add/url",
+                        msg::backends_add_gateway_url_hint(cx),
+                        &form.url_state,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .pl(px(132.))
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(msg::backends_add_gateway_note(cx)),
+                    );
             }
         }
         let pending = form.submitted.is_some();
@@ -1496,7 +1584,10 @@ fn transport_band(id: &str) -> String {
 /// A backend's kind, as its row names it.
 fn kind_label(backend: &BackendInfo, cx: &App) -> SharedString {
     match backend.kind {
-        BackendKind::Eidola => msg::backends_kind_eidola(cx),
+        BackendKind::Eidola if backend.id == eidola_app_core::EIDOLA_BACKEND_ID => {
+            msg::backends_kind_eidola(cx)
+        }
+        BackendKind::Eidola => msg::backends_kind_gateway(cx),
         BackendKind::Local => msg::backends_kind_local(cx),
         BackendKind::OpenAi => msg::backends_kind_openai(cx),
     }
@@ -1523,8 +1614,27 @@ pub(crate) fn refusal_text(error: &AppError, cx: &App) -> SharedString {
         AppError::LocalModelNotDownloaded { model } => {
             msg::backends_local_refused_not_added(cx, model.clone())
         }
+        AppError::BackendHeld { backend, holdings } => msg::backends_refused_held(
+            cx,
+            backend.clone(),
+            join_phrases(&removal::holdings_phrases(holdings, cx)),
+        ),
+        AppError::BackendRestorable { backend, holdings } => msg::backends_refused_restorable(
+            cx,
+            backend.clone(),
+            join_phrases(&removal::holdings_phrases(holdings, cx)),
+        ),
         other => network_copy::error_or_display(other, Voice::Active, cx),
     }
+}
+
+/// Phrases joined into one clause, for a sentence that carries a list.
+fn join_phrases(phrases: &[SharedString]) -> String {
+    phrases
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A hash as a reader can compare it at a glance: the algorithm and its first

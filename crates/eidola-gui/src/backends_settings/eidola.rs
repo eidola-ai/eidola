@@ -49,6 +49,18 @@ fn ca_row_key(kind: CaKind) -> &'static str {
 }
 
 impl BackendsSettingsView {
+    /// The gateway the trust surface's editors write: the one whose detail is
+    /// open, else the seeded one.
+    pub(super) fn trust_backend(&self, cx: &gpui::App) -> String {
+        self.open_backend_id()
+            .filter(|id| {
+                self.backends.read(cx).get(id).map(|b| b.kind)
+                    == Some(eidola_app_core::BackendKind::Eidola)
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| eidola_app_core::EIDOLA_BACKEND_ID.to_string())
+    }
+
     /// Whether the trusted-measurements row is showing its add input (test
     /// accessor).
     pub fn adding_measurement(&self) -> bool {
@@ -137,7 +149,7 @@ impl BackendsSettingsView {
         let current = self
             .config
             .read(cx)
-            .eidola_trust()
+            .eidola_trust(&self.trust_backend(cx))
             .map(|t| t.base_url.clone())
             .unwrap_or_default();
         self.base_url_state.update(cx, |s, cx| {
@@ -162,6 +174,7 @@ impl BackendsSettingsView {
     /// Save the edited value as an override. Saving the pin itself is
     /// treated as a revert — the row stays honest about its source.
     pub fn save_base_url(&mut self, cx: &mut Context<Self>) {
+        let backend = self.trust_backend(cx);
         let value = self.base_url_state.read(cx).value().trim().to_string();
         if value.is_empty() {
             return;
@@ -169,13 +182,13 @@ impl BackendsSettingsView {
         let pin = self
             .config
             .read(cx)
-            .eidola_trust()
+            .eidola_trust(&self.trust_backend(cx))
             .map(|t| t.base_url_pin.clone());
         self.config.update(cx, |c, cx| {
             if pin.as_deref() == Some(value.as_str()) {
-                c.clear_base_url_override(cx);
+                c.clear_base_url_override(&backend, cx);
             } else {
-                c.set_base_url(value, cx);
+                c.set_base_url(&backend, value, cx);
             }
         });
         self.editing_base_url = false;
@@ -184,8 +197,9 @@ impl BackendsSettingsView {
 
     /// One-click revert from a base-URL override back to the built-in pin.
     pub fn revert_base_url(&mut self, cx: &mut Context<Self>) {
+        let backend = self.trust_backend(cx);
         self.config
-            .update(cx, |c, cx| c.clear_base_url_override(cx));
+            .update(cx, |c, cx| c.clear_base_url_override(&backend, cx));
         self.editing_base_url = false;
         cx.notify();
     }
@@ -193,8 +207,9 @@ impl BackendsSettingsView {
     /// One-click revert of a trusted-measurements override back to the
     /// built-in pin.
     pub fn revert_measurements(&mut self, cx: &mut Context<Self>) {
+        let backend = self.trust_backend(cx);
         self.config
-            .update(cx, |c, cx| c.revert_trusted_measurements(cx));
+            .update(cx, |c, cx| c.revert_trusted_measurements(&backend, cx));
         cx.notify();
     }
 
@@ -203,6 +218,7 @@ impl BackendsSettingsView {
     /// failure surfaces in the config store's op-error banner and the input
     /// is kept so the user can fix it; a successful add clears the field.
     pub fn submit_add_measurement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let backend = self.trust_backend(cx);
         let spec = self
             .add_measurement_state
             .read(cx)
@@ -213,7 +229,7 @@ impl BackendsSettingsView {
             return;
         }
         self.config
-            .update(cx, |c, cx| c.trust_measurement(spec, cx));
+            .update(cx, |c, cx| c.trust_measurement(&backend, spec, cx));
         if self.config.read(cx).error().is_none() {
             self.add_measurement_state
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -249,8 +265,9 @@ impl BackendsSettingsView {
     /// Untrust a single measurement (by its SNP key). Removing the last one
     /// reverts to the pin.
     pub fn untrust_measurement(&mut self, key: String, cx: &mut Context<Self>) {
+        let backend = self.trust_backend(cx);
         self.config
-            .update(cx, |c, cx| c.untrust_measurement(key, cx));
+            .update(cx, |c, cx| c.untrust_measurement(&backend, key, cx));
         cx.notify();
     }
 
@@ -258,14 +275,16 @@ impl BackendsSettingsView {
     /// the pin line's "Trust" verb — re-adding the build pin to a trusted set
     /// that overrode it.
     pub fn trust_measurement_spec(&mut self, spec: String, cx: &mut Context<Self>) {
+        let backend = self.trust_backend(cx);
         self.config
-            .update(cx, |c, cx| c.trust_measurement(spec, cx));
+            .update(cx, |c, cx| c.trust_measurement(&backend, spec, cx));
         cx.notify();
     }
 
     /// Set a hardware CA override from the pasted PEM. Validation lives in
     /// app-core; a failure lands in the op-error banner and the input is kept.
     pub fn submit_ca(&mut self, kind: CaKind, window: &mut Window, cx: &mut Context<Self>) {
+        let backend = self.trust_backend(cx);
         let state = match kind {
             CaKind::Root => &self.root_ca_state,
             CaKind::Intermediate => &self.intermediate_ca_state,
@@ -276,8 +295,8 @@ impl BackendsSettingsView {
             return;
         }
         self.config.update(cx, |c, cx| match kind {
-            CaKind::Root => c.set_hardware_root_ca(pem, cx),
-            CaKind::Intermediate => c.set_hardware_intermediate_ca(pem, cx),
+            CaKind::Root => c.set_hardware_root_ca(&backend, pem, cx),
+            CaKind::Intermediate => c.set_hardware_intermediate_ca(&backend, pem, cx),
         });
         if self.config.read(cx).error().is_none() {
             state.update(cx, |s, cx| s.set_value("", window, cx));
@@ -289,9 +308,10 @@ impl BackendsSettingsView {
     /// Clear a hardware CA override (row column back to NULL — reverts toward
     /// the built-in AMD/Intel vendor chain).
     pub fn clear_ca(&mut self, kind: CaKind, cx: &mut Context<Self>) {
+        let backend = self.trust_backend(cx);
         self.config.update(cx, |c, cx| match kind {
-            CaKind::Root => c.clear_hardware_root_ca(cx),
-            CaKind::Intermediate => c.clear_hardware_intermediate_ca(cx),
+            CaKind::Root => c.clear_hardware_root_ca(&backend, cx),
+            CaKind::Intermediate => c.clear_hardware_intermediate_ca(&backend, cx),
         });
         cx.notify();
     }
@@ -304,7 +324,19 @@ impl BackendsSettingsView {
     ) -> Vec<gpui::AnyElement> {
         let theme = cx.theme();
         let mut out: Vec<gpui::AnyElement> = Vec::new();
-        out.push(self.backend_header(backend, msg::backends_eidola_subtitle(cx), false, cx));
+        let seeded = backend.id == eidola_app_core::EIDOLA_BACKEND_ID;
+        // The seeded gateway is built in: it can be disabled, never removed.
+        // An added one is removed through the door that first shows what it
+        // holds (`removal.rs`).
+        let subtitle = if seeded {
+            msg::backends_eidola_subtitle(cx)
+        } else {
+            msg::backends_gateway_subtitle(cx, backend.id.clone())
+        };
+        out.push(self.backend_header(backend, subtitle, !seeded, cx));
+        if let Some(removal) = self.removal_panel(backend, cx) {
+            out.push(removal);
+        }
         if backend.enabled {
             out.push(self.transport_row(backend, cx));
             out.extend(self.eidola_trust_surface(cx));
@@ -313,7 +345,11 @@ impl BackendsSettingsView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(msg::backends_eidola_disabled(cx))
+                    .child(if seeded {
+                        msg::backends_eidola_disabled(cx)
+                    } else {
+                        msg::backends_gateway_disabled(cx)
+                    })
                     .into_any_element(),
             );
         }
@@ -329,7 +365,9 @@ impl BackendsSettingsView {
     fn eidola_trust_surface(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let theme = cx.theme();
         let mut out: Vec<gpui::AnyElement> = Vec::new();
-        let trust = self.config.read(cx).eidola_trust().cloned();
+        let backend = self.trust_backend(cx);
+        let seeded = backend == eidola_app_core::EIDOLA_BACKEND_ID;
+        let trust = self.config.read(cx).eidola_trust(&backend).cloned();
         let Some(trust) = trust else {
             out.push(
                 div()
@@ -342,19 +380,7 @@ impl BackendsSettingsView {
         };
 
         // --- Warning band: always visible when any override is active ---
-        let mut overridden: Vec<SharedString> = Vec::new();
-        if trust.base_url_is_override {
-            overridden.push(msg::backends_eidola_overridden_url(cx));
-        }
-        if trust.trusted_measurements_are_override {
-            overridden.push(msg::backends_eidola_overridden_measurements(cx));
-        }
-        if trust.has_hardware_root_ca {
-            overridden.push(msg::backends_eidola_overridden_root_ca(cx));
-        }
-        if trust.has_hardware_intermediate_ca {
-            overridden.push(msg::backends_eidola_overridden_intermediate_ca(cx));
-        }
+        let overridden = overridden(&trust, &backend, cx);
         if !overridden.is_empty() {
             out.push(trust_warning_band(&overridden, cx).into_any_element());
         }
@@ -447,10 +473,15 @@ impl BackendsSettingsView {
                     .font_family("Menlo")
                     .child(SharedString::from(trust.base_url.clone())),
             );
-            let status = if trust.base_url_is_override {
+            // An added gateway's own address is what it was added for, so it
+            // is said plainly rather than in the danger color the seeded
+            // gateway's departure from its built-in address takes.
+            let status = if !trust.base_url_is_override {
+                msg::backends_eidola_url_pin(cx)
+            } else if seeded {
                 msg::backends_eidola_url_override(cx, trust.base_url_pin.clone())
             } else {
-                msg::backends_eidola_url_pin(cx)
+                msg::backends_eidola_url_gateway(cx, trust.base_url_pin.clone())
             };
             // The row's state is a node of its own: it is what tells the
             // reader this value is not the build's, and no verb's name says
@@ -470,7 +501,7 @@ impl BackendsSettingsView {
                     )
                     .w_full()
                     .text_xs()
-                    .text_color(if trust.base_url_is_override {
+                    .text_color(if trust.base_url_is_override && seeded {
                         theme.danger
                     } else {
                         theme.muted_foreground
@@ -478,7 +509,10 @@ impl BackendsSettingsView {
                     .child(status),
             );
             let mut links = h_flex().gap_3().text_xs();
-            if trust.base_url_is_override {
+            // Reverting is the seeded gateway's way home; an added gateway's
+            // address is what it was added for, and pointing it at Eidola's
+            // own would only make it a second name for the seeded one.
+            if trust.base_url_is_override && seeded {
                 links = links.child(
                     quiet_verb(
                         "eidola-revert-base-url",
@@ -533,7 +567,8 @@ impl BackendsSettingsView {
         ));
 
         // --- Connection details: read-only facts about the service ------
-        if let Some(state) = self.config.read(cx).state() {
+        let domain_separator = self.config.read(cx).account(&backend).domain_separator;
+        if !domain_separator.is_empty() {
             out.push(
                 div()
                     .w_full()
@@ -560,7 +595,7 @@ impl BackendsSettingsView {
                             .text_xs()
                             .font_family("Menlo")
                             .text_color(theme.muted_foreground)
-                            .child(SharedString::from(state.domain_separator.clone())),
+                            .child(SharedString::from(domain_separator)),
                     )
                     .into_any_element(),
             );
@@ -1101,6 +1136,28 @@ impl BackendsSettingsView {
 
         trust_row(label, cx, value).into_any_element()
     }
+}
+
+/// What of `backend`'s trust bundle is overridden, in the warning band's
+/// words. An added gateway's own address is what it was added *for*, not a
+/// departure from this build's trust — its attestation is still checked
+/// against the build's measurements and certificates — so its URL counts only
+/// on the seeded gateway, whose built-in address is part of what ships.
+pub(super) fn overridden(trust: &EidolaTrust, backend: &str, cx: &gpui::App) -> Vec<SharedString> {
+    let mut out = Vec::new();
+    if trust.base_url_is_override && backend == eidola_app_core::EIDOLA_BACKEND_ID {
+        out.push(msg::backends_eidola_overridden_url(cx));
+    }
+    if trust.trusted_measurements_are_override {
+        out.push(msg::backends_eidola_overridden_measurements(cx));
+    }
+    if trust.has_hardware_root_ca {
+        out.push(msg::backends_eidola_overridden_root_ca(cx));
+    }
+    if trust.has_hardware_intermediate_ca {
+        out.push(msg::backends_eidola_overridden_intermediate_ca(cx));
+    }
+    out
 }
 
 /// Middle-truncated hex for compact display (`ab12cd…90abcd`). Full values

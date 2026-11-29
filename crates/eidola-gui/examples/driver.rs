@@ -1341,6 +1341,103 @@ mod driver {
                 },
             },
             Scene {
+                name: "settings_backends_gateways",
+                description: "Settings ▸ Backends: the list with a second Eidola gateway beside the seeded one",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    root(backends_scene(stores, None, window, cx), window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_add_gateway",
+                description: "Settings ▸ Backends: the add flow with Eidola gateway chosen",
+                default_size: size(px(620.), px(560.)),
+                build: |window, cx| {
+                    use eidola_gui::backends_settings::AddKind;
+                    let stores = gateway_stores(cx);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| p.begin_add(AddKind::EidolaGateway, window, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_gateway",
+                description: "Settings ▸ Backends ▸ an added Eidola gateway: its own address, this build's trust",
+                default_size: size(px(620.), px(760.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    root(
+                        backends_scene(stores, Some("staging"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_gateway_removal",
+                description: "Settings ▸ Backends ▸ an added gateway that holds an account and credits: Remove shows what stays and asks again",
+                default_size: size(px(620.), px(760.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    let view = backends_scene(stores, Some("staging"), window, cx);
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| {
+                        p.remove_backend("staging".into(), window, cx);
+                        p.land_holdings(
+                            "staging",
+                            Ok(eidola_app_core::BackendHoldings {
+                                account: true,
+                                active_credits: 1_250_000,
+                                spending: 1,
+                                pending_issuances: 0,
+                                wallet_rows: 14,
+                            }),
+                            window,
+                            cx,
+                        );
+                    });
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_account_gateways",
+                description: "Settings ▸ Account with two Eidola gateways: the switcher at the top, the seeded gateway's account",
+                default_size: size(px(620.), px(620.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_account_gateway_other",
+                description: "Settings ▸ Account switched to an added gateway with no account",
+                default_size: size(px(620.), px(620.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
+                    let account = view.read(cx).account_pane();
+                    account.update(cx, |a, cx| a.select_gateway("staging", cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_wallet_gateways",
+                description: "Settings ▸ Wallet with two Eidola gateways: the switcher at the top",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Wallet, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
                 name: "settings_account_unsubscribed",
                 description: "Settings ▸ Account: an account that has never transacted — the answer and a re-check, no billing door, the full plans list",
                 default_size: size(px(620.), px(620.)),
@@ -1382,7 +1479,11 @@ mod driver {
                 build: |window, cx| {
                     let stores = account_stores(cx, None);
                     stores.account.update(cx, |s, cx| {
-                        s.set_subscription_for_test(Loadable::Loading, cx)
+                        s.set_subscription_for_test(
+                            eidola_app_core::EIDOLA_BACKEND_ID,
+                            Loadable::Loading,
+                            cx,
+                        )
                     });
                     let view = cx.new(|cx| SettingsView::new(stores, window, cx));
                     view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
@@ -1397,6 +1498,7 @@ mod driver {
                     let stores = account_stores(cx, None);
                     stores.account.update(cx, |s, cx| {
                         s.set_subscription_for_test(
+                            eidola_app_core::EIDOLA_BACKEND_ID,
                             Loadable::Failed {
                                 error: AppError::Network {
                                     message: "connection reset by peer".into(),
@@ -1419,6 +1521,7 @@ mod driver {
                     let stores = account_stores(cx, None);
                     stores.account.update(cx, |s, cx| {
                         s.set_subscription_for_test(
+                            eidola_app_core::EIDOLA_BACKEND_ID,
                             Loadable::Failed {
                                 error: AppError::Network {
                                     message: "connection reset by peer".into(),
@@ -2861,6 +2964,46 @@ mod driver {
             s.local_models = Some(local_models_state());
             s.subscription = subscription;
         })
+    }
+
+    /// The account scene's fixture with a second Eidola gateway, `staging`,
+    /// at its own address on this build's trust, with no account of its own.
+    fn gateway_stores(cx: &mut App) -> Stores {
+        let stores = account_stores(cx, Some(subscription(SubscriptionState::Active)));
+        let mut list = backends();
+        list.insert(
+            2,
+            eidola_app_core::BackendInfo {
+                id: "staging".into(),
+                kind: eidola_app_core::BackendKind::Eidola,
+                display_name: "staging".into(),
+                enabled: true,
+                base_url: Some("https://staging.eidola.example/v1".into()),
+                has_api_key: false,
+                model_overrides: None,
+                transport: eidola_app_core::TransportSetting::Default,
+                resolved_transport: eidola_app_core::BackendTransport::Direct,
+                created_at: 1,
+            },
+        );
+        stores.backends.update(cx, |b, _| {
+            b.set_state_for_test(eidola_gui::loadable::Loadable::loaded(list))
+        });
+        stores.config.update(cx, |c, _| {
+            let mut trust = eidola_trust();
+            trust.base_url = "https://staging.eidola.example/v1".into();
+            trust.base_url_is_override = true;
+            c.set_gateway_trust_for_test("staging", Some(trust));
+            c.set_gateway_account_for_test(
+                "staging",
+                eidola_gui::stores::GatewayAccount {
+                    account_id: None,
+                    account_secret: None,
+                    domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+                },
+            );
+        });
+        stores
     }
 
     fn subscription(state: SubscriptionState) -> SubscriptionInfo {

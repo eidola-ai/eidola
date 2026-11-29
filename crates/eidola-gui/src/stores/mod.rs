@@ -45,7 +45,7 @@ use gpui::{App, AppContext, AsyncApp, Entity};
 pub use account::AccountStore;
 pub use agents::AgentsStore;
 pub use backends::{BackendOp, BackendsStore};
-pub use config::ConfigStore;
+pub use config::{ConfigStore, GatewayAccount};
 pub use local_models::{LocalModelsStore, LocalOp};
 pub use models::{BackendCatalog, ModelsStore};
 pub use network::NetworkStore;
@@ -591,11 +591,15 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
             // A base-URL flip invalidates the model list (different upstream).
             stores.models.update(cx, |s, cx| s.refresh(cx));
         }
+        // Neither names a gateway, so every gateway a surface has read for
+        // re-reads.
         Change::Account => {
-            stores.account.update(cx, |s, cx| s.refresh_balances(cx));
+            stores
+                .account
+                .update(cx, |s, cx| s.refresh_all_balances(cx));
         }
         Change::Wallet => {
-            stores.wallet.update(cx, |s, cx| s.refresh(cx));
+            stores.wallet.update(cx, |s, cx| s.refresh_all(cx));
         }
         // The listing, and — because a rename emits this and nothing else —
         // every live space's cached reverse index, whose rows carry the
@@ -716,10 +720,10 @@ fn refresh_everything(stores: &Stores, cx: &mut App) {
     stores.models.update(cx, |s, cx| s.refresh(cx));
     stores.local_models.update(cx, |s, cx| s.refresh(cx));
     stores.account.update(cx, |s, cx| {
-        s.refresh_balances(cx);
-        s.refresh_prices(cx);
+        s.refresh_all_balances(cx);
+        s.refresh_all_prices(cx);
     });
-    stores.wallet.update(cx, |s, cx| s.refresh(cx));
+    stores.wallet.update(cx, |s, cx| s.refresh_all(cx));
     // The index *and* the live conversations. A store refresh re-reads only
     // the Library listing, so before this a lag that swallowed a rename left
     // every already-open transcript naming its authors as it did when it

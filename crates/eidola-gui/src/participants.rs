@@ -31,7 +31,7 @@
 //!   surfaces, so translating the fragment alone would put a localized word
 //!   inside an English sentence — and those sentences are concatenations their
 //!   own extraction has to fix rather than translate.
-//! - **The backend display names** `"Eidola"` / `"Local"` / `"Via Eidola"`.
+//! - **The backend display names** `"Eidola"` / `"Local"` / `"Via <gateway>"`.
 //!   The first two stand in for a registry row's `display_name` column, which
 //!   is data rather than copy; the third names the same backend in a group
 //!   header. Whether a backend's *name* localizes is one question, answered in
@@ -155,8 +155,9 @@ pub(crate) fn model_groups(
         }
     }
     for catalog in stores.models.read(cx).catalogs() {
+        // An Eidola gateway's models come *via* it; a server's are its own.
         let header = if catalog.backend.kind == eidola_app_core::BackendKind::Eidola {
-            "Via Eidola".to_string()
+            format!("Via {}", catalog.backend.display_name)
         } else {
             catalog.backend.display_name.clone()
         };
@@ -172,19 +173,23 @@ pub(crate) fn model_groups(
                 // shown with the hash it holds to.
                 // Only a model listed under a tag gets one: a model listed by
                 // its hash alone (`sha256:<hex>`) is already pinned.
+                // An added gateway lists its models under their qualified
+                // names, so the tag is the reference's model part and the pin
+                // is qualified with that gateway.
+                let tag = eidola_app_core::parse_model_ref(&m.id).model;
                 if eidola
-                    && eidola_app_core::model_reference::is_tag(&m.id)
+                    && eidola_app_core::model_reference::is_tag(&tag)
                     && let Some(sha256) = &m.sha256
                 {
                     let pin = eidola_app_core::qualified_model_id(
-                        &eidola_app_core::model_reference::pinned(Some(&m.id), sha256),
-                        eidola_app_core::EIDOLA_BACKEND_ID,
+                        &eidola_app_core::model_reference::pinned(Some(&tag), sha256),
+                        &catalog.backend.id,
                     );
                     options.push((
                         pin,
                         crate::i18n::msg::participants_model_pinned(
                             cx,
-                            m.id.clone(),
+                            tag.clone(),
                             short_hash(sha256),
                         )
                         .to_string(),

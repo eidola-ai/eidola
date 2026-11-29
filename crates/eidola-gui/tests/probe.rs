@@ -1757,6 +1757,7 @@ fn onboarding_consent_slide_links_the_documents_it_will_submit(cx: &mut TestAppC
     let stores = ready_stores(cx);
     stores.account.update(cx, |s, cx| {
         s.set_terms_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             eidola_gui::loadable::Loadable::loaded(vec![eidola_app_core::TermsDocument {
                 document: "privacy_policy".into(),
                 version: 7,
@@ -1811,6 +1812,7 @@ fn the_consent_surface_speaks_the_readers_language(cx: &mut TestAppContext) {
     let stores = ready_stores(cx);
     stores.account.update(cx, |s, cx| {
         s.set_terms_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             eidola_gui::loadable::Loadable::loaded(vec![eidola_app_core::TermsDocument {
                 document: "privacy_policy".into(),
                 version: 7,
@@ -2584,6 +2586,7 @@ fn a_lapsed_account_is_offered_its_billing_and_every_plan(cx: &mut TestAppContex
     let stores = account_backends_stores(cx);
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             eidola_gui::loadable::Loadable::loaded(eidola_app_core::SubscriptionInfo {
                 state: eidola_app_core::SubscriptionState::Inactive,
                 status: None,
@@ -2631,6 +2634,7 @@ fn an_account_that_never_transacted_is_shown_no_billing_door(cx: &mut TestAppCon
     let stores = account_backends_stores(cx);
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             eidola_gui::loadable::Loadable::loaded(eidola_app_core::SubscriptionInfo {
                 state: eidola_app_core::SubscriptionState::NoCustomer,
                 status: None,
@@ -2691,6 +2695,7 @@ fn a_known_subscription_can_always_be_re_checked(cx: &mut TestAppContext) {
     let stores = account_backends_stores(cx);
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             eidola_gui::loadable::Loadable::loaded(eidola_app_core::SubscriptionInfo {
                 state: eidola_app_core::SubscriptionState::Active,
                 status: Some("active".into()),
@@ -2722,6 +2727,7 @@ fn a_subscribed_account_is_offered_management_and_only_one_time_plans(cx: &mut T
     let stores = account_backends_stores(cx);
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             eidola_gui::loadable::Loadable::loaded(eidola_app_core::SubscriptionInfo {
                 state: eidola_app_core::SubscriptionState::Active,
                 status: Some("active".into()),
@@ -2764,6 +2770,7 @@ fn a_failed_subscription_read_offers_a_retry_and_withholds_no_plans(cx: &mut Tes
     let stores = account_backends_stores(cx);
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             eidola_gui::loadable::Loadable::Failed {
                 error: AppError::Network {
                     message: "connection reset".into(),
@@ -2803,6 +2810,7 @@ fn a_failed_re_read_keeps_the_subscription_it_already_knew(cx: &mut TestAppConte
     let stores = account_backends_stores(cx);
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             eidola_gui::loadable::Loadable::Failed {
                 error: AppError::Network {
                     message: "connection reset".into(),
@@ -3519,6 +3527,457 @@ fn backends_pane_probes_cover_added_found_and_url(cx: &mut TestAppContext) {
     }
 
     probe::set_probes_enabled(false);
+}
+
+/// `backends_fixture` plus a second Eidola gateway, `staging`, at its own
+/// address.
+fn gateways_fixture() -> Vec<eidola_app_core::BackendInfo> {
+    let mut list = backends_fixture();
+    list.insert(
+        2,
+        eidola_app_core::BackendInfo {
+            id: "staging".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            display_name: "staging".into(),
+            enabled: true,
+            base_url: Some("https://staging.eidola.example/v1".into()),
+            has_api_key: false,
+            model_overrides: None,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
+            created_at: 1,
+        },
+    );
+    list
+}
+
+/// **Each Eidola gateway is its own row and its own detail**: an added one
+/// names its kind and address on its row and carries Remove in its detail,
+/// with the trust surface of its own; the seeded gateway carries none, since
+/// it can only be disabled.
+#[gpui::test]
+fn each_gateway_is_its_own_row_and_only_an_added_one_can_be_removed(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::BackendsSettingsView;
+
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.eidola_trust = Some(probe_eidola_trust());
+        s.backends = gateways_fixture();
+    });
+    cx.update(|cx| {
+        stores.config.update(cx, |c, _| {
+            let mut trust = probe_eidola_trust();
+            trust.base_url = "https://staging.eidola.example/v1".into();
+            trust.base_url_is_override = true;
+            c.set_gateway_trust_for_test("staging", Some(trust))
+        })
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores, window, cx))
+    });
+
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/backends/row/staging",
+        gpui::Role::Button,
+        "staging",
+        "Eidola gateway · https://staging.eidola.example/v1",
+    );
+
+    view.update(cx, |v, cx| v.open_backend("eidola", cx));
+    let names = fresh_names(cx, window);
+    assert!(names.contains(&"settings/backends/eidola/toggle".to_string()));
+    assert!(
+        !names.contains(&"settings/backends/eidola/remove".to_string()),
+        "the seeded gateway is disabled, never removed: {names:?}"
+    );
+
+    view.update(cx, |v, cx| v.open_backend("staging", cx));
+    let names = fresh_names(cx, window);
+    for expected in [
+        "settings/backends/staging/toggle",
+        "settings/backends/staging/remove",
+        // Its own trust surface, written to its own row.
+        "settings/backends/eidola/url/change",
+        "settings/backends/eidola/measurements/pin/copy",
+    ] {
+        assert!(
+            names.contains(&expected.to_string()),
+            "{expected}: {names:?}"
+        );
+    }
+    // Its own address is what it was added for: no danger band, and no way
+    // "back" to Eidola's address.
+    for absent in [
+        "settings/backends/eidola/trust-warning",
+        "settings/backends/eidola/url/revert-to-pin",
+    ] {
+        assert!(!names.contains(&absent.to_string()), "{absent}: {names:?}");
+    }
+}
+
+/// **Removing a gateway that holds something does not remove it.** Remove
+/// asks what it holds; the answer is shown in the reader's words with the
+/// recovery file on offer, and only the second, distinct action removes —
+/// keeping them. A gateway holding nothing goes as any backend does, and a
+/// holdings read for a gateway whose removal is no longer the one under way
+/// lands nowhere.
+#[gpui::test]
+fn removing_a_gateway_that_holds_something_shows_what_stays_and_asks_again(
+    cx: &mut TestAppContext,
+) {
+    use eidola_app_core::BackendHoldings;
+    use eidola_gui::backends_settings::{BackendsSettingsView, RemovalState};
+
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.eidola_trust = Some(probe_eidola_trust());
+        s.backends = gateways_fixture();
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| v.open_backend("staging", cx));
+
+    let held = BackendHoldings {
+        account: true,
+        active_credits: 1_250_000,
+        spending: 2,
+        pending_issuances: 0,
+        wallet_rows: 9,
+    };
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.remove_backend("staging".into(), window, cx);
+            // Another gateway's answer is not this removal's.
+            v.land_holdings("my-box", Ok(held.clone()), window, cx);
+        })
+    })
+    .unwrap();
+    view.read_with(cx, |v, _| {
+        assert!(matches!(
+            v.removal_state(),
+            Some(("staging", RemovalState::Checking))
+        ))
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.land_holdings("staging", Ok(held.clone()), window, cx)
+        })
+    })
+    .unwrap();
+
+    let entries = fresh_entries(cx, window);
+    for (i, phrase) in [
+        "An account",
+        "1,250,000 credits",
+        "2 requests in flight or refunds still to come",
+        "The history of 9 credentials",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_probe(
+            &entries,
+            &format!("settings/backends/staging/removal/holding/{i}"),
+            gpui::Role::Label,
+            phrase,
+        );
+    }
+    for name in [
+        "settings/backends/staging/removal/export",
+        "settings/backends/staging/removal/confirm",
+        "settings/backends/staging/removal/cancel",
+    ] {
+        assert!(entries.iter().any(|(n, _)| n == name), "{name} offered");
+    }
+    // Still there: nothing has been removed.
+    stores
+        .backends
+        .read_with(cx, |b, _| assert!(b.get("staging").is_some()));
+
+    // The second action removes, keeping them.
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.confirm_removal_keeping_holdings(window, cx))
+    })
+    .unwrap();
+    stores
+        .backends
+        .read_with(cx, |b, _| assert!(b.get("staging").is_none()));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.open_backend_id(), None);
+        assert!(v.removal_state().is_none());
+    });
+
+    // A gateway holding nothing goes at once.
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = gateways_fixture();
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| v.open_backend("staging", cx));
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.remove_backend("staging".into(), window, cx);
+            v.land_holdings("staging", Ok(BackendHoldings::default()), window, cx);
+        })
+    })
+    .unwrap();
+    stores
+        .backends
+        .read_with(cx, |b, _| assert!(b.get("staging").is_none()));
+}
+
+/// **The add flow offers an Eidola gateway as a kind**, with its address
+/// optional and a sentence saying everything else follows this build.
+#[gpui::test]
+fn the_add_flow_offers_an_eidola_gateway(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::{AddKind, BackendsSettingsView};
+
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| s.backends = backends_fixture());
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores, window, cx))
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.begin_add(AddKind::OpenAi, window, cx))
+    })
+    .unwrap();
+    let names = fresh_names(cx, window);
+    for name in [
+        "settings/backends/add/kind/openai",
+        "settings/backends/add/kind/eidola",
+        "settings/backends/add/key",
+    ] {
+        assert!(names.contains(&name.to_string()), "{name}: {names:?}");
+    }
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.begin_add(AddKind::EidolaGateway, window, cx))
+    })
+    .unwrap();
+    let names = fresh_names(cx, window);
+    assert!(names.contains(&"settings/backends/add/url".to_string()));
+    assert!(
+        !names.contains(&"settings/backends/add/key".to_string()),
+        "a gateway takes no API key: {names:?}"
+    );
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.adding(), Some(AddKind::EidolaGateway))
+    });
+}
+
+/// **The Account and Wallet panes look as they always have with one gateway,
+/// and choose among several with a quiet switcher at the top.** The choice is
+/// each pane's own; an added gateway without an account says where one is
+/// made, since Get Started is about the seeded gateway.
+#[gpui::test]
+fn account_and_wallet_choose_a_gateway_only_when_there_is_a_choice(cx: &mut TestAppContext) {
+    use eidola_gui::account::AccountView;
+
+    let _guard = probes_on();
+    let one = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = backends_fixture();
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AccountView::new(one.clone(), window, cx))
+    });
+    let names = fresh_names(cx, window);
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("settings/account/gateway")),
+        "one gateway, nothing to choose: {names:?}"
+    );
+
+    let two = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = gateways_fixture();
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AccountView::new(two.clone(), window, cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/account/gateway/staging",
+        gpui::Role::Button,
+        "Show the account on staging",
+    );
+    view.update(cx, |v, cx| v.select_gateway("staging", cx));
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/account/gateway-none",
+        gpui::Role::Label,
+        "No account on staging yet. Create one with `eidola account create --backend staging`, or link one with `eidola account configure --backend staging`.",
+    );
+    assert!(
+        !entries.iter().any(|(n, _)| n == "settings/account/create"),
+        "Get Started is the seeded gateway's door"
+    );
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| WalletView::new(two.clone(), window, cx))
+    });
+    let names = fresh_names(cx, window);
+    for name in [
+        "settings/wallet/gateway/eidola",
+        "settings/wallet/gateway/staging",
+    ] {
+        assert!(names.contains(&name.to_string()), "{name}: {names:?}");
+    }
+    view.update(cx, |v, cx| v.select_gateway("staging", cx));
+    view.read_with(cx, |v, cx| assert_eq!(v.backend(cx), "staging"));
+}
+
+/// **A late answer for the gateway the Account pane has left never reaches
+/// it.** Reads land in the gateway's own cell, so a balance arriving for the
+/// seeded gateway after the switch is not shown on the added one's page; and
+/// a checkout minted before the switch is refused by the selection's
+/// generation, its pending marker gone with the switch.
+#[gpui::test]
+fn a_late_answer_for_the_previous_gateway_never_lands_on_the_account_pane(cx: &mut TestAppContext) {
+    use eidola_app_core::{BalancesResult, CheckoutMint};
+    use eidola_gui::account::AccountView;
+
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = gateways_fixture();
+    });
+    cx.update(|cx| {
+        stores.config.update(cx, |c, _| {
+            c.set_gateway_account_for_test(
+                "staging",
+                eidola_gui::stores::GatewayAccount {
+                    account_id: Some("acct-staging".into()),
+                    account_secret: Some("secret-staging".into()),
+                    domain_separator: "ds".into(),
+                },
+            )
+        })
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AccountView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| v.begin_checkout("price_1".into(), cx));
+    let before = view.read_with(cx, |v, _| v.selection_generation_for_test());
+    view.update(cx, |v, cx| v.select_gateway("staging", cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.checkout_pending(),
+            None,
+            "the switch drops the pending checkout"
+        );
+        assert!(v.selection_generation_for_test() > before);
+    });
+
+    // The seeded gateway's balance lands after the switch.
+    cx.update(|cx| {
+        stores.account.update(cx, |s, cx| {
+            s.set_balances(
+                eidola_app_core::EIDOLA_BACKEND_ID,
+                BalancesResult {
+                    available: 9_999_999,
+                    pools: Vec::new(),
+                },
+                cx,
+            )
+        })
+    });
+    // And the checkout minted before the switch.
+    view.update(cx, |v, cx| {
+        v.land_checkout(
+            before,
+            Ok(CheckoutMint {
+                url: "https://pay.example/old".into(),
+                minted_for: "whoever".into(),
+            }),
+            cx,
+        )
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.checkout_error(), None, "it landed nowhere")
+    });
+    let entries = fresh_entries(cx, window);
+    let balance = entries
+        .iter()
+        .find(|(n, _)| n == "settings/account/balance")
+        .and_then(|(_, e)| e.value.clone())
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    assert!(
+        !balance.contains("9,999,999"),
+        "the previous gateway's balance is not this page's: {balance:?}"
+    );
+}
+
+/// **A gateway's models are grouped under it by name** — "Via <gateway>" —
+/// in the shared picker, and pins are qualified with that gateway.
+#[gpui::test]
+fn each_gateways_models_are_grouped_under_its_name(cx: &mut TestAppContext) {
+    use eidola_gui::loadable::Loadable;
+    use eidola_gui::stores::BackendCatalog;
+
+    let _guard = probes_on();
+    let list = gateways_fixture();
+    let model = |id: &str| ModelInfo {
+        id: id.into(),
+        sha256: None,
+        tags: Vec::new(),
+        context_length: 131_072,
+        max_output_tokens: None,
+        output_budget_class: None,
+        capabilities: ModelCapabilities::default(),
+        prompt_credits_per_token: 0.53,
+        completion_credits_per_token: 1.5,
+        request_credits: None,
+    };
+    let catalogs = vec![
+        BackendCatalog {
+            backend: list[0].clone(),
+            models: Loadable::loaded(vec![model("gemma4-31b")]),
+        },
+        BackendCatalog {
+            backend: list[2].clone(),
+            models: Loadable::loaded(vec![model("gemma4-31b@staging")]),
+        },
+    ];
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = list.clone();
+        s.backend_catalogs = Some(catalogs);
+        s.templates = probe_templates();
+        s.participants = Some(probe_participants());
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| TemplatesSettingsView::new(stores.clone(), window, cx))
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.begin_edit("tmpl-research", window, cx));
+    })
+    .unwrap();
+    view.update(cx, |v, cx| v.toggle_router_picker(cx));
+    let entries = fresh_entries(cx, window);
+    let labels: Vec<String> = entries
+        .iter()
+        .filter(|(n, _)| n.starts_with("settings/templates/editor/router/option/"))
+        .map(|(_, e)| e.label.to_string())
+        .collect();
+    assert!(
+        labels.iter().any(|l| l.ends_with("· Via Eidola")),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l.ends_with("· Via staging")),
+        "{labels:?}"
+    );
 }
 
 /// A model that is not Eidola's file affords Forget and never Delete, and a

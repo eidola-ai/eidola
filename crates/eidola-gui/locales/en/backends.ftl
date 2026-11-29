@@ -271,3 +271,62 @@ backends-local-url-lead = Paste a direct .gguf link or a Hugging Face file page.
 backends-local-url-name = Model URL
 backends-local-download = Download
 backends-local-download-name = Download from the URL
+
+## Added Eidola gateways
+
+# The kind, on an added gateway's row and in the add flow's choice.
+backends-kind-gateway = Eidola gateway
+# The add flow's address field and what an added gateway takes from this build.
+backends-add-gateway-url-hint = Optional. Leave it empty to use Eidola's own address.
+backends-add-gateway-note = Everything else (the measurements it is checked against, the hardware certificates) follows this version of the app until you change it in the gateway's own settings.
+# Offered beside a refused add whose name belongs to a removed gateway that
+# still holds an account or a wallet. $backend is that name; leave it as is.
+backends-add-restore = Restore { $backend }
+# TRANSLATORS: $backend is the name it was added under; leave it and
+# "<model>@" as is.
+backends-gateway-subtitle = An Eidola gateway, checked against this build's measurements unless set otherwise below. Its models address as <model>@{ $backend }.
+backends-gateway-disabled = This gateway is off: nothing is sent to it, and its account and wallet stay as they are.
+# The address row of an added gateway, whose own address is what it was added
+# for. $pin is Eidola's own address.
+backends-eidola-url-gateway = This gateway's address. Eidola's own is { $pin }.
+
+# What a gateway holds, as a removal would keep it. $count is a number;
+# $credits a figure already grouped ("1,250").
+backends-holding-account = An account
+backends-holding-credits = { $credits } credits
+backends-holding-spending = { $count ->
+        [one] 1 request in flight or refund still to come
+       *[other] { $count } requests in flight or refunds still to come
+    }
+backends-holding-issuances = { $count ->
+        [one] 1 credit purchase still being answered
+       *[other] { $count } credit purchases still being answered
+    }
+backends-holding-history = { $count ->
+        [one] The history of 1 credential
+       *[other] The history of { $count } credentials
+    }
+
+## Removing an added gateway
+
+backends-removal-checking = Checking what this gateway holds…
+# The panel's accessible name. $name is the gateway's name.
+backends-removal-name = Removing { $name }
+backends-removal-title = { $name } holds things a removal would keep
+# TRANSLATORS: $backend is the gateway's name as it was added; leave it as is.
+backends-removal-body = Removing it keeps all of this on this computer. It comes back, as it was, if you add a backend named { $backend } again.
+backends-removal-export = Save the account's recovery file
+backends-removal-export-name = Save this gateway's account to a recovery file
+backends-removal-saving = Saving…
+# TRANSLATORS: $path is a file path; leave it as is.
+backends-removal-saved = Saved to { $path }. Keep it somewhere safe; it holds the account's secret.
+backends-removal-confirm = Remove and keep them
+backends-removal-confirm-name = Remove { $name }, keeping its account and wallet
+backends-removal-keep = Keep the gateway
+backends-removal-cancel-name = Keep { $name }
+
+# A removal app-core refused because the gateway came to hold something.
+# TRANSLATORS: $backend is the gateway's name; $holdings a list of the phrases
+# above.
+backends-refused-held = { $backend } holds { $holdings } now. Open it and choose Remove again to see what a removal would keep.
+backends-refused-restorable = A removed backend named { $backend } still holds { $holdings }. Restore it to bring them back, or add this one under another name.

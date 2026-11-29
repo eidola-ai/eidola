@@ -1785,9 +1785,15 @@ impl SpaceView {
                     .into_iter()
                     .find(|p| p.id == participant_id)
                     .and_then(|p| p.model_ref);
+                // On the gateway the participant answers through now: an added
+                // gateway on this build's measurements has the same notices.
+                let gateway = current
+                    .as_deref()
+                    .map(|m| eidola_app_core::parse_model_ref(m).backend_id)
+                    .unwrap_or_else(|| eidola_app_core::EIDOLA_BACKEND_ID.to_string());
                 let newer = eidola_app_core::qualified_model_id(
                     &eidola_app_core::model_reference::pinned(Some(tag), newer_sha256),
-                    eidola_app_core::EIDOLA_BACKEND_ID,
+                    &gateway,
                 );
                 // The editor follows once the roster shows the switch landed,
                 // never here: a switch the core refuses leaves it as it was.

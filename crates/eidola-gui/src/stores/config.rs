@@ -9,27 +9,48 @@
 //! always present (read synchronously at construction) on a backed store, and
 //! `None` only on a stub. The store keeps a `last_error` for write failures so
 //! the settings panes can surface them.
+//!
+//! **Each Eidola gateway's trust bundle and account are cached per backend
+//! id** (`trusts`, `accounts`): every gateway has its own connection, pins and
+//! account, and each trust write names the gateway it writes.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use eidola_app_core::error::AppError;
-use eidola_app_core::{AppCore, ConfigState, EidolaTrust};
+use eidola_app_core::{AppCore, BackendKind, ConfigState, EidolaTrust};
 use gpui::Context;
+
+/// One Eidola gateway's linked account, as the panes show it. The secret is
+/// here because the Account pane shows it (masked until asked for); it never
+/// leaves this process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GatewayAccount {
+    pub account_id: Option<String>,
+    pub account_secret: Option<String>,
+    pub domain_separator: String,
+}
+
+impl GatewayAccount {
+    /// Whether an account is linked.
+    pub fn has_account(&self) -> bool {
+        self.account_id.is_some()
+    }
+}
 
 pub struct ConfigStore {
     app_core: Option<Arc<AppCore>>,
-    /// The Eidola backend whose trust bundle this store reads and writes:
-    /// the default one.
-    backend: String,
     /// The current config snapshot. `Some` on a backed store (seeded at
     /// construction, refreshed on `Change::Config`); `None` on a stub until a
     /// test installs one.
     state: Option<ConfigState>,
-    /// The eidola connection + trust bundle (base URL, measurements, hardware
-    /// CAs) — read from the `eidola` backend row via `AppCore::eidola_trust`.
-    /// Since it moved off `ConfigState` it is fetched separately (blocking on
-    /// the core runtime, off the gpui main thread) and re-read on each write.
-    trust: Option<EidolaTrust>,
+    /// Each Eidola gateway's connection + trust bundle (base URL,
+    /// measurements, hardware CAs), read from its backend row via
+    /// `AppCore::eidola_trust` (blocking on the core runtime, off the gpui
+    /// main thread) and re-read on each write.
+    trusts: HashMap<String, EidolaTrust>,
+    /// Each Eidola gateway's linked account, read via `AppCore::account_state`.
+    accounts: HashMap<String, GatewayAccount>,
     /// The transitional resolved default inference model — fetched separately
     /// from the (DB-free) `ConfigState` via the async `AppCore::default_model`
     /// (blocking on the core runtime off the gpui main thread; `config_state`
@@ -42,31 +63,25 @@ pub struct ConfigStore {
 
 impl ConfigStore {
     pub fn new(app_core: Option<Arc<AppCore>>) -> Self {
-        let state = app_core.as_ref().map(|c| c.config_state());
-        let backend = eidola_app_core::EIDOLA_BACKEND_ID.to_string();
-        let trust = app_core
-            .as_ref()
-            .and_then(|c| c.runtime().block_on(c.eidola_trust(&backend)).ok());
-        let default_model = app_core
-            .as_ref()
-            .and_then(|c| c.runtime().block_on(c.default_model()).ok());
-        Self {
+        let mut store = Self {
             app_core,
-            backend,
-            state,
-            trust,
-            default_model,
+            state: None,
+            trusts: HashMap::new(),
+            accounts: HashMap::new(),
+            default_model: None,
             error: None,
-        }
+        };
+        store.reread();
+        store
     }
 
     /// A stub store for tests, with no backend and the given fixture state.
     pub fn stub(state: Option<ConfigState>) -> Self {
         Self {
             app_core: None,
-            backend: eidola_app_core::EIDOLA_BACKEND_ID.to_string(),
             state,
-            trust: None,
+            trusts: HashMap::new(),
+            accounts: HashMap::new(),
             default_model: None,
             error: None,
         }
@@ -85,9 +100,25 @@ impl ConfigStore {
         self.state.as_ref()
     }
 
-    /// The resolved eidola connection + trust bundle, if known.
-    pub fn eidola_trust(&self) -> Option<&EidolaTrust> {
-        self.trust.as_ref()
+    /// `backend`'s resolved connection + trust bundle, if known.
+    pub fn eidola_trust(&self, backend: &str) -> Option<&EidolaTrust> {
+        self.trusts.get(backend)
+    }
+
+    /// `backend`'s linked account as last read. The seeded gateway's answers
+    /// from the config snapshot on a stub, which has no core to ask.
+    pub fn account(&self, backend: &str) -> GatewayAccount {
+        if let Some(account) = self.accounts.get(backend) {
+            return account.clone();
+        }
+        match &self.state {
+            Some(state) if backend == eidola_app_core::EIDOLA_BACKEND_ID => GatewayAccount {
+                account_id: state.account_id.clone(),
+                account_secret: state.account_secret.clone(),
+                domain_separator: state.domain_separator.clone(),
+            },
+            _ => GatewayAccount::default(),
+        }
     }
 
     /// Test-only: install a fixture config snapshot.
@@ -96,10 +127,25 @@ impl ConfigStore {
         self.state = state;
     }
 
-    /// Test-only: install a fixture eidola-trust snapshot.
+    /// Test-only: install a fixture trust snapshot for the seeded gateway.
     #[doc(hidden)]
     pub fn set_eidola_trust_for_test(&mut self, trust: Option<EidolaTrust>) {
-        self.trust = trust;
+        self.set_gateway_trust_for_test(eidola_app_core::EIDOLA_BACKEND_ID, trust);
+    }
+
+    /// Test-only: install a fixture trust snapshot for one gateway.
+    #[doc(hidden)]
+    pub fn set_gateway_trust_for_test(&mut self, backend: &str, trust: Option<EidolaTrust>) {
+        match trust {
+            Some(t) => self.trusts.insert(backend.to_string(), t),
+            None => self.trusts.remove(backend),
+        };
+    }
+
+    /// Test-only: install a fixture account for one gateway.
+    #[doc(hidden)]
+    pub fn set_gateway_account_for_test(&mut self, backend: &str, account: GatewayAccount) {
+        self.accounts.insert(backend.to_string(), account);
     }
 
     /// The last config-write error, if any.
@@ -116,33 +162,67 @@ impl ConfigStore {
     /// Re-read the snapshot from the backend (bus-driven on `Change::Config`,
     /// and called by views after a config-mutating op completes elsewhere).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if let Some(core) = self.app_core.as_ref() {
-            self.state = Some(core.config_state());
-            self.trust = core
-                .runtime()
-                .block_on(core.eidola_trust(&self.backend))
-                .ok();
-            self.default_model = core.runtime().block_on(core.default_model()).ok();
+        if self.app_core.is_some() {
+            self.reread();
             cx.notify();
         }
     }
 
+    /// Read everything this store caches: the config snapshot, the default
+    /// model, and each Eidola gateway's trust bundle and account. A gateway
+    /// the registry no longer lists drops out of both maps.
+    fn reread(&mut self) {
+        let Some(core) = self.app_core.clone() else {
+            return;
+        };
+        self.state = Some(core.config_state());
+        self.default_model = core.runtime().block_on(core.default_model()).ok();
+        let gateways: Vec<String> = core
+            .runtime()
+            .block_on(core.list_backends())
+            .map(|list| {
+                list.into_iter()
+                    .filter(|b| b.kind == BackendKind::Eidola)
+                    .map(|b| b.id)
+                    .collect()
+            })
+            .unwrap_or_else(|_| vec![eidola_app_core::EIDOLA_BACKEND_ID.to_string()]);
+        let mut trusts = HashMap::new();
+        let mut accounts = HashMap::new();
+        for id in gateways {
+            if let Ok(trust) = core.runtime().block_on(core.eidola_trust(&id)) {
+                trusts.insert(id.clone(), trust);
+            }
+            if let Ok(state) = core.runtime().block_on(core.account_state(&id)) {
+                accounts.insert(
+                    id,
+                    GatewayAccount {
+                        account_id: state.account_id.clone(),
+                        account_secret: state
+                            .account_secret
+                            .as_ref()
+                            .map(|s| s.expose().to_string()),
+                        domain_separator: state.domain_separator.clone(),
+                    },
+                );
+            }
+        }
+        self.trusts = trusts;
+        self.accounts = accounts;
+    }
+
     fn write(
         &mut self,
+        backend: &str,
         cx: &mut Context<Self>,
         f: impl FnOnce(&AppCore, &str) -> Result<(), AppError>,
     ) {
-        let Some(core) = self.app_core.as_ref() else {
+        let Some(core) = self.app_core.clone() else {
             return;
         };
-        match f(core, &self.backend) {
+        match f(&core, backend) {
             Ok(()) => {
-                self.state = Some(core.config_state());
-                self.trust = core
-                    .runtime()
-                    .block_on(core.eidola_trust(&self.backend))
-                    .ok();
-                self.default_model = core.runtime().block_on(core.default_model()).ok();
+                self.reread();
                 self.error = None;
             }
             Err(e) => self.error = Some(e),
@@ -150,14 +230,16 @@ impl ConfigStore {
         cx.notify();
     }
 
-    pub fn set_base_url(&mut self, url: String, cx: &mut Context<Self>) {
+    pub fn set_base_url(&mut self, backend: &str, url: String, cx: &mut Context<Self>) {
         // The setter moved to the eidola backend row (async); block on the
         // core runtime off the gpui main thread.
-        self.write(cx, |c, b| c.runtime().block_on(c.set_base_url(b, url)));
+        self.write(backend, cx, |c, b| {
+            c.runtime().block_on(c.set_base_url(b, url))
+        });
     }
 
-    pub fn clear_base_url_override(&mut self, cx: &mut Context<Self>) {
-        self.write(cx, |c, b| {
+    pub fn clear_base_url_override(&mut self, backend: &str, cx: &mut Context<Self>) {
+        self.write(backend, cx, |c, b| {
             c.runtime().block_on(c.clear_base_url_override(b))
         });
     }
@@ -168,8 +250,8 @@ impl ConfigStore {
     /// this reads the current override set off the trust snapshot and
     /// untrusts each. Writes through the eidola backend row; emits
     /// `Change::Backends`.
-    pub fn revert_trusted_measurements(&mut self, cx: &mut Context<Self>) {
-        self.write(cx, |c, b| {
+    pub fn revert_trusted_measurements(&mut self, backend: &str, cx: &mut Context<Self>) {
+        self.write(backend, cx, |c, b| {
             let keys: Vec<String> = c
                 .runtime()
                 .block_on(c.eidola_trust(b))
@@ -188,8 +270,8 @@ impl ConfigStore {
     /// surfaced in the store's `error` (the settings op-error banner) rather
     /// than silently dropped. Writes through the backend row; emits
     /// `Change::Backends`.
-    pub fn trust_measurement(&mut self, spec: String, cx: &mut Context<Self>) {
-        self.write(cx, |c, b| {
+    pub fn trust_measurement(&mut self, backend: &str, spec: String, cx: &mut Context<Self>) {
+        self.write(backend, cx, |c, b| {
             c.runtime()
                 .block_on(c.trust_measurement_spec(b, spec.trim().to_string()))
                 .map(|_| ())
@@ -200,8 +282,8 @@ impl ConfigStore {
     /// from the eidola row's
     /// override list. Clearing the last one reverts to the pin. Writes through
     /// the backend row; emits `Change::Backends`.
-    pub fn untrust_measurement(&mut self, key: String, cx: &mut Context<Self>) {
-        self.write(cx, |c, b| {
+    pub fn untrust_measurement(&mut self, backend: &str, key: String, cx: &mut Context<Self>) {
+        self.write(backend, cx, |c, b| {
             c.runtime()
                 .block_on(c.untrust_measurement(b, key))
                 .map(|_| ())
@@ -210,27 +292,34 @@ impl ConfigStore {
 
     /// Set the eidola hardware root CA (ARK) PEM override. PEM validation
     /// lives in app-core; a failure lands in the op-error banner.
-    pub fn set_hardware_root_ca(&mut self, pem: String, cx: &mut Context<Self>) {
-        self.write(cx, |c, b| {
+    pub fn set_hardware_root_ca(&mut self, backend: &str, pem: String, cx: &mut Context<Self>) {
+        self.write(backend, cx, |c, b| {
             c.runtime().block_on(c.set_hardware_root_ca(b, pem))
         });
     }
 
     /// Set the eidola hardware intermediate CA (ASK) PEM override.
-    pub fn set_hardware_intermediate_ca(&mut self, pem: String, cx: &mut Context<Self>) {
-        self.write(cx, |c, b| {
+    pub fn set_hardware_intermediate_ca(
+        &mut self,
+        backend: &str,
+        pem: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.write(backend, cx, |c, b| {
             c.runtime().block_on(c.set_hardware_intermediate_ca(b, pem))
         });
     }
 
     /// Remove the eidola hardware root CA override (row column back to NULL).
-    pub fn clear_hardware_root_ca(&mut self, cx: &mut Context<Self>) {
-        self.write(cx, |c, b| c.runtime().block_on(c.clear_hardware_root_ca(b)));
+    pub fn clear_hardware_root_ca(&mut self, backend: &str, cx: &mut Context<Self>) {
+        self.write(backend, cx, |c, b| {
+            c.runtime().block_on(c.clear_hardware_root_ca(b))
+        });
     }
 
     /// Remove the eidola hardware intermediate CA override.
-    pub fn clear_hardware_intermediate_ca(&mut self, cx: &mut Context<Self>) {
-        self.write(cx, |c, b| {
+    pub fn clear_hardware_intermediate_ca(&mut self, backend: &str, cx: &mut Context<Self>) {
+        self.write(backend, cx, |c, b| {
             c.runtime().block_on(c.clear_hardware_intermediate_ca(b))
         });
     }
@@ -242,7 +331,9 @@ impl ConfigStore {
         appearance: eidola_app_core::config::AppearanceSetting,
         cx: &mut Context<Self>,
     ) {
-        self.write(cx, |c, _| c.set_appearance(appearance));
+        self.write(eidola_app_core::EIDOLA_BACKEND_ID, cx, |c, _| {
+            c.set_appearance(appearance)
+        });
     }
 
     /// Circadian time-of-day axis (`time_of_day_tint`).
@@ -251,7 +342,9 @@ impl ConfigStore {
         tint: eidola_app_core::config::TimeOfDayTint,
         cx: &mut Context<Self>,
     ) {
-        self.write(cx, |c, _| c.set_time_of_day_tint(tint));
+        self.write(eidola_app_core::EIDOLA_BACKEND_ID, cx, |c, _| {
+            c.set_time_of_day_tint(tint)
+        });
     }
 
     /// Circadian fixed light character (`light_character`, used while the
@@ -261,7 +354,9 @@ impl ConfigStore {
         character: eidola_app_core::config::LightCharacter,
         cx: &mut Context<Self>,
     ) {
-        self.write(cx, |c, _| c.set_light_character(character));
+        self.write(eidola_app_core::EIDOLA_BACKEND_ID, cx, |c, _| {
+            c.set_light_character(character)
+        });
     }
 
     /// The current resolved type-scale factor (Actual Size = `1.0`); `1.0` on a
@@ -276,7 +371,9 @@ impl ConfigStore {
     /// Persist an explicit type-scale factor (clamped in app-core). The theme
     /// reacts via its config observation (`theme::wire_config`), not from here.
     pub fn set_font_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        self.write(cx, |c, _| c.set_font_scale(scale));
+        self.write(eidola_app_core::EIDOLA_BACKEND_ID, cx, |c, _| {
+            c.set_font_scale(scale)
+        });
     }
 
     /// View → Zoom In: step the type scale up one ladder rung (saturating at the
@@ -302,7 +399,9 @@ impl ConfigStore {
     /// template `New Space` / ⌘N instantiates. `AppCore::set_default_template`
     /// emits both `Change::Config` and `Change::Templates`.
     pub fn set_default_template(&mut self, template_id: String, cx: &mut Context<Self>) {
-        self.write(cx, |c, _| c.set_default_template(template_id));
+        self.write(eidola_app_core::EIDOLA_BACKEND_ID, cx, |c, _| {
+            c.set_default_template(template_id)
+        });
     }
 
     /// The current default template id (from the config snapshot).
@@ -311,8 +410,14 @@ impl ConfigStore {
     }
 
     #[allow(dead_code)]
-    pub fn set_account_credentials(&mut self, id: String, secret: String, cx: &mut Context<Self>) {
-        self.write(cx, |c, b| {
+    pub fn set_account_credentials(
+        &mut self,
+        backend: &str,
+        id: String,
+        secret: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.write(backend, cx, |c, b| {
             c.runtime()
                 .block_on(c.set_account_credentials(b, id, secret))
         });

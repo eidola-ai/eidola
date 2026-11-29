@@ -5,9 +5,9 @@
 //! tab strip, no boxes-in-boxes: the nav is quiet text, the content is
 //! hairline rows.
 //!
-//! **Account and Wallet are gated on the eidola backend being enabled** — the
-//! account *is* the eidola backend's configuration, and with the backend
-//! disabled ("on-device only") there is nothing to bill. Nav visibility
+//! **Account and Wallet are gated on an Eidola gateway being enabled** — an
+//! account *is* a gateway's configuration, and with none enabled ("on-device
+//! only") there is nothing to bill. With several, each pane chooses which. Nav visibility
 //! doubles as state; disabling eidola while one of those panes is selected
 //! falls the selection back to Backends (see `effective_selected`). The
 //! gating is optimistic: until the `BackendsStore` snapshot loads, the
@@ -185,12 +185,13 @@ impl SettingsView {
         }
     }
 
-    /// Whether the eidola backend is enabled (gates the Account/Wallet panes).
-    /// Optimistic while the registry snapshot hasn't loaded — matches
+    /// Whether any Eidola gateway is enabled (gates the Account/Wallet panes,
+    /// which show one gateway's account and wallet at a time). Optimistic
+    /// while the registry snapshot hasn't loaded — matches
     /// `BackendsStore::is_enabled`, so a cold open shows the panes rather than
     /// hiding them until the first fetch lands.
     fn eidola_enabled(&self, cx: &gpui::App) -> bool {
-        self.backends_store.read(cx).is_enabled("eidola")
+        self.backends_store.read(cx).any_gateway_enabled()
     }
 
     /// The pane actually shown: `selected`, unless it requires eidola and the

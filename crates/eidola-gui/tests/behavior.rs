@@ -59,12 +59,20 @@ fn stub_stores_start_empty(cx: &mut TestAppContext) {
         .config
         .read_with(cx, |c, _| assert!(c.state().is_none()));
     stores.account.read_with(cx, |a, _| {
-        assert!(a.balances().value().is_none());
-        assert!(a.prices().value().is_none());
+        assert!(
+            a.balances(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none()
+        );
+        assert!(
+            a.prices(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none()
+        );
     });
-    stores
-        .wallet
-        .read_with(cx, |w, _| assert!(w.credentials().is_empty()));
+    stores.wallet.read_with(cx, |w, _| {
+        assert!(w.credentials(eidola_app_core::EIDOLA_BACKEND_ID).is_empty())
+    });
     stores
         .models
         .read_with(cx, |m, _| assert!(m.list().is_empty()));
@@ -84,19 +92,29 @@ fn stub_store_refreshes_are_noops(cx: &mut TestAppContext) {
     let stores = stub_stores(cx, |_| {});
 
     stores.account.update(cx, |a, cx| {
-        a.refresh_balances(cx);
-        a.refresh_prices(cx);
+        a.refresh_balances(eidola_app_core::EIDOLA_BACKEND_ID, cx);
+        a.refresh_prices(eidola_app_core::EIDOLA_BACKEND_ID, cx);
     });
     stores.models.update(cx, |m, cx| m.refresh(cx));
-    stores.wallet.update(cx, |w, cx| w.refresh(cx));
+    stores.wallet.update(cx, |w, cx| {
+        w.refresh(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
     cx.run_until_parked();
 
     // No backend: every cell stays NotLoaded (a refresh with no `app_core`
     // returns before touching the cell — no spurious Loading spinner).
     stores.account.read_with(cx, |a, _| {
-        assert!(a.balances().value().is_none());
-        assert!(!a.balances().is_loading());
-        assert!(a.prices().value().is_none());
+        assert!(
+            a.balances(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none()
+        );
+        assert!(!a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading());
+        assert!(
+            a.prices(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none()
+        );
     });
     stores
         .models
@@ -146,11 +164,11 @@ fn wallet_view_constructs_against_stub_stores(cx: &mut TestAppContext) {
 
     stores.wallet.read_with(cx, |w, _| {
         assert_eq!(
-            w.lifecycle_rows().len(),
+            w.lifecycle_rows(eidola_app_core::EIDOLA_BACKEND_ID).len(),
             1,
             "stub credential listing must survive view construction"
         );
-        assert!(!w.is_loading());
+        assert!(!w.is_loading(eidola_app_core::EIDOLA_BACKEND_ID));
     });
 }
 
@@ -341,13 +359,18 @@ fn account_op_error_surfaces_and_clears(cx: &mut TestAppContext) {
 
     // No error at rest.
     stores.account.read_with(cx, |s, _| {
-        assert!(s.account_op_error().is_none(), "no error at rest");
+        assert!(
+            s.account_op_error(eidola_app_core::EIDOLA_BACKEND_ID)
+                .is_none(),
+            "no error at rest"
+        );
     });
 
     // Stub a failing op by setting the field directly (no failing backend in
     // the stub harness).
     stores.account.update(cx, |s, cx| {
         s.set_account_op_error_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             Some(AppError::Network {
                 message: "create failed".into(),
             }),
@@ -357,7 +380,8 @@ fn account_op_error_surfaces_and_clears(cx: &mut TestAppContext) {
     cx.run_until_parked();
     stores.account.read_with(cx, |s, _| {
         assert_eq!(
-            s.account_op_error().map(|e| e.to_string()),
+            s.account_op_error(eidola_app_core::EIDOLA_BACKEND_ID)
+                .map(|e| e.to_string()),
             Some("network error: create failed".to_string()),
             "the failure is stored, not dropped",
         );
@@ -368,11 +392,14 @@ fn account_op_error_surfaces_and_clears(cx: &mut TestAppContext) {
 
     // A retry clears the error at the start of the attempt. On a stub there is
     // no backend, so `reset_account` clears the field and early-returns.
-    stores.account.update(cx, |s, cx| s.reset_account(cx));
+    stores.account.update(cx, |s, cx| {
+        s.reset_account(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
     cx.run_until_parked();
     stores.account.read_with(cx, |s, _| {
         assert!(
-            s.account_op_error().is_none(),
+            s.account_op_error(eidola_app_core::EIDOLA_BACKEND_ID)
+                .is_none(),
             "the next attempt clears the prior error",
         );
     });
@@ -1230,6 +1257,35 @@ fn settings_nav_gates_account_wallet_on_eidola(cx: &mut TestAppContext) {
     });
 }
 
+/// **Account and Wallet show while any gateway is enabled**, not only the
+/// seeded one: an added gateway's account lives there too.
+#[gpui::test]
+fn settings_shows_account_and_wallet_while_any_gateway_is_enabled(cx: &mut TestAppContext) {
+    let mut backends = backends_fixture(false);
+    let mut staging = backends[0].clone();
+    staging.id = "staging".into();
+    staging.display_name = "staging".into();
+    staging.enabled = true;
+    staging.created_at = 1;
+    backends.push(staging);
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends;
+    });
+    let (_w, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    view.read_with(cx, |v, cx| {
+        let panes = v.visible_panes(cx);
+        assert!(panes.contains(&SettingsPane::Account), "{panes:?}");
+        assert!(panes.contains(&SettingsPane::Wallet), "{panes:?}");
+    });
+    // The pane shows the gateway that is enabled.
+    let account = view.read_with(cx, |v, _| v.account_pane());
+    account.read_with(cx, |a, cx| assert_eq!(a.backend(cx), "staging"));
+}
+
 #[gpui::test]
 fn settings_selection_falls_back_when_eidola_disabled(cx: &mut TestAppContext) {
     // Selecting Account, then disabling eidola (the toggle lives in Backends →
@@ -1519,11 +1575,17 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     // reads has been asked for.
     stores.account.read_with(cx, |s, _| {
         assert!(
-            matches!(s.subscription(), Loadable::NotLoaded),
+            matches!(
+                s.subscription(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::NotLoaded
+            ),
             "building the pane must not read the subscription"
         );
         assert!(
-            matches!(s.balances(), Loadable::NotLoaded),
+            matches!(
+                s.balances(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::NotLoaded
+            ),
             "building the pane must not read the balance"
         );
     });
@@ -1531,11 +1593,17 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
     stores.account.read_with(cx, |s, _| {
         assert!(
-            !matches!(s.subscription(), Loadable::NotLoaded),
+            !matches!(
+                s.subscription(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::NotLoaded
+            ),
             "selecting the pane must ask for the subscription"
         );
         assert!(
-            !matches!(s.balances(), Loadable::NotLoaded),
+            !matches!(
+                s.balances(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::NotLoaded
+            ),
             "selecting the pane must ask for the balance"
         );
     });
@@ -1545,6 +1613,7 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     // second visit has something it could wrongly leave alone.
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             Loadable::loaded(eidola_app_core::SubscriptionInfo {
                 state: eidola_app_core::SubscriptionState::Active,
                 status: Some("active".into()),
@@ -1557,7 +1626,10 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
     stores.account.read_with(cx, |s, _| {
         assert!(
-            !matches!(s.subscription(), Loadable::Loaded { stale: false, .. }),
+            !matches!(
+                s.subscription(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::Loaded { stale: false, .. }
+            ),
             "coming back to the pane must re-ask rather than leave the \
              previous answer standing as current"
         );
@@ -7651,7 +7723,11 @@ fn terms_doc(document: &str, version: i64, sha_seed: char) -> eidola_app_core::T
 
 fn set_terms(stores: &Stores, cx: &mut TestAppContext, docs: Vec<eidola_app_core::TermsDocument>) {
     stores.account.update(cx, |s, cx| {
-        s.set_terms_for_test(eidola_gui::loadable::Loadable::loaded(docs), cx);
+        s.set_terms_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            eidola_gui::loadable::Loadable::loaded(docs),
+            cx,
+        );
     });
 }
 
@@ -18803,6 +18879,89 @@ fn backends_a_trust_row_verb_that_unmounts_itself_hands_the_keyboard_back(cx: &m
     assert!(
         focused(cx, &page),
         "Cancel ended the textarea under the keyboard"
+    );
+}
+
+/// **A removed gateway that still holds an account comes back by Restore,
+/// in place.** Adding a gateway under the name of one removed while it held
+/// an account is refused (`BackendRestorable`), and the add form offers to
+/// restore it: pressed, the removed gateway returns with its account, and
+/// the form closes. (Real core: the holdings and the refusal are app-core's.)
+#[gpui::test]
+fn backends_a_gateway_removed_with_an_account_is_restored_from_the_add_form(
+    cx: &mut TestAppContext,
+) {
+    use eidola_gui::backends_settings::AddKind;
+    use eidola_gui::stores::BackendOp;
+
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    // A gateway with an account, removed keeping it.
+    core.runtime()
+        .block_on(core.add_backend(eidola_app_core::NewBackend {
+            id: "staging".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            display_name: String::new(),
+            base_url: Some("https://127.0.0.1:1/v1".into()),
+            api_key: None,
+            model_overrides: None,
+        }))
+        .expect("add the gateway");
+    core.runtime()
+        .block_on(core.set_account_credentials("staging", "acct".into(), "secret".into()))
+        .expect("link an account");
+    core.runtime()
+        .block_on(core.remove_backend_keeping_holdings("staging".into()))
+        .expect("remove it keeping the account");
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    load_the_registry(cx, &stores);
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_add(AddKind::EidolaGateway, window, cx));
+        let (id_in, _, _) = pane.read(cx).add_inputs_for_test().expect("the form");
+        id_in.update(cx, |s, cx| s.set_value("staging", window, cx));
+        pane.update(cx, |p, cx| p.submit_add(window, cx));
+    })
+    .unwrap();
+    wait_until(cx, "the add is refused as restorable", |cx| {
+        stores.backends.read_with(cx, |b, _| {
+            matches!(
+                b.op_error(&BackendOp::Add),
+                Some(eidola_app_core::error::AppError::BackendRestorable { .. })
+            )
+        })
+    });
+    cx.run_until_parked();
+    pane.read_with(cx, |p, _| {
+        assert_eq!(p.adding(), Some(AddKind::EidolaGateway), "the form stays")
+    });
+
+    pane.update(cx, |p, cx| p.restore_from_add("staging".into(), cx));
+    wait_until(cx, "the form closes once restored", |cx| {
+        pane.read_with(cx, |p, _| p.adding().is_none())
+    });
+    stores.backends.read_with(cx, |b, _| {
+        assert!(
+            b.op_error(&BackendOp::Add).is_none(),
+            "{:?}",
+            b.op_error(&BackendOp::Add)
+        )
+    });
+    assert!(
+        core.runtime()
+            .block_on(core.account_state("staging"))
+            .expect("read the account")
+            .has_account(),
+        "the account came back with it"
     );
 }
 

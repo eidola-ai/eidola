@@ -211,3 +211,41 @@ backends-local-url-lead = Pega un enlace directo a un .gguf o la página de un a
 backends-local-url-name = URL del modelo
 backends-local-download = Descargar
 backends-local-download-name = Descargar desde la URL
+
+## Pasarelas de Eidola añadidas
+
+backends-kind-gateway = Pasarela de Eidola
+backends-add-gateway-url-hint = Opcional. Déjalo vacío para usar la dirección propia de Eidola.
+backends-add-gateway-note = Todo lo demás (las mediciones con las que se comprueba, los certificados de hardware) sigue a esta versión de la app hasta que lo cambies en los ajustes de la propia pasarela.
+backends-add-restore = Restaurar { $backend }
+backends-gateway-subtitle = Una pasarela de Eidola, comprobada con las mediciones de esta compilación salvo que se indique otra cosa abajo. Sus modelos se nombran como <model>@{ $backend }.
+backends-gateway-disabled = Esta pasarela está desactivada: no se le envía nada, y su cuenta y su monedero quedan como están.
+backends-eidola-url-gateway = La dirección de esta pasarela. La propia de Eidola es { $pin }.
+backends-holding-account = Una cuenta
+backends-holding-credits = { $credits } créditos
+backends-holding-spending = { $count ->
+        [one] 1 solicitud en curso o reembolso pendiente
+       *[other] { $count } solicitudes en curso o reembolsos pendientes
+    }
+backends-holding-issuances = { $count ->
+        [one] 1 compra de créditos aún sin respuesta
+       *[other] { $count } compras de créditos aún sin respuesta
+    }
+backends-holding-history = { $count ->
+        [one] El historial de 1 credencial
+       *[other] El historial de { $count } credenciales
+    }
+backends-removal-checking = Comprobando qué guarda esta pasarela…
+backends-removal-name = Quitar { $name }
+backends-removal-title = { $name } guarda cosas que quitarla conservaría
+backends-removal-body = Al quitarla, todo esto se conserva en este ordenador. Vuelve, tal como estaba, si añades de nuevo un backend llamado { $backend }.
+backends-removal-export = Guardar el archivo de recuperación de la cuenta
+backends-removal-export-name = Guardar la cuenta de esta pasarela en un archivo de recuperación
+backends-removal-saving = Guardando…
+backends-removal-saved = Guardado en { $path }. Guárdalo en un lugar seguro: contiene el secreto de la cuenta.
+backends-removal-confirm = Quitar y conservarlos
+backends-removal-confirm-name = Quitar { $name }, conservando su cuenta y su monedero
+backends-removal-keep = Mantener la pasarela
+backends-removal-cancel-name = Mantener { $name }
+backends-refused-held = { $backend } guarda ahora { $holdings }. Ábrela y elige Quitar de nuevo para ver qué se conservaría.
+backends-refused-restorable = Un backend quitado llamado { $backend } aún guarda { $holdings }. Restáuralo para recuperarlos, o añade este con otro nombre.

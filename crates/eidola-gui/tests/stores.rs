@@ -80,8 +80,8 @@ fn launch_order_does_not_starve_models(cx: &mut TestAppContext) {
     // Launch sequence, in the order `lib.rs::run()` issues it: startup wallet
     // recovery first, then the first chat window triggers the models refresh.
     stores.wallet.update(cx, |s, cx| {
-        s.refresh(cx);
-        s.recover(cx, |_, _, _| {});
+        s.refresh(eidola_app_core::EIDOLA_BACKEND_ID, cx);
+        s.recover(eidola_app_core::EIDOLA_BACKEND_ID, cx, |_, _, _| {});
     });
     stores.models.update(cx, |s, cx| s.refresh(cx));
 
@@ -98,7 +98,10 @@ fn launch_order_does_not_starve_models(cx: &mut TestAppContext) {
         );
     });
     stores.wallet.read_with(cx, |w, _| {
-        assert!(w.is_loading(), "wallet recovery is also live, concurrently")
+        assert!(
+            w.is_loading(eidola_app_core::EIDOLA_BACKEND_ID),
+            "wallet recovery is also live, concurrently"
+        )
     });
 }
 
@@ -112,22 +115,24 @@ fn bus_bridge_dispatches_wallet_change(cx: &mut TestAppContext) {
     let (stores, _backing) = backed_stores(cx);
 
     // Idle to start: nothing refreshed yet.
-    stores.wallet.read_with(cx, |w, _| assert!(!w.is_loading()));
-    stores
-        .account
-        .read_with(cx, |a, _| assert!(!a.balances().is_loading()));
+    stores.wallet.read_with(cx, |w, _| {
+        assert!(!w.is_loading(eidola_app_core::EIDOLA_BACKEND_ID))
+    });
+    stores.account.read_with(cx, |a, _| {
+        assert!(!a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading())
+    });
 
     // A wallet change routes only to the wallet store.
     cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Wallet), cx));
     stores.wallet.read_with(cx, |w, _| {
         assert!(
-            w.is_loading(),
+            w.is_loading(eidola_app_core::EIDOLA_BACKEND_ID),
             "a Change::Wallet must drive WalletStore::refresh"
         );
     });
     stores.account.read_with(cx, |a, _| {
         assert!(
-            !a.balances().is_loading(),
+            !a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading(),
             "a Change::Wallet must NOT touch the account store"
         );
     });
@@ -135,9 +140,9 @@ fn bus_bridge_dispatches_wallet_change(cx: &mut TestAppContext) {
     // A `Lagged` signal (None) refreshes everything — every store kicks a
     // fresh load.
     cx.update(|cx| stores::dispatch_change_for_test(&stores, None, cx));
-    stores
-        .account
-        .read_with(cx, |a, _| assert!(a.balances().is_loading()));
+    stores.account.read_with(cx, |a, _| {
+        assert!(a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading())
+    });
     stores
         .models
         .read_with(cx, |m, _| assert!(m.models().is_loading()));
@@ -445,22 +450,28 @@ fn refresh_supersede_cancels_predecessor(cx: &mut TestAppContext) {
     let (stores, _backing) = backed_stores(cx);
 
     // First refresh starts a task and enters Loading.
-    stores.account.update(cx, |s, cx| s.refresh_balances(cx));
-    stores
-        .account
-        .read_with(cx, |a, _| assert!(a.balances().is_loading()));
+    stores.account.update(cx, |s, cx| {
+        s.refresh_balances(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
+    stores.account.read_with(cx, |a, _| {
+        assert!(a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading())
+    });
 
     // Second refresh replaces the slot — the predecessor's `Task` is dropped
     // (cancelled). The cell is still `Loading` with exactly one live task, and
     // crucially never carries a value (no stale write could have interleaved).
-    stores.account.update(cx, |s, cx| s.refresh_balances(cx));
+    stores.account.update(cx, |s, cx| {
+        s.refresh_balances(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
     stores.account.read_with(cx, |a, _| {
         assert!(
-            a.balances().is_loading(),
+            a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading(),
             "the surviving (latest) task leaves the cell Loading"
         );
         assert!(
-            a.balances().value().is_none(),
+            a.balances(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none(),
             "supersede is keep-newest — no cancelled predecessor can interleave a value"
         );
     });
@@ -2495,6 +2506,7 @@ fn an_identity_switch_drops_the_previous_accounts_subscription(cx: &mut TestAppC
 
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             Loadable::loaded(SubscriptionInfo {
                 state: SubscriptionState::Active,
                 status: Some("active".into()),
@@ -2504,20 +2516,28 @@ fn an_identity_switch_drops_the_previous_accounts_subscription(cx: &mut TestAppC
         );
     });
     stores.account.read_with(cx, |s, _| {
-        assert!(s.subscription().value().is_some(), "fixture is in place");
+        assert!(
+            s.subscription(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_some(),
+            "fixture is in place"
+        );
     });
 
-    stores
-        .account
-        .update(cx, |s, cx| s.account_identity_changed(cx));
+    stores.account.update(cx, |s, cx| {
+        s.account_identity_changed(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
 
     stores.account.read_with(cx, |s, _| {
         assert!(
-            s.subscription().value().is_none(),
+            s.subscription(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none(),
             "the previous account's standing must be gone, not merely stale"
         );
         assert!(
-            s.subscription().is_loading(),
+            s.subscription(eidola_app_core::EIDOLA_BACKEND_ID)
+                .is_loading(),
             "and the new account's standing must already be on its way"
         );
     });
@@ -2539,6 +2559,7 @@ fn a_refused_account_operation_leaves_the_subscription_alone(cx: &mut TestAppCon
 
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             Loadable::loaded(SubscriptionInfo {
                 state: SubscriptionState::Active,
                 status: Some("active".into()),
@@ -2551,20 +2572,29 @@ fn a_refused_account_operation_leaves_the_subscription_alone(cx: &mut TestAppCon
     // Both doors an onboarding reader can take. Neither may touch the cell:
     // whether they succeed is decided in app-core, and only the success path
     // is an identity change.
-    let _create = stores
-        .account
-        .read_with(cx, |s, _| s.request_account_create(Vec::new()));
+    let _create = stores.account.read_with(cx, |s, _| {
+        s.request_account_create(eidola_app_core::EIDOLA_BACKEND_ID, Vec::new())
+    });
     let _verify = stores.account.read_with(cx, |s, _| {
-        s.request_verify_account("acct".into(), "secret".into())
+        s.request_verify_account(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            "acct".into(),
+            "secret".into(),
+        )
     });
 
     stores.account.read_with(cx, |s, _| {
         assert!(
-            matches!(s.subscription(), Loadable::Loaded { .. }),
+            matches!(
+                s.subscription(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::Loaded { .. }
+            ),
             "a request that may be refused must not blank the standing"
         );
         assert_eq!(
-            s.subscription().value().map(|v| v.state),
+            s.subscription(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .map(|v| v.state),
             Some(SubscriptionState::Active),
             "and it must be the same standing, untouched"
         );

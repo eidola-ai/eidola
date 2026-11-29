@@ -5,6 +5,16 @@
 //! onboarding presentation (`crate::plans`) so purchase looks the same
 //! everywhere. Reset is destructive-ish (it forgets the local account keys),
 //! so it sits behind a two-step inline confirm — no modal.
+//!
+//! **One gateway's account at a time.** With one Eidola gateway enabled the
+//! pane is exactly that gateway's; with more, a quiet switcher at the top
+//! chooses which (`crate::gateway_switch`). Every read and write names the
+//! chosen gateway, and the store keys its cells by it, so a read for the
+//! gateway just left lands in that gateway's cell and never on this page.
+//! What the pane has set in motion for an account (a reveal, an armed reset,
+//! a checkout or portal on its way) belongs to the gateway it was set in
+//! motion on: a switch drops it, and a landing from before the switch is
+//! refused by its generation (`selection_generation`).
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{CheckoutMint, PortalMint, SubscriptionState};
@@ -25,7 +35,7 @@ use gpui_component::{
 
 use crate::plans::{self, format_credits};
 use crate::probe::Probe as _;
-use crate::stores::{AccountStore, ConfigStore};
+use crate::stores::{AccountStore, BackendsStore, ConfigStore};
 
 /// Shown when a checkout or portal link comes back for an account that is no
 /// longer the configured one. The link is discarded, and saying so beats a
@@ -36,6 +46,16 @@ pub(crate) const STALE_MINT: &str =
 pub struct AccountView {
     config: Entity<ConfigStore>,
     account: Entity<AccountStore>,
+    backends: Entity<BackendsStore>,
+    /// The gateway the reader chose; [`Self::backend`] falls back from it to
+    /// the first enabled gateway when it is not one.
+    selected: String,
+    /// The gateway the page last showed — what a change of [`Self::backend`]
+    /// is noticed against.
+    shown: String,
+    /// Bumped whenever the page starts showing another gateway. A view-owned
+    /// task captures it as it leaves and lands only if it still matches.
+    selection_generation: u64,
     /// Two-step reset: the first click arms this; the second actually
     /// resets. Any other interaction (cancel) disarms.
     confirm_reset: bool,
@@ -63,11 +83,18 @@ impl AccountView {
     pub fn new(stores: crate::stores::Stores, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = stores.config.clone();
         let account = stores.account.clone();
+        let backends = stores.backends.clone();
         let account_id_input = cx.new(|cx| InputState::new(window, cx));
         let account_secret_input = cx.new(|cx| InputState::new(window, cx).masked(true));
         let _subscriptions = vec![
             cx.observe(&config, |_, _, cx| cx.notify()),
             cx.observe(&account, |_, _, cx| cx.notify()),
+            // The registry decides which gateways can be chosen; a chosen one
+            // that is disabled or removed falls back to the first enabled.
+            cx.observe(&backends, |this, _, cx| {
+                this.sync_selection(cx);
+                cx.notify();
+            }),
             cx.subscribe_in(
                 &account_id_input,
                 window,
@@ -92,9 +119,14 @@ impl AccountView {
         // *window* opens, so a constructor-time read is a read for a reader
         // who may never come, and the only one they ever get if they do —
         // see `pane_activated`.
+        let seeded = eidola_app_core::EIDOLA_BACKEND_ID.to_string();
         Self {
             config,
             account,
+            backends,
+            selected: seeded.clone(),
+            shown: seeded,
+            selection_generation: 0,
             confirm_reset: false,
             checkout_pending: None,
             checkout_error: None,
@@ -127,19 +159,57 @@ impl AccountView {
     /// quickly replaces an in-flight read rather than stacking on it, and a
     /// re-read over a value renders `Loaded { stale }` — never a blank.
     pub fn pane_activated(&mut self, cx: &mut Context<Self>) {
-        let has_account = self
-            .config
-            .read(cx)
-            .state()
-            .map(|s| s.has_account)
-            .unwrap_or(false);
+        self.sync_selection(cx);
+        self.read_gateway(cx);
+    }
+
+    /// Ask for everything the page shows about the chosen gateway.
+    fn read_gateway(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend(cx);
+        let has_account = self.config.read(cx).account(&backend).has_account();
         self.account.update(cx, |s, cx| {
-            s.refresh_prices(cx);
+            s.refresh_prices(&backend, cx);
             if has_account {
-                s.refresh_balances(cx);
-                s.refresh_subscription(cx);
+                s.refresh_balances(&backend, cx);
+                s.refresh_subscription(&backend, cx);
             }
         });
+    }
+
+    /// The gateway whose account the page shows: the chosen one while it is
+    /// an enabled gateway, else the first enabled one, else the seeded one.
+    pub fn backend(&self, cx: &App) -> String {
+        crate::gateway_switch::effective(self.backends.read(cx), &self.selected)
+    }
+
+    /// Choose the gateway whose account the page shows.
+    pub fn select_gateway(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.selected = id.to_string();
+        if self.sync_selection(cx) {
+            self.read_gateway(cx);
+        }
+        cx.notify();
+    }
+
+    /// Notice the page has come to show another gateway (a choice, or the
+    /// chosen one leaving the registry): everything set in motion for the
+    /// previous one's account goes, and the generation moves so a landing
+    /// from before is refused. Answers whether it moved.
+    fn sync_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = self.backend(cx);
+        if now == self.shown {
+            return false;
+        }
+        self.shown = now;
+        self.selection_generation += 1;
+        self.forget_account_scoped_view_state();
+        true
+    }
+
+    /// Test seam: the current selection generation.
+    #[doc(hidden)]
+    pub fn selection_generation_for_test(&self) -> u64 {
+        self.selection_generation
     }
 
     // --- Reset flow (public so behavior tests drive the same path) -------
@@ -163,7 +233,9 @@ impl AccountView {
             return;
         }
         self.confirm_reset = false;
-        self.account.update(cx, |s, cx| s.reset_account(cx));
+        let backend = self.backend(cx);
+        self.account
+            .update(cx, |s, cx| s.reset_account(&backend, cx));
         cx.notify();
     }
 
@@ -185,10 +257,12 @@ impl AccountView {
         self.checkout_error = None;
         cx.notify();
 
-        let Some(rx) = self.account.read(cx).request_checkout(price_id) else {
+        let backend = self.backend(cx);
+        let Some(rx) = self.account.read(cx).request_checkout(&backend, price_id) else {
             // Stub core: the in-flight marker above is the observable state.
             return;
         };
+        let generation = self.selection_generation;
         // Own the await in the view's own slot — the checkout request dies
         // with this window (per the doctrine's `request_*` shape).
         self.checkout_task = Some(cx.spawn(
@@ -198,9 +272,24 @@ impl AccountView {
                         message: "checkout task cancelled".into(),
                     })
                 });
-                let _ = this.update(cx, |this, cx| this.finish_checkout(res, cx));
+                let _ = this.update(cx, |this, cx| this.land_checkout(generation, res, cx));
             },
         ));
+    }
+
+    /// Land a checkout mint issued under `generation`. One issued for a
+    /// gateway the page has since moved off lands nowhere: its link belongs to
+    /// another account, and its pending marker was dropped with the switch.
+    pub fn land_checkout(
+        &mut self,
+        generation: u64,
+        res: Result<CheckoutMint, AppError>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.selection_generation {
+            return;
+        }
+        self.finish_checkout(res, cx);
     }
 
     /// Land a checkout mint. Public so behavior tests drive the same path the
@@ -254,10 +343,12 @@ impl AccountView {
         self.manage_error = None;
         cx.notify();
 
-        let Some(rx) = self.account.read(cx).request_portal() else {
+        let backend = self.backend(cx);
+        let Some(rx) = self.account.read(cx).request_portal(&backend) else {
             // Stub core: the in-flight marker above is the observable state.
             return;
         };
+        let generation = self.selection_generation;
         self.manage_task = Some(cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let res = rx.await.unwrap_or_else(|_| {
@@ -265,7 +356,11 @@ impl AccountView {
                         message: "billing portal task cancelled".into(),
                     })
                 });
-                let _ = this.update(cx, |this, cx| this.finish_manage(res, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if generation == this.selection_generation {
+                        this.finish_manage(res, cx)
+                    }
+                });
             },
         ));
     }
@@ -305,9 +400,8 @@ impl AccountView {
     /// stub's answer — see [`AccountStore::account_fingerprint`], which reads
     /// past it.
     fn cached_credentials(&self, cx: &App) -> Option<(String, String)> {
-        let config = self.config.read(cx);
-        let state = config.state()?;
-        Some((state.account_id.clone()?, state.account_secret.clone()?))
+        let account = self.config.read(cx).account(&self.backend(cx));
+        Some((account.account_id?, account.account_secret?))
     }
 
     /// Whether a link the mint signed for `minted_for` still belongs to the
@@ -331,21 +425,17 @@ impl AccountView {
     fn mint_is_current(&self, minted_for: &str, cx: &App) -> bool {
         let fallback = self.cached_credentials(cx);
         self.account.read(cx).mint_is_current(
+            &self.backend(cx),
             minted_for,
             fallback.as_ref().map(|(i, s)| (i.as_str(), s.as_str())),
         )
     }
 
     fn account_credentials(&self, cx: &App) -> (Option<SharedString>, Option<SharedString>) {
-        let config = self.config.read(cx);
-        let state = config.state();
+        let account = self.config.read(cx).account(&self.backend(cx));
         (
-            state
-                .and_then(|s| s.account_id.as_ref())
-                .map(|s| SharedString::from(s.clone())),
-            state
-                .and_then(|s| s.account_secret.as_ref())
-                .map(|s| SharedString::from(s.clone())),
+            account.account_id.map(SharedString::from),
+            account.account_secret.map(SharedString::from),
         )
     }
 
@@ -422,28 +512,30 @@ impl AccountView {
 
 impl Render for AccountView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_selection(cx);
         self.sync_account_credential_inputs(window, cx);
         let theme = cx.theme();
-        let has_account = self
-            .config
-            .read(cx)
-            .state()
-            .map(|s| s.has_account)
-            .unwrap_or(false);
+        let backend = self.backend(cx);
+        let seeded = backend == eidola_app_core::EIDOLA_BACKEND_ID;
+        let has_account = self.config.read(cx).account(&backend).has_account();
         let account = self.account.read(cx);
-        let balances = account.balances().value().cloned();
-        let prices = account.prices().value().cloned().unwrap_or_default();
-        let busy = account.is_loading();
-        let subscription = account.subscription().value().cloned();
+        let balances = account.balances(&backend).value().cloned();
+        let prices = account
+            .prices(&backend)
+            .value()
+            .cloned()
+            .unwrap_or_default();
+        let busy = account.is_loading(&backend);
+        let subscription = account.subscription(&backend).value().cloned();
         // Every error this pane shows goes through the transport's words
         // first — an account read over Tor or the SOCKS pool fails in their
         // terms — pinned to English with the rest of the page.
         let english = crate::network_copy::Voice::english();
         let subscription_error = account
-            .subscription()
+            .subscription(&backend)
             .error()
             .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
-        let subscription_loading = account.subscription().is_loading();
+        let subscription_loading = account.subscription(&backend).is_loading();
         // Only an answered *and* affirmative read filters the plans. An
         // unanswered or failed one leaves every plan offered: the server is
         // the authority on whether a second subscription is allowed, and it
@@ -453,17 +545,28 @@ impl Render for AccountView {
             .as_ref()
             .is_some_and(|s| s.state == SubscriptionState::Active);
         let core_error = account
-            .balances()
+            .balances(&backend)
             .error()
-            .or_else(|| account.prices().error())
+            .or_else(|| account.prices(&backend).error())
             .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
         // The last account create/reset failure, if any — surfaced so the
         // Settings button never silently does nothing (honest-states rule).
         let account_op_error = account
-            .account_op_error()
+            .account_op_error(&backend)
             .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
 
         let mut col = v_flex().px_6().py_5().gap_4().w_full();
+        // The switcher, only while there is a choice to make.
+        if let Some(switcher) = crate::gateway_switch::switcher(
+            "settings/account/gateway",
+            self.backends.read(cx),
+            &backend,
+            crate::gateway_switch::Surface::Account,
+            cx.listener(|this, id: &String, _, cx| this.select_gateway(id, cx)),
+            cx,
+        ) {
+            col = col.child(switcher);
+        }
 
         // --- Account ----------------------------------------------------
         col = col.child(section_header("Account", cx));
@@ -574,6 +677,25 @@ impl Render for AccountView {
                 );
             }
             col = col.child(account_block);
+        } else if !seeded {
+            // Get Started — the one door that shows the documents an account
+            // creation accepts — is about the seeded gateway. An added
+            // gateway's account is created or linked where that consent is
+            // also shown: the command line.
+            col = col.child(
+                div()
+                    .id("account-gateway-none")
+                    .probe(
+                        "settings/account/gateway-none",
+                        gpui::Role::Label,
+                        crate::gateway_switch::no_account_text(self.backends.read(cx), &backend),
+                    )
+                    .text_color(theme.muted_foreground)
+                    .child(crate::gateway_switch::no_account_text(
+                        self.backends.read(cx),
+                        &backend,
+                    )),
+            );
         } else {
             col = col
                 .child(div().text_color(theme.muted_foreground).child(format!(
@@ -708,7 +830,9 @@ impl Render for AccountView {
                         .hover(|s| s.text_color(theme.foreground))
                         .child("Refresh")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.account.update(cx, |s, cx| s.refresh_balances(cx));
+                            let backend = this.backend(cx);
+                            this.account
+                                .update(cx, |s, cx| s.refresh_balances(&backend, cx));
                         })),
                 ),
             );
@@ -744,7 +868,9 @@ impl Render for AccountView {
                     "Retry",
                     cx,
                     cx.listener(|this, _, _, cx| {
-                        this.account.update(cx, |s, cx| s.refresh_subscription(cx));
+                        let backend = this.backend(cx);
+                        this.account
+                            .update(cx, |s, cx| s.refresh_subscription(&backend, cx));
                     }),
                 ));
             } else if subscription_loading {
@@ -911,7 +1037,9 @@ impl Render for AccountView {
                             .hover(|s| s.text_color(theme.foreground))
                             .child("Check again")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.account.update(cx, |s, cx| s.refresh_subscription(cx));
+                                let backend = this.backend(cx);
+                                this.account
+                                    .update(cx, |s, cx| s.refresh_subscription(&backend, cx));
                             })),
                     ),
                 );

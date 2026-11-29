@@ -21,9 +21,11 @@ use std::sync::Arc;
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
-    AppCore, BackendInfo, BackendTransport, BackendUpdate, NewBackend, TransportSetting,
+    AppCore, BackendHoldings, BackendInfo, BackendKind, BackendTransport, BackendUpdate,
+    NewBackend, TransportSetting,
 };
 use gpui::{Context, Task};
+use tokio::sync::oneshot;
 
 use crate::bridge::bridge;
 use crate::loadable::Loadable;
@@ -113,6 +115,30 @@ impl BackendsStore {
         self.backends = backends;
     }
 
+    /// The Eidola gateways in registry order: the seeded one first.
+    pub fn gateways(&self) -> Vec<&BackendInfo> {
+        self.list()
+            .iter()
+            .filter(|b| b.kind == BackendKind::Eidola)
+            .collect()
+    }
+
+    /// The enabled Eidola gateways, in registry order — the ones an account
+    /// and a wallet can be shown for.
+    pub fn enabled_gateways(&self) -> Vec<&BackendInfo> {
+        self.gateways().into_iter().filter(|b| b.enabled).collect()
+    }
+
+    /// Whether any Eidola gateway is enabled. Optimistic (`true`) until the
+    /// registry has answered, like [`Self::is_enabled`], so launch-time
+    /// gating does not flicker.
+    pub fn any_gateway_enabled(&self) -> bool {
+        if !self.backends.has_value() {
+            return true;
+        }
+        !self.enabled_gateways().is_empty()
+    }
+
     /// The backend list as a slice (empty unless loaded).
     pub fn list(&self) -> &[BackendInfo] {
         self.backends.value().map(|v| v.as_slice()).unwrap_or(&[])
@@ -200,6 +226,44 @@ impl BackendsStore {
         });
     }
 
+    /// Bring back a removed backend that still holds an account or a wallet,
+    /// as it was. Reported under the add form, the door it is offered from.
+    pub fn restore(&mut self, id: String, cx: &mut Context<Self>) {
+        let key = format!("add:{id}");
+        self.run_op(key, BackendOp::Add, None, cx, move |c| async move {
+            c.restore_backend(id).await.map(|_| ())
+        });
+    }
+
+    /// What a removal of `id` would put out of reach: its account and its
+    /// wallet. The caller awaits the answer in its own slot. `None` on a stub.
+    pub fn request_holdings(
+        &self,
+        id: String,
+    ) -> Option<oneshot::Receiver<Result<BackendHoldings, AppError>>> {
+        let core = self.app_core.clone()?;
+        let (tx, rx) = oneshot::channel();
+        core.runtime().handle().clone().spawn(async move {
+            let _ = tx.send(core.backend_holdings(id).await);
+        });
+        Some(rx)
+    }
+
+    /// Write `id`'s linked account to a recovery file beside the profile's
+    /// config, owner-only; answers where. The caller awaits in its own slot.
+    /// `None` on a stub.
+    pub fn request_export_account(
+        &self,
+        id: String,
+    ) -> Option<oneshot::Receiver<Result<std::path::PathBuf, AppError>>> {
+        let core = self.app_core.clone()?;
+        let (tx, rx) = oneshot::channel();
+        core.runtime().handle().clone().spawn(async move {
+            let _ = tx.send(core.export_account(&id, None).await);
+        });
+        Some(rx)
+    }
+
     /// Enable/disable a backend (singletons included).
     pub fn set_enabled(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
         // Optimistic flip so the toggle answers immediately; the bus-driven
@@ -243,6 +307,24 @@ impl BackendsStore {
         let op = BackendOp::Remove(id.clone());
         self.run_op(key, op, undo, cx, move |c| async move {
             c.remove_backend(id).await
+        });
+    }
+
+    /// Remove a gateway **keeping what it holds**: the soft removal whose
+    /// account and wallet come back if it is added again under the same name.
+    /// The explicit door, reached only after the reader has been shown what
+    /// stays; reported under the row's Remove like the plain one.
+    pub fn remove_keeping_holdings(&mut self, id: String, cx: &mut Context<Self>) {
+        let mut undo = None;
+        if let Some(list) = self.backends.value_mut()
+            && let Some(at) = list.iter().position(|b| b.id == id)
+        {
+            undo = Some(Undo::Removed(Box::new(list.remove(at))));
+        }
+        let key = format!("remove:{id}");
+        let op = BackendOp::Remove(id.clone());
+        self.run_op(key, op, undo, cx, move |c| async move {
+            c.remove_backend_keeping_holdings(id).await
         });
     }
 
