@@ -2090,6 +2090,11 @@ A paragraph with `inline code`, a [link](https://example.com) and \"quotes\".
   with a second paragraph
 
 - and another
+
+Tasks:
+
+- [ ] a task to do
+- [x] a task done
 ",
     ),
     (

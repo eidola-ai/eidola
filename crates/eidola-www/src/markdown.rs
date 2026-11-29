@@ -119,6 +119,7 @@ fn options() -> Options {
     options.insert(Options::ENABLE_SMART_PUNCTUATION);
     options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
     options.insert(Options::ENABLE_GFM);
+    options.insert(Options::ENABLE_TASKLISTS);
     options
 }
 
@@ -254,6 +255,49 @@ fn mark_ordered_list_widths(events: &mut [Event]) {
         events[i] = Event::Html(CowStr::from(format!(
             "<ol{start_attr} class=\"digits-{digits}\">\n"
         )));
+    }
+}
+
+/// Mark task items as the app draws them: the checkbox is the item's
+/// marker (`☐ ` / `☑ ` where a bullet would be), and a list holding any
+/// task is indented for the `- [ ] ` its source spells, as the app indents
+/// it. Classes `site.css` styles; the checkbox itself stays, hidden from
+/// sight, for what reads the page aloud.
+fn mark_task_lists(events: &mut [Event]) {
+    // A tight item's marker follows its start; a loose item's (items a
+    // blank line apart) opens the item's paragraph.
+    let task_of = |events: &[Event], item: usize| match (events.get(item + 1), events.get(item + 2))
+    {
+        (Some(Event::TaskListMarker(done)), _) => Some(*done),
+        (Some(Event::Start(Tag::Paragraph)), Some(Event::TaskListMarker(done))) => Some(*done),
+        _ => None,
+    };
+    for i in 0..events.len() {
+        if matches!(events[i], Event::Start(Tag::Item))
+            && let Some(done) = task_of(events, i)
+        {
+            let class = if done { "task done" } else { "task" };
+            events[i] = Event::Html(CowStr::from(format!("<li class=\"{class}\">")));
+        }
+        if !matches!(events[i], Event::Start(Tag::List(None))) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut has_task = false;
+        for (j, ev) in events.iter().enumerate().skip(i + 1) {
+            match ev {
+                Event::Start(Tag::List(_)) => depth += 1,
+                Event::End(TagEnd::List(_)) if depth == 0 => break,
+                Event::End(TagEnd::List(_)) => depth -= 1,
+                Event::Start(Tag::Item) if depth == 0 => {
+                    has_task |= task_of(events, j).is_some();
+                }
+                _ => {}
+            }
+        }
+        if has_task {
+            events[i] = Event::Html(CowStr::from("<ul class=\"tasks\">\n"));
+        }
     }
 }
 
@@ -441,6 +485,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
     }
 
     mark_ordered_list_widths(&mut events);
+    mark_task_lists(&mut events);
     frame_code_blocks(&mut events);
 
     let mut out = String::new();
@@ -624,6 +669,26 @@ mod tests {
             "{}",
             r.html
         );
+    }
+
+    #[test]
+    fn task_items_carry_their_state_as_classes() {
+        let r = render("- [ ] todo\n- [x] done\n- plain\n", "").unwrap();
+        assert!(r.html.contains("<ul class=\"tasks\">"), "{}", r.html);
+        assert!(
+            r.html
+                .contains("<li class=\"task\"><input disabled=\"\" type=\"checkbox\"/>"),
+            "{}",
+            r.html
+        );
+        assert!(r.html.contains(
+            "<li class=\"task done\"><input disabled=\"\" type=\"checkbox\" checked=\"\"/>"
+        ));
+        assert!(r.html.contains("<li>plain</li>"));
+        let r = render("- [ ] one\n\n- [x] two\n", "").unwrap();
+        assert!(r.html.contains("<ul class=\"tasks\">"), "{}", r.html);
+        assert!(r.html.contains("<li class=\"task\">"), "{}", r.html);
+        assert!(r.html.contains("<li class=\"task done\">"), "{}", r.html);
     }
 
     #[test]

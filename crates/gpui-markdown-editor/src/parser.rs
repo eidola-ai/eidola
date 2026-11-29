@@ -855,7 +855,15 @@ impl<'a> Walker<'a> {
     /// (immediately after the bullet) and hides them as task-marker
     /// chrome separately from the bullet's own hide pass.
     fn set_task_marker(&mut self, checked: bool, _marker_range: &Range<usize>) {
-        let Some(frame) = self.stack.last_mut() else {
+        // A tight item reports its marker directly; a loose one (items a
+        // blank line apart) reports it as the first thing in the item's
+        // paragraph. Either way the task belongs to the item.
+        let depth = self.stack.len();
+        let item = match self.stack.last().map(|f| &f.node.kind) {
+            Some(NodeKind::Paragraph) if depth >= 2 => depth - 2,
+            _ => depth.wrapping_sub(1),
+        };
+        let Some(frame) = self.stack.get_mut(item) else {
             return;
         };
         let NodeKind::ListItem { task, .. } = &mut frame.node.kind else {

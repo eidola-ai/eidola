@@ -523,3 +523,32 @@ fn a_soft_wrapped_paragraph_reads_as_one_line(cx: &mut TestAppContext) {
         "a hard break still breaks"
     );
 }
+
+/// A task in a loose list (items a blank line apart) is still a task:
+/// pulldown reports its marker inside the item's paragraph rather than
+/// directly in the item.
+#[test]
+fn a_loose_task_item_is_a_task() {
+    let markdown = "- [ ] one\n\n- [x] two\n";
+    let state = EditorState::with_markdown(markdown);
+    let tree = gpui_markdown_editor::parse(&state.markdown);
+    let tasks: Vec<Option<bool>> = tree[0]
+        .children
+        .iter()
+        .filter_map(|n| match n.kind {
+            gpui_markdown_editor::NodeKind::ListItem { task, .. } => Some(task),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tasks, vec![Some(false), Some(true)]);
+    // …and its `[ ] ` bytes are the checkbox, not text.
+    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree);
+    let one = markdown.find("one").unwrap();
+    let block = spec
+        .blocks
+        .iter()
+        .find(|b| b.source_range.contains(&one))
+        .expect("the item's block");
+    let bracket = markdown.find("[ ]").unwrap();
+    assert!(block.has_hidden_range(bracket..bracket + 4), "{block:?}");
+}
