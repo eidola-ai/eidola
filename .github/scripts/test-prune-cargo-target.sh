@@ -17,6 +17,10 @@ wasm_hash=4444444444444444
 stale_hash=5555555555555555
 member_hash=6666666666666666
 path_hash=7777777777777777
+tool_bin_hash=8888888888888888
+tool_lib_hash=9999999999999999
+decoy_hash=aaaaaaaaaaaaaaaa
+deny_hash=bbbbbbbbbbbbbbbb
 
 fixture() {
   local t="$tmpdir/target"
@@ -48,6 +52,22 @@ fixture() {
   # A path dependency outside the workspace, rebuilt from its checkout too.
   touch "$t/debug/deps/libvendored-$path_hash.rlib"
   mkdir -p "$t/debug/.fingerprint/vendored-$path_hash"
+  # A registry package built by `-p` (a dev tool): its binary and library
+  # are root units, which cargo names by unhashed copies outside `deps`.
+  # Beside them, the same tool's binary from another build, the same size
+  # but other bytes, which only the contents tell apart.
+  printf 'tool binary, this build\n' > "$t/debug/deps/rumdl-$tool_bin_hash"
+  printf 'tool binary, that build\n' > "$t/debug/deps/rumdl-$decoy_hash"
+  cp "$t/debug/deps/rumdl-$tool_bin_hash" "$t/debug/rumdl"
+  printf 'tool library\n' > "$t/debug/deps/librumdl_lib-$tool_lib_hash.rlib"
+  cp "$t/debug/deps/librumdl_lib-$tool_lib_hash.rlib" "$t/debug/librumdl_lib.rlib"
+  touch "$t/debug/deps/rumdl-$tool_bin_hash.d" "$t/debug/deps/librumdl_lib-$tool_lib_hash.d"
+  # A binary whose name has a dash: its hashed file is named for the crate.
+  printf 'other tool binary\n' > "$t/debug/deps/cargo_deny-$deny_hash"
+  cp "$t/debug/deps/cargo_deny-$deny_hash" "$t/debug/cargo-deny"
+  mkdir -p "$t/debug/.fingerprint/cargo-deny-$deny_hash"
+  mkdir -p "$t/debug/.fingerprint/rumdl-$tool_bin_hash" "$t/debug/.fingerprint/rumdl-$tool_lib_hash" \
+    "$t/debug/.fingerprint/rumdl-$decoy_hash"
   # Top-level outputs of a profile.
   touch "$t/debug/eidola-cli" "$t/debug/eidola-cli.d" "$t/debug/.cargo-lock"
 }
@@ -60,8 +80,9 @@ EOF
 
 # The messages of one build, shaped as cargo writes them: the used library,
 # its build script (named by its unhashed hard link, inside the hashed
-# directory) and that script's run, the wasm32 library, and a workspace unit
-# and a path dependency, which name nothing to keep.
+# directory) and that script's run, the wasm32 library, a workspace unit and
+# a path dependency, which name nothing to keep, and the dev tool's library
+# and binary, named by their unhashed copies.
 cat > "$tmpdir/units.json" <<EOF
    Compiling serde v1.0.0
 {"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0","filenames":["$tmpdir/target/debug/deps/libserde-$used_hash.rlib","$tmpdir/target/debug/deps/libserde-$used_hash.rmeta"],"fresh":true}
@@ -70,6 +91,9 @@ cat > "$tmpdir/units.json" <<EOF
 {"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#js-sys@0.3.0","filenames":["$tmpdir/target/wasm32-unknown-unknown/debug/deps/libjs_sys-$wasm_hash.rlib"],"fresh":false}
 {"reason":"compiler-artifact","package_id":"path+file:///src/crates/eidola-app-core#0.1.0","filenames":["$tmpdir/target/debug/deps/chat_path-$member_hash"],"fresh":false}
 {"reason":"compiler-artifact","package_id":"path+file:///src/vendor/vendored#0.1.0","filenames":["$tmpdir/target/debug/deps/libvendored-$path_hash.rlib"],"fresh":true}
+{"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#rumdl@0.3.4","filenames":["$tmpdir/target/debug/librumdl_lib.rlib"],"fresh":true}
+{"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#rumdl@0.3.4","filenames":["$tmpdir/target/debug/rumdl"],"executable":"$tmpdir/target/debug/rumdl","fresh":true}
+{"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#cargo-deny@0.20.2","filenames":["$tmpdir/target/debug/cargo-deny"],"executable":"$tmpdir/target/debug/cargo-deny","fresh":true}
 {"reason":"build-finished","success":true}
 EOF
 echo '{"reason":"build-finished","success":true}' > "$tmpdir/empty-units.json"
@@ -89,7 +113,7 @@ expect_listing() {
   echo "ok - $name"
 }
 
-used_layout="./CACHEDIR.TAG
+used_layout="$(printf '%s\n' "./CACHEDIR.TAG
 ./debug
 ./debug/.fingerprint
 ./debug/.fingerprint/serde-$used_hash
@@ -111,14 +135,22 @@ used_layout="./CACHEDIR.TAG
 ./wasm32-unknown-unknown/debug/.fingerprint
 ./wasm32-unknown-unknown/debug/.fingerprint/js-sys-$wasm_hash
 ./wasm32-unknown-unknown/debug/deps
-./wasm32-unknown-unknown/debug/deps/libjs_sys-$wasm_hash.rlib"
+./wasm32-unknown-unknown/debug/deps/libjs_sys-$wasm_hash.rlib" \
+  "./debug/.fingerprint/rumdl-$tool_bin_hash" \
+  "./debug/.fingerprint/rumdl-$tool_lib_hash" \
+  "./debug/deps/librumdl_lib-$tool_lib_hash.d" \
+  "./debug/deps/librumdl_lib-$tool_lib_hash.rlib" \
+  "./debug/deps/rumdl-$tool_bin_hash" \
+  "./debug/deps/rumdl-$tool_bin_hash.d" \
+  "./debug/.fingerprint/cargo-deny-$deny_hash" \
+  "./debug/deps/cargo_deny-$deny_hash" | LC_ALL=C sort)"
 
 fixture
 python3 -I "$prune" --workspace "$tmpdir/metadata.json" "$tmpdir/units.json" > /dev/null
 expect_listing "a complete prune keeps exactly the dependency units the build named" "$used_layout"
 
-# A failed job: no messages, so every dependency stays, stale ones and the
-# path dependency included, while the workspace's own units and the profile
+# A failed job: no messages, so every dependency stays, stale ones, the
+# path dependency and the tool's other build included, while the workspace's own units and the profile
 # outputs still go.
 fixture
 python3 -I "$prune" --workspace "$tmpdir/metadata.json" > /dev/null
@@ -128,7 +160,9 @@ expect_listing "a members-only prune keeps every dependency and drops the worksp
     "./debug/deps/libserde-$stale_hash.rlib" \
     "./debug/deps/serde-$stale_hash.d" \
     "./debug/.fingerprint/vendored-$path_hash" \
-    "./debug/deps/libvendored-$path_hash.rlib" | LC_ALL=C sort)"
+    "./debug/deps/libvendored-$path_hash.rlib" \
+    "./debug/.fingerprint/rumdl-$decoy_hash" \
+    "./debug/deps/rumdl-$decoy_hash" | LC_ALL=C sort)"
 
 # Messages that name no dependency unit would empty the cache: refuse, and
 # touch nothing.

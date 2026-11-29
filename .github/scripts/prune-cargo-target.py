@@ -20,7 +20,9 @@ keeps only those three directories, and in them:
   * with UNITS.json files given, an entry is kept only if its hash is one a
     dependency unit in them names. Cargo suffixes every unit's files and
     directories in all three places with the same 16-hex-digit hash, which
-    the messages carry (an artifact's file names, a build script's out_dir).
+    the messages carry (an artifact's file names, a build script's out_dir,
+    or, for a root unit named only by its unhashed copy outside `deps`, the
+    hashed file with the same contents).
     What is left is exactly the dependency build the job used: stale
     versions, features and toolchains go, and nothing goes by age.
 
@@ -35,6 +37,7 @@ python3 stdlib only.
 """
 
 import argparse
+import filecmp
 import json
 import os
 import re
@@ -65,6 +68,45 @@ def hashes_in(name):
     return set(HASH.findall(name))
 
 
+def same_contents(a, b):
+    try:
+        if os.path.getsize(a) != os.path.getsize(b):
+            return False
+        return filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
+
+
+def uplifted_hashes(filename):
+    """The hashes of the unit an unhashed, uplifted file was copied from.
+
+    Cargo names the root units of a build (the binary, or the library, of a
+    package asked for by `-p`) by a copy or hard link outside `deps`:
+    `debug/rumdl` for `debug/deps/rumdl-<hash>`, `debug/librumdl_lib.rlib`
+    for `debug/deps/librumdl_lib-<hash>.rlib`, and `debug/examples/x` for
+    `debug/examples/x-<hash>`, and `debug/cargo-deny` for
+    `debug/deps/cargo_deny-<hash>` (the hashed name is the crate's, with
+    underscores). Its messages name only that copy, so the unit is found by
+    its contents: a hashed file of the same name, beside the copy or in its
+    `deps`, with the same bytes.
+    """
+    directory, name = os.path.split(filename)
+    stem, dot, extension = name.partition(".")
+    stems = "|".join(re.escape(s) for s in sorted({stem, normalize(stem)}))
+    pattern = re.compile(f"(?:{stems})" + r"-([0-9a-f]{16})" + re.escape(dot + extension) + "$")
+    found = set()
+    for candidates in (os.path.join(directory, "deps"), directory):
+        try:
+            entries = os.listdir(candidates)
+        except OSError:
+            continue
+        for entry in entries:
+            match = pattern.match(entry)
+            if match and same_contents(filename, os.path.join(candidates, entry)):
+                found.add(match.group(1))
+    return found
+
+
 def read_units(paths):
     used = set()
     for path in paths:
@@ -81,8 +123,9 @@ def read_units(paths):
                 reason = message.get("reason")
                 if reason == "compiler-artifact":
                     for filename in message.get("filenames", []):
-                        used |= hashes_in(os.path.basename(filename))
-                        used |= hashes_in(os.path.basename(os.path.dirname(filename)))
+                        named = hashes_in(os.path.basename(filename))
+                        named |= hashes_in(os.path.basename(os.path.dirname(filename)))
+                        used |= named or uplifted_hashes(filename)
                 elif reason == "build-script-executed":
                     out_dir = message.get("out_dir") or ""
                     used |= hashes_in(os.path.basename(os.path.dirname(out_dir)))
