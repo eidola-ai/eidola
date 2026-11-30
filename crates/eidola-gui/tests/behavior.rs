@@ -11663,6 +11663,73 @@ fn space_navigation_glides_to_its_destination_instead_of_jumping(cx: &mut TestAp
     });
 }
 
+/// A click on a `#fragment` link in a settled post glides the page to the
+/// heading it names. The editor reports the click from inside its own
+/// update, so the reveal, which asks that editor where the heading lies,
+/// has to wait a turn; asked inline it re-entered the entity and panicked
+/// (Codex review, PR #657).
+#[gpui::test]
+fn space_a_fragment_link_glides_to_its_heading(cx: &mut TestAppContext) {
+    let stores = stub_stores_with_config(cx);
+    let (window, view) = open_space(cx, &stores, Some("links".into()));
+    let body = format!(
+        "[jump](#the-end) down to the end\n\n{}\n\n## The end\n\nlast words\n",
+        "a long paragraph of the conversation so far. ".repeat(60)
+    );
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update_window(window, |_, _, cx| {
+        space.update(cx, |s, cx| {
+            s.set_post_tree_for_test(vec![fixture_user_post("l1", &body)], cx)
+        });
+    })
+    .unwrap();
+
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_resize(gpui::size(px(760.), px(520.)));
+    vcx.run_until_parked();
+    view.read_with(&vcx, |v, _| v.scroll_page_to_top_for_test());
+    vcx.run_until_parked();
+
+    let (x, y, h) = view
+        .read_with(&vcx, |v, cx| {
+            v.post_body_editor_for_test("l1").and_then(|e| {
+                e.read(cx)
+                    .debug_line_geometry()
+                    .first()
+                    .and_then(|(_, lines)| lines.first().copied())
+            })
+        })
+        .expect("the post's first painted line");
+    assert!(
+        y > 0.0 && y + h < 520.0,
+        "fixture drift: the link's line must be in view (y = {y})"
+    );
+    let at = gpui::point(px(x + 8.0), px(y + h.min(24.0) / 2.0));
+    vcx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.simulate_event(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    vcx.run_until_parked();
+
+    let target = view
+        .read_with(&vcx, |v, _| v.page_glide_target_for_test())
+        .expect("the click glides the page toward the heading");
+    assert!(
+        target < -200.0,
+        "the heading is far below the link, so the page travels down to it \
+         (destination {target})"
+    );
+}
+
 #[gpui::test]
 fn space_keyboard_navigation_takes_the_page_from_a_glide_in_flight(cx: &mut TestAppContext) {
     // A glide owns `page_scroll` until something else takes it. The wheel and

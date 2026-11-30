@@ -2638,7 +2638,10 @@ impl SpaceView {
     /// **An offset in the post** (a heading its `#fragment` names, a
     /// footnote's note) is brought into view by the minimal-motion reveal
     /// find uses. The post was just clicked, so it is on the selected path
-    /// and laid out, and its editor answers for the offset exactly.
+    /// and laid out, and its editor answers for the offset exactly — **a
+    /// turn later**: the editor reports a click from inside its own update,
+    /// so asking it where the offset lies there would re-enter the entity
+    /// (the context menu's deferral, for the same reason).
     pub(crate) fn follow_link(
         &mut self,
         node: Option<SharedString>,
@@ -2656,31 +2659,44 @@ impl SpaceView {
                 let Some(node) = node else {
                     return;
                 };
-                let page_width = self.page_size(window).width;
-                let window_h = self.page_size(window).height;
-                let turns = self.stream_overlays(cx);
-                let tree = self.effective_tree(page_width, &turns);
-                let Some(top) = self.selected_path_doc_top(&tree, &node, page_width, window_h)
-                else {
-                    return;
-                };
-                let Some((t, b)) = self
-                    .node_editor(&node)
-                    .and_then(|e| e.read(cx).content_y_for_offset(*offset))
-                else {
-                    return;
-                };
-                let stacked = page_layout(page_width).gutters == GutterPlacement::Stacked;
-                let metadata = if stacked {
-                    compact_gutter_occupancy(window.rem_size())
-                } else {
-                    0.0
-                };
-                let base = top + POST_PAD_Y.as_f32() + metadata;
-                let y = self.find_reveal_offset(base + t.as_f32(), base + b.as_f32(), window_h);
-                self.glide_page_to(y, window, cx);
+                let offset = *offset;
+                cx.defer_in(window, move |this, window, cx| {
+                    this.reveal_link_target(node, offset, window, cx)
+                });
             }
         }
+    }
+
+    /// Bring `offset` in `node`'s body into view (see [`Self::follow_link`]).
+    fn reveal_link_target(
+        &mut self,
+        node: SharedString,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page_width = self.page_size(window).width;
+        let window_h = self.page_size(window).height;
+        let turns = self.stream_overlays(cx);
+        let tree = self.effective_tree(page_width, &turns);
+        let Some(top) = self.selected_path_doc_top(&tree, &node, page_width, window_h) else {
+            return;
+        };
+        let Some((t, b)) = self
+            .node_editor(&node)
+            .and_then(|e| e.read(cx).content_y_for_offset(offset))
+        else {
+            return;
+        };
+        let stacked = page_layout(page_width).gutters == GutterPlacement::Stacked;
+        let metadata = if stacked {
+            compact_gutter_occupancy(window.rem_size())
+        } else {
+            0.0
+        };
+        let base = top + POST_PAD_Y.as_f32() + metadata;
+        let y = self.find_reveal_offset(base + t.as_f32(), base + b.as_f32(), window_h);
+        self.glide_page_to(y, window, cx);
     }
 
     /// The editor whose buffer a node's source offsets address — a post's body
