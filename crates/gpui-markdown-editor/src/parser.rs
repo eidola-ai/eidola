@@ -527,7 +527,8 @@ impl<'a> Walker<'a> {
             .find('\n')
             .map_or(range.end, |i| range.start + i);
         let line = &self.source[content_range.start.min(line_end)..line_end];
-        let trimmed = line.trim_end_matches([' ', '\t']);
+        // A CRLF line's `\r` is its ending, not its content.
+        let trimmed = line.trim_end_matches([' ', '\t', '\r']);
         if !trimmed.ends_with('}') {
             return;
         }

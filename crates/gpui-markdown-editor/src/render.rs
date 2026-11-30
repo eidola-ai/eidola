@@ -5154,6 +5154,11 @@ mod tests {
         // The title itself stays.
         let title = src.find("Section").unwrap();
         assert!(!heading.has_hidden_range(title..title + 7));
+        // A CRLF line ends at its `\r`.
+        let src = "## Section {#anchor}\r\n\r\nbody";
+        let spec = render_with_cursor(src, src.len());
+        let block = src.find(" {#").unwrap();
+        assert!(spec.blocks[0].has_hidden_range(block..block + " {#anchor}".len()));
         // A brace that is just text is text.
         let src = "## Sets like {a}\n";
         let spec = render_with_cursor(src, src.len());
