@@ -137,10 +137,11 @@ fn options() -> Options {
 /// What a destination [`rewrite_source`] hands its callback belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dest {
-    /// A link: inline, a reference definition, or a `mermaid` `click`.
+    /// A link: inline, a reference definition no image uses, or a
+    /// `mermaid` `click`.
     Link,
-    /// An inline image, which the site publishes itself (see
-    /// [`image_path`]).
+    /// An inline image, or a reference definition an image uses, which
+    /// the site publishes itself (see [`image_path`]).
     Image,
 }
 
@@ -171,8 +172,35 @@ pub fn rewrite_source(
         Ok(at..at + dest.len())
     };
 
+    // A definition an image uses is the image's destination: the site
+    // publishes the file, and a link sharing the definition then reaches
+    // the file too, which is no worse than its GitHub page.
+    let image_defs: Vec<Range<usize>> = {
+        let mut images = Parser::new_ext(src, options());
+        let labels: Vec<String> = images
+            .by_ref()
+            .filter_map(|event| match event {
+                Event::Start(Tag::Image {
+                    link_type: LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
+                    id,
+                    ..
+                }) => Some(id.to_string()),
+                _ => None,
+            })
+            .collect();
+        labels
+            .iter()
+            .filter_map(|label| images.reference_definitions().get(label))
+            .map(|def| def.span.clone())
+            .collect()
+    };
     for (_, def) in parser.reference_definitions().iter() {
-        if let Some(new) = rewrite(&def.dest, Dest::Link) {
+        let kind = if image_defs.contains(&def.span) {
+            Dest::Image
+        } else {
+            Dest::Link
+        };
+        if let Some(new) = rewrite(&def.dest, kind) {
             edits.push((locate(def.span.clone(), "]:", &def.dest)?, new));
         }
     }

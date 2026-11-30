@@ -729,6 +729,12 @@ mod tests {
             "![fig](/media/docs/guide/assets/fig.png) and \
              [the file](https://github.com/eidola-ai/eidola/blob/main/docs/guide/assets/fig.png)\n"
         );
+        let src_ref = "![fig][f] and [the file][f]\n\n[f]: assets/fig.png\n";
+        assert_eq!(
+            markdown_copy(src_ref, "docs/guide").unwrap(),
+            "![fig][f] and [the file][f]\n\n[f]: /media/docs/guide/assets/fig.png\n",
+            "a definition an image uses is the image's"
+        );
         assert!(
             markdown_absolute(src, "docs/guide", "guide/x.md")
                 .unwrap()
