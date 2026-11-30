@@ -613,12 +613,21 @@ fn typeset_math(events: &mut Vec<Event>) {
 /// number (`fn-1`), which no two notes share; a slug of the label is not,
 /// since `[^a.b]` and `[^ab]` slug alike.
 fn number_footnotes(events: &mut Vec<Event>) {
+    // A label as pulldown-cmark matches it: case aside, whitespace runs
+    // one space (`[^A]` is the note `[^a]:`), as the editor keys it.
     let mut labels: Vec<String> = Vec::new();
-    let mut number = |label: &str| match labels.iter().position(|l| l == label) {
-        Some(i) => i + 1,
-        None => {
-            labels.push(label.to_string());
-            labels.len()
+    let mut number = |label: &str| {
+        let key = label
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        match labels.iter().position(|l| *l == key) {
+            Some(i) => i + 1,
+            None => {
+                labels.push(key);
+                labels.len()
+            }
         }
     };
     let mut pending_label: Option<String> = None;
@@ -1190,6 +1199,13 @@ mod tests {
             r.html
         );
         assert!(r.html.contains("<p>¹ Beta.</p>"), "{}", r.html);
+    }
+
+    #[test]
+    fn a_footnote_label_is_one_label_whatever_its_case() {
+        let r = render("Claim[^A].\n\n[^a]: Note.\n", "").unwrap();
+        assert!(r.html.contains("href=\"#fn-1\">¹</a>"), "{}", r.html);
+        assert!(r.html.contains("id=\"fn-1\">\n<p>¹ Note."), "{}", r.html);
     }
 
     #[test]
