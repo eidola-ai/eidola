@@ -701,7 +701,13 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         let state = self.state_pool();
         let mut batch: Vec<CipherRange<'_>> = Vec::new();
         let mut blocks: Vec<(u32, u32)> = Vec::new();
+        // Whether the device's queue has drained since anything was queued on it: a run
+        // of host zeros waits for it once.
+        let mut drained = false;
         for m in &step.maintenance {
+            if !matches!(m, Maintenance::ZeroHost { .. }) || !batch.is_empty() {
+                drained = false;
+            }
             match *m {
                 Maintenance::Encrypt { group, block, .. }
                 | Maintenance::Decrypt { group, block, .. } => {
@@ -795,7 +801,10 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                     }
                 }
                 Maintenance::ZeroHost { group, host } => {
-                    self.dev.synchronize()?;
+                    if !drained {
+                        self.dev.synchronize()?;
+                        drained = true;
+                    }
                     let ptr = self.host_block_ptr(group, host);
                     // SAFETY: the host block; the queue has drained.
                     unsafe { std::ptr::write_bytes(ptr, 0, self.host_block_bytes(group)) };

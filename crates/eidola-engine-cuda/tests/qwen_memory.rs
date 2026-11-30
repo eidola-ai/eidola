@@ -71,3 +71,40 @@ fn host_blocks_outside_the_tier_are_refused() {
     refused(0, &|_| 0, 1);
     refused(0, &Ex::state_pool_index, 1);
 }
+
+/// A run of host zeros waits for the device's queue once: nothing is queued between
+/// them, so the copies listed before the first have completed for all of them. A host
+/// zero after other work waits again.
+#[test]
+fn consecutive_host_zeros_wait_for_the_queue_once() {
+    let Some(lib) = qwen_common::library() else {
+        return;
+    };
+    let dev = qwen_common::host_device(lib);
+    let counters = dev.counters();
+    let mut ex = executor(dev, 0, 4);
+    let state = ex.state_pool_index();
+    let zero = |group, host| Maintenance::ZeroHost { group, host };
+    let before = counters.synchronizes();
+    let step = rowless(
+        &ex,
+        vec![zero(0, 1), zero(0, 2), zero(state, 1), zero(0, 3)],
+    );
+    ex.execute(&step).expect("the step");
+    assert_eq!(counters.synchronizes() - before, 1);
+    let before = counters.synchronizes();
+    let step = rowless(
+        &ex,
+        vec![
+            zero(0, 1),
+            Maintenance::Zero { group: 0, block: 1 },
+            zero(0, 2),
+            zero(state, 2),
+        ],
+    );
+    ex.execute(&step).expect("the step");
+    assert_eq!(counters.synchronizes() - before, 2);
+    for host in 1..4 {
+        assert!(ex.host_block_is_zero(0, host) && ex.host_block_is_zero(state, host));
+    }
+}

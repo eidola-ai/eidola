@@ -14,6 +14,8 @@
 
 use std::any::Any;
 use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use eidola_engine::kv_cipher::{KvKeystream, KvNonce};
 use eidola_engine::sampling::{self, Logits, SamplingParams};
@@ -30,10 +32,32 @@ use crate::{CudaError, Result};
 /// struct, and the grid's x and y.
 pub type HostLaunch = dyn Fn(&'static str, *const c_void, u32, u32) + Send + Sync;
 
+/// What a [`HostDevice`] counts of its own memory, for the tests of what an executor
+/// leaves in it: shared with the device's allocations, so it outlives the device.
+#[derive(Debug, Default)]
+pub struct HostCounters {
+    dirty_frees: AtomicU64,
+    synchronizes: AtomicU64,
+}
+
+impl HostCounters {
+    /// Allocations (device and host tier alike) freed while holding a byte that was not
+    /// zero.
+    pub fn dirty_frees(&self) -> u64 {
+        self.dirty_frees.load(Ordering::Relaxed)
+    }
+
+    /// Calls of [`QwenDevice::synchronize`].
+    pub fn synchronizes(&self) -> u64 {
+        self.synchronizes.load(Ordering::Relaxed)
+    }
+}
+
 /// Host memory with a host function per kernel family.
 pub struct HostDevice {
     launch: Box<HostLaunch>,
     profile: QwenProfile,
+    counters: Arc<HostCounters>,
 }
 
 impl HostDevice {
@@ -41,7 +65,13 @@ impl HostDevice {
         HostDevice {
             launch,
             profile: QwenProfile::Exact,
+            counters: Arc::default(),
         }
+    }
+
+    /// The device's counters.
+    pub fn counters(&self) -> Arc<HostCounters> {
+        self.counters.clone()
     }
 
     /// A device that plans as the fast profile does, for the plans' tests: every
@@ -52,6 +82,7 @@ impl HostDevice {
         HostDevice {
             launch,
             profile: QwenProfile::Fast,
+            counters: Arc::default(),
         }
     }
 
@@ -361,10 +392,19 @@ fn params_of(row: &SampleRow) -> Result<SamplingParams> {
 /// Host allocations are aligned to this, as device ones are.
 const ALIGN: usize = 256;
 
-struct HostBuf(Vec<u8>);
+/// An allocation, counted when it is freed holding anything but zeros.
+struct HostBuf(Vec<u8>, Arc<HostCounters>);
 
-fn host_alloc(bytes: usize) -> (u64, Box<dyn Any>) {
-    let buf = HostBuf(vec![0u8; bytes + ALIGN]);
+impl Drop for HostBuf {
+    fn drop(&mut self) {
+        if self.0.iter().any(|b| *b != 0) {
+            self.1.dirty_frees.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn host_alloc(bytes: usize, counters: &Arc<HostCounters>) -> (u64, Box<dyn Any>) {
+    let buf = HostBuf(vec![0u8; bytes + ALIGN], counters.clone());
     let base = buf.0.as_ptr() as usize;
     let addr = base.next_multiple_of(ALIGN);
     (addr as u64, Box::new(buf))
@@ -376,7 +416,7 @@ impl QwenDevice for HostDevice {
     }
 
     fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn Any>)> {
-        Ok(host_alloc(bytes))
+        Ok(host_alloc(bytes, &self.counters))
     }
 
     unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()> {
@@ -415,7 +455,7 @@ impl QwenDevice for HostDevice {
     }
 
     fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn Any>)> {
-        let (addr, keep) = host_alloc(bytes);
+        let (addr, keep) = host_alloc(bytes, &self.counters);
         Ok((addr as *mut u8, keep))
     }
 
@@ -430,6 +470,7 @@ impl QwenDevice for HostDevice {
     }
 
     fn synchronize(&self) -> Result<()> {
+        self.counters.synchronizes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
