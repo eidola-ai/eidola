@@ -567,6 +567,21 @@ async fn raw_exchange(
     }
 }
 
+/// A body that fails to arrive whole (a malformed chunked upload) is refused as a bad
+/// request, not as too large.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_upload_is_not_called_too_large() {
+    let node = TestNode::start(&[]).await;
+    let broken = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {TOKEN}\r\n\
+         x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
+         transfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\n{{\"mo\r\nzz\r\n",
+        weights_hash()
+    );
+    let (refused, _) = raw_exchange(&node, broken).await;
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+}
+
 /// A streamed answer is written as frames: every HTTP chunk is exactly the cadence's
 /// frame size, padding included, the writes are at least a tick apart, and what the
 /// frames carry reads back as the stream's events.

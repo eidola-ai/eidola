@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -276,9 +276,19 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
         .reading
         .try_acquire()
         .ok_or_else(|| state.refuse_overloaded())?;
-    let body = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES)
+    // Read through axum's own extractor, which tells a body past the limit (413) from one
+    // that failed to arrive whole (a broken upload: 400).
+    let mut request = request;
+    axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES).apply(&mut request);
+    let body = axum::body::Bytes::from_request(request, &())
         .await
-        .map_err(|_| ApiError::PayloadTooLarge)?;
+        .map_err(|rejection| {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                ApiError::PayloadTooLarge
+            } else {
+                ApiError::invalid("the request body could not be read")
+            }
+        })?;
     // Parsing a dense body takes long enough to stall the runtime's workers (and with
     // them every stream's tick), so it runs on the blocking pool. The read slot goes with
     // the body and its parses and comes back with the result: a handler dropped meanwhile
