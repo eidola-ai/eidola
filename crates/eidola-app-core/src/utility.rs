@@ -61,6 +61,33 @@ struct UtilityRoute {
     /// A direct engine's route: its weights, token and binding
     /// ([`crate::direct_engine::EngineRoute`]).
     engine: Option<crate::direct_engine::EngineRoute>,
+    /// The output a reasoning model must be given room for, when its catalog
+    /// row says it reasons: see [`UtilityRoute::completion_tokens`]. `None`
+    /// for a model that declares no reasoning (every `local` and `openai`
+    /// one: they declare nothing).
+    reasoning_room: Option<u32>,
+}
+
+impl UtilityRoute {
+    /// The completion ceiling a chore asks this route for, given the one the
+    /// chore itself needs.
+    ///
+    /// **A model that thinks before it answers spends its first tokens
+    /// thinking**, and a chore's own ceiling is sized for its answer alone —
+    /// a one-line summary, a tiny JSON object. Asked for that, a reasoning
+    /// model is cut off mid-thought and answers nothing, every time: the call
+    /// is paid for and the chore always degrades. So a model whose catalog
+    /// row declares the reasoning budget class is asked for the first rung of
+    /// the ceiling ladder its turns draw from ([`crate::FIRST_CEILING_RUNG`]),
+    /// within its declared output limit. A function of the model's published
+    /// row and nothing else, like every ceiling on the wire; the charge is
+    /// still what the answer used, and only the hold is larger.
+    fn completion_tokens(&self, chore: u32) -> u32 {
+        match self.reasoning_room {
+            Some(room) => chore.max(room),
+            None => chore,
+        }
+    }
 }
 
 /// Truncate to at most `max_bytes`, on a char boundary, marking the cut.
@@ -199,6 +226,7 @@ impl Inner {
                     external_auth: None,
                     engine_lease: Some(leased.lease),
                     engine: None,
+                    reasoning_room: None,
                 })
             }
             backends::BackendKind::OpenAi => {
@@ -219,6 +247,7 @@ impl Inner {
                     external_auth: backend.api_key.as_ref().map(|k| format!("Bearer {k}")),
                     engine_lease: None,
                     engine: None,
+                    reasoning_room: None,
                 })
             }
             backends::BackendKind::Eidola => {
@@ -256,6 +285,15 @@ impl Inner {
                             model: target.canonical.clone(),
                         }
                     })?;
+                let reasoning_room = (entry.declared_budget_class()
+                    == Some(crate::OutputBudgetClass::Reasoning))
+                .then(|| {
+                    let limit =
+                        crate::completion_ceiling(entry.max_output_tokens, entry.context_length);
+                    u32::try_from(crate::FIRST_CEILING_RUNG)
+                        .unwrap_or(u32::MAX)
+                        .min(limit)
+                });
                 Ok(UtilityRoute {
                     client,
                     base_url: eidola.base_url.clone(),
@@ -270,6 +308,7 @@ impl Inner {
                     external_auth: None,
                     engine_lease: None,
                     engine,
+                    reasoning_room,
                 })
             }
         }
@@ -291,6 +330,7 @@ impl Inner {
     ) -> Result<String, AppError> {
         let now = now_ms();
         let route = self.open_utility_route(target).await?;
+        let max_completion_tokens = route.completion_tokens(max_completion_tokens);
 
         let messages = vec![
             serde_json::json!({ "role": "system", "content": system }),

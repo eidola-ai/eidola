@@ -875,6 +875,45 @@ fn a_remote_utility_model_summarizes_and_spends() {
     });
 }
 
+/// **A reasoning model is given room to think before it answers.** A chore's
+/// own ceiling is sized for its answer — one or two sentences — and a model
+/// that thinks first spends that on thinking and answers nothing, so the call
+/// is paid for and the chore always degrades. A model whose catalog row
+/// declares the reasoning budget class is asked for the first rung of the
+/// turn ladder, within its declared output limit (this row declares none, so
+/// the limit is the fallback ceiling); any other keeps the chore's own.
+#[test]
+fn a_reasoning_utility_model_is_given_room_to_think() {
+    // The summarizer's own ceiling, and the ceiling the mock's reasoning row
+    // allows (the fallback limit, under its 8192-token window).
+    for (reasons, ceiling) in [(false, 160u64), (true, 4096)] {
+        run(move || {
+            let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+                chat: ChatBehavior::OkStreaming,
+                summary: SummaryBehavior::Reply(SUMMARY.into()),
+                router_reasons: reasons,
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let fx = branched_space(&core);
+            core.runtime()
+                .block_on(core.set_space_router_model(
+                    fx.space.clone(),
+                    Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+                ))
+                .expect("set remote utility model");
+
+            summarize(&core, &fx.space);
+            let calls = summary_calls(&mock);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0]["max_completion_tokens"], ceiling,
+                "reasoning declared: {reasons}"
+            );
+        });
+    }
+}
+
 // ===========================================================================
 // Degradation
 // ===========================================================================

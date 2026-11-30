@@ -730,6 +730,9 @@ pub struct MockConfig {
     /// List [`FLAT_MODEL`], the flat-priced entry, in the catalog. Opt-in so
     /// the listings every other test pins are unchanged.
     pub list_flat_model: bool,
+    /// Declare [`ROUTER_REMOTE_MODEL`] a reasoning model (its row's
+    /// `output_budget_class`), as a catalog reasoning model is declared.
+    pub router_reasons: bool,
     /// How long a chat request is held before it is answered.
     ///
     /// A real model request takes time — that is the whole reason a surface
@@ -1072,6 +1075,7 @@ impl Default for MockConfig {
             fail_next_chat: FailNextChat::default(),
             close_switch: CloseSwitch::default(),
             list_flat_model: false,
+            router_reasons: false,
             chat_delay_ms: 0,
             answer_ms: 0,
             issued_key_id: None,
@@ -4616,7 +4620,7 @@ fn models_body(config: &MockConfig) -> String {
             row["tags"] = serde_json::json!([]);
             row
         });
-    let router = serde_json::json!({
+    let mut router = serde_json::json!({
         "id": ROUTER_REMOTE_MODEL,
         "context_length": 8192u64,
         "pricing": {
@@ -4624,6 +4628,10 @@ fn models_body(config: &MockConfig) -> String {
             "per_completion_token": { "value": 1u64, "scale_factor": 1u64 }
         }
     });
+    if config.router_reasons {
+        router["capabilities"] = serde_json::json!({ "reasoning": { "supported": true } });
+        router["output_budget_class"] = serde_json::json!("reasoning");
+    }
     // **A model priced per request, not per token** — the shape the server's
     // catalog gives a flat-priced model: zero token rates, and the price in
     // `per_request`. A client that drops the flat price holds zero and refuses.
