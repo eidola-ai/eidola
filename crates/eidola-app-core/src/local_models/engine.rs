@@ -217,6 +217,26 @@ impl Drop for ReservationGuard {
     }
 }
 
+/// What a successful [`LocalRuntime::reserve_engine`] hands its load besides
+/// the instance identity.
+struct Reserved {
+    /// The engines evicted to make room, each with the entry it held, already
+    /// out of the registry — see [`LocalRuntime::reserve_engine`]. The load
+    /// signals each one.
+    evicted: Vec<(EngineKey, EngineEntry)>,
+}
+
+impl std::fmt::Debug for Reserved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reserved")
+            .field(
+                "evicted",
+                &self.evicted.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
 /// Engine/failure map key: `(backend_id, slug)`. The backend is always the
 /// `local` singleton today; the key names it so an engine's identity says
 /// whose configuration it was started under ([`BackendEpoch`]).
@@ -452,10 +472,18 @@ impl LocalRuntime {
     /// loads of different models can never both conclude that the same free
     /// memory covers them (each sees the other's reservation in its own
     /// plan). Returns `Ok(None)` when an entry for `key` already exists
-    /// (join that load) and `Ok(Some((instance, victims)))` when the
+    /// (join that load) and `Ok(Some((instance, reserved)))` when the
     /// reservation is in place — the instance identity being what the
     /// spawned supervisor must present for every later mutation of the
     /// entry. `Err` refuses without reserving or unloading anything.
+    ///
+    /// **The victims leave the registry in the same critical section.** The
+    /// plan chose them because nothing was leasing them at that instant, and
+    /// that is true only while this lock is held: left registered for the
+    /// caller to unload afterwards, a turn could lease one in between and
+    /// have its engine killed under it, and another load's plan would count
+    /// memory this one has already spent as still held. So each comes back
+    /// detached ([`Reserved::evicted`]), and the caller has only to signal it.
     fn reserve_engine(
         &self,
         key: &EngineKey,
@@ -464,7 +492,7 @@ impl LocalRuntime {
         shutdown: tokio::sync::oneshot::Sender<()>,
         epoch: BackendEpoch,
         sha256: &str,
-    ) -> Result<Option<(EngineInstance, Vec<EngineKey>)>, String> {
+    ) -> Result<Option<(EngineInstance, Reserved)>, String> {
         let mut engines = self.engines.lock().expect("engines lock");
         // The shutdown authority is checked *here*, inside the reservation's
         // critical section and under the same lock the drain takes — not by
@@ -500,6 +528,10 @@ impl LocalRuntime {
             })
             .collect();
         let victims = plan_evictions(footprint, self.memory_budget(), &snapshot)?;
+        let evicted = victims
+            .into_iter()
+            .filter_map(|victim| engines.remove_entry(&victim))
+            .collect();
         let instance = EngineInstance::next();
         engines.insert(
             key.clone(),
@@ -517,7 +549,7 @@ impl LocalRuntime {
                 sha256: sha256.to_string(),
             },
         );
-        Ok(Some((instance, victims)))
+        Ok(Some((instance, Reserved { evicted })))
     }
 
     /// **The gate every instance-scoped effect passes through**: run `f` while
@@ -1715,7 +1747,7 @@ impl Inner {
                 message: format!("cannot load `{model_id}`: {message}"),
             })?;
         drop(checking);
-        let Some((instance, victims)) = reserved else {
+        let Some((instance, reserved)) = reserved else {
             // Raced another load between the presence check and here — join
             // that load instead of double-spawning.
             return self.await_engine_ready(&key).await;
@@ -1736,11 +1768,13 @@ impl Inner {
             .remove(&key);
         self.bus.emit(Change::LocalModels);
 
-        for victim in victims {
-            // Best-effort: a victim may have been unloaded concurrently.
-            let _ = self
-                .unload_local_model(&engine_model_id(&victim.0, &victim.1))
-                .await;
+        // The victims are already out of the registry (the reservation took
+        // them), so nothing can lease one now; what is left is to stop them.
+        for (_, victim) in reserved.evicted {
+            // The supervisor may already be gone (its child crashed); either
+            // way the entry is out of the map, which is the visible state.
+            let _ = victim.shutdown.send(());
+            self.bus.emit(Change::LocalModels);
         }
 
         let mut command = tokio::process::Command::new(&engine);
@@ -2496,7 +2530,7 @@ mod tests {
             )
             .unwrap()
             .expect("the first load fits with no evictions");
-        assert_eq!(victims, Vec::<EngineKey>::new());
+        assert!(victims.evicted.is_empty());
 
         let key_b = ("local".to_string(), "b".to_string());
         let (tx_b, _rx_b) = tokio::sync::oneshot::channel();
@@ -2518,7 +2552,7 @@ mod tests {
 
         // Re-reserving an existing key joins rather than double-books.
         let (tx_a2, _rx_a2) = tokio::sync::oneshot::channel();
-        assert_eq!(
+        assert!(
             runtime
                 .reserve_engine(
                     &key_a,
@@ -2528,9 +2562,54 @@ mod tests {
                     runtime.backend_epoch("local"),
                     UNNAMED_TEST_WEIGHTS
                 )
-                .unwrap(),
-            None
+                .unwrap()
+                .is_none()
         );
+    }
+
+    /// **An eviction takes its victim out of the registry in the reservation
+    /// that planned it.** The plan chose the victim because nothing was
+    /// leasing it at that instant; registered a moment longer, a turn could
+    /// lease it and have its engine killed under it mid-request, and a second
+    /// load's plan would count its memory as still held.
+    #[test]
+    fn an_evicted_engine_cannot_be_leased_once_the_reservation_is_made() {
+        let runtime = LocalRuntime::default();
+        runtime.set_memory_budget_for_test(10 * GIB);
+        runtime.insert_engine_for_test(
+            "local",
+            "old",
+            4100,
+            6 * GIB,
+            false,
+            1,
+            true,
+            UNNAMED_TEST_WEIGHTS,
+        );
+        assert!(runtime.lease_engine("local", "old").is_some());
+        // The lease above ended; the engine is idle again, so it can be
+        // evicted.
+
+        let key = ("local".to_string(), "new".to_string());
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let (_instance, reserved) = runtime
+            .reserve_engine(
+                &key,
+                4101,
+                6 * GIB,
+                tx,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
+            .unwrap()
+            .expect("fits once the old engine goes");
+        let evicted: Vec<&EngineKey> = reserved.evicted.iter().map(|(key, _)| key).collect();
+        assert_eq!(evicted, [&("local".to_string(), "old".to_string())]);
+        assert!(
+            runtime.lease_engine("local", "old").is_none(),
+            "a victim is out of the registry the moment it is chosen"
+        );
+        assert!(!runtime.engine_present(&("local".to_string(), "old".to_string())));
     }
 
     #[test]
