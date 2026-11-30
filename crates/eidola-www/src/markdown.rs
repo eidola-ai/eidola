@@ -134,16 +134,26 @@ fn options() -> Options {
     options
 }
 
+/// What a destination [`rewrite_source`] hands its callback belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dest {
+    /// A link: inline, a reference definition, or a `mermaid` `click`.
+    Link,
+    /// An inline image, which the site publishes itself (see
+    /// [`image_path`]).
+    Image,
+}
+
 /// Rewrite the link destinations of a markdown source and leave every other
-/// byte as written. `rewrite` gets each destination and returns its
-/// replacement, or `None` to keep it. It sees inline links and images,
-/// reference definitions, and the targets of a `mermaid` block's `click`
-/// statements, which the rendered page also treats as links. A destination
-/// whose bytes cannot be found in the source (one written with escapes) is
-/// an error rather than a link left behind.
+/// byte as written. `rewrite` gets each destination and what it belongs to,
+/// and returns its replacement, or `None` to keep it. It sees inline links
+/// and images, reference definitions, and the targets of a `mermaid` block's
+/// `click` statements, which the rendered page also treats as links. A
+/// destination whose bytes cannot be found in the source (one written with
+/// escapes) is an error rather than a link left behind.
 pub fn rewrite_source(
     src: &str,
-    rewrite: &dyn Fn(&str) -> Option<String>,
+    rewrite: &dyn Fn(&str, Dest) -> Option<String>,
 ) -> Result<String, String> {
     let parser = Parser::new_ext(src, options());
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
@@ -162,7 +172,7 @@ pub fn rewrite_source(
     };
 
     for (_, def) in parser.reference_definitions().iter() {
-        if let Some(new) = rewrite(&def.dest) {
+        if let Some(new) = rewrite(&def.dest, Dest::Link) {
             edits.push((locate(def.span.clone(), "]:", &def.dest)?, new));
         }
     }
@@ -172,13 +182,17 @@ pub fn rewrite_source(
                 link_type: LinkType::Inline,
                 dest_url,
                 ..
-            })
-            | Event::Start(Tag::Image {
+            }) => {
+                if let Some(new) = rewrite(&dest_url, Dest::Link) {
+                    edits.push((locate(range, "](", &dest_url)?, new));
+                }
+            }
+            Event::Start(Tag::Image {
                 link_type: LinkType::Inline,
                 dest_url,
                 ..
             }) => {
-                if let Some(new) = rewrite(&dest_url) {
+                if let Some(new) = rewrite(&dest_url, Dest::Image) {
                     edits.push((locate(range, "](", &dest_url)?, new));
                 }
             }
@@ -192,7 +206,7 @@ pub fn rewrite_source(
                         .strip_prefix("click ")
                         .and_then(|rest| rest.split('"').nth(1));
                     if let Some(target) = target
-                        && let Some(new) = rewrite(target)
+                        && let Some(new) = rewrite(target, Dest::Link)
                     {
                         edits.push((locate(start..start + line.len(), "\"", target)?, new));
                     }
@@ -215,12 +229,12 @@ pub fn rewrite_source(
     Ok(out)
 }
 
-/// An image's destination: a relative one, resolved against the page's
-/// directory, becomes the site's own copy under [`MEDIA_ROUTE`] (its repo
-/// path returned for the build to publish); anything else passes through.
-fn rewrite_image(dest: &str, source_dir: &str) -> (String, Option<String>) {
+/// The repo path of the image a relative destination names, resolved
+/// against the page's directory: the file the site publishes under
+/// [`MEDIA_ROUTE`]. `None` for anything else, which passes through.
+pub fn image_path(dest: &str, source_dir: &str) -> Option<String> {
     if dest.starts_with('/') || dest.contains("://") || dest.starts_with("data:") {
-        return (dest.to_string(), None);
+        return None;
     }
     let mut parts: Vec<&str> = source_dir.split('/').filter(|s| !s.is_empty()).collect();
     for seg in dest.split(['#', '?']).next().unwrap_or("").split('/') {
@@ -232,8 +246,7 @@ fn rewrite_image(dest: &str, source_dir: &str) -> (String, Option<String>) {
             _ => parts.push(seg),
         }
     }
-    let repo_path = parts.join("/");
-    (format!("{MEDIA_ROUTE}{repo_path}"), Some(repo_path))
+    Some(parts.join("/"))
 }
 
 /// Slugify heading text into an anchor id, matching GitHub's convention —
@@ -641,9 +654,10 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
                 *dest_url = CowStr::from(rewrite_link(dest_url, source_dir));
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
-                let (dest, image) = rewrite_image(dest_url, source_dir);
-                *dest_url = CowStr::from(dest);
-                images.extend(image);
+                if let Some(path) = image_path(dest_url, source_dir) {
+                    *dest_url = CowStr::from(format!("{MEDIA_ROUTE}{path}"));
+                    images.push(path);
+                }
             }
             _ => {}
         }
@@ -809,9 +823,9 @@ mod tests {
         );
     }
 
-    /// The rewrite the per-page markdown copy makes: repository files to
-    /// GitHub, everything else as written.
-    fn to_github(dest: &str) -> Option<String> {
+    /// The rewrite the per-page markdown copy makes of a link: repository
+    /// files to GitHub, everything else as written.
+    fn to_github(dest: &str, _: Dest) -> Option<String> {
         match resolve(dest, "docs") {
             Target::Repo { path, fragment } => Some(github_blob(&path, &fragment)),
             _ => None,
@@ -836,6 +850,23 @@ mod tests {
         // Nothing to rewrite: the bytes come back unchanged.
         let plain = "# T\n\n[a](b.md) and [c](#d).\n";
         assert_eq!(rewrite_source(plain, &to_github).unwrap(), plain);
+    }
+
+    #[test]
+    fn source_rewrite_tells_an_image_from_a_link() {
+        let src = "[a](x.png) ![b](x.png) [c][r]\n\n[r]: x.png\n";
+        let seen = std::cell::RefCell::new(Vec::new());
+        rewrite_source(src, &|dest, kind| {
+            seen.borrow_mut().push((dest.to_string(), kind));
+            None
+        })
+        .unwrap();
+        let mut seen = seen.into_inner();
+        seen.sort_by_key(|(_, kind)| *kind == Dest::Image);
+        assert_eq!(
+            seen.iter().map(|(_, k)| *k).collect::<Vec<_>>(),
+            [Dest::Link, Dest::Link, Dest::Image]
+        );
     }
 
     #[test]

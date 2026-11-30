@@ -44,7 +44,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use content::{Page, PageKind, post_stem_parts, split_front_matter};
-use markdown::Target;
+use markdown::{Dest, Target};
 use render::{BASE_URL, NavPage, NavSection, escape_html, layout};
 use serde::Deserialize;
 
@@ -361,11 +361,19 @@ fn atom_feed(posts: &[&Page]) -> String {
 /// A doc's markdown copy, served at its `docs/` path. The copies keep the
 /// tree's layout, so a link from one doc to another resolves on the site
 /// exactly as written; only a link to another repository file changes, to
-/// its GitHub page, as on the rendered page.
+/// its GitHub page, and a relative image to the site's copy of it, as on
+/// the rendered page.
 fn markdown_copy(src: &str, source_dir: &str) -> Result<String, String> {
-    markdown::rewrite_source(src, &|dest| match markdown::resolve(dest, source_dir) {
-        Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
-        _ => None,
+    markdown::rewrite_source(src, &|dest, kind| {
+        if kind == Dest::Image
+            && let Some(path) = markdown::image_path(dest, source_dir)
+        {
+            return Some(format!("{}{path}", markdown::MEDIA_ROUTE));
+        }
+        match markdown::resolve(dest, source_dir) {
+            Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
+            _ => None,
+        }
     })
 }
 
@@ -373,12 +381,21 @@ fn markdown_copy(src: &str, source_dir: &str) -> Result<String, String> {
 /// URL (`llms-full.txt`): a doc becomes its markdown copy's URL, and a bare
 /// fragment the same section of this doc's copy.
 fn markdown_absolute(src: &str, source_dir: &str, rel: &str) -> Result<String, String> {
-    markdown::rewrite_source(src, &|dest| match markdown::resolve(dest, source_dir) {
-        Target::Doc { rel, fragment } => Some(format!("{BASE_URL}/docs/{rel}{fragment}")),
-        Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
-        Target::AsWritten if dest.starts_with('#') => Some(format!("{BASE_URL}/docs/{rel}{dest}")),
-        Target::AsWritten if dest.starts_with('/') => Some(format!("{BASE_URL}{dest}")),
-        Target::AsWritten => None,
+    markdown::rewrite_source(src, &|dest, kind| {
+        if kind == Dest::Image
+            && let Some(path) = markdown::image_path(dest, source_dir)
+        {
+            return Some(format!("{BASE_URL}{}{path}", markdown::MEDIA_ROUTE));
+        }
+        match markdown::resolve(dest, source_dir) {
+            Target::Doc { rel, fragment } => Some(format!("{BASE_URL}/docs/{rel}{fragment}")),
+            Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
+            Target::AsWritten if dest.starts_with('#') => {
+                Some(format!("{BASE_URL}/docs/{rel}{dest}"))
+            }
+            Target::AsWritten if dest.starts_with('/') => Some(format!("{BASE_URL}{dest}")),
+            Target::AsWritten => None,
+        }
     })
 }
 
@@ -698,4 +715,26 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
     fs::write(assets.join("circadian.css"), circadian::stylesheet())?;
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_markdown_copy_shows_the_sites_image_and_links_the_repo_file() {
+        let src = "![fig](assets/fig.png) and [the file](assets/fig.png)\n";
+        assert_eq!(
+            markdown_copy(src, "docs/guide").unwrap(),
+            "![fig](/media/docs/guide/assets/fig.png) and \
+             [the file](https://github.com/eidola-ai/eidola/blob/main/docs/guide/assets/fig.png)\n"
+        );
+        assert!(
+            markdown_absolute(src, "docs/guide", "guide/x.md")
+                .unwrap()
+                .starts_with(&format!(
+                    "![fig]({BASE_URL}/media/docs/guide/assets/fig.png)"
+                ))
+        );
+    }
 }
