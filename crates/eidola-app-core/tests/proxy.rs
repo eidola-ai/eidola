@@ -1855,6 +1855,57 @@ fn a_request_that_cannot_be_built_is_still_recorded() {
     });
 }
 
+/// REGRESSION: **a proxied request that fails before it is sent costs
+/// nothing**, on both transports. A failure between the hold and the send —
+/// here a keyed route that cannot be given a client for its send — wrote
+/// nothing to any connection, so its spend proof was never revealed: the hold
+/// is released and the credential is active again with its whole balance.
+/// Settling it through recovery instead had the server record the nullifier as
+/// a request that never arrived, and charge the request fee for it.
+#[test]
+fn a_proxied_request_that_never_left_releases_its_hold() {
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            core.test_fail_next_proxy_client();
+            let body = completion_body(
+                &serde_json::json!([{"role": "user", "content": "hi"}]),
+                serde_json::json!({"prompt_cache_key": "s", "stream": streaming}),
+            );
+            let (status, answer) =
+                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_ne!(status, 200, "the send was refused a client: {answer}");
+            assert_eq!(mock.chat_hits(), 0, "nothing was sent");
+            assert_eq!(
+                mock.refund_hits(),
+                0,
+                "nothing is asked of the server for a spend it never saw (streaming: {streaming})"
+            );
+            let wallet = runtime
+                .block_on(core.wallet_lifecycle("eidola"))
+                .expect("wallet");
+            assert!(
+                !wallet
+                    .iter()
+                    .any(|c| c.state == "spent" || c.state == "spending"),
+                "the hold was released, not spent: {wallet:?}"
+            );
+            let row = runtime
+                .block_on(core.list_requests(20, 0))
+                .expect("record")
+                .into_iter()
+                .find(|r| r.path == "/v1/chat/completions")
+                .expect("the refusal is still recorded");
+            assert_eq!(row.response_status, None);
+            assert!(row.error.is_some());
+        });
+    }
+}
+
 /// REGRESSION: **a pass-through sends the options the caller sent, and no
 /// others.**
 ///

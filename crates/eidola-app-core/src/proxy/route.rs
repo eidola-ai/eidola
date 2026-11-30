@@ -1471,6 +1471,15 @@ impl Inner {
         let (Some(current), Some(keyed)) = (&route.turn_client, &route.keyed_eidola) else {
             return Ok(());
         };
+        #[cfg(feature = "test-support")]
+        if self
+            .proxy_client_fault
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppError::Network {
+                message: "the test seam refused this send a client".into(),
+            });
+        }
         let carries = match &route.cache {
             Some(cache) => {
                 self.client_pool
@@ -1984,11 +1993,11 @@ impl Inner {
 
             let request_at = now_ms();
             // **A failure here is past the hold, so it settles like every other
-            // one.** The build can refuse — an external backend's key is user-typed
-            // and may not be a header value — and a `?` would have returned with a
-            // credential left `spending` and nothing in the Record to say why. So
-            // can giving a keyed route a fresh client when its pooled one may not
-            // carry the request.
+            // one** — released, since nothing was sent. The build can refuse — an
+            // external backend's key is user-typed and may not be a header value —
+            // and a `?` would have returned with a credential left `spending` and
+            // nothing in the Record to say why. So can giving a keyed route a
+            // fresh client when its pooled one may not carry the request.
             let built = match self.ready_keyed_client(&mut route, &db_conn).await {
                 Ok(()) => build_upstream_request(&route, &body, spend.as_ref(), &headers),
                 Err(error) => Err(error),
@@ -1996,6 +2005,10 @@ impl Inner {
             let outbound = match built {
                 Ok(outbound) => outbound,
                 Err(error) => {
+                    // Nothing of it reached any connection, so its spend proof
+                    // was never revealed: the hold is released at no cost, and
+                    // only a release that fails to commit is recovered.
+                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
                         .await;
                     self.record_proxy_request(
@@ -2294,6 +2307,10 @@ impl Inner {
             let outbound = match built {
                 Ok(outbound) => outbound,
                 Err(error) => {
+                    // Nothing of it reached any connection, so its spend proof
+                    // was never revealed: the hold is released at no cost, and
+                    // only a release that fails to commit is recovered.
+                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
                         .await;
                     self.record_proxy_request(

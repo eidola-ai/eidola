@@ -2660,6 +2660,12 @@ struct Inner {
     /// occur in a test at all.
     #[cfg(feature = "test-support")]
     proxy_planted_handshake: Mutex<Option<String>>,
+    /// Test-only fault: the next keyed proxied send cannot be given a client,
+    /// as when its pooled one may not carry it and a fresh one cannot be
+    /// built. Taken by `ready_keyed_client`, so the failure lands after the
+    /// hold and before anything is sent.
+    #[cfg(feature = "test-support")]
+    proxy_client_fault: std::sync::atomic::AtomicBool,
     /// Space ids established not to be live delegated rooms — the driver's
     /// negative cache. Sound because neither `parent_space_id` nor archival can
     /// turn back (see `Inner::is_ordinary_space`).
@@ -13343,6 +13349,8 @@ impl AppCore {
                 proxy_authorized_window: Mutex::new(None),
                 #[cfg(feature = "test-support")]
                 proxy_planted_handshake: Mutex::new(None),
+                #[cfg(feature = "test-support")]
+                proxy_client_fault: std::sync::atomic::AtomicBool::new(false),
                 ordinary_spaces: Mutex::new(std::collections::HashSet::new()),
                 #[cfg(feature = "test-support")]
                 plan_faults: std::sync::atomic::AtomicU32::new(0),
@@ -15632,6 +15640,17 @@ impl AppCore {
             .proxy_planted_handshake
             .lock()
             .expect("planted handshake lock poisoned") = Some(attestation_hash.to_string());
+    }
+
+    /// Test-only seam: the next keyed proxied send cannot be given a client
+    /// (see `Inner::proxy_client_fault`) — a failure after its hold is taken
+    /// and before a byte of it is sent.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_fail_next_proxy_client(&self) {
+        self.inner
+            .proxy_client_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test-only seam: shorten how long an anchor wait holds out before its own
