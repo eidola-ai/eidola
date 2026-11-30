@@ -469,6 +469,17 @@ fn mark_task_lists(events: &mut [Event]) {
 /// event is wrapped in a `.cjk-em` span `site.css` styles, split by the
 /// app's own rule (`cjk::cjk_segments`).
 fn mark_cjk_emphasis(events: &mut Vec<Event>) {
+    // Adjacent text first, as the app shapes it: pulldown-cmark ends a
+    // text event at an entity, which would part a mark from the character
+    // it rides (`ㄓㄨ&#x2CB;`, a tone mark; `葛&#xE0100;`, a variation
+    // selector) and leave it outside the upright span.
+    events.dedup_by(|next, prev| match (prev, next) {
+        (Event::Text(a), Event::Text(b)) => {
+            *a = CowStr::from(format!("{a}{b}"));
+            true
+        }
+        _ => false,
+    });
     let mut depth = 0usize;
     let mut i = 0;
     while i < events.len() {
@@ -1115,6 +1126,21 @@ mod tests {
         assert_eq!(
             r.html.matches("<div class=\"math-display\"><svg").count(),
             2,
+            "{}",
+            r.html
+        );
+    }
+
+    #[test]
+    fn a_mark_written_as_an_entity_stays_with_its_character() {
+        let r = render("*ㄓㄨ&#x2CB;* and *葛&#xE0100;*\n", "").unwrap();
+        assert!(
+            r.html.contains("<span class=\"cjk-em\">ㄓㄨˋ</span>"),
+            "{}",
+            r.html
+        );
+        assert!(
+            r.html.contains("<span class=\"cjk-em\">葛\u{E0100}</span>"),
             "{}",
             r.html
         );

@@ -12,6 +12,10 @@
 //! Sizes are the app's: inline math at the body's 17px, display math at its
 //! 14px mono size, set at the left of the column.
 //!
+//! The SVG resets font style and weight, so a formula inside `*…*` or
+//! `**…**` keeps the faces RaTeX chose rather than inheriting the
+//! emphasis; each glyph that is bold or italic says so itself.
+//!
 //! Everything a style attribute would carry is an SVG attribute instead:
 //! the page's content security policy refuses inline styles. An inline
 //! formula's SVG is as tall as the math above its baseline, its bottom edge
@@ -95,7 +99,8 @@ fn svg(list: &DisplayList, em: f64, display: bool, label: &str) -> String {
     let _ = write!(
         out,
         "<svg class=\"math\" xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" \
-         viewBox=\"0 0 {w} {h}\" overflow=\"visible\" fill=\"currentColor\" role=\"img\" \
+         viewBox=\"0 0 {w} {h}\" overflow=\"visible\" fill=\"currentColor\" \
+         font-style=\"normal\" font-weight=\"normal\" role=\"img\" \
          aria-label=\"{label}\">",
         w = n(width),
         h = n(height),
@@ -278,6 +283,15 @@ mod tests {
         assert!(svg.contains("overflow=\"visible\""));
         assert!(svg.contains("font-family=\"KaTeX_Math\""), "{svg}");
         assert!(!svg.contains(" style="), "the page refuses inline styles");
+    }
+
+    #[test]
+    fn a_formula_keeps_its_faces_inside_emphasis() {
+        let svg = render(r"\mathrm{d}x", false).unwrap();
+        assert!(
+            svg.contains("font-style=\"normal\" font-weight=\"normal\""),
+            "{svg}"
+        );
     }
 
     #[test]
