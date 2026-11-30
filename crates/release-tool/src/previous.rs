@@ -59,6 +59,16 @@ fn release_version(tag: &str) -> Option<semver::Version> {
     version.build.is_empty().then_some(version)
 }
 
+/// Whether `previous` is a `v0.0.x` release. Those releases predate the
+/// first public one and no installed client holds their CI pin, so a
+/// release that follows one is checked against its own tree's pin, as the
+/// first release is. They still precede it everywhere else: `attest`
+/// renders from their templates and records them as `previous_release`.
+/// `scripts/check-signing-identity.sh` applies the same rule in CI.
+pub fn predates_public_releases(previous: &str) -> bool {
+    release_version(previous).is_some_and(|v| v.major == 0 && v.minor == 0)
+}
+
 /// The exact bytes of `path` as committed at `refname`.
 pub fn git_show(workspace_root: &Path, refname: &str, path: &str) -> Result<Vec<u8>> {
     let out = Command::new("git")
@@ -159,6 +169,15 @@ mod tests {
     #[test]
     fn the_first_release_has_none() {
         assert_eq!(previous(&["immut-test-1"], "v0.0.1"), None);
+    }
+
+    #[test]
+    fn only_v0_0_releases_predate_public_releases() {
+        assert!(predates_public_releases("v0.0.8"));
+        assert!(predates_public_releases("v0.0.10-rc.1"));
+        assert!(!predates_public_releases("v0.1.0"));
+        assert!(!predates_public_releases("v1.0.0"));
+        assert!(!predates_public_releases("immut-test-1"));
     }
 
     #[test]
