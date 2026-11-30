@@ -203,6 +203,30 @@ pub const MAX_ATTEMPTS_PER_TAIL: u32 = 3;
 /// a blip and hammering an upstream that is away, not a backoff schedule.
 const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// The longest a room's task waits between two failed passes.
+const MAX_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long a room's task waits after its `failures`-th consecutive failed
+/// pass (counting from 1).
+///
+/// **The meter's own path keeps the short pause; only what the meter cannot
+/// see backs off.** A walk that fails after claiming is bounded by
+/// [`MAX_ATTEMPTS_PER_TAIL`]: at most that many failed walks and one failed
+/// delivery of the ending they decided, after which the next pass is refused
+/// and the task retires. A task still failing past that is failing *before* it
+/// reaches the meter — the room's own rows could not be read — and nothing
+/// about that circuit counts its passes, so it would otherwise retry at
+/// [`RETRY_PAUSE`] for as long as the fault lasted. It costs no money (nothing
+/// is sent before those reads), but it spins, so each further failure doubles
+/// the pause, up to [`MAX_RETRY_PAUSE`]; it still retries, because this task
+/// may be the only thing that will ever pick the room up.
+fn retry_pause(failures: u32) -> std::time::Duration {
+    let excess = failures.saturating_sub(MAX_ATTEMPTS_PER_TAIL + 1);
+    RETRY_PAUSE
+        .saturating_mul(1u32.checked_shl(excess).unwrap_or(u32::MAX))
+        .min(MAX_RETRY_PAUSE)
+}
+
 /// How many times the owner may retry a report whose generation was
 /// withdrawn at persist because a finding or the attach target moved while
 /// the model request was in flight. The cascade has already finished; these
@@ -736,6 +760,7 @@ impl Inner {
         let space_id = space_id.to_string();
         crate::rt::spawn(async move {
             let mut arm = arm;
+            let mut failures: u32 = 0;
             loop {
                 // **The queue is here, behind the registry claim and in front
                 // of the walk** ([`MAX_CONCURRENT_WALKS`]). Claiming the room
@@ -808,9 +833,13 @@ impl Inner {
                 }
                 if failed {
                     // A pause between attempts, so a room whose upstream is
-                    // briefly away is retried rather than hammered. Short,
-                    // because the meter is only three deep.
-                    crate::rt::sleep(RETRY_PAUSE).await;
+                    // briefly away is retried rather than hammered. Short
+                    // while the meter is counting, longer once it cannot be
+                    // ([`retry_pause`]).
+                    failures = failures.saturating_add(1);
+                    crate::rt::sleep(retry_pause(failures)).await;
+                } else {
+                    failures = 0;
                 }
             }
         });
@@ -2268,6 +2297,22 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The meter's path keeps the short pause; a task failing past it backs
+    /// off.** A claimed walk fails at most [`MAX_ATTEMPTS_PER_TAIL`] times
+    /// and its decided ending's delivery once more; anything still failing
+    /// failed before it could claim, and nothing else bounds it.
+    #[test]
+    fn a_room_failing_before_its_meter_backs_off_to_a_ceiling() {
+        let meter_path = MAX_ATTEMPTS_PER_TAIL + 1;
+        for failures in 1..=meter_path {
+            assert_eq!(retry_pause(failures), RETRY_PAUSE, "failure {failures}");
+        }
+        assert_eq!(retry_pause(meter_path + 1), RETRY_PAUSE * 2);
+        assert_eq!(retry_pause(meter_path + 2), RETRY_PAUSE * 4);
+        assert_eq!(retry_pause(meter_path + 20), MAX_RETRY_PAUSE);
+        assert_eq!(retry_pause(u32::MAX), MAX_RETRY_PAUSE);
+    }
 
     /// **A turn refused for a hold past what one denomination pays could not
     /// be paid for**, and the report says so as funding: the kind, not the
