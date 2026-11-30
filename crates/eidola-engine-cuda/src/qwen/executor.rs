@@ -581,13 +581,28 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         p.block_bytes + if p.taps.is_some() { p.tap_bytes } else { 0 }
     }
 
+    /// Host block `host` of `group`'s host tier (the state pool's index for a state
+    /// buffer); panics on a group without a host tier, the null block or a block outside
+    /// the tier, before any address is formed.
     fn host_block_ptr(&self, group: u32, host: u32) -> *mut u8 {
-        let base = if group == self.state_pool() {
-            self.host_states.as_ref().expect("a host tier").ptr
+        let (base, blocks) = if group == self.state_pool() {
+            (
+                self.host_states.as_ref().map(|h| h.ptr),
+                self.cfg.host_state_buffers,
+            )
         } else {
-            self.host_pools[group as usize].ptr
+            (
+                self.host_pools.get(group as usize).map(|h| h.ptr),
+                self.cfg.host_blocks,
+            )
         };
-        // SAFETY: inside the host pool (host < host_blocks, checked by the caller).
+        let base = base.unwrap_or_else(|| panic!("group {group} has no host tier"));
+        assert!(
+            host != NULL_BLOCK && host < blocks,
+            "host block {host} outside group {group}'s host tier"
+        );
+        // SAFETY: the tier holds `blocks` blocks of `host_block_bytes`, and `host` is
+        // one of them.
         unsafe { base.add(host as usize * self.host_block_bytes(group)) }
     }
 
