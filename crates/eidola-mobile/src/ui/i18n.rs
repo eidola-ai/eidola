@@ -187,6 +187,7 @@ mod tests {
             "total",
             "value",
             "version",
+            "versions",
             "when",
         ] {
             args.set(var, "x");
