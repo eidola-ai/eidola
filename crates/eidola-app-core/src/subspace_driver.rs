@@ -209,6 +209,14 @@ const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 /// are extra report turns, not extra walks. Past this the ending is kept and
 /// the room waits to be armed again, so a reader who keeps regenerating
 /// cannot bill an unbounded number of reports and cannot force a re-cascade.
+///
+/// **A withdrawal needs a write, so a retry needs one too.** Every attempt
+/// resolves its attach target and its findings to the generations the
+/// transcript shows immediately before the request, and persist withdraws a
+/// report only when one of those is no longer what it shows — which nothing
+/// but a write landing during the request can bring about. A room nobody is
+/// editing is therefore delivered by its first attempt, on this wake or the
+/// next, and never pays for a refusal it could have predicted.
 const MAX_REPORT_ATTEMPTS: u32 = 3;
 
 /// How long a delegation holds out for the post it was opened from to be
@@ -1787,9 +1795,19 @@ impl Inner {
                         // anchor is then the right attachment because there is
                         // nothing for the report to sit beneath.
                         None if arm == Arm::Signal => return Ok(Report::Waiting),
+                        // **The anchor is a generation, and the reply goes to
+                        // the one the parent shows.** It was fixed at the
+                        // spawn, and an edit or regeneration since supersedes
+                        // it; persist refuses a reply under a superseded
+                        // generation, so attaching to the spawn-time id would
+                        // be refused on every attempt — each one a billed
+                        // request — and the room would wait to be woken to
+                        // bill them again. The anchor's visible tip is what a
+                        // reader sees there; with none, the parent's tail, as
+                        // a finding with none falls back.
                         None => {
                             self.end_anchor_wait(&sub.id);
-                            Some(anchor.to_string())
+                            Self::visible_fallback(&conn, &sub.parent_space_id, anchor).await?
                         }
                     }
                 }

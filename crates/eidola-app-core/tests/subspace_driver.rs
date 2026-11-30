@@ -2255,6 +2255,54 @@ fn a_sweep_never_waits_for_an_answer_that_is_not_coming() {
     });
 }
 
+/// **A report against an anchor edited since the spawn attaches to the wording
+/// the parent shows.** The anchor is fixed at the spawn as a generation, and an
+/// edit supersedes it; persist refuses a reply under a superseded generation,
+/// so a report aimed at the spawn-time id is withdrawn on every attempt — each
+/// one a billed request — and the room waits to be woken to bill them again.
+#[test]
+fn a_report_against_an_edited_anchor_is_delivered_beneath_its_visible_wording() {
+    run(|| {
+        let (mock, core, _dir) = setup();
+        let parent = parent_with_a_post(&core);
+        let owner = shared_agent(&core, &parent, "Navigator");
+        let helper = shared_agent(&core, &parent, "Surveyor");
+        let asked = tree(&core, &parent)[0].action_id.clone();
+        let out = spawn_from(&core, &parent, &owner, vec![helper], Some(&asked));
+        let edited = core
+            .runtime()
+            .block_on(core.edit_post(asked.clone(), "And for Saturday?".into()))
+            .expect("edit the post the delegation was opened from")
+            .action_id;
+        assert_ne!(edited, asked, "the edit is a new generation");
+
+        drive_as_sweep(&core, &out.space.id).expect("the room is driven");
+        let delivered = report(&core, &parent).expect("the delegation is reported");
+        let raw_target = core
+            .runtime()
+            .block_on(core.test_space_actions(parent.clone()))
+            .expect("actions")
+            .into_iter()
+            .find(|a| a.id == delivered.action_id)
+            .expect("the report row")
+            .reply_to;
+        assert_eq!(
+            raw_target.as_deref(),
+            Some(edited.as_str()),
+            "the report replies to the anchor's visible generation"
+        );
+
+        let requests = mock.chat_bodies().len();
+        drive_as_sweep(&core, &out.space.id).expect("the room is driven again");
+        assert_eq!(
+            mock.chat_bodies().len(),
+            requests,
+            "a delivered report settles the room, so nothing more is billed"
+        );
+        assert_eq!(reports(&core, &parent).len(), 1);
+    });
+}
+
 /// **A wait's own alarm is not flattened into a wake-up.** An arm carries a
 /// licence, and the licence that matters most arrives exactly when the room is
 /// busy: the grace comes due while a walk is under way. Recorded as "something
