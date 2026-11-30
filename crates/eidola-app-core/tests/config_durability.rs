@@ -295,8 +295,14 @@ enum Meanwhile {
 
 /// `POST /v1/account`: does what [`Meanwhile`] says, then creates the
 /// account.
+///
+/// **It holds the core only weakly.** wiremock pools its servers and clears a
+/// returned server's mocks when the next test takes it, inside that test's
+/// own async context; a strong reference here would make that the core's
+/// last owner, and dropping a core (its runtime) there panics. The strong
+/// reference lives only on the thread below, which ends before the answer.
 struct CreateAfter {
-    core: std::sync::Arc<AppCore>,
+    core: std::sync::Weak<AppCore>,
     meanwhile: Meanwhile,
 }
 
@@ -305,16 +311,19 @@ impl wiremock::Respond for CreateAfter {
         let core = self.core.clone();
         let meanwhile = self.meanwhile;
         // The core's runtime is not this one: a thread of its own drives it.
-        std::thread::spawn(move || match meanwhile {
-            Meanwhile::TheDatabaseFails => core.test_fail_account_writes(true),
-            Meanwhile::AnAccountIsLinked => core
-                .runtime()
-                .block_on(core.set_account_credentials(
-                    "eidola",
-                    "acct-1".into(),
-                    "s3cret-never-lost".into(),
-                ))
-                .unwrap(),
+        std::thread::spawn(move || {
+            let core = core.upgrade().expect("the test holds the core");
+            match meanwhile {
+                Meanwhile::TheDatabaseFails => core.test_fail_account_writes(true),
+                Meanwhile::AnAccountIsLinked => core
+                    .runtime()
+                    .block_on(core.set_account_credentials(
+                        "eidola",
+                        "acct-1".into(),
+                        "s3cret-never-lost".into(),
+                    ))
+                    .unwrap(),
+            }
         })
         .join()
         .unwrap();
@@ -380,7 +389,7 @@ fn create_while(meanwhile: Meanwhile) -> CreateOutcome {
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/v1/account"))
             .respond_with(CreateAfter {
-                core: core.clone(),
+                core: std::sync::Arc::downgrade(&core),
                 meanwhile,
             })
             .mount(&server)
