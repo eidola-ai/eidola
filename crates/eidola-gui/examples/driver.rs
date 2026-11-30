@@ -1341,6 +1341,98 @@ mod driver {
                 },
             },
             Scene {
+                name: "settings_backends_add_engine",
+                description: "Settings ▸ Backends: the add flow with Eidola engine chosen — address, a masked token, what follows the app",
+                default_size: size(px(620.), px(600.)),
+                build: |window, cx| {
+                    use eidola_gui::backends_settings::AddKind;
+                    let stores = engine_stores(cx, false, false, None);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| p.begin_add(AddKind::EidolaEngine, window, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_engines",
+                description: "Settings ▸ Backends: the list with the Eidola service, Local, an OpenAI-compatible server and a direct engine with no token",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores = engine_stores(cx, false, false, None);
+                    root(backends_scene(stores, None, window, cx), window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_engine",
+                description: "Settings ▸ Backends ▸ a direct engine with no token and nothing checked yet",
+                default_size: size(px(620.), px(900.)),
+                build: |window, cx| {
+                    let stores = engine_stores(cx, false, false, None);
+                    root(
+                        backends_scene(stores, Some("my-node"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_engine_found",
+                description: "Settings ▸ Backends ▸ a direct engine with its token set and the model it serves found",
+                default_size: size(px(620.), px(900.)),
+                build: |window, cx| {
+                    let stores = engine_stores(cx, true, false, Some(Ok(engine_models())));
+                    root(
+                        backends_scene(stores, Some("my-node"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_engine_overrides",
+                description: "Settings ▸ Backends ▸ a direct engine on a measurement of the reader's own and a custom root CA: the danger band, this build's measurements shown untrusted",
+                default_size: size(px(620.), px(1000.)),
+                build: |window, cx| {
+                    let stores = engine_stores(cx, true, true, Some(Ok(engine_models())));
+                    root(
+                        backends_scene(stores, Some("my-node"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_engine_refused",
+                description: "Settings ▸ Backends ▸ a direct engine whose check was refused (the token was not accepted), with a refused token write standing under its row",
+                default_size: size(px(620.), px(960.)),
+                build: |window, cx| {
+                    let stores = engine_stores(
+                        cx,
+                        true,
+                        false,
+                        Some(Err(eidola_app_core::error::AppError::EngineRefused {
+                            backend: "my-node".into(),
+                            refusal: eidola_app_core::EngineRefusal::Misconfigured {
+                                status: 401,
+                                error_type: "authentication_error".into(),
+                            },
+                        })),
+                    );
+                    stores.config.update(cx, |c, _| {
+                        c.set_engine_error_for_test(
+                            "my-node",
+                            eidola_gui::stores::config::EngineControl::Token,
+                            eidola_gui::stores::config::EngineWriteError::TokenShape,
+                        )
+                    });
+                    let view = backends_scene(stores, Some("my-node"), window, cx);
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| p.begin_edit_token(window, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
                 name: "settings_backends_gateways",
                 description: "Settings ▸ Backends: the list with a second Eidola gateway beside the seeded one",
                 default_size: size(px(620.), px(520.)),
@@ -1921,6 +2013,130 @@ mod driver {
             s.detected_local_models = detected;
             s.transport_default = Some(eidola_app_core::BackendTransport::Direct);
         })
+    }
+
+    /// A direct engine's registry row: the reader's own node at a LAN address.
+    fn engine_backend() -> eidola_app_core::BackendInfo {
+        eidola_app_core::BackendInfo {
+            id: "my-node".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Engine),
+            display_name: "my-node".into(),
+            enabled: true,
+            base_url: Some("https://node.lan:8443".into()),
+            has_api_key: false,
+            model_overrides: None,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
+            created_at: 2,
+        }
+    }
+
+    /// One engine pin, bound (or not) to a catalog row's weights.
+    fn engine_pin(
+        measurement: &str,
+        host_data: &str,
+        gpus: Option<u32>,
+        weights: Option<&str>,
+    ) -> eidola_app_core::EnginePinInfo {
+        eidola_app_core::EnginePinInfo {
+            measurement: eidola_app_core::MeasurementInfo {
+                platform: eidola_app_core::MeasurementPlatform::SevSnp,
+                measurement: measurement.repeat(96 / measurement.len()),
+                host_data: host_data.repeat(64 / host_data.len()),
+                guest_policy: "0x30133".into(),
+            },
+            expected_gpus: gpus,
+            pin_json: format!("{{\"platform\":\"sev_snp\",\"measurement\":\"{measurement}…\"}}"),
+            weights_sha256: weights.map(str::to_string),
+        }
+    }
+
+    /// The weights hash of the catalog row a tag names.
+    fn catalog_sha(tag: &str) -> &'static str {
+        eidola_app_core::model_catalog::CATALOG
+            .iter()
+            .find(|r| r.tags.contains(&tag))
+            .map(|r| r.sha256)
+            .expect("the catalog names the tag")
+    }
+
+    /// A direct engine's trust bundle: this build's pins, or one of the
+    /// reader's own (with a custom root CA) replacing them.
+    fn engine_trust_fixture(has_token: bool, own: bool) -> eidola_app_core::EngineTrust {
+        let compiled = vec![
+            engine_pin("a1b2c3", "d4e5f6", None, Some(catalog_sha("qwen3.5-2b"))),
+            engine_pin(
+                "0f1e2d",
+                "3c4b5a",
+                Some(1),
+                Some(catalog_sha("qwen3.8-27b")),
+            ),
+            engine_pin(
+                "9a8b7c",
+                "6d5e4f",
+                Some(1),
+                Some(catalog_sha("mimo-v2.6-flash")),
+            ),
+        ];
+        let trusted = if own {
+            vec![engine_pin("77aa55", "cc33ee", None, None)]
+        } else {
+            compiled.clone()
+        };
+        eidola_app_core::EngineTrust {
+            base_url: "https://node.lan:8443".into(),
+            has_token,
+            trusted_pins: trusted,
+            pins_are_override: own,
+            compiled_pins: compiled,
+            has_hardware_root_ca: own,
+            hardware_root_ca_pem: own
+                .then(|| "-----BEGIN CERTIFICATE-----\nMIIB…\n-----END CERTIFICATE-----".into()),
+            has_hardware_intermediate_ca: false,
+            hardware_intermediate_ca_pem: None,
+        }
+    }
+
+    /// The one model a direct engine on the Qwen3.5-2B weights lists.
+    fn engine_models() -> Vec<ModelInfo> {
+        vec![ModelInfo {
+            id: "qwen3.5-2b@my-node".into(),
+            sha256: Some(catalog_sha("qwen3.5-2b").into()),
+            tags: vec!["qwen3.5-2b".into()],
+            context_length: 32_768,
+            max_output_tokens: Some(8_192),
+            output_budget_class: None,
+            capabilities: Default::default(),
+            prompt_credits_per_token: 0.0,
+            completion_credits_per_token: 0.0,
+            request_credits: None,
+        }]
+    }
+
+    /// Stub stores with a direct engine beside the Eidola service, Local and
+    /// an OpenAI-compatible server; `check` is what its last check found.
+    fn engine_stores(
+        cx: &mut App,
+        has_token: bool,
+        own_pins: bool,
+        check: Option<Result<Vec<ModelInfo>, eidola_app_core::error::AppError>>,
+    ) -> Stores {
+        let mut list = backends();
+        list.push(engine_backend());
+        let stores = backends_stores(cx, list.clone(), local_models_varied(), None);
+        stores.config.update(cx, |c, _| {
+            c.set_engine_trust_for_test("my-node", Some(engine_trust_fixture(has_token, own_pins)))
+        });
+        stores.models.update(cx, |m, cx| {
+            m.reconcile_for_test(list, cx);
+            if let Some(result) = check
+                && let Some(generation) = m.begin_engine_check_for_test("my-node", cx)
+            {
+                m.land_engine_check_for_test("my-node", generation, result, cx);
+            }
+        });
+        stores
     }
 
     /// Settings on the Backends pane, with one backend's detail open.

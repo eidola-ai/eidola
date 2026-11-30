@@ -72,7 +72,6 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, StyledExt, h_flex,
     input::{Input, InputContentType, InputEvent, InputState, TextareaState},
-    label::Label,
     v_flex,
 };
 
@@ -2036,16 +2035,20 @@ fn subsection_header(label: impl Into<SharedString>, cx: &gpui::App) -> impl Int
         .child(label.into())
 }
 
+/// A refusal's words in the danger band. They wrap: a refusal is a sentence
+/// or two, and the band is as wide as the control it stands under.
 fn error_banner(message: &str, cx: &gpui::App) -> impl IntoElement {
     let theme = cx.theme();
-    h_flex()
-        .gap_2()
+    div()
+        .w_full()
+        .min_w_0()
         .px_3()
         .py_2()
         .rounded_md()
         .bg(theme.danger.opacity(0.08))
+        .text_sm()
         .text_color(theme.danger)
-        .child(Label::new(SharedString::from(message.to_string())))
+        .child(SharedString::from(message.to_string()))
 }
 
 /// A quiet text verb (the settings surface's button voice).

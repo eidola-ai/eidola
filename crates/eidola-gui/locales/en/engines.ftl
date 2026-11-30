@@ -89,7 +89,7 @@ engines-pins-override = { $count ->
        *[other] { $count } measurements of your own, replacing this build's.
     }
 # What weights a measurement is bound to. TRANSLATORS: $name is a model's
-# name, $hash its shortened weights hash.
+# name ("Qwen3.5-2B"), $hash its shortened weights hash.
 engines-pin-for = for { $name } ({ $hash })
 engines-pin-any = for any model this build knows
 # $gpus is a number.

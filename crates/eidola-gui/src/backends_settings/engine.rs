@@ -17,7 +17,7 @@ use eidola_app_core::{
 };
 use gpui::{
     App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     ActiveTheme, RoleOverride, Sizable,
@@ -379,9 +379,10 @@ impl BackendsSettingsView {
                 "settings/backends/engine",
                 cx,
             ));
+            // Beneath the row's value, where the row's own refusals stand.
             if let Some(band) = self.engine_band(backend, control, &format!("ca/{slug}"), label, cx)
             {
-                out.push(band);
+                out.push(div().w_full().pl(px(160.)).child(band).into_any_element());
             }
         }
         out
@@ -494,11 +495,12 @@ impl BackendsSettingsView {
                     ),
                 );
         }
-        let mut col = v_flex().w_full().child(trust_row(label.clone(), cx, value));
-        if let Some(band) = self.engine_band(backend, EngineControl::Address, "url", label, cx) {
-            col = col.child(band);
+        if let Some(band) =
+            self.engine_band(backend, EngineControl::Address, "url", label.clone(), cx)
+        {
+            value = value.child(band);
         }
-        col.into_any_element()
+        trust_row(label, cx, value).into_any_element()
     }
 
     /// The token: whether one is set — never the token — and the verbs that
@@ -615,11 +617,12 @@ impl BackendsSettingsView {
             }
             value = value.child(verbs);
         }
-        let mut col = v_flex().w_full().child(trust_row(label.clone(), cx, value));
-        if let Some(band) = self.engine_band(backend, EngineControl::Token, "token", label, cx) {
-            col = col.child(band);
+        if let Some(band) =
+            self.engine_band(backend, EngineControl::Token, "token", label.clone(), cx)
+        {
+            value = value.child(band);
         }
-        col.into_any_element()
+        trust_row(label, cx, value).into_any_element()
     }
 
     /// The model the engine serves, as the last check found it, and Check.
@@ -746,6 +749,7 @@ impl BackendsSettingsView {
                         gpui::Role::Label,
                         msg::backends_eidola_row_status(cx, label.to_string(), summary.to_string()),
                     )
+                    .text_sm()
                     .text_color(if own {
                         theme.danger
                     } else {
@@ -837,11 +841,12 @@ impl BackendsSettingsView {
                     cx,
                 ));
         }
-        let mut col = v_flex().w_full().child(trust_row(label.clone(), cx, value));
-        if let Some(band) = self.engine_band(backend, EngineControl::Pins, "pins", label, cx) {
-            col = col.child(band);
+        if let Some(band) =
+            self.engine_band(backend, EngineControl::Pins, "pins", label.clone(), cx)
+        {
+            value = value.child(band);
         }
-        col.into_any_element()
+        trust_row(label, cx, value).into_any_element()
     }
 
     /// One measurement: its launch identity, short (the whole pin travels by
@@ -915,43 +920,53 @@ impl BackendsSettingsView {
             MeasurementPlatform::Tdx => "TDX",
         };
         let weights = match &pin.weights_sha256 {
-            Some(sha256) => msg::engines_pin_for(cx, weights_name(sha256), short_hash(sha256)),
+            Some(sha256) => {
+                msg::engines_pin_for(cx, weights_name(sha256, false), short_hash(sha256))
+            }
             None => msg::engines_pin_any(cx),
         };
         let facts = format!(
             "{platform} · {} · {weights}",
             msg::engines_pin_gpus(cx, pin.expected_gpus.unwrap_or(0) as i64)
         );
-        let mut first = h_flex().w_full().gap_2().items_baseline().child(
-            div()
-                .flex_none()
-                .text_xs()
-                .font_family("Menlo")
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(summary.clone())),
-        );
-        if let PinRole::BuildNotTrusted(_) = role {
-            let tag = msg::engines_pin_not_trusted(cx);
-            first = first.child(
-                div()
-                    .id(SharedString::from(format!("engine-pin-{slug}-status")))
-                    .probe(
-                        format!("settings/backends/engine/pins/{slug}/status"),
-                        gpui::Role::Label,
-                        msg::backends_eidola_row_status(cx, summary.clone(), tag.to_string()),
-                    )
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(theme.muted_foreground.opacity(0.8))
-                    .child(tag),
-            );
-        }
-        v_flex()
+        let first = h_flex()
             .w_full()
-            .child(first.child(div().flex_1()).child(verbs))
+            .gap_2()
+            .items_baseline()
             .child(
                 div()
+                    .flex_none()
+                    .text_xs()
+                    .font_family("Menlo")
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(summary.clone())),
+            )
+            .child(div().flex_1())
+            .child(verbs);
+        // That this build's own measurement is not trusted is a state only
+        // this tag says; Copy's and Trust's names do not.
+        let tag = matches!(role, PinRole::BuildNotTrusted(_)).then(|| {
+            let tag = msg::engines_pin_not_trusted(cx);
+            div()
+                .id(SharedString::from(format!("engine-pin-{slug}-status")))
+                .probe(
+                    format!("settings/backends/engine/pins/{slug}/status"),
+                    gpui::Role::Label,
+                    msg::backends_eidola_row_status(cx, summary.clone(), tag.to_string()),
+                )
+                .flex_none()
+                .text_xs()
+                .text_color(theme.warning)
+                .child(tag)
+        });
+        v_flex()
+            .w_full()
+            .child(first)
+            .when_some(tag, |col, tag| col.child(tag))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
                     .text_xs()
                     .text_color(theme.muted_foreground.opacity(0.8))
                     .child(SharedString::from(facts)),
@@ -1035,16 +1050,16 @@ pub(super) fn overridden(trust: &EngineTrust, cx: &App) -> Vec<SharedString> {
     out
 }
 
-/// A catalog model's name for its weights, with its first tag:
+/// A catalog model's name for its weights, with its first tag when asked:
 /// "Qwen3.5-2B (qwen3.5-2b)". The hash itself when this build's catalog does
 /// not know the weights.
-fn weights_name(sha256: &str) -> String {
+fn weights_name(sha256: &str, with_tag: bool) -> String {
     eidola_app_core::model_catalog::CATALOG
         .iter()
         .find(|row| row.sha256 == sha256)
         .map(|row| match row.tags.first() {
-            Some(tag) => format!("{} ({tag})", row.name),
-            None => row.name.to_string(),
+            Some(tag) if with_tag => format!("{} ({tag})", row.name),
+            _ => row.name.to_string(),
         })
         .unwrap_or_else(|| short_hash(sha256))
 }
@@ -1053,7 +1068,7 @@ fn weights_name(sha256: &str) -> String {
 /// short form of its weights hash.
 fn model_found(model: &eidola_app_core::ModelInfo) -> (String, String) {
     match &model.sha256 {
-        Some(sha256) => (weights_name(sha256), short_hash(sha256)),
+        Some(sha256) => (weights_name(sha256, true), short_hash(sha256)),
         None => (model.id.clone(), String::new()),
     }
 }
