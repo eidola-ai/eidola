@@ -409,9 +409,10 @@ struct SeqState {
     /// [`KvManager::reserve_state`], applied by [`KvManager::commit`]. Each holds one
     /// reference of the sequence's (the base's own, for a write in place).
     plan: Vec<(u32, u32)>,
-    /// Snapshots it attached at branch and regeneration points, `(entry, buffer)`, while
-    /// it runs (so [`KvManager::unpin`] can take them back).
-    attached: Vec<(EntryId, u32)>,
+    /// Snapshots it attached at branch and regeneration points, `(entry, buffer,
+    /// attachment)`, while it runs: [`KvManager::unpin`] takes back those still in their
+    /// device buffer, and a release stamps those the entry still holds, in either tier.
+    attached: Vec<(EntryId, u32, u64)>,
     /// Its regeneration point, in blocks.
     regen: u32,
 }
@@ -960,7 +961,7 @@ impl KvManager {
             .unwrap_or_default();
         let mut freed = false;
         if let Some(p) = self.state {
-            for (eid, b) in snapshots {
+            for (eid, b, _) in snapshots {
                 let Some(entry) = self.entries.get_mut(&eid) else {
                     continue;
                 };
@@ -1998,7 +1999,7 @@ impl KvManager {
         };
         if self.attach_state(eid, p, b, rank, now) {
             self.pools[p].refs[b as usize] += 1;
-            st.attached.push((eid, b));
+            st.attached.push((eid, b, self.entries[&eid].attachment[p]));
         }
     }
 
@@ -2096,9 +2097,11 @@ impl KvManager {
             }
         }
         if self.policy.enabled && retain {
-            for &(eid, b) in &st.attached {
+            // By attachment, not by buffer: a snapshot demoted while the sequence ran,
+            // or promoted since into another buffer, is still the one it left.
+            for &(eid, _, attachment) in &st.attached {
                 if let Some(e) = self.entries.get_mut(&eid)
-                    && e.blocks[p] == b
+                    && e.attachment[p] == attachment
                 {
                     e.state_used = now;
                 }
@@ -3099,6 +3102,44 @@ mod tests {
         assert!(kv.state_snapshots().is_empty());
         assert!(kv.pending_zeros().contains(&(p, regen)));
         assert_eq!(kv.lookup(&salt(), &tokens[..12], 0), 0);
+    }
+
+    /// A snapshot is ordered for reclaim by when the sequence that left it was
+    /// released, wherever the snapshot is by then. Two allocatable buffers: a sequence
+    /// leaves its regeneration snapshot at 8 and moves its base on to 12; another
+    /// lineage's first boundary then needs a buffer, and the idle snapshot is demoted to
+    /// the host tier while the first sequence still runs. Its release stamps the
+    /// snapshot all the same (it would otherwise keep the time it was attached, and be
+    /// the first the host tier takes back, before snapshots of conversations idle far
+    /// longer).
+    #[test]
+    fn a_release_stamps_a_snapshot_demoted_while_its_sequence_ran() {
+        let spec = crate::mock::with_host_tier(crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0), 8);
+        let p = spec.state_pool().unwrap() as usize;
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let tokens: Vec<u32> = (0..13).collect();
+        kv.admit(1, salt(), true, &tokens[..12], 12, 0);
+        assert!(kv.allocate(1, 12));
+        assert!(kv.reserve_state(1, 12));
+        kv.commit(1, 12, &tokens, 0);
+        let regen = kv.seqs[&1].entries[1];
+        assert_eq!(kv.entries[&regen].state_used, 0);
+        // The step that encrypts the idle snapshot runs.
+        kv.take_pending();
+
+        let other: Vec<u32> = (100..106).collect();
+        kv.admit(2, lineage(3), true, &other, 6, 10);
+        assert!(kv.allocate(2, 5));
+        assert!(kv.reserve_state(2, 5));
+        kv.check_invariants();
+        let e = &kv.entries[&regen];
+        assert!(e.blocks[p] == NULL_STATE && e.host[p] != NULL_STATE);
+        assert_eq!(kv.tier_stats().demoted_blocks, 1);
+
+        kv.release(1, Release::Finish, 50);
+        kv.check_invariants();
+        assert_eq!(kv.entries[&regen].state_used, 50);
+        assert_eq!(kv.entries[&regen].state_rank, RANK_REGENERATION);
     }
 
     /// A state model rejects shapes the state cannot sit beside.
