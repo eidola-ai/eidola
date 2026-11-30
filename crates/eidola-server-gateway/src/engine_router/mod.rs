@@ -31,7 +31,8 @@
 //!   before anything is sent.
 //!
 //! A request is tried on at most [`RouterConfig::request_attempts`] engines,
-//! in rank order, moving on only when the engine gave no response (no
+//! in rank order (an engine that admits nothing when its turn comes is
+//! passed over, and is not one of them), moving on only when the engine gave no response (no
 //! attested connection, a connection that closed under the request, or
 //! response headers not within [`STREAM_HEADERS_LIMIT`]) or
 //! refused it before admission, by the node's exact status and error type
@@ -832,14 +833,16 @@ impl EngineRouter {
             .filter(|u| u.routable())
             .cloned()
             .collect();
-        let mut ranked = match &parsed.cache_key {
+        // Every routable upstream, in rank order: how many are tried is
+        // counted at admission (`dispatch`), since one routable now may admit
+        // nothing when its turn comes.
+        let ranked = match &parsed.cache_key {
             Some(key) => rendezvous::rank_by_key(key, routable),
             None => rendezvous::rank_by_load(
                 routable,
                 self.inner.rotation.fetch_add(1, Ordering::Relaxed),
             ),
         };
-        ranked.truncate(self.inner.config.request_attempts.max(1));
         if ranked.is_empty() {
             count_dispatch(model.pinned.id(), "none_available");
             return Err(no_engine());
@@ -995,12 +998,18 @@ impl EngineRouter {
             body,
         } = self.plan(request)?;
         let model_id = model.pinned.id();
+        let mut attempts = 0;
         for upstream in upstreams {
+            if attempts == self.inner.config.request_attempts.max(1) {
+                break;
+            }
             // The plan's ranking is from before any attempt; whether this
-            // upstream takes the request is decided now.
+            // upstream takes the request is decided now. One that admits
+            // nothing is passed over, and is not an attempt.
             let Some(in_flight) = upstream.admit() else {
                 continue;
             };
+            attempts += 1;
             let limit = self.inner.config.stream_headers_limit;
             let attempt = self
                 .attempt(&upstream, &in_flight, &headers, &body, limit)

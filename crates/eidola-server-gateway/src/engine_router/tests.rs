@@ -2379,8 +2379,8 @@ fn key_ranking(router: &EngineRouter, model: &str, order: &[&str]) -> u64 {
 }
 
 /// Three engines a key ranks stalled first, `second` next and `third` last,
-/// with headers given up on quickly.
-async fn ranked_behind_a_stall() -> ([Engine; 3], EngineRouter, String) {
+/// with headers given up on quickly and `attempts` engines tried at most.
+async fn ranked_behind_a_stall(attempts: usize) -> ([Engine; 3], EngineRouter, String) {
     let engines = [
         engine(Identity::of(MODEL_A)).await,
         engine(Identity::of(MODEL_A)).await,
@@ -2389,6 +2389,7 @@ async fn ranked_behind_a_stall() -> ([Engine; 3], EngineRouter, String) {
     let refs: Vec<&Engine> = engines.iter().collect();
     let config = RouterConfig {
         stream_headers_limit: Duration::from_millis(500),
+        request_attempts: attempts,
         ..fast_config()
     };
     let router = router_with(&refs, models(), config);
@@ -2411,7 +2412,7 @@ async fn ranked_behind_a_stall() -> ([Engine; 3], EngineRouter, String) {
 /// took is served, it is healthy and takes every request.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_half_open_engine_takes_one_request_however_many_arrive() {
-    let ([stalled, recovering, next], router, key) = ranked_behind_a_stall().await;
+    let ([stalled, recovering, next], router, key) = ranked_behind_a_stall(3).await;
     let config = fast_config().breaker;
     {
         let up = upstream(&router, MODEL_A, &recovering.base_url);
@@ -2463,7 +2464,7 @@ async fn a_half_open_engine_takes_one_request_however_many_arrive() {
 /// the answer no engine could take.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fallback_that_opened_while_the_request_waited_is_skipped() {
-    let ([stalled, fallback, last], router, key) = ranked_behind_a_stall().await;
+    let ([stalled, fallback, last], router, key) = ranked_behind_a_stall(3).await;
     last.set_mode(Mode::Stall);
     let pending = {
         let router = router.clone();
@@ -2498,6 +2499,62 @@ async fn a_fallback_that_opened_while_the_request_waited_is_skipped() {
     assert_eq!(last.chats().len(), 1, "the one after it was still tried");
     stalled.state.release.notify_waiters();
     last.state.release.notify_waiters();
+}
+
+/// **An upstream that admits nothing when its turn comes is not one of a
+/// request's attempts.** With two attempts allowed, a request whose plan held
+/// a healthy engine behind one that never answers and one that opened while it
+/// waited still reaches the healthy one: the opened engine is passed over, not
+/// counted. And the cap counts real attempts: two engines that never answer
+/// use both, and the third is never sent the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upstream_that_admits_nothing_is_not_an_attempt() {
+    let ([stalled, opened, healthy], router, key) = ranked_behind_a_stall(2).await;
+    let pending = {
+        let router = router.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            router
+                .send(&request(MODEL_A, Some(&key), true))
+                .await
+                .map(|_| ())
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stalled.chats().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request never reached the first engine"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    upstream(&router, MODEL_A, &opened.base_url)
+        .breaker()
+        .trip(Instant::now(), &fast_config().breaker);
+    assert!(
+        pending.await.unwrap().is_ok(),
+        "served by the engine after the opened one"
+    );
+    assert_eq!(opened.chats().len(), 0, "the opened engine was passed over");
+    assert_eq!(healthy.chats().len(), 1, "the healthy engine served it");
+    stalled.state.release.notify_waiters();
+
+    // Two engines that never answer take both attempts.
+    let ([first, second, third], router, key) = ranked_behind_a_stall(2).await;
+    second.set_mode(Mode::Stall);
+    let outcome = router
+        .send_stream(&request(MODEL_A, Some(&key), true))
+        .await
+        .map(|_| ());
+    assert!(
+        matches!(outcome, Err(ServerError::ServiceUnavailable(_))),
+        "no engine took it"
+    );
+    assert_eq!(first.chats().len(), 1);
+    assert_eq!(second.chats().len(), 1);
+    assert_eq!(third.chats().len(), 0, "past the attempts allowed");
+    first.state.release.notify_waiters();
+    second.state.release.notify_waiters();
 }
 
 /// The probe reads the node's `instance_id` from its info answer and decides
