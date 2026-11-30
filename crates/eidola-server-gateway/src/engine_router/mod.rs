@@ -73,6 +73,8 @@ use eidola_common::stream_shape::{StreamEvent, StreamReader, Unreadable, unpadde
 
 mod breaker;
 mod labels;
+#[cfg(feature = "local-dev")]
+pub mod local;
 pub mod placement;
 mod rendezvous;
 pub mod subset;
@@ -88,6 +90,9 @@ pub const PROVIDER: &str = "eidola-engine";
 
 /// A pinned model as the router serves it.
 pub struct EngineModel {
+    // Set only by the explicitly built local_gateway example's constructor.
+    #[cfg(feature = "local-dev")]
+    development: bool,
     pinned: PinnedModel,
     /// The config hash of every accepted deployment.
     deployments: Vec<String>,
@@ -110,6 +115,8 @@ impl EngineModel {
                     return Err(format!("{} is pinned without a deployment", pinned.id()));
                 }
                 Ok(Self {
+                    #[cfg(feature = "local-dev")]
+                    development: false,
                     pinned: *pinned,
                     deployments: accepted.iter().map(|d| d.config_sha256.clone()).collect(),
                     deployment_labels: accepted
@@ -129,6 +136,8 @@ impl EngineModel {
         deployments: Vec<(String, AllowedMeasurement)>,
     ) -> Self {
         Self {
+            #[cfg(feature = "local-dev")]
+            development: false,
             pinned,
             deployments: deployments.iter().map(|(d, _)| d.clone()).collect(),
             deployment_labels: deployments
@@ -137,6 +146,22 @@ impl EngineModel {
                 .collect(),
             pins: deployments.into_iter().map(|(_, p)| p).collect(),
         }
+    }
+
+    fn expected_health(&self) -> &'static [u8] {
+        #[cfg(feature = "local-dev")]
+        if self.development {
+            return b"ok; weights-storage=dev-writable";
+        }
+        b"ok"
+    }
+
+    fn expected_storage(&self) -> &'static str {
+        #[cfg(feature = "local-dev")]
+        if self.development {
+            return "dev-writable";
+        }
+        "verified-readonly"
     }
 
     /// The `deployment` log label of the accepted deployment whose config
@@ -720,7 +745,7 @@ impl EngineRouter {
             .map_err(|e| format!("health body: {}", error_chain(&e)))?;
         // A node pads its body to a size bucket; a development node answers
         // `ok; weights-storage=dev-writable`.
-        if !status.is_success() || unpadded(&body) != b"ok" {
+        if !status.is_success() || unpadded(&body) != model.expected_health() {
             return Err(format!("unhealthy ({status})"));
         }
 
@@ -749,8 +774,8 @@ impl EngineRouter {
         if !member("weights_sha256")?.eq_ignore_ascii_case(model.pinned.weights().sha256) {
             return Err("it serves weights other than the pinned ones".to_string());
         }
-        if member("weights_storage")? != "verified-readonly" {
-            return Err("its weights are not on verified read-only storage".to_string());
+        if member("weights_storage")? != model.expected_storage() {
+            return Err("its weights storage does not match the deployment".to_string());
         }
         let instance = labels::instance_id(&info);
         let previous = std::mem::replace(

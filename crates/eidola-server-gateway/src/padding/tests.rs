@@ -878,8 +878,8 @@ fn the_chat_handler_answers_only_through_the_padding() {
     assert!(source.contains("padding::channel(Cadence::CLIENT_FACING)"));
     assert!(source.contains("padding::padded_sse_response(padded)"));
 
-    let main = include_str!("../main.rs");
-    assert!(main.contains("eidola_server_gateway::padding::shape(router)"));
+    let startup = include_str!("../serve.rs");
+    assert!(startup.contains("eidola_server_gateway::padding::shape(router)"));
     let manifest = include_str!("../../Cargo.toml");
     for absent in ["compression", "tower-http", "async-compression", "flate2"] {
         assert!(!manifest.contains(absent), "{absent} in Cargo.toml");

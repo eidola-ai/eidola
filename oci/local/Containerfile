@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1@sha256:a7f5ec8c4a35a7f8cd9e6e413f59fd1bfd33f8b623c26981c684f5065dfe3044
+# Development only, built on the Docker host's architecture. Release images
+# remain in their existing StageX Containerfiles and never build local_gateway.
+FROM rust:1-slim AS build
+WORKDIR /src
+COPY rust-toolchain.toml ./
+# Install only the host toolchain, at the workspace's exact version.
+RUN version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml) \
+    && rustup toolchain install "$version" --profile minimal \
+    && rustup default "$version" \
+    && rm rust-toolchain.toml
+COPY . .
+ARG CARGO_PROFILE=docker-dev
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml) \
+    && cargo +"$version" build --locked --profile "$CARGO_PROFILE" \
+       -p eidola-server-engine -p tinfoil-shim-mock -p eidola-billing-cli --bins \
+    && cargo +"$version" build --locked --profile "$CARGO_PROFILE" \
+       -p eidola-server-gateway --features local-dev --example local_gateway \
+    && profile_dir="$CARGO_PROFILE" && if [ "$profile_dir" = dev ]; then profile_dir=debug; fi \
+    && mkdir /out \
+    && cp target/"$profile_dir"/eidola-server-engine target/"$profile_dir"/tinfoil-shim-mock target/"$profile_dir"/eidola-billing /out/ \
+    && cp target/"$profile_dir"/examples/local_gateway /out/local-gateway
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/ /usr/local/bin/
+WORKDIR /src

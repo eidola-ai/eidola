@@ -43,3 +43,6 @@ brand/.render/
 brand/.render-*/
 brand/.iconset-*/
 brand/.preview/
+
+# Local catalog checkpoint, downloaded and verified by just dev.
+.dev-models/

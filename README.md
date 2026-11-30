@@ -36,42 +36,47 @@ All Rust workspace packages live under `crates/`, including the code generation 
 
 The server requires environment variables to work correctly. See .env.example. Every database connection is verified TLS; `sslmode=disable` is refused. For local development, `DATABASE_URL=postgres://eidola@localhost/eidola?sslmode=verify-full` reaches the Postgres container from `compose.yaml`, which serves only TLS with a certificate from a private root that `scripts/dev-postgres-tls.sh` makes; `DATABASE_SSL_CERT` is that root (`.dev-certs/postgres/ca.pem`), which `just services` writes into `.env.local`. For production, point `DATABASE_URL` at an external Postgres with `sslmode=verify-full`, and provide `DATABASE_SSL_CERT` only if the database's certificate does not chain to the default WebPKI roots.
 
-There are two supported development workflows:
+The local stack serves the released **Qwen3.5-2B** checkpoint through Eidola's CPU engine: client → gateway shim → gateway → engine shim → CPU node. It exercises attestation verification, anonymous credential issuance, charging and refunds. The shims supply mock hardware evidence; this is a development environment, with no confidential-computing guarantee.
 
-**1. Full container stack** — postgres, server, shim, and the optional billing receiver, worker and stripe-cli run inside docker (detached). Use this when you want a one-shot reproducible environment and don't mind rebuilding the server image:
+Install Docker and Python 3.11+ alongside the Rust development tools. No GPU, CUDA toolkit, Nix or Stripe account is needed for local chat. The first start downloads about **4.6 GB** from the catalog's pinned Hugging Face revision and verifies every file; subsequent starts reuse it. Allow about 16 GB of memory for Docker and the stack. The CPU executor is the numerics reference, so expect slow generation, especially for the app's longer prompts. Only `qwen3.5-2b` has local placement; other catalog models return unavailable. `just test-dev` checks the development scripts and Compose configuration without starting services.
 
-```bash
-just dev
-docker compose logs -f       # follow logs
-just down                    # stop everything
-```
-
-**2. Host-mode server** — postgres, the tinfoil shim mock, and optional billing processes run in containers; the server runs on the host with cargo. The shim forwards client requests to `host.docker.internal:8080`; Stripe webhooks go directly to the separate billing receiver. This is the recommended inner loop while iterating on `eidola-server-gateway`:
+**Full container stack:**
 
 ```bash
-# Bring up postgres + shim and write .env.local. If STRIPE_API_KEY is set,
-# also start the billing receiver, worker and Stripe forwarding.
-just services
-
-# Load env vars (.env.local sets BIND_ADDR=0.0.0.0:8080 so the host server
-# is reachable from the shim; webhook credentials stay with the receiver).
-set -a; source .env; source .env.local; set +a
-
-# Run the server on the host machine with cargo
-cargo run -p eidola-server-gateway
-
-# -- OR --
-
-# Run and automatically recompile/reload the server on the host machine with bacon
-bacon run-long -- -p eidola-server-gateway
-
-# When you're done:
-just down
+just dev                     # build, download/verify, seed placement, wait for readiness
+just dev-test                # optional: a paid chat through the whole stack
+                             # uses a temporary app profile, no OS trust changes
+docker compose logs -f
+just down                    # keeps database, certificates and downloaded weights
 ```
 
-Both modes expose the same endpoints externally: postgres on `localhost:5432`, the shim on `https://localhost:8443`, and (in container mode) the server on `http://localhost:8080`. CLI configuration is identical across the two modes.
+**Host gateway:** keep the CPU node, database, shims and optional billing processes in containers while rebuilding the gateway with Cargo:
 
-When billing is enabled, its receiver also listens on `http://localhost:8081`; its worker has no HTTP listener. Both roles use `eidola-billing:dev` (`docker buildx bake billing`) with separate commands and credentials. They can also run through `just run billing serve-webhooks` and `just run billing work`. The [billing playbook](crates/eidola-billing-cli/README.md) describes these processes and private support commands. This repository supplies the image and development wiring; production placement, TLS and credential provisioning are operator configuration.
+```bash
+just services                # also writes the complete host environment to .env.local
+just dev-gateway              # source .env.local and run the development entry point
+# In another terminal: just dev-test
+```
+
+Switching to `just services` stops the container gateway and updates placement for the host's network; switching back to `just dev` updates it for Docker. Stop a host gateway before switching back. `just db-reset` is destructive: it recreates the local server database; rerun `just dev` or `just services` afterwards to restore placement, and use a fresh local account/wallet.
+
+Both modes expose loopback-only endpoints: PostgreSQL `localhost:5432` (verified TLS), the client shim `https://localhost:8443`, the engine shim `https://localhost:8453`, and the container gateway `http://localhost:8080`. The native CPU development image builds for the Docker host's architecture (ARM64 or x86-64); the small StageX PostgreSQL image still uses amd64 emulation on ARM. The host gateway binds `0.0.0.0:8080` so Docker can reach it. These are local development images; release image builds remain unchanged.
+
+The **development gateway is a separate entry point**, `cargo run -p eidola-server-gateway --features local-dev --example local_gateway`. It shares the production startup but substitutes one explicit mock engine deployment, local CA roots and `dev-writable` storage. It still verifies the handshake, exact catalog weights and bearer token, and refuses to start unless its engine passes the probe. The production `eidola-server-gateway` binary always uses compiled production pins and read-only storage, including when built with that feature. Plain `cargo run -p eidola-server-gateway` is therefore not the local chat entry point.
+
+Optional settings go in `.env` (see `.env.example`); it is not needed for the defaults. Set `EIDOLA_DEV_WEIGHTS_DIR` to reuse a checkpoint elsewhere; its covered files must match `models/qwen/qwen3.5-2b.toml` exactly. The default directory is `.dev-models/qwen3.5-2b/`, outside the Docker build context. Interrupted downloads reuse completed, verified files and retry the incomplete file; a changed existing file is refused rather than overwritten.
+
+To use your GUI or CLI with the stack, follow **CLI** below (`just client-local`, including the printed OS trust command). A fresh local account can be funded without Stripe:
+
+```bash
+just run cli account create --accept-terms
+just dev-credit <account-uuid>              # adds 1,000,000 development credits
+just run cli chat --model qwen3.5-2b@eidola "Say hello briefly."
+```
+
+`dev-credit` only reaches this Compose project's PostgreSQL container over its Unix socket; it never uses `DATABASE_URL`. Each invocation adds the requested credits as a manual adjustment under the account lock. Issuance, spending, fees and refunds still follow the real path. Keep development accounts separate from production accounts: `client-local` changes the connection and trust bundle, not the account or wallet.
+
+When a Stripe **test** key is supplied as `STRIPE_API_KEY`, both workflows also run the billing receiver, worker and Stripe CLI forwarding. Removing the key and rerunning stops those processes. The receiver listens on `http://localhost:8081`; the worker has no HTTP listener. The local image carries the same billing binary as `just run billing`; the independently deployable release image remains `eidola-billing:dev` (`docker buildx bake billing`). See the [billing playbook](crates/eidola-billing-cli/README.md) for checkout testing, separate process roles and private support commands.
 
 ### CLI
 
@@ -87,7 +92,7 @@ To run the CLI against a local development stack:
 
 `just client-local` performs steps 2 and 3 below — it reads the shim's cert set, writes the overrides, and prints (never runs) the one `sudo` command that has to trust the mock TLS root. `just client-reset` clears every override back to the built-in trust-root pins. The steps below are what those recipes automate, and the reference for doing it by hand. Both the GUI and the CLI read one profile, so either recipe configures both — quit any running Eidola first, since the local database is single-writer.
 
-1. **Start the stack:** `just dev` (starts Postgres, Server, and the Hardware Shim).
+1. **Start the stack:** `just dev` (starts Postgres, the gateway, Qwen3.5-2B on the CPU, and both attestation shims).
 2. **Trust the Mock TLS Root:** On its first boot the shim generates two independent root CAs in `./.dev-certs/`:
    - `tls-ca.pem` + `tls-ca.key` — the **TLS** trust anchor (RSA PKCS#1 v1.5). This is what you trust in your OS keychain.
    - `ark.pem` + `ark.key` + `ask.pem` + `ask.key` — the **SEV-SNP attestation** chain (RSA-PSS, required by AMD's attestation format). These are *not* TLS roots and should not go in your keychain; they are passed to the CLI via `--hardware-root-ca` / `--hardware-intermediate-ca` instead.

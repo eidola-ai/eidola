@@ -25,10 +25,10 @@ Doctrine for `.github/workflows/` and `.github/scripts/`. See `crates/measure-en
 - **Manifest determinism & Apple signing custody:** Signing outputs must **never** enter `artifact-manifest.json`. `scripts/check-manifest-determinism.sh` asserts no `needs:` ancestor of `artifact-manifest` is a signing job and no manifest-producing job holds a signing environment. Its workflow scanner is a strict YAML subset parser: avoid anchors/aliases, merge keys, escaped keys, inline flow-mapping job bodies, or job-level `uses:` in `artifact-manifest`'s ancestry. Future Apple signing must be a separate downstream job (`docs/contributing/release-apple-signing-yubikey.md`).
 - **Build cache isolation:** `CACHE_REGISTRY` (`ghcr.io/<owner>/eidola-buildcache`) is forced **empty** on `v*` release tags and non-promotion PRs so releases build cold and untrusted PRs cannot poison layers.
 
-## Releases (`tinfoil-build.yml`)
+## Releases (`tinfoil-build.yml`, `sign-release.yml`)
 
 - **Tag = workspace version:** Clients compare `CARGO_PKG_VERSION`, not git tags; bump `[workspace.package] version` before tagging (`release-tool` enforces this).
-- **Isolated OIDC signing:** Only `sign` holds `id-token: write` (Fulcio keyless `cosign sign-blob`); keep it a top-level workflow (never reusable). `scripts/check-signing-identity.sh` checks against the previous release's pin first.
+- **Isolated OIDC signing:** Signing is `sign-release.yml`, the workflow clients pin; `tinfoil-build.yml` cross-checks, creates the release and publishes assets, and holds no `id-token: write`. In `sign-release.yml` only `sign` holds it (Fulcio keyless `cosign sign-blob`), and it signs only once the tag's release exists; keep it a top-level workflow (never reusable). `scripts/check-signing-identity.sh` checks against the previous release's pin first.
 - **Cross-check & asset publishing:** `cross-check` independently measures the IGVM release via Tinfoil's `cvmc measure` (verified by Sigstore provenance). `scripts/release-assets.sh` re-hashes measured files against the signed manifest before upload, and `wait-budget` asserts timeout coverage against `artifacts.yml`. Signed macOS/Android installables are uploaded via `release-tool attest`, never measured in the manifest.
 - **Image tags:** `main`, `v*`, `sha-<short>` (never `:latest`). Preserve legacy `ghcr.io/<owner>/eidola-server` images; renaming manifest key `eidola-server` requires a schema rotation.
 

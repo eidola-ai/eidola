@@ -1,177 +1,149 @@
 #!/usr/bin/env bash
-# Bring up the local dev stack.
-#
-# Usage:
-#   scripts/dev.sh [--container|--host]
-#
-# Modes:
-#   --container  (default)  eidola-server-gateway runs inside docker. Shim forwards
-#                           to the in-network `gateway` container.
-#   --host                  eidola-server-gateway runs on the host with cargo. Shim
-#                           forwards to host.docker.internal:8080. The script
-#                           writes `.env.local` with BIND_ADDR for the host
-#                           server to source. Billing stays in containers.
-#
-# In both modes the script:
-#   - builds the images it needs
-#   - makes the local database's TLS (scripts/dev-postgres-tls.sh), starts
-#     postgres serving only TLS, and applies schema.sql (idempotent — pass through
-#     `just db-reset` if you want a clean DB)
-#   - if STRIPE_API_KEY is set, captures the Stripe webhook secret and starts
-#     the billing receiver/worker and stripe-cli forwarding thin events to that
-#     receiver
-#   - starts everything detached and prints next-step instructions
-#
-# Stop with `just down`.
-
+# Start the local CPU stack, detached: scripts/dev.sh [--container|--host].
+# Both modes run a catalog Qwen3.5-2B node, two mock attestation shims and
+# TLS Postgres. --host leaves the gateway to `just dev-gateway`.
+# Downloads ~4.6 GB of pinned weights once (Python 3.11+); set
+# EIDOLA_DEV_WEIGHTS_DIR to reuse an existing catalog-exact checkpoint.
+# Optional Stripe test billing starts when STRIPE_API_KEY is set.
+# Stop with `just down`; data and weights survive.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-
-# ── Parse args ───────────────────────────────────────────────────────────────
-
-MODE="container"
+MODE=container
 case "${1:-}" in
-    --container | "") MODE="container" ;;
-    --host) MODE="host" ;;
-    -h | --help)
-        sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
-        exit 0
-        ;;
-    *)
-        echo "ERROR: unknown argument: $1" >&2
-        echo "Usage: $0 [--container|--host]" >&2
-        exit 1
-        ;;
+    --container|"") ;;
+    --host) MODE=host ;;
+    -h|--help) sed -n '2,/^set /p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Usage: $0 [--container|--host]" >&2; exit 1 ;;
 esac
+[ "$#" -le 1 ] || { echo "Too many arguments" >&2; exit 1; }
+python3 -c 'import tomllib' || { echo 'Python 3.11+ is required' >&2; exit 1; }
+docker info >/dev/null
 
-# ── Build images ─────────────────────────────────────────────────────────────
-#
-# Use bake (not `docker compose build`) so the amd64 platform pinning in
-# docker-bake.hcl is honored — that keeps the build silent on arm64 hosts,
-# whose only option for these images is amd64 emulation anyway.
-
-BAKE_TARGETS=(postgres shim)
-if [ "$MODE" = "container" ]; then
-    # The gateway image's bake target is `server` (docker-bake.hcl).
-    BAKE_TARGETS+=(server)
+# Let Compose resolve .env, interpolation and exported overrides once. Never
+# source a user-written dotenv file as shell. This temporary file has secrets.
+config=$(mktemp)
+trap 'rm -f "$config"' EXIT
+export DEV_MODEL_SHA256
+DEV_MODEL_SHA256=$(python3 -c 'import tomllib; print(tomllib.load(open("models/qwen/qwen3.5-2b.toml", "rb"))["sha256"])')
+docker compose --profile '*' config --format json > "$config"
+config_env() {
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][sys.argv[2]]["environment"].get(sys.argv[3]) or "", end="")' "$config" "$1" "$2"
+}
+STRIPE_API_KEY=$(config_env gateway STRIPE_API_KEY)
+export STRIPE_API_KEY
+weights=$(python3 -c 'import json,sys; print(next(v["source"] for v in json.load(open(sys.argv[1]))["services"]["engine"]["volumes"] if v["target"] == "/weights"))' "$config")
+if [ -d "$weights" ] && [ -n "$(ls -A "$weights")" ]; then
+    # The downloader also reuses complete files, and can resume after a failed
+    # first fetch. It refuses a changed existing file rather than overwriting it.
+    echo "==> Checking/reusing Qwen3.5-2B at $weights..."
+else
+    echo "==> Downloading Qwen3.5-2B (~4.6 GB) to $weights..."
 fi
-if [ -n "${STRIPE_API_KEY:-}" ]; then
-    BAKE_TARGETS+=(billing stripe-cli)
+python3 scripts/weights-hash.py download models/qwen/qwen3.5-2b.toml "$weights"
+
+echo '==> Building native CPU development image and Postgres...'
+CARGO_PROFILE="${CARGO_PROFILE:-docker-dev}" docker buildx bake local postgres
+if [ -n "$STRIPE_API_KEY" ]; then
+    docker buildx bake stripe-cli
 fi
-
-echo "==> Building images: ${BAKE_TARGETS[*]}..."
-CARGO_PROFILE="${CARGO_PROFILE:-docker-dev}" docker buildx bake "${BAKE_TARGETS[@]}"
-
-# ── Postgres + schema ────────────────────────────────────────────────────────
-
-# The database serves only TLS; every client trusts the root made here.
 ./scripts/dev-postgres-tls.sh
-DATABASE_SSL_CERT="$(cat .dev-certs/postgres/ca.pem)"
 export DATABASE_SSL_CERT
-
-echo "==> Starting postgres..."
-docker compose up -d postgres
-echo "==> Waiting for postgres to be healthy..."
-for i in $(seq 1 30); do
-    if docker compose exec postgres pg_isready -U eidola >/dev/null 2>&1; then
-        break
-    fi
-    if [ "$i" -eq 30 ]; then
-        echo "ERROR: postgres did not become healthy in 30s" >&2
-        exit 1
-    fi
-    sleep 1
-done
-
-echo "==> Applying schema (if not already present)..."
-SCHEMA_PRESENT=$(
-    docker compose exec -T postgres psql -U eidola -d eidola -tAc \
-        "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='account'" \
-        2>/dev/null || true
-)
-if [ -z "$SCHEMA_PRESENT" ]; then
+DATABASE_SSL_CERT=$(cat .dev-certs/postgres/ca.pem)
+docker compose up -d --wait --wait-timeout 120 postgres
+schema=$(docker compose exec -T postgres psql -U eidola -d eidola -tAc \
+    "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='account'")
+if [ -z "$schema" ]; then
     docker compose exec -T postgres psql -U eidola -d eidola \
         -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/schema.sql -q
 else
-    echo "    schema already applied; skipping (run \`just db-reset\` to recreate)"
+    echo '==> Keeping existing database (just db-reset recreates it).'
 fi
 
-# ── Stripe webhook secret (optional) ─────────────────────────────────────────
+# Reconcile mode changes: never leave a container gateway occupying the host
+# gateway's port, or old billing workers using a previous set of credentials.
+if [ "$MODE" = host ]; then
+    docker compose --profile gateway stop gateway
+fi
+if [ -z "$STRIPE_API_KEY" ]; then
+    docker compose --profile stripe --profile billing stop stripe-cli billing-receiver billing-worker
+fi
 
-STRIPE_WEBHOOK_SECRET=""
-if [ -n "${STRIPE_API_KEY:-}" ]; then
-    echo "==> Capturing Stripe webhook secret..."
-    STRIPE_WEBHOOK_SECRET=$(
-        docker compose run --rm --no-deps stripe-cli listen --print-secret 2>/dev/null
-    )
-    if [ -z "$STRIPE_WEBHOOK_SECRET" ]; then
-        echo "ERROR: failed to capture webhook secret" >&2
-        exit 1
-    fi
-    echo "    webhook signing secret captured"
+export SHIM_UPSTREAM_URL
+if [ "$MODE" = container ]; then
+    SHIM_UPSTREAM_URL=http://gateway:8080
+    engine_url=https://engine-shim:8443
 else
-    echo "==> STRIPE_API_KEY not set; skipping stripe-cli."
+    SHIM_UPSTREAM_URL=http://host.docker.internal:8080
+    engine_url=https://localhost:8453
 fi
+# Placement still names a weights hash and one deployment, never a tag.
+# The local gateway accepts only this mock deployment; a production gateway
+# ignores the row even if accidentally pointed at this database.
+docker compose exec -T postgres psql -U eidola -d eidola -v ON_ERROR_STOP=1 \
+    -v model="$DEV_MODEL_SHA256" -v url="$engine_url" <<'SQL'
+BEGIN;
+INSERT INTO engine_placement(model_id, deployment, base_url, enabled)
+VALUES (:'model', '4242424242424242424242424242424242424242424242424242424242424242', :'url', true)
+ON CONFLICT (model_id, base_url) DO UPDATE
+SET deployment = EXCLUDED.deployment, enabled = true, updated_at = now();
+DELETE FROM engine_placement
+WHERE model_id = :'model'
+  AND deployment = '4242424242424242424242424242424242424242424242424242424242424242'
+  AND base_url <> :'url';
+COMMIT;
+SQL
 
-# ── Compute mode-specific config ─────────────────────────────────────────────
-
-UP_SERVICES=(shim)
-UP_PROFILES=()
-if [ "$MODE" = "container" ]; then
-    SHIM_UPSTREAM_URL="http://gateway:8080"
-    UP_SERVICES+=(gateway)
-    UP_PROFILES+=(--profile gateway)
-else
-    SHIM_UPSTREAM_URL="http://host.docker.internal:8080"
+# Engine readiness includes the checkpoint load; the shim is healthy only
+# when its TLS endpoint can reach the node. Roots are separate from the
+# client-facing shim, so its first boot never races certificate generation.
+docker compose up -d --wait --wait-timeout 600 engine engine-shim
+services=(shim)
+profiles=()
+[ "$MODE" != container ] || { services+=(gateway); profiles+=(--profile gateway); }
+export STRIPE_WEBHOOK_SECRET=""
+if [ -n "$STRIPE_API_KEY" ]; then
+    # Compose validates the listener's cross-profile receiver dependency even
+    # with --no-deps, so enable both profiles for this one-off command too.
+    STRIPE_WEBHOOK_SECRET=$(docker compose --profile billing --profile stripe run --rm --no-deps stripe-cli listen --print-secret)
+    [ -n "$STRIPE_WEBHOOK_SECRET" ] || { echo 'No Stripe webhook secret returned' >&2; exit 1; }
+    services+=(billing-receiver billing-worker stripe-cli)
+    profiles+=(--profile billing --profile stripe)
 fi
-if [ -n "$STRIPE_WEBHOOK_SECRET" ]; then
-    UP_SERVICES+=(billing-receiver billing-worker stripe-cli)
-    UP_PROFILES+=(--profile stripe --profile billing)
-fi
+docker compose ${profiles[@]+"${profiles[@]}"} up -d --wait --wait-timeout 120 "${services[@]}"
 
-# ── Bring up services (detached) ─────────────────────────────────────────────
+# Always write a complete, safely shell-quoted host environment, including
+# the resolved dotenv values. `just dev-gateway` sources only this file.
+python3 - "$config" <<'PY'
+import json, os, shlex, sys, tempfile
+values = json.load(open(sys.argv[1]))["services"]["gateway"]["environment"]
+values.update(DATABASE_URL="postgres://eidola@localhost/eidola?sslmode=verify-full",
+              DATABASE_SSL_CERT=open(".dev-certs/postgres/ca.pem").read(),
+              DEV_ENGINE_CERT_DIR=os.path.abspath(".dev-certs/engine"))
+fd, path = tempfile.mkstemp(prefix=".env.local.", dir=".")
+with os.fdopen(fd, "w") as f:
+    f.write("# Generated by scripts/dev.sh. Use with just dev-gateway after just services.\n")
+    for key, value in values.items():
+        f.write(f"{key}={shlex.quote(str(value or ''))}\n")
+os.replace(path, ".env.local")
+PY
+cat <<EOT
 
-echo "==> Starting ${UP_SERVICES[*]} (mode: $MODE, detached)..."
-SHIM_UPSTREAM_URL="$SHIM_UPSTREAM_URL" \
-STRIPE_WEBHOOK_SECRET="$STRIPE_WEBHOOK_SECRET" \
-    docker compose ${UP_PROFILES[@]+"${UP_PROFILES[@]}"} up -d "${UP_SERVICES[@]}"
+==> Local CPU stack is running ($MODE mode).
+    Gateway shim: https://localhost:8443 -> $SHIM_UPSTREAM_URL
+    CPU engine:   https://localhost:8453 (mock attestation, Qwen3.5-2B)
+    PostgreSQL:   localhost:5432 (verified TLS)
+EOT
+[ "$MODE" != host ] || echo '    Start the host gateway: just dev-gateway'
+cat <<'EOT'
 
-# ── Host-mode finalization: write .env.local for cargo ───────────────────────
+    Configure the client: just client-local
+    Create an account:    just run cli account create --accept-terms
+    Fund that account:    just dev-credit <account-uuid>
+    Chat:                 just run cli chat --model qwen3.5-2b@eidola "Say hello briefly."
+    Logs:                 docker compose logs -f
+    Stop:                 just down
 
-if [ "$MODE" = "host" ]; then
-    {
-        echo "# Generated by scripts/dev.sh --host — host-mode dev overrides."
-        echo "# Source after .env: \`set -a; source .env; source .env.local; set +a\`"
-        echo "BIND_ADDR=0.0.0.0:8080"
-        printf 'DATABASE_SSL_CERT="%s"\n' "$DATABASE_SSL_CERT"
-    } > .env.local
-fi
-
-# ── Done ─────────────────────────────────────────────────────────────────────
-
-cat <<EOF
-
-==> Stack is running (detached).
-
-    postgres : localhost:5432
-    shim     : https://localhost:8443  (-> $SHIM_UPSTREAM_URL)
-EOF
-[ "$MODE" = "container" ] && echo "    gateway  : http://localhost:8080  (in docker)"
-[ -n "$STRIPE_WEBHOOK_SECRET" ] && echo "    billing  : http://localhost:8081 (receiver); worker runs separately"
-[ -n "$STRIPE_WEBHOOK_SECRET" ] && echo "    stripe-cli: forwarding thin events to http://billing-receiver:8080/v1/webhooks/stripe"
-echo ""
-
-if [ "$MODE" = "host" ]; then
-    cat <<EOF
-To run the gateway on the host:
-
-    set -a; source .env; source .env.local; set +a
-    cargo run -p eidola-server-gateway
-
-EOF
-fi
-
-cat <<EOF
-To follow logs:    docker compose logs -f
-To stop the stack: just down
-EOF
+The CPU reference executor is for validation; generation is slow. Other
+catalog models have no local placement. Stripe is optional for chat; set a
+Stripe test key in .env to exercise checkout and its receiver/worker too.
+EOT
