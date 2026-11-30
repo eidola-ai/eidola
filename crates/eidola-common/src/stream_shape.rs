@@ -277,9 +277,18 @@ pub enum Unreadable {
 /// Padding dispatches nothing: a comment block is skipped, whitespace after
 /// a JSON value stays in its data (a JSON parse ignores it), and the blank
 /// lines after `[DONE]` are never read, since nothing follows it.
+///
+/// Each byte is scanned for the end of its block once, however many reads an
+/// event arrives in, and blocks are read in place: the bytes already taken
+/// out are dropped once per [`StreamReader::push`], not once per event.
 #[derive(Debug, Default)]
 pub struct StreamReader {
     buffer: Vec<u8>,
+    /// Where the bytes not yet taken out begin.
+    start: usize,
+    /// Where the search for the end of the next block resumes: no block ends
+    /// before it.
+    scanned: usize,
 }
 
 impl StreamReader {
@@ -289,17 +298,29 @@ impl StreamReader {
 
     /// Bytes as they arrived.
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.start > 0 {
+            self.buffer.drain(..self.start);
+            self.scanned -= self.start;
+            self.start = 0;
+        }
         self.buffer.extend_from_slice(bytes);
     }
 
     /// The next complete event, if one has arrived.
     pub fn next_event(&mut self) -> Result<Option<StreamEvent>, Unreadable> {
         loop {
-            let Some(end) = self.buffer.windows(2).position(|w| w == b"\n\n") else {
+            let unread = &self.buffer[self.scanned..];
+            let Some(at) = unread.windows(2).position(|w| w == b"\n\n") else {
+                // A block's end may begin at the last byte.
+                self.scanned = self.buffer.len().saturating_sub(1).max(self.start);
                 return Ok(None);
             };
-            let block: Vec<u8> = self.buffer.drain(..end + 2).collect();
-            let text = std::str::from_utf8(&block[..end]).map_err(|_| Unreadable::NotUtf8)?;
+            let end = self.scanned + at;
+            let begin = self.start;
+            self.start = end + 2;
+            self.scanned = self.start;
+            let text =
+                std::str::from_utf8(&self.buffer[begin..end]).map_err(|_| Unreadable::NotUtf8)?;
             let mut event = None;
             let mut data: Option<String> = None;
             for line in text.lines() {
@@ -478,6 +499,47 @@ mod tests {
                 assert_eq!(without_trailing_padding(read), events, "{frame_bytes}");
             }
         }
+    }
+
+    /// Pushed a byte at a time, a block's end split across every pair of
+    /// reads, and an event many frames long, the reader gives back the same
+    /// events as from one read of the whole stream.
+    #[test]
+    fn the_reader_reads_the_same_events_however_small_its_reads() {
+        let mut rng = Lcg(5);
+        let mut events = events(&mut rng);
+        events.insert(
+            0,
+            StreamEvent::Json(format!(r#"{{"delta":"{}"}}"#, "é\\n".repeat(3000))),
+        );
+        let bytes = frames(64, &events).concat();
+        let whole = {
+            let mut reader = StreamReader::new();
+            reader.push(&bytes);
+            let mut out = Vec::new();
+            while let Some(event) = reader.next_event().unwrap() {
+                let ends = event.ends_stream();
+                out.push(event);
+                if ends {
+                    break;
+                }
+            }
+            out
+        };
+        let mut reader = StreamReader::new();
+        let mut out = Vec::new();
+        'read: for byte in &bytes {
+            reader.push(std::slice::from_ref(byte));
+            while let Some(event) = reader.next_event().unwrap() {
+                let ends = event.ends_stream();
+                out.push(event);
+                if ends {
+                    break 'read;
+                }
+            }
+        }
+        assert_eq!(out, whole);
+        assert_eq!(without_trailing_padding(out), events);
     }
 
     #[test]
