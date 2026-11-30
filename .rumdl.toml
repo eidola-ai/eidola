@@ -9,7 +9,7 @@
 # Rules disabled for project style:
 #
 #   MD041 — first line in file should be a level-1 heading. Several files
-#           (CLAUDE.md, GEMINI.md, crates/eidola-gui/CLAUDE.md) are
+#           (CLAUDE.md, GEMINI.md) are
 #           intentional one-line stubs that just say `@AGENTS.md`.
 #   MD038 — spaces inside code spans. This codebase documents CLI output
 #           and editor glyphs where the trailing space inside a span
