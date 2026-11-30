@@ -401,7 +401,7 @@ impl<E: Executor> Engine<E> {
         if req.max_tokens == 0 {
             return Err(SubmitError::ZeroMaxTokens);
         }
-        if req.prompt.len() as u32 >= self.spec.max_model_len {
+        if req.prompt.len() >= self.spec.max_model_len as usize {
             return Err(SubmitError::TooLong);
         }
         if self.seqs.contains_key(&req.id) {
