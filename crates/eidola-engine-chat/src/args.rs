@@ -69,6 +69,8 @@
 //! `ast.literal_eval`, type normalisation) that rule 4 shares with it. The
 //! parser itself uses it only when a test selects [`ArgumentTyping::Sglang`].
 
+use std::collections::HashMap;
+
 use crate::json::{self, BigInt, Json, ObjectBuilder, PY_MAX_STR_DIGITS};
 use crate::pysem::{self, PyLit};
 use crate::tool_call::UnparsedText;
@@ -76,7 +78,8 @@ use crate::tool_call::UnparsedText;
 /// The tools of a request, indexed for parameter typing.
 #[derive(Clone, Debug, Default)]
 pub struct ToolSchemas {
-    tools: Vec<ToolEntry>,
+    /// By name: a call is typed by the first tool of its name.
+    tools: HashMap<String, ToolEntry>,
     typing: ArgumentTyping,
     unparsed: UnparsedText,
 }
@@ -93,16 +96,16 @@ pub enum ArgumentTyping {
 
 #[derive(Clone, Debug)]
 struct ToolEntry {
-    name: String,
-    /// `get_schema_properties(parameters)`.
-    properties: Vec<(String, Json)>,
+    /// The declared type of each of `get_schema_properties(parameters)`.
+    types: HashMap<String, String>,
 }
 
 impl ToolSchemas {
     /// Indexes the request's `tools` array. Entries that are not
-    /// `{"function": {"name": "...", ...}}` objects are ignored.
+    /// `{"function": {"name": "...", ...}}` objects are ignored. Each declared
+    /// parameter's type is resolved here, once, in time linear in the schemas.
     pub fn from_tools(tools: &Json) -> ToolSchemas {
-        let mut out = Vec::new();
+        let mut out = HashMap::new();
         for tool in tools.as_array().unwrap_or_default() {
             let Some(function) = tool.get("function") else {
                 continue;
@@ -110,14 +113,14 @@ impl ToolSchemas {
             let Some(name) = function.get("name").and_then(Json::as_str) else {
                 continue;
             };
-            let properties = function
-                .get("parameters")
-                .map(schema_properties)
-                .unwrap_or_default();
-            out.push(ToolEntry {
-                name: name.to_string(),
-                properties,
-            });
+            if out.contains_key(name) {
+                continue;
+            }
+            let mut types = HashMap::new();
+            if let Some(parameters) = function.get("parameters") {
+                schema_property_types(parameters, &mut types);
+            }
+            out.insert(name.to_string(), ToolEntry { types });
         }
         ToolSchemas {
             tools: out,
@@ -166,7 +169,7 @@ impl ToolSchemas {
 
     /// Whether a tool of this name was declared.
     pub fn contains(&self, name: &str) -> bool {
-        self.tools.iter().any(|t| t.name == name)
+        self.tools.contains_key(name)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -175,62 +178,65 @@ impl ToolSchemas {
 
     /// The declared type of a parameter, resolved to one type name.
     pub fn param_type(&self, function: &str, param: &str) -> String {
-        let Some(tool) = self.tools.iter().find(|t| t.name == function) else {
-            return "string".to_string();
-        };
-        let Some((_, schema)) = tool.properties.iter().find(|(k, _)| k == param) else {
-            return "string".to_string();
-        };
-        let Json::Object(_) = schema else {
-            return "string".to_string();
-        };
-        match schema.get("type") {
-            None => "string".to_string(),
-            Some(Json::Str(t)) => normalize_type_name(t),
-            Some(Json::Array(types)) => {
-                let mut normalized: Vec<String> = Vec::new();
-                for t in types.iter().filter_map(Json::as_str) {
-                    let n = normalize_type_name(t);
-                    if !normalized.contains(&n) {
-                        normalized.push(n);
-                    }
-                }
-                if normalized.iter().any(|t| t == "string") {
-                    "string".to_string()
-                } else {
-                    normalized
-                        .into_iter()
-                        .find(|t| t != "null")
-                        .unwrap_or_else(|| "string".to_string())
-                }
+        self.tools
+            .get(function)
+            .and_then(|tool| tool.types.get(param))
+            .cloned()
+            .unwrap_or_else(|| "string".to_string())
+    }
+}
+
+/// SGLang's `get_schema_properties`, each property resolved to its declared
+/// type ([`declared_type`]) into `types`: top-level `properties`, else the
+/// merged properties of `anyOf`/`oneOf`/`allOf` branches (first definition
+/// wins). A name already in `types` keeps its type, so merging into one map
+/// in the order the branches are visited is the merge at every level.
+fn schema_property_types(schema: &Json, types: &mut HashMap<String, String>) {
+    let Json::Object(_) = schema else {
+        return;
+    };
+    if let Some(Json::Object(props)) = schema.get("properties") {
+        for (name, property) in props {
+            if !types.contains_key(name) {
+                types.insert(name.clone(), declared_type(property));
             }
-            Some(_) => "string".to_string(),
+        }
+        return;
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Json::Array(branches)) = schema.get(keyword) {
+            for branch in branches {
+                schema_property_types(branch, types);
+            }
         }
     }
 }
 
-/// SGLang's `get_schema_properties`: top-level `properties`, else the merged
-/// properties of `anyOf`/`oneOf`/`allOf` branches (first definition wins).
-fn schema_properties(schema: &Json) -> Vec<(String, Json)> {
+/// A property schema's declared type, resolved to one type name: its `type`
+/// normalised ([`normalize_type_name`]); for an array of types, `string` if any
+/// is, else the first that is not `null`; `string` for anything else.
+fn declared_type(schema: &Json) -> String {
     let Json::Object(_) = schema else {
-        return Vec::new();
+        return "string".to_string();
     };
-    if let Some(Json::Object(props)) = schema.get("properties") {
-        return props.clone();
-    }
-    let mut merged: Vec<(String, Json)> = Vec::new();
-    for keyword in ["anyOf", "oneOf", "allOf"] {
-        if let Some(Json::Array(branches)) = schema.get(keyword) {
-            for branch in branches {
-                for (k, v) in schema_properties(branch) {
-                    if !merged.iter().any(|(m, _)| *m == k) {
-                        merged.push((k, v));
-                    }
+    match schema.get("type") {
+        None => "string".to_string(),
+        Some(Json::Str(t)) => normalize_type_name(t),
+        Some(Json::Array(types)) => {
+            let mut first = None;
+            for t in types.iter().filter_map(Json::as_str) {
+                let n = normalize_type_name(t);
+                if n == "string" {
+                    return n;
+                }
+                if first.is_none() && n != "null" {
+                    first = Some(n);
                 }
             }
+            first.unwrap_or_else(|| "string".to_string())
         }
+        Some(_) => "string".to_string(),
     }
-    merged
 }
 
 const STANDARD_TYPES: &[&str] = &[
@@ -581,6 +587,193 @@ mod tests {
         assert_eq!(schemas.param_type("f", "zzz"), "string");
         assert_eq!(schemas.param_type("u", "x"), "boolean");
         assert_eq!(schemas.param_type("nope", "x"), "string");
+    }
+
+    /// `get_schema_properties` and the type resolution as SGLang writes them: the
+    /// merge recomputed at every level, keys compared one by one, the type list
+    /// deduplicated before it is read. The index must type every parameter the same.
+    fn reference_param_type(tools: &Json, function: &str, param: &str) -> String {
+        fn properties(schema: &Json) -> Vec<(String, Json)> {
+            let Json::Object(_) = schema else {
+                return Vec::new();
+            };
+            if let Some(Json::Object(props)) = schema.get("properties") {
+                return props.clone();
+            }
+            let mut merged: Vec<(String, Json)> = Vec::new();
+            for keyword in ["anyOf", "oneOf", "allOf"] {
+                if let Some(Json::Array(branches)) = schema.get(keyword) {
+                    for branch in branches {
+                        for (k, v) in properties(branch) {
+                            if !merged.iter().any(|(m, _)| *m == k) {
+                                merged.push((k, v));
+                            }
+                        }
+                    }
+                }
+            }
+            merged
+        }
+        let string = || "string".to_string();
+        let Some(tool) = tools.as_array().unwrap_or_default().iter().find(|tool| {
+            tool.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Json::as_str)
+                == Some(function)
+        }) else {
+            return string();
+        };
+        let props = tool
+            .get("function")
+            .and_then(|f| f.get("parameters"))
+            .map(properties)
+            .unwrap_or_default();
+        let Some((_, schema)) = props.iter().find(|(k, _)| k == param) else {
+            return string();
+        };
+        let Json::Object(_) = schema else {
+            return string();
+        };
+        match schema.get("type") {
+            None => string(),
+            Some(Json::Str(t)) => normalize_type_name(t),
+            Some(Json::Array(types)) => {
+                let mut normalized: Vec<String> = Vec::new();
+                for t in types.iter().filter_map(Json::as_str) {
+                    let n = normalize_type_name(t);
+                    if !normalized.contains(&n) {
+                        normalized.push(n);
+                    }
+                }
+                if normalized.iter().any(|t| t == "string") {
+                    string()
+                } else {
+                    normalized
+                        .into_iter()
+                        .find(|t| t != "null")
+                        .unwrap_or_else(string)
+                }
+            }
+            Some(_) => string(),
+        }
+    }
+
+    /// A random schema over a few property names, types and combinators.
+    fn schema() -> impl proptest::strategy::Strategy<Value = Json> {
+        use proptest::prelude::*;
+        let name = proptest::sample::select(vec!["a", "b", "c", "d"]);
+        let type_name = proptest::sample::select(vec![
+            "string",
+            "integer",
+            "null",
+            "number",
+            "bool",
+            "VARCHAR(8)",
+            "int64",
+            "custom",
+        ]);
+        let declared = prop_oneof![
+            Just(None),
+            type_name
+                .clone()
+                .prop_map(|t| Some(Json::Str(t.to_string()))),
+            proptest::collection::vec(type_name, 0..4).prop_map(|ts| {
+                Some(Json::Array(
+                    ts.into_iter().map(|t| Json::Str(t.to_string())).collect(),
+                ))
+            }),
+            Just(Some(Json::Bool(true))),
+        ];
+        let property = declared.prop_map(|t| match t {
+            None => Json::Object(Vec::new()),
+            Some(Json::Bool(b)) => Json::Bool(b),
+            Some(t) => Json::Object(vec![("type".to_string(), t)]),
+        });
+        let props = proptest::collection::vec((name, property), 0..4).prop_map(|members| {
+            let mut object = ObjectBuilder::default();
+            for (k, v) in members {
+                object.insert(k.to_string(), v);
+            }
+            Json::Object(vec![("properties".to_string(), object.finish())])
+        });
+        props.prop_recursive(4, 32, 4, |inner| {
+            let keyword = proptest::sample::select(vec!["anyOf", "oneOf", "allOf", "properties"]);
+            proptest::collection::vec((keyword, proptest::collection::vec(inner, 0..4)), 0..4)
+                .prop_map(|members| {
+                    let mut object = ObjectBuilder::default();
+                    for (k, branches) in members {
+                        object.insert(k.to_string(), Json::Array(branches));
+                    }
+                    object.finish()
+                })
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_index_types_parameters_as_the_merge_does(
+            schemas in proptest::collection::vec(
+                (proptest::sample::select(vec!["f", "g"]), schema()), 0..4,
+            ),
+        ) {
+            let tools = Json::Array(
+                schemas
+                    .into_iter()
+                    .map(|(name, parameters)| {
+                        Json::Object(vec![(
+                            "function".to_string(),
+                            Json::Object(vec![
+                                ("name".to_string(), Json::Str(name.to_string())),
+                                ("parameters".to_string(), parameters),
+                            ]),
+                        )])
+                    })
+                    .collect(),
+            );
+            let index = ToolSchemas::from_tools(&tools);
+            for function in ["f", "g", "h"] {
+                for param in ["a", "b", "c", "d", "e"] {
+                    proptest::prop_assert_eq!(
+                        index.param_type(function, param),
+                        reference_param_type(&tools, function, param),
+                        "{} {} in {}", function, param, json::dumps_default(&tools)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Typing is linear in the schemas: many properties under many levels of
+    /// `anyOf`, and a long list of types, index in a moment (merging and
+    /// deduplicating by scanning takes minutes here).
+    #[test]
+    fn large_schemas_index_in_linear_time() {
+        const PROPERTIES: usize = 20_000;
+        const LEVELS: usize = 8;
+        let members: Vec<String> = (0..PROPERTIES)
+            .map(|i| format!(r#""p{i}":{{"type":"integer"}}"#))
+            .collect();
+        let types: Vec<String> = (0..PROPERTIES).map(|i| format!(r#""t{i}""#)).collect();
+        let mut schema = format!(
+            r#"{{"properties":{{{},"wide":{{"type":["null",{}]}}}}}}"#,
+            members.join(","),
+            types.join(",")
+        );
+        for _ in 0..LEVELS {
+            schema = format!(r#"{{"anyOf":[{schema}]}}"#);
+        }
+        let tools = json::parse(&format!(
+            r#"[{{"function":{{"name":"f","parameters":{schema}}}}}]"#
+        ))
+        .unwrap();
+        let started = std::time::Instant::now();
+        let schemas = ToolSchemas::from_tools(&tools);
+        for i in (0..PROPERTIES).step_by(997) {
+            assert_eq!(schemas.param_type("f", &format!("p{i}")), "integer");
+            assert_eq!(schemas.param_type("f", "wide"), "t0");
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
     }
 
     /// A number that overflows binary64 (`1e400`), at the top level or nested, never
