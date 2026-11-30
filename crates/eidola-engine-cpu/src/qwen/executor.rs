@@ -209,6 +209,11 @@ impl QwenCpuExecutor {
         let c = model.config().clone();
         let deltanet: Vec<usize> = c.layers_of(LayerKind::DeltaNet).collect();
         let attention: Vec<usize> = c.layers_of(LayerKind::Attention).collect();
+        assert!(
+            !deltanet.is_empty() && !attention.is_empty(),
+            "the executor runs a model with both layer kinds: its recurrent state is the \
+             DeltaNet layers' and its tokens are read back from the attention layers' row tags"
+        );
         let a = &c.attention;
         let k = cfg.draft_tokens;
         assert!(

@@ -8,6 +8,7 @@ mod qwen_common;
 
 use eidola_engine::engine::{CacheScope, FinishReason};
 use eidola_engine::sampling::SamplingParams;
+use eidola_engine_cpu::qwen::QwenCpuExecutor;
 use qwen_common::*;
 
 fn requests_match_the_oracle_at_every_chunking() {
@@ -337,7 +338,30 @@ fn vision_placeholders_run_as_any_other_token() {
     }
 }
 
+/// A truncation keeping layers of one kind only is refused at construction: the recurrent
+/// state is the DeltaNet layers', and the tokens are read back from the attention layers'
+/// row tags.
+fn a_model_of_one_layer_kind_is_refused() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../eidola-engine-model/tests/fixtures")
+        .join(fixture_name());
+    for keep in [&[3usize][..], &[0, 1, 2]] {
+        let model = std::sync::Arc::new(
+            eidola_engine_model::qwen::load_reference(&dir, |c| c.truncated(keep)).unwrap(),
+        );
+        let built = std::panic::catch_unwind(|| QwenCpuExecutor::new(model, exec_config(64, 8, 0)));
+        let err = built.expect_err("an executor of one layer kind");
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(msg.contains("both layer kinds"), "layers {keep:?}: {msg}");
+    }
+}
+
 on_each_fixture!(
+    a_model_of_one_layer_kind_is_refused,
     vision_placeholders_run_as_any_other_token,
     requests_match_the_oracle_at_every_chunking,
     interleaved_rows_under_any_budget_match_the_oracle,

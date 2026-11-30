@@ -108,6 +108,11 @@ macro_rules! on_each_fixture {
     };
 }
 
+/// The name of the thread's committed synthetic fixture ([`on_fixture`]).
+pub fn fixture_name() -> &'static str {
+    FIXTURE.with(|f| f.get())
+}
+
 /// The thread's committed synthetic fixture ([`on_fixture`]): three DeltaNet layers and
 /// one gated attention layer at hidden size 128, one MTP layer, a vocabulary of 512 (500
 /// is end-of-sequence, 510 and 511 the vision placeholders); FP8 projections and its own
