@@ -9035,6 +9035,50 @@ fn a_continuation_that_fails_leaves_the_answer_written_and_continuable() {
     }
 }
 
+/// REGRESSION: **a continuation that never left changes nothing about what the
+/// answer cost**, on both transports. Its hold is released at no cost, which
+/// took the turn's spend with it — and the answer written as it stood then
+/// recorded no charge at all (a paid Eidola answer filed like a local one),
+/// while the turn reported the released hold among what it was charged. The
+/// answer records, and the turn reports, exactly the request that answered.
+#[test]
+fn a_continuation_that_never_left_keeps_the_answers_charge() {
+    for streaming in [false, true] {
+        run(move || {
+            let config = ladder_config(
+                ChatBehavior::LongAnswer {
+                    requests: 3,
+                    fail_at: None,
+                },
+                131_072,
+            );
+            let (mock, core, _dir) = setup(config);
+            with_account(&core);
+            // The first request is answered, at its rung; its continuation
+            // fails before a byte of it is written.
+            core.test_fail_send_unsent_after(1);
+            let (result, _, _) = ladder_turn(&core, "Tell me everything.", streaming);
+            let result = result.expect("the turn ends as a ceiling ending does");
+            assert_eq!(result.content, long_answer(1));
+            assert!(result.truncated && result.continuable);
+            assert_eq!(mock.chat_bodies().len(), 1, "the continuation never left");
+            let paid = mock.chat_charges()[0].expect("a hold") as i64;
+            assert_eq!(
+                result.credits_charged, paid,
+                "the released hold is no part of the charge (streaming: {streaming})"
+            );
+            let written = inferences(&core, &result.space_id);
+            assert_eq!(written.len(), 1);
+            assert_eq!(
+                written[0].credits_consumed,
+                Some(paid),
+                "the answer records what its request was held for (streaming: {streaming})"
+            );
+            assert!(spending_credentials(&core).is_empty(), "nothing held");
+        });
+    }
+}
+
 /// **A continuation that cannot be paid loses nothing**: a per-turn budget
 /// the first request fits and its continuation (a longer prompt at the same
 /// rung) does not ends the turn with the answer written as it stood.

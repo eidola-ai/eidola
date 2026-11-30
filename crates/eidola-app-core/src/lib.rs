@@ -2666,6 +2666,11 @@ struct Inner {
     /// hold and before anything is sent.
     #[cfg(feature = "test-support")]
     proxy_client_fault: std::sync::atomic::AtomicBool,
+    /// Test-only fault: how many more of a turn's sends go out before one
+    /// fails as a request that never left; negative when disarmed. Taken by
+    /// `TurnPrep::send`, after the request is built and its client chosen.
+    #[cfg(feature = "test-support")]
+    unsent_send_fault: std::sync::atomic::AtomicI64,
     /// Space ids established not to be live delegated rooms — the driver's
     /// negative cache. Sound because neither `parent_space_id` nor archival can
     /// turn back (see `Inner::is_ordinary_space`).
@@ -3718,6 +3723,20 @@ impl Inner {
     /// dialer its connections are opened by
     /// ([`transport::Transport::eidola_dialer_identity`]) — so a change to any
     /// of them never leaves a client built under the old one in use.
+    /// Whether the send asking is the one `unsent_send_fault` fails, counting
+    /// it down otherwise (see [`AppCore::test_fail_send_unsent_after`]).
+    #[cfg(feature = "test-support")]
+    fn take_unsent_send_fault(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.unsent_send_fault
+            .fetch_update(SeqCst, SeqCst, |left| match left {
+                ..0 => None,
+                0 => Some(-1),
+                left => Some(left - 1),
+            })
+            == Ok(0)
+    }
+
     fn client_identity(&self, eidola: &EidolaResolved) -> String {
         format!(
             "{}/{}",
@@ -13234,6 +13253,17 @@ impl AppCore {
             .unwrap_or_else(|e| e.into_inner()) = calendar;
     }
 
+    /// **Test-only seam.** Let a turn's next `sends` requests go out, then
+    /// fail the one after as a request that never left — nothing of it
+    /// written to any connection — once.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_fail_send_unsent_after(&self, sends: u32) {
+        self.inner
+            .unsent_send_fault
+            .store(i64::from(sends), std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// **Test-only seam.** Advance the prefix-cache clock by `delta_ms` each
     /// time a turn hands a request to the transport — after the request is
     /// built, before the connection is set up — modelling a slow connection,
@@ -13351,6 +13381,8 @@ impl AppCore {
                 proxy_planted_handshake: Mutex::new(None),
                 #[cfg(feature = "test-support")]
                 proxy_client_fault: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-support")]
+                unsent_send_fault: std::sync::atomic::AtomicI64::new(-1),
                 ordinary_spaces: Mutex::new(std::collections::HashSet::new()),
                 #[cfg(feature = "test-support")]
                 plan_faults: std::sync::atomic::AtomicU32::new(0),
@@ -17683,7 +17715,8 @@ struct TurnPrep {
     charge_credits: u128,
     /// Sum of every round's hold — what `ChatResult::credits_charged` reports.
     /// Equal to `charge_credits` for a single-round turn, so nothing changes
-    /// for the common case.
+    /// for the common case. A hold released because its request never left
+    /// is taken back out ([`Self::settle_failed_send`]).
     total_credits: u128,
     /// The in-flight credential spend — `None` for local turns, which have
     /// no billing. Its absence disables the spend in the body, the refund
@@ -18507,7 +18540,13 @@ impl TurnPrep {
     async fn settle_failed_send(&mut self, never_left: bool) {
         if never_left && let Some(spend) = self.spend.take() {
             match spend.release_unsent(&self.db_conn, &self.bus).await {
-                Ok(()) => return,
+                Ok(()) => {
+                    // A released hold charged nothing, so it is no part of
+                    // what the turn reports it was charged.
+                    self.total_credits = self.total_credits.saturating_sub(self.charge_credits);
+                    self.charge_credits = 0;
+                    return;
+                }
                 Err((spend, e)) => {
                     eprintln!("warning: an unsent request's hold was not released: {e}");
                     self.spend = Some(spend);
@@ -18579,6 +18618,16 @@ impl TurnPrep {
             .build()
             .map_err(|e| unsent(AppError::from_request(e)))?;
         self.ready_client().await.map_err(unsent)?;
+        #[cfg(feature = "test-support")]
+        if self
+            .inner
+            .upgrade()
+            .is_some_and(|inner| inner.take_unsent_send_fault())
+        {
+            return Err(unsent(AppError::Network {
+                message: "the test seam refused this send before it left".into(),
+            }));
+        }
         self.attach_plain_connection().await;
         self.cache_clock.at_send();
         let client = self.turn_client();
@@ -19363,10 +19412,13 @@ impl TurnPrep {
                 model: Some(self.model.clone()),
                 input_tokens,
                 output_tokens,
-                // Local turns record no charge (`None`), not a fake zero.
+                // A turn that bills nothing records no charge (`None`), not a
+                // fake zero. Asked of the pricing rather than of the spend in
+                // hand: an answer written as it stood after its continuation
+                // never left holds no spend (the unsent hold was released),
+                // and its earlier requests were still paid.
                 credits_consumed: self
-                    .spend
-                    .as_ref()
+                    .remote_pricing
                     .map(|_| (answer.credits + this_credits) as i64),
                 truncated,
                 resumable: truncated && resumable,
