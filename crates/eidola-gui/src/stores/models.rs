@@ -26,6 +26,17 @@
 //! No shared busy flag gates a fetch: each lives in its own supersede slot,
 //! so nothing else in flight (a wallet recovery, say) can drop or delay the
 //! first window's model list.
+//!
+//! **A direct engine's cell is never fetched by this store on its own.**
+//! Asking an engine what it serves is a request to the reader's own node, so
+//! it happens only when the reader asks for it ([`ModelsStore::discover_engine`],
+//! the engine detail's Check): never at launch, never on a bus signal, and
+//! never because another backend changed. The cell holds the last check's
+//! answer, which is what a model picker offers; it is kept across registry
+//! reads while the engine's address stays the same and dropped when the
+//! address moves or the engine is disabled or removed. Each check carries a
+//! generation, so a late answer for an engine whose address has since moved
+//! (or that was removed and added again) lands nowhere.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -73,7 +84,8 @@ pub struct ModelsStore {
     list_task: Option<Task<()>>,
     /// Per-backend model-fetch slots, keyed by backend id —
     /// replace-cancels per key, so a retry supersedes its predecessor
-    /// without touching the other backends' fetches.
+    /// without touching the other backends' fetches. A direct engine's check
+    /// takes its slot here too.
     fetch_tasks: HashMap<String, Task<()>>,
     /// The route each standing catalog was fetched under (its row's
     /// route, `AppCore::catalog_route`), by backend id.
@@ -85,6 +97,16 @@ pub struct ModelsStore {
     /// Every catalog fetch this store has issued, by backend id (test seam:
     /// which gateways a signal reached).
     fetches_issued: HashMap<String, u32>,
+    /// Each direct engine cell's generation: moved by every check and by
+    /// every change of what the cell describes (the engine's address, its
+    /// leaving the catalog set). A check lands only on its own generation.
+    engine_generation: HashMap<String, u64>,
+    next_generation: u64,
+}
+
+/// Whether a backend is a direct engine.
+pub fn is_engine(backend: &BackendInfo) -> bool {
+    backend.kind == BackendKind::Eidola && backend.role == Some(eidola_app_core::EidolaRole::Engine)
 }
 
 impl ModelsStore {
@@ -97,6 +119,8 @@ impl ModelsStore {
             routes: HashMap::new(),
             reconciled_once: false,
             fetches_issued: HashMap::new(),
+            engine_generation: HashMap::new(),
+            next_generation: 0,
         }
     }
 
@@ -124,6 +148,8 @@ impl ModelsStore {
             routes: HashMap::new(),
             reconciled_once: false,
             fetches_issued: HashMap::new(),
+            engine_generation: HashMap::new(),
+            next_generation: 0,
         }
     }
 
@@ -231,7 +257,7 @@ impl ModelsStore {
                     Err(error) => {
                         // The registry itself failed (local DB error —
                         // rare). Surface it on every standing catalog.
-                        for cat in &mut this.catalogs {
+                        for cat in this.catalogs.iter_mut().filter(|c| !is_engine(&c.backend)) {
                             let prior = cat.models.value().cloned();
                             cat.models = Loadable::Failed {
                                 error: error.clone(),
@@ -247,7 +273,8 @@ impl ModelsStore {
     }
 
     /// Re-fetch one backend's catalog (the panel's per-backend retry /
-    /// refresh affordance). No-op for a backend without a standing catalog.
+    /// refresh affordance). No-op for a backend without a standing catalog,
+    /// and for a direct engine, which only [`Self::discover_engine`] asks.
     pub fn refresh_backend(&mut self, backend_id: String, cx: &mut Context<Self>) {
         if self.app_core.is_none() {
             return;
@@ -255,7 +282,7 @@ impl ModelsStore {
         let Some(cat) = self
             .catalogs
             .iter_mut()
-            .find(|c| c.backend.id == backend_id)
+            .find(|c| c.backend.id == backend_id && !is_engine(&c.backend))
         else {
             return;
         };
@@ -266,7 +293,9 @@ impl ModelsStore {
 
     /// Rebuild the catalog list from a fresh registry read. A surviving
     /// backend whose route is unchanged keeps its cell and is not asked
-    /// again; a new one, or one whose route moved, is fetched.
+    /// again; a new one, or one whose route moved, is fetched. A direct
+    /// engine is never fetched here: its cell is kept while its address
+    /// stands and is filled only by [`Self::discover_engine`].
     ///
     /// **At launch the added gateways' fetches are spread out**: each waits
     /// an independent random delay, so the gateways do not see this client
@@ -292,6 +321,23 @@ impl ModelsStore {
                 continue;
             }
             let id = backend.id.clone();
+            if is_engine(&backend) {
+                // Never fetched; what a check found is kept while the
+                // engine's route (its address, trust and transport, app-core's
+                // `catalog_route`) stands, and dropped once it moves.
+                let route = routes.remove(&id).unwrap_or_default();
+                let unmoved = self.routes.get(&id) == Some(&route);
+                self.routes.insert(id.clone(), route);
+                let models = match old.remove(&id) {
+                    Some(prev) if is_engine(&prev.backend) && unmoved => prev.models,
+                    _ => {
+                        self.forget_engine_check(&id);
+                        Loadable::NotLoaded
+                    }
+                };
+                self.catalogs.push(BackendCatalog { backend, models });
+                continue;
+            }
             let previous = old.remove(&id);
             let route = routes.remove(&id).unwrap_or_default();
             // A placeholder (before the first read) is not an answer.
@@ -316,6 +362,12 @@ impl ModelsStore {
                 }
             }
         }
+        // An engine that left the set takes its check with it.
+        for (id, prev) in old {
+            if is_engine(&prev.backend) {
+                self.forget_engine_check(&id);
+            }
+        }
         // Dropped backends' fetch slots die here too (removed from the map
         // via retain), cancelling any in-flight fetch for them.
         let live: Vec<String> = self.catalogs.iter().map(|c| c.backend.id.clone()).collect();
@@ -329,6 +381,128 @@ impl ModelsStore {
         prev.models.has_value()
             || prev.models.error().is_some()
             || self.fetch_tasks.contains_key(&prev.backend.id)
+    }
+
+    /// Move an engine cell's generation and drop any check in flight for it:
+    /// what the cell describes has changed.
+    fn forget_engine_check(&mut self, id: &str) {
+        self.next_generation += 1;
+        self.engine_generation
+            .insert(id.to_string(), self.next_generation);
+        self.fetch_tasks.remove(id);
+    }
+
+    /// Whether a check of direct engine `id` is in flight.
+    pub fn engine_checking(&self, id: &str) -> bool {
+        self.fetch_tasks.contains_key(id)
+            && self
+                .catalogs
+                .iter()
+                .any(|c| c.backend.id == id && is_engine(&c.backend))
+    }
+
+    /// **Ask direct engine `id` what it serves** — the engine detail's Check,
+    /// and the only way this store contacts an engine. A no-op for a backend
+    /// that is not an enabled engine. A check that succeeds is what a model
+    /// picker offers; one that fails leaves the refusal and no model, since
+    /// the engine just said it cannot serve one.
+    pub fn discover_engine(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(core) = self.app_core.clone() else {
+            return;
+        };
+        let Some(generation) = self.begin_engine_check(&id) else {
+            return;
+        };
+        let key = id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let ask = id.clone();
+            let result = bridge(core, move |c| async move { c.backend_models(ask).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.land_engine_check(&id, generation, result) {
+                    this.fetch_tasks.remove(&id);
+                }
+                cx.notify();
+            });
+        });
+        self.fetch_tasks.insert(key, task);
+        cx.notify();
+    }
+
+    /// Open a check of engine `id`: its cell shows it in flight, and the
+    /// generation it must land on. `None` when `id` is not an engine cell.
+    fn begin_engine_check(&mut self, id: &str) -> Option<u64> {
+        let cat = self
+            .catalogs
+            .iter_mut()
+            .find(|c| c.backend.id == id && is_engine(&c.backend))?;
+        cat.models = match std::mem::take(&mut cat.models) {
+            Loadable::Loaded { value, .. } => Loadable::Loaded { value, stale: true },
+            _ => Loadable::Loading,
+        };
+        self.next_generation += 1;
+        self.engine_generation
+            .insert(id.to_string(), self.next_generation);
+        Some(self.next_generation)
+    }
+
+    /// Land a check of engine `id`, if `generation` is still the cell's.
+    /// Answers whether it landed.
+    fn land_engine_check(
+        &mut self,
+        id: &str,
+        generation: u64,
+        result: Result<Vec<ModelInfo>, eidola_app_core::error::AppError>,
+    ) -> bool {
+        if self.engine_generation.get(id) != Some(&generation) {
+            return false;
+        }
+        let Some(cat) = self
+            .catalogs
+            .iter_mut()
+            .find(|c| c.backend.id == id && is_engine(&c.backend))
+        else {
+            return false;
+        };
+        cat.models = match result {
+            Ok(models) => Loadable::loaded(models),
+            Err(error) => Loadable::Failed { error, prior: None },
+        };
+        true
+    }
+
+    /// Test seam: open a check of engine `id` with no request behind it;
+    /// answers the generation it must land on.
+    #[doc(hidden)]
+    pub fn begin_engine_check_for_test(&mut self, id: &str, cx: &mut Context<Self>) -> Option<u64> {
+        let generation = self.begin_engine_check(id);
+        cx.notify();
+        generation
+    }
+
+    /// Test seam: land a check as its completion would.
+    #[doc(hidden)]
+    pub fn land_engine_check_for_test(
+        &mut self,
+        id: &str,
+        generation: u64,
+        result: Result<Vec<ModelInfo>, eidola_app_core::error::AppError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let landed = self.land_engine_check(id, generation, result);
+        cx.notify();
+        landed
+    }
+
+    /// Test seam: reconcile the catalog set with a registry read, as a
+    /// refresh's first stage would (fetching nothing on a stub).
+    #[doc(hidden)]
+    pub fn reconcile_for_test(&mut self, backends: Vec<BackendInfo>, cx: &mut Context<Self>) {
+        let routes = backends
+            .iter()
+            .map(|b| (b.id.clone(), test_route(b)))
+            .collect();
+        self.reconcile_and_fetch(backends, routes, cx);
+        cx.notify();
     }
 
     /// Spawn (replace-cancels) the model fetch for one backend id.
@@ -369,6 +543,12 @@ impl ModelsStore {
         });
         self.fetch_tasks.insert(slot_key, task);
     }
+}
+
+/// A stand-in for app-core's route on a stub store, which has no core to
+/// ask: a backend's address and transport.
+fn test_route(backend: &BackendInfo) -> String {
+    format!("{:?}|{:?}", backend.base_url, backend.transport)
 }
 
 /// Whether `id` names an added Eidola gateway among `catalogs`.

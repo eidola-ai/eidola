@@ -237,6 +237,26 @@ impl BackendsStore {
         });
     }
 
+    /// Add a direct engine, and set its token when one was given — one
+    /// operation, reported under the add form. The token travels into the
+    /// write and nowhere else; a refusal never carries it.
+    pub fn add_engine(
+        &mut self,
+        new: eidola_app_core::NewEngineBackend,
+        token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("add:{}", new.id);
+        self.run_op(key, BackendOp::Add, None, cx, move |c| async move {
+            let id = new.id.clone();
+            c.add_engine_backend(new).await?;
+            if let Some(token) = token {
+                c.set_engine_token(&id, token).await?;
+            }
+            Ok(())
+        });
+    }
+
     /// Bring back a removed backend that still holds an account or a wallet,
     /// as it was. Reported under the add form, the door it is offered from.
     pub fn restore(&mut self, id: String, cx: &mut Context<Self>) {

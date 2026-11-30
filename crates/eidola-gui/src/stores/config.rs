@@ -13,13 +13,40 @@
 //! **Each Eidola gateway's trust bundle and account are cached per backend
 //! id** (`trusts`, `accounts`): every gateway has its own connection, pins and
 //! account, and each trust write names the gateway it writes.
+//!
+//! **A direct engine's bundle is cached beside them** (`engine_trusts`): its
+//! address, whether a token is set (never the token), the pins it is checked
+//! against and its hardware-CA overrides. Its writes are reported under the
+//! control that made them ([`EngineControl`]), keyed by the engine.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use eidola_app_core::error::AppError;
-use eidola_app_core::{AppCore, BackendKind, ConfigState, EidolaTrust};
+use eidola_app_core::{AppCore, BackendKind, ConfigState, EidolaRole, EidolaTrust, EngineTrust};
 use gpui::Context;
+
+/// A control of a direct engine's detail whose write can be refused: each
+/// refusal stands under its own control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EngineControl {
+    Address,
+    Token,
+    Pins,
+    RootCa,
+    IntermediateCa,
+}
+
+/// Why an engine write was refused: what app-core answered, or what the
+/// detail refused of what was typed before writing anything. Neither carries
+/// a token.
+#[derive(Clone, Debug)]
+pub enum EngineWriteError {
+    Refused(AppError),
+    /// The token is not one an engine boots with (16 to 1024 visible ASCII
+    /// characters).
+    TokenShape,
+}
 
 /// One Eidola gateway's linked account, as the panes show it. The secret is
 /// here because the Account pane shows it (masked until asked for); it never
@@ -51,6 +78,10 @@ pub struct ConfigStore {
     trusts: HashMap<String, EidolaTrust>,
     /// Each Eidola gateway's linked account, read via `AppCore::account_state`.
     accounts: HashMap<String, GatewayAccount>,
+    /// Each direct engine's bundle, read via `AppCore::engine_trust`.
+    engine_trusts: HashMap<String, EngineTrust>,
+    /// Refused engine writes, keyed by engine and control.
+    engine_errors: HashMap<(String, EngineControl), EngineWriteError>,
     /// The transitional resolved default inference model — fetched separately
     /// from the (DB-free) `ConfigState` via the async `AppCore::default_model`
     /// (blocking on the core runtime off the gpui main thread; `config_state`
@@ -68,6 +99,8 @@ impl ConfigStore {
             state: None,
             trusts: HashMap::new(),
             accounts: HashMap::new(),
+            engine_trusts: HashMap::new(),
+            engine_errors: HashMap::new(),
             default_model: None,
             error: None,
         };
@@ -82,6 +115,8 @@ impl ConfigStore {
             state,
             trusts: HashMap::new(),
             accounts: HashMap::new(),
+            engine_trusts: HashMap::new(),
+            engine_errors: HashMap::new(),
             default_model: None,
             error: None,
         }
@@ -103,6 +138,53 @@ impl ConfigStore {
     /// `backend`'s resolved connection + trust bundle, if known.
     pub fn eidola_trust(&self, backend: &str) -> Option<&EidolaTrust> {
         self.trusts.get(backend)
+    }
+
+    /// Direct engine `backend`'s bundle, if known.
+    pub fn engine_trust(&self, backend: &str) -> Option<&EngineTrust> {
+        self.engine_trusts.get(backend)
+    }
+
+    /// Test-only: install a fixture bundle for one direct engine.
+    #[doc(hidden)]
+    pub fn set_engine_trust_for_test(&mut self, backend: &str, trust: Option<EngineTrust>) {
+        match trust {
+            Some(t) => self.engine_trusts.insert(backend.to_string(), t),
+            None => self.engine_trusts.remove(backend),
+        };
+    }
+
+    /// The refusal standing under one control of an engine's detail.
+    pub fn engine_error(&self, backend: &str, control: EngineControl) -> Option<&EngineWriteError> {
+        self.engine_errors.get(&(backend.to_string(), control))
+    }
+
+    /// Acknowledge one engine control's refusal.
+    pub fn clear_engine_error(
+        &mut self,
+        backend: &str,
+        control: EngineControl,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .engine_errors
+            .remove(&(backend.to_string(), control))
+            .is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    /// Test seam: stand a refusal under one engine control.
+    #[doc(hidden)]
+    pub fn set_engine_error_for_test(
+        &mut self,
+        backend: &str,
+        control: EngineControl,
+        error: EngineWriteError,
+    ) {
+        self.engine_errors
+            .insert((backend.to_string(), control), error);
     }
 
     /// `backend`'s linked account as last read. The seeded gateway's answers
@@ -177,16 +259,27 @@ impl ConfigStore {
         };
         self.state = Some(core.config_state());
         self.default_model = core.runtime().block_on(core.default_model()).ok();
-        let gateways: Vec<String> = core
+        let eidola: Vec<(String, bool)> = core
             .runtime()
             .block_on(core.list_backends())
             .map(|list| {
                 list.into_iter()
                     .filter(|b| b.kind == BackendKind::Eidola)
-                    .map(|b| b.id)
+                    .map(|b| (b.id, b.role == Some(EidolaRole::Engine)))
                     .collect()
             })
-            .unwrap_or_else(|_| vec![eidola_app_core::EIDOLA_BACKEND_ID.to_string()]);
+            .unwrap_or_else(|_| vec![(eidola_app_core::EIDOLA_BACKEND_ID.to_string(), false)]);
+        let (engines, gateways): (Vec<_>, Vec<_>) = eidola.into_iter().partition(|(_, e)| *e);
+        let mut engine_trusts = HashMap::new();
+        for (id, _) in &engines {
+            if let Ok(trust) = core.runtime().block_on(core.engine_trust(id)) {
+                engine_trusts.insert(id.clone(), trust);
+            }
+        }
+        self.engine_errors
+            .retain(|(id, _), _| engine_trusts.contains_key(id));
+        self.engine_trusts = engine_trusts;
+        let gateways = gateways.into_iter().map(|(id, _)| id);
         let mut trusts = HashMap::new();
         let mut accounts = HashMap::new();
         for id in gateways {
@@ -322,6 +415,137 @@ impl ConfigStore {
         self.write(backend, cx, |c, b| {
             c.runtime().block_on(c.clear_hardware_intermediate_ca(b))
         });
+    }
+
+    /// One write of a direct engine's bundle, reported under `control`: its
+    /// opening clears that control's refusal, and a refusal stands there.
+    fn engine_write(
+        &mut self,
+        backend: &str,
+        control: EngineControl,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&AppCore, &str) -> Result<(), AppError>,
+    ) -> bool {
+        let key = (backend.to_string(), control);
+        self.engine_errors.remove(&key);
+        let Some(core) = self.app_core.clone() else {
+            cx.notify();
+            return true;
+        };
+        let ok = match f(&core, backend) {
+            Ok(()) => {
+                self.reread();
+                true
+            }
+            Err(e) => {
+                self.engine_errors.insert(key, EngineWriteError::Refused(e));
+                false
+            }
+        };
+        cx.notify();
+        ok
+    }
+
+    /// Set a direct engine's token. A token outside the shape an engine boots
+    /// with is refused here, before anything is written. Answers whether it
+    /// was handed over.
+    pub fn set_engine_token(
+        &mut self,
+        backend: &str,
+        token: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if eidola_app_core::backends::EngineToken::new(token.clone()).is_err() {
+            self.engine_errors.insert(
+                (backend.to_string(), EngineControl::Token),
+                EngineWriteError::TokenShape,
+            );
+            cx.notify();
+            return false;
+        }
+        self.engine_write(backend, EngineControl::Token, cx, move |c, b| {
+            c.runtime().block_on(c.set_engine_token(b, token))
+        })
+    }
+
+    /// Forget a direct engine's token.
+    pub fn clear_engine_token(&mut self, backend: &str, cx: &mut Context<Self>) -> bool {
+        self.engine_write(backend, EngineControl::Token, cx, |c, b| {
+            c.runtime().block_on(c.clear_engine_token(b))
+        })
+    }
+
+    /// Point a direct engine at another address.
+    pub fn set_engine_address(
+        &mut self,
+        backend: &str,
+        url: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.engine_write(backend, EngineControl::Address, cx, move |c, b| {
+            c.runtime().block_on(c.set_base_url(b, url))
+        })
+    }
+
+    /// Trust a whole pin (its JSON) for a direct engine, which then replaces
+    /// this build's engine pins.
+    pub fn trust_engine_pin(
+        &mut self,
+        backend: &str,
+        pin_json: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.engine_write(backend, EngineControl::Pins, cx, move |c, b| {
+            c.runtime()
+                .block_on(c.trust_engine_pin(b, pin_json))
+                .map(|_| ())
+        })
+    }
+
+    /// Stop trusting one of a direct engine's own pins (by launch identity).
+    pub fn untrust_engine_pin(
+        &mut self,
+        backend: &str,
+        key: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.engine_write(backend, EngineControl::Pins, cx, move |c, b| {
+            c.runtime()
+                .block_on(c.untrust_measurement(b, key))
+                .map(|_| ())
+        })
+    }
+
+    /// Put a direct engine back on this build's engine pins.
+    pub fn revert_engine_pins(&mut self, backend: &str, cx: &mut Context<Self>) -> bool {
+        self.engine_write(backend, EngineControl::Pins, cx, |c, b| {
+            c.runtime().block_on(c.clear_trusted_measurements(b))
+        })
+    }
+
+    /// Set (`Some`) or clear (`None`) one of a direct engine's hardware-CA
+    /// overrides; `root` names which.
+    pub fn set_engine_ca(
+        &mut self,
+        backend: &str,
+        root: bool,
+        pem: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let control = if root {
+            EngineControl::RootCa
+        } else {
+            EngineControl::IntermediateCa
+        };
+        self.engine_write(backend, control, cx, move |c, b| {
+            let rt = c.runtime();
+            match (root, pem) {
+                (true, Some(pem)) => rt.block_on(c.set_hardware_root_ca(b, pem)),
+                (false, Some(pem)) => rt.block_on(c.set_hardware_intermediate_ca(b, pem)),
+                (true, None) => rt.block_on(c.clear_hardware_root_ca(b)),
+                (false, None) => rt.block_on(c.clear_hardware_intermediate_ca(b)),
+            }
+        })
     }
 
     /// Circadian day/night axis (`appearance`). The theme reacts via its
