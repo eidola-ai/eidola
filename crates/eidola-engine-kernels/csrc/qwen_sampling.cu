@@ -759,6 +759,21 @@ extern "C" __global__ void __launch_bounds__(kThreads)
   const double mass_all = sh.result;
   __syncthreads();
 
+  // Selection orders p by its bits, which needs every p in [0, 1]. A softmax
+  // of finite logits gives that and a whole mass that is positive and finite
+  // (its top id alone has p >= 1 / n); a row whose logits were not finite has
+  // a NaN p for every id (or a mass of zero), in no order a threshold can
+  // cut, so its candidates could be none or name no id. Such a row selects
+  // nothing: it raises kStatusNonFinite, its distribution stays as it was,
+  // and its token is 0.
+  if (!(mass_all > 0.0) || isinf(mass_all)) {
+    if (threadIdx.x == 0) {
+      atomicOr(status, kStatusNonFinite);
+      if (draw) tokens[r] = 0;
+    }
+    return;
+  }
+
   // The threshold: candidates are keys >= `floor_key`, plus, at a tie, the
   // `tie_take` lowest ids whose key is `tie_key`.
   bool slow = false;
@@ -983,7 +998,12 @@ extern "C" __global__ void __launch_bounds__(kThreads)
   const auto q = [&](uint32_t rank) { return __ddiv_rn(pr(rank), mass); };
   for (uint32_t i = threadIdx.x; i < n; i += kThreads) p[i] = 0.0;
   __syncthreads();
-  for (uint32_t t = threadIdx.x; t < keep; t += kThreads) p[f.id[t]] = q(t);
+  // A kept rank is a gathered candidate, so its id is below n; the bound keeps
+  // the store inside the row whatever the candidates hold.
+  for (uint32_t t = threadIdx.x; t < keep; t += kThreads) {
+    const uint32_t id = f.id[t];
+    if (id < n) p[id] = q(t);
+  }
   if (!draw) return;
 
   // The draw (sample_from over the distribution): its total is the pinned sum

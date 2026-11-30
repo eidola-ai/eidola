@@ -255,7 +255,7 @@
     },
     {
       "path": "csrc/qwen_sampling.cu",
-      "sha256": "e00329915adc61be8fdb47d92301897e40048cf8d189966fba24ce663aa03262"
+      "sha256": "a252a35e7150f698e513b0400f629f6e2438eea31b47eea44b872bd405f5996c"
     },
     {
       "path": "csrc/rmsnorm.cu",
@@ -3500,8 +3500,8 @@
       "source": "csrc/qwen_sampling.cu",
       "profile": "own",
       "file": "cubin/qwen_sampling.sm_100a.cubin",
-      "sha256": "d5b85f5dcd4c586fa8d0fd83c03da835b73ee40cc5a50c6b77cd278f67d96214",
-      "size": 291416,
+      "sha256": "6e4e6ee92c158386a4fa7c28a59c418148977a0077506c43335e353f028629fd",
+      "size": 292056,
       "entries": [
         {
           "symbol": "eidola_qwen_accept_decide",
@@ -3556,8 +3556,8 @@
       "source": "csrc/qwen_sampling.cu",
       "profile": "own",
       "file": "cubin/qwen_sampling.sm_100f.cubin",
-      "sha256": "8e295d53095230f07e071900737b37a1c9e0e9d8f2cf9d642f282b5040a646ff",
-      "size": 291416,
+      "sha256": "98dcbb18cbfe8851ff91ad74cf5e68f0f5c9d5b29c4ed5a3617faa139eeee872",
+      "size": 292056,
       "entries": [
         {
           "symbol": "eidola_qwen_accept_decide",
@@ -3612,8 +3612,8 @@
       "source": "csrc/qwen_sampling.cu",
       "profile": "own",
       "file": "cubin/qwen_sampling.sm_103a.cubin",
-      "sha256": "f0e7cf25e8f420eeaa20bb39f20e23270e22c5df3a319d1006635e17f1295cdb",
-      "size": 375608,
+      "sha256": "3f349ad4c3fc7245683319fabea6907287682502e423b1c7d84c955c10c8e6c5",
+      "size": 376640,
       "entries": [
         {
           "symbol": "eidola_qwen_accept_decide",
@@ -4035,8 +4035,8 @@
     {
       "name": "qwen_sampling",
       "file": "fatbin/qwen_sampling.fatbin",
-      "sha256": "e5b780ec266a9e52ef442a7b568b9031246896baa6fff6ac1efe1e3285265853",
-      "size": 667256,
+      "sha256": "6f4be792758b96419ee5c2e9743f4ae7e5b326e42fccee94e11c9d646d5a6975",
+      "size": 668928,
       "archs": [
         "sm_100a",
         "sm_103a"
