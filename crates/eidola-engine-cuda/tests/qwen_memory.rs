@@ -193,3 +193,26 @@ fn a_state_saved_without_rows_leaves_no_scratch() {
     ex.execute(&rowless(&ex, Vec::new())).expect("an idle step");
     assert_eq!(ex.idle_scrubs(), 2);
 }
+
+/// The eager step table grows with the largest step, and the table it grows out of is
+/// zeroed before it is freed: no allocation is freed holding a step's words while the
+/// executor runs.
+#[test]
+fn a_grown_step_table_is_freed_zeroed() {
+    let Some(lib) = qwen_common::library() else {
+        return;
+    };
+    let dev = qwen_common::host_device(lib);
+    let counters = dev.counters();
+    let mut ex = executor(dev, 0, 0);
+    let mut rng = TestRng(12);
+    ex.execute(&prefill(&ex, 0, &rng.tokens(1, VOCAB), 1, None))
+        .expect("a small step");
+    assert_eq!(counters.dirty_frees(), 0);
+    // A larger step, whose table does not fit the first one's.
+    ex.execute(&prefill(&ex, 1, &rng.tokens(16, VOCAB), 2, Some(1)))
+        .expect("a larger step");
+    ex.execute(&prefill(&ex, 2, &rng.tokens(64, VOCAB), 6, Some(2)))
+        .expect("a larger step still");
+    assert_eq!(counters.dirty_frees(), 0);
+}

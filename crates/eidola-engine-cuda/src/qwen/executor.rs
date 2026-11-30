@@ -1700,14 +1700,20 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     }
 
     /// Uploads `words` as the table the program reads: the rung's fixed table, or the
-    /// eager table (grown as needed).
+    /// eager table (grown as needed, to a power of two).
     fn upload_table(&mut self, words: &[u32], fixed: bool) -> Result<()> {
         let addr = if fixed {
             self.scratch.table.addr
         } else {
             if self.eager_words < words.len() {
                 let n = words.len().next_power_of_two();
-                self.eager_table = Alloc::new(&self.dev, n * 4)?;
+                let grown = Alloc::new(&self.dev, n * 4)?;
+                // The table it replaces holds an earlier step's words (token ids,
+                // positions, sampling rows with their seeds): zeroed before it is freed.
+                // SAFETY: the whole of the old table.
+                unsafe { self.dev.zero(self.eager_table.addr, self.eager_words * 4)? };
+                self.dev.synchronize()?;
+                self.eager_table = grown;
                 self.eager_words = n;
             }
             self.eager_table.addr
