@@ -6,9 +6,10 @@
   "min_human_attestations": 1,
   "expected_ci_identity_pattern": "https://github.com/eidola-ai/eidola/.github/workflows/sign-release.yml@refs/tags/v*",
   "expected_ci_issuer": "https://token.actions.githubusercontent.com",
-  "supported_release_schema_versions": [1, 2],
+  "supported_release_schema_versions": [1, 2, 3],
   "supported_attestation_schema_versions": [1, 2, 3],
   "update_releases_url": "https://github.com/eidola-ai/eidola/releases",
   "server_url_template": "https://{hash}.gateway.eidola.ai",
-  "server_url_hash_length": 16
+  "server_url_hash_length": 16,
+  "update_verifier_generation": 1
 }

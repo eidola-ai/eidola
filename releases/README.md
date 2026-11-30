@@ -71,6 +71,16 @@ A claim that substitutes a field the attestation document does not yet carry is 
 
 This ordering is what prevents a coerced release from silently weakening a required claim: the release that changes claim text is itself attested under the unchanged prior text, and the change sits in the public release diff for a full release cycle before any attestation is signed under it.
 
+### Signed release chains
+
+Release schema 3 adds a signed transition: the release version and commit, predecessor version and commit, manifest hash, and required and installed update-policy hashes. `eidola-attestation::update_policy::release_statement` defines the exact signed bytes. Each `release_signatures` URL points to a human-key Sigstore bundle for that statement. Attestations and release signatures independently meet the installed key threshold. URLs, timestamps, and signer listings are discovery hints; the manifest authenticates artifacts.
+
+The client verifies every transition forward from its running version. It skips intermediate binaries only while the update policy is unchanged, and lists every skipped version before approval. It stops at the first policy change or changed manifest claims. No downloaded policy is adopted mid-chain. Historical metadata must remain available; historical inference deployments need not remain running. Keep predecessor fields readable by old clients even when later release schemas change.
+
+The policy hash covers claim templates, human keys and threshold, CI identity, Sigstore roots, accepted release and attestation schemas, and `update_verifier_generation`. It excludes inference pins and discovery URLs. Bump the generation whenever verifier or installer behavior changes. The release tool rejects changes to their source or dependency inputs without a bump; this conservative gate includes `Cargo.lock` and the Rust toolchain. A generation bump is a checkpoint even when claim text is unchanged.
+
+Schema 3 follows accept-before-emit: the first accepting release still emits schema 1, and its successor emits schema 3 only if the predecessor accepts it. Old releases without signed transitions cannot be used as links by the new verifier. The initial download is the trust anchor; version continuity does not authenticate its bytes or prove that a mirror is serving the latest release.
+
 ### Rotating document schema versions
 
 `release.json` and `attestation.json` carry integer `schema_version` values pinned by the supported sets in `trust-constants.json` (never a "patch" or "minor" — every change is fully breaking by contract):
@@ -78,7 +88,7 @@ This ordering is what prevents a coerced release from silently weakening a requi
 1. Make the change; ship a release whose `supported_release_schema_versions` / `supported_attestation_schema_versions` list both `1` and `2`. The engineer continues signing schema-`1` documents.
 2. Once in-the-wild clients have updated, cut another release where the engineer signs schema-`2` documents. `1` can be removed from the supported list in a later release.
 
-**Currently mid-rotation:** clients accept `release.json` at `1` and `2`, and `release-tool` still emits `1`. Schema `2` adds the artifact index the installer downloads from (`artifacts`, keyed by manifest artifact key, plus `apple_signature_bundle` where one was published) — URLs only, since this document is unsigned. Step 2 is what turns it on, in `crates/release-tool/src/attest.rs`. Until it flips, `attest` publishes the macOS signing outputs as release assets but records no URL for them, because `apple_signature_bundle` at schema `1` is a shape the verifier refuses — publishing and indexing are deliberately two releases apart.
+**Currently mid-rotation:** clients accept `release.json` at `1`, `2`, and `3`. The publisher emits `1` until the previous release accepts `3`, then emits `3` with signed transitions and the schema-2 artifact index. Artifact and Apple-signature URLs remain discovery hints; their contents are authenticated separately.
 
 **Also mid-rotation:** clients accept `attestation.json` at `1`, `2` and `3` (schema 3, the signed Android APK's facts, is described with manifest schema 6 below). Schema `2` adds the macOS signing block — `apple_shipped_artifact_sha256`, `apple_signature_bundle_sha256`, `apple_team_id`, `apple_signing_identifier` — the key-dependent values `artifact-manifest.json` may never hold. `apple_team_id` is present but may be `null`: a signature with no Developer ID behind it names no team, and saying so is not the same as omitting it. The verifier holds a document to the schema it declares in both directions, so a schema-`1` attestation carrying any of those keys is refused exactly as a schema-`2` one omitting them is.
 
@@ -93,7 +103,7 @@ This rotation's emit side is not a separate decision, because it is welded to a 
 
 A present row is always checked — a mismatch is wrong whether or not anything is claimed about it — but an absent row is fatal only to the claim. Requiring it unconditionally would have meant the first release able to publish the signed macOS artifact could not publish it, waiting on a manifest flip that says nothing about whether the artifact is genuine. Publishing an unattested asset is the honest state during a transition, and it is the same state the `release.json` entry is in one paragraph above: the bytes are there, and nothing claims anything about them yet.
 
-Note the consequence a claim addition always has, this one included: from the release that signs under the new templates, a client older than the templates change rejects the attestation — it carries a claim that client's pinned template manifest does not declare, which is the anti-coercion rule in `verify_attestation_content` doing its job. Such a client reports the release as unverifiable rather than installing it, and its user updates by hand. That is the deliberate cost of pinning claim text by embedding.
+A client must install the template-changing release before verifying attestations under its new templates. Signed-chain discovery stops at that checkpoint, so an older client is offered the transition release first.
 
 #### The enclave block's TEE — accepted ahead of its emitter, and no manifest schema of its own
 

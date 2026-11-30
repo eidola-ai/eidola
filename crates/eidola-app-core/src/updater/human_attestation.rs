@@ -112,6 +112,25 @@ pub fn verify_human_attestation_with(
     trust: &TrustedRoot,
     trusted_fingerprints: &[impl AsRef<str>],
 ) -> Result<VerifiedAttestation, AppError> {
+    let (fingerprint_hex, log_index) =
+        verify_signed_blob(attestation_bytes, bundle_bytes, trust, trusted_fingerprints)?;
+    verify_attestation_content(
+        attestation_bytes,
+        release,
+        &fingerprint_hex,
+        log_index,
+        trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
+    )
+}
+
+/// Verify a human-key Sigstore blob, including Rekor binding. Shared by
+/// attestation prose and the release transition statement.
+pub(crate) fn verify_signed_blob(
+    attestation_bytes: &[u8],
+    bundle_bytes: &[u8],
+    trust: &TrustedRoot,
+    trusted_fingerprints: &[impl AsRef<str>],
+) -> Result<(String, u64), AppError> {
     let attestation_sha256: [u8; 32] = Sha256::digest(attestation_bytes).into();
 
     // ── 1. Bundle parse (Sigstore Bundle v0.3) ──────────────────────
@@ -376,14 +395,7 @@ pub fn verify_human_attestation_with(
         &trust.rekor_keys,
     )?;
 
-    // ── 9. Content verification (template equality + cross-checks) ───
-    verify_attestation_content(
-        attestation_bytes,
-        release,
-        &fingerprint_hex,
-        log_index,
-        trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
-    )
+    Ok((fingerprint_hex, log_index))
 }
 
 /// The schema from which an attestation records the Apple signing facts

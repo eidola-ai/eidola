@@ -39,7 +39,18 @@ fn write_minimal_fixture(dir: &Path) {
             "bundle_url": "https://example.com/v9.9.9/attestation-test-attestant.json.sigstore"
         }]
     }"#;
-    std::fs::write(dir.join("release.json"), release_json).unwrap();
+    let mut index: serde_json::Value = serde_json::from_str(release_json).unwrap();
+    index["schema_version"] = 3.into();
+    index["artifacts"] = serde_json::json!({});
+    index["release_signatures"] = serde_json::json!([]);
+    index["previous_release"] = serde_json::json!({"version":"0.0.1", "git_commit":"a".repeat(40)});
+    let policy = updater::ReleasePins::embedded().update_policy_sha256;
+    index["transition"] = serde_json::json!({"artifact_manifest_sha256":"a".repeat(64), "required_policy_sha256":policy, "installed_policy_sha256":policy});
+    std::fs::write(
+        dir.join("release.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
 
     // Garbage but non-empty — the goal is to make the verifier reach the CI
     // sigstore stage and reject these bytes there, proving the fetch
@@ -60,9 +71,8 @@ async fn fixtures_fetcher_reaches_verify_ci_with_local_bytes() {
     let fetcher = Fetcher::fixtures(dir.path());
     let opts = VerifyOptions { verbose: false };
 
-    // "9.9.9" is newer than any installed version we'd pass; first-install
-    // mode (no installed_git_commit) bypasses continuity.
-    let result = updater::check_for_update_with(&fetcher, opts, "0.0.1", None).await;
+    // The index names the installed version as its predecessor.
+    let result = updater::check_for_update_with(&fetcher, opts, "0.0.1").await;
 
     let err = result.expect_err("expected verifier to fail at verify-ci with garbage bundle");
     let msg = format!("{err}");
@@ -84,7 +94,7 @@ async fn fixtures_fetcher_no_update_when_version_not_newer() {
 
     // Same version as the fixture ⇒ no update; verifier returns Ok(None)
     // *before* touching any of the bogus manifest/bundle bytes.
-    let summary = updater::check_for_update_with(&fetcher, opts, "9.9.9", None)
+    let summary = updater::check_for_update_with(&fetcher, opts, "9.9.9")
         .await
         .expect("same-version path should be Ok(None)");
     assert!(summary.is_none());
@@ -99,7 +109,7 @@ async fn fixtures_fetcher_finds_no_update_when_release_json_missing() {
     let fetcher = Fetcher::fixtures(dir.path());
     let opts = VerifyOptions::default();
 
-    let summary = updater::check_for_update_with(&fetcher, opts, "0.0.1", None)
+    let summary = updater::check_for_update_with(&fetcher, opts, "0.0.1")
         .await
         .expect("a missing release.json is no release, not a failure");
     assert!(summary.is_none());

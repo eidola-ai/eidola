@@ -44,6 +44,7 @@ use clap::{Parser, Subcommand};
 
 mod apple_verify;
 mod attest;
+mod chain;
 mod manifest;
 mod pkcs11;
 mod preflight;

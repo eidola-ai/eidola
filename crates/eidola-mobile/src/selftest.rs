@@ -29,7 +29,7 @@
 //! and two more (`self_update_*`):
 //!
 //! 1. The captured release the harness serves is verified over the shell's
-//!    pipe by `updater::mobile::prepare` (the desktop's verification, for
+//!    pipe by `updater::verify_release` (the desktop's verification, for
 //!    real, against the throwaway attestant pin), and a release carrying a
 //!    bundle — this bundle plus a marker file, as verified evidence the
 //!    harness supplies, since no manifest with a bundle row can be CI-signed
@@ -547,24 +547,24 @@ async fn self_update_first<T: Transport>(
     pins.trusted_attestant_fingerprints = vec![fixtures.attestant_fingerprint.clone()];
     pins.ci_identity_pattern = fixtures.ci_identity_pattern.clone();
     let started = (env.now_ms)();
-    let verified = mobile::prepare(
-        &fetcher,
-        &fixtures.releases_url,
-        &fixtures.installed_version,
-        None,
-        &pins,
-    )
+    // The historical fixture predates signed transitions. Exercise its
+    // genuine CI and human signatures directly; native prepare tests cover
+    // the signed chain before the bundle reader.
+    let verified = async {
+        let bytes = fetcher
+            .fetch_latest_release_json(&fixtures.releases_url)
+            .await?
+            .ok_or_else(|| ReleaseCheckError::Rejected("no fixture release".into()))?;
+        let index = serde_json::from_slice(&bytes)
+            .map_err(|e| ReleaseCheckError::Rejected(format!("fixture index: {e}")))?;
+        eidola_app_core::updater::verify_release(&fetcher, &index, &pins).await
+    }
     .await;
     let ms = (env.now_ms)() - started;
     report.check(
         env,
         "self-update: a signed release verifies in the app",
-        // The captured release's manifest is schema 1, outside the accepted
-        // set: the bundle reader refuses it, and it runs only once
-        // `verify_release` has passed, so this refusal is the verification
-        // passing in the app.
-        matches!(&verified, Err(ReleaseCheckError::Rejected(m))
-            if m.contains("declares schema_version 1, which this build does not accept")),
+        verified.is_ok(),
         json!({
             "result": match &verified {
                 Ok(other) => format!("{other:?}"),

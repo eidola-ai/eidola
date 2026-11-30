@@ -628,6 +628,8 @@ fn register_updates(s: &mut Snapshots) {
 
     fn release(claims_accepted: bool) -> VerifiedRelease {
         VerifiedRelease {
+            skipped_versions: Vec::new(),
+            checkpoint: false,
             version: "0.2.0".into(),
             tag: "v0.2.0".into(),
             git_commit: "0123456789abcdef0123456789abcdef01234567".into(),

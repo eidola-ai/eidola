@@ -9,14 +9,9 @@
 //!   trust root, so values shared between the two paths must round-trip
 //!   identically.
 //! - [`ReleaseIndex`] (+ sub-types) ↔ `release.json` (one per release,
-//!   uploaded to the GitHub release). Pure URL index — *no* policy fields
-//!   and no hashes. Threshold and identity policy live in the verifier's
-//!   embedded trust root, never here, because an attacker who controls
-//!   `release.json` must not be able to lower the bar (see
-//!   `docs/trust-root.md`); by the same argument the artifact index it
-//!   grew at schema 2 says only *where* bytes live, while *what they must
-//!   hash to* comes from the CI-signed manifest and the human
-//!   attestation.
+//!   uploaded to the GitHub release). Download locations are untrusted hints.
+//!   Schema 3 adds a signed release transition; its policy hashes identify
+//!   checkpoints but never replace the installed verification policy.
 //!
 //! These are intentionally data-only: no methods, no business logic, just
 //! `Serialize`/`Deserialize`. Behaviour belongs in the consuming crates.
@@ -44,6 +39,10 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct TrustConstants {
     pub schema_version: u32,
+    /// Bump for changes to update verification or installation behavior.
+    /// Absent only in releases predating authenticated release chains.
+    #[serde(default)]
+    pub update_verifier_generation: Option<u32>,
     pub trusted_attestant_fingerprints: Vec<String>,
     /// Minimum number of independently-verified human attestations a
     /// release must carry. Lives here (and in the verifier's embedded
@@ -79,8 +78,8 @@ pub struct TrustConstants {
 // release.json
 // ---------------------------------------------------------------------------
 
-/// Top-level shape of `release.json` — a pure URL index pointing at the
-/// signed artifacts the verifier downloads. The verifier deserializes
+/// Top-level shape of `release.json`: discovery URLs and, from schema 3,
+/// an authenticated release transition. The verifier deserializes
 /// this from the `release.json` asset of the release marked latest under
 /// `UPDATE_RELEASES_URL`; the release-tool serializes the same shape when generating the
 /// file.
@@ -100,10 +99,18 @@ pub struct ReleaseIndex {
     pub previous_release: Option<PreviousRelease>,
     pub artifact_manifest: ArtifactManifestRef,
     pub human_attestations: Vec<HumanAttestationRef>,
+    /// Authenticated release transition, present from schema 3. This
+    /// describes policy; it never supplies policy for its own verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<ReleaseTransition>,
+    /// Sigstore bundles over `update_policy::release_statement(self)`.
+    /// They must meet the installed client's human-signature threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_signatures: Option<Vec<ArtifactRef>>,
     /// Where to download each artifact `artifact-manifest.json` names,
     /// keyed by the same artifact key. Present from schema 2.
     ///
-    /// URLs only, and deliberately no hashes: this document is unsigned,
+    /// URLs only, and deliberately no hashes: this index is unsigned,
     /// so a hash recorded here would be an attacker-suppliable value the
     /// installer might compare against itself. The hash of an artifact
     /// comes from the CI-signed manifest, and the hash of the detached
@@ -118,6 +125,14 @@ pub struct ReleaseIndex {
     /// key, which is exactly what the manifest may never record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apple_signature_bundle: Option<ArtifactRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseTransition {
+    pub artifact_manifest_sha256: String,
+    pub required_policy_sha256: String,
+    pub installed_policy_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

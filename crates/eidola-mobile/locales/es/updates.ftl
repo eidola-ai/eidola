@@ -44,3 +44,7 @@ updates-revert = Volver a la versión integrada
 updates-revert-note = La aplicación siempre puede volver a la versión que lleva integrada, y se reinicia con ella.
 updates-reverting = Volviendo…
 updates-revert-failed = No se pudo volver: { $reason }
+
+# Every verified intermediate release is listed, oldest first.
+updates-skipped-versions = Versiones verificadas omitidas: { $versions }
+updates-checkpoint = Instala esta versión antes de continuar con versiones más recientes.

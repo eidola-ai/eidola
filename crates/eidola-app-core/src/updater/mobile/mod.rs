@@ -86,14 +86,14 @@ pub async fn prepare(
     fetcher: &Fetcher,
     releases_url: &str,
     installed_version: &str,
-    installed_git_commit: Option<&str>,
     pins: &ReleasePins,
 ) -> Result<BundleUpdate, ReleaseCheckError> {
-    let release = match super::discover_next_release(
+    let (release, evidence) = match super::discover_next_release(
         fetcher,
         releases_url,
         installed_version,
-        installed_git_commit,
+        pins,
+        &crate::updates::expected_claims(),
     )
     .await
     {
@@ -107,11 +107,12 @@ pub async fn prepare(
                 latest_version: Some(version),
             });
         }
-        Ok(Discovery::Next { release, .. }) => release,
+        Ok(Discovery::Next {
+            release, evidence, ..
+        }) => (release, evidence),
         Err(DiscoveryError { error, .. }) => return Err(error),
     };
-    let evidence = super::verify_release(fetcher, &release, pins).await?;
-    PendingBundleUpdate::from_evidence(&release, evidence)
+    PendingBundleUpdate::from_evidence(&release, *evidence)
 }
 
 /// A verified release's bundle, waiting for the user.

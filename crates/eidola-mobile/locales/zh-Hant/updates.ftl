@@ -44,3 +44,7 @@ updates-revert = 回到內建版本
 updates-revert-note = 應用程式隨時可以回到其內建的版本，並以該版本重新啟動。
 updates-reverting = 正在回復…
 updates-revert-failed = 無法回復：{ $reason }
+
+# Every verified intermediate release is listed, oldest first.
+updates-skipped-versions = 已驗證並略過的版本：{ $versions }
+updates-checkpoint = 請先安裝此版本，再繼續更新至較新的版本。

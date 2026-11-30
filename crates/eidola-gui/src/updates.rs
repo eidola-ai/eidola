@@ -417,6 +417,7 @@ fn render_update_available(
                 .text_color(theme.muted_foreground)
                 .child(SharedString::from(attested_by_line(release))),
         );
+    col = col.child(render_chain(release, cx));
     if release.claims_accepted {
         col = col.child(div().text_xs().text_color(theme.muted_foreground).child(
             "Its claims differ from this build's expectations; you chose to treat it as an update.",
@@ -569,6 +570,7 @@ fn render_claims_changed(
                      what this build expects. Review the differences; nothing is treated as \
                      an update unless you explicitly accept the change.",
         ))
+        .child(render_chain(release, cx))
         .child(table)
         .child(
             div()
@@ -601,6 +603,30 @@ fn render_claims_changed(
                     ),
             ),
         )
+}
+
+fn render_chain(release: &VerifiedRelease, cx: &gpui::App) -> impl IntoElement {
+    let mut col = v_flex().w_full().gap_2().text_sm();
+    if !release.skipped_versions.is_empty() {
+        let text =
+            crate::i18n::msg::updates_skipped_versions(cx, release.skipped_versions.join(", "));
+        col = col.child(
+            div()
+                .id("updates-skipped-versions")
+                .probe("updates/skipped-versions", gpui::Role::Label, text.clone())
+                .child(text),
+        );
+    }
+    if release.checkpoint {
+        let text = crate::i18n::msg::updates_checkpoint(cx);
+        col = col.child(
+            div()
+                .id("updates-checkpoint")
+                .probe("updates/checkpoint", gpui::Role::Label, text.clone())
+                .child(text),
+        );
+    }
+    col
 }
 
 fn centered_col() -> gpui::Div {
