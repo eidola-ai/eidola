@@ -453,6 +453,10 @@ pub struct KvManager {
     dev_lru: Vec<BTreeSet<(Millis, EntryId)>>,
     /// Per group: unreferenced entries holding a host block of it, by last use.
     host_lru: Vec<BTreeSet<(Millis, EntryId)>>,
+    /// Per group: the leaves among `dev_lru`'s entries, under the same keys.
+    dev_leaf: Vec<BTreeSet<(Millis, EntryId)>>,
+    /// Per group: the leaves among `host_lru`'s entries, under the same keys.
+    host_leaf: Vec<BTreeSet<(Millis, EntryId)>>,
     pending_demote: Vec<Maintenance>,
     /// Queued promotions: `(group, device block) -> host block`.
     pending_promote: BTreeMap<(u32, u32), u32>,
@@ -515,6 +519,8 @@ impl KvManager {
             },
             dev_lru: vec![BTreeSet::new(); spec.kv_groups.len()],
             host_lru: vec![BTreeSet::new(); spec.kv_groups.len()],
+            dev_leaf: vec![BTreeSet::new(); spec.kv_groups.len()],
+            host_leaf: vec![BTreeSet::new(); spec.kv_groups.len()],
             pending_demote: Vec::new(),
             pending_promote: BTreeMap::new(),
             pending_host_zero: BTreeSet::new(),
@@ -1601,6 +1607,7 @@ impl KvManager {
             }
         }
         assert_eq!(self.map.len(), self.entries.len());
+        self.check_hit_points();
         assert_eq!(
             self.lru.len(),
             self.entries
@@ -1654,6 +1661,78 @@ impl KvManager {
         for s in &used_slots {
             assert!(!self.free_slots.contains(s), "slot both used and free");
         }
+    }
+
+    /// Every entry's boundary is a hit point exactly when its whole chain from the root
+    /// says so, by the rule written out here over the chain: what
+    /// [`KvManager::is_hit_point`] concludes from the entries the windows reach.
+    fn check_hit_points(&self) {
+        let bs = self.block_size;
+        let by_chain = |chain: &[EntryId]| {
+            let m = chain.len() as u32;
+            if let Some(p) = self.state
+                && !self.entries[&chain[m as usize - 1]].holds(p)
+            {
+                return false;
+            }
+            for (g, att) in self.attention.iter().enumerate() {
+                if *att == AttentionKind::Full {
+                    continue;
+                }
+                for idx in att.first_visible(m * bs) / bs..m {
+                    let e = &self.entries[&chain[idx as usize]];
+                    if !e.holds(g) || e.valid_from[g] > self.window_floor(m, idx) {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        // Depth first from each root, the chain to the entry in hand kept as the path.
+        let mut roots: Vec<EntryId> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.parent.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        roots.sort_unstable();
+        let mut seen = 0;
+        for root in roots {
+            let mut path = vec![root];
+            let mut next_child = vec![0usize];
+            while let Some(&eid) = path.last() {
+                let i = next_child.last_mut().expect("one cursor per path entry");
+                if *i == 0 {
+                    seen += 1;
+                    assert_eq!(
+                        self.is_hit_point(eid),
+                        by_chain(&path),
+                        "entry at depth {}: hit point disagrees with its chain",
+                        path.len() - 1
+                    );
+                    assert!(
+                        self.window_covered(&path, path.len() as u32) == by_chain(&path),
+                        "a lookup's window rule disagrees with the chain"
+                    );
+                }
+                match self.entries[&eid].children.get(*i) {
+                    Some(&child) => {
+                        *i += 1;
+                        path.push(child);
+                        next_child.push(0);
+                    }
+                    None => {
+                        path.pop();
+                        next_child.pop();
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            self.entries.len(),
+            "an entry outside every root's tree"
+        );
     }
 
     fn check_host_tier(&self) {
@@ -1726,19 +1805,35 @@ impl KvManager {
                 continue;
             }
             let (mut dev, mut host) = (BTreeSet::new(), BTreeSet::new());
+            let (mut dev_leaf, mut host_leaf) = (BTreeSet::new(), BTreeSet::new());
             for (&eid, e) in &self.entries {
                 if e.users == 0 {
                     let k = e.tier_key.expect("an unreferenced entry is indexed");
+                    let leaf = e.children.is_empty();
                     if e.blocks[g] != NULL_BLOCK {
                         dev.insert((k, eid));
+                        if leaf {
+                            dev_leaf.insert((k, eid));
+                        }
                     }
                     if e.host[g] != NULL_BLOCK {
                         host.insert((k, eid));
+                        if leaf {
+                            host_leaf.insert((k, eid));
+                        }
                     }
                 }
             }
             assert_eq!(dev, self.dev_lru[g], "group {g}: device tier index wrong");
             assert_eq!(host, self.host_lru[g], "group {g}: host tier index wrong");
+            assert_eq!(
+                dev_leaf, self.dev_leaf[g],
+                "group {g}: device leaf index wrong"
+            );
+            assert_eq!(
+                host_leaf, self.host_leaf[g],
+                "group {g}: host leaf index wrong"
+            );
         }
     }
 
@@ -2112,17 +2207,26 @@ impl KvManager {
             for g in 0..self.dev_lru.len() {
                 self.dev_lru[g].remove(&(k, eid));
                 self.host_lru[g].remove(&(k, eid));
+                self.dev_leaf[g].remove(&(k, eid));
+                self.host_leaf[g].remove(&(k, eid));
             }
         }
         if e.users == 0 {
             let k = e.last_used;
             e.tier_key = Some(k);
+            let leaf = e.children.is_empty();
             for g in 0..self.dev_lru.len() {
                 if e.blocks[g] != NULL_BLOCK {
                     self.dev_lru[g].insert((k, eid));
+                    if leaf {
+                        self.dev_leaf[g].insert((k, eid));
+                    }
                 }
                 if e.host[g] != NULL_BLOCK {
                     self.host_lru[g].insert((k, eid));
+                    if leaf {
+                        self.host_leaf[g].insert((k, eid));
+                    }
                 }
             }
         }
@@ -2131,20 +2235,41 @@ impl KvManager {
     /// Whether the window of every sliding group is attached for a hit of `m` blocks along
     /// `chain`.
     fn window_covered(&self, chain: &[EntryId], m: u32) -> bool {
-        if let Some(p) = self.state
-            && m > 0
-            && !self.entries[&chain[m as usize - 1]].holds(p)
-        {
-            return false;
-        }
+        self.hit_covered(m, chain[..m as usize].iter().rev().copied())
+    }
+
+    /// Whether `m` blocks are a hit, given the chain's entries from index `m - 1`
+    /// downward: every sliding group's window before the boundary attached (and valid
+    /// far enough back, where chain-covered), and with a recurrent state the boundary's
+    /// snapshot. Reads no entry below the widest window's first block, so its cost is
+    /// bounded by that window and not by `m`.
+    fn hit_covered(&self, m: u32, mut downward: impl Iterator<Item = EntryId>) -> bool {
         let bs = self.block_size;
-        for (g, att) in self.attention.iter().enumerate() {
-            if *att == AttentionKind::Full {
-                continue;
+        let lo = |att: &AttentionKind| att.first_visible(m * bs) / bs;
+        let snapshot = if self.state.is_some() {
+            m.saturating_sub(1)
+        } else {
+            m
+        };
+        let first = self
+            .attention
+            .iter()
+            .filter(|att| **att != AttentionKind::Full)
+            .map(lo)
+            .fold(snapshot, u32::min);
+        for idx in (first..m).rev() {
+            let eid = downward.next().expect("a chain entry per block of the hit");
+            let e = &self.entries[&eid];
+            if let Some(p) = self.state
+                && idx == m - 1
+                && !e.holds(p)
+            {
+                return false;
             }
-            let lo = att.first_visible(m * bs) / bs;
-            for idx in lo..m {
-                let e = &self.entries[&chain[idx as usize]];
+            for (g, att) in self.attention.iter().enumerate() {
+                if *att == AttentionKind::Full || idx < lo(att) {
+                    continue;
+                }
                 if !e.holds(g) || e.valid_from[g] > self.window_floor(m, idx) {
                     return false;
                 }
@@ -2245,16 +2370,18 @@ impl KvManager {
         }
     }
 
+    /// Whether the boundary ending entry `eid`'s block is a valid hit: the entry and its
+    /// ancestors, as far as the hit's windows reach, judged as a lookup that matched its
+    /// chain would judge them. The eviction cascade asks this of every ancestor of a
+    /// dropped leaf in turn, so it must not walk to the root.
     fn is_hit_point(&self, eid: EntryId) -> bool {
-        let mut chain = Vec::new();
         let mut cur = Some(eid);
-        while let Some(id) = cur {
-            chain.push(id);
+        let ancestors = std::iter::from_fn(|| {
+            let id = cur?;
             cur = self.entries[&id].parent;
-        }
-        chain.reverse();
-        let m = chain.len() as u32;
-        self.window_covered(&chain, m)
+            Some(id)
+        });
+        self.hit_covered(self.entries[&eid].depth + 1, ancestors)
     }
 
     fn evict_one(&mut self) -> bool {
@@ -2287,20 +2414,16 @@ impl KvManager {
     /// otherwise the first one, with its subtree, whose every entry is unreferenced too.
     /// Returns false if there is none.
     fn drop_from(&mut self, g: usize, host: bool) -> bool {
-        let set = if host {
-            &self.host_lru[g]
+        let (set, leaves) = if host {
+            (&self.host_lru[g], &self.host_leaf[g])
         } else {
-            &self.dev_lru[g]
+            (&self.dev_lru[g], &self.dev_leaf[g])
         };
         let Some(&(_, first)) = set.iter().next() else {
             return false;
         };
-        let leaf = set
-            .iter()
-            .map(|&(_, e)| e)
-            .find(|e| self.entries[e].children.is_empty());
-        match leaf {
-            Some(eid) => self.drop_leaf(eid),
+        match leaves.iter().next() {
+            Some(&(_, eid)) => self.drop_leaf(eid),
             None => self.remove_subtree(first),
         }
         true
@@ -2536,6 +2659,8 @@ impl KvManager {
             for g in 0..self.dev_lru.len() {
                 self.dev_lru[g].remove(&(k, eid));
                 self.host_lru[g].remove(&(k, eid));
+                self.dev_leaf[g].remove(&(k, eid));
+                self.host_leaf[g].remove(&(k, eid));
             }
         }
         if self.map.get(&e.hash) == Some(&eid) {
@@ -2715,6 +2840,38 @@ mod tests {
         kv.release(2, Release::Preempt, 0);
         kv.check_invariants();
         assert_eq!(kv.lookup(&lineage(3), &tokens, 0), 0);
+    }
+
+    /// Evicting the leaf of a long conversation cascades through every ancestor that is
+    /// no hit point: all of them here, the one retained point being the leaf's own
+    /// boundary. Each ancestor is judged by the entries its windows reach (65 at these
+    /// proportions, block 16 under windows of 1,024), so the cascade over a chain of
+    /// 8,192 blocks, a prompt of 131,072 tokens, is one allocation's work and not a walk
+    /// to the root from every one of them.
+    #[test]
+    fn evicting_a_long_chain_cascades_to_the_root() {
+        const BLOCKS: u32 = 8192;
+        let mut spec = mimo_like_spec(32, 16, 1024, 1024, BLOCKS + 2, 4, 0);
+        spec.max_model_len = BLOCKS * 16 + 64;
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let tokens: Vec<u32> = (0..BLOCKS * 16 + 1).map(|i| i % 31).collect();
+        let len = tokens.len() as u32;
+        kv.admit(1, salt(), true, &tokens, len, 0);
+        assert!(kv.allocate(1, len));
+        kv.commit(1, len - 1, &tokens, 0);
+        kv.release(1, Release::Finish, 0);
+        kv.take_pending();
+        assert_eq!(kv.cache_entries(), BLOCKS as usize);
+        assert_eq!(kv.lookup(&salt(), &tokens, 0), BLOCKS * 16);
+        kv.check_invariants();
+
+        // The full-attention pool has one free block: a second needs an eviction.
+        let other: Vec<u32> = (0..33).collect();
+        kv.admit(2, lineage(3), true, &other, 33, 1);
+        assert!(kv.allocate(2, 32));
+        assert_eq!(kv.cache_entries(), 0, "the whole chain went with its leaf");
+        assert_eq!(kv.evictions(), 1);
+        kv.check_invariants();
     }
 
     /// `spec` with its sliding groups' pools set to `blocks`, the null block among them.
