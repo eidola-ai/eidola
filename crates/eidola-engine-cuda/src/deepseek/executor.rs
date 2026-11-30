@@ -26,6 +26,7 @@ use eidola_engine::spec::{
 use eidola_engine_model::WeightSet;
 use eidola_engine_model::deepseek::DsConfig;
 use eidola_engine_model::deepseek::engram::EngramHasher;
+use zeroize::Zeroizing;
 
 use super::abi::{
     DT_BF16, DT_F32, EmbedParams, EngramGatherParams, KV_FP4_E4M3, KV_FP4_E8M0, LinearParams,
@@ -1081,6 +1082,8 @@ impl DsCudaExecutor {
             let dev = n.dev.as_ref();
             let gs = &n.kv.groups[BANK];
             let (entries, block_bytes) = (gs.geom.entries(), gs.geom.block_bytes());
+            // Each entry's sections, by where they go in the pool.
+            let mut pieces: Vec<(usize, &[u8])> = Vec::with_capacity(crossing.positions.len() * 4);
             for (row, (slot, pos)) in crossing.positions.iter().enumerate() {
                 let target = n.kv.target(BANK, *slot, *pos);
                 written.push((target, *pos));
@@ -1088,9 +1091,13 @@ impl DsCudaExecutor {
                 let cell = &crossing.entries[row * crossing.entry_bytes..][..crossing.entry_bytes];
                 let mut from = 0;
                 for (at, bytes) in gs.geom.runs(0, target % entries) {
-                    gs.pool.write(dev, block + at, &cell[from..from + bytes])?;
+                    pieces.push((block + at, &cell[from..from + bytes]));
                     from += bytes;
                 }
+            }
+            let (staged, ranges) = contiguous(pieces, crossing.entries.len());
+            for (at, from, len) in ranges {
+                gs.pool.write(dev, at, &staged[from..from + len])?;
             }
         }
         for (target, pos) in written {
@@ -1596,6 +1603,35 @@ impl DsCudaExecutor {
     }
 }
 
+/// One copy of [`contiguous`]: its destination offset, where its bytes start in the staged
+/// bytes, and its length.
+type StagedCopy = (usize, usize, usize);
+
+/// `pieces` (a destination offset and its bytes, none overlapping another) as the fewest
+/// copies: the bytes in ascending offset, and each maximal run of pieces lying back to
+/// back as a [`StagedCopy`]. Consecutive positions of a sequence
+/// are consecutive entries of a block, and a section's entries lie back to back, so a
+/// prefill's entries of one block are one copy a section. The pieces do not overlap, so
+/// the order they are written in changes nothing. The staged bytes are zeroed when
+/// dropped, as the crossing they copy is.
+fn contiguous(
+    mut pieces: Vec<(usize, &[u8])>,
+    bytes: usize,
+) -> (Zeroizing<Vec<u8>>, Vec<StagedCopy>) {
+    pieces.sort_unstable_by_key(|p| p.0);
+    // Sized for every piece up front: a growing buffer would free copies unzeroed.
+    let mut staged = Zeroizing::new(Vec::with_capacity(bytes));
+    let mut ranges: Vec<StagedCopy> = Vec::new();
+    for (at, src) in pieces {
+        match ranges.last_mut() {
+            Some((start, _, len)) if *start + *len == at => *len += src.len(),
+            _ => ranges.push((at, staged.len(), src.len())),
+        }
+        staged.extend_from_slice(src);
+    }
+    (staged, ranges)
+}
+
 fn check_status(status: u32) -> Result<()> {
     if status & STATUS_NON_FINITE != 0 {
         return Err(CudaError::new("non-finite logits"));
@@ -1774,6 +1810,19 @@ mod tests {
         assert_eq!(block(Half::Encoder, WINDOW), 1056);
         assert_eq!(block(Half::Decoder, BANK), 288);
         assert_eq!(block(Half::Decoder, WINDOW), 1056);
+    }
+
+    /// Pieces lying back to back become one copy, in ascending offset whatever order
+    /// they came in; a gap starts another.
+    #[test]
+    fn back_to_back_pieces_are_one_copy() {
+        let pieces: Vec<(usize, &[u8])> =
+            vec![(10, b"ab"), (0, b"xy"), (2, b"z"), (12, b"c"), (20, b"q")];
+        let (staged, ranges) = contiguous(pieces, 7);
+        assert_eq!(staged.as_slice(), b"xyzabcq");
+        assert_eq!(ranges, vec![(0, 0, 3), (10, 3, 3), (20, 6, 1)]);
+        let (staged, ranges) = contiguous(Vec::new(), 0);
+        assert!(staged.is_empty() && ranges.is_empty());
     }
 
     #[test]
