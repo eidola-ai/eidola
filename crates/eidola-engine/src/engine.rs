@@ -208,6 +208,16 @@ struct Sequence {
     preemptions: u32,
 }
 
+/// Whether a row's reservations fit, or the kind of pool that refused them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    Yes,
+    /// A KV pool has no block for it.
+    Kv,
+    /// Its blocks fit; the state pool has no buffer for a state it must store.
+    State,
+}
+
 #[derive(Debug)]
 struct Planned {
     id: RequestId,
@@ -706,12 +716,14 @@ impl<E: Executor> Engine<E> {
     /// Anything beyond that is optional and is given up, in this order, each step
     /// followed by a retry:
     ///
-    /// 1. **Drafts, across the whole step.** The first time a row does not fit, the step
-    ///    stops speculating: every row already planned gives back its draft reservation
-    ///    ([`KvManager::shrink`], its budget returned), this row drops its own, and later
-    ///    rows plan with none (`k` becomes 0). Revoking all at once keeps the
-    ///    all-or-nothing rule (a row drafts `k` or nothing) and makes a step under
-    ///    pressure a uniform plain decode.
+    /// 1. **Drafts, across the whole step**, when a KV pool is what refused the row. The
+    ///    first time a row's blocks do not fit, the step stops speculating: every row
+    ///    already planned gives back its draft reservation ([`KvManager::shrink`], its
+    ///    budget returned), this row drops its own, and later rows plan with none (`k`
+    ///    becomes 0). Revoking all at once keeps the all-or-nothing rule (a row drafts
+    ///    `k` or nothing) and makes a step under pressure a uniform plain decode. A row
+    ///    only the state pool refused sheds no drafts: a draft holds no state buffer, so
+    ///    giving drafts up could not make room for it.
     /// 2. **The prefill chunk**, cut to the minimum progress unit.
     /// 3. **This sequence's retention** ([`KvManager::unpin`]): the windows it keeps at its
     ///    branch and regeneration points for later requests' hits, which the sequence
@@ -731,15 +743,12 @@ impl<E: Executor> Engine<E> {
         budget: &mut u32,
         k: &mut u32,
     ) -> bool {
-        let fits = |kv: &mut KvManager, e: &SeqEntry| {
-            kv.allocate(id, e.context_len + e.num_tokens + e.num_drafts)
-                && kv.reserve_state(id, e.context_len + e.num_tokens)
+        let refused = match self.fit(id, entry) {
+            Fit::Yes => return true,
+            refused => refused,
         };
-        if fits(&mut self.kv, entry) {
-            return true;
-        }
         // 1. Drafts, step-wide.
-        if *k > 0 || entry.num_drafts > 0 {
+        if refused == Fit::Kv && (*k > 0 || entry.num_drafts > 0) {
             *k = 0;
             for p in planned.iter_mut().filter(|p| p.entry.num_drafts > 0) {
                 self.kv
@@ -749,7 +758,7 @@ impl<E: Executor> Engine<E> {
             }
             *cost -= entry.num_drafts;
             entry.num_drafts = 0;
-            if fits(&mut self.kv, entry) {
+            if self.fit(id, entry) == Fit::Yes {
                 return true;
             }
         }
@@ -760,12 +769,29 @@ impl<E: Executor> Engine<E> {
             *cost -= entry.num_tokens - unit;
             entry.num_tokens = unit;
             entry.sample = entry.context_len + unit == len;
-            if fits(&mut self.kv, entry) {
+            if self.fit(id, entry) == Fit::Yes {
                 return true;
             }
         }
         // 3. This sequence's branch and regeneration retention.
-        self.kv.unpin(id) && fits(&mut self.kv, entry)
+        self.kv.unpin(id) && self.fit(id, entry) == Fit::Yes
+    }
+
+    /// Maps the blocks of row `e` and reserves its state buffers, or holds nothing new
+    /// and says which pool refused. A row whose blocks fit and whose state buffers do
+    /// not gives the blocks back, so a smaller retry maps only what it needs.
+    fn fit(&mut self, id: RequestId, e: &SeqEntry) -> Fit {
+        if !self
+            .kv
+            .allocate(id, e.context_len + e.num_tokens + e.num_drafts)
+        {
+            return Fit::Kv;
+        }
+        if self.kv.reserve_state(id, e.context_len + e.num_tokens) {
+            return Fit::Yes;
+        }
+        self.kv.shrink(id, e.context_len);
+        Fit::State
     }
 
     /// Plans the row for a running (or just admitted) sequence within `budget` query tokens.
