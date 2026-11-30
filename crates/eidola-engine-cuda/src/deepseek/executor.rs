@@ -258,6 +258,18 @@ impl DsCudaExecutor {
                 "a bucket's routed pairs pass the 65,535 rows of one launch",
             ));
         }
+        // A draft pass's: every slot of each row that drafts, and their routed pairs.
+        if let Some(d) = c.drafter.as_ref().filter(|_| shape.draft_slots > 0) {
+            let seqs = cfg.buckets.iter().map(|b| b.max_seqs).max().unwrap_or(0);
+            let pairs = u64::from(seqs)
+                .saturating_mul(shape.draft_slots as u64)
+                .saturating_mul(d.moe.n_active as u64);
+            if pairs > 65_535 {
+                return Err(CudaError::new(
+                    "a bucket's draft pass has routed pairs past the 65,535 rows of one launch",
+                ));
+            }
+        }
         if cfg.sampleable_vocab_size > 1 << 20 {
             return Err(CudaError::new("the sampler takes at most 2^20 ids"));
         }
@@ -1989,6 +2001,22 @@ mod tests {
         let mut cfg = config();
         cfg.max_model_len = 4096;
         assert!(DsCudaExecutor::preflight(&x.c, &cfg).is_err());
+        // Rows enough that a draft pass's routed pairs pass one launch's grid, in a
+        // bucket whose own positions do not: refused with drafts, accepted without.
+        let d = x.c.drafter.as_ref().expect("the fixture has a drafter");
+        let seqs = u32::try_from(65_535 / (d.slots * d.moe.n_active) + 1).unwrap();
+        let mut cfg = config();
+        cfg.num_state_slots = seqs;
+        cfg.buckets = vec![Bucket {
+            max_seqs: seqs,
+            max_tokens: 16,
+        }];
+        DsCudaExecutor::preflight(&x.c, &cfg).unwrap();
+        cfg.draft_width = 1;
+        let e = DsCudaExecutor::preflight(&x.c, &cfg).unwrap_err();
+        assert!(e.to_string().contains("draft pass"), "{e}");
+        cfg.buckets[0].max_seqs = seqs - 1;
+        DsCudaExecutor::preflight(&x.c, &cfg).unwrap();
     }
 
     /// A slot's open entry is state the reset scrubs, and only that slot's; the first
