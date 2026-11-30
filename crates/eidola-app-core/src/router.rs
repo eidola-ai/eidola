@@ -209,10 +209,19 @@ pub(crate) fn build_router_prompt(
 /// Read the router's reply into a set of 1-based candidate indices.
 ///
 /// Tolerant of the ways a small model wraps an object (prose before it, a
-/// ```` ```json ```` fence, a trailing sentence) by scanning for the first
-/// balanced-looking `{ … }` span; strict about the object itself. Accepts
-/// numbers or numeric strings in `notify`, ignores out-of-range entries, and
-/// de-duplicates. An **empty** list is a valid answer (notify nobody).
+/// ```` ```json ```` fence, a trailing sentence) by reading the first complete
+/// JSON object in the text that carries a `notify` key — each `{` is tried as
+/// the start of one, so braces in the surrounding prose neither hide the
+/// object nor get spliced into it. Strict about the object itself. Accepts
+/// numbers or numeric strings in `notify`, ignores an out-of-range number
+/// beside a valid one, and de-duplicates. An **empty** list is a valid answer
+/// (notify nobody).
+///
+/// **"Nobody" is said only by `[]`.** An entry that is not a candidate number
+/// (`"Alice"`, `{"id": 2}`) means the decision could not be read, and a
+/// non-empty list in which nothing names a candidate is not the empty answer
+/// either: reading either as "nobody" would turn a reply this cannot understand
+/// into lost notifications, which the failure doctrine exists to rule out.
 ///
 /// `Err` means "we could not read a decision" — the caller degrades to the
 /// mechanical set.
@@ -220,18 +229,27 @@ pub(crate) fn parse_router_selection(
     text: &str,
     candidate_count: usize,
 ) -> Result<Vec<usize>, String> {
-    let start = text.find('{').ok_or("no JSON object in the router reply")?;
-    let end = text
-        .rfind('}')
-        .ok_or("no JSON object in the router reply")?;
-    if end <= start {
-        return Err("no JSON object in the router reply".into());
+    let mut saw_object = false;
+    let mut value = None;
+    for (start, _) in text.match_indices('{') {
+        let mut stream =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(object @ serde_json::Value::Object(_))) = stream.next() {
+            saw_object = true;
+            if object.get("notify").is_some() {
+                value = Some(object);
+                break;
+            }
+        }
     }
-    let value: serde_json::Value =
-        serde_json::from_str(&text[start..=end]).map_err(|e| format!("invalid JSON: {e}"))?;
-    let entries = value
-        .get("notify")
-        .ok_or("the router reply has no `notify` key")?
+    let Some(value) = value else {
+        return Err(if saw_object {
+            "the router reply has no `notify` key".into()
+        } else {
+            "no JSON object in the router reply".into()
+        });
+    };
+    let entries = value["notify"]
         .as_array()
         .ok_or("`notify` is not an array")?;
 
@@ -242,11 +260,18 @@ pub(crate) fn parse_router_selection(
             serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
             _ => None,
         };
-        let Some(n) = n else { continue };
-        let n = n as usize;
+        let Some(n) = n else {
+            return Err(format!(
+                "`notify` holds {entry}, which is not a candidate number"
+            ));
+        };
+        let n = usize::try_from(n).unwrap_or(usize::MAX);
         if n >= 1 && n <= candidate_count && !out.contains(&n) {
             out.push(n);
         }
+    }
+    if out.is_empty() && !entries.is_empty() {
+        return Err("`notify` names no listed candidate".into());
     }
     Ok(out)
 }
@@ -492,6 +517,43 @@ mod tests {
             parse_router_selection(r#"{"notify": [0, 1, 9]}"#, 3).unwrap(),
             vec![1]
         );
+    }
+
+    /// A list the parser cannot read is not the empty answer. Read as
+    /// "nobody", a model naming candidates by label — common from small
+    /// models — would silence every participant on every post.
+    #[test]
+    fn a_list_naming_no_candidate_number_is_unreadable_not_nobody() {
+        for reply in [
+            r#"{"notify": ["Agent 2"]}"#,
+            r#"{"notify": [1, "Agent 2"]}"#,
+            r#"{"notify": [{"id": 2}]}"#,
+            r#"{"notify": [0, 9]}"#,
+            r#"{"notify": [-1]}"#,
+        ] {
+            assert!(
+                parse_router_selection(reply, 3).is_err(),
+                "expected an error for {reply:?}"
+            );
+        }
+    }
+
+    /// Braces in the prose around the object neither hide it nor get spliced
+    /// into it.
+    #[test]
+    fn braces_in_surrounding_prose_do_not_break_the_object() {
+        for reply in [
+            r#"Considering {the latest post}: {"notify": [2]}"#,
+            r#"{"notify": [2]} — I left out {Agent 1}."#,
+            r#"{"reasoning": "short"} {"notify": [2]}"#,
+            "Sure!\n```json\n{\"notify\": [2]}\n```\nHope that {helps}.",
+        ] {
+            assert_eq!(
+                parse_router_selection(reply, 3).unwrap(),
+                vec![2],
+                "for {reply:?}"
+            );
+        }
     }
 
     #[test]
