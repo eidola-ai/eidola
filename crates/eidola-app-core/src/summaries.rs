@@ -444,8 +444,38 @@ impl Inner {
 
     /// Persist one summary — a fresh item, or a new generation superseding the
     /// branch's prior summary.
+    ///
+    /// **One transaction.** A summary is four rows — the action, its two key
+    /// edges and its text — and is only a summary with all of them: an action
+    /// that lost its tip edge is a generation the cache cannot read back, so
+    /// the next pass would see no stored summary and open a second item for
+    /// the same branch beside it.
     async fn commit_branch_summary(
         &self,
+        conn: &turso::Connection,
+        space_id: &str,
+        model: &str,
+        key: &BranchKey,
+        prior: Option<&db::BranchSummaryRow>,
+        summary: &str,
+    ) -> Result<(), AppError> {
+        db::begin_write(conn).await?;
+        let written = Self::write_branch_summary(conn, space_id, model, key, prior, summary).await;
+        match written {
+            Ok(()) => {
+                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+                Ok(())
+            }
+            Err(e) => {
+                // Best-effort rollback; the original error is the one to report.
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The writes [`Self::commit_branch_summary`] makes inside its transaction.
+    async fn write_branch_summary(
         conn: &turso::Connection,
         space_id: &str,
         model: &str,
