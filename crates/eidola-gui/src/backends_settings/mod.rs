@@ -991,6 +991,15 @@ impl BackendsSettingsView {
     /// One backend's detail, routed by its kind.
     fn render_detail(&self, backend: &BackendInfo, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         match backend.kind {
+            // A direct engine's own detail is still to come: its heading
+            // (its URL as the subtitle), the removal door and its transport.
+            BackendKind::Eidola if backend.role == Some(eidola_app_core::EidolaRole::Engine) => {
+                let subtitle = SharedString::from(backend.base_url.clone().unwrap_or_default());
+                let mut out = vec![self.backend_header(backend, subtitle, true, cx)];
+                out.extend(self.removal_panel(backend, cx));
+                out.push(self.transport_row(backend, cx));
+                out
+            }
             BackendKind::Eidola => self.eidola_detail(backend, cx),
             BackendKind::Local => self.local_detail(backend, cx),
             BackendKind::OpenAi => self.openai_detail(backend, cx),
@@ -1700,6 +1709,11 @@ fn transport_band(id: &str) -> String {
 fn kind_label(backend: &BackendInfo, cx: &App) -> SharedString {
     match backend.kind {
         BackendKind::Eidola if backend.id == eidola_app_core::EIDOLA_BACKEND_ID => {
+            msg::backends_kind_eidola(cx)
+        }
+        // A direct engine is an Eidola backend; its own label comes with its
+        // detail.
+        BackendKind::Eidola if backend.role == Some(eidola_app_core::EidolaRole::Engine) => {
             msg::backends_kind_eidola(cx)
         }
         BackendKind::Eidola => msg::backends_kind_gateway(cx),

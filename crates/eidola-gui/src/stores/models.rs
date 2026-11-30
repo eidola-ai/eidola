@@ -52,6 +52,7 @@ pub fn eidola_backend_stub() -> BackendInfo {
     BackendInfo {
         id: eidola_app_core::EIDOLA_BACKEND_ID.into(),
         kind: BackendKind::Eidola,
+        role: Some(eidola_app_core::EidolaRole::Gateway),
         display_name: "Eidola".into(),
         enabled: true,
         base_url: None,

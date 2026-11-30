@@ -5,14 +5,18 @@
 //! A **backend** is a configured inference destination. Three kinds exist
 //! today, in decreasing expected frequency of use:
 //!
-//! - `eidola` — the confidential Eidola service (singleton). Attested
-//!   transport, anonymous-credential billing. A backend row describes how
-//!   to reach and trust that backend, so the eidola row owns the whole
-//!   connection + trust bundle: its `base_url`, `trusted_measurements`
-//!   (JSON overrides), and `hardware_root_ca` / `hardware_intermediate_ca`
-//!   (PEM ARK/ASK overrides). Each is NULL by default, which means "use the
-//!   embedded trust-root pin baked into this build"; `update_backend`
-//!   accepts exactly this bundle for the eidola row (and nothing else).
+//! - `eidola` — the confidential Eidola service. Attested transport. A
+//!   backend row describes how to reach and trust that backend, so an
+//!   eidola row owns the whole connection + trust bundle: its `base_url`,
+//!   `trusted_measurements` (JSON overrides), and `hardware_root_ca` /
+//!   `hardware_intermediate_ca` (PEM ARK/ASK overrides). Each is NULL by
+//!   default, which means "use the pins baked into this build";
+//!   `update_backend` accepts exactly this bundle (and its transport). Its
+//!   **role** ([`EidolaRole`]) is fixed: a **gateway** (the seeded row and
+//!   any added one: anonymous-credential billing, an attested catalog) or a
+//!   **direct engine** (one inference node reached with its bearer token,
+//!   no account and no credits; its URL is its own, and its default pins are
+//!   the engine pins compiled into this build).
 //! - `local` — on-device models (singleton): the models the reader added
 //!   (downloads under `<data_dir>/models`, and files found elsewhere — Ollama,
 //!   LM Studio, the Hugging Face cache, a folder; see `local_models`), served
@@ -94,6 +98,87 @@ impl BackendKind {
     /// engines (vs. a remote catalog fetch).
     pub fn is_engine_backed(self) -> bool {
         matches!(self, BackendKind::Local)
+    }
+}
+
+/// What an Eidola backend is: a gateway, or one inference node reached
+/// directly. Fixed for the row's life (the schema's `backend_role_is_fixed`).
+/// **Serialized by the local control protocol** ([`crate::ipc`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EidolaRole {
+    /// An Eidola gateway: an account, a wallet of anonymous credits, and its
+    /// attested catalog of models.
+    Gateway,
+    /// An Eidola inference node (`eidola-server-engine`) reached directly:
+    /// its bearer token authenticates, nothing is billed, and the one model
+    /// it serves must be a compiled catalog row.
+    Engine,
+}
+
+impl EidolaRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EidolaRole::Gateway => "gateway",
+            EidolaRole::Engine => "engine",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "gateway" => Some(EidolaRole::Gateway),
+            "engine" => Some(EidolaRole::Engine),
+            _ => None,
+        }
+    }
+
+    /// The role a row states: `None` for every kind but `eidola`.
+    pub(crate) fn of_row(row: &db::BackendRow) -> Result<Option<Self>, AppError> {
+        match row.role.as_deref() {
+            None => Ok(None),
+            Some(role) => Self::parse(role)
+                .map(Some)
+                .ok_or_else(|| AppError::Database {
+                    message: format!("unknown backend role `{role}` for `{}`", row.id),
+                }),
+        }
+    }
+}
+
+/// A direct engine's bearer token. Secret: printed redacted, scrubbed when
+/// dropped, stored beside the backend row (never on it) and never carried
+/// over the control socket.
+#[derive(Clone)]
+pub struct EngineToken(zeroize::Zeroizing<String>);
+
+impl EngineToken {
+    /// Wrap a token, refusing one outside the shape an engine boots with
+    /// (`eidola_common::engine_deployment::is_gateway_token`: visible ASCII,
+    /// bounded length), without echoing it.
+    pub fn new(token: String) -> Result<Self, AppError> {
+        let token = zeroize::Zeroizing::new(token);
+        if !eidola_common::engine_deployment::is_gateway_token(token.trim()) {
+            return Err(AppError::Config {
+                message: "an engine token is 16 to 1024 visible ASCII characters".into(),
+            });
+        }
+        Ok(Self(zeroize::Zeroizing::new(token.trim().to_string())))
+    }
+
+    /// A token read back from the database, as it was stored.
+    pub(crate) fn stored(token: String) -> Self {
+        Self(zeroize::Zeroizing::new(token))
+    }
+
+    /// The token itself, for the one header it travels in.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for EngineToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EngineToken(<redacted>)")
     }
 }
 
@@ -504,6 +589,9 @@ fn ipv4_is_local(ip: std::net::Ipv4Addr) -> bool {
 pub struct BackendInfo {
     pub id: String,
     pub kind: BackendKind,
+    /// An Eidola backend's role; `None` for every other kind.
+    #[serde(default)]
+    pub role: Option<EidolaRole>,
     pub display_name: String,
     pub enabled: bool,
     pub base_url: Option<String>,
@@ -532,6 +620,7 @@ impl BackendInfo {
         Ok(BackendInfo {
             id: row.id.clone(),
             kind,
+            role: EidolaRole::of_row(row)?,
             display_name: row.display_name.clone(),
             enabled: row.enabled,
             base_url: row.base_url.clone(),
@@ -715,6 +804,18 @@ pub struct NewBackend {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub model_overrides: Option<Vec<String>>,
+}
+
+/// Fields for adding (or reviving) a direct engine: an Eidola inference node
+/// reached at `base_url`, on this build's engine pins until its trust bundle
+/// is overridden. Its token is set beside it
+/// ([`crate::AppCore::set_engine_token`]).
+#[derive(Clone, Debug)]
+pub struct NewEngineBackend {
+    pub id: String,
+    /// Display name; defaults to the id when empty.
+    pub display_name: String,
+    pub base_url: String,
 }
 
 /// Partial update of an external backend's configuration. `None` leaves the
@@ -935,6 +1036,8 @@ impl Inner {
             }
             .as_str()
             .to_string(),
+            role: (new.kind == BackendKind::Eidola)
+                .then(|| EidolaRole::Gateway.as_str().to_string()),
             created_at: now,
             updated_at: now,
             removed_at: None,
@@ -945,6 +1048,91 @@ impl Inner {
         self.forget_external_dialers(Some(&row.id));
         self.announce_backend_write(&conn).await;
         BackendInfo::from_row(&row, &transport_default(&conn).await?)
+    }
+
+    /// Add a direct engine ([`NewEngineBackend`]), or revive a soft-removed
+    /// engine of the same id with this configuration (its old token goes
+    /// with the old configuration). It starts on this build's engine pins and
+    /// certificates (every trust column NULL), reached over the profile's
+    /// transport, with no token: requests to it are refused until one is set.
+    /// Its one model is spelled `<tag>@<id>`. Emits [`Change::Backends`].
+    pub(crate) async fn add_engine_backend(
+        &self,
+        new: NewEngineBackend,
+    ) -> Result<BackendInfo, AppError> {
+        validate_backend_id(&new.id)?;
+        let _config = self.lock_backend_config(&new.id).await;
+        let base_url = new.base_url.trim().trim_end_matches('/').to_string();
+        if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
+            return Err(AppError::Config {
+                message: "a direct engine needs its base URL (https://)".into(),
+            });
+        }
+        let now = now_ms();
+        let display_name = if new.display_name.trim().is_empty() {
+            new.id.clone()
+        } else {
+            new.display_name.trim().to_string()
+        };
+        let row = db::BackendRow {
+            id: new.id.clone(),
+            kind: BackendKind::Eidola.as_str().to_string(),
+            display_name,
+            enabled: true,
+            base_url: Some(base_url),
+            api_key: None,
+            model_overrides: None,
+            trusted_measurements: None,
+            hardware_root_ca: None,
+            hardware_intermediate_ca: None,
+            transport: TransportSetting::Default.as_str().to_string(),
+            role: Some(EidolaRole::Engine.as_str().to_string()),
+            created_at: now,
+            updated_at: now,
+            removed_at: None,
+        };
+        let conn = self.db_conn().await?;
+        db::insert_backend(&conn, &row).await?;
+        // On the compiled pins an engine is a backend the catalog describes,
+        // so adding one moves that set and tells the roster.
+        self.announce_backend_write(&conn).await;
+        BackendInfo::from_row(&row, &transport_default(&conn).await?)
+    }
+
+    /// Set (`Some`) or clear (`None`) direct engine `id`'s token, under its
+    /// configuration gate. Refused for any backend but a live direct engine.
+    /// Its pooled clients are retired: none of them may carry another token's
+    /// requests. Emits [`Change::Backends`].
+    pub(crate) async fn set_engine_token(
+        &self,
+        id: &str,
+        token: Option<EngineToken>,
+    ) -> Result<(), AppError> {
+        let _config = self.lock_backend_config(id).await;
+        let conn = self.db_conn().await?;
+        let row = db::get_backend(&conn, id)
+            .await?
+            .filter(|r| r.removed_at.is_none())
+            .ok_or_else(|| AppError::NotConfigured {
+                message: format!("no backend named `{id}` is configured"),
+            })?;
+        if EidolaRole::of_row(&row)? != Some(EidolaRole::Engine) {
+            return Err(AppError::Config {
+                message: format!(
+                    "backend `{id}` is not a direct engine: only an engine has a token"
+                ),
+            });
+        }
+        db::set_engine_token(&conn, id, token.as_ref(), now_ms()).await?;
+        self.client_pool.retire_backend(id);
+        self.announce_backend_write(&conn).await;
+        Ok(())
+    }
+
+    /// Whether direct engine `id` has a token set. Never the token.
+    pub(crate) async fn has_engine_token(&self, id: &str) -> Result<bool, AppError> {
+        let conn = self.db_conn().await?;
+        Ok(db::get_engine_token(&conn, id).await?.is_some())
     }
 
     /// Enable/disable any backend, singletons included — disabling `eidola`
@@ -1024,6 +1212,18 @@ impl Inner {
                 });
             }
             BackendKind::Eidola => {
+                // A direct engine's URL is its own: there is no pin to clear
+                // it back to.
+                if EidolaRole::of_row(&row)? == Some(EidolaRole::Engine)
+                    && matches!(update.base_url, Some(None))
+                {
+                    return Err(AppError::Config {
+                        message: format!(
+                            "backend `{id}` is a direct engine, whose base URL is its own: set \
+                             another, or remove the backend"
+                        ),
+                    });
+                }
                 // The eidola row is the confidential service's connection +
                 // trust bundle — nothing else lives on it.
                 if touches_external {
@@ -1404,6 +1604,13 @@ impl Inner {
     /// it is its address, its pinned models, whether it has a key, and the
     /// same network identity. A backend following the profile's transport
     /// moves with it; one set to `direct` does not move with the pool.
+    ///
+    /// **A direct engine's route is its trust domain too**, as a gateway's
+    /// is: its address, the pins its handshakes are checked against, its
+    /// hardware roots and what it is carried over — never its token, which
+    /// moves nothing a reader's check found. No catalog is fetched for an
+    /// engine by its route; a surface keeps the model a check found while
+    /// the route stands, and drops it once it moves.
     pub(crate) async fn catalog_route(&self, id: &str) -> Result<String, AppError> {
         let conn = self.db_conn().await?;
         let row = db::get_backend(&conn, id)
@@ -1414,6 +1621,8 @@ impl Inner {
             })?;
         let network = network(&conn).await?;
         match BackendKind::parse(&row.kind) {
+            // A gateway and a direct engine alike (the resolution reads the
+            // role, and the trust domain is each one's own).
             Some(BackendKind::Eidola) => {
                 Ok(
                     crate::EidolaResolved::from_row(&row.id, Some(&row), &network)?

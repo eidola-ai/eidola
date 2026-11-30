@@ -1475,6 +1475,10 @@ impl WireError {
                 ("RegenerationInFlight", json!({ "item_id": item_id }))
             }
             AppError::ModelUnavailable { model } => ("ModelUnavailable", json!({ "model": model })),
+            AppError::EngineRefused { backend, refusal } => (
+                "EngineRefused",
+                json!({ "backend": backend, "refusal": refusal }),
+            ),
             AppError::ModelNoticeStale { participant_id } => (
                 "ModelNoticeStale",
                 json!({ "participant_id": participant_id }),
@@ -1611,6 +1615,10 @@ impl WireError {
                 item_id: s("item_id")?,
             },
             "ModelUnavailable" => AppError::ModelUnavailable { model: s("model")? },
+            "EngineRefused" => AppError::EngineRefused {
+                backend: s("backend")?,
+                refusal: serde_json::from_value(f.get("refusal")?.clone()).ok()?,
+            },
             "ModelNoticeStale" => AppError::ModelNoticeStale {
                 participant_id: s("participant_id")?,
             },

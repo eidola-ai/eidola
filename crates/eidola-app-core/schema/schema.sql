@@ -10,8 +10,14 @@ PRAGMA foreign_keys = ON;
 -- credentials they produced and the inputs of one request all name one
 -- backend, so a credential issued by one gateway can never be spent at,
 -- refunded by or recorded against another.
+-- The roots of that chain (`issuer_key`, `issuer_key_epoch`,
+-- `spend_group`) name their backend by its gateway role too, so a direct
+-- engine (an Eidola backend whose role is `engine`) and every other kind
+-- can hold no wallet row at all.
 CREATE TABLE issuer_key (
     backend_id      TEXT NOT NULL REFERENCES backend(id),
+    -- Only a gateway issues credentials; a direct engine bills nothing.
+    backend_role    TEXT NOT NULL DEFAULT 'gateway' CHECK (backend_role = 'gateway'),
     id              TEXT NOT NULL,
     params_hash     TEXT NOT NULL,
     public_key_data BLOB NOT NULL,
@@ -31,6 +37,7 @@ CREATE TABLE issuer_key (
     created_at      INTEGER NOT NULL,
 
     PRIMARY KEY (backend_id, id),
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role),
     CHECK (spend_until <= accept_until)
 );
 
@@ -45,13 +52,15 @@ CREATE TABLE issuer_key (
 -- epoch can no longer be listed are pruned.
 CREATE TABLE issuer_key_epoch (
     backend_id    TEXT NOT NULL REFERENCES backend(id),
+    backend_role  TEXT NOT NULL DEFAULT 'gateway' CHECK (backend_role = 'gateway'),
     scope         TEXT NOT NULL,
     epoch         INTEGER NOT NULL,
     issuer_key_id TEXT NOT NULL,
     -- ms since epoch; for the reader, nothing decides on it.
     first_seen    INTEGER NOT NULL,
 
-    PRIMARY KEY (backend_id, scope, epoch)
+    PRIMARY KEY (backend_id, scope, epoch),
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role)
 );
 
 -- The inputs one request presents: one credential, or a drain and a fill.
@@ -61,9 +70,11 @@ CREATE TABLE issuer_key_epoch (
 CREATE TABLE spend_group (
     id          TEXT PRIMARY KEY,                  -- UUIDv7
     backend_id  TEXT NOT NULL REFERENCES backend(id),
+    backend_role TEXT NOT NULL DEFAULT 'gateway' CHECK (backend_role = 'gateway'),
     created_at  INTEGER NOT NULL,
 
-    UNIQUE (id, backend_id)
+    UNIQUE (id, backend_id),
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role)
 );
 
 CREATE TABLE pre_credential (
@@ -172,6 +183,9 @@ CREATE TABLE credential (
 --             hardware_intermediate_ca) are the connection + trust
 --             bundle; each is NULL by default, which means "use the
 --             embedded trust-root pin baked into this build."
+--             Its `role` says which: a gateway, or a direct engine
+--             (one inference node: base_url its own, trust columns
+--             NULL = the engine pins compiled into this build).
 --   local     on-device models served by llama.cpp engines
 --             (singleton; its models are the `local_model` rows)
 --   openai    any OpenAI-compatible HTTP server the user
@@ -221,10 +235,18 @@ CREATE TABLE backend (
     transport       TEXT NOT NULL DEFAULT 'direct' CHECK (transport IN (
                         'default', 'direct', 'tor', 'socks5h'
                     )),
+    -- An Eidola backend's role: `gateway` (an Eidola gateway: account,
+    -- wallet, attested catalog) or `engine` (one inference node reached
+    -- directly with its bearer token, no account and no credits). NULL
+    -- for every other kind. Fixed for the row's life.
+    role            TEXT CHECK (role IN ('gateway', 'engine')),
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL,
     removed_at      INTEGER,
-    CHECK (kind IN ('eidola', 'openai') OR transport = 'direct')
+    CHECK (kind IN ('eidola', 'openai') OR transport = 'direct'),
+    CHECK ((kind = 'eidola') = (role IS NOT NULL)),
+    -- A direct engine has no compiled-in address: its URL is its own.
+    CHECK (role IS NULL OR role <> 'engine' OR base_url IS NOT NULL)
 );
 
 -- ============================================================
@@ -298,6 +320,20 @@ END;
 -- Eidola backend.
 CREATE UNIQUE INDEX idx_backend_id_kind ON backend (id, kind);
 
+-- What the account, the wallet's roots and the engine token name a
+-- backend by: an account and a wallet belong only to a gateway, a token
+-- only to a direct engine.
+CREATE UNIQUE INDEX idx_backend_id_role ON backend (id, role);
+
+-- A backend never changes role either, for the reason it never changes
+-- kind.
+CREATE TRIGGER backend_role_is_fixed
+BEFORE UPDATE OF role ON backend
+WHEN COALESCE(NEW.role, '') <> COALESCE(OLD.role, '')
+BEGIN
+    SELECT RAISE(ABORT, 'a backend never changes role');
+END;
+
 -- ============================================================
 -- An Eidola backend's account: the credentials its account
 -- surface is called with, and the domain separator its issuer
@@ -321,15 +357,38 @@ CREATE UNIQUE INDEX idx_backend_id_kind ON backend (id, kind);
 CREATE TABLE backend_account (
     backend_id       TEXT PRIMARY KEY,
     backend_kind     TEXT NOT NULL DEFAULT 'eidola' CHECK (backend_kind = 'eidola'),
+    backend_role     TEXT NOT NULL DEFAULT 'gateway' CHECK (backend_role = 'gateway'),
     account_id       TEXT,
     account_secret   TEXT,
     domain_separator TEXT,
     updated_at       INTEGER NOT NULL,
 
     FOREIGN KEY (backend_id, backend_kind) REFERENCES backend(id, kind),
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role),
     CHECK ((account_id IS NULL) = (account_secret IS NULL)),
     CHECK (account_id IS NULL OR length(account_id) > 0),
     CHECK (account_secret IS NULL OR length(account_secret) > 0)
+);
+
+-- ============================================================
+-- A direct engine's bearer token: what the inference node
+-- authenticates a request by. Beside the backend row, never on
+-- it, for the account secret's reason: the row travels over the
+-- control socket and the token never does (no control-protocol
+-- verb reads this table). Only an engine holds one.
+--
+-- Not a holding: the node's operator issued it and can issue it
+-- again, so removing the backend does not ask about it. Reviving
+-- a removed engine's id with a new configuration drops it; a
+-- restore keeps it with the configuration it was set for.
+-- ============================================================
+CREATE TABLE backend_engine_token (
+    backend_id   TEXT PRIMARY KEY,
+    backend_role TEXT NOT NULL DEFAULT 'engine' CHECK (backend_role = 'engine'),
+    token        TEXT NOT NULL CHECK (length(token) > 0),
+    updated_at   INTEGER NOT NULL,
+
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role)
 );
 
 -- ============================================================

@@ -259,6 +259,8 @@ fn a_refused_backend_removal_restores_its_row_in_registry_order(cx: &mut TestApp
     let row = |id: &str, kind, created_at| BackendInfo {
         id: id.into(),
         kind,
+        role: (kind == eidola_app_core::BackendKind::Eidola)
+            .then_some(eidola_app_core::EidolaRole::Gateway),
         display_name: id.into(),
         enabled: true,
         base_url: None,

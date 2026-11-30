@@ -998,6 +998,8 @@ fn network_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
     let row = |id: &str, kind, name: &str, url: Option<&str>, transport| BackendInfo {
         id: id.into(),
         kind,
+        role: (kind == eidola_app_core::BackendKind::Eidola)
+            .then_some(eidola_app_core::EidolaRole::Gateway),
         display_name: name.into(),
         enabled: true,
         base_url: url.map(Into::into),
@@ -1040,6 +1042,7 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
         BackendInfo {
             id: "eidola".into(),
             kind: BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "Eidola".into(),
             enabled: true,
             base_url: None,
@@ -1052,6 +1055,7 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
         BackendInfo {
             id: "local".into(),
             kind: BackendKind::Local,
+            role: None,
             display_name: "Local".into(),
             enabled: true,
             base_url: None,
@@ -1215,6 +1219,7 @@ fn register_settings(s: &mut Snapshots) {
                     BackendInfo {
                         id: "eidola".into(),
                         kind: BackendKind::Eidola,
+                        role: Some(eidola_app_core::EidolaRole::Gateway),
                         display_name: "Eidola".into(),
                         enabled: true,
                         base_url: None,
@@ -1227,6 +1232,7 @@ fn register_settings(s: &mut Snapshots) {
                     BackendInfo {
                         id: "local".into(),
                         kind: BackendKind::Local,
+                        role: None,
                         display_name: "Local".into(),
                         enabled: true,
                         base_url: None,
@@ -1530,6 +1536,7 @@ fn register_settings(s: &mut Snapshots) {
                 BackendInfo {
                     id: "eidola".into(),
                     kind: BackendKind::Eidola,
+                    role: Some(eidola_app_core::EidolaRole::Gateway),
                     display_name: "Eidola".into(),
                     enabled: false,
                     base_url: None,
@@ -1542,6 +1549,7 @@ fn register_settings(s: &mut Snapshots) {
                 BackendInfo {
                     id: "local".into(),
                     kind: BackendKind::Local,
+                    role: None,
                     display_name: "Local".into(),
                     enabled: true,
                     base_url: None,

@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 30;
+const LATEST_VERSION: i64 = 31;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -689,8 +689,8 @@ async fn ensure_default_backends(conn: &Connection) -> Result<(), AppError> {
     let now = crate::now_ms();
     conn.execute(
         "INSERT OR IGNORE INTO backend \
-         (id, kind, display_name, enabled, transport, created_at, updated_at) \
-         VALUES ('eidola', 'eidola', 'Eidola', 1, 'default', ?1, ?1)",
+         (id, kind, display_name, enabled, transport, role, created_at, updated_at) \
+         VALUES ('eidola', 'eidola', 'Eidola', 1, 'default', 'gateway', ?1, ?1)",
         (Value::Integer(now),),
     )
     .await
@@ -1543,6 +1543,10 @@ pub struct BackendRow {
     /// (`crate::backends::TransportSetting`): `default`, `direct` or `tor`;
     /// always `direct` for a local engine.
     pub transport: String,
+    /// An Eidola backend's role as the column spells it
+    /// (`crate::backends::EidolaRole`): `gateway` or `engine`; `None` for
+    /// every other kind.
+    pub role: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub removed_at: Option<i64>,
@@ -1564,12 +1568,13 @@ fn backend_row_from(row: &turso::Row) -> Result<BackendRow, AppError> {
         updated_at: row.get::<i64>(11).map_err(AppError::db)?,
         removed_at: row.get::<Option<i64>>(12).map_err(AppError::db)?,
         transport: row.get::<String>(13).map_err(AppError::db)?,
+        role: row.get::<Option<String>>(14).map_err(AppError::db)?,
     })
 }
 
 const BACKEND_COLUMNS: &str = "id, kind, display_name, enabled, base_url, api_key, \
      model_overrides, trusted_measurements, hardware_root_ca, hardware_intermediate_ca, \
-     created_at, updated_at, removed_at, transport";
+     created_at, updated_at, removed_at, transport, role";
 
 /// List backends, soft-removed rows excluded. The built-ins first (the seeded
 /// `eidola`, then `local`), then every added backend, Eidola gateways and
@@ -1852,6 +1857,18 @@ async fn insert_backend_body(conn: &Connection, row: &BackendRow) -> Result<(), 
                 ),
             });
         }
+        if existing.role != row.role {
+            return Err(AppError::Config {
+                message: format!(
+                    "the backend named `{}` was {}; an id never names another role",
+                    row.id,
+                    match existing.role.as_deref() {
+                        Some("engine") => "a direct engine",
+                        _ => "a gateway",
+                    }
+                ),
+            });
+        }
         let holdings = backend_holdings(conn, &row.id).await?;
         if holdings.holds_anything() {
             return Err(AppError::BackendRestorable {
@@ -1861,6 +1878,13 @@ async fn insert_backend_body(conn: &Connection, row: &BackendRow) -> Result<(), 
         }
         conn.execute(
             "DELETE FROM backend_account WHERE backend_id = ?1 AND account_id IS NULL",
+            (Value::Text(row.id.clone()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+        // A token was issued for the configuration that is being replaced.
+        conn.execute(
+            "DELETE FROM backend_engine_token WHERE backend_id = ?1",
             (Value::Text(row.id.clone()),),
         )
         .await
@@ -1892,8 +1916,8 @@ async fn insert_backend_body(conn: &Connection, row: &BackendRow) -> Result<(), 
     conn.execute(
         "INSERT INTO backend (id, kind, display_name, enabled, base_url, api_key, \
          model_overrides, trusted_measurements, hardware_root_ca, hardware_intermediate_ca, \
-         created_at, updated_at, transport) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         created_at, updated_at, transport, role) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         (
             Value::Text(row.id.clone()),
             Value::Text(row.kind.clone()),
@@ -1908,10 +1932,70 @@ async fn insert_backend_body(conn: &Connection, row: &BackendRow) -> Result<(), 
             Value::Integer(row.created_at),
             Value::Integer(row.updated_at),
             Value::Text(row.transport.clone()),
+            opt_text(&row.role),
         ),
     )
     .await
     .map_err(AppError::db)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Direct engines' tokens (`backend_engine_token`)
+// ---------------------------------------------------------------------------
+
+/// `backend_id`'s engine token, if one is set. Only a direct engine can hold
+/// one (the table's foreign key refuses any other backend).
+pub async fn get_engine_token(
+    conn: &Connection,
+    backend_id: &str,
+) -> Result<Option<crate::backends::EngineToken>, AppError> {
+    let mut rows = conn
+        .query(
+            "SELECT token FROM backend_engine_token WHERE backend_id = ?1",
+            (Value::Text(backend_id.to_string()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+    match rows.next().await.map_err(AppError::db)? {
+        Some(row) => Ok(Some(crate::backends::EngineToken::stored(
+            row.get::<String>(0).map_err(AppError::db)?,
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// Set (`Some`) or clear (`None`) `backend_id`'s engine token. A backend
+/// that is not a direct engine is refused by the foreign key.
+pub async fn set_engine_token(
+    conn: &Connection,
+    backend_id: &str,
+    token: Option<&crate::backends::EngineToken>,
+    now: i64,
+) -> Result<(), AppError> {
+    match token {
+        Some(token) => conn
+            .execute(
+                "INSERT INTO backend_engine_token (backend_id, token, updated_at) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (backend_id) DO UPDATE SET \
+                     token = excluded.token, updated_at = excluded.updated_at",
+                (
+                    Value::Text(backend_id.to_string()),
+                    Value::Text(token.expose().to_string()),
+                    Value::Integer(now),
+                ),
+            )
+            .await
+            .map_err(AppError::db)?,
+        None => conn
+            .execute(
+                "DELETE FROM backend_engine_token WHERE backend_id = ?1",
+                (Value::Text(backend_id.to_string()),),
+            )
+            .await
+            .map_err(AppError::db)?,
+    };
     Ok(())
 }
 
@@ -11258,6 +11342,7 @@ mod tests {
                 hardware_root_ca: None,
                 hardware_intermediate_ca: None,
                 transport: "direct".into(),
+                role: None,
                 created_at: 1,
                 updated_at: 1,
                 removed_at: None,
@@ -14018,6 +14103,7 @@ mod tests {
             hardware_root_ca: None,
             hardware_intermediate_ca: None,
             transport: "default".into(),
+            role: Some("gateway".into()),
             created_at: 1,
             updated_at: 1,
             removed_at: None,
@@ -14327,6 +14413,7 @@ mod tests {
         let mut external = second_gateway("my-openai");
         external.kind = "openai".into();
         external.transport = "direct".into();
+        external.role = None;
         insert_backend(&conn, &external).await.unwrap();
         assert!(matches!(
             remove_backend(

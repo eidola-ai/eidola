@@ -269,7 +269,10 @@ fn mint_traceparent() -> String {
 ///   the app's own streaming turns send), `application/json` otherwise. Stated
 ///   on both because reqwest inserts an `Accept: */*` of its own where the
 ///   request carries none: an unstated header is not an absent one.
-/// - **`Authorization`** — an external backend's own key. **Never the
+/// - **`x-eidola-weights-sha256`** — a direct engine's only: the weights it
+///   must serve, which it refuses the request without.
+/// - **`Authorization`** — an external backend's own key, or a direct
+///   engine's token. **Never the
 ///   downstream's**, and never an Eidola spend, which travels in the body's
 ///   `credentials` member ([`build_upstream_request`]). A downstream `Authorization`
 ///   authenticates the tool *to the proxy* and is consumed there; the two
@@ -289,8 +292,12 @@ fn mint_traceparent() -> String {
 /// (`Host`, `Content-Length`): the protocol, not a fact about this app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamHeaders {
-    /// `Some` iff the route carries an external backend's key.
+    /// `Some` iff the route carries an external backend's key, or a direct
+    /// engine's token.
     pub authorization: Option<String>,
+    /// A direct engine's route: the weights hash it must serve
+    /// (`eidola_common::engine_protocol::WEIGHTS_HEADER`).
+    pub weights: Option<String>,
     pub streaming: bool,
     pub trace: TraceUpstream,
 }
@@ -408,6 +415,12 @@ impl UpstreamHeaders {
         ));
         if let Some(auth) = &self.authorization {
             pairs.push(("Authorization", auth.clone()));
+        }
+        if let Some(weights) = &self.weights {
+            pairs.push((
+                eidola_common::engine_protocol::WEIGHTS_HEADER,
+                weights.clone(),
+            ));
         }
         if self.trace == TraceUpstream::On {
             pairs.push(("traceparent", mint_traceparent()));
@@ -556,9 +569,9 @@ struct ProxyRoute {
     /// The canonical `<model>@<backend>` string the caller named.
     canonical: String,
     backend_id: String,
-    /// Whether this route is Eidola's gateway, whose requests go padded to a
-    /// size bucket ([`crate::wire_body`]).
-    to_gateway: bool,
+    /// How its requests' bodies are padded ([`crate::wire_body`]): to a
+    /// size bucket on an Eidola route.
+    padding: crate::Padding,
     /// `(prompt_rate, completion_rate, scale_factor)` — `Some` only for a
     /// route that bills.
     pricing: Option<ChargePricing>,
@@ -596,6 +609,10 @@ struct ProxyRoute {
     /// The request's prefix-cache lineage and key scope, when it is sent
     /// under a key.
     cache: Option<RouteCache>,
+    /// A direct engine's route: the weights every request names, its token,
+    /// and what each response's connection must have attested
+    /// ([`crate::direct_engine::EngineRoute`]).
+    engine: Option<Arc<crate::direct_engine::EngineRoute>>,
 }
 
 /// The Eidola backend a `turn_client` route talks to, as it was resolved.
@@ -1039,7 +1056,7 @@ impl Inner {
                     wire_model: target.canonical.clone(),
                     canonical: target.canonical.clone(),
                     backend_id: backend.id.clone(),
-                    to_gateway: false,
+                    padding: crate::Padding::None,
                     pricing: None,
                     external_auth: None,
                     transport: crate::BackendTransport::Direct,
@@ -1052,6 +1069,7 @@ impl Inner {
                     turn_client: None,
                     keyed_eidola: None,
                     cache: None,
+                    engine: None,
                 })
             }
             backends::BackendKind::OpenAi => {
@@ -1073,7 +1091,7 @@ impl Inner {
                     wire_model: target.model.clone(),
                     canonical: target.canonical.clone(),
                     backend_id: backend.id.clone(),
-                    to_gateway: false,
+                    padding: crate::Padding::None,
                     pricing: None,
                     external_auth: backend.api_key.as_ref().map(|k| format!("Bearer {k}")),
                     transport: external.transport,
@@ -1086,6 +1104,7 @@ impl Inner {
                     turn_client: None,
                     keyed_eidola: None,
                     cache: None,
+                    engine: None,
                 })
             }
             backends::BackendKind::Eidola => {
@@ -1097,8 +1116,10 @@ impl Inner {
                 )?;
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
+                let engine = eidola.role == crate::backends::EidolaRole::Engine;
                 // **A request that may be sent under a prefix-cache key goes
-                // out on its lineage's client**, as a turn's does.
+                // out on its lineage's client**, as a turn's does, to a
+                // gateway or a direct engine alike.
                 if let Some((lineage, cache_epoch)) = request.caller.as_ref().and_then(|caller| {
                     ProxyLineage::of(
                         &caller.key_id,
@@ -1142,9 +1163,17 @@ impl Inner {
                 // completion, and the proxy connection behind it, pending for
                 // ever without the chat request ever being made. One deadline
                 // per catalog read, wherever the read happens.
-                let models = match tokio::time::timeout(
+                let listed = async {
+                    if engine {
+                        let (route, _) = self.open_engine_route(&eidola, &client).await?;
+                        Ok((self.engine_listing(&route), Some(Arc::new(route))))
+                    } else {
+                        Ok::<_, AppError>((fetch_models(&client, &eidola.base_url).await?, None))
+                    }
+                };
+                let (models, engine_route) = match tokio::time::timeout(
                     model_list_timeout() + eidola.connection_allowance(),
-                    fetch_models(&client, &eidola.base_url),
+                    listed,
                 )
                 .await
                 {
@@ -1206,12 +1235,18 @@ impl Inner {
                 Ok(ProxyRoute {
                     client,
                     base_url: eidola.base_url.clone(),
-                    wire_model: target.model.clone(),
+                    // A node is named by its weights, and bills nothing.
+                    wire_model: match &engine_route {
+                        Some(route) => route.sha256.clone(),
+                        None => target.model.clone(),
+                    },
                     canonical: target.canonical.clone(),
                     backend_id: backend.id.clone(),
-                    to_gateway: true,
-                    pricing: Some(ChargePricing::from_catalog(&entry.pricing)),
-                    external_auth: None,
+                    padding: crate::Padding::of_route(true, engine_route.is_some()),
+                    pricing: engine_route
+                        .is_none()
+                        .then(|| ChargePricing::from_catalog(&entry.pricing)),
+                    external_auth: engine_route.as_ref().map(|route| route.bearer()),
                     transport: eidola.transport.clone(),
                     connection_id,
                     attestations: Some(AttestationSink {
@@ -1225,6 +1260,7 @@ impl Inner {
                     turn_client: None,
                     keyed_eidola: None,
                     cache: None,
+                    engine: engine_route,
                 })
             }
         }
@@ -1269,10 +1305,29 @@ impl Inner {
             Some(client) => client,
             None => self.fresh_turn_client(&eidola).await?,
         };
-        // **The same deadline every other catalog read takes.**
-        let (models, carried_by) = match tokio::time::timeout(
+        // **The same deadline every other catalog read takes.** A direct
+        // engine says which weights it serves instead, over the same client.
+        let listed = async {
+            match eidola.role {
+                crate::backends::EidolaRole::Gateway => {
+                    let (models, carried_by) =
+                        fetch_models_on(client.client(), &eidola.base_url).await?;
+                    Ok::<_, AppError>((models, carried_by, None))
+                }
+                crate::backends::EidolaRole::Engine => {
+                    let (route, carried_by) =
+                        self.open_engine_route(&eidola, client.client()).await?;
+                    Ok((
+                        self.engine_listing(&route),
+                        carried_by,
+                        Some(Arc::new(route)),
+                    ))
+                }
+            }
+        };
+        let (models, carried_by, engine_route) = match tokio::time::timeout(
             model_list_timeout() + eidola.connection_allowance(),
-            fetch_models_on(client.client(), &eidola.base_url),
+            listed,
         )
         .await
         {
@@ -1336,10 +1391,13 @@ impl Inner {
         // bound to these weights, and a declaration of what they cached, to
         // others.
         let wire_model = match (
+            &engine_route,
             weights,
             eidola_common::model_reference::ModelReference::parse(&target.model),
         ) {
-            (Some(sha256), Ok(reference)) => {
+            // A node is named by its weights, bare.
+            (Some(route), _, _) => route.sha256.clone(),
+            (None, Some(sha256), Ok(reference)) => {
                 eidola_common::model_reference::pinned(reference.tag(), sha256)
             }
             _ => target.model.clone(),
@@ -1374,9 +1432,12 @@ impl Inner {
             wire_model,
             canonical: target.canonical.clone(),
             backend_id: backend.id.clone(),
-            to_gateway: true,
-            pricing: Some(ChargePricing::from_catalog(&entry.pricing)),
-            external_auth: None,
+            padding: crate::Padding::of_route(true, engine_route.is_some()),
+            // A direct engine bills nothing; its token is its authorization.
+            pricing: engine_route
+                .is_none()
+                .then(|| ChargePricing::from_catalog(&entry.pricing)),
+            external_auth: engine_route.as_ref().map(|route| route.bearer()),
             transport: eidola.transport.clone(),
             connection_id,
             attestations: None,
@@ -1388,6 +1449,7 @@ impl Inner {
                 provider_id,
             }),
             cache,
+            engine: engine_route,
         })
     }
 
@@ -1665,13 +1727,23 @@ impl Inner {
         // A non-streamed completion from a backend that answers chat only as
         // a stream asks it for one, assembled into the answer
         // (`whole_answer`).
-        let whole = WholeAnswer::for_backend(target.kind);
+        let whole = WholeAnswer::for_route(target.kind, route.engine.is_some());
         let mut body = Self::proxy_request_body(
             request,
             &route.wire_model,
             max_completion_tokens,
             stream || whole.streams(),
         );
+        // A node answers only a stream carrying its usage; a caller that did
+        // not ask for usage is not sent it ([`engine_chunk`]).
+        if route.engine.is_some()
+            && let Some(object) = body.as_object_mut()
+        {
+            object.insert(
+                "stream_options".to_string(),
+                serde_json::json!({ "include_usage": true }),
+            );
+        }
         // A keyed request carries the placeholder until its key is claimed
         // as the body is written ([`proxy_keyed_body`]); the body the Record
         // keeps never holds a key.
@@ -1899,6 +1971,7 @@ impl Inner {
             // set being a value rather than a recipe.
             let headers = UpstreamHeaders {
                 authorization: auth_value.clone(),
+                weights: route.engine.as_ref().map(|e| e.sha256.clone()),
                 streaming: whole.streams(),
                 trace: self.upstream_tracing(),
             }
@@ -1942,14 +2015,13 @@ impl Inner {
                 cache.clock.at_send();
             }
 
-            let response = match route.client.execute(outbound).await {
+            let response = match proxy_send(&route, outbound).await {
                 Ok(response) => response,
-                Err(e) => {
+                Err((never_left, error)) => {
                     // A request that never left releases its hold at no cost.
-                    if e.never_left() {
+                    if never_left {
                         spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     }
-                    let error = AppError::from_request(e);
                     // **A send that failed may still have opened a connection.** The
                     // handshake completes before a byte of the request is written,
                     // so an attempt that dies before the response head can have
@@ -2129,10 +2201,7 @@ impl Inner {
                 return Err(refusal);
             }
             if !status.is_success() {
-                return Err(AppError::Server {
-                    status: status.as_u16(),
-                    message: parse_server_error_message(&text),
-                });
+                return Err(upstream_failure(&route, status.as_u16(), &text));
             }
 
             // This is the arm `refusal` was built for — the status is a success and
@@ -2204,6 +2273,7 @@ impl Inner {
             // set being a value rather than a recipe.
             let headers = UpstreamHeaders {
                 authorization: auth_value.clone(),
+                weights: route.engine.as_ref().map(|e| e.sha256.clone()),
                 streaming: true,
                 trace: self.upstream_tracing(),
             }
@@ -2243,14 +2313,13 @@ impl Inner {
                 cache.clock.at_send();
             }
 
-            let response = match route.client.execute(outbound).await {
+            let response = match proxy_send(&route, outbound).await {
                 Ok(response) => response,
-                Err(e) => {
+                Err((never_left, error)) => {
                     // A request that never left releases its hold at no cost.
-                    if e.never_left() {
+                    if never_left {
                         spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     }
-                    let error = AppError::from_request(e);
                     // **A send that failed may still have opened a connection.** The
                     // handshake completes before a byte of the request is written,
                     // so an attempt that dies before the response head can have
@@ -2384,10 +2453,9 @@ impl Inner {
                     now_ms(),
                 )
                 .await;
-                return Err(refusal.unwrap_or_else(|| AppError::Server {
-                    status: status.as_u16(),
-                    message: parse_server_error_message(&text),
-                }));
+                return Err(
+                    refusal.unwrap_or_else(|| upstream_failure(&route, status.as_u16(), &text))
+                );
             }
 
             // **A `200` is not an answer until it is the *shape* that was asked
@@ -2498,12 +2566,37 @@ impl Inner {
             // than because the upstream had. The Record says which.
             let mut read_ended_early = false;
             let settling = spend.is_some();
+            // A direct engine's stream is read strictly, as the gateway reads
+            // a node's (`whole_answer::node_event`): whole only once it says
+            // `[DONE]`.
+            let mut engine_done = false;
+            let mut engine_failed = false;
             loop {
                 // **The caller is watched while nothing arrives**, or a silent
                 // upstream would hold this read — and the connection and engine
                 // lease behind it — long after there was anyone to deliver to.
-                // See [`next_chunk`] for why a spending route waits anyway.
-                let chunk = match next_chunk(&mut byte_stream, &sender, settling).await {
+                // See [`next_chunk`] for why a spending route waits anyway. A
+                // node writes a frame on every tick, so one silent past its idle
+                // bound has stopped.
+                let next = next_chunk(&mut byte_stream, &sender, settling);
+                let next = match &route.engine {
+                    Some(_) => {
+                        match crate::rt::timeout(crate::direct_engine::STREAM_IDLE_LIMIT, next)
+                            .await
+                        {
+                            Ok(next) => next,
+                            Err(_) => {
+                                read_error = Some(crate::direct_engine::refused(
+                                    &route.backend_id,
+                                    crate::direct_engine::EngineRefusal::Unresponsive,
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    None => next.await,
+                };
+                let chunk = match next {
                     NextChunk::Chunk(chunk) => chunk,
                     NextChunk::UpstreamEnded => break,
                     NextChunk::CallerGone => {
@@ -2530,7 +2623,7 @@ impl Inner {
                         oversized = true;
                         break;
                     }
-                    let event: Vec<u8> = buf.drain(..pos).collect();
+                    let mut event: Vec<u8> = buf.drain(..pos).collect();
                     let terminator: Vec<u8> = buf.drain(..boundary_len).collect();
                     // Recorded event by event, so the server's stream padding is
                     // counted rather than kept (`RecordedBody::push_event`). It is
@@ -2538,6 +2631,28 @@ impl Inner {
                     // is no network observer for it to hide anything from, and
                     // every server-sent-events reader already ignores it.
                     raw.push_event(&event, &terminator);
+                    if route.engine.is_some() {
+                        use crate::whole_answer::NodeEvent;
+                        match crate::whole_answer::node_event(
+                            &event,
+                            &terminator,
+                            &route.backend_id,
+                        ) {
+                            Ok(None) => {}
+                            Ok(Some(NodeEvent::Done)) => engine_done = true,
+                            Ok(Some(NodeEvent::Json(chunk))) => {
+                                match engine_chunk(chunk, request.include_usage) {
+                                    Some(chunk) => event = format!("data: {chunk}").into_bytes(),
+                                    None => continue,
+                                }
+                            }
+                            Err(e) => {
+                                read_error = Some(e);
+                                engine_failed = true;
+                                break;
+                            }
+                        }
+                    }
                     if route.cache.is_some()
                         && let Some(tokens) = usage_prompt_tokens(&event)
                     {
@@ -2582,6 +2697,9 @@ impl Inner {
                 // the same read, which the drain would otherwise have taken whole —
                 // is refused before it (`oversized`). The residual overshoot is a
                 // single transport chunk, the transport's own bound rather than ours.
+                if engine_failed {
+                    break;
+                }
                 if oversized || crate::peer_read::event_past_ceiling(None, buf.len()) {
                     read_error = Some(crate::peer_read::oversized_event(&route.backend_id));
                     // Refused, so not forwarded: the tail below exists to hand a
@@ -2597,12 +2715,16 @@ impl Inner {
                     break;
                 }
             }
+            // A node's stream that ended before `[DONE]` is a failed one.
+            if route.engine.is_some() && read_error.is_none() && !read_ended_early && !engine_done {
+                read_error = Some(crate::whole_answer::stream_ended_unfinished());
+            }
             // Whatever is left is a partial event; forward it so a downstream
             // parser sees exactly the bytes the upstream sent — through the same
             // door, because this send can fail for the same reason and its failure
             // is the same fact: an unterminated tail nobody received is not a
             // complete delivery, and discarding the result sealed the row as one.
-            if !buf.is_empty() {
+            if !buf.is_empty() && !engine_failed {
                 raw.push_event(&buf, &[]);
                 let (out, refund) = forward_sse_event(&buf, &route.canonical);
                 if refund.is_some() {
@@ -2812,6 +2934,78 @@ fn prompt_of(body: &Value) -> (&[Value], &[Value], u32) {
 /// body claims its key as the transport writes it ([`proxy_keyed_body`]),
 /// and so is sent with the `Content-Length` it was sized for: framing, as
 /// hyper's own is, and not part of the set the Record shows.
+/// Send `outbound` on `route`'s client. A direct engine's request is bounded
+/// by this client while it waits for the head, and its answer is not read
+/// unless the connection that carried it attested a pin bound to the weights
+/// the engine serves ([`crate::direct_engine::EngineRoute::check_response`]).
+/// A failure says whether the request certainly never left.
+async fn proxy_send(
+    route: &ProxyRoute,
+    outbound: crate::transport::Request,
+) -> Result<crate::transport::Response, (bool, AppError)> {
+    let sent = route.client.execute(outbound);
+    let Some(engine) = &route.engine else {
+        return sent
+            .await
+            .map_err(|e| (e.never_left(), AppError::from_request(e)));
+    };
+    let refused = |r| crate::direct_engine::refused(&route.backend_id, r);
+    let response = crate::rt::timeout(crate::direct_engine::HEADERS_LIMIT, sent)
+        .await
+        .map_err(|_| {
+            (
+                false,
+                refused(crate::direct_engine::EngineRefusal::Unresponsive),
+            )
+        })?
+        .map_err(|e| (e.never_left(), AppError::from_request(e)))?;
+    engine
+        .check_response(&response)
+        .map_err(|r| (false, refused(r)))?;
+    Ok(response)
+}
+
+/// One chunk of a direct engine's stream as the proxy forwards it: the
+/// gateway's reading of a node's chunks. Running `usage` on a delta chunk is
+/// taken off, a chunk that only counts tokens (`"delta":{}` and nothing
+/// else) is not forwarded, and the usage chunk (no `choices`) is forwarded
+/// only to a caller that asked for usage. `None` for a chunk not forwarded.
+fn engine_chunk(mut chunk: Value, caller_wants_usage: bool) -> Option<Value> {
+    let choices = chunk.get("choices").and_then(Value::as_array)?;
+    if choices.is_empty() {
+        return caller_wants_usage.then_some(chunk);
+    }
+    let counts_only = choices.iter().all(|choice| {
+        choice
+            .get("delta")
+            .and_then(Value::as_object)
+            .is_some_and(|d| d.is_empty())
+            && choice.get("finish_reason").is_none_or(Value::is_null)
+    });
+    if counts_only {
+        return None;
+    }
+    if let Some(object) = chunk.as_object_mut() {
+        object.remove("usage");
+    }
+    Some(chunk)
+}
+
+/// The failure a non-2xx answer on `route` is: a direct engine's refusal
+/// before admission by its exact pair ([`crate::direct_engine::refusal_of`]),
+/// and the server's status and message otherwise.
+fn upstream_failure(route: &ProxyRoute, status: u16, text: &str) -> AppError {
+    if route.engine.is_some()
+        && let Some(refusal) = crate::direct_engine::refusal_of(status, text)
+    {
+        return crate::direct_engine::refused(&route.backend_id, refusal);
+    }
+    AppError::Server {
+        status,
+        message: parse_server_error_message(text),
+    }
+}
+
 fn build_upstream_request(
     route: &ProxyRoute,
     body: &Value,
@@ -2824,13 +3018,10 @@ fn build_upstream_request(
         .post(format!("{}/v1/chat/completions", route.base_url));
     let (builder, keyed_length) = match (&route.cache, &route.turn_client) {
         (Some(cache), Some(client)) => {
-            let (body, len) = proxy_keyed_body(cache, client, &sent, route.to_gateway);
+            let (body, len) = proxy_keyed_body(cache, client, &sent, route.padding);
             (builder.body(body), Some(len))
         }
-        _ => (
-            builder.body(crate::wire_body(&sent, route.to_gateway)),
-            None,
-        ),
+        _ => (builder.body(crate::wire_body(&sent, route.padding)), None),
     };
     let mut request = builder.build().map_err(|e| AppError::Network {
         message: format!(
@@ -2878,9 +3069,9 @@ fn proxy_keyed_body(
     cache: &RouteCache,
     client: &Arc<client_pool::TurnClient>,
     sent: &Value,
-    to_gateway: bool,
+    padding: crate::Padding,
 ) -> (crate::transport::Body, usize) {
-    let mut bytes = crate::wire_body(sent, to_gateway);
+    let mut bytes = crate::wire_body(sent, padding);
     // Members serialize sorted, and `cache_key` sorts first among a request
     // body's, so the first occurrence is the member itself (a message's text
     // holding the same characters is escaped).
@@ -3178,6 +3369,7 @@ mod tests {
     fn headers(auth: Option<&str>, streaming: bool, trace: TraceUpstream) -> UpstreamHeaders {
         UpstreamHeaders {
             authorization: auth.map(str::to_string),
+            weights: None,
             streaming,
             trace,
         }
@@ -3959,7 +4151,7 @@ mod tests {
             wire_model: "m".into(),
             canonical: "m".into(),
             backend_id: "eidola".into(),
-            to_gateway: true,
+            padding: crate::Padding::Gateway,
             pricing: None,
             external_auth: None,
             transport: crate::BackendTransport::Direct,
@@ -3976,6 +4168,7 @@ mod tests {
             turn_client: None,
             keyed_eidola: None,
             cache: None,
+            engine: None,
         }
     }
 

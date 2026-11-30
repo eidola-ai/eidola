@@ -87,6 +87,8 @@ pub(crate) struct RefreshPause {
 pub(crate) struct RegistryMirror {
     accounts: BTreeMap<String, db::AccountRow>,
     catalog_backends: BTreeSet<String>,
+    /// The live direct engines.
+    engines: BTreeSet<String>,
 }
 
 /// Whether the model catalog compiled into this build describes what
@@ -110,6 +112,19 @@ pub(crate) async fn eidola_backends(
         .await?
         .into_iter()
         .filter(|r| r.kind == BackendKind::Eidola.as_str() && r.removed_at.is_none())
+        .collect())
+}
+
+/// The Eidola **gateways** not removed, in id order: what holds an account
+/// and a wallet, and what a provisioner loop looks after. A direct engine is
+/// none of them.
+pub(crate) async fn gateway_backends(
+    conn: &turso::Connection,
+) -> Result<Vec<db::BackendRow>, AppError> {
+    Ok(eidola_backends(conn)
+        .await?
+        .into_iter()
+        .filter(|r| r.role.as_deref() != Some(backends::EidolaRole::Engine.as_str()))
         .collect())
 }
 
@@ -138,6 +153,7 @@ impl Inner {
     /// roster's surfaces refresh on that variant alone. A write that leaves
     /// the set as it was announces only `Backends`.
     pub(crate) async fn announce_backend_write(&self, conn: &turso::Connection) {
+        self.forget_engines_served();
         let catalog_moved = self.refresh_registry(conn).await;
         self.bus.emit(Change::Backends);
         if catalog_moved {
@@ -176,6 +192,14 @@ impl Inner {
                     .filter(|r| r.removed_at.is_none() && catalog_describes(r))
                     .map(|r| r.id.clone())
                     .collect();
+                mirror.engines = backends
+                    .iter()
+                    .filter(|r| {
+                        r.removed_at.is_none()
+                            && r.role.as_deref() == Some(backends::EidolaRole::Engine.as_str())
+                    })
+                    .map(|r| r.id.clone())
+                    .collect();
                 let moved = catalog_backends != mirror.catalog_backends;
                 mirror.catalog_backends = catalog_backends;
                 moved
@@ -211,6 +235,12 @@ impl Inner {
     /// ([`catalog_describes`]), as this process last committed the registry.
     pub(crate) fn catalog_describes_backend(&self, backend: &str) -> bool {
         self.registry().catalog_backends.contains(backend)
+    }
+
+    /// Whether `backend` is a live direct engine, as this process last
+    /// committed the registry.
+    pub(crate) fn registry_engine(&self, backend: &str) -> bool {
+        self.registry().engines.contains(backend)
     }
 
     /// `backend`'s account, read from the database.
@@ -382,13 +412,26 @@ impl Inner {
         Ok(())
     }
 
-    /// Refuse `backend` unless it is a configured Eidola backend.
+    /// Refuse `backend` unless it is a configured Eidola gateway: a direct
+    /// engine bills nothing and holds no account (the schema refuses one
+    /// too).
     async fn require_eidola_backend(
         &self,
         conn: &turso::Connection,
         backend: &str,
     ) -> Result<(), AppError> {
         match db::get_backend(conn, backend).await? {
+            Some(row)
+                if row.kind == BackendKind::Eidola.as_str()
+                    && row.removed_at.is_none()
+                    && row.role.as_deref() == Some(backends::EidolaRole::Engine.as_str()) =>
+            {
+                Err(AppError::Config {
+                    message: format!(
+                        "backend `{backend}` is a direct engine: it has no account or wallet"
+                    ),
+                })
+            }
             Some(row) if row.kind == BackendKind::Eidola.as_str() && row.removed_at.is_none() => {
                 Ok(())
             }

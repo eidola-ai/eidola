@@ -155,6 +155,12 @@ enum Command {
         /// digest, the config hash it is launched with, the guest policy)
         #[arg(long)]
         trust_measurement: Option<String>,
+        /// Trust a whole pin, for a direct engine: a JSON
+        /// `AllowedMeasurement` (an SEV-SNP or TDX launch identity, its
+        /// machine policy, the GPUs it attests), or `@<path>` of a file
+        /// holding one. It replaces the compiled engine pins
+        #[arg(long)]
+        trust_pin: Option<String>,
         /// Remove a trusted server launch identity: `<measurement>:<host_data>`
         #[arg(long)]
         untrust_measurement: Option<String>,
@@ -533,6 +539,15 @@ enum BackendCommand {
         /// Backend id
         id: String,
     },
+    /// Set a direct engine's token, read from standard input (never from the
+    /// command line, never echoed), or clear it with `--clear`
+    Token {
+        /// Backend id of a direct engine
+        id: String,
+        /// Clear the token instead of setting one
+        #[arg(long)]
+        clear: bool,
+    },
     /// List the models a backend offers (`model list` covers `local`)
     Models {
         /// Backend id
@@ -564,6 +579,23 @@ enum BackendAddCommand {
         /// Base URL, in place of the built-in pin's
         #[arg(long)]
         base_url: Option<String>,
+        /// Display name (defaults to the id)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// An Eidola inference node of your own, reached directly: its bearer
+    /// token authenticates (`eidola backend token <id>`), nothing is billed,
+    /// its enclave is verified on every connection against this build's
+    /// engine pins (or pins of your own: `eidola configure --backend <id>
+    /// --trust-pin <json>`), and the one model it serves must be weights this
+    /// build's catalog serves
+    EidolaEngine {
+        /// Backend id (lowercase letters, digits, hyphens) — its model is
+        /// then addressed as `<tag>@<id>`
+        id: String,
+        /// The node's base URL (its attestation shim's, https)
+        #[arg(long)]
+        base_url: String,
         /// Display name (defaults to the id)
         #[arg(long)]
         name: Option<String>,
@@ -650,6 +682,87 @@ fn read_ca_pem(path: Option<&str>, field_name: &str) -> Result<Option<String>, A
     }
     config::validate_cert_pem(&pem, field_name)?;
     Ok(Some(pem))
+}
+
+/// One secret line from standard input, its line ending taken off. Refused
+/// while standard input is a terminal, which would echo what is typed: the
+/// secret comes from a pipe or a file (`eidola backend token <id> < file`).
+fn read_secret_line(what: &str) -> Result<String, AppError> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(AppError::Config {
+            message: format!(
+                "the {what} is read from standard input, which here is a terminal that would \
+                 echo it: pipe it in, or redirect a file (`< token-file`)"
+            ),
+        });
+    }
+    let mut line = String::new();
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| AppError::Config {
+            message: format!("failed to read the {what}: {e}"),
+        })?;
+    let line = line.trim_end_matches(['\r', '\n']).to_string();
+    if line.is_empty() {
+        return Err(AppError::Config {
+            message: format!("no {what} on standard input"),
+        });
+    }
+    Ok(line)
+}
+
+/// What the status output says of a direct engine: a `backend <id>:`
+/// heading, then its URL, whether its token is set (never the token), and the
+/// pins its handshakes are verified against.
+fn engine_status_lines(
+    backend: &eidola_app_core::BackendInfo,
+    trust: &eidola_app_core::EngineTrust,
+) -> Vec<String> {
+    let set = |b: bool| if b { "<set>" } else { "<not set>" };
+    let mut out = vec![
+        format!(
+            "backend {} (direct engine):{}",
+            backend.id,
+            if backend.enabled { "" } else { " (disabled)" }
+        ),
+        format!("  base_url: {}", trust.base_url),
+        format!("  token: {}", set(trust.has_token)),
+        format!(
+            "  trusted_pins:{}",
+            if trust.pins_are_override {
+                " (override)"
+            } else {
+                " (this build's engine pins)"
+            }
+        ),
+    ];
+    for pin in &trust.trusted_pins {
+        let m = &pin.measurement;
+        let platform = match m.platform {
+            eidola_app_core::MeasurementPlatform::SevSnp => "sev_snp",
+            eidola_app_core::MeasurementPlatform::Tdx => "tdx",
+        };
+        out.push(format!("    - {platform}.measurement = {}", m.measurement));
+        out.push(format!("      {platform}.config_sha256 = {}", m.host_data));
+        if let Some(gpus) = pin.expected_gpus {
+            out.push(format!("      expected_gpus = {gpus}"));
+        }
+        if let Some(weights) = &pin.weights_sha256 {
+            out.push(format!("      weights = sha256:{weights}"));
+        }
+    }
+    out.push(format!(
+        "  hardware_root_ca: {}",
+        set(trust.has_hardware_root_ca)
+    ));
+    out.push(format!(
+        "  hardware_intermediate_ca: {}",
+        set(trust.has_hardware_intermediate_ca)
+    ));
+    out
 }
 
 /// What the status output says of an Eidola gateway beside the default one:
@@ -1141,6 +1254,13 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 {
                     continue;
                 }
+                if backend.role == Some(eidola_app_core::EidolaRole::Engine) {
+                    let trust = core.engine_trust(&backend.id).await?;
+                    for line in engine_status_lines(&backend, &trust) {
+                        println!("{line}");
+                    }
+                    continue;
+                }
                 let trust = core.eidola_trust(&backend.id).await?;
                 let account = core.account_state(&backend.id).await?;
                 for line in gateway_status_lines(&backend, &trust, &account) {
@@ -1155,6 +1275,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             hardware_root_ca,
             hardware_intermediate_ca,
             trust_measurement,
+            trust_pin,
             untrust_measurement,
             clear_trusted_measurements,
             clear_base_url,
@@ -1169,6 +1290,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 || hardware_root_ca.is_some()
                 || hardware_intermediate_ca.is_some()
                 || trust_measurement.is_some()
+                || trust_pin.is_some()
                 || untrust_measurement.is_some()
                 || clear_trusted_measurements
                 || clear_base_url
@@ -1196,6 +1318,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         hardware_root_ca,
                         hardware_intermediate_ca,
                         trust_measurement,
+                        trust_pin,
                         untrust_measurement,
                         clear_trusted_measurements,
                         clear_base_url,
@@ -1860,13 +1983,11 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 let backends = session.list_backends().await?;
                 for b in &backends {
                     let state = if b.enabled { "enabled" } else { "disabled" };
-                    println!(
-                        "{:<16} {:<9} {:<9} {}",
-                        b.id,
-                        b.kind.as_str(),
-                        state,
-                        b.display_name
-                    );
+                    let kind = match b.role {
+                        Some(eidola_app_core::EidolaRole::Engine) => "engine",
+                        _ => b.kind.as_str(),
+                    };
+                    println!("{:<16} {:<9} {:<9} {}", b.id, kind, state, b.display_name);
                     if let Some(url) = &b.base_url {
                         println!(
                             "    url: {url}{}",
@@ -1912,7 +2033,27 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 // decision the trust bundle is — off the socket until there is
                 // a consent layer to gate it.
                 let core = session.local("`eidola backend add`")?;
+                if let BackendAddCommand::EidolaEngine { id, base_url, name } = kind {
+                    let added = core
+                        .add_engine_backend(eidola_app_core::NewEngineBackend {
+                            id,
+                            display_name: name.unwrap_or_default(),
+                            base_url,
+                        })
+                        .await?;
+                    println!("added direct engine `{}`", added.id);
+                    println!(
+                        "set its token: `eidola backend token {}` (read from standard input)",
+                        added.id
+                    );
+                    println!(
+                        "then its model is `<tag>@{}` (see `eidola backend models {}`)",
+                        added.id, added.id
+                    );
+                    return Ok(());
+                }
                 let new = match kind {
+                    BackendAddCommand::EidolaEngine { .. } => unreachable!("handled above"),
                     BackendAddCommand::Eidola { id, base_url, name } => {
                         eidola_app_core::NewBackend {
                             id,
@@ -2015,6 +2156,21 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     restored.id,
                     restored.kind.as_str()
                 );
+                Ok(())
+            }
+            BackendCommand::Token { id, clear } => {
+                // A credential for a destination, like `backend add`'s key:
+                // set in the process holding the profile, never over the
+                // socket.
+                let core = session.local("`eidola backend token`")?;
+                if clear {
+                    core.clear_engine_token(&id).await?;
+                    println!("token of `{id}` cleared");
+                    return Ok(());
+                }
+                let token = read_secret_line("engine token")?;
+                core.set_engine_token(&id, token).await?;
+                println!("token of `{id}` set");
                 Ok(())
             }
             BackendCommand::Models { id } => {
@@ -3126,6 +3282,7 @@ struct ConfigureTrust {
     hardware_root_ca: Option<String>,
     hardware_intermediate_ca: Option<String>,
     trust_measurement: Option<String>,
+    trust_pin: Option<String>,
     untrust_measurement: Option<String>,
     clear_trusted_measurements: bool,
     clear_base_url: bool,
@@ -3147,6 +3304,7 @@ async fn configure_trust(
         hardware_root_ca,
         hardware_intermediate_ca,
         trust_measurement,
+        trust_pin,
         untrust_measurement,
         clear_trusted_measurements,
         clear_base_url,
@@ -3181,10 +3339,51 @@ async fn configure_trust(
         .as_deref()
         .map(config::parse_domain_separator)
         .transpose()?;
+    let trust_pin_json = match trust_pin.as_deref() {
+        Some(arg) => Some(match arg.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path).map_err(|e| AppError::Config {
+                message: format!("failed to read {path}: {e}"),
+            })?,
+            None => arg.to_string(),
+        }),
+        None => None,
+    };
+    if let Some(json) = trust_pin_json.as_deref() {
+        config::parse_engine_pin(json)?;
+    }
     // The backend named must be an Eidola one, live: another kind would take
     // some of these writes (an OpenAI-compatible backend's base URL) and
-    // refuse the rest, after the first had committed.
-    core.eidola_trust(backend).await?;
+    // refuse the rest, after the first had committed. A direct engine takes
+    // the trust bundle and whole pins; a gateway takes trust specs and a
+    // domain separator. Whatever the role refuses is refused here, first.
+    let engine = match core.eidola_trust(backend).await {
+        Ok(_) => false,
+        Err(gateway_refusal) => match core.engine_trust(backend).await {
+            Ok(_) => true,
+            Err(_) => return Err(gateway_refusal.into()),
+        },
+    };
+    let refused = |what: &str| -> Failure {
+        AppError::Config {
+            message: format!("{what} (backend `{backend}`)"),
+        }
+        .into()
+    };
+    if engine && (separator.is_some() || clear_domain_separator) {
+        return Err(refused(
+            "a direct engine has no account, so no domain separator",
+        ));
+    }
+    if engine && clear_base_url {
+        return Err(refused(
+            "a direct engine's base URL is its own; there is no pin to clear it to",
+        ));
+    }
+    if !engine && trust_pin_json.is_some() {
+        return Err(refused(
+            "--trust-pin is for a direct engine; a gateway trusts trust specs",
+        ));
+    }
 
     if let Some(url) = base_url {
         core.set_base_url(backend, url.clone()).await?;
@@ -3236,6 +3435,13 @@ async fn configure_trust(
     if clear_trusted_measurements {
         core.clear_trusted_measurements(backend).await?;
         println!("trusted_measurements override removed (using the trust-root pin)");
+    }
+    if let Some(json) = trust_pin_json {
+        if core.trust_engine_pin(backend, json).await? {
+            println!("added a trusted pin to `{backend}` (it replaces the compiled engine pins)");
+        } else {
+            println!("pin already trusted by `{backend}`");
+        }
     }
     if let Some(key) = untrust_key {
         let removed = core.untrust_measurement(backend, key.clone()).await?;
@@ -4449,6 +4655,7 @@ mod tests {
             let row = eidola_app_core::BackendInfo {
                 id: "eidola".into(),
                 kind: eidola_app_core::BackendKind::Eidola,
+                role: Some(eidola_app_core::EidolaRole::Gateway),
                 display_name: "Eidola".into(),
                 enabled: true,
                 base_url: None,
@@ -4497,6 +4704,7 @@ mod tests {
         let mut row = eidola_app_core::BackendInfo {
             id: "ext".into(),
             kind: eidola_app_core::BackendKind::OpenAi,
+            role: None,
             display_name: "ext".into(),
             enabled: true,
             base_url: Some("https://api.example".into()),
@@ -4945,6 +5153,63 @@ mod tests {
         }
     }
 
+    /// A direct engine's status: its URL, whether a token is set, and the
+    /// pins it is verified against, with the weights each compiled one is
+    /// bound to.
+    #[test]
+    fn a_direct_engines_status_names_its_pins_and_never_its_token() {
+        let backend = eidola_app_core::BackendInfo {
+            id: "node".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Engine),
+            display_name: "node".into(),
+            enabled: true,
+            base_url: Some("https://node.example".into()),
+            has_api_key: false,
+            model_overrides: None,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
+            created_at: 0,
+        };
+        let pin = eidola_app_core::EnginePinInfo {
+            measurement: eidola_app_core::MeasurementInfo {
+                platform: eidola_app_core::MeasurementPlatform::Tdx,
+                measurement: "m".into(),
+                host_data: "h".into(),
+                guest_policy: String::new(),
+            },
+            expected_gpus: Some(1),
+            pin_json: "{}".into(),
+            weights_sha256: Some("w".into()),
+        };
+        let trust = eidola_app_core::EngineTrust {
+            base_url: "https://node.example".into(),
+            has_token: true,
+            trusted_pins: vec![pin.clone()],
+            pins_are_override: false,
+            compiled_pins: vec![pin],
+            has_hardware_root_ca: false,
+            hardware_root_ca_pem: None,
+            has_hardware_intermediate_ca: false,
+            hardware_intermediate_ca_pem: None,
+        };
+        assert_eq!(
+            engine_status_lines(&backend, &trust),
+            vec![
+                "backend node (direct engine):",
+                "  base_url: https://node.example",
+                "  token: <set>",
+                "  trusted_pins: (this build's engine pins)",
+                "    - tdx.measurement = m",
+                "      tdx.config_sha256 = h",
+                "      expected_gpus = 1",
+                "      weights = sha256:w",
+                "  hardware_root_ca: <not set>",
+                "  hardware_intermediate_ca: <not set>",
+            ]
+        );
+    }
+
     /// The status lines for a gateway beside the default one: a heading, then
     /// the default one's keys, indented.
     #[test]
@@ -4952,6 +5217,7 @@ mod tests {
         let backend = eidola_app_core::BackendInfo {
             id: "gw-2".into(),
             kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "gw-2".into(),
             enabled: false,
             base_url: Some("https://gw.example".into()),

@@ -4862,3 +4862,229 @@ fn a_second_gateway_is_exposed_routed_and_paid_as_its_own() {
         assert_eq!((mock_a.chat_hits(), mock_a.issuance_debits()), (0, 0));
     });
 }
+
+// ---------------------------------------------------------------------------
+// A direct engine through the proxy
+// ---------------------------------------------------------------------------
+
+/// **A tool reaches a direct engine through the proxy as the app's turns do**:
+/// the node is sent its token and weights header and a body its own parser
+/// accepts, nothing is billed, and the tool is answered in the OpenAI shape —
+/// a streamed answer without the node's running usage or count-only chunks,
+/// and with no usage chunk for a caller that asked for none.
+#[test]
+fn a_tool_reaches_a_direct_engine_through_the_proxy() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig, NodeReply};
+    run(|| {
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig {
+                script: vec![NodeReply::text("hello from the node")],
+                ..NodeConfig::default()
+            },
+            fake_engine::engine_catalog(None, None),
+        );
+        let key = core.runtime().block_on(async {
+            core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                .await
+                .expect("expose");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let model = fake_engine::engine_model();
+        let ask = |stream: bool| {
+            core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{model}","stream":{stream},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                    ),
+                ),
+            ))
+        };
+        let (status, body) = ask(false);
+        assert_eq!(status, 200, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            answer["choices"][0]["message"]["content"],
+            "hello from the node"
+        );
+        let (status, body) = ask(true);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("hello"), "{body}");
+        assert!(
+            !body.contains("\"usage\""),
+            "no usage asked, none forwarded: {body}"
+        );
+        let chunks: Vec<serde_json::Value> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str(d.trim()).ok())
+            .collect();
+        assert!(
+            chunks.iter().all(|c| {
+                let choice = &c["choices"][0];
+                !(choice["delta"] == serde_json::json!({}) && choice["finish_reason"].is_null())
+            }),
+            "no count-only chunk: {body}"
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c["choices"][0]["finish_reason"] == "stop"),
+            "the finish is forwarded: {body}"
+        );
+        assert!(body.contains("[DONE]"), "{body}");
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+        for chat in node.chats() {
+            assert_eq!(
+                chat.authorization.as_deref(),
+                Some(format!("Bearer {}", fake_engine::FAKE_TOKEN).as_str())
+            );
+            assert_eq!(chat.weights.as_deref(), Some(fake_engine::FAKE_WEIGHTS));
+            assert_eq!(chat.json()["model"], fake_engine::FAKE_WEIGHTS);
+        }
+        assert_eq!(node.chats().len(), 2);
+        // The Record never shows the token.
+        for row in completion_rows(&core) {
+            let detail = core
+                .runtime()
+                .block_on(core.request_detail(row.id.clone()))
+                .unwrap()
+                .unwrap();
+            assert!(
+                !format!("{detail:?}").contains(fake_engine::FAKE_TOKEN),
+                "the token is never recorded"
+            );
+        }
+    });
+}
+
+/// **A tool reaches no disabled direct engine**: through the proxy's plain
+/// route and its keyed one alike, the request is refused before a connection
+/// to the node is opened.
+#[test]
+fn a_tool_reaches_no_disabled_direct_engine() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig};
+    run(|| {
+        for (cache, ask_key) in [
+            (None, ""),
+            (
+                Some(eidola_app_core::direct_engine::EnginePromptCache {
+                    idle_ttl_secs: 900,
+                    max_age_secs: 7_200,
+                }),
+                r#","prompt_cache_key":"session-1""#,
+            ),
+        ] {
+            let (node, core, _dir) = fake_engine::core_with_engine(
+                NodeConfig::default(),
+                fake_engine::engine_catalog(cache, None),
+            );
+            let key = core.runtime().block_on(async {
+                core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                    .await
+                    .expect("expose");
+                core.set_backend_enabled(fake_engine::ENGINE_ID.to_string(), false)
+                    .await
+                    .expect("disable");
+                core.create_proxy_key("a tool".to_string())
+                    .await
+                    .expect("mint")
+                    .key
+            });
+            let core = Arc::new(core);
+            let model = fake_engine::engine_model();
+            for stream in [false, true] {
+                let (status, body) = core.runtime().block_on(exchange(
+                    &core,
+                    &post(
+                        "/v1/chat/completions",
+                        &key,
+                        &format!(
+                            r#"{{"model":"{model}","stream":{stream}{ask_key},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                        ),
+                    ),
+                ));
+                assert_ne!(status, 200, "{body}");
+            }
+            assert_eq!(node.connections(), 0, "nothing reached the node");
+        }
+    });
+}
+
+/// **A tool's request to a direct engine whose pin declares a prefix cache is
+/// keyed as a gateway request is**: by the proxy's own lineage, under a key of
+/// Eidola's own (the caller's `prompt_cache_key` never travels), one key for
+/// one lineage's requests, and nothing declared.
+#[test]
+fn a_tool_naming_a_cache_key_is_keyed_at_a_direct_engine() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig};
+    run(|| {
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig::default(),
+            fake_engine::engine_catalog(
+                Some(eidola_app_core::direct_engine::EnginePromptCache {
+                    idle_ttl_secs: 900,
+                    max_age_secs: 7_200,
+                }),
+                None,
+            ),
+        );
+        let key = core.runtime().block_on(async {
+            core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                .await
+                .expect("expose");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let model = fake_engine::engine_model();
+        for _ in 0..2 {
+            let (status, body) = core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{model}","prompt_cache_key":"session-1","messages":[{{"role":"user","content":"hello"}}]}}"#
+                    ),
+                ),
+            ));
+            assert_eq!(status, 200, "{body}");
+        }
+        let keys: Vec<String> = node
+            .chats()
+            .iter()
+            .map(|c| {
+                c.json()["cache_key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert!(eidola_common::engine_protocol::is_cache_key_text(&keys[0]));
+        assert_eq!(keys[0], keys[1], "one lineage, one key");
+        for chat in node.chats() {
+            let body = chat.json();
+            assert!(body.get("cached_prefix").is_none());
+            assert!(!String::from_utf8_lossy(&chat.body).contains("session-1"));
+        }
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+    });
+}

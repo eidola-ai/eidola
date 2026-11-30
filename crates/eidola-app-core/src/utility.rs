@@ -58,6 +58,9 @@ struct UtilityRoute {
     /// it; dropped on return.
     #[allow(dead_code)]
     engine_lease: Option<local_models::EngineLease>,
+    /// A direct engine's route: its weights, token and binding
+    /// ([`crate::direct_engine::EngineRoute`]).
+    engine: Option<crate::direct_engine::EngineRoute>,
 }
 
 /// Truncate to at most `max_bytes`, on a char boundary, marking the cut.
@@ -195,6 +198,7 @@ impl Inner {
                     pricing: None,
                     external_auth: None,
                     engine_lease: Some(leased.lease),
+                    engine: None,
                 })
             }
             backends::BackendKind::OpenAi => {
@@ -214,6 +218,7 @@ impl Inner {
                     pricing: None,
                     external_auth: backend.api_key.as_ref().map(|k| format!("Bearer {k}")),
                     engine_lease: None,
+                    engine: None,
                 })
             }
             backends::BackendKind::Eidola => {
@@ -226,7 +231,17 @@ impl Inner {
                 // No attestation observer: the handshake is still verified,
                 // but a chore call writes no rows to hang a record from.
                 let client = self.build_client(&eidola, None).await?;
-                let models = fetch_models(&client, &eidola.base_url).await?;
+                // A direct engine says which weights it serves, listed from
+                // this build's catalog as its gateway would list them.
+                let (models, engine) = match eidola.role {
+                    backends::EidolaRole::Gateway => {
+                        (fetch_models(&client, &eidola.base_url).await?, None)
+                    }
+                    backends::EidolaRole::Engine => {
+                        let (route, _) = self.open_engine_route(&eidola, &client).await?;
+                        (self.engine_listing(&route), Some(route))
+                    }
+                };
                 // A chore's model reference goes stale exactly as a turn's
                 // does, and takes the same refusal (see
                 // [`AppError::ModelUnavailable`]). What each chore then does
@@ -244,10 +259,17 @@ impl Inner {
                 Ok(UtilityRoute {
                     client,
                     base_url: eidola.base_url.clone(),
-                    wire_model: target.model.clone(),
-                    pricing: Some(ChargePricing::from_catalog(&entry.pricing)),
+                    // A node is named by its weights; nothing is billed there.
+                    wire_model: match &engine {
+                        Some(route) => route.sha256.clone(),
+                        None => target.model.clone(),
+                    },
+                    pricing: engine
+                        .is_none()
+                        .then(|| ChargePricing::from_catalog(&entry.pricing)),
                     external_auth: None,
                     engine_lease: None,
+                    engine,
                 })
             }
         }
@@ -308,7 +330,7 @@ impl Inner {
 
         // A backend that answers chat only as a stream is asked for one, and
         // its answer assembled into the body read below (`whole_answer`).
-        let whole = WholeAnswer::for_backend(target.kind);
+        let whole = WholeAnswer::for_route(target.kind, route.engine.is_some());
         let mut body = serde_json::json!({
             "model": route.wire_model,
             "messages": messages,
@@ -321,14 +343,48 @@ impl Inner {
             body["stream"] = true.into();
             request = request.header("Accept", "text/event-stream");
         }
+        // A node answers only a stream carrying its usage.
+        if route.engine.is_some() {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
         let mut request = crate::with_chat_body(
             request,
             &crate::body_with_spend(&body, spend.as_ref()),
-            target.kind == backends::BackendKind::Eidola,
+            crate::Padding::of_route(
+                target.kind == backends::BackendKind::Eidola,
+                route.engine.is_some(),
+            ),
         );
         request = crate::with_authorization(request, auth_value.as_deref());
+        if let Some(engine) = &route.engine {
+            request = engine
+                .authorize(request)
+                .timeout(crate::direct_engine::REQUEST_LIMIT);
+        }
 
-        let response = match request.send().await {
+        // A direct engine is billed nothing, so a refusal here has no hold
+        // to settle.
+        let sent = match &route.engine {
+            Some(_) => crate::rt::timeout(crate::direct_engine::HEADERS_LIMIT, request.send())
+                .await
+                .map_err(|_| {
+                    crate::direct_engine::refused(
+                        &target.backend.id,
+                        crate::direct_engine::EngineRefusal::Unresponsive,
+                    )
+                })?,
+            None => request.send().await,
+        };
+        let sent = match (sent, &route.engine) {
+            (Ok(resp), Some(engine)) => match engine.check_response(&resp) {
+                Ok(()) => Ok(resp),
+                Err(refusal) => {
+                    return Err(crate::direct_engine::refused(&target.backend.id, refusal));
+                }
+            },
+            (sent, _) => sent,
+        };
+        let response = match sent {
             Ok(resp) => resp,
             Err(e) => {
                 // A request that never left releases its hold at no cost; one
@@ -400,6 +456,11 @@ impl Inner {
         .await;
 
         if !status.is_success() {
+            if route.engine.is_some()
+                && let Some(refusal) = crate::direct_engine::refusal_of(status.as_u16(), &text)
+            {
+                return Err(crate::direct_engine::refused(&target.backend.id, refusal));
+            }
             return Err(AppError::Server {
                 status: status.as_u16(),
                 message: crate::parse_server_error_message(&text),

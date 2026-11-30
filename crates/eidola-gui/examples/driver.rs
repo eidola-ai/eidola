@@ -1797,6 +1797,7 @@ mod driver {
             BackendInfo {
                 id: "eidola".into(),
                 kind: BackendKind::Eidola,
+                role: Some(eidola_app_core::EidolaRole::Gateway),
                 display_name: "Eidola".into(),
                 enabled: true,
                 base_url: None,
@@ -1809,6 +1810,7 @@ mod driver {
             BackendInfo {
                 id: "local".into(),
                 kind: BackendKind::Local,
+                role: None,
                 display_name: "Local".into(),
                 enabled: true,
                 base_url: None,
@@ -1821,6 +1823,7 @@ mod driver {
             BackendInfo {
                 id: "my-vllm".into(),
                 kind: BackendKind::OpenAi,
+                role: None,
                 display_name: "My vLLM box".into(),
                 enabled: true,
                 base_url: Some("http://192.168.1.20:8000".into()),
@@ -2976,6 +2979,7 @@ mod driver {
             eidola_app_core::BackendInfo {
                 id: "staging".into(),
                 kind: eidola_app_core::BackendKind::Eidola,
+                role: Some(eidola_app_core::EidolaRole::Gateway),
                 display_name: "staging".into(),
                 enabled: true,
                 base_url: Some("https://staging.eidola.example/v1".into()),

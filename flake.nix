@@ -215,13 +215,15 @@
             isReleasesPath = relPath == "/releases" || pkgs.lib.hasPrefix "/releases/" relPath;
             # What app-core's build reads (its `build.rs`, and
             # eidola-attestation's `include_str!` of the templates), with the
-            # directories that hold them.
+            # directories that hold them: the gateway's trust root, and the
+            # engine pins a direct engine is verified against.
             appCoreTrustInputs = [
               "/releases"
               "/releases/trust"
               "/releases/trust/server-enclave.json"
               "/releases/trust/trust-constants.json"
               "/releases/trust/sigstore-trusted-root.json"
+              "/releases/trust/engine-enclaves.json"
               "/releases/schema"
               "/releases/schema/attestation-templates.json"
             ];

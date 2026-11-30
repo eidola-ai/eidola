@@ -15979,3 +15979,780 @@ fn chores_recovery_issuance_and_account_calls_attest_connections_of_their_own() 
         );
     });
 }
+
+// ===========================================================================
+// A direct engine: an Eidola inference node reached with its token
+// ===========================================================================
+
+use chat_harness::engine::{
+    self as fake_engine, ENGINE_ID, FAKE_TOKEN, FAKE_WEIGHTS, NodeConfig, NodeReply,
+};
+
+/// A fake node answering by `script`, behind a core with a direct engine on
+/// its default pins (the fake engine catalog's, binding none here: the plain
+/// test client attests nothing).
+fn engine_setup(script: Vec<NodeReply>) -> (fake_engine::FakeNode, AppCore, tempfile::TempDir) {
+    fake_engine::core_with_engine(
+        NodeConfig {
+            script,
+            ..NodeConfig::default()
+        },
+        fake_engine::engine_catalog(None, None),
+    )
+}
+
+fn inference_hashes(core: &AppCore, space_id: &str) -> Vec<Option<String>> {
+    core.runtime()
+        .block_on(core.test_space_actions(space_id.to_string()))
+        .expect("actions")
+        .into_iter()
+        .filter(|a| a.action_type == "inference")
+        .map(|a| a.model_sha256)
+        .collect()
+}
+
+/// **What a direct engine is sent is what the gateway would send its node**:
+/// the token as a bearer, the weights header, the bare weights hash as the
+/// model, always a stream with its usage, no credentials and no declared
+/// prefix, padded to the node's bucket — and the node's own parser accepts
+/// it. Nothing is billed, and the answer records the weights it came from.
+#[test]
+fn a_direct_engines_turn_is_sent_what_its_node_accepts() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![NodeReply::text("hello from the node")]);
+        let result = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        assert_eq!(result.content, "hello from the node");
+        assert_eq!(result.credits_charged, 0, "a direct engine bills nothing");
+        assert_eq!(
+            node.refused_bodies(),
+            Vec::<String>::new(),
+            "every body is in the node's subset"
+        );
+        let received = node.received();
+        assert_eq!(
+            received.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["/v1/engine/info", "/v1/chat/completions"],
+            "the weights are discovered, then asked of"
+        );
+        let chat = &node.chats()[0];
+        assert_eq!(
+            chat.authorization.as_deref(),
+            Some(format!("Bearer {FAKE_TOKEN}").as_str())
+        );
+        assert_eq!(chat.weights.as_deref(), Some(FAKE_WEIGHTS));
+        let body = chat.json();
+        assert_eq!(body["model"], FAKE_WEIGHTS);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!(body.get("credentials").is_none());
+        assert!(body.get("cached_prefix").is_none());
+        assert!(body.get("cache_key").is_none(), "no prefix cache declared");
+        assert_eq!(
+            chat.body.len(),
+            eidola_common::stream_shape::request_bucket(
+                serde_json::to_vec(&body).unwrap().len(),
+                eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES
+            ),
+            "padded to the node's bucket"
+        );
+        assert_eq!(
+            inference_hashes(&core, &result.space_id),
+            [Some(FAKE_WEIGHTS.to_string())]
+        );
+        let models = core
+            .runtime()
+            .block_on(core.backend_models(ENGINE_ID.into()))
+            .expect("the engine's model");
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            [fake_engine::engine_model().as_str()]
+        );
+        assert_eq!(models[0].sha256.as_deref(), Some(FAKE_WEIGHTS));
+    });
+}
+
+/// The streaming twin: the node's running usage and count-only chunks are
+/// read through, the caller sees exactly the content, and it is written.
+#[test]
+fn a_direct_engines_stream_is_read_through_its_counting_chunks() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![NodeReply::text("streamed from the node")]);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let (result, (content, _)) = core.runtime().block_on(async {
+            let chat = core.chat_stream("hi".into(), fake_engine::engine_model(), None, tx);
+            tokio::join!(chat, collect_deltas(rx))
+        });
+        let result = result.expect("the turn completes");
+        assert_eq!(content, "streamed from the node");
+        assert_eq!(result.content, "streamed from the node");
+        assert_eq!(result.output_tokens, Some(9), "the stream's last usage");
+        assert!(node.refused_bodies().is_empty());
+    });
+}
+
+/// **A stream that never said `[DONE]` is not an answer**, whether or not a
+/// chunk named a finish reason: nothing is written, and the turn fails.
+#[test]
+fn a_direct_engines_stream_cut_before_done_is_never_an_answer() {
+    run(|| {
+        for reply in [NodeReply::CutShort, NodeReply::EndsAfterFinish] {
+            for streaming in [false, true] {
+                let (_node, core, _dir) = engine_setup(vec![reply.clone()]);
+                let result = if streaming {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+                    core.runtime()
+                        .block_on(async {
+                            let chat = core.chat_stream(
+                                "hi".into(),
+                                fake_engine::engine_model(),
+                                None,
+                                tx,
+                            );
+                            tokio::join!(chat, collect_deltas(rx))
+                        })
+                        .0
+                } else {
+                    core.runtime().block_on(core.chat(
+                        "hi".into(),
+                        fake_engine::engine_model(),
+                        None,
+                    ))
+                };
+                let err = result.expect_err("a cut stream is a failure");
+                assert!(
+                    matches!(err, AppError::Network { .. }),
+                    "{reply:?} streaming={streaming}: {err:?}"
+                );
+                let space = only_space(&core);
+                assert!(
+                    inference_hashes(&core, &space).is_empty(),
+                    "{reply:?} streaming={streaming}: nothing written"
+                );
+            }
+        }
+    });
+}
+
+/// The node's `event: error` is surfaced typed, with its error type.
+#[test]
+fn a_direct_engines_error_event_is_a_typed_failure() {
+    run(|| {
+        for streaming in [false, true] {
+            let (_node, core, _dir) = engine_setup(vec![NodeReply::ErrorEvent("internal_error")]);
+            let result = if streaming {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+                core.runtime()
+                    .block_on(async {
+                        let chat =
+                            core.chat_stream("hi".into(), fake_engine::engine_model(), None, tx);
+                        tokio::join!(chat, collect_deltas(rx))
+                    })
+                    .0
+            } else {
+                core.runtime()
+                    .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            };
+            match result {
+                Err(AppError::EngineRefused {
+                    backend,
+                    refusal: eidola_app_core::EngineRefusal::Failed { error_type },
+                }) => {
+                    assert_eq!(backend, ENGINE_ID);
+                    assert_eq!(error_type, "internal_error");
+                }
+                other => panic!("streaming={streaming}: {other:?}"),
+            }
+        }
+    });
+}
+
+/// A refusal before admission is classified by its exact pair: an overloaded
+/// node is worth asking again, a misconfigured one is not.
+#[test]
+fn a_direct_engines_refusals_before_admission_are_classified() {
+    run(|| {
+        let (_node, core, _dir) = engine_setup(vec![NodeReply::Refuse(503, "overloaded")]);
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        match err {
+            AppError::EngineRefused { refusal, .. } => {
+                assert_eq!(refusal, eidola_app_core::EngineRefusal::Overloaded);
+                assert!(refusal.is_retryable());
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // A wrong token is the node's misconfiguration refusal, before any
+        // chat request: the discovery is refused first.
+        let (node, core, _dir) = engine_setup(Vec::new());
+        core.runtime()
+            .block_on(core.set_engine_token(ENGINE_ID, "another-token-0123456789".into()))
+            .expect("set");
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        match err {
+            AppError::EngineRefused {
+                refusal: eidola_app_core::EngineRefusal::Misconfigured { status: 401, .. },
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            node.chats().is_empty(),
+            "no chat request without the right token"
+        );
+        // The token never reaches an error or the Record.
+        assert!(!format!("{err:?}").contains("another-token"));
+    });
+}
+
+/// **Only weights this build's catalog serves are served directly.** A node
+/// reporting other weights is refused before anything of the conversation is
+/// sent, and so is one naming its model other than by its weights; a
+/// selection naming other weights than the node serves is the model being
+/// unavailable.
+#[test]
+fn a_direct_engine_serving_weights_outside_the_catalog_is_refused() {
+    run(|| {
+        let other = "f2".repeat(32);
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig {
+                weights: other.clone(),
+                model_id: other.clone(),
+                ..NodeConfig::default()
+            },
+            fake_engine::engine_catalog(None, None),
+        );
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        match err {
+            AppError::EngineRefused {
+                refusal: eidola_app_core::EngineRefusal::UnknownWeights { sha256 },
+                ..
+            } => assert_eq!(sha256, other),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            node.chats().is_empty(),
+            "nothing of the conversation is sent"
+        );
+
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig {
+                model_id: "mimo-dev".into(),
+                ..NodeConfig::default()
+            },
+            fake_engine::engine_catalog(None, None),
+        );
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        assert!(
+            matches!(
+                err,
+                AppError::EngineRefused {
+                    refusal: eidola_app_core::EngineRefusal::UnpinnedModelName,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(node.chats().is_empty());
+
+        let (node, core, _dir) = engine_setup(Vec::new());
+        let err = core
+            .runtime()
+            .block_on(core.chat(
+                "hi".into(),
+                format!("sha256:{}@{ENGINE_ID}", "a".repeat(64)),
+                None,
+            ))
+            .expect_err("refused");
+        assert!(matches!(err, AppError::ModelUnavailable { .. }), "{err:?}");
+        assert!(node.chats().is_empty());
+    });
+}
+
+/// Without a token nothing is sent at all.
+#[test]
+fn a_direct_engine_without_a_token_is_sent_nothing() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(Vec::new());
+        core.runtime()
+            .block_on(core.clear_engine_token(ENGINE_ID))
+            .expect("clear");
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        assert!(
+            matches!(
+                err,
+                AppError::EngineRefused {
+                    refusal: eidola_app_core::EngineRefusal::NoToken,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(node.received().is_empty());
+    });
+}
+
+/// **Account setup is refused at a direct engine and turns nothing on**: an
+/// engine holds no account, so a setup step naming one (a surface, or the
+/// CLI's `--backend`) is refused, and a disabled engine stays disabled.
+#[test]
+fn account_setup_at_a_direct_engine_is_refused_and_enables_nothing() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(Vec::new());
+        core.runtime()
+            .block_on(core.set_backend_enabled(ENGINE_ID.to_string(), false))
+            .expect("disable");
+        let ticket = core.account_setup_ticket();
+        let err = core
+            .runtime()
+            .block_on(core.enter_account_setup(ENGINE_ID, ticket))
+            .expect_err("an engine has no account to set up");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        let enabled = core
+            .runtime()
+            .block_on(core.list_backends())
+            .expect("list")
+            .into_iter()
+            .find(|b| b.id == ENGINE_ID)
+            .expect("the engine")
+            .enabled;
+        assert!(!enabled, "setup turned nothing on");
+        let ticket = core.account_setup_ticket();
+        core.runtime()
+            .block_on(core.leave_account_setup(ENGINE_ID, ticket))
+            .expect("leaving changes nothing");
+        assert_eq!(node.connections(), 0);
+    });
+}
+
+/// **A direct engine's catalog route is its trust domain**: it is read
+/// without error (the registry read that asks every backend's route must not
+/// fail on an engine), it stands across a token write, and it moves with the
+/// engine's address and its transport.
+#[test]
+fn a_direct_engines_catalog_route_moves_with_its_trust_not_its_token() {
+    run(|| {
+        let (_node, core, _dir) = engine_setup(Vec::new());
+        let route = |core: &AppCore| {
+            core.runtime()
+                .block_on(core.catalog_route(ENGINE_ID.to_string()))
+                .expect("an engine has a route")
+        };
+        let first = route(&core);
+        core.runtime()
+            .block_on(core.set_engine_token(ENGINE_ID, "another-token-0123456789".into()))
+            .expect("token");
+        assert_eq!(route(&core), first, "a token moves no route");
+        core.runtime()
+            .block_on(core.clear_engine_token(ENGINE_ID))
+            .expect("clear");
+        assert_eq!(route(&core), first);
+        core.runtime()
+            .block_on(core.set_base_url(ENGINE_ID, "http://127.0.0.1:9/elsewhere".into()))
+            .expect("address");
+        let moved = route(&core);
+        assert_ne!(moved, first, "a new address is a new route");
+        core.runtime()
+            .block_on(core.set_backend_transport(
+                ENGINE_ID.to_string(),
+                eidola_app_core::TransportSetting::TOR,
+            ))
+            .expect("transport");
+        assert_ne!(route(&core), moved, "another transport is another route");
+    });
+}
+
+/// **A disabled direct engine is sent nothing, whoever asks**: asking it
+/// which model it serves, a turn and a chore on it are each refused before a
+/// connection is opened, as a disabled gateway's are; enabled again, it is
+/// reached as before.
+#[test]
+fn a_disabled_direct_engine_is_sent_nothing_whoever_asks() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![NodeReply::text("an answer")]);
+        let model = fake_engine::engine_model();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let first = core
+            .runtime()
+            .block_on(core.chat_stream_reply("hi".into(), model.clone(), None, None, tx))
+            .expect("a turn while enabled");
+        let space = first.space_id.clone();
+        core.runtime()
+            .block_on(core.set_space_router_model(space.clone(), Some(model.clone())))
+            .expect("the engine summarizes the space");
+        core.runtime()
+            .block_on(core.set_backend_enabled(ENGINE_ID.to_string(), false))
+            .expect("disable");
+        let before = node.connections();
+
+        let disabled = |e: &AppError| matches!(e, AppError::BackendDisabled { backend } if backend == ENGINE_ID);
+        let err = core
+            .runtime()
+            .block_on(core.backend_models(ENGINE_ID.to_string()))
+            .expect_err("no check");
+        assert!(disabled(&err), "{err:?}");
+        let err = core
+            .runtime()
+            .block_on(core.chat("again".into(), model.clone(), Some(space.clone())))
+            .expect_err("no turn");
+        // The turn is refused where it is routed, before any client is built.
+        assert!(
+            disabled(&err) || matches!(err, AppError::NotConfigured { .. }),
+            "{err:?}"
+        );
+        let _ = core
+            .runtime()
+            .block_on(core.test_refresh_branch_summaries(space.clone()));
+        assert_eq!(node.connections(), before, "nothing reached the node");
+
+        core.runtime()
+            .block_on(core.set_backend_enabled(ENGINE_ID.to_string(), true))
+            .expect("enable");
+        core.runtime()
+            .block_on(core.backend_models(ENGINE_ID.to_string()))
+            .expect("asked again once enabled");
+        assert!(node.connections() > before);
+    });
+}
+
+/// **A direct engine holds no account and no wallet**: the registry refuses
+/// an account, and the schema refuses one too, as it refuses a token to a
+/// gateway.
+#[test]
+fn a_direct_engine_holds_no_account_or_credential() {
+    run(|| {
+        let (_node, core, _dir) = engine_setup(Vec::new());
+        let err = core
+            .runtime()
+            .block_on(core.set_account_credentials(
+                ENGINE_ID,
+                "00000000-0000-0000-0000-000000000001".into(),
+                "secret".into(),
+            ))
+            .expect_err("no account on an engine");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        let err = core
+            .runtime()
+            .block_on(core.set_engine_token("eidola", FAKE_TOKEN.into()))
+            .expect_err("no token on a gateway");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        assert!(
+            core.runtime()
+                .block_on(core.test_insert_wallet_root(ENGINE_ID))
+                .is_err(),
+            "the schema refuses a wallet row of an engine's"
+        );
+        let info = core
+            .runtime()
+            .block_on(core.list_backends())
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == ENGINE_ID)
+            .unwrap();
+        assert_eq!(info.role, Some(eidola_app_core::EidolaRole::Engine));
+        // What travels over the control socket never holds the token.
+        assert!(!serde_json::to_string(&info).unwrap().contains(FAKE_TOKEN));
+        let trust = core
+            .runtime()
+            .block_on(core.engine_trust(ENGINE_ID))
+            .unwrap();
+        assert!(trust.has_token);
+        assert!(!format!("{trust:?}").contains(FAKE_TOKEN));
+    });
+}
+
+/// **An answer that reaches the model's limit is written continuable, and the
+/// reader's continuation goes to the node as a node continuation**: the
+/// partial assistant message and `continue_final_message`, which the node's
+/// parser accepts, pinned to the weights that wrote it.
+#[test]
+fn a_direct_engines_answer_at_its_limit_is_continued_by_the_reader() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![
+            NodeReply::Answer {
+                reasoning: None,
+                content: "the first half ".into(),
+                finish: "length",
+                continuable: Some(true),
+            },
+            NodeReply::text("and the rest."),
+        ]);
+        let first = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        assert!(first.truncated);
+        assert!(
+            first.continuable,
+            "the node said it can be continued exactly"
+        );
+        assert_eq!(
+            node.chats()[0].json()["max_completion_tokens"],
+            4_096,
+            "the model's whole declared limit at once"
+        );
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let (result, _) = core.runtime().block_on(async {
+            let cont = core.continue_stream(first.response_action_id.clone().unwrap(), tx);
+            tokio::join!(cont, collect_deltas(rx))
+        });
+        let result = result.expect("continued");
+        assert_eq!(result.content, "the first half and the rest.");
+        let chats = node.chats();
+        assert_eq!(chats.len(), 2);
+        let body = chats[1].json();
+        assert_eq!(body["continue_final_message"], true);
+        assert_eq!(body["model"], FAKE_WEIGHTS);
+        let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["role"], "assistant");
+        assert_eq!(last["content"], "the first half ");
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+    });
+}
+
+/// A tool round on a direct engine is a tool round: the call is executed and
+/// its result goes back in a body the node accepts.
+#[test]
+fn a_direct_engines_tool_round_runs_through_the_loop() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![
+            NodeReply::ToolCall {
+                name: "echo".into(),
+                arguments: r#"{"text":"ping"}"#.into(),
+            },
+            NodeReply::text("pong, it said"),
+        ]);
+        core.register_tool(std::sync::Arc::new(EchoTool))
+            .expect("register the tool");
+        let result = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        assert_eq!(result.content, "pong, it said");
+        let chats = node.chats();
+        assert_eq!(chats.len(), 2);
+        let messages = chats[1].json()["messages"].as_array().unwrap().clone();
+        assert!(
+            messages.iter().any(|m| m["role"] == "tool"),
+            "the result went back"
+        );
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+    });
+}
+
+/// **A key is sent where the pin declares a prefix cache**, claimed when the
+/// body is written as a gateway turn's is: one lineage's turns share it, and
+/// nothing is declared (that is pricing).
+#[test]
+fn a_direct_engine_with_a_prefix_cache_is_sent_its_lineages_key() {
+    run(|| {
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig::default(),
+            fake_engine::engine_catalog(
+                Some(eidola_app_core::direct_engine::EnginePromptCache {
+                    idle_ttl_secs: 900,
+                    max_age_secs: 7_200,
+                }),
+                None,
+            ),
+        );
+        let first = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        core.runtime()
+            .block_on(core.chat(
+                "again".into(),
+                fake_engine::engine_model(),
+                Some(first.space_id.clone()),
+            ))
+            .expect("the turn completes");
+        let keys: Vec<String> = node
+            .chats()
+            .iter()
+            .map(|c| c.json()["cache_key"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1], "one lineage, one key");
+        assert!(eidola_common::engine_protocol::is_cache_key_text(&keys[0]));
+        for chat in node.chats() {
+            assert!(chat.json().get("cached_prefix").is_none());
+        }
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+    });
+}
+
+/// **An engine's pins are its one model's**: nothing before a discovery has
+/// passed, then the pins of the weights it serves and of no other catalog row.
+#[test]
+fn a_direct_engines_pins_are_its_one_model() {
+    run(|| {
+        let (_node, core, _dir) = engine_setup(Vec::new());
+        assert_eq!(
+            core.model_pins(ENGINE_ID),
+            Vec::<(String, String)>::new(),
+            "nothing before a discovery"
+        );
+        core.runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        assert_eq!(
+            core.model_pins(ENGINE_ID),
+            vec![(
+                fake_engine::FAKE_TAG.to_string(),
+                format!(
+                    "{}@sha256:{FAKE_WEIGHTS}@{ENGINE_ID}",
+                    fake_engine::FAKE_TAG
+                )
+            )],
+            "only the weights it serves, though the catalog lists others"
+        );
+        // A write to the backend forgets it until the next discovery.
+        core.runtime()
+            .block_on(core.set_engine_token(ENGINE_ID, FAKE_TOKEN.into()))
+            .expect("set");
+        assert!(core.model_pins(ENGINE_ID).is_empty());
+    });
+}
+
+/// **A chore on a direct engine** (the branch summarizer, through the chore
+/// runner the may-decline router shares): sent as a node request — token,
+/// weights header, the bare hash, a stream with its usage, a body the node
+/// accepts — and its answer written, with nothing billed.
+#[test]
+fn a_chore_on_a_direct_engine_is_sent_what_its_node_accepts() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![NodeReply::text("a short precis")]);
+        let model = fake_engine::engine_model();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let first = core
+            .runtime()
+            .block_on(core.chat_stream_reply(
+                "How do tides work?".into(),
+                model.clone(),
+                None,
+                None,
+                tx,
+            ))
+            .expect("first turn");
+        let space = first.space_id.clone();
+        let i1 = first.response_action_id.clone().unwrap();
+        core.runtime()
+            .block_on(core.post_reply("And why two?".into(), Some(space.clone()), Some(i1.clone())))
+            .expect("post");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        core.runtime()
+            .block_on(core.chat_stream_reply(
+                "What about spring tides?".into(),
+                model.clone(),
+                Some(space.clone()),
+                Some(i1),
+                tx,
+            ))
+            .expect("branch turn");
+        let before = node.chats().len();
+        core.runtime()
+            .block_on(core.set_space_router_model(space.clone(), Some(model.clone())))
+            .expect("set the utility model");
+        core.runtime()
+            .block_on(core.test_refresh_branch_summaries(space.clone()))
+            .expect("summary pass");
+        let chats = node.chats();
+        assert_eq!(chats.len(), before + 1, "one summary call");
+        let chore = &chats[before];
+        assert!(
+            chore.json()["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|c| c.starts_with(chat_harness::SUMMARY_PROMPT_HEAD)),
+            "the summarizer's prompt"
+        );
+        assert_eq!(
+            chore.authorization.as_deref(),
+            Some(format!("Bearer {FAKE_TOKEN}").as_str())
+        );
+        assert_eq!(chore.weights.as_deref(), Some(FAKE_WEIGHTS));
+        assert_eq!(chore.json()["model"], FAKE_WEIGHTS);
+        assert_eq!(chore.json()["stream_options"]["include_usage"], true);
+        assert!(chore.json().get("credentials").is_none());
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+        let summaries = core
+            .runtime()
+            .block_on(core.test_space_actions(space))
+            .expect("actions")
+            .into_iter()
+            .filter(|a| a.action_type == "checkpoint")
+            .count();
+        assert_eq!(summaries, 1, "the summary is written");
+    });
+}
+
+/// **Removing an engine keeps its token for a restore, and re-adding its id
+/// drops it**: a token belongs to the configuration it was set for. An engine
+/// holds nothing else, so its removal asks about nothing.
+#[test]
+fn an_engines_token_is_restored_with_it_and_dropped_by_a_new_configuration() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(Vec::new());
+        let has_token = |core: &AppCore| {
+            core.runtime()
+                .block_on(core.engine_trust(ENGINE_ID))
+                .expect("trust")
+                .has_token
+        };
+        assert!(
+            !core
+                .runtime()
+                .block_on(core.backend_holdings(ENGINE_ID.into()))
+                .unwrap()
+                .holds_anything()
+        );
+        core.runtime()
+            .block_on(core.remove_backend(ENGINE_ID.into()))
+            .expect("an engine is removed asking about nothing");
+        core.runtime()
+            .block_on(core.restore_backend(ENGINE_ID.into()))
+            .expect("restored");
+        assert!(has_token(&core), "restored as it was, token included");
+        core.runtime()
+            .block_on(core.remove_backend(ENGINE_ID.into()))
+            .expect("removed again");
+        fake_engine::add_engine(&core, &node.base_url);
+        assert!(
+            !has_token(&core),
+            "a new configuration starts with no token"
+        );
+    });
+}

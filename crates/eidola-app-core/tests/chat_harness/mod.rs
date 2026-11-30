@@ -41,6 +41,8 @@
 
 #![allow(dead_code)]
 
+pub mod engine;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -5094,7 +5096,7 @@ pub fn tls_front_over(
 /// The one directory every shim's persistent roots live in, created once so
 /// shims started by concurrent tests never race to create it (and the RSA
 /// roots are generated once per test process).
-fn shim_roots() -> std::path::PathBuf {
+pub fn shim_roots() -> std::path::PathBuf {
     static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     let dir = DIR.get_or_init(|| {
         let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -5106,7 +5108,7 @@ fn shim_roots() -> std::path::PathBuf {
 }
 
 /// A DER certificate as PEM.
-fn pem_certificate(der: &[u8]) -> String {
+pub fn pem_certificate(der: &[u8]) -> String {
     use base64::Engine as _;
     let body = base64::engine::general_purpose::STANDARD.encode(der);
     let lines: Vec<&str> = body

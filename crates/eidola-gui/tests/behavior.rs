@@ -1286,6 +1286,44 @@ fn settings_shows_account_and_wallet_while_any_gateway_is_enabled(cx: &mut TestA
     account.read_with(cx, |a, cx| assert_eq!(a.backend(cx), "staging"));
 }
 
+/// **A direct engine is not a gateway**: with only an engine enabled there is
+/// no account or wallet to show, and its row renders, in the list and opened.
+#[gpui::test]
+fn a_direct_engine_is_no_gateway_and_renders_in_backends(cx: &mut TestAppContext) {
+    let mut backends = backends_fixture(false);
+    let mut engine = backends[0].clone();
+    engine.id = "my-node".into();
+    engine.display_name = "my-node".into();
+    engine.role = Some(eidola_app_core::EidolaRole::Engine);
+    engine.base_url = Some("https://node.example".into());
+    engine.enabled = true;
+    engine.created_at = 1;
+    backends.push(engine);
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends;
+    });
+    let gateways: Vec<String> = stores.backends.read_with(cx, |b, _| {
+        b.gateways().iter().map(|g| g.id.clone()).collect()
+    });
+    assert!(!gateways.contains(&"my-node".to_string()), "{gateways:?}");
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    view.read_with(cx, |v, cx| {
+        let panes = v.visible_panes(cx);
+        assert!(!panes.contains(&SettingsPane::Account), "{panes:?}");
+        assert!(!panes.contains(&SettingsPane::Wallet), "{panes:?}");
+    });
+    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+    draw_frame(cx, window);
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    pane.update(cx, |p, cx| p.open_backend("my-node", cx));
+    draw_frame(cx, window);
+    pane.read_with(cx, |p, _| assert_eq!(p.open_backend_id(), Some("my-node")));
+}
+
 #[gpui::test]
 fn settings_selection_falls_back_when_eidola_disabled(cx: &mut TestAppContext) {
     // Selecting Account, then disabling eidola (the toggle lives in Backends →
@@ -1697,6 +1735,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
             eidola_app_core::BackendInfo {
                 id: "local".into(),
                 kind: eidola_app_core::BackendKind::Local,
+                role: None,
                 display_name: "Local".into(),
                 enabled: true,
                 base_url: None,
@@ -1709,6 +1748,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
             eidola_app_core::BackendInfo {
                 id: "my-vllm".into(),
                 kind: eidola_app_core::BackendKind::OpenAi,
+                role: None,
                 display_name: "My vLLM box".into(),
                 enabled: true,
                 base_url: Some("http://x".into()),
@@ -1895,6 +1935,7 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
         s.backends = vec![eidola_app_core::BackendInfo {
             id: "eidola".into(),
             kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "Eidola".into(),
             enabled: true,
             base_url: None,
@@ -2883,6 +2924,7 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
         BackendInfo {
             id: "eidola".into(),
             kind: BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "Eidola".into(),
             enabled: eidola_enabled,
             base_url: None,
@@ -2895,6 +2937,7 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
         BackendInfo {
             id: "local".into(),
             kind: BackendKind::Local,
+            role: None,
             display_name: "Local".into(),
             enabled: true,
             base_url: None,
@@ -7904,6 +7947,7 @@ fn onboarding_skip_account_disables_eidola_and_hands_off_to_a_space(cx: &mut Tes
         s.backends = vec![eidola_app_core::BackendInfo {
             id: "eidola".into(),
             kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "Eidola".into(),
             enabled: true,
             base_url: None,
@@ -18898,6 +18942,7 @@ fn backends_the_recovery_file_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         list.push(BackendInfo {
             id: "staging".into(),
             kind: BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "staging".into(),
             enabled: true,
             base_url: Some("https://staging.eidola.example/v1".into()),

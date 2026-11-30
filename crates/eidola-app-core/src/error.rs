@@ -445,6 +445,19 @@ pub enum AppError {
     #[error("the backend no longer offers the model `{model}`")]
     ModelUnavailable { model: String },
 
+    /// A direct engine (an Eidola backend whose role is engine) refused a
+    /// request, or the client refused what the engine answered: no token, a
+    /// model this build's catalog does not serve, an attestation not bound to
+    /// the weights it serves, a refusal before admission (misconfigured, or
+    /// overloaded and worth retrying), a stream that failed or went silent.
+    /// Typed so a surface can say which (`refusal`), and never carrying the
+    /// token or anything the engine wrote about the prompt.
+    #[error("engine `{backend}`: {refusal}")]
+    EngineRefused {
+        backend: String,
+        refusal: crate::direct_engine::EngineRefusal,
+    },
+
     /// A second regeneration of the same post was asked for while one is still
     /// running in this process.
     ///

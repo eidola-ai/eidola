@@ -345,6 +345,9 @@ impl DelegationFailure {
             // Nor could the SOCKS pool.
             | AppError::Socks { .. }
             | AppError::Server { .. }
+            // A direct engine refused the request, or the client refused
+            // what it answered.
+            | AppError::EngineRefused { .. }
             | AppError::Credential { .. } => Self::Upstream,
             AppError::NoAccount
             | AppError::InsufficientBalance { .. }

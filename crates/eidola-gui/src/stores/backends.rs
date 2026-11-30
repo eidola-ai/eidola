@@ -128,7 +128,9 @@ impl BackendsStore {
     pub fn gateways(&self) -> Vec<&BackendInfo> {
         self.list()
             .iter()
-            .filter(|b| b.kind == BackendKind::Eidola)
+            .filter(|b| {
+                b.kind == BackendKind::Eidola && b.role != Some(eidola_app_core::EidolaRole::Engine)
+            })
             .collect()
     }
 

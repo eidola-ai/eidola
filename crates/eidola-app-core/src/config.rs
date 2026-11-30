@@ -696,6 +696,21 @@ pub fn parse_trust_measurement(spec: &str) -> Result<TrustedMeasurement, AppErro
     Ok(TrustedMeasurement::SevSnp(pin))
 }
 
+/// Parse a whole pin, as a direct engine's trusted list takes one: an
+/// `AllowedMeasurement` in JSON (an SEV-SNP or TDX launch identity, its
+/// machine policy and the GPUs it attests), refused unless the attesting
+/// client's own pin compiler accepts it.
+pub fn parse_engine_pin(json: &str) -> Result<TrustedMeasurement, AppError> {
+    let pin: AllowedMeasurement =
+        serde_json::from_str(json.trim()).map_err(|e| AppError::Config {
+            message: format!("an engine pin is an AllowedMeasurement in JSON: {e}"),
+        })?;
+    tinfoil_verifier::validate_pins(std::slice::from_ref(&pin)).map_err(|e| AppError::Config {
+        message: format!("engine pin: {e}"),
+    })?;
+    Ok(TrustedMeasurement::from_pin(pin))
+}
+
 /// The key a trusted measurement is untrusted by: its launch identity,
 /// `<measurement>:<config hash>`, lowercase.
 pub fn measurement_key(pin: &TrustedMeasurement) -> String {

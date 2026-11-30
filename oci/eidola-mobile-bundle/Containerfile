@@ -157,7 +157,7 @@ RUN --network=none \
 FROM fetch AS build
 
 COPY crates/ ./crates/
-COPY --parents releases/trust/server-enclave.json releases/trust/trust-constants.json releases/trust/sigstore-trusted-root.json releases/schema/attestation-templates.json ./
+COPY --parents releases/trust/server-enclave.json releases/trust/trust-constants.json releases/trust/sigstore-trusted-root.json releases/trust/engine-enclaves.json releases/schema/attestation-templates.json ./
 COPY --parents models* ./
 # What the bundle's licences file (crates/mobile-licences) reads beyond the
 # packages: this repository's SPDX texts, and the Kotlin release the Android
