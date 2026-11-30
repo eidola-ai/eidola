@@ -114,13 +114,29 @@ pub fn det_exp(x: f64) -> f64 {
     }
 }
 
-/// Natural log of a positive normal f64: `x = m·2^e` with `m` in
+/// Natural log of a positive f64: `x = m·2^e` with `m` in
 /// `(sqrt ½, sqrt 2]`, `s = (m - 1) / (m + 1)`,
 /// `ln m = 2s·(1 + s²/3 + … + s²²/23)`, `ln x = e·ln2_hi + (ln m + e·ln2_lo)`.
+/// A subnormal is first scaled by 2^54, exactly, and `e` taken back by 54.
+/// Outside the domain the result is IEEE's: a NaN for a NaN or a negative,
+/// `-∞` at zero, `+∞` at `+∞`.
 pub fn det_ln(x: f64) -> f64 {
-    debug_assert!(x.is_normal() && x > 0.0, "det_ln({x})");
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x == f64::INFINITY {
+        return x;
+    }
+    let (x, bias) = if x < f64::MIN_POSITIVE {
+        (x * f64::from_bits(0x4350_0000_0000_0000), 54)
+    } else {
+        (x, 0)
+    };
     let bits = x.to_bits();
-    let mut e = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mut e = ((bits >> 52) & 0x7ff) as i64 - 1023 - bias;
     let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
     if m > std::f64::consts::SQRT_2 {
         m *= 0.5;
@@ -317,6 +333,23 @@ mod tests {
         }
         assert_eq!(det_exp(f64::NEG_INFINITY), 0.0);
         assert_eq!(det_ln(1.0), 0.0);
+        // Outside the positive normals: IEEE's results, a subnormal as precise.
+        assert!(det_ln(f64::NAN).is_nan() && det_ln(-f64::NAN).is_nan());
+        assert!(det_ln(-1.0).is_nan() && det_ln(f64::NEG_INFINITY).is_nan());
+        assert_eq!(det_ln(0.0), f64::NEG_INFINITY);
+        assert_eq!(det_ln(-0.0), f64::NEG_INFINITY);
+        assert_eq!(det_ln(f64::INFINITY), f64::INFINITY);
+        for bits in [1u64, 0x0000_0000_dead_beef, 0x000f_ffff_ffff_ffff] {
+            let x = f64::from_bits(bits);
+            assert!(
+                (det_ln(x) - x.ln()).abs() <= 2.0 * f64::EPSILON * x.ln().abs(),
+                "ln({x})"
+            );
+        }
+        // A NaN reaching softplus stays a NaN, whatever its sign and payload.
+        for bits in [0x7fc0_0000u32, 0xffc0_0000, 0x7f80_0001, 0xffa1_2345] {
+            assert!(softplus32(f32::from_bits(bits)).is_nan(), "{bits:x}");
+        }
         let ulps = |a: f64, b: f64| (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs();
         let mut s = 7u64;
         for _ in 0..100_000 {
