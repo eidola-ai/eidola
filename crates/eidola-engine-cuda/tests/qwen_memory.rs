@@ -7,10 +7,14 @@ mod qwen_common;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use eidola_engine::executor::{Executor, Maintenance, StepAux, StepInput};
+use eidola_engine::executor::{
+    Executor, Maintenance, SeqEntry, StateRow, StateWrite, StepAux, StepInput, TableUpdate,
+};
+use eidola_engine::sampling::SamplingParams;
+use eidola_engine::spec::NULL_STATE;
 use eidola_engine_cuda::qwen::host::HostDevice;
 use eidola_engine_cuda::qwen::{CudaGraphs, QwenCudaExecutor};
-use qwen_common::pair::{Geometry, cuda_config, fixture};
+use qwen_common::pair::{Geometry, TestRng, VOCAB, cuda_config, fixture};
 
 type Ex = QwenCudaExecutor<HostDevice>;
 
@@ -38,6 +42,54 @@ fn rowless(ex: &Ex, maintenance: Vec<Maintenance>) -> StepInput {
         return_logits: false,
         aux: StepAux::default(),
     }
+}
+
+/// A fresh slot's prefill of `tokens` from position 0 over blocks `first ..` of every
+/// group, sampling nothing, storing the state at its end into `write` when given.
+fn prefill(ex: &Ex, slot: u32, tokens: &[u32], first: u32, write: Option<u32>) -> StepInput {
+    let n = u32::try_from(tokens.len()).expect("a few tokens");
+    let spec = ex.spec();
+    let groups = u32::try_from(spec.kv_groups.len()).expect("groups");
+    let table_updates = (0..groups)
+        .flat_map(|group| {
+            (0..n.div_ceil(spec.block_size)).map(move |index| TableUpdate {
+                slot,
+                group,
+                index,
+                block: first + index,
+            })
+        })
+        .collect();
+    let mut step = rowless(ex, Vec::new());
+    step.bucket = *spec
+        .buckets
+        .iter()
+        .find(|b| b.max_tokens >= n)
+        .expect("a bucket that holds the row");
+    step.table_updates = table_updates;
+    step.seqs = vec![SeqEntry {
+        slot,
+        token_start: 0,
+        num_tokens: n,
+        context_len: 0,
+        num_drafts: 0,
+        sample: false,
+        sampling: SamplingParams::greedy(),
+    }];
+    step.token_ids = tokens.to_vec();
+    step.positions = (0..n).collect();
+    step.aux.state_rows = vec![StateRow {
+        base: NULL_STATE,
+        base_len: 0,
+    }];
+    if let Some(buffer) = write {
+        step.aux.state_writes = vec![StateWrite {
+            row: 0,
+            len: n,
+            buffer,
+        }];
+    }
+    step
 }
 
 /// A host block outside the tier (the null block among them) is refused before any
@@ -107,4 +159,37 @@ fn consecutive_host_zeros_wait_for_the_queue_once() {
     for host in 1..4 {
         assert!(ex.host_block_is_zero(0, host) && ex.host_block_is_zero(state, host));
     }
+}
+
+/// A state saved by a step without rows runs the recurrence's fold through the scratch
+/// like a step with rows, and that step scrubs it: no scratch buffer holds anything once
+/// it returns, whether or not an idle scrub had already run since the last rows.
+#[test]
+fn a_state_saved_without_rows_leaves_no_scratch() {
+    let Some(lib) = qwen_common::library() else {
+        return;
+    };
+    let mut ex = executor(qwen_common::host_device(lib), 3, 0);
+    // Six positions in a tail of six: the state at 4 is a fold of four of them.
+    let tokens = TestRng(11).tokens(6, VOCAB);
+    ex.execute(&prefill(&ex, 0, &tokens, 1, None))
+        .expect("the prefill");
+    assert!(!ex.scratch_is_zero());
+    ex.execute(&rowless(&ex, Vec::new())).expect("an idle step");
+    assert_eq!(ex.idle_scrubs(), 1);
+    assert!(ex.scratch_is_zero());
+    let save = Maintenance::SaveState {
+        slot: 0,
+        len: 4,
+        buffer: 1,
+    };
+    ex.execute(&rowless(&ex, vec![save])).expect("the save");
+    assert!(
+        ex.state_image(1).iter().any(|w| *w != 0),
+        "the state stored"
+    );
+    assert_eq!(ex.idle_scrubs(), 2);
+    assert!(ex.scratch_is_zero());
+    ex.execute(&rowless(&ex, Vec::new())).expect("an idle step");
+    assert_eq!(ex.idle_scrubs(), 2);
 }

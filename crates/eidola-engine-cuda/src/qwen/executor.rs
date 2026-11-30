@@ -1925,6 +1925,16 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     /// block and the padding slot's state. Nothing a real row computes reads their
     /// earlier contents. Run by the first rowless step after a step with rows.
     fn idle_scrub(&mut self) -> Result<()> {
+        for (a, n) in self.idle_ranges() {
+            // SAFETY: ranges of live allocations of this executor.
+            unsafe { self.dev.zero(a, n)? };
+        }
+        self.idle_scrubs += 1;
+        self.dev.synchronize()
+    }
+
+    /// What the idle scrub zeroes.
+    fn idle_ranges(&self) -> Vec<(u64, usize)> {
         let mut ranges = self.scratch_ranges();
         ranges.push((self.eager_table.addr, self.eager_words * 4));
         let pad = self.pad_block();
@@ -1936,12 +1946,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         ranges.extend(self.tail_ranges(ps));
         let k1 = self.cfg.draft_tokens as usize + 1;
         ranges.push((self.hidden_row(ps, 0), k1 * self.dims.hidden as usize * 2));
-        for (a, n) in ranges {
-            // SAFETY: ranges of live allocations of this executor.
-            unsafe { self.dev.zero(a, n)? };
-        }
-        self.idle_scrubs += 1;
-        self.dev.synchronize()
+        ranges
     }
 
     /// Idle scrubs run so far.
@@ -2088,9 +2093,17 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         let geo = self.geo();
         let layout = Layout::new(&Shape::of(&p, &geo)?);
         let words = plan::pack(&p, &layout, &geo)?;
+        // The fold leaves its table and the recurrence's staged rows in the scratch, as a
+        // step's rows do: the next rowless step (this one, if it has no rows) scrubs.
+        self.had_rows = true;
         self.upload_table(&words, false)?;
+        // SAFETY: the read-back's status word.
+        unsafe { self.dev.zero(self.status_addr(), 4)? };
         self.fold_program(&layout.target)?;
-        self.dev.synchronize()?;
+        let status = self.readback(1)?[0];
+        if status != 0 {
+            return Err(CudaError::new(format!("state save status {status:#x}")));
+        }
         self.set_tag(buffer, len)
     }
 }
@@ -2114,11 +2127,16 @@ impl<D: QwenDevice> Executor for QwenCudaExecutor<D> {
 // ---- what the tests read back ----
 
 impl<D: QwenDevice> QwenCudaExecutor<D> {
-    fn read_words(&self, addr: u64, bytes: usize) -> Vec<u32> {
+    fn read_bytes(&self, addr: u64, bytes: usize) -> Vec<u8> {
         let mut out = vec![0u8; bytes];
         // SAFETY: a range the caller took from a live allocation.
         unsafe { self.dev.download(addr, &mut out) }.expect("download");
-        out.chunks_exact(4)
+        out
+    }
+
+    fn read_words(&self, addr: u64, bytes: usize) -> Vec<u32> {
+        self.read_bytes(addr, bytes)
+            .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     }
@@ -2167,6 +2185,13 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         } else {
             self.host_kv_encrypted[group as usize][host as usize]
         }
+    }
+
+    /// Whether every buffer the idle scrub covers reads back zero.
+    pub fn scratch_is_zero(&self) -> bool {
+        self.idle_ranges()
+            .into_iter()
+            .all(|(a, n)| self.read_bytes(a, n).iter().all(|&b| b == 0))
     }
 
     /// Whether a slot holds no per-sequence state: no block mapped, no base, and its live
@@ -2251,6 +2276,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             };
             let layout = Layout::new(&Shape::of(&p, &geo)?);
             let words = plan::pack(&p, &layout, &geo)?;
+            self.had_rows = true;
             self.upload_table(&words, false)?;
             self.program(&layout)?;
             let mut host = vec![0f32; chunk.len() * vocab];
