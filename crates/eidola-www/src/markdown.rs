@@ -1208,6 +1208,13 @@ mod tests {
     }
 
     #[test]
+    fn a_headings_raw_html_is_part_of_its_id() {
+        // The editor's `link::heading_ids` gives the same id.
+        let r = render("# A <kbd>B</kbd><!-- c -->\n", "").unwrap();
+        assert!(r.html.contains("id=\"a-kbdbkbd\""), "{}", r.html);
+    }
+
+    #[test]
     fn slugs_match_github() {
         assert_eq!(
             slugify("Trust root: technical specification"),

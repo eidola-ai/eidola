@@ -129,7 +129,8 @@ pub fn heading_ids(source: &str) -> Vec<(String, usize)> {
 /// document with the editor's options, so an entity is the character it
 /// names (`&amp;` is `&`), a reference link its text (its definition can be
 /// anywhere), smart punctuation as printed, and `{#id}` the heading's own
-/// id: text and code events, as the site's `markdown::plain_text` takes.
+/// id: text, code and raw HTML as text, as the site's `markdown::plain_text`
+/// takes them after its `raw_html_as_text`.
 fn headings(source: &str) -> Vec<(Option<String>, String, usize)> {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut out = Vec::new();
@@ -143,6 +144,13 @@ fn headings(source: &str) -> Vec<(Option<String>, String, usize)> {
             Event::Text(t) | Event::Code(t) => {
                 if let Some((_, text, _)) = open.as_mut() {
                     text.push_str(&t);
+                }
+            }
+            // Raw HTML is text on the site too (`raw_html_as_text`), and
+            // its comments are dropped.
+            Event::InlineHtml(html) if !html.starts_with("<!--") => {
+                if let Some((_, text, _)) = open.as_mut() {
+                    text.push_str(&html);
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -239,6 +247,12 @@ mod tests {
             s.iter().any(|s| s.target == LinkTarget::Offset(0)),
             "the fragment names the heading: {s:?}"
         );
+    }
+
+    #[test]
+    fn inline_html_in_a_heading_is_part_of_its_id() {
+        let src = "# A <kbd>B</kbd><!-- c -->\n\n[jump](#a-kbdbkbd)";
+        assert_eq!(spans(src)[0].target, LinkTarget::Offset(0));
     }
 
     #[test]
