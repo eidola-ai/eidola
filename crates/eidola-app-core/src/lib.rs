@@ -4688,6 +4688,7 @@ impl Inner {
         .await?;
 
         let pending = PendingIssuanceRef {
+            backend,
             id: &pre_credential_id,
             issuer_key_id: &key.listed.id,
             pre_issuance: Box::new(pre_issuance),
@@ -4735,8 +4736,8 @@ impl Inner {
             Ok(result) => {
                 // Allocation moves credits from the account balance into a
                 // credential: both the wallet and account domains changed.
-                self.bus.emit(Change::Wallet);
-                self.bus.emit(Change::Account);
+                self.bus.emit(Change::Wallet(pending.backend.to_string()));
+                self.bus.emit(Change::Account(pending.backend.to_string()));
                 Ok(result)
             }
             Err(e @ AppError::Credential { .. }) => {
@@ -4789,6 +4790,7 @@ impl Inner {
                 continue;
             };
             let pending = PendingIssuanceRef {
+                backend,
                 id: &row.id,
                 issuer_key_id: &row.issuer_key_id,
                 pre_issuance: Box::new(pre_issuance),
@@ -5220,7 +5222,7 @@ impl Inner {
                 .is_ok()
             {
                 // Each successor is durable at its own write.
-                self.bus.emit(Change::Wallet);
+                self.bus.emit(Change::Wallet(backend.to_string()));
                 recovered.push(row.nonce);
             }
         }
@@ -9415,8 +9417,8 @@ impl Inner {
         let decision_id = prep.persist_decision(&reason).await?;
 
         self.bus.emit(Change::Space(prep.space_id.clone()));
-        if prep.spend.is_some() {
-            self.bus.emit(Change::Wallet);
+        if let Some(spend) = &prep.spend {
+            self.bus.emit(Change::Wallet(spend.backend.clone()));
         }
         self.bus.emit(Change::Record);
 
@@ -9564,9 +9566,13 @@ impl Inner {
         db::insert_spend_inputs(db_conn, backend, &spend_group, &records, now).await?;
         // Inputs flipped to "spending" — wallet state changed regardless of
         // whether the rest of the operation succeeds.
-        self.bus.emit(Change::Wallet);
+        self.bus.emit(Change::Wallet(backend.to_string()));
 
-        Ok(SpendPrep { params, inputs })
+        Ok(SpendPrep {
+            backend: backend.to_string(),
+            params,
+            inputs,
+        })
     }
 
     /// Begin the next round of a turn's tool loop: re-estimate the charge over
@@ -9934,8 +9940,8 @@ impl Inner {
             .await?;
         if response_action_id.is_some() {
             self.bus.emit(Change::Space(prep.space_id.clone()));
-            if prep.spend.is_some() {
-                self.bus.emit(Change::Wallet);
+            if let Some(spend) = &prep.spend {
+                self.bus.emit(Change::Wallet(spend.backend.clone()));
             }
         }
         self.bus.emit(Change::Record);
@@ -10445,8 +10451,8 @@ impl Inner {
         // listing's identity. Local turns touched no credential, so no
         // Wallet emission.
         self.bus.emit(Change::Space(prep.space_id.clone()));
-        if prep.spend.is_some() {
-            self.bus.emit(Change::Wallet);
+        if let Some(spend) = &prep.spend {
+            self.bus.emit(Change::Wallet(spend.backend.clone()));
         }
         self.bus.emit(Change::Record);
 
@@ -11431,8 +11437,8 @@ impl Inner {
         // SpaceIndex (new space / auto-title). Local turns touched no
         // credential, so no Wallet emission.
         self.bus.emit(Change::Space(prep.space_id.clone()));
-        if prep.spend.is_some() {
-            self.bus.emit(Change::Wallet);
+        if let Some(spend) = &prep.spend {
+            self.bus.emit(Change::Wallet(spend.backend.clone()));
         }
         self.bus.emit(Change::Record);
 
@@ -17099,6 +17105,9 @@ struct SendFailure {
 /// the order the request presents them (one credential, or a drain and a
 /// fill), each with its proof materials and pending-refund row.
 pub(crate) struct SpendPrep {
+    /// The Eidola backend the request spends at — what its wallet writes
+    /// announce.
+    backend: String,
     params: Params,
     inputs: Vec<SpendInput>,
 }
@@ -17169,7 +17178,7 @@ impl SpendPrep {
             .collect();
         match db::release_unsent_spend(db_conn, &ids).await {
             Ok(_) => {
-                bus.emit(Change::Wallet);
+                bus.emit(Change::Wallet(self.backend.clone()));
                 Ok(())
             }
             Err(e) => Err((self, e)),
@@ -17243,7 +17252,7 @@ impl SpendPrep {
                 Ok(credits) => {
                     input.settled = Some(credits);
                     written += 1;
-                    bus.emit(Change::Wallet);
+                    bus.emit(Change::Wallet(self.backend.clone()));
                 }
                 Err(e) => {
                     first_error.get_or_insert(e);
@@ -22474,6 +22483,8 @@ async fn current_issuer_key(
 /// One issuance as it is sent and settled: what the pre-credential row holds,
 /// decoded.
 struct PendingIssuanceRef<'a> {
+    /// The Eidola backend the issuance is at — what its settlement announces.
+    backend: &'a str,
     id: &'a str,
     issuer_key_id: &'a str,
     pre_issuance: Box<PreIssuance>,

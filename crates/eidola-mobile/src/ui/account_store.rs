@@ -20,7 +20,8 @@
 //!   linking and resetting all drop the subscription and the balance
 //!   ([`AccountStore::identity_changed`], [`AccountStore::reset`]).
 //! - **The wallet's lifecycle** ([`WalletStore`]) is read-only here, re-read
-//!   on `Change::Wallet` and `Change::Account`.
+//!   on `Change::Wallet` and `Change::Account` naming the default Eidola
+//!   backend (another gateway's event is not the phone's to answer).
 
 use std::rc::Rc;
 

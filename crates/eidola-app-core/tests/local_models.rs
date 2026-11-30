@@ -1119,7 +1119,7 @@ fn local_blocking_chat_has_no_spend_no_auth_no_wallet() {
         );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(
-            !changes.contains(&Change::Wallet),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
             "local turns must not touch the wallet: {changes:?}"
         );
 
@@ -1180,7 +1180,7 @@ fn local_streaming_chat_streams_and_persists_without_wallet() {
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(
-            !changes.contains(&Change::Wallet),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
             "local turns must not touch the wallet: {changes:?}"
         );
     });
@@ -2373,7 +2373,8 @@ fn a_local_answer_records_its_hash_and_an_accepted_change_is_an_update() {
         );
         assert!(emitted.contains(&Change::LocalModels), "{emitted:?}");
         assert!(
-            !emitted.contains(&Change::Record) && !emitted.contains(&Change::Wallet),
+            !emitted.contains(&Change::Record)
+                && !emitted.iter().any(|c| matches!(c, Change::Wallet(_))),
             "a refused local turn writes no request and spends nothing: {emitted:?}"
         );
 

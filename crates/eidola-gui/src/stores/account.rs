@@ -3,6 +3,10 @@
 //! `crates/eidola-gui/STATE.md` the checkout *poll* is
 //! view-owned (it dies with its window); its result lands here via the bus.
 //!
+//! **A change at one gateway is answered at that gateway alone**
+//! ([`AccountStore::on_account_changed`]): `Change::Account(backend)` names
+//! it, and only a gateway a surface has read is read again.
+//!
 //! Two method shapes, distinguished by who owns the task:
 //!
 //! - `refresh_balances` / `refresh_prices` / `refresh_terms` —
@@ -111,17 +115,6 @@ impl AccountStore {
             app_core: None,
             accounts: HashMap::from([(eidola_app_core::EIDOLA_BACKEND_ID.to_string(), cells)]),
         }
-    }
-
-    /// The gateways a whole-store refresh re-reads: every one a surface has
-    /// read for, and always the seeded one, which startup and onboarding show.
-    fn read_gateways(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.accounts.keys().cloned().collect();
-        let seeded = eidola_app_core::EIDOLA_BACKEND_ID.to_string();
-        if !keys.contains(&seeded) {
-            keys.push(seeded);
-        }
-        keys
     }
 
     fn cells(&mut self, backend: &str) -> &mut Cells {
@@ -262,21 +255,20 @@ impl AccountStore {
         cx.notify();
     }
 
-    /// Re-read the balances of every gateway this store has read for — the
-    /// answer to `Change::Account`, which names no backend.
-    pub fn refresh_all_balances(&mut self, cx: &mut Context<Self>) {
-        let keys = self.read_gateways();
-        for key in keys {
-            self.refresh_balances(&key, cx);
+    /// Answer `Change::Account(backend)`: re-read **that** gateway's balance,
+    /// and only if a surface has read it — an event at one gateway never
+    /// becomes a request at another, and a gateway nothing has shown is read
+    /// when a surface asks for it.
+    pub fn on_account_changed(&mut self, backend: &str, cx: &mut Context<Self>) {
+        if self.accounts.contains_key(backend) {
+            self.refresh_balances(backend, cx);
         }
     }
 
-    /// Re-read the prices of every gateway this store has read for.
-    pub fn refresh_all_prices(&mut self, cx: &mut Context<Self>) {
-        let keys = self.read_gateways();
-        for key in keys {
-            self.refresh_prices(&key, cx);
-        }
+    /// Whether a surface has read anything for `backend` (test seam).
+    #[doc(hidden)]
+    pub fn has_read_for_test(&self, backend: &str) -> bool {
+        self.accounts.contains_key(backend)
     }
 
     /// Test-only: put the terms cell in an arbitrary state so a behavior test

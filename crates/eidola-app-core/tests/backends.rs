@@ -436,7 +436,7 @@ fn openai_backend_chat_sends_bearer_no_spend_and_records_backend() {
         // No Wallet emissions — nothing was spent.
         let changes = drain(&mut rx);
         assert!(
-            !changes.contains(&Change::Wallet),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
             "external turns must not touch the wallet: {changes:?}"
         );
         assert!(changes.contains(&Change::Record), "got {changes:?}");

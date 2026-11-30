@@ -18886,7 +18886,9 @@ fn backends_a_trust_row_verb_that_unmounts_itself_hands_the_keyboard_back(cx: &m
 /// in place.** Adding a gateway under the name of one removed while it held
 /// an account is refused (`BackendRestorable`), and the add form offers to
 /// restore it: pressed, the removed gateway returns with its account, and
-/// the form closes. (Real core: the holdings and the refusal are app-core's.)
+/// the form closes. Restore is pressed from the keyboard: it lives in the
+/// refusal the press clears, so it goes at once, and hands the keyboard to
+/// the page. (Real core: the holdings and the refusal are app-core's.)
 #[gpui::test]
 fn backends_a_gateway_removed_with_an_account_is_restored_from_the_add_form(
     cx: &mut TestAppContext,
@@ -18926,6 +18928,7 @@ fn backends_a_gateway_removed_with_an_account_is_restored_from_the_add_form(
     });
     let pane = view.read_with(cx, |v, _| v.backends_pane());
     cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
         pane.update(cx, |p, cx| p.begin_add(AddKind::EidolaGateway, window, cx));
         let (id_in, _, _) = pane.read(cx).add_inputs_for_test().expect("the form");
         id_in.update(cx, |s, cx| s.set_value("staging", window, cx));
@@ -18945,7 +18948,26 @@ fn backends_a_gateway_removed_with_an_account_is_restored_from_the_add_form(
         assert_eq!(p.adding(), Some(AddKind::EidolaGateway), "the form stays")
     });
 
-    pane.update(cx, |p, cx| p.restore_from_add("staging".into(), cx));
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let restore = pane
+        .read_with(cx, |p, _| p.add_restore_focus_for_test())
+        .expect("the refusal's Restore painted");
+    cx.update_window(window, |_, window, cx| window.focus(&restore, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/add/restore");
+    assert!(
+        stores
+            .backends
+            .read_with(cx, |b, _| b.op_error(&BackendOp::Add).is_none()),
+        "the press cleared the refusal Restore lives in"
+    );
+    assert!(
+        cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap(),
+        "Restore took itself away under the keyboard, so it owed the keyboard back"
+    );
     wait_until(cx, "the form closes once restored", |cx| {
         pane.read_with(cx, |p, _| p.adding().is_none())
     });
@@ -18962,6 +18984,374 @@ fn backends_a_gateway_removed_with_an_account_is_restored_from_the_add_form(
             .expect("read the account")
             .has_account(),
         "the account came back with it"
+    );
+}
+
+/// A server that counts the connections made to it and answers none: a
+/// gateway's request counter. Every read a store sends it is one more
+/// connection, whatever the client then makes of the silence.
+struct CountingGateway {
+    url: String,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingGateway {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        Self {
+            url: format!("https://127.0.0.1:{port}/v1"),
+            hits,
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A real core whose seeded gateway and two added ones (`gw-a`, `gw-b`) are
+/// each a [`CountingGateway`], every one with an account linked.
+fn three_counted_gateways() -> (
+    std::sync::Arc<AppCore>,
+    tempfile::TempDir,
+    [CountingGateway; 3],
+) {
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    let gateways = [
+        CountingGateway::start(),
+        CountingGateway::start(),
+        CountingGateway::start(),
+    ];
+    core.runtime()
+        .block_on(core.set_base_url("eidola", gateways[0].url.clone()))
+        .expect("point the seeded gateway at its counter");
+    for (id, gateway) in [("gw-a", &gateways[1]), ("gw-b", &gateways[2])] {
+        core.runtime()
+            .block_on(core.add_backend(eidola_app_core::NewBackend {
+                id: id.into(),
+                kind: eidola_app_core::BackendKind::Eidola,
+                display_name: String::new(),
+                base_url: Some(gateway.url.clone()),
+                api_key: None,
+                model_overrides: None,
+            }))
+            .expect("add the gateway");
+    }
+    for id in ["eidola", "gw-a", "gw-b"] {
+        core.runtime()
+            .block_on(core.set_account_credentials(id, "acct".into(), "secret".into()))
+            .expect("link an account");
+    }
+    (core, dir, gateways)
+}
+
+/// Long enough for a connection a store set off to have reached its server.
+fn let_requests_land(cx: &mut TestAppContext) {
+    for _ in 0..8 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+/// **An event at one gateway is answered at that gateway alone.** After the
+/// Account and Wallet panes have shown two gateways, an account change and a
+/// wallet change at `gw-a` (an issuance, a spend, a refund, a provisioner
+/// pass — every one is announced as these two, naming its gateway) re-read
+/// `gw-a`'s balance and nothing at `gw-b`; and a lagged bus, which names no
+/// gateway, asks no gateway anything. Counted at the gateways themselves.
+#[gpui::test]
+fn an_event_at_one_gateway_is_answered_at_that_gateway_alone(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir, [seeded, gw_a, gw_b]) = three_counted_gateways();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+
+    // Launch has read every catalog (the added gateways' after their
+    // delays), and the panes have shown both added gateways.
+    stores.models.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry is read", |cx| {
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test("gw-b") > 0)
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    for id in ["gw-a", "gw-b"] {
+        stores
+            .account
+            .update(cx, |s, cx| s.refresh_balances(id, cx));
+        stores.wallet.update(cx, |s, cx| s.refresh(id, cx));
+    }
+    wait_until(cx, "both balances and every catalog answer", |cx| {
+        stores.account.read_with(cx, |s, _| {
+            !s.balances("gw-a").is_loading() && !s.balances("gw-b").is_loading()
+        }) && stores.models.read_with(cx, |m, _| {
+            ["eidola", "gw-a", "gw-b"]
+                .iter()
+                .all(|id| m.catalog(id).error().is_some())
+        })
+    });
+    let_requests_land(cx);
+    let (a0, b0, s0) = (gw_a.hits(), gw_b.hits(), seeded.hits());
+    assert!(
+        a0 > 0 && b0 > 0,
+        "each gateway counted its read: {a0}, {b0}"
+    );
+
+    for change in [
+        Change::Account("gw-a".into()),
+        Change::Wallet("gw-a".into()),
+    ] {
+        cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(change), cx));
+    }
+    stores.account.read_with(cx, |s, _| {
+        assert!(
+            s.balances("gw-a").is_loading(),
+            "gw-a's balance is asked again"
+        );
+        assert!(
+            !s.balances("gw-b").is_loading(),
+            "gw-b's is not: the event was not about it"
+        );
+    });
+    wait_until(cx, "gw-a's balance answers again", |cx| {
+        stores
+            .account
+            .read_with(cx, |s, _| !s.balances("gw-a").is_loading())
+    });
+    let_requests_land(cx);
+    assert!(gw_a.hits() > a0, "gw-a was asked again");
+    assert_eq!(gw_b.hits(), b0, "gw-b heard nothing of gw-a's event");
+    assert_eq!(seeded.hits(), s0, "nor did the seeded gateway");
+
+    // A lag names no gateway, so it asks none: the catalogs' routes are
+    // where they were, and the account store is not re-read.
+    let (a1, b1) = (gw_a.hits(), gw_b.hits());
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, None, cx));
+    stores.account.read_with(cx, |s, _| {
+        assert!(!s.balances("gw-a").is_loading() && !s.balances("gw-b").is_loading())
+    });
+    let_requests_land(cx);
+    assert_eq!(
+        (gw_a.hits(), gw_b.hits(), seeded.hits()),
+        (a1, b1, s0),
+        "a lagged bus is no gateway's event"
+    );
+}
+
+/// **A catalog is fetched again only when its own backend's route moved, and
+/// the added gateways' first fetches are spread out at launch.** The seeded
+/// gateway's catalog is fetched at once and the added ones' only once their
+/// own delays have passed; a write moving `gw-a`'s address fetches `gw-a`'s
+/// catalog at its new address and nothing at `gw-b`; a write that moves no
+/// route (a display name) fetches nothing; and a key replaced through the
+/// store fetches that backend's catalog alone. Counted at the servers.
+#[gpui::test]
+fn a_write_to_one_backends_row_fetches_that_catalog_alone(cx: &mut TestAppContext) {
+    use eidola_app_core::BackendUpdate;
+
+    cx.executor().allow_parking();
+    let (core, dir, [seeded, gw_a, gw_b]) = three_counted_gateways();
+    let openai = CountingGateway::start();
+    core.runtime()
+        .block_on(core.add_backend(eidola_app_core::NewBackend {
+            id: "oa".into(),
+            kind: eidola_app_core::BackendKind::OpenAi,
+            display_name: String::new(),
+            base_url: Some(openai.url.replace("https://", "http://")),
+            api_key: Some("first".into()),
+            model_overrides: None,
+        }))
+        .expect("add an OpenAI-compatible backend");
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    let fetches = |cx: &mut TestAppContext, id: &str| {
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test(id))
+    };
+    let settled = |cx: &mut TestAppContext, ids: &[&str]| {
+        stores.models.read_with(cx, |m, _| {
+            ids.iter().all(|id| {
+                let c = m.catalog(id);
+                !c.is_loading() && (c.has_value() || c.error().is_some())
+            })
+        })
+    };
+
+    // Launch.
+    stores.models.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the seeded catalog answers", |cx| {
+        settled(cx, &["eidola", "oa"])
+    });
+    let_requests_land(cx);
+    assert!(seeded.hits() > 0, "the seeded gateway is read at once");
+    assert_eq!(
+        (gw_a.hits(), gw_b.hits()),
+        (0, 0),
+        "the added gateways wait their own delays"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    wait_until(cx, "every catalog answers", |cx| {
+        settled(cx, &["eidola", "gw-a", "gw-b", "oa"])
+    });
+    let_requests_land(cx);
+    assert!(gw_a.hits() > 0 && gw_b.hits() > 0);
+    let (b0, s0, o0) = (gw_b.hits(), seeded.hits(), openai.hits());
+    let (fa, fb, fs, fo) = (
+        fetches(cx, "gw-a"),
+        fetches(cx, "gw-b"),
+        fetches(cx, "eidola"),
+        fetches(cx, "oa"),
+    );
+
+    // gw-a moves.
+    let moved = CountingGateway::start();
+    core.runtime()
+        .block_on(core.set_base_url("gw-a", moved.url.clone()))
+        .expect("move gw-a");
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
+    wait_until(cx, "gw-a's catalog is fetched at its new address", |cx| {
+        fetches(cx, "gw-a") == fa + 1 && settled(cx, &["gw-a"])
+    });
+    let_requests_land(cx);
+    assert!(moved.hits() > 0, "gw-a's new address was asked");
+    assert_eq!(
+        (
+            fetches(cx, "gw-b"),
+            fetches(cx, "eidola"),
+            fetches(cx, "oa")
+        ),
+        (fb, fs, fo),
+        "no other catalog was fetched"
+    );
+    assert_eq!((gw_b.hits(), seeded.hits(), openai.hits()), (b0, s0, o0));
+
+    // A write that moves no route.
+    core.runtime()
+        .block_on(core.update_backend(
+            "oa".into(),
+            BackendUpdate {
+                display_name: Some("Provider".into()),
+                ..Default::default()
+            },
+        ))
+        .expect("rename oa");
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
+    let_requests_land(cx);
+    assert_eq!(
+        [
+            fetches(cx, "gw-a"),
+            fetches(cx, "gw-b"),
+            fetches(cx, "eidola"),
+            fetches(cx, "oa")
+        ],
+        [fa + 1, fb, fs, fo],
+        "a name is not a route"
+    );
+
+    // A key replaced from here: that backend's catalog alone.
+    stores.backends.update(cx, |s, cx| {
+        s.update_config(
+            "oa".into(),
+            BackendUpdate {
+                api_key: Some(Some("second".into())),
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    wait_until(cx, "oa's catalog is fetched under the new key", |cx| {
+        fetches(cx, "oa") == fo + 1 && settled(cx, &["oa"])
+    });
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
+    let_requests_land(cx);
+    assert_eq!(
+        [
+            fetches(cx, "gw-a"),
+            fetches(cx, "gw-b"),
+            fetches(cx, "eidola")
+        ],
+        [fa + 1, fb, fs],
+    );
+    assert_eq!((gw_b.hits(), seeded.hits()), (b0, s0));
+}
+
+/// **When the gateway the Account pane shows goes away, the one it falls
+/// back to is read** — while the pane is shown. Disabling `gw-a` from
+/// elsewhere moves the page to the seeded gateway, whose prices and balance
+/// are then asked for, as a choice of it would; a pane Settings is not
+/// showing asks nothing.
+#[gpui::test]
+fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir, [seeded, gw_a, _gw_b]) = three_counted_gateways();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry lists both added gateways", |cx| {
+        stores
+            .backends
+            .read_with(cx, |b, _| b.is_enabled("gw-a") && b.is_enabled("gw-b"))
+    });
+    let (_window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AccountView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| {
+        v.pane_activated(cx);
+        v.select_gateway("gw-a", cx);
+    });
+    let_requests_land(cx);
+    assert!(gw_a.hits() > 0, "the chosen gateway is read");
+    let s0 = seeded.hits();
+
+    core.runtime()
+        .block_on(core.set_backend_enabled("gw-a".into(), false))
+        .expect("disable gw-a elsewhere");
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry shows gw-a disabled", |cx| {
+        !stores.backends.read_with(cx, |b, _| b.is_enabled("gw-a"))
+    });
+    view.read_with(cx, |v, cx| assert_eq!(v.backend(cx), "eidola"));
+    let_requests_land(cx);
+    assert!(
+        seeded.hits() > s0,
+        "the gateway the page fell back to was read"
+    );
+
+    // Off the pane, a fallback waits for the pane to be shown.
+    view.update(cx, |v, cx| {
+        v.select_gateway("gw-b", cx);
+        v.pane_deactivated();
+    });
+    let_requests_land(cx);
+    let s1 = seeded.hits();
+    core.runtime()
+        .block_on(core.set_backend_enabled("gw-b".into(), false))
+        .expect("disable gw-b elsewhere");
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry shows gw-b disabled", |cx| {
+        !stores.backends.read_with(cx, |b, _| b.is_enabled("gw-b"))
+    });
+    let_requests_land(cx);
+    assert_eq!(
+        seeded.hits(),
+        s1,
+        "a pane nobody is looking at asks nothing"
     );
 }
 

@@ -35,6 +35,11 @@
 //! BOTH the typed error AND the emitted `Change`s — turning these from
 //! asserted-by-inspection into regression-gated.
 //!
+//! Every `Wallet` and `Account` below names the Eidola backend the write was
+//! at (`Change::Wallet(backend)`, `Change::Account(backend)`), and never
+//! another (`eidola_backends.rs`,
+//! `every_wallet_and_account_change_names_its_gateway_and_contacts_no_other`).
+//!
 //! | Exit point | Writes committed | Emissions | Tested here |
 //! |---|---|---|---|
 //! | `prepare_turn` setup failure (client build / `/v1/models` fetch / attestation flush) | The posted user turn (post committed it) | `Space(id)`, `SpaceIndex` (from post) | `chat_path.rs` (`streaming_setup_failure_keeps_single_space`, `blocking_setup_failure_leaves_the_saved_post`) — the post survives and exactly one space exists (PR #218 review) |

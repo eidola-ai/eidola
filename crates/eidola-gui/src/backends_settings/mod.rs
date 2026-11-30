@@ -640,16 +640,34 @@ impl BackendsSettingsView {
     /// Restore the removed backend an add was refused for
     /// (`AppError::BackendRestorable`), in place: the form waits for it as it
     /// waits for an add, and closes once it has landed.
-    pub fn restore_from_add(&mut self, id: String, cx: &mut Context<Self>) {
+    ///
+    /// Restore lives in the refusal it answers, and the press clears that
+    /// refusal, so Restore goes with it: a press from it hands the keyboard
+    /// to the page.
+    pub fn restore_from_add(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.press_unmounting(ADD_RESTORE_KEY, window, cx, |this, _, cx| {
+            this.hand_restore(id, cx)
+        });
+    }
+
+    /// Hand the restore to the store; whether it was handed.
+    fn hand_restore(&mut self, id: String, cx: &mut Context<Self>) -> bool {
         let Page::Add(form) = &mut self.page else {
-            return;
+            return false;
         };
         if form.submitted.is_some() {
-            return;
+            return false;
         }
         form.submitted = Some(id.clone());
         self.backends.update(cx, |s, cx| s.restore(id, cx));
         cx.notify();
+        true
+    }
+
+    /// Test seam: the handle the add refusal's Restore tracks, once painted.
+    #[doc(hidden)]
+    pub fn add_restore_focus_for_test(&self) -> Option<FocusHandle> {
+        self.row_focus.borrow().get(ADD_RESTORE_KEY).cloned()
     }
 
     /// The open add form's kind, if any (test accessor).
@@ -1141,15 +1159,25 @@ impl BackendsSettingsView {
                 .child(band)
                 .child(
                     h_flex().child(
-                        quiet_verb("add-restore", msg::backends_add_restore(cx, id.clone()), cx)
-                            .probe(
-                                "settings/backends/add/restore",
-                                gpui::Role::Button,
-                                msg::backends_add_restore(cx, id.clone()),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.restore_from_add(id.clone(), cx)
-                            })),
+                        div()
+                            .track_focus(&self.row_focus(ADD_RESTORE_KEY, cx))
+                            .child(
+                                quiet_verb(
+                                    "add-restore",
+                                    msg::backends_add_restore(cx, id.clone()),
+                                    cx,
+                                )
+                                .probe(
+                                    "settings/backends/add/restore",
+                                    gpui::Role::Button,
+                                    msg::backends_add_restore(cx, id.clone()),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.restore_from_add(id.clone(), window, cx)
+                                    },
+                                )),
+                            ),
                     ),
                 )
                 .into_any_element(),
@@ -1566,6 +1594,8 @@ fn list_row_key(id: &str) -> String {
 const ADD_VERB_KEY: &str = "list-add";
 /// The focus key of the add form's Add verb.
 const ADD_SUBMIT_KEY: &str = "add-submit";
+/// The focus key of the add refusal's Restore verb.
+const ADD_RESTORE_KEY: &str = "add-restore";
 
 /// The focus key of whichever registry retry is painted (the failure panel or
 /// the stale strip; never both).

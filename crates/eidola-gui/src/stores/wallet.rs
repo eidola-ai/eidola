@@ -8,8 +8,8 @@
 //!   onboarding stage consults to decide whether to show the plans page.
 //!
 //! Both are refreshed together (one `wallet_lifecycle` + one
-//! `wallet_credentials` call) on `Change::Wallet`, for every gateway the store
-//! has read, and at startup for the seeded one. A read lands in the cell of
+//! `wallet_credentials` call, local reads) on `Change::Wallet(backend)`, for
+//! that gateway only, and at startup for the seeded one. A read lands in the cell of
 //! the gateway it was issued for, so a pane that has switched gateways is
 //! never handed the previous one's listing.
 
@@ -69,17 +69,6 @@ impl WalletStore {
             app_core: None,
             wallets: HashMap::from([(eidola_app_core::EIDOLA_BACKEND_ID.to_string(), cells)]),
         }
-    }
-
-    /// The gateways a whole-store refresh re-reads: every one a surface has
-    /// read for, and always the seeded one, which startup and onboarding show.
-    fn read_gateways(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.wallets.keys().cloned().collect();
-        let seeded = eidola_app_core::EIDOLA_BACKEND_ID.to_string();
-        if !keys.contains(&seeded) {
-            keys.push(seeded);
-        }
-        keys
     }
 
     fn cells(&mut self, backend: &str) -> &mut Cells {
@@ -176,10 +165,20 @@ impl WalletStore {
         cx.notify();
     }
 
-    /// Refresh every gateway this store has read for — the answer to
-    /// `Change::Wallet`, which names no backend.
+    /// Answer `Change::Wallet(backend)`: re-read that gateway's listing, if a
+    /// surface has read it. (A listing is a local read; it is scoped all the
+    /// same, so the store's answer to an event is about that event's gateway.)
+    pub fn on_wallet_changed(&mut self, backend: &str, cx: &mut Context<Self>) {
+        if self.wallets.contains_key(backend) {
+            self.refresh(backend, cx);
+        }
+    }
+
+    /// Re-read every gateway's listing this store holds — local reads only,
+    /// the answer to a lagged bus, which may have dropped any of their
+    /// changes.
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
-        let keys = self.read_gateways();
+        let keys: Vec<String> = self.wallets.keys().cloned().collect();
         for key in keys {
             self.refresh(&key, cx);
         }

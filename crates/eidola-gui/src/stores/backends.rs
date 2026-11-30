@@ -30,6 +30,15 @@ use tokio::sync::oneshot;
 use crate::bridge::bridge;
 use crate::loadable::Loadable;
 
+/// This store's own write replaced the API key of the backend named — the
+/// one change to a row no snapshot of it shows (`has_api_key` stays `true`),
+/// so the model catalog fetched under the old key is fetched again, for that
+/// backend alone. Emitted once the write has committed.
+#[derive(Clone, Debug)]
+pub struct RowWritten(pub String);
+
+impl gpui::EventEmitter<RowWritten> for BackendsStore {}
+
 /// The control a refused registry write is reported under.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BackendOp {
@@ -288,7 +297,8 @@ impl BackendsStore {
     pub fn update_config(&mut self, id: String, update: BackendUpdate, cx: &mut Context<Self>) {
         let key = format!("update:{id}");
         let op = BackendOp::Update(id.clone());
-        self.run_op(key, op, None, cx, move |c| async move {
+        let written = update.api_key.is_some().then(|| RowWritten(id.clone()));
+        self.run_op_announcing(key, op, None, written, cx, move |c| async move {
             c.update_backend(id, update).await
         });
     }
@@ -533,6 +543,22 @@ impl BackendsStore {
         F: FnOnce(Arc<AppCore>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), AppError>> + Send + 'static,
     {
+        self.run_op_announcing(key, op, undo, None, cx, f);
+    }
+
+    /// [`Self::run_op`], emitting `written` once the write has committed.
+    fn run_op_announcing<F, Fut>(
+        &mut self,
+        key: String,
+        op: BackendOp,
+        undo: Option<Undo>,
+        written: Option<RowWritten>,
+        cx: &mut Context<Self>,
+        f: F,
+    ) where
+        F: FnOnce(Arc<AppCore>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), AppError>> + Send + 'static,
+    {
         self.op_errors.remove(&op);
         cx.notify();
         let Some(core) = self.app_core.clone() else {
@@ -542,12 +568,19 @@ impl BackendsStore {
         let task = cx.spawn(async move |this, cx| {
             let result = bridge(core, f).await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(e) = result {
-                    if let Some(undo) = undo {
-                        this.take_back(undo);
+                match result {
+                    Err(e) => {
+                        if let Some(undo) = undo {
+                            this.take_back(undo);
+                        }
+                        this.op_errors.insert(op, e);
+                        this.refresh(cx);
                     }
-                    this.op_errors.insert(op, e);
-                    this.refresh(cx);
+                    Ok(()) => {
+                        if let Some(written) = written {
+                            cx.emit(written);
+                        }
+                    }
                 }
                 this.op_tasks.remove(&slot_key);
                 cx.notify();

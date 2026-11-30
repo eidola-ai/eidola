@@ -1,6 +1,12 @@
-//! `ModelsStore` — the per-backend model catalogs, refreshed at launch, on
-//! `Change::Config` (a base-URL flip points at a different eidola catalog),
-//! and on `Change::Backends` (the set of destinations changed).
+//! `ModelsStore` — the per-backend model catalogs, read at launch, and on
+//! `Change::Config` and `Change::Backends` for **the backends whose route
+//! moved and no other**: a new row, or one whose address, transport,
+//! overrides or trust changed, is fetched again; every other catalog stands.
+//! A catalog fetch is a request to that backend's server, and a write about
+//! one backend answered at every backend would line them up in time. A key
+//! replaced from this app is the one change no snapshot shows, so
+//! `BackendsStore` says so ([`super::backends::RowWritten`]) and that row
+//! alone is fetched again.
 //!
 //! One [`BackendCatalog`] per enabled *fetch-based* backend (kinds `eidola`
 //! and `openai` — the ones whose model lists come over HTTP). The `local`
@@ -13,7 +19,7 @@
 //!
 //! This store still owns the fix for wave-2 bug 1 *structurally*: every
 //! fetch lives in its own supersede task slot with no shared busy flag, so
-//! nothing else in flight (notably the startup wallet recovery) can starve
+//! nothing else in flight (a wallet recovery, say) can starve
 //! the first window's model list.
 
 use std::collections::HashMap;
@@ -63,6 +69,16 @@ pub struct ModelsStore {
     /// replace-cancels per key, so a retry supersedes its predecessor
     /// without touching the other backends' fetches.
     fetch_tasks: HashMap<String, Task<()>>,
+    /// The route each standing catalog was fetched under (its row's
+    /// route-bearing columns and its trust, [`route_of`]), by backend id.
+    routes: HashMap<String, String>,
+    /// Whether the registry has been reconciled before: the first
+    /// reconciliation is the launch's, where the added gateways' fetches are
+    /// spread out (see [`Self::reconcile_and_fetch`]).
+    reconciled_once: bool,
+    /// Every catalog fetch this store has issued, by backend id (test seam:
+    /// which gateways a signal reached).
+    fetches_issued: HashMap<String, u32>,
 }
 
 impl ModelsStore {
@@ -72,6 +88,9 @@ impl ModelsStore {
             catalogs: Vec::new(),
             list_task: None,
             fetch_tasks: HashMap::new(),
+            routes: HashMap::new(),
+            reconciled_once: false,
+            fetches_issued: HashMap::new(),
         }
     }
 
@@ -96,7 +115,16 @@ impl ModelsStore {
             catalogs,
             list_task: None,
             fetch_tasks: HashMap::new(),
+            routes: HashMap::new(),
+            reconciled_once: false,
+            fetches_issued: HashMap::new(),
         }
+    }
+
+    /// Test seam: how many catalog fetches this store has issued at `id`.
+    #[doc(hidden)]
+    pub fn fetches_issued_for_test(&self, id: &str) -> u32 {
+        self.fetches_issued.get(id).copied().unwrap_or(0)
     }
 
     /// Every fetch-based backend's catalog, in presentation order.
@@ -153,35 +181,49 @@ impl ModelsStore {
         cx.notify();
     }
 
-    /// Full refresh: re-read the backend registry, reconcile the catalog
-    /// set (dropping disabled/removed backends, keeping surviving
-    /// backends' data visible as stale), and re-fetch every catalog.
-    /// Fire-and-notify; the store owns every slot.
+    /// Full refresh: re-read the backend registry (a local read), reconcile
+    /// the catalog set (dropping disabled/removed backends), and fetch the
+    /// catalogs of the backends that are new or whose route changed — and
+    /// only those. A signal about one backend (a write to its row, an
+    /// account written at it) never becomes a fetch at another: the fetch is
+    /// a request to that backend's server, and one backend's event answered
+    /// at every backend lines them up in time. Fire-and-notify; the store
+    /// owns every slot.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        // Mark what we have as in-flight immediately (no blank flash), and
-        // ensure the eidola cell exists so the very first refresh renders an
+        // Ensure the eidola cell exists so the very first refresh renders an
         // honest `Loading` rather than nothing.
         if self.catalogs.is_empty() {
             self.catalogs.push(BackendCatalog {
                 backend: eidola_backend_stub(),
-                models: Loadable::NotLoaded,
+                models: Loadable::Loading,
             });
-        }
-        for cat in &mut self.catalogs {
-            cat.models = std::mem::take(&mut cat.models).to_loading();
         }
 
         // Stage 1: the registry read. Its completion reconciles the catalog
         // set and spawns the per-backend fetches (stage 2).
         self.list_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.list_backends().await }).await;
+            // The registry and each gateway's trust: local reads, the route
+            // a fetch is made under.
+            let result = bridge(core, |c| async move {
+                let backends = c.list_backends().await?;
+                let mut routes = HashMap::new();
+                for b in &backends {
+                    let trust = match b.kind {
+                        BackendKind::Eidola if b.enabled => Some(c.eidola_trust(&b.id).await?),
+                        _ => None,
+                    };
+                    routes.insert(b.id.clone(), route_of(b, trust.as_ref()));
+                }
+                Ok((backends, routes))
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 this.list_task = None;
                 match result {
-                    Ok(backends) => this.reconcile_and_fetch(backends, cx),
+                    Ok((backends, routes)) => this.reconcile_and_fetch(backends, routes, cx),
                     Err(error) => {
                         // The registry itself failed (local DB error —
                         // rare). Surface it on every standing catalog.
@@ -218,14 +260,26 @@ impl ModelsStore {
         cx.notify();
     }
 
-    /// Rebuild the catalog list from a fresh registry read, preserving each
-    /// surviving backend's `Loadable` (already marked stale by `refresh`),
-    /// then kick off every fetch.
-    fn reconcile_and_fetch(&mut self, backends: Vec<BackendInfo>, cx: &mut Context<Self>) {
-        let mut old: HashMap<String, Loadable<Vec<ModelInfo>>> = self
+    /// Rebuild the catalog list from a fresh registry read. A surviving
+    /// backend whose route is unchanged keeps its cell and is not asked
+    /// again; a new one, or one whose route moved, is fetched.
+    ///
+    /// **At launch the added gateways' fetches are spread out**: each waits
+    /// an independent random delay, so the gateways do not see this client
+    /// arrive in the same instant. The seeded gateway's is at once — the
+    /// pickers need it, and a delay on one request alone hides nothing.
+    fn reconcile_and_fetch(
+        &mut self,
+        backends: Vec<BackendInfo>,
+        mut routes: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let launch = !self.reconciled_once;
+        self.reconciled_once = true;
+        let mut old: HashMap<String, BackendCatalog> = self
             .catalogs
             .drain(..)
-            .map(|c| (c.backend.id.clone(), c.models))
+            .map(|c| (c.backend.id.clone(), c))
             .collect();
         for backend in backends {
             if !backend.enabled
@@ -233,25 +287,68 @@ impl ModelsStore {
             {
                 continue;
             }
-            let models = old.remove(&backend.id).unwrap_or(Loadable::NotLoaded);
-            let models = models.to_loading();
             let id = backend.id.clone();
+            let previous = old.remove(&id);
+            let route = routes.remove(&id).unwrap_or_default();
+            // A placeholder (before the first read) is not an answer.
+            let fetch = match &previous {
+                Some(prev) if self.reconciled_answered(prev) => {
+                    self.routes.get(&id) != Some(&route)
+                }
+                _ => true,
+            };
+            self.routes.insert(id.clone(), route);
+            let models = match previous {
+                Some(prev) if !fetch => prev.models,
+                Some(prev) => prev.models.to_loading(),
+                None => Loadable::Loading,
+            };
             self.catalogs.push(BackendCatalog { backend, models });
-            self.spawn_fetch(id, cx);
+            if fetch {
+                if launch && kind_is_added_gateway(&self.catalogs, &id) {
+                    self.spawn_fetch_after(id, launch_spread(), cx);
+                } else {
+                    self.spawn_fetch(id, cx);
+                }
+            }
         }
         // Dropped backends' fetch slots die here too (removed from the map
         // via retain), cancelling any in-flight fetch for them.
         let live: Vec<String> = self.catalogs.iter().map(|c| c.backend.id.clone()).collect();
         self.fetch_tasks.retain(|id, _| live.contains(id));
+        self.routes.retain(|id, _| live.contains(id));
+    }
+
+    /// Whether a surviving catalog cell is an answer (or a fetch for one is
+    /// on its way) rather than the placeholder or a stub.
+    fn reconciled_answered(&self, prev: &BackendCatalog) -> bool {
+        prev.models.has_value()
+            || prev.models.error().is_some()
+            || self.fetch_tasks.contains_key(&prev.backend.id)
     }
 
     /// Spawn (replace-cancels) the model fetch for one backend id.
     fn spawn_fetch(&mut self, backend_id: String, cx: &mut Context<Self>) {
+        self.spawn_fetch_after(backend_id, std::time::Duration::ZERO, cx);
+    }
+
+    /// The fetch for one backend id after `delay` (replace-cancels; the
+    /// delay is part of the slot, so a newer fetch replaces a waiting one).
+    fn spawn_fetch_after(
+        &mut self,
+        backend_id: String,
+        delay: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
+        *self.fetches_issued.entry(backend_id.clone()).or_default() += 1;
         let slot_key = backend_id.clone();
         let task = cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
             let id = backend_id.clone();
             let result = bridge(core, move |c| async move { c.backend_models(id).await }).await;
             let _ = this.update(cx, |this, cx| {
@@ -268,4 +365,36 @@ impl ModelsStore {
         });
         self.fetch_tasks.insert(slot_key, task);
     }
+}
+
+/// The route a fetch of `backend`'s catalog is made under: every column of
+/// its row that moves where or how it is reached, and a gateway's whole
+/// trust snapshot. Two equal routes are answered by one fetch.
+fn route_of(backend: &BackendInfo, trust: Option<&eidola_app_core::EidolaTrust>) -> String {
+    format!(
+        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}",
+        backend.kind,
+        backend.base_url,
+        backend.has_api_key,
+        backend.model_overrides,
+        backend.transport,
+        backend.resolved_transport,
+        trust,
+    )
+}
+
+/// Whether `id` names an added Eidola gateway among `catalogs`.
+fn kind_is_added_gateway(catalogs: &[BackendCatalog], id: &str) -> bool {
+    id != eidola_app_core::EIDOLA_BACKEND_ID
+        && catalogs
+            .iter()
+            .any(|c| c.backend.id == id && c.backend.kind == BackendKind::Eidola)
+}
+
+/// An independent random delay, one to fifteen seconds, for one added
+/// gateway's first fetch at launch.
+fn launch_spread() -> std::time::Duration {
+    use rand_core::RngCore as _;
+    let ms = 1_000 + rand_core::OsRng.next_u64() % 14_000;
+    std::time::Duration::from_millis(ms)
 }

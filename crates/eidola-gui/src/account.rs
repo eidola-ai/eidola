@@ -53,6 +53,9 @@ pub struct AccountView {
     /// The gateway the page last showed — what a change of [`Self::backend`]
     /// is noticed against.
     shown: String,
+    /// Whether Settings is showing this pane (between `pane_activated` and
+    /// `pane_deactivated`).
+    active: bool,
     /// Bumped whenever the page starts showing another gateway. A view-owned
     /// task captures it as it leaves and lands only if it still matches.
     selection_generation: u64,
@@ -91,8 +94,13 @@ impl AccountView {
             cx.observe(&account, |_, _, cx| cx.notify()),
             // The registry decides which gateways can be chosen; a chosen one
             // that is disabled or removed falls back to the first enabled.
+            // It is then read — while the pane is the one Settings shows, since
+            // a page nobody is looking at has no reason to ask a gateway
+            // anything; activation reads it otherwise.
             cx.observe(&backends, |this, _, cx| {
-                this.sync_selection(cx);
+                if this.sync_selection(cx) && this.active {
+                    this.read_gateway(cx);
+                }
                 cx.notify();
             }),
             cx.subscribe_in(
@@ -127,6 +135,7 @@ impl AccountView {
             selected: seeded.clone(),
             shown: seeded,
             selection_generation: 0,
+            active: false,
             confirm_reset: false,
             checkout_pending: None,
             checkout_error: None,
@@ -159,8 +168,14 @@ impl AccountView {
     /// quickly replaces an in-flight read rather than stacking on it, and a
     /// re-read over a value renders `Loaded { stale }` — never a blank.
     pub fn pane_activated(&mut self, cx: &mut Context<Self>) {
+        self.active = true;
         self.sync_selection(cx);
         self.read_gateway(cx);
+    }
+
+    /// Settings has moved off this pane.
+    pub fn pane_deactivated(&mut self) {
+        self.active = false;
     }
 
     /// Ask for everything the page shows about the chosen gateway.
@@ -512,7 +527,6 @@ impl AccountView {
 
 impl Render for AccountView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_selection(cx);
         self.sync_account_credential_inputs(window, cx);
         let theme = cx.theme();
         let backend = self.backend(cx);

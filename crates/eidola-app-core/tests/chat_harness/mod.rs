@@ -1166,6 +1166,9 @@ pub struct MockServer {
     /// was refused before it did any work read this rather than `chat_hits`,
     /// which only notices once the turn is fully prepared.
     models_hits: Arc<AtomicU64>,
+    /// Every connection accepted, whatever it asked: the count a test reads
+    /// to say a gateway was sent nothing at all.
+    connections: Arc<AtomicU64>,
     /// The issuance switches the server was started with.
     issuance: IssuanceKnobs,
     /// The one-shot declared-request refusal the server was started with.
@@ -1245,6 +1248,10 @@ impl MockServer {
         for held in held {
             self.issuer.record_issuance(held);
         }
+    }
+    /// Every connection accepted (see `connections`).
+    pub fn connections(&self) -> u64 {
+        self.connections.load(Ordering::SeqCst)
     }
     /// Catalogue fetches (see `models_hits`).
     pub fn models_hits(&self) -> u64 {
@@ -1904,8 +1911,10 @@ pub async fn start(config: MockConfig) -> MockServer {
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let refund_hits = Arc::new(AtomicU64::new(0));
     let models_hits = Arc::new(AtomicU64::new(0));
+    let connections = Arc::new(AtomicU64::new(0));
 
     let task = {
+        let connections = connections.clone();
         let issuer = issuer.clone();
         let chat_hits = chat_hits.clone();
         let chat_bodies = chat_bodies.clone();
@@ -1930,6 +1939,7 @@ pub async fn start(config: MockConfig) -> MockServer {
                 let Ok((stream, _)) = accepted else {
                     break;
                 };
+                connections.fetch_add(1, Ordering::SeqCst);
                 let issuer = issuer.clone();
                 let config = config.clone();
                 let chat_hits = chat_hits.clone();
@@ -1974,6 +1984,7 @@ pub async fn start(config: MockConfig) -> MockServer {
         refund_hits,
         issuer,
         models_hits,
+        connections,
         issuance,
         refuse_next_declared,
         _task: task,

@@ -329,10 +329,18 @@ pub fn install_bus_bridge(stores: &Stores, preferred_languages: Vec<String>, cx:
                     change: Change::Backends,
                     ..
                 }) => account.update(cx, |a, cx| a.refresh_backends(cx)),
+                // The phone shows the seeded gateway's wallet only; another
+                // gateway's event is not its to answer.
                 Ok(ChangeEvent {
-                    change: Change::Wallet | Change::Account,
+                    change: Change::Wallet(backend) | Change::Account(backend),
                     ..
-                }) => wallet.update(cx, |w, cx| w.on_changed(cx)),
+                }) => {
+                    if backend == super::account_store::EIDOLA_BACKEND {
+                        wallet.update(cx, |w, cx| w.on_changed(cx))
+                    } else {
+                        Ok(())
+                    }
+                }
                 Ok(event) => spaces.update(cx, |s, cx| s.on_change(&event, cx)),
                 Err(RecvError::Lagged(_)) => {
                     account

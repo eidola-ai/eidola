@@ -850,6 +850,81 @@ fn a_stalled_gateway_delays_no_other_gateways_provisioning() {
     });
 }
 
+/// **What happens at one gateway is announced as that gateway's, and asks
+/// nothing of another.** An issuance, a turn's spend, a stranded hold's
+/// recovery and a provisioner pass at the other backend each emit
+/// `Account` and `Wallet` naming it, never the default backend, and the
+/// default backend's server is sent nothing at all — so a subscriber that
+/// answers each change at the gateway it names cannot be led to ask another.
+#[test]
+fn every_wallet_and_account_change_names_its_gateway_and_contacts_no_other() {
+    run(|| {
+        let config = mid_epoch();
+        let (mock_a, mock_b, core, _dir) = two_backends(
+            config.clone(),
+            MockConfig {
+                refund: RefundMode::FailFirst(1),
+                ..config
+            },
+        );
+        with_account(&core);
+        with_other_account(&core);
+        let mut rx = core.subscribe_changes();
+        let quiet = mock_a.connections();
+
+        // An explicit issuance.
+        core.runtime()
+            .block_on(core.account_allocate(OTHER, 100_000))
+            .expect("a small credential at the other backend");
+        // A spend whose refund is lost, so it is stranded...
+        let _ = core
+            .runtime()
+            .block_on(core.chat("hello".into(), on_other(), None));
+        // ...and recovered.
+        let _ = core
+            .runtime()
+            .block_on(core.recover_spending_credentials(OTHER));
+        // A provisioner pass, which issues: the backend has spent and holds
+        // little.
+        let outcome = core
+            .runtime()
+            .block_on(core.test_provision_once(OTHER))
+            .expect("a pass");
+        assert!(
+            matches!(outcome, ProvisionOutcome::Issued { .. }),
+            "{outcome:?}"
+        );
+
+        let seen = changes(&mut rx);
+        let named: Vec<&str> = seen
+            .iter()
+            .filter_map(|c| match c {
+                Change::Account(b) | Change::Wallet(b) => Some(b.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            seen.contains(&Change::Account(OTHER.into()))
+                && seen.contains(&Change::Wallet(OTHER.into())),
+            "the issuance and the spend were announced: {seen:?}"
+        );
+        assert!(
+            named.iter().all(|b| *b == OTHER),
+            "every wallet and account change names the gateway it happened at: {seen:?}"
+        );
+        assert!(mock_b.chat_hits() > 0 && mock_b.issuance_debits() >= 2);
+        assert!(
+            mock_b.refund_hits() >= 2,
+            "the hold was stranded once and recovered"
+        );
+        assert_eq!(
+            mock_a.connections(),
+            quiet,
+            "the default backend's server was sent nothing"
+        );
+    });
+}
+
 fn listed(core: &AppCore, id: &str) -> bool {
     core.runtime()
         .block_on(core.list_backends())

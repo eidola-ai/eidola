@@ -206,27 +206,12 @@ pub fn run_with(opts: LaunchOptions) {
         // the first request that needs it, as app-core intends.
         stores.network.update(cx, |s, cx| s.refresh(cx));
 
-        // Best-effort recovery of any in-flight credentials left over from a
-        // previous run that crashed mid-spend. Owned by the WalletStore; the
-        // result surfaces on the wallet view next time the user opens it.
-        // Every Eidola gateway's: a spend can be left unsettled on any of
-        // them.
-        let core = stores.app_core().expect("a running app has a core");
-        let gateways: Vec<String> = core
-            .runtime()
-            .block_on(core.list_backends())
-            .map(|list| {
-                list.into_iter()
-                    .filter(|b| b.kind == eidola_app_core::BackendKind::Eidola)
-                    .map(|b| b.id)
-                    .collect()
-            })
-            .unwrap_or_else(|_| vec![eidola_app_core::EIDOLA_BACKEND_ID.to_string()]);
+        // The seeded gateway's wallet listing (a local read). Recovering
+        // holds left in flight by a previous run is each gateway's
+        // provisioner loop's, on that gateway's own random schedule: asking
+        // every gateway here, at launch, would line them up in time.
         stores.wallet.update(cx, |s, cx| {
-            for gateway in &gateways {
-                s.refresh(gateway, cx);
-                s.recover(gateway, cx, |_, _, _| {});
-            }
+            s.refresh(eidola_app_core::EIDOLA_BACKEND_ID, cx)
         });
 
         cx.set_global(AppGlobal {

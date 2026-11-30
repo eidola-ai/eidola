@@ -1160,7 +1160,7 @@ fn router_selection_drops_the_participants_it_did_not_choose() {
         assert!(
             !events
                 .iter()
-                .any(|c| matches!(c, eidola_app_core::changes::Change::Wallet)),
+                .any(|c| matches!(c, eidola_app_core::changes::Change::Wallet(_))),
             "a local router spends nothing; got {events:?}"
         );
         assert_eq!(

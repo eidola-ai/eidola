@@ -170,6 +170,9 @@ impl SettingsView {
         if self.activated == Some(pane) {
             return;
         }
+        if self.activated == Some(SettingsPane::Account) {
+            self.account.update(cx, |v, _| v.pane_deactivated());
+        }
         self.activated = Some(pane);
         match pane {
             SettingsPane::Account => self.account.update(cx, |v, cx| v.pane_activated(cx)),

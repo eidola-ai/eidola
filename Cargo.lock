@@ -3377,6 +3377,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-service-management",
+ "rand_core 0.6.4",
  "rustls",
  "rustls-rustcrypto",
  "serde",

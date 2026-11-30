@@ -77,8 +77,8 @@ fn backed_stores(cx: &mut TestAppContext) -> (Stores, Backing) {
 fn launch_order_does_not_starve_models(cx: &mut TestAppContext) {
     let (stores, _backing) = backed_stores(cx);
 
-    // Launch sequence, in the order `lib.rs::run()` issues it: startup wallet
-    // recovery first, then the first chat window triggers the models refresh.
+    // A wallet recovery in flight (the Wallet pane's Recover), then the first
+    // chat window triggers the models refresh.
     stores.wallet.update(cx, |s, cx| {
         s.refresh(eidola_app_core::EIDOLA_BACKEND_ID, cx);
         s.recover(eidola_app_core::EIDOLA_BACKEND_ID, cx, |_, _, _| {});
@@ -105,44 +105,47 @@ fn launch_order_does_not_starve_models(cx: &mut TestAppContext) {
     });
 }
 
-/// The bus bridge dispatch: a `Change::Wallet` must drive
-/// `WalletStore::refresh` (and only the wallet store). Exercises the bridge's
-/// routing logic via the `dispatch_change_for_test` seam — deterministic, no
-/// dependence on the tokio→gpui plumbing's timing (which the running app
-/// exercises). A `Lagged` (`None`) refreshes everything.
+/// The bus bridge dispatch: a `Change::Wallet` naming a gateway the wallet
+/// store holds must drive `WalletStore::refresh` for it (and only the wallet
+/// store). Exercises the bridge's routing logic via the
+/// `dispatch_change_for_test` seam — deterministic, no dependence on the
+/// tokio→gpui plumbing's timing (which the running app exercises). A
+/// `Lagged` (`None`) re-reads the local stores and the catalogs, never the
+/// account store, whose reads go to the gateways.
 #[gpui::test]
 fn bus_bridge_dispatches_wallet_change(cx: &mut TestAppContext) {
     let (stores, _backing) = backed_stores(cx);
+    let seeded = eidola_app_core::EIDOLA_BACKEND_ID;
 
-    // Idle to start: nothing refreshed yet.
-    stores.wallet.read_with(cx, |w, _| {
-        assert!(!w.is_loading(eidola_app_core::EIDOLA_BACKEND_ID))
-    });
-    stores.account.read_with(cx, |a, _| {
-        assert!(!a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading())
-    });
+    // A surface has read the seeded gateway's wallet.
+    stores.wallet.update(cx, |s, cx| s.refresh(seeded, cx));
+    stores
+        .account
+        .read_with(cx, |a, _| assert!(!a.balances(seeded).is_loading()));
 
     // A wallet change routes only to the wallet store.
-    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Wallet), cx));
+    cx.update(|cx| {
+        stores::dispatch_change_for_test(&stores, Some(Change::Wallet(seeded.into())), cx)
+    });
     stores.wallet.read_with(cx, |w, _| {
         assert!(
-            w.is_loading(eidola_app_core::EIDOLA_BACKEND_ID),
+            w.is_loading(seeded),
             "a Change::Wallet must drive WalletStore::refresh"
         );
     });
     stores.account.read_with(cx, |a, _| {
         assert!(
-            !a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading(),
+            !a.balances(seeded).is_loading(),
             "a Change::Wallet must NOT touch the account store"
         );
     });
 
-    // A `Lagged` signal (None) refreshes everything — every store kicks a
-    // fresh load.
+    // A `Lagged` signal (None) re-reads the catalogs, and asks no gateway
+    // for an account read.
     cx.update(|cx| stores::dispatch_change_for_test(&stores, None, cx));
-    stores.account.read_with(cx, |a, _| {
-        assert!(a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading())
-    });
+    stores
+        .account
+        .read_with(cx, |a, _| assert!(!a.balances(seeded).is_loading()));
     stores
         .models
         .read_with(cx, |m, _| assert!(m.models().is_loading()));

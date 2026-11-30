@@ -67,10 +67,16 @@ pub enum Change {
     /// credentials, default model, trusted measurements, …).
     Config,
     /// Account-level balance or lifecycle changed (allocation moved credits
-    /// from the account into a credential).
-    Account,
-    /// Wallet-level credential changed (issuance, spend start, refund, recovery).
-    Wallet,
+    /// from the account into a credential), at the Eidola backend named.
+    ///
+    /// **Carries the backend it is about**, and a subscriber contacts only
+    /// that backend in answer: an event at one gateway answered with reads
+    /// at every gateway would line their accounts up in time, which is the
+    /// one thing the per-gateway provisioner schedules exist to prevent.
+    Account(String),
+    /// Wallet-level credential changed (issuance, spend start, refund,
+    /// recovery) at the Eidola backend named — scoped like [`Change::Account`].
+    Wallet(String),
     /// The space index changed: a space was created, archived, renamed, or
     /// auto-titled.
     SpaceIndex,

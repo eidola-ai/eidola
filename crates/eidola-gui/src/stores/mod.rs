@@ -283,6 +283,13 @@ impl Stores {
         let config = cx.new(|_| ConfigStore::new(app_core.clone()));
         let backends = cx.new(|_| BackendsStore::new(app_core.clone()));
         let models = cx.new(|_| ModelsStore::new(app_core.clone()));
+        // A key replaced here is fetched again under the new key, at that
+        // backend alone ([`backends::RowWritten`]).
+        let weak_models = models.downgrade();
+        cx.subscribe(&backends, move |_, backends::RowWritten(id), cx| {
+            let _ = weak_models.update(cx, |m, cx| m.refresh_backend(id.clone(), cx));
+        })
+        .detach();
         let local_models = cx.new(|_| LocalModelsStore::new(app_core.clone()));
         let account = cx.new(|_| AccountStore::new(app_core.clone()));
         let wallet = cx.new(|_| WalletStore::new(app_core.clone()));
@@ -591,15 +598,18 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
             // A base-URL flip invalidates the model list (different upstream).
             stores.models.update(cx, |s, cx| s.refresh(cx));
         }
-        // Neither names a gateway, so every gateway a surface has read for
-        // re-reads.
-        Change::Account => {
+        // Each names the gateway it is about, and only that gateway is asked
+        // again: an issuance at one gateway answered with balance reads at
+        // every gateway would line their accounts up in time.
+        Change::Account(backend) => {
             stores
                 .account
-                .update(cx, |s, cx| s.refresh_all_balances(cx));
+                .update(cx, |s, cx| s.on_account_changed(&backend, cx));
         }
-        Change::Wallet => {
-            stores.wallet.update(cx, |s, cx| s.refresh_all(cx));
+        Change::Wallet(backend) => {
+            stores
+                .wallet
+                .update(cx, |s, cx| s.on_wallet_changed(&backend, cx));
         }
         // The listing, and — because a rename emits this and nothing else —
         // every live space's cached reverse index, whose rows carry the
@@ -719,10 +729,10 @@ fn refresh_everything(stores: &Stores, cx: &mut App) {
     stores.backends.update(cx, |s, cx| s.refresh(cx));
     stores.models.update(cx, |s, cx| s.refresh(cx));
     stores.local_models.update(cx, |s, cx| s.refresh(cx));
-    stores.account.update(cx, |s, cx| {
-        s.refresh_all_balances(cx);
-        s.refresh_all_prices(cx);
-    });
+    // Not the account store: its reads go to the gateways, and a lag is no
+    // gateway's event — reading every gateway's balance at once would line
+    // their accounts up. A surface showing one reads it when it is shown,
+    // and offers its own Refresh. The wallets are local reads.
     stores.wallet.update(cx, |s, cx| s.refresh_all(cx));
     // The index *and* the live conversations. A store refresh re-reads only
     // the Library listing, so before this a lag that swallowed a rename left

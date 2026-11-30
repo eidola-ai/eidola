@@ -244,7 +244,12 @@ fn blocking_chat_persists_and_emits() {
             changes.contains(&Change::Space(result.space_id.clone())),
             "got {changes:?}"
         );
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
 
         // Persistence: space, user + assistant turns, request row.
@@ -576,7 +581,11 @@ fn a_provisional_refund_is_settled_on_only_when_the_gateway_calls_it_final() {
             .expect("sweep");
         assert!(recovered.is_empty(), "{recovered:?}");
         assert_eq!(spending(&core).len(), 1);
-        assert!(!drain(&mut rx).contains(&Change::Wallet));
+        assert!(
+            !drain(&mut rx)
+                .iter()
+                .any(|c| matches!(c, Change::Wallet(_)))
+        );
 
         // The gateway now calls it final: the provisional successor is the
         // settlement.
@@ -586,7 +595,9 @@ fn a_provisional_refund_is_settled_on_only_when_the_gateway_calls_it_final() {
             .expect("sweep");
         assert_eq!(recovered.len(), 1);
         assert!(spending(&core).is_empty());
-        assert!(drain(&mut rx).contains(&Change::Wallet));
+        assert!(drain(&mut rx).contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
         let creds = core
             .runtime()
             .block_on(core.wallet_credentials("eidola"))
@@ -921,7 +932,8 @@ fn a_hold_past_a_residual_and_one_denomination_is_refused_before_anything_is_iss
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
         assert!(
-            !changes.contains(&Change::Wallet) && !changes.contains(&Change::Record),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
+                && !changes.contains(&Change::Record),
             "no Wallet or Record on a refusal before the spend; got {changes:?}"
         );
         let messages = core
@@ -1205,7 +1217,10 @@ fn a_settled_input_is_announced_while_the_other_still_waits() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
                     changes.extend(drain(&mut rx));
-                    let wallet = changes.iter().filter(|c| **c == Change::Wallet).count();
+                    let wallet = changes
+                        .iter()
+                        .filter(|c| matches!(c, Change::Wallet(_)))
+                        .count();
                     if mock.refund_hits() == 2 && wallet >= 2 {
                         return;
                     }
@@ -1224,7 +1239,10 @@ fn a_settled_input_is_announced_while_the_other_still_waits() {
         assert_eq!(mock.refund_hits(), 2);
         assert_eq!(spending_credentials(&core).len(), 1, "one input settled");
         changes.extend(drain(&mut rx));
-        let wallet = changes.iter().filter(|c| **c == Change::Wallet).count();
+        let wallet = changes
+            .iter()
+            .filter(|c| matches!(c, Change::Wallet(_)))
+            .count();
         assert_eq!(
             wallet, 2,
             "one at the spend's start, one at the settled input's write"
@@ -1452,7 +1470,9 @@ fn streaming_chat_delivers_deltas_and_persists() {
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
         assert!(changes.contains(&Change::Space(res.space_id.clone())));
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
         assert!(changes.contains(&Change::Record));
 
         // This stream carries no refund event, so recovery answers for its
@@ -1720,10 +1740,14 @@ fn auto_provisioning_empty_wallet_funded_account_succeeds() {
         // own Space/Wallet/Record. Account is only emitted by the allocate path.
         let changes = drain(&mut rx);
         assert!(
-            changes.contains(&Change::Account),
+            changes.contains(&Change::Account(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
             "auto-allocation should emit Account; got {changes:?}"
         );
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
 
         // After the spend, a successor credential remains.
         let after = core
@@ -1760,7 +1784,8 @@ fn an_issuance_naming_another_key_is_refused() {
         );
         let changes = drain(&mut rx);
         assert!(
-            !changes.contains(&Change::Wallet) && !changes.contains(&Change::Account),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
+                && !changes.iter().any(|c| matches!(c, Change::Account(_))),
             "a refused issuance announced a wallet or account change: {changes:?}"
         );
         let wallet = core
@@ -2016,7 +2041,8 @@ fn issuance_is_refused_when_the_key_could_not_be_spent_under() {
 
         let changes = drain(&mut rx);
         assert!(
-            !changes.contains(&Change::Wallet) && !changes.contains(&Change::Account),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
+                && !changes.iter().any(|c| matches!(c, Change::Account(_))),
             "a refused issuance announces no wallet or account write; got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "the post survives");
@@ -2064,7 +2090,8 @@ fn a_key_off_the_calendar_is_refused_before_issuance() {
         assert!(credential_states(&core).is_empty(), "nothing was issued");
         let changes = drain(&mut rx);
         assert!(
-            !changes.contains(&Change::Wallet) && !changes.contains(&Change::Account),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
+                && !changes.iter().any(|c| matches!(c, Change::Account(_))),
             "a refused key announces no wallet or account write; got {changes:?}"
         );
     });
@@ -3971,7 +3998,12 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
         // wallet change the moment the credential flips to `spending`.
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Record), "got {changes:?}");
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Space(space.clone())));
 
         // --- the wire: one rejected attempt, one toolless retry -------------
@@ -4953,7 +4985,12 @@ fn network_error_after_send_emits_user_turn_and_keeps_the_post() {
             "got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(
             !changes.contains(&Change::Record),
             "no Record before request row; got {changes:?}"
@@ -5000,7 +5037,9 @@ fn non_2xx_emits_record_and_space_and_persists_request_row() {
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(changes.contains(&Change::Space(space_id.clone())));
         assert!(changes.contains(&Change::SpaceIndex));
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
 
         // Request row persisted with the 500 status.
         let requests = core
@@ -5038,7 +5077,9 @@ fn streaming_non_2xx_emits_record_and_space() {
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(changes.contains(&Change::Space(space_id)));
         assert!(changes.contains(&Change::SpaceIndex));
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
 
         let requests = core
             .runtime()
@@ -5082,7 +5123,12 @@ fn mid_sse_abort_emits_user_turn_and_keeps_the_post() {
             "got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         let rows = completion_rows(&core);
         assert_eq!(rows.len(), 1);
@@ -5169,7 +5215,9 @@ fn a_stream_cut_short_settles_on_what_was_generated() {
             .expect_err("the stream was cut short");
 
         assert!(mock.refund_hits() >= 1, "the hold went to recovery");
-        assert!(drain(&mut rx).contains(&Change::Wallet));
+        assert!(drain(&mut rx).contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
         let spent = lifecycle(&core)
             .into_iter()
             .find(|c| c.state == "spent")
@@ -5250,7 +5298,12 @@ fn a_blocking_turn_cut_short_settles_in_band_and_keeps_what_arrived() {
             "charged what was generated, once"
         );
         let changes = drain(&mut rx);
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
 
         let messages = core
@@ -5416,7 +5469,12 @@ fn respond_stream_requests_response_without_reposting() {
 
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Space(res.space_id.clone())));
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(
             !changes.contains(&Change::SpaceIndex),
@@ -5463,7 +5521,12 @@ fn respond_stream_failure_keeps_single_post() {
             changes.contains(&Change::Space(posted.space_id.clone())),
             "got {changes:?}"
         );
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(
             !changes.contains(&Change::SpaceIndex),
             "no SpaceIndex on a re-request (post's concern); got {changes:?}"
@@ -5526,7 +5589,7 @@ fn streaming_setup_failure_keeps_single_space() {
             "no request row on a models-fetch failure; got {changes:?}"
         );
         assert!(
-            !changes.contains(&Change::Wallet),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
             "no spend started before the models fetch; got {changes:?}"
         );
     });
@@ -5600,7 +5663,8 @@ fn a_turn_its_transport_cannot_carry_to_an_external_backend_is_refused_unsent() 
         assert!(changes.contains(&Change::Space(space.clone())));
         assert!(changes.contains(&Change::SpaceIndex));
         assert!(
-            !changes.contains(&Change::Record) && !changes.contains(&Change::Wallet),
+            !changes.contains(&Change::Record)
+                && !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
             "no request row, no spend: {changes:?}"
         );
 
@@ -6032,7 +6096,9 @@ fn two_round_blocking_turn_persists_tool_call_and_result_actions() {
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Space(result.space_id.clone())));
         assert!(changes.contains(&Change::Record));
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
     });
 }
 
@@ -6553,7 +6619,7 @@ fn a_settlement_that_lands_before_a_failed_round_still_emits_wallet() {
         // The second is the settlement that landed just before the refusal.
         let wallets = drain(&mut rx)
             .into_iter()
-            .filter(|c| matches!(c, Change::Wallet))
+            .filter(|c| matches!(c, Change::Wallet(_)))
             .count();
         assert_eq!(
             wallets, 2,
@@ -7680,7 +7746,11 @@ fn a_ceiling_exit_before_any_answer_is_written_and_marked_blocking() {
 
         // The ordinary success emissions.
         let changes = drain(&mut rx);
-        for expected in [Change::Space(res.space_id), Change::Wallet, Change::Record] {
+        for expected in [
+            Change::Space(res.space_id),
+            Change::Wallet(eidola_app_core::EIDOLA_BACKEND_ID.to_string()),
+            Change::Record,
+        ] {
             assert!(changes.contains(&expected), "{expected:?} in {changes:?}");
         }
     });
@@ -8082,7 +8152,11 @@ fn a_reasoning_only_answer_continues_from_inside_its_reasoning() {
 
         // A paid turn's emissions, like any other.
         let changes = drain(&mut rx);
-        for expected in [Change::Space(cut.space_id), Change::Wallet, Change::Record] {
+        for expected in [
+            Change::Space(cut.space_id),
+            Change::Wallet(eidola_app_core::EIDOLA_BACKEND_ID.to_string()),
+            Change::Record,
+        ] {
             assert!(changes.contains(&expected), "{expected:?} in {changes:?}");
         }
     });
@@ -8522,7 +8596,10 @@ fn only_an_answer_that_stopped_at_its_ceiling_can_be_continued() {
         assert_eq!(after.len(), 2);
         assert_eq!(after[1].generation_count, 1, "nothing was written");
         let changes = drain(&mut rx);
-        assert!(!changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
+            "got {changes:?}"
+        );
     });
 }
 
@@ -9945,7 +10022,12 @@ fn a_streamed_turn_settles_from_the_refund_its_metadata_event_carried() {
                  absence"
             );
             let changes = drain(&mut rx);
-            assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+            assert!(
+                changes.contains(&Change::Wallet(
+                    eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+                )),
+                "got {changes:?}"
+            );
             assert!(changes.contains(&Change::Record), "got {changes:?}");
         });
     }
@@ -10432,7 +10514,12 @@ fn a_stream_past_the_read_ceiling_fails_the_turn() {
             "the refund at the stream's end settled the hold"
         );
         let changes = drain(&mut rx);
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
 
         let space_id = only_space(&core);
@@ -13135,7 +13222,9 @@ fn recovering_a_stranded_hold_sends_nothing_to_the_account_surface() {
             mock.issuance_knobs().stall(false);
             holder.join().unwrap();
         });
-        assert!(drain(&mut rx).contains(&Change::Wallet));
+        assert!(drain(&mut rx).contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
 
         // The stalled issuance is now pending and old enough to retry.
         let requests = mock.issuance_requests();
@@ -14945,7 +15034,11 @@ fn a_refused_declaration_is_sent_once_more_undeclared() {
                     .expect("tree");
                 assert_eq!(tree.len(), 4, "{kind}: two exchanges, one answer each");
                 let changes = drain(&mut rx);
-                for expected in [Change::Space(space.clone()), Change::Wallet, Change::Record] {
+                for expected in [
+                    Change::Space(space.clone()),
+                    Change::Wallet(eidola_app_core::EIDOLA_BACKEND_ID.to_string()),
+                    Change::Record,
+                ] {
                     assert!(changes.contains(&expected), "{expected:?} in {changes:?}");
                 }
 
