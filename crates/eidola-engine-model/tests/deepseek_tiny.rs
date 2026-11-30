@@ -108,6 +108,23 @@ fn engram_rows_match_the_reference_hash() {
     }
 }
 
+/// A token history holding an id past the vocabulary is refused, not hashed:
+/// the compressed-vocabulary map has no entry for it.
+#[test]
+fn engram_rows_refuse_a_token_outside_the_vocabulary() {
+    let golden = Golden::open();
+    let model = model(&golden);
+    let v = model.config().vocab_size as u32;
+    assert!(model.engram_rows(0, &[1, 2, v - 1], 2).is_ok());
+    for bad in [v, u32::MAX] {
+        assert!(
+            model.engram_rows(0, &[1, bad, 3], 2).is_err(),
+            "token {bad}"
+        );
+        assert!(model.engram_rows(1, &[bad], 0).is_err(), "token {bad}");
+    }
+}
+
 /// One token per call, the reference's decode pattern: every layer's
 /// residual streams, the final normed state, the drafter's input and the
 /// logits equal the reference exactly.
