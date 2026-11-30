@@ -154,6 +154,21 @@ impl Json {
         }
     }
 
+    /// The depth of its deepest value, the value itself at 0 and each enclosing
+    /// array or object one more: [`parse`] refuses a text with any value at
+    /// [`MAX_DEPTH`], so a value of depth `d` can be a member of an object only if
+    /// `d + 1 < MAX_DEPTH`.
+    pub fn depth(&self) -> usize {
+        let children = |values: &mut dyn Iterator<Item = &Json>| {
+            values.map(|v| v.depth() + 1).max().unwrap_or(0)
+        };
+        match self {
+            Json::Array(items) => children(&mut items.iter()),
+            Json::Object(members) => children(&mut members.iter().map(|(_, v)| v)),
+            _ => 0,
+        }
+    }
+
     /// Looks up an object member.
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {

@@ -42,8 +42,9 @@
 //!    template could have produced, so they cannot break the round trip.
 //! 5. Otherwise the value is the text.
 //!
-//! The output is always a JSON object of finite values. JSON nesting deeper
-//! than 256 and literal nesting deeper than 200 are not decoded.
+//! The output is always a JSON object of finite values that parses back. A
+//! JSON value nested as deep as a whole text may be (256 levels, one too many
+//! inside the object) and literal nesting deeper than 200 are not decoded.
 //!
 //! # Why not SGLang's rule
 //!
@@ -151,16 +152,19 @@ impl ToolSchemas {
 
     /// Converts the raw text of `param` in a call to `function`.
     ///
-    /// Whatever the rule, the result is finite, so the `arguments` object it goes into
-    /// always serializes to strict JSON: a value with a non-finite float anywhere in it
-    /// (which `dumps` would write as `NaN` or `Infinity`) degrades to the raw text.
+    /// Whatever the rule, the result is finite and shallow enough to be a member of the
+    /// `arguments` object it goes into, so that object always serializes to JSON its
+    /// readers (this crate's [`json::parse_strict`] among them) take back: a value with a
+    /// non-finite float anywhere in it (which `dumps` would write as `NaN` or `Infinity`),
+    /// or nested as deep as [`json::MAX_DEPTH`] allows a whole text, degrades to the raw
+    /// text.
     pub fn convert(&self, function: &str, param: &str, raw: &str) -> Json {
         let t = self.param_type(function, param);
         let value = match self.typing {
             ArgumentTyping::Sglang => convert_parameter_sglang(raw, &t),
             ArgumentTyping::RoundTrip => convert_parameter_round_trip(raw, &t),
         };
-        if value.is_finite() {
+        if value.is_finite() && value.depth() + 1 < json::MAX_DEPTH {
             value
         } else {
             Json::Str(raw.to_string())

@@ -584,6 +584,28 @@ mod tests {
         "{\"x\": 1e999}",
     ];
 
+    /// A value nested as deep as a whole text may be is one level too deep inside the
+    /// arguments object: it is kept as its text, so the arguments still parse.
+    #[test]
+    fn a_value_too_deep_for_the_arguments_is_its_text() {
+        for (levels, typed) in [(255, true), (256, false)] {
+            let value = format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+            let text = format!(
+                "<tool_call><function=run><parameter=opts>{value}</parameter></function></tool_call>"
+            );
+            let parsed = parse_complete(&text, &schemas());
+            assert_eq!(parsed.calls.len(), 1, "{levels}");
+            let arguments = json::parse_strict(&parsed.calls[0].1).expect("the arguments parse");
+            let opts = arguments.get("opts").expect("the parameter");
+            assert_eq!(matches!(opts, json::Json::Array(_)), typed, "{levels}");
+            assert_eq!(
+                matches!(opts, json::Json::Str(s) if *s == value),
+                !typed,
+                "{levels}"
+            );
+        }
+    }
+
     proptest! {
         #[test]
         fn streaming_equals_complete_for_any_split(
