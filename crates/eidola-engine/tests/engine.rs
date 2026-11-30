@@ -1392,3 +1392,99 @@ fn a_maintenance_only_step_is_not_a_forward_step() {
     assert_eq!(after.forward_steps, before.forward_steps);
     assert_eq!(after.step_rows, before.step_rows);
 }
+
+/// An executor whose rows are not the shape the step asked for fails the step: a row
+/// that samples returns one token to `1 + num_drafts`, any other row none, and a step
+/// returns a row per sequence. Nothing of such a step is committed. (Uncaught, an empty
+/// sampling row underflows the acceptance count, a long one commits KV past the row's
+/// allocation, and a missing one indexes past the output.)
+#[test]
+fn a_misshapen_output_row_fails_the_step() {
+    use eidola_engine::engine::Engine;
+    use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
+    use eidola_engine::mock::MockExecutor;
+    use eidola_engine::spec::ModelSpec;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Lie {
+        /// A sampling row with no token.
+        Empty,
+        /// A sampling row one token longer than `1 + num_drafts`.
+        Long,
+        /// A token from a row that does not sample.
+        Unasked,
+        /// One row fewer than the step has.
+        Missing,
+        /// A count the token buffer does not hold.
+        Truncated,
+    }
+    struct Lying(MockExecutor, Lie);
+    impl Executor for Lying {
+        fn spec(&self) -> &ModelSpec {
+            self.0.spec()
+        }
+        fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
+            let mut out = self.0.execute(step)?;
+            let stride = out.stride as usize;
+            for (row, e) in step.seqs.iter().enumerate() {
+                match self.1 {
+                    Lie::Empty if e.sample && e.num_drafts > 0 => out.num_tokens[row] = 0,
+                    Lie::Long if e.sample && e.num_drafts + 1 < out.stride => {
+                        out.num_tokens[row] = e.num_drafts + 2;
+                        for t in &mut out.tokens[row * stride..(row + 1) * stride] {
+                            *t = 1;
+                        }
+                    }
+                    Lie::Unasked if !e.sample => {
+                        out.num_tokens[row] = 1;
+                        out.tokens[row * stride] = 1;
+                    }
+                    Lie::Missing if e.sample => {
+                        out.num_tokens.pop();
+                    }
+                    Lie::Truncated if e.sample => out.tokens.truncate(row * stride),
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    for lie in [
+        Lie::Empty,
+        Lie::Long,
+        Lie::Unasked,
+        Lie::Missing,
+        Lie::Truncated,
+    ] {
+        // k = 3 and a prefill chunk of 2: the four-token prompt has a row that does not
+        // sample, then one that samples with no drafts, then decode rows drafting 3.
+        let mut cfg = sched(true);
+        cfg.max_prefill_chunk = 2;
+        let exec = MockExecutor::new(small_spec(256), MockConfig::default());
+        let mut eng = Engine::new(Lying(exec, lie), cfg).unwrap();
+        eng.submit(request(
+            1,
+            vec![1, 2, 3, 4],
+            SamplingParams::greedy(),
+            8,
+            CacheScope::Private,
+        ))
+        .unwrap();
+        let mut failed = false;
+        for now in 0..32 {
+            match eng.step(now) {
+                Ok(_) => {}
+                Err(e) => {
+                    assert!(e.0.contains("returned"), "{lie:?}: {e}");
+                    failed = true;
+                    break;
+                }
+            }
+            if eng.unfinished() == 0 {
+                break;
+            }
+        }
+        assert!(failed, "{lie:?} must fail the step");
+    }
+}

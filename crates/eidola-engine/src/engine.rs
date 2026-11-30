@@ -877,8 +877,31 @@ impl<E: Executor> Engine<E> {
             self.stats.forward_steps += 1;
             self.stats.step_rows += u64::from(rows);
         }
-        // A padded logit row has no token: an executor that returns one has broken the
-        // seam contract, and nothing it produced in this step is committed.
+        // An executor that returns rows of another shape than the step asked for (one
+        // token to `1 + num_drafts` for a row that samples, none for any other), or a
+        // padded logit row, which has no token, has broken the seam contract: nothing it
+        // produced in this step is committed.
+        if out.num_tokens.len() != planned.len() {
+            return Err(ExecutorError(format!(
+                "returned {} rows for a step of {}",
+                out.num_tokens.len(),
+                planned.len()
+            )));
+        }
+        for (row, p) in planned.iter().enumerate() {
+            let n = out.num_tokens[row];
+            let (least, most) = if p.entry.sample {
+                (1, 1 + p.entry.num_drafts)
+            } else {
+                (0, 0)
+            };
+            let end = row * out.stride as usize + n as usize;
+            if n < least || n > most || (n > 0 && (n > out.stride || end > out.tokens.len())) {
+                return Err(ExecutorError(format!(
+                    "returned {n} tokens for a row that produces {least} to {most}"
+                )));
+            }
+        }
         let limit = self.spec.sampleable_vocab_size;
         for row in 0..planned.len() {
             if let Some(&t) = out.row(row).iter().find(|&&t| t >= limit) {
