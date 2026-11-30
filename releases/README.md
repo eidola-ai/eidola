@@ -188,7 +188,7 @@ An engine pin's TDX machine policy and the machines it accepts come from a vendo
 
 1. Decide the new template and length.
 2. Update `trust-constants.json`.
-3. Cut a release. The new client embeds the new URL, which the gateway deployment must serve under (configure Tinfoil's container DNS accordingly before publishing the release).
+3. Cut a release. The new client embeds the new URL, which the gateway deployment must serve under before the release is published. Today the template is `https://{hash}.gateway.eidola.ai`: each gateway deployment is reached at its own hash under `gateway.eidola.ai`, set up as a custom domain on the deployment in Tinfoil. The hash moves whenever the launch digest or HOST_DATA does (`crates/eidola-app-core/build.rs`), so every change to the gateway's config needs a new name.
 
 ### Rolling engine deployments
 
