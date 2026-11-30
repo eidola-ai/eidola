@@ -94,6 +94,9 @@ pub struct Page {
     /// Plain text of the first paragraph, which `llms.txt` lists beside a
     /// doc.
     pub summary: Option<String>,
+    /// Repo paths of the images the page shows, which the site publishes
+    /// if the page is published.
+    pub images: Vec<String>,
 }
 
 /// Derive the site route for a docs source path relative to `docs/`

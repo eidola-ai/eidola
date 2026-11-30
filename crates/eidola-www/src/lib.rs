@@ -101,19 +101,12 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(entries)
 }
 
-fn load_page(
-    path: &Path,
-    kind: PageKind,
-    route: String,
-    source_dir: &str,
-    images: &mut BTreeSet<String>,
-) -> Result<Page, Error> {
+fn load_page(path: &Path, kind: PageKind, route: String, source_dir: &str) -> Result<Page, Error> {
     let src = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let (matter, body) =
         split_front_matter(&src).map_err(|e| format!("{}: {e}", path.display()))?;
     let rendered =
         markdown::render(body, source_dir).map_err(|e| format!("{}: {e}", path.display()))?;
-    images.extend(rendered.images);
     let title = matter
         .title
         .or(rendered.first_heading)
@@ -147,6 +140,7 @@ fn load_page(
         source_raw,
         markdown_path,
         summary: rendered.first_paragraph,
+        images: rendered.images,
     })
 }
 
@@ -314,6 +308,7 @@ fn blog_index(posts: &[Page]) -> Page {
         source_raw: None,
         markdown_path: None,
         summary: None,
+        images: Vec::new(),
     }
 }
 
@@ -511,7 +506,6 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
 
     let mut routes: Vec<String> = Vec::new();
     let mut pages: Vec<Page> = Vec::new();
-    let mut images: BTreeSet<String> = BTreeSet::new();
 
     // Standalone pages.
     for path in read_dir_sorted(&www.join("pages"))? {
@@ -524,7 +518,7 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
         } else {
             (PageKind::Page, format!("/{stem}/"))
         };
-        pages.push(load_page(&path, kind, route, "", &mut images)?);
+        pages.push(load_page(&path, kind, route, "")?);
     }
 
     // Blog posts, newest first.
@@ -544,7 +538,7 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
                 .into());
             };
             let route = format!("/blog/{slug}/");
-            let mut post = load_page(&path, PageKind::Post, route, "", &mut images)?;
+            let mut post = load_page(&path, PageKind::Post, route, "")?;
             if post.date.is_none() {
                 post.date = Some(date.to_string());
             }
@@ -569,13 +563,7 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
             Some((dir, _)) => format!("docs/{dir}"),
             None => "docs".to_string(),
         };
-        let mut page = load_page(
-            &docs.join(rel),
-            PageKind::Doc,
-            route,
-            &source_dir,
-            &mut images,
-        )?;
+        let mut page = load_page(&docs.join(rel), PageKind::Doc, route, &source_dir)?;
         page.source_path = Some(format!("docs/{rel}"));
         page.markdown_path = Some(format!("/docs/{rel}"));
         let src =
@@ -601,6 +589,14 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
     }
 
     pages.retain(|p| opts.include_drafts || !p.draft);
+    // Only what a published page shows is published: a draft left out
+    // takes its images with it.
+    let images: BTreeSet<&String> = pages
+        .iter()
+        .chain(&posts)
+        .chain(&doc_pages)
+        .flat_map(|p| &p.images)
+        .collect();
 
     let published_posts: Vec<&Page> = posts.iter().filter(|p| !p.draft).collect();
     let has_blog = !posts.is_empty();

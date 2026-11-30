@@ -327,3 +327,38 @@ fn a_hash_published_doc_may_not_link_outside_the_served_docs() {
     fs::remove_dir_all(&root).ok();
     fs::remove_dir_all(&out).ok();
 }
+
+#[test]
+fn a_draft_left_out_takes_its_images_with_it() {
+    let root = out_dir("draft-image-root");
+    copy_dir(&repo_root().join("www"), &root.join("www"));
+    copy_dir(&repo_root().join("docs"), &root.join("docs"));
+    // A page in `www/pages/` names repo paths from the root.
+    fs::write(root.join("kept.png"), b"png").unwrap();
+    fs::write(
+        root.join("www/pages/unfinished.md"),
+        "+++\ntitle = \"Unfinished\"\ndraft = true\n+++\n\n\
+         ![kept](kept.png) ![not yet](not-yet.png)\n",
+    )
+    .unwrap();
+
+    let out = out_dir("draft-image-out");
+    build(&BuildOptions {
+        root: root.clone(),
+        out: out.clone(),
+        include_drafts: false,
+    })
+    .expect("a draft's missing image does not stop the published site");
+    assert!(!out.join("media/kept.png").exists());
+
+    let err = build(&BuildOptions {
+        root: root.clone(),
+        out: out.clone(),
+        include_drafts: true,
+    })
+    .err()
+    .expect("with drafts, the missing image fails the build");
+    assert!(err.to_string().contains("not-yet.png"), "{err}");
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&out).ok();
+}
