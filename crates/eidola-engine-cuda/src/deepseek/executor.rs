@@ -758,7 +758,9 @@ impl DsCudaExecutor {
     }
 
     /// The decoder device's part of the Engram lookups: the rows of the tables it
-    /// holds, read back for the encoder.
+    /// holds, read back for the encoder, and the status its gathers raised. A decoder
+    /// that holds no table launches nothing, and its status word is not read: nothing
+    /// of this step has written it.
     fn gather(&mut self, ids: &[Vec<u32>], rows: u32) -> Result<ToEncoder> {
         let n = &mut self.decoder;
         let dev = n.dev.as_ref();
@@ -790,6 +792,9 @@ impl DsCudaExecutor {
                 codes: codes.read(dev, 0, rows as usize * width)?,
                 scales: scales.read(dev, 0, rows as usize * width / 32)?,
             });
+        }
+        if gathered.iter().any(Option::is_some) {
+            check_status(n.status()?)?;
         }
         Ok(ToEncoder { gathered })
     }
@@ -1523,7 +1528,6 @@ impl DsCudaExecutor {
 
         let at = Instant::now();
         let to_encoder = self.gather(&ids, plan.rows())?;
-        check_status(self.decoder.status()?)?;
         stats.gather_ms = ms(at);
 
         let at = Instant::now();
