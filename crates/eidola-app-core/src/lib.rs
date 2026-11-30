@@ -15449,6 +15449,36 @@ impl AppCore {
             .map_err(join_err)?
     }
 
+    /// Test-only seam: how many `connection` rows name no attestation — the
+    /// plain routes' destinations, each a statement that an unverified
+    /// transport was used.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_unattested_connections(&self) -> Result<i64, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                let conn = inner.db_conn().await?;
+                let mut rows = conn
+                    .query(
+                        "SELECT COUNT(*) FROM connection WHERE attestation_hash IS NULL",
+                        (),
+                    )
+                    .await
+                    .map_err(AppError::db)?;
+                let row =
+                    rows.next()
+                        .await
+                        .map_err(AppError::db)?
+                        .ok_or_else(|| AppError::Internal {
+                            message: "a count answers one row".into(),
+                        })?;
+                row.get::<i64>(0).map_err(AppError::db)
+            })
+            .await
+            .map_err(join_err)?
+    }
+
     /// Test-only seam: whether a space still reads as pristine — the same
     /// predicate [`Self::discard_if_pristine`] decides by, asked without
     /// deleting anything, so the door sweep can name what it is asserting.

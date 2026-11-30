@@ -1517,10 +1517,16 @@ impl Inner {
     /// is true; a pre-send failure keeps its destination in its own error text
     /// instead ([`unsent_error`]). An attested route needs none of this — its
     /// rows come from handshakes, which are evidence of a transport by
-    /// construction. Best-effort like every other Record write here: a failed
-    /// insert costs the row, never the request.
+    /// construction — and that includes a keyed Eidola route, which carries no
+    /// observer but names the attested connection each response rode
+    /// ([`ProxyRoute::record_carrier`]), and names none rather than a plain
+    /// one when it has none to name. Best-effort like every other Record
+    /// write here: a failed insert costs the row, never the request.
     async fn attach_plain_connection(&self, route: &mut ProxyRoute) {
-        if route.attestations.is_some() || route.connection_id.is_some() {
+        if route.attestations.is_some()
+            || route.turn_client.is_some()
+            || route.connection_id.is_some()
+        {
             return;
         }
         match self

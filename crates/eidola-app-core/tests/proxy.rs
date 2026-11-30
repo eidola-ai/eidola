@@ -4767,6 +4767,57 @@ fn a_keyed_send_that_failed_names_no_catalog_connection() {
     }
 }
 
+/// REGRESSION: **a keyed request writes no plain connection row.** A keyed
+/// Eidola route carries no attestation observer — its responses name the
+/// attested connection they rode — and when it had no connection to name
+/// (here the plain test client, whose responses name none; in production a
+/// connection row that could not be written), the send wrote it a plain
+/// `connection` row: a durable statement that the enclave request went over a
+/// transport nothing verified. The response's own connection replaced it on
+/// the request row, so the row was left naming nothing; it is no longer
+/// written, and the request names no connection, as a turn's does.
+#[test]
+fn a_keyed_request_writes_no_plain_connection() {
+    for streaming in [false, true] {
+        run(move || {
+            let (_mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            let body = completion_body(
+                &serde_json::json!([{"role": "user", "content": "hi"}]),
+                serde_json::json!({"prompt_cache_key": "s", "stream": streaming}),
+            );
+            let (status, answer) =
+                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 200, "{answer}");
+            let row = runtime
+                .block_on(core.list_requests(20, 0))
+                .expect("record")
+                .into_iter()
+                .find(|r| r.path == "/v1/chat/completions")
+                .expect("the exchange is recorded");
+            let detail = runtime
+                .block_on(core.request_detail(row.id))
+                .expect("detail")
+                .expect("a recorded row");
+            assert_eq!(
+                (detail.transport, detail.base_url, detail.attestation_hash),
+                (None, None, None),
+                "no unverified connection is claimed for it (streaming: {streaming})"
+            );
+            assert_eq!(
+                runtime
+                    .block_on(core.test_unattested_connections())
+                    .expect("count"),
+                0,
+                "and none was written (streaming: {streaming})"
+            );
+        });
+    }
+}
+
 /// REGRESSION: **a keyed request names the weights its key is bound to.**
 ///
 /// The key is bound to the weights the catalog named, but the request was sent
