@@ -112,7 +112,7 @@ NIX_IMAGE="nixos/nix:2.31.2@sha256:29fc5fe207f159ceb0143c25c19c774062fee02ce5eda
 # the only site that turns a new shape on: everything schema-dependent
 # below reads it. Clients accept a new version one release before this
 # moves — `releases/README.md` → "Rotating document schema versions".
-MANIFEST_SCHEMA_VERSION=2
+MANIFEST_SCHEMA_VERSION=6
 
 # The schema at which the Linux artifact rows take their current shape (the
 # same boundary `ARTIFACT_SET_SCHEMA` names on the client side). Below it,
@@ -1569,6 +1569,21 @@ build_macos_artifacts() {
   )"
 
   copy_named_artifact "$GUI_ARCHIVE_PATH" "eidola-gui-macos-universal.tar.gz"
+
+  # The unsigned shipping zip, built from the same `.app`: the container a
+  # macOS download arrives in before it is signed, and the input the
+  # updater reconstructs the signed app from. Published under the name
+  # `scripts/release-assets.sh` gives its row.
+  if records_current_linux_shape; then
+    GUI_ZIP_PATH="$(
+      nix build \
+        '.#eidola-gui-macos-universal-zip' \
+        --no-link \
+        --print-out-paths \
+        --show-trace
+    )"
+    copy_named_artifact "$GUI_ZIP_PATH" "eidola-gui-macos-universal-unsigned.zip"
+  fi
 }
 
 nix_nar_hash() {
@@ -1607,7 +1622,7 @@ file_sha256() {
 }
 
 print_macos_manifest() {
-  local gui_hash gui_archive cli_row='{}'
+  local gui_hash gui_archive zip_sha cli_row='{}' zip_row='{}'
 
   if [[ -z "${GUI_PATH:-}" || -z "${GUI_ARCHIVE_PATH:-}" ]]; then
     echo "error: print_macos_manifest called before build_macos_artifacts" >&2
@@ -1634,6 +1649,25 @@ print_macos_manifest() {
     )"
   fi
 
+  if records_current_linux_shape; then
+    if [[ -z "${GUI_ZIP_PATH:-}" ]]; then
+      echo "error: print_macos_manifest called before build_macos_artifacts" >&2
+      return 1
+    fi
+    zip_sha="$(file_sha256 "$GUI_ZIP_PATH")" || return 1
+    zip_row="$(
+      jq -n \
+        --arg zip_sha "$zip_sha" \
+        '{
+          "eidola-gui-macos-universal-zip": {
+            type: "file",
+            platform: "darwin/universal",
+            sha256: $zip_sha
+          }
+        }'
+    )"
+  fi
+
   gui_hash="$(nix_nar_hash "$GUI_PATH")"
   gui_archive="$(file_sha256 "$GUI_ARCHIVE_PATH")"
 
@@ -1642,6 +1676,7 @@ print_macos_manifest() {
     --arg gui_hash "$gui_hash" \
     --arg gui_archive "$gui_archive" \
     --argjson cli_row "$cli_row" \
+    --argjson zip_row "$zip_row" \
     '{
       schema_version: $schema,
       artifacts: ({
@@ -1651,7 +1686,7 @@ print_macos_manifest() {
           narHash: $gui_hash,
           archiveSha256: $gui_archive
         }
-      } + $cli_row)
+      } + $cli_row + $zip_row)
     }'
 }
 

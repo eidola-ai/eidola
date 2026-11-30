@@ -622,17 +622,13 @@ fn artifact_index(
         let name = match row["type"].as_str() {
             Some("nix") => format!("{key}.tar.gz"),
             Some("bundle") => format!("{key}.tar"),
+            Some("file") if key == apple_verify::MACOS_UNSIGNED_ZIP_KEY => {
+                "eidola-gui-macos-universal-unsigned.zip".to_owned()
+            }
             Some("file") if key.contains("-deb-") => format!("{key}.deb"),
             Some("file") if key.starts_with("eidola-cli-linux-static-") => key.clone(),
             Some("oci") => continue,
-            Some("file")
-                if matches!(
-                    key.as_str(),
-                    "eidola-gui-macos-universal-zip" | "eidola-mobile-android-apk"
-                ) =>
-            {
-                continue;
-            }
+            Some("file") if key == "eidola-mobile-android-apk" => continue,
             _ => bail!("artifact {key} has no release publication rule"),
         };
         index.insert(
@@ -925,6 +921,7 @@ mod tests {
             "mobile.tar",
             "eidola-cli-linux-static-amd64",
             "eidola-gui-linux-deb-amd64.deb",
+            "eidola-gui-macos-universal-unsigned.zip",
         ]
         .into_iter()
         .map(|name| GhAsset {
@@ -933,9 +930,15 @@ mod tests {
         })
         .collect();
         let index = artifact_index(&manifest, &assets).unwrap();
-        assert_eq!(index.len(), 4);
+        assert_eq!(index.len(), 5);
         assert_eq!(index["app"]["url"], "https://example.invalid/app.tar.gz");
+        assert_eq!(
+            index["eidola-gui-macos-universal-zip"]["url"],
+            "https://example.invalid/eidola-gui-macos-universal-unsigned.zip"
+        );
+        assert!(!index.contains_key("eidola-mobile-android-apk"));
         assert!(artifact_index(&manifest, &assets[..3]).is_err());
+        assert!(artifact_index(&manifest, &assets[..4]).is_err());
         assert!(artifact_index(br#"{"artifacts":{"new":{"type":"unknown"}}}"#, &assets).is_err());
     }
 
