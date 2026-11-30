@@ -31,7 +31,7 @@ Prerequisites: `rustup`, `direnv`, `docker`. Run `just` (`just --list`) for all 
 - `just build {gateway,billing,cli,gui,notepad,www,engine-server}` / `just run ...` — local builds (`gui`/`notepad` also build macOS `.app` bundles).
 - `just test` — workspace `cargo test`. `just test-billing` runs Postgres-backed billing/gateway tests against a disposable `BILLING_TEST_DATABASE_URL`.
 - `just check` — clippy, rustfmt, `rumdl check`, `cargo-deny`, toolchain sync, and manifest-determinism checks (`just lint-md-fix` auto-fixes markdown).
-- `just dev` / `just services` / `just down` — container vs. host-mode local stack; `just client-local` / `just client-reset` switch the local client trust bundle to the dev shim (quit any running GUI first).
+- `just dev` / `just services` + `just dev-gateway` / `just down` — container vs. host gateway over the local Qwen3.5-2B CPU stack. `just dev-credit <account-uuid>` funds local accounts; `just dev-test` checks a paid turn. `just client-local` / `just client-reset` switch client trust to the dev shim (quit any GUI first). See README → Server.
 - `just update-openapi` — regenerate `openapi.json` after changing gateway endpoints.
 - `just update-brand` — regenerate committed icons/favicons from `brand/generate.py` (macOS + full Xcode only).
 - `just update-manifest` — regenerate `artifact-manifest.json` + `releases/trust/server-enclave.json`. **Release-time only; never run in feature PRs.**

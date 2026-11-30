@@ -24,5 +24,6 @@ Inference node serving **one model** across implemented architectures (`crates/e
 
 ## Release image & commands
 
+- `just dev` / `just services` run the catalog Qwen3.5-2B checkpoint on the CPU executor (`oci/local/Containerfile`). Bind mounts remain `WEIGHTS_STORAGE=dev-writable`; only the separate development gateway accepts that contract. Never relax production storage or pin checks for local development.
 - **StageX glibc + kernels (`oci/eidola-server-engine/Containerfile`):** Cross-compiled `x86_64-unknown-linux-gnu` dynamic glibc binary (`-Zbuild-std` + static LLVM `libunwind`, no `libgcc_s`) to `dlopen` CDI-mounted NVIDIA libs; ships glibc + `libcrypto.so.3`, no RPATH/RUNPATH, `USER 65534:65534`. Kernels (`oci/eidola-engine-kernels/Containerfile`) are Nix-built, checked against `kernels.manifest.json`, digest-pinned, and re-verified at assemble and boot.
 - **Commands & tests:** `just run engine-server [qwen|qwen35]`, `just engine-direct`, `just engine-image`, `just engine-kernels-image`, `cargo test -p eidola-server-engine [--features cuda]`, `cargo test -p eidola-server-engine --test parse_memory` (also with `-p eidola-gui`). GPU run: `EIDOLA_ENGINE_KERNELS_DIR=<dir> EIDOLA_TEST_CUDA_WEIGHTS=<dir> cargo test --release -p eidola-server-engine --features cuda --test cuda -- --nocapture --test-threads 1`.

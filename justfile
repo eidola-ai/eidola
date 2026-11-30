@@ -6,13 +6,37 @@ default:
 
 # --- Development ---
 
-# Run the full dev stack with the gateway in a container (detached).
+# Run the local CPU stack, including the development gateway (detached).
 dev:
     ./scripts/dev.sh --container
 
-# Run backing services for host-mode dev; writes .env.local with BIND_ADDR and DATABASE_SSL_CERT.
+# Run the CPU engine, shims and database; write .env.local for dev-gateway.
 services:
     ./scripts/dev.sh --host
+
+# Run the development gateway on the host after `just services`.
+dev-gateway:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -f .env.local ] || { echo 'Run just services first' >&2; exit 1; }
+    set -a
+    source .env.local
+    set +a
+    exec cargo run -p eidola-server-gateway --features local-dev --example local_gateway
+
+# Give a local account test credits without Stripe (default: one million).
+dev-credit account credits="1000000":
+    ./scripts/dev-credit.sh '{{account}}' '{{credits}}'
+
+# Validate client -> gateway -> CPU engine, issuance and settlement, in a temporary profile.
+dev-test:
+    cargo test -p eidola-app-core --test chat_path local_cpu_stack_completes_a_paid_turn -- --ignored --exact --nocapture
+
+# Check local orchestration, checkpoint verification and Compose without starting services.
+test-dev:
+    python3 scripts/test-dev.py
+    ./scripts/test-weights-hash.sh
+    docker compose --profile '*' config --quiet
 
 # Stop everything started by `just dev` or `just services`.
 down:
@@ -70,7 +94,7 @@ engine-direct:
     EOT
     wait
 
-# Drop and recreate the eidola database, then apply schema.sql
+# Drop/recreate the local database. Rerun dev/services to seed engine placement.
 db-reset:
     docker compose exec postgres dropdb -U eidola --if-exists eidola
     docker compose exec postgres createdb -U eidola eidola

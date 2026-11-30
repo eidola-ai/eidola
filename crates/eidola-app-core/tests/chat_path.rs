@@ -16845,3 +16845,14 @@ fn a_node_padding_without_progress_is_ended_by_the_request_bound() {
         );
     });
 }
+
+// Opt-in test of the actual local CPU stack (no mock HTTP override). Kept
+// out of ordinary unit runs because it downloads/loads the released model.
+#[path = "chat_harness/local_stack.rs"]
+mod local_stack;
+
+#[test]
+#[ignore = "requires just dev, Docker and the released Qwen3.5-2B checkpoint"]
+fn local_cpu_stack_completes_a_paid_turn() {
+    run(local_stack::paid_turn);
+}

@@ -12,3 +12,8 @@ target/
 # Markdown at any depth: no image build reads it.
 **/*.md
 .buildx-cache
+
+# Local worktrees, checkpoints and host-only environment are not build inputs.
+work/
+.dev-models/
+.env.*

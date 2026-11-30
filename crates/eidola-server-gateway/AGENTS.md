@@ -46,3 +46,10 @@ Read all vars (`RUST_LOG`, `OTEL_*`, terms pins) via `eidola_common::env` under 
 - **Required:** `DATABASE_URL`, `CREDENTIAL_MASTER_KEY` (32-byte hex; keep stable).
 - **Optional:** `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`, `BIND_ADDR`, `STRIPE_API_KEY`, `PRICING_OVERRIDES` (weights-hash JSON; invalid fails boot), `TERMS_FEED_BASE_URL`, `TERMS_REFRESH_SECS`, `TERMS_OF_SERVICE_SHA256`/`PRIVACY_POLICY_SHA256`, `OTEL_EXPORTER_OTLP_*`, `ENGINE_TOKEN`, `ENGINE_PLACEMENT_REFRESH_SECS`.
 - **Commands:** `just update-openapi` (`openapi.json`), `just dev`/`services`/`down` (`compose.yaml`), `cargo test -p eidola-server-gateway`, `just test-billing`, `just test-integration`.
+
+## Local CPU stack
+
+- `just dev` runs the gateway in Docker; `just services` writes mode-0600 `.env.local` for `just dev-gateway`. Stop the host gateway before switching back. Both use the exact catalog Qwen3.5-2B weights, two independent mock shim roots and TLS Postgres (README → Server).
+- Production `main.rs` always uses compiled pins and `verified-readonly`, even with `local-dev`. Only `examples/local_gateway.rs` supplies `engine_router::local` to shared `serve.rs`: mock deployment, local roots, exact `dev-writable` contract, attested probe required before listening.
+- `dev-credit` must use only Compose's local Postgres, never `DATABASE_URL`; lock the open account and record `manual_adjustment`. Issuance/spend/refund paths remain real. `dev-test` uses a temporary client profile; its server account remains until `db-reset`.
+- `test-dev` checks orchestration without starting services. Stripe secret capture needs both `billing` and `stripe` profiles even with `--no-deps`. Never source user `.env` as shell; only the generated, quoted `.env.local`.

@@ -100,6 +100,16 @@ target "_cache_server_engine" {
 # --set '*.output=type=image,push=false,rewrite-timestamp=true,force-compression=true,oci-mediatypes=true'
 # (the default docker driver does not support these options).
 
+# Local CPU development: native architecture, no CUDA kernels or StageX
+# cross build. Never published or included in the release artifact set.
+target "local" {
+  context = "."
+  dockerfile = "oci/local/Containerfile"
+  tags = ["eidola-local:dev"]
+  args = { CARGO_PROFILE = "${CARGO_PROFILE}" }
+  output = ["type=docker"]
+}
+
 # The `server` and `ci-server` targets build the gateway image
 # (eidola-server-gateway). The target name is not cosmetic:
 # scripts/artifact-manifest.sh records each target's digest under the
