@@ -220,6 +220,7 @@ struct Identity {
     storage: &'static str,
     health: &'static str,
     measurement: [u8; 48],
+    host_data: [u8; 32],
     gpus: u32,
 }
 
@@ -235,6 +236,7 @@ impl Identity {
             storage: "verified-readonly",
             health: "ok",
             measurement,
+            host_data: [0; 32],
             gpus: 0,
         }
     }
@@ -269,7 +271,7 @@ async fn engine(identity: Identity) -> Engine {
         upstream_url: format!("http://{addr}"),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         measurement: identity.measurement.to_vec(),
-        host_data: [0; 32],
+        host_data: identity.host_data,
         cert_dir,
         gpus: identity.gpus,
         extra_tls_names: Vec::new(),
@@ -2472,4 +2474,97 @@ async fn two_nodes_of_one_model_are_labelled_apart_without_their_urls() {
         nodes.push(node);
     }
     assert_ne!(nodes[0], nodes[1]);
+}
+
+/// Local wiring keeps per-handshake attestation, placement filtering and both
+/// weights checks. It accepts only the explicit development storage contract;
+/// compiled production models retain their production policy with the feature on.
+#[cfg(feature = "local-dev")]
+#[tokio::test]
+async fn local_cpu_wiring_attests_and_checks_the_catalog_weights() {
+    let pinned = local::models().unwrap()[0].pinned;
+    let identity = || Identity {
+        model: pinned.id(),
+        weights: pinned.weights().sha256,
+        storage: "dev-writable",
+        health: "ok; weights-storage=dev-writable",
+        measurement: [0x31; 48],
+        host_data: [0x42; 32],
+        gpus: 0,
+    };
+    let good = engine(identity()).await;
+    let wrong_weights = engine(Identity {
+        weights: WEIGHTS_B,
+        ..identity()
+    })
+    .await;
+    let wrong_model = engine(Identity {
+        model: MODEL_B,
+        ..identity()
+    })
+    .await;
+    let wrong_storage = engine(Identity {
+        storage: "verified-readonly",
+        ..identity()
+    })
+    .await;
+    let wrong_health = engine(Identity {
+        health: "ok",
+        ..identity()
+    })
+    .await;
+    let wrong_pin = engine(Identity {
+        measurement: [0x32; 48],
+        ..identity()
+    })
+    .await;
+    let all = [
+        &good,
+        &wrong_weights,
+        &wrong_model,
+        &wrong_storage,
+        &wrong_health,
+        &wrong_pin,
+    ];
+    let rows: Vec<_> = all
+        .iter()
+        .map(|e| e.row(pinned.id(), local::DEPLOYMENT))
+        .collect();
+    let router = EngineRouter::new(
+        local::models().unwrap(),
+        EngineToken::new(TOKEN.into()).unwrap(),
+        local::clients(&cert_dir()).unwrap(),
+        fast_config(),
+    );
+    router.apply_placement(&rows).await;
+    router.probe_due().await;
+    assert!(upstream(&router, pinned.id(), &good.base_url).routable());
+    for e in &all[1..] {
+        assert!(!upstream(&router, pinned.id(), &e.base_url).routable());
+    }
+    router
+        .send(&request(pinned.id(), None, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        good.chats()[0].weights.as_deref(),
+        Some(pinned.weights().sha256)
+    );
+    for e in &all[1..] {
+        assert!(e.chats().is_empty());
+    }
+
+    let production = EngineModel::compiled().unwrap();
+    for m in &production {
+        assert_eq!(m.expected_health(), b"ok");
+        assert_eq!(m.expected_storage(), "verified-readonly");
+    }
+    let router = router_for(&all, production);
+    router.apply_placement(&rows).await;
+    assert!(
+        router
+            .send(&request(pinned.id(), None, true))
+            .await
+            .is_err()
+    );
 }

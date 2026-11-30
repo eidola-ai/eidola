@@ -61,3 +61,44 @@ grep -q "the manifest of the listed files hashes to" "$tmp/out"
 echo "  refused: a catalog whose sha256 is not its manifest's aggregate"
 
 echo "weights-hash script: agrees with the gateway's hash, and refuses what it should."
+
+# Qwen3.5 has no generation_config.json; DeepSeek can also omit the template.
+# Retry a partial download over a fake HTTP reader, preserving verified files.
+python3 - "$script" "$tmp" <<'PY'
+import importlib.util, io, json, pathlib, sys
+spec = importlib.util.spec_from_file_location("weights_hash", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+root = pathlib.Path(sys.argv[2])
+files = {"config.json": b"{}", "tokenizer.json": b"{}", "model.safetensors": b"weights"}
+rows = [{"path": name, "size": len(data), "sha256": module.hashlib.sha256(data).hexdigest()} for name, data in files.items()]
+sha = module.aggregate([(f["path"], f["sha256"]) for f in rows])
+catalog = root / "qwen.json"
+catalog.write_text(json.dumps({"sha256": sha, "weights": {"repo": "Qwen/test", "revision": "a" * 40, "files": rows}}))
+target = root / "download"
+target.mkdir()
+(target / "config.json").write_bytes(files["config.json"])
+(target / "model.safetensors.part").write_bytes(b"interrupted")
+requested = []
+def fetch(url, **kwargs):
+    assert "/resolve/" + "a" * 40 + "/" in url
+    name = url.rsplit("/", 1)[1]
+    requested.append(name)
+    return io.BytesIO(files[name])
+module.urllib.request.urlopen = fetch
+assert module.download(str(catalog), str(target))
+assert "config.json" not in requested
+assert not (target / "model.safetensors.part").exists()
+assert module.directory_hash(str(target)) == sha
+requested.clear()
+assert module.download(str(catalog), str(target))
+assert not requested
+(target / "model.safetensors").write_bytes(b"changed")
+try:
+    module.download(str(catalog), str(target))
+except SystemExit as e:
+    assert "existing file differs" in str(e)
+else:
+    raise AssertionError("overwrote existing changed weights")
+print("optional artifacts and interrupted downloads: ok")
+PY

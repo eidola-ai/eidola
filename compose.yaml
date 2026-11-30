@@ -10,7 +10,7 @@ services:
       POSTGRES_DB: eidola
       POSTGRES_HOST_AUTH_METHOD: trust
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./crates/eidola-server-gateway/schema:/docker-entrypoint-initdb.d:ro
@@ -18,40 +18,107 @@ services:
       # scripts/dev-postgres-tls.sh (which scripts/dev.sh runs).
       - ./.dev-certs/postgres:/tls:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "eidola"]
+      # initdb's temporary server has no TLS. Wait for the final TLS server,
+      # after every init script completed, before another service reads schema.
+      test: ["CMD", "psql", "postgres://eidola@localhost/eidola?sslmode=verify-full&sslrootcert=/tls/ca.pem", "-tAc", "SELECT 1"]
       interval: 5s
       retries: 5
 
   gateway:
-    image: eidola-server-gateway:dev
-    platform: linux/amd64
+    image: eidola-local:dev
+    command: ["local-gateway"]
     build:
       context: .
-      dockerfile: oci/eidola-server-gateway/Containerfile
+      dockerfile: oci/local/Containerfile
     environment:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
-      CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY}
+      CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
       STRIPE_API_KEY: ${STRIPE_API_KEY:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
-      # Development only: no deployed node verifies this token.
+      # Development only: the CPU node below verifies the same token.
       ENGINE_TOKEN: ${ENGINE_TOKEN:-dev-engine-token-not-a-secret}
       BIND_ADDR: 0.0.0.0:8080
+      DEV_ENGINE_CERT_DIR: /engine-certs
+    volumes:
+      - ./.dev-certs/engine:/engine-certs:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 6s
+      retries: 60
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     profiles: ["gateway"]
     depends_on:
       postgres:
         condition: service_healthy
+      engine-shim:
+        condition: service_healthy
+
+  engine:
+    image: eidola-local:dev
+    command: ["eidola-server-engine"]
+    environment:
+      MODEL_ID: ${DEV_MODEL_SHA256:-b6e06fb21d798d6fd4c165e268c23bea65ad52776342c1b004c0caab062ead27}
+      WEIGHTS_SHA256: ${DEV_MODEL_SHA256:-b6e06fb21d798d6fd4c165e268c23bea65ad52776342c1b004c0caab062ead27}
+      WEIGHTS_DIR: /weights
+      # A read-only bind mount is still development storage, not dm-verity.
+      WEIGHTS_STORAGE: dev-writable
+      GATEWAY_TOKEN: ${ENGINE_TOKEN:-dev-engine-token-not-a-secret}
+      EXECUTOR: cpu
+      BIND_ADDR: 0.0.0.0:8080
+      KV_BLOCK_SIZE: "16"
+      # One full catalog-sized seat, plus the null block. Small steps keep
+      # the reference executor responsive on laptops; no draft or host tier.
+      KV_BLOCKS: "1025"
+      MAX_MODEL_LEN: "16384"
+      MAX_SEQS: "1"
+      MAX_BATCHED_TOKENS: "16"
+      MAX_PREFILL_CHUNK: "16"
+      DRAFT_TOKENS: "0"
+      MAX_REQUESTS: "2"
+      PREFIX_CACHE: "false"
+      CACHE_IDLE_TTL_SECS: "900"
+      CACHE_MAX_AGE_SECS: "7200"
+      KV_HOST_BYTES: "0"
+    volumes:
+      - ${EIDOLA_DEV_WEIGHTS_DIR:-./.dev-models/qwen3.5-2b}:/weights:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 6s
+      start_period: 120s
+      retries: 60
+
+  engine-shim:
+    image: eidola-local:dev
+    command: ["tinfoil-shim-mock"]
+    environment:
+      UPSTREAM_URL: http://engine:8080
+      LISTEN_ADDR: 0.0.0.0:8443
+      CERT_DIR: /engine-certs
+      EXTRA_TLS_NAMES: engine-shim
+      DEV_MEASUREMENT: "313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131"
+      DEV_HOST_DATA: "4242424242424242424242424242424242424242424242424242424242424242"
+    volumes:
+      - ./.dev-certs/engine:/engine-certs
+    ports:
+      - "127.0.0.1:8453:8443"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "--cacert", "/engine-certs/tls-ca.pem", "https://localhost:8443/healthz"]
+      interval: 5s
+      timeout: 6s
+      retries: 60
+    depends_on:
+      engine:
+        condition: service_healthy
 
   shim:
-    image: tinfoil-shim-mock:dev
-    platform: linux/amd64
-    build:
-      context: .
-      dockerfile: oci/tinfoil-shim-mock/Containerfile
+    image: eidola-local:dev
+    command: ["tinfoil-shim-mock"]
     environment:
       # Default targets the in-compose `gateway` container. Override with
       # `SHIM_UPSTREAM_URL=http://host.docker.internal:8080` to forward to a
@@ -66,9 +133,14 @@ services:
       # governs both what the shim advertises and what the client trusts.
       - DEV_MEASUREMENT
     ports:
-      - "8443:8443"
+      - "127.0.0.1:8443:8443"
     volumes:
-      - .dev-certs:/src/.dev-certs
+      - ./.dev-certs:/src/.dev-certs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "--cacert", "/src/.dev-certs/tls-ca.pem", "https://localhost:8443/.well-known/tinfoil-attestation?nonce=0000000000000000000000000000000000000000000000000000000000000000"]
+      interval: 5s
+      timeout: 6s
+      retries: 24
     extra_hosts:
       # Make `host.docker.internal` resolve to the host on Linux too. This is
       # already a no-op on Docker Desktop (mac/Windows) where the alias exists
@@ -82,7 +154,7 @@ services:
       dockerfile: oci/stripe-cli/Containerfile
     profiles: ["stripe"]
     environment:
-      STRIPE_API_KEY: ${STRIPE_API_KEY}
+      STRIPE_API_KEY: ${STRIPE_API_KEY:-}
     # The receiver accepts thin events only, and these are the types it
     # supports (`BILLING_EVENT_TYPES` in crates/eidola-billing/src/service.rs).
     command:
@@ -99,12 +171,8 @@ services:
   # Development wiring only. The same image runs two independently scalable
   # roles; production placement and TLS termination are operator configuration.
   billing-receiver:
-    image: eidola-billing:dev
-    platform: linux/amd64
-    build:
-      context: .
-      dockerfile: oci/eidola-billing/Containerfile
-    command: ["serve-webhooks", "--bind", "0.0.0.0:8080"]
+    image: eidola-local:dev
+    command: ["eidola-billing", "serve-webhooks", "--bind", "0.0.0.0:8080"]
     environment:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.
@@ -118,12 +186,8 @@ services:
         condition: service_healthy
 
   billing-worker:
-    image: eidola-billing:dev
-    platform: linux/amd64
-    build:
-      context: .
-      dockerfile: oci/eidola-billing/Containerfile
-    command: ["work"]
+    image: eidola-local:dev
+    command: ["eidola-billing", "work"]
     environment:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.

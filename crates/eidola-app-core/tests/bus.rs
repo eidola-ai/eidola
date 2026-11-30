@@ -19,6 +19,10 @@
 //! wiremock). The bus itself doesn't care about the write mechanism — only
 //! that the emit calls are placed correctly, which is what these tests assert.
 //!
+//! `chat_path::local_cpu_stack_completes_a_paid_turn` is the opt-in real-stack
+//! counterpart: a fresh account, real issuance/spend/refund, Qwen3.5-2B CPU
+//! generation through both attestation shims, and Wallet/Record/Space emissions.
+//!
 //! ## Error-path emission coverage
 //!
 //! `chat` / `chat_stream` are now `post` + `run_turn(Reply)` (wave 5.2b). `post`

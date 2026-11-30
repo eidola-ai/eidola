@@ -25,6 +25,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 dir="${1:-.dev-certs/postgres}"
+# The container runs as uid 1000, not the host user. It needs traversal even
+# when the caller uses umask 077; the files below are deliberately readable.
+mkdir -p "$dir"
+chmod 755 "$dir"
 
 if [ -f "$dir/ca.pem" ] && [ -f "$dir/server.pem" ] && [ -f "$dir/server.key" ] &&
     [ -f "$dir/pg_hba.conf" ] &&
@@ -32,7 +36,6 @@ if [ -f "$dir/ca.pem" ] && [ -f "$dir/server.pem" ] && [ -f "$dir/server.key" ] 
     exit 0
 fi
 
-mkdir -p "$dir"
 staging="$(mktemp -d)"
 trap 'rm -rf "$staging"' EXIT
 

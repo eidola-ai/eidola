@@ -19,8 +19,9 @@ Python standard library only (3.11 or later, for tomllib).
 
     weights-hash.py download CATALOG.toml DIR
         Download every listed file from Hugging Face at the catalog's
-        repository and revision into DIR (an empty or missing directory),
-        then verify as above. Nothing else is fetched.
+        repository and revision into DIR, then verify as above. Reuses files
+        whose size and hash already match; retries incomplete downloads.
+        Nothing else is fetched.
 
 A catalog file may also be the JSON of one entry of the gateway's
 /v1/models (the object with "sha256" and "weights"), saved to a file ending
@@ -37,8 +38,8 @@ import sys
 import urllib.parse
 import urllib.request
 
-REQUIRED = ["config.json", "tokenizer.json", "chat_template.jinja", "generation_config.json"]
-OPTIONAL = ["model.safetensors.index.json"]
+REQUIRED = ["config.json", "tokenizer.json"]
+OPTIONAL = ["model.safetensors.index.json", "chat_template.jinja", "generation_config.json"]
 SHARD_SUFFIX = ".safetensors"
 SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -167,17 +168,23 @@ def download(catalog, directory):
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise SystemExit(f"revision {revision!r} is not a 40-hex-digit commit")
     os.makedirs(directory, exist_ok=True)
-    if os.listdir(directory):
-        raise SystemExit(f"{directory} is not empty")
+    allowed = {name for name, _, _ in rows}
+    if any(covered(name) and name not in allowed for name in os.listdir(directory)):
+        raise SystemExit(f"{directory} contains covered files outside the catalog")
     for name, size, digest in rows:
         if not SAFE_NAME.match(name):
             raise SystemExit(f"{name!r} is not a safe file name")
         url = f"https://huggingface.co/{repo}/resolve/{revision}/{urllib.parse.quote(name)}"
         target = os.path.join(directory, name)
-        print(f"get  {url}")
+        if os.path.isfile(target):
+            if os.path.getsize(target) == size and file_sha256(target) == digest:
+                print(f"keep {name}", flush=True)
+                continue
+            raise SystemExit(f"{target}: existing file differs from the catalog; remove it to download again")
+        print(f"get  {url}", flush=True)
         h = hashlib.sha256()
         received = 0
-        with urllib.request.urlopen(url) as response, open(target + ".part", "wb") as out:
+        with urllib.request.urlopen(url, timeout=60) as response, open(target + ".part", "wb") as out:
             while chunk := response.read(CHUNK):
                 out.write(chunk)
                 h.update(chunk)
