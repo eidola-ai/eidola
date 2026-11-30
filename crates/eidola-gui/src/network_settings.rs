@@ -529,10 +529,11 @@ impl Render for NetworkSettingsView {
                 {
                     let resolves = resolution(backend, Some(&default_value));
                     let how = network_copy::route(&resolves, Voice::Active, cx).to_string();
+                    let name = crate::backends_settings::spoken_name(backend, cx);
                     let line = if backend.transport == eidola_app_core::TransportSetting::Default {
-                        msg::network_follows_default(cx, backend.display_name.clone(), how)
+                        msg::network_follows_default(cx, name, how)
                     } else {
-                        msg::network_follows_own(cx, backend.display_name.clone(), how)
+                        msg::network_follows_own(cx, name, how)
                     };
                     follows = follows.child(readout(
                         format!("settings/network/follows/{index}"),

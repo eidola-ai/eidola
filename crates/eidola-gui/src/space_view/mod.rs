@@ -1895,7 +1895,7 @@ impl SpaceView {
     /// reader reads *in the active locale* rather than a cached string.
     #[doc(hidden)]
     pub fn error_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.error.as_ref().map(|e| error_copy(e, cx))
+        self.error.as_ref().map(|e| error_copy(e, &self.stores, cx))
     }
 
     /// Test-only: how many affordance-row verbs a post currently offers — the
@@ -2863,7 +2863,7 @@ fn collect_scrollers(
 /// arm is exempt from — app-core ships no user-facing strings by doctrine, so
 /// every one of these belongs here eventually. See the localization section of
 /// this crate's AGENTS.md.
-fn error_copy(e: &AppError, cx: &gpui::App) -> String {
+fn error_copy(e: &AppError, stores: &Stores, cx: &gpui::App) -> String {
     match e {
         AppError::NoAccount => "No account yet — create one to start a conversation.".to_string(),
         AppError::InsufficientBalance { .. } => {
@@ -2917,6 +2917,25 @@ fn error_copy(e: &AppError, cx: &gpui::App) -> String {
                 crate::i18n::msg::space_error_issuer_key_reused(cx).to_string()
             }
         },
+        // A direct engine that refused the turn, or whose answer this app
+        // refused: what happened, that nothing was answered, and where in
+        // Settings the reader can act on it.
+        AppError::EngineRefused { .. } => {
+            crate::backends_settings::engine_space_error_copy(e, true, cx)
+                .unwrap_or_else(|| e.to_string())
+        }
+        // A direct engine that is off holds no account or wallet, so the
+        // gateway's sentence about them is not its own.
+        AppError::BackendDisabled { backend }
+            if stores
+                .backends
+                .read(cx)
+                .get(backend)
+                .is_some_and(crate::stores::models::is_engine) =>
+        {
+            crate::backends_settings::engine_space_error_copy(e, true, cx)
+                .unwrap_or_else(|| e.to_string())
+        }
         // A request its transport could not carry — Tor, the SOCKS pool, or
         // an external server the chosen transport cannot reach — has words of
         // its own, shared with every surface that can meet one.
@@ -4093,7 +4112,7 @@ impl SpaceView {
         // Formatted here, every frame, from the typed value — so a locale
         // change repaints this band in the new language without anything
         // having to invalidate a cache.
-        let msg = error_copy(err, cx);
+        let msg = error_copy(err, &self.stores, cx);
         let theme = cx.theme();
         let can_retry = self.space.read(cx).can_retry();
         let to_copy = msg.clone();

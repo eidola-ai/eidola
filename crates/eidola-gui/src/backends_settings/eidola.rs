@@ -294,6 +294,18 @@ impl BackendsSettingsView {
         if pem.is_empty() {
             return;
         }
+        if let Some(engine) = self.open_engine_id(cx) {
+            let root = kind == CaKind::Root;
+            if self
+                .config
+                .update(cx, |c, cx| c.set_engine_ca(&engine, root, Some(pem), cx))
+            {
+                state.update(cx, |s, cx| s.set_value("", window, cx));
+                self.editing_ca = None;
+            }
+            cx.notify();
+            return;
+        }
         self.config.update(cx, |c, cx| match kind {
             CaKind::Root => c.set_hardware_root_ca(&backend, pem, cx),
             CaKind::Intermediate => c.set_hardware_intermediate_ca(&backend, pem, cx),
@@ -308,6 +320,13 @@ impl BackendsSettingsView {
     /// Clear a hardware CA override (row column back to NULL — reverts toward
     /// the built-in AMD/Intel vendor chain).
     pub fn clear_ca(&mut self, kind: CaKind, cx: &mut Context<Self>) {
+        if let Some(engine) = self.open_engine_id(cx) {
+            let root = kind == CaKind::Root;
+            self.config
+                .update(cx, |c, cx| c.set_engine_ca(&engine, root, None, cx));
+            cx.notify();
+            return;
+        }
         let backend = self.trust_backend(cx);
         self.config.update(cx, |c, cx| match kind {
             CaKind::Root => c.clear_hardware_root_ca(&backend, cx),
@@ -383,7 +402,15 @@ impl BackendsSettingsView {
         // --- Warning band: always visible when any override is active ---
         let overridden = overridden(&trust, &backend, cx);
         if !overridden.is_empty() {
-            out.push(trust_warning_band(&overridden, cx).into_any_element());
+            out.push(
+                trust_warning_band(
+                    "settings/backends/eidola/trust-warning",
+                    &overridden,
+                    false,
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
 
         // --- Base URL: honest about override vs pin --------------------
@@ -557,6 +584,7 @@ impl BackendsSettingsView {
             msg::backends_eidola_root_ca(cx),
             "root",
             trust.hardware_root_ca_pem.as_deref(),
+            "settings/backends/eidola",
             cx,
         ));
         out.push(self.ca_row(
@@ -564,6 +592,7 @@ impl BackendsSettingsView {
             msg::backends_eidola_intermediate_ca(cx),
             "intermediate",
             trust.hardware_intermediate_ca_pem.as_deref(),
+            "settings/backends/eidola",
             cx,
         ));
 
@@ -944,12 +973,13 @@ impl BackendsSettingsView {
     /// resting verbs (Copy / Replace… / Clear on an override; "Set custom
     /// certificate…" on the vendor-chain pin) or, while editing, the
     /// paste-PEM textarea with Set/Cancel.
-    fn ca_row(
+    pub(super) fn ca_row(
         &self,
         kind: CaKind,
         label: SharedString,
         slug: &'static str,
         current_pem: Option<&str>,
+        prefix: &str,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let theme = cx.theme();
@@ -972,7 +1002,7 @@ impl BackendsSettingsView {
                 div()
                     .id(SharedString::from(format!("eidola-ca-{slug}-status")))
                     .probe(
-                        format!("settings/backends/eidola/ca/{slug}/status"),
+                        format!("{prefix}/ca/{slug}/status"),
                         gpui::Role::Label,
                         msg::backends_eidola_row_status(cx, subject.clone(), status.to_string()),
                     )
@@ -995,7 +1025,7 @@ impl BackendsSettingsView {
                     div()
                         .id(SharedString::from(format!("eidola-ca-{slug}-input-wrap")))
                         .probe_bounds(
-                            format!("settings/backends/eidola/ca/{slug}/input"),
+                            format!("{prefix}/ca/{slug}/input"),
                             gpui::Role::TextInput,
                             paste.clone(),
                         )
@@ -1015,7 +1045,7 @@ impl BackendsSettingsView {
                             )
                             .text_xs()
                             .probe(
-                                format!("settings/backends/eidola/ca/{slug}/set"),
+                                format!("{prefix}/ca/{slug}/set"),
                                 gpui::Role::Button,
                                 msg::backends_eidola_ca_set_name(cx, subject.clone()),
                             )
@@ -1041,7 +1071,7 @@ impl BackendsSettingsView {
                             )
                             .text_xs()
                             .probe(
-                                format!("settings/backends/eidola/ca/{slug}/cancel"),
+                                format!("{prefix}/ca/{slug}/cancel"),
                                 gpui::Role::Button,
                                 msg::backends_eidola_ca_cancel_name(cx, subject.clone()),
                             )
@@ -1066,7 +1096,7 @@ impl BackendsSettingsView {
                 verbs = verbs
                     .child(copy_verb(
                         SharedString::from(format!("eidola-ca-{slug}-copy")),
-                        format!("settings/backends/eidola/ca/{slug}/copy"),
+                        format!("{prefix}/ca/{slug}/copy"),
                         msg::backends_eidola_ca_copy_name(cx, subject.clone()),
                         current_pem.unwrap_or_default().to_string(),
                         cx,
@@ -1079,7 +1109,7 @@ impl BackendsSettingsView {
                         )
                         .text_xs()
                         .probe(
-                            format!("settings/backends/eidola/ca/{slug}/change"),
+                            format!("{prefix}/ca/{slug}/change"),
                             gpui::Role::Button,
                             msg::backends_eidola_ca_replace_name(cx, subject.clone()),
                         )
@@ -1095,7 +1125,7 @@ impl BackendsSettingsView {
                         )
                         .text_xs()
                         .probe(
-                            format!("settings/backends/eidola/ca/{slug}/clear"),
+                            format!("{prefix}/ca/{slug}/clear"),
                             gpui::Role::Button,
                             msg::backends_eidola_ca_clear_name(cx, subject.clone()),
                         )
@@ -1123,7 +1153,7 @@ impl BackendsSettingsView {
                         )
                         .text_xs()
                         .probe(
-                            format!("settings/backends/eidola/ca/{slug}/change"),
+                            format!("{prefix}/ca/{slug}/change"),
                             gpui::Role::Button,
                             msg::backends_eidola_ca_set_custom_name(cx, subject.clone()),
                         )
@@ -1174,7 +1204,7 @@ fn hex_summary(hex: &str) -> String {
 
 /// A launch identity, short: the digest names the release image, HOST_DATA
 /// which deployment of it (the digest alone is the same for every one).
-fn measurement_summary(m: &MeasurementInfo) -> String {
+pub(super) fn measurement_summary(m: &MeasurementInfo) -> String {
     format!(
         "{} · {}",
         hex_summary(&m.measurement),
@@ -1186,7 +1216,12 @@ fn measurement_summary(m: &MeasurementInfo) -> String {
 /// surface whenever any part of the bundle is overridden — mirrors the
 /// Updates window's Unverifiable security band. Names exactly which values
 /// are overridden and states the consequence plainly. `role=Alert`.
-fn trust_warning_band(overridden: &[SharedString], cx: &gpui::App) -> impl IntoElement {
+pub(super) fn trust_warning_band(
+    probe_name: &'static str,
+    overridden: &[SharedString],
+    engine: bool,
+    cx: &gpui::App,
+) -> impl IntoElement {
     let theme = cx.theme();
     let list = overridden
         .iter()
@@ -1194,13 +1229,20 @@ fn trust_warning_band(overridden: &[SharedString], cx: &gpui::App) -> impl IntoE
         .collect::<Vec<_>>()
         .join(", ");
     let summary = msg::backends_eidola_overridden(cx, list);
-    v_flex()
-        .id("eidola-trust-warning")
-        .probe(
-            "settings/backends/eidola/trust-warning",
-            gpui::Role::Alert,
-            msg::backends_eidola_warning_name(cx, summary.to_string()),
+    let (name, body) = if engine {
+        (
+            msg::engines_warning_name(cx, summary.to_string()),
+            msg::engines_warning_body(cx),
         )
+    } else {
+        (
+            msg::backends_eidola_warning_name(cx, summary.to_string()),
+            msg::backends_eidola_warning_body(cx),
+        )
+    };
+    v_flex()
+        .id(probe_name)
+        .probe(probe_name, gpui::Role::Alert, name)
         .w_full()
         .px_3()
         .py_3()
@@ -1214,10 +1256,5 @@ fn trust_warning_band(overridden: &[SharedString], cx: &gpui::App) -> impl IntoE
                 .child(msg::backends_eidola_warning_title(cx)),
         )
         .child(div().text_sm().text_color(theme.danger).child(summary))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.danger)
-                .child(msg::backends_eidola_warning_body(cx)),
-        )
+        .child(div().text_xs().text_color(theme.danger).child(body))
 }

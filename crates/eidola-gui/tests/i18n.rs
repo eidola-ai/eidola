@@ -441,6 +441,9 @@ fn every_message_formats_in_every_shipped_locale(cx: &mut TestAppContext) {
                 args.set("status", "Built-in pin");
                 // An added gateway's holdings, as a clause.
                 args.set("holdings", "an account, 1,250 credits");
+                // A direct engine's: the GPUs a measurement attests, a number
+                // a selector reads.
+                args.set("gpus", 1);
                 let formatted = i18n::format(cx, id, Some(&args));
                 assert!(
                     !formatted.is_empty() && !formatted.contains('{'),

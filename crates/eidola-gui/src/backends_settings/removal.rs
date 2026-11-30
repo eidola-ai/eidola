@@ -72,8 +72,12 @@ impl BackendsSettingsView {
     /// Remove a backend. An Eidola gateway goes through the holdings check
     /// first; anything else is removed at once.
     pub fn remove_backend(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = self.backends.read(cx).get(&id).map(|b| b.kind);
-        if kind == Some(BackendKind::Eidola) {
+        let backend = self.backends.read(cx).get(&id);
+        let kind = backend.map(|b| b.kind);
+        // A direct engine holds nothing but its token (app-core's holdings of
+        // one are empty by construction), so it is removed as a server is.
+        let engine = backend.is_some_and(crate::stores::models::is_engine);
+        if kind == Some(BackendKind::Eidola) && !engine {
             self.begin_gateway_removal(id, window, cx);
             return;
         }

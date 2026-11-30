@@ -24,8 +24,13 @@
 //!   in the background.
 //! - **OpenAI-compatible** (`openai.rs`) — the server's URL, key state and
 //!   pinned models.
+//! - **A direct engine** (`engine.rs`) — the reader's own Eidola inference
+//!   node: its address, whether its token is set (never the token), the model
+//!   it serves (asked only by its Check verb), the measurements it is checked
+//!   against and its hardware CAs.
 //!
-//! The Eidola service and each OpenAI-compatible server also carry a
+//! The Eidola service, each gateway and engine and each OpenAI-compatible
+//! server also carry a
 //! **Network** row (follow the default transport, or Direct, Tor or SOCKS
 //! proxies of their own). Local engines carry none — they are always reached
 //! directly.
@@ -42,11 +47,14 @@
 //! filed under the control that made it and worded here at render.
 
 mod eidola;
+mod engine;
 mod local;
 mod openai;
 mod removal;
 
 pub use removal::{ExportState, RemovalState};
+
+pub(crate) use engine::space_error_copy as engine_space_error_copy;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -54,7 +62,7 @@ use std::collections::HashMap;
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
     BackendInfo, BackendKind, BackendTransport, LocalModelIntegrity, LocalModelStatus, NewBackend,
-    TransportSetting,
+    NewEngineBackend, TransportSetting,
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -63,7 +71,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, StyledExt, h_flex,
-    input::{Input, InputEvent, InputState, TextareaState},
+    input::{Input, InputContentType, InputEvent, InputState, TextareaState},
     label::Label,
     v_flex,
 };
@@ -73,7 +81,7 @@ use crate::loadable::Loadable;
 use crate::network_copy::{self, Voice};
 use crate::probe::Probe as _;
 use crate::stores::{
-    BackendOp, BackendsStore, ConfigStore, LocalModelsStore, NetworkStore, Stores,
+    BackendOp, BackendsStore, ConfigStore, LocalModelsStore, ModelsStore, NetworkStore, Stores,
 };
 
 /// Which hardware CA a trust-editor row targets. The two are the same
@@ -85,23 +93,30 @@ pub enum CaKind {
     Intermediate,
 }
 
-/// A kind of backend the add flow can make: an OpenAI-compatible server, or
-/// another Eidola gateway. A further kind is one more variant here, its
-/// label, its fields in `add_page` and what `submit_add` makes of them.
+/// A kind of backend the add flow can make: an OpenAI-compatible server,
+/// another Eidola gateway, or an Eidola engine of the reader's own, reached
+/// directly. A further kind is one more variant here, its label, its fields
+/// in `add_page` and what `submit_add` makes of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AddKind {
     OpenAi,
     EidolaGateway,
+    EidolaEngine,
 }
 
 impl AddKind {
     /// Every kind the add flow offers, in the order its choice lists them.
-    pub const ALL: [AddKind; 2] = [AddKind::OpenAi, AddKind::EidolaGateway];
+    pub const ALL: [AddKind; 3] = [
+        AddKind::OpenAi,
+        AddKind::EidolaGateway,
+        AddKind::EidolaEngine,
+    ];
 
     fn slug(self) -> &'static str {
         match self {
             AddKind::OpenAi => "openai",
             AddKind::EidolaGateway => "eidola",
+            AddKind::EidolaEngine => "engine",
         }
     }
 
@@ -109,8 +124,16 @@ impl AddKind {
         match self {
             AddKind::OpenAi => msg::backends_kind_openai(cx),
             AddKind::EidolaGateway => msg::backends_kind_gateway(cx),
+            AddKind::EidolaEngine => msg::engines_kind(cx),
         }
     }
+}
+
+/// What the add form refused of what was typed, before writing anything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AddRefusal {
+    /// The engine token is not one a node is started with.
+    TokenShape,
 }
 
 /// What the pane is showing. View-local, like the Templates editor's draft:
@@ -131,6 +154,11 @@ struct AddForm {
     url_state: Entity<InputState>,
     /// API key (optional).
     key_state: Entity<InputState>,
+    /// An engine's token (optional, masked, emptied when the form is
+    /// submitted).
+    token_state: Entity<InputState>,
+    /// What the form refused of what was typed.
+    refusal: Option<AddRefusal>,
     /// The id an add was handed off under, while it is in flight — the form
     /// stays (its fields with it) until the store says how it landed.
     submitted: Option<String>,
@@ -139,8 +167,10 @@ struct AddForm {
 pub struct BackendsSettingsView {
     backends: Entity<BackendsStore>,
     local_models: Entity<LocalModelsStore>,
-    /// The catalogs: an open backend's failed one is shown, with its Retry.
-    models: Entity<crate::stores::ModelsStore>,
+    /// The catalogs: an open backend's failed one is shown, with its Retry;
+    /// a direct engine's cell is the model its last check found, and its
+    /// Check is a request through this store.
+    models: Entity<ModelsStore>,
     /// The config store — the Eidola detail's base-URL + trust rows read the
     /// `EidolaTrust` snapshot from here (it lives on the eidola backend row;
     /// the store keeps a cached copy refreshed on `Change::Backends`) and
@@ -177,6 +207,15 @@ pub struct BackendsSettingsView {
     root_ca_state: Entity<TextareaState>,
     /// The Eidola detail's hardware intermediate-CA paste-PEM input.
     intermediate_ca_state: Entity<TextareaState>,
+    /// A direct engine's token field (masked; emptied on every reveal and
+    /// every submit, so a token stands in no field once handed over).
+    token_state: Entity<InputState>,
+    /// Whether the engine detail's token row is showing its field.
+    editing_token: bool,
+    /// A direct engine's paste-a-pin field (a whole JSON pin).
+    pin_state: Entity<TextareaState>,
+    /// Whether the engine detail's measurements row is showing its field.
+    adding_pin: bool,
     /// The pane's own focus handle — where the keyboard goes when a verb
     /// unmounts the element that was holding it and nothing closer survives
     /// (see [`Self::hand_back_focus`]).
@@ -227,6 +266,12 @@ impl BackendsSettingsView {
                 .auto_grow(4, 16)
                 .placeholder("-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----")
         });
+        let token_state = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let pin_state = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 16)
+                .placeholder("{\"platform\": …}")
+        });
 
         let _subscriptions = vec![
             // The registry decides two things the page shows: whether the
@@ -241,6 +286,21 @@ impl BackendsSettingsView {
             // `EidolaTrust`; re-render when it refreshes (bus `Change::Backends`).
             cx.observe(&config, |_, _, cx| cx.notify()),
             cx.observe(&network, |_, _, cx| cx.notify()),
+            // Enter in the token field saves it, mirroring the verb.
+            cx.subscribe_in(
+                &token_state,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.press_unmounting(
+                            "engine-token-row",
+                            window,
+                            cx,
+                            |this, window, cx| this.save_engine_token(window, cx),
+                        );
+                    }
+                },
+            ),
             // Enter in the URL field submits, mirroring the button.
             cx.subscribe_in(
                 &url_state,
@@ -289,6 +349,10 @@ impl BackendsSettingsView {
             add_measurement_state,
             root_ca_state,
             intermediate_ca_state,
+            token_state,
+            editing_token: false,
+            pin_state,
+            adding_pin: false,
             focus_handle: cx.focus_handle(),
             page_focus: cx.focus_handle(),
             row_focus: RefCell::new(HashMap::new()),
@@ -387,6 +451,8 @@ impl BackendsSettingsView {
         self.editing_base_url = false;
         self.adding_measurement = false;
         self.editing_ca = None;
+        self.editing_token = false;
+        self.adding_pin = false;
         if self.removal.as_ref().is_some_and(|r| !r.is_for(&id)) {
             self.removal = None;
         }
@@ -557,10 +623,12 @@ impl BackendsSettingsView {
         let (id_hint, url_hint) = match kind {
             AddKind::OpenAi => ("my-server", "http://192.168.1.20:8000"),
             AddKind::EidolaGateway => ("staging", "https://…"),
+            AddKind::EidolaEngine => ("my-node", "https://node.example:8443"),
         };
         let id_state = cx.new(|cx| InputState::new(window, cx).placeholder(id_hint));
         let url_state = cx.new(|cx| InputState::new(window, cx).placeholder(url_hint));
         let key_state = cx.new(|cx| InputState::new(window, cx).placeholder(""));
+        let token_state = cx.new(|cx| InputState::new(window, cx).masked(true));
         // **A reveal focuses what it revealed**: the verb that opened the flow
         // unmounts as the list becomes the form.
         id_state.update(cx, |s, cx| s.focus(window, cx));
@@ -569,6 +637,8 @@ impl BackendsSettingsView {
             id_state,
             url_state,
             key_state,
+            token_state,
+            refusal: None,
             submitted: None,
         });
         cx.notify();
@@ -589,20 +659,48 @@ impl BackendsSettingsView {
     /// Add becomes "Adding…" — a state, not a control — so a press from it
     /// hands the keyboard to the page, which the form stands in.
     pub fn submit_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.press_unmounting(ADD_SUBMIT_KEY, window, cx, |this, _, cx| {
-            this.submit_add_form(cx)
+        self.press_unmounting(ADD_SUBMIT_KEY, window, cx, |this, window, cx| {
+            this.submit_add_form(window, cx)
         });
     }
 
     /// Hand the open form's backend to the store; whether it was handed.
-    fn submit_add_form(&mut self, cx: &mut Context<Self>) -> bool {
+    fn submit_add_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Page::Add(form) = &mut self.page else {
             return false;
         };
         if form.submitted.is_some() {
             return false;
         }
+        form.refusal = None;
         let id = form.id_state.read(cx).value().trim().to_string();
+        if form.kind == AddKind::EidolaEngine {
+            // The token is taken out of its field at once, whatever happens
+            // next: a token stands in no field once the form is submitted.
+            let token = form.token_state.read(cx).value().trim().to_string();
+            form.token_state
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            let token = (!token.is_empty()).then_some(token);
+            if token
+                .as_ref()
+                .is_some_and(|t| eidola_app_core::backends::EngineToken::new(t.clone()).is_err())
+            {
+                form.refusal = Some(AddRefusal::TokenShape);
+                cx.notify();
+                return false;
+            }
+            let url = form.url_state.read(cx).value().trim().to_string();
+            let new = NewEngineBackend {
+                id: id.clone(),
+                display_name: String::new(),
+                base_url: url,
+            };
+            form.submitted = Some(id);
+            self.backends
+                .update(cx, |s, cx| s.add_engine(new, token, cx));
+            cx.notify();
+            return true;
+        }
         let new = match form.kind {
             AddKind::OpenAi => {
                 let url = form.url_state.read(cx).value().trim().to_string();
@@ -629,6 +727,7 @@ impl BackendsSettingsView {
                     model_overrides: None,
                 }
             }
+            AddKind::EidolaEngine => unreachable!("handled above"),
         };
         form.submitted = Some(id);
         self.backends.update(cx, |s, cx| s.add(new, cx));
@@ -681,6 +780,35 @@ impl BackendsSettingsView {
             Page::Add(f) => Some(f.kind),
             _ => None,
         }
+    }
+
+    /// Test seam: the add form's token field.
+    #[doc(hidden)]
+    pub fn add_token_input_for_test(&self) -> Option<Entity<InputState>> {
+        match &self.page {
+            Page::Add(f) => Some(f.token_state.clone()),
+            _ => None,
+        }
+    }
+
+    /// What the open add form refused of what was typed (test accessor).
+    pub fn add_refusal(&self) -> Option<AddRefusal> {
+        match &self.page {
+            Page::Add(f) => f.refusal,
+            _ => None,
+        }
+    }
+
+    /// Acknowledge the add form's own refusal; its × hands the keyboard back.
+    pub fn dismiss_add_refusal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let held = self
+            .row_focus(ADD_REFUSAL_KEY, cx)
+            .contains_focused(window, cx);
+        if let Page::Add(form) = &mut self.page {
+            form.refusal = None;
+        }
+        self.hand_back_focus(held, window, cx);
+        cx.notify();
     }
 
     /// Test seam: the add form's inputs, `(id, url, key)`.
@@ -904,8 +1032,8 @@ impl BackendsSettingsView {
                         .count();
                     msg::backends_state_local(cx, added as i64, loaded as i64)
                 }
-                // An added gateway, like a server, is told apart by where it
-                // is; the seeded one's address is the build's own.
+                // An added gateway, like a server or an engine, is told apart
+                // by where it is; the seeded one's address is the build's own.
                 BackendKind::Eidola if backend.id == eidola_app_core::EIDOLA_BACKEND_ID => {
                     msg::backends_state_on(cx)
                 }
@@ -920,6 +1048,24 @@ impl BackendsSettingsView {
             None
         } else {
             match backend.kind {
+                // An engine asks for attention when nothing can be sent to it
+                // (no token) and when its trust is overridden — both, said
+                // together, a danger when the overrides are.
+                BackendKind::Eidola if crate::stores::models::is_engine(backend) => self
+                    .config
+                    .read(cx)
+                    .engine_trust(&backend.id)
+                    .and_then(|t| {
+                        let mut notes = Vec::new();
+                        let danger = !engine::overridden(t, cx).is_empty();
+                        if danger {
+                            notes.push(msg::backends_attention_overrides(cx).to_string());
+                        }
+                        if !t.has_token {
+                            notes.push(msg::engines_attention_no_token(cx).to_string());
+                        }
+                        (!notes.is_empty()).then(|| (SharedString::from(notes.join(" · ")), danger))
+                    }),
                 BackendKind::Eidola => self
                     .config
                     .read(cx)
@@ -991,14 +1137,8 @@ impl BackendsSettingsView {
     /// One backend's detail, routed by its kind.
     fn render_detail(&self, backend: &BackendInfo, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         match backend.kind {
-            // A direct engine's own detail is still to come: its heading
-            // (its URL as the subtitle), the removal door and its transport.
-            BackendKind::Eidola if backend.role == Some(eidola_app_core::EidolaRole::Engine) => {
-                let subtitle = SharedString::from(backend.base_url.clone().unwrap_or_default());
-                let mut out = vec![self.backend_header(backend, subtitle, true, cx)];
-                out.extend(self.removal_panel(backend, cx));
-                out.push(self.transport_row(backend, cx));
-                out
+            BackendKind::Eidola if crate::stores::models::is_engine(backend) => {
+                self.engine_detail(backend, cx)
             }
             BackendKind::Eidola => self.eidola_detail(backend, cx),
             BackendKind::Local => self.local_detail(backend, cx),
@@ -1360,6 +1500,16 @@ impl BackendsSettingsView {
             );
         }
         out.push(labeled_row(msg::backends_add_kind(cx), kinds, cx).into_any_element());
+        if form.kind == AddKind::EidolaEngine {
+            out.push(
+                div()
+                    .pl(px(132.))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(msg::engines_add_lead(cx))
+                    .into_any_element(),
+            );
+        }
 
         let mut col = v_flex().w_full().gap_2();
         col = col.child(labeled_input(
@@ -1402,6 +1552,30 @@ impl BackendsSettingsView {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(msg::backends_add_gateway_note(cx)),
+                    );
+            }
+            AddKind::EidolaEngine => {
+                col = col
+                    .child(labeled_input(
+                        msg::backends_add_url(cx),
+                        "settings/backends/add/url",
+                        msg::engines_add_url_hint(cx),
+                        &form.url_state,
+                        cx,
+                    ))
+                    .child(labeled_secret_input(
+                        msg::engines_add_token(cx),
+                        "settings/backends/add/token",
+                        msg::engines_add_token_hint(cx),
+                        &form.token_state,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .pl(px(132.))
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(msg::engines_add_note(cx)),
                     );
             }
         }
@@ -1456,6 +1630,16 @@ impl BackendsSettingsView {
                 ),
         );
         out.push(col.into_any_element());
+        if let Some(AddRefusal::TokenShape) = form.refusal {
+            out.push(self.refusal_band(
+                "settings/backends/add/token/error",
+                ADD_REFUSAL_KEY,
+                msg::engines_add_token(cx),
+                msg::engines_token_refused_shape(cx),
+                |this, window, cx| this.dismiss_add_refusal(window, cx),
+                cx,
+            ));
+        }
         if let Some(band) = self.add_band(cx) {
             out.push(band);
         }
@@ -1690,6 +1874,8 @@ const ADD_SUBMIT_KEY: &str = "add-submit";
 const MODELS_RETRY_KEY: &str = "models-retry";
 /// The focus key of the add refusal's Restore verb.
 const ADD_RESTORE_KEY: &str = "add-restore";
+/// The focus key of the add form's own refusal band.
+const ADD_REFUSAL_KEY: &str = "add-refusal";
 
 /// The focus key of whichever registry retry is painted (the failure panel or
 /// the stale strip; never both).
@@ -1705,17 +1891,24 @@ fn transport_band(id: &str) -> String {
     format!("transport-error:{id}")
 }
 
+/// A backend's name as the panes beside this one say it: its own name, with
+/// a direct engine marked as the reader's own so it is not taken for a
+/// gateway.
+pub(crate) fn spoken_name(backend: &BackendInfo, cx: &App) -> String {
+    if crate::stores::models::is_engine(backend) {
+        msg::engines_named(cx, backend.display_name.clone()).to_string()
+    } else {
+        backend.display_name.clone()
+    }
+}
+
 /// A backend's kind, as its row names it.
 fn kind_label(backend: &BackendInfo, cx: &App) -> SharedString {
     match backend.kind {
         BackendKind::Eidola if backend.id == eidola_app_core::EIDOLA_BACKEND_ID => {
             msg::backends_kind_eidola(cx)
         }
-        // A direct engine is an Eidola backend; its own label comes with its
-        // detail.
-        BackendKind::Eidola if backend.role == Some(eidola_app_core::EidolaRole::Engine) => {
-            msg::backends_kind_eidola(cx)
-        }
+        BackendKind::Eidola if crate::stores::models::is_engine(backend) => msg::engines_kind(cx),
         BackendKind::Eidola => msg::backends_kind_gateway(cx),
         BackendKind::Local => msg::backends_kind_local(cx),
         BackendKind::OpenAi => msg::backends_kind_openai(cx),
@@ -1935,6 +2128,55 @@ fn labeled_input(
         );
     }
     row
+}
+
+/// A labelled masked input row for the add form: a secret, which the field
+/// hides and hands to assistive technology as a password.
+fn labeled_secret_input(
+    label: SharedString,
+    probe_name: &str,
+    hint: SharedString,
+    state: &Entity<InputState>,
+    cx: &gpui::App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    v_flex()
+        .w_full()
+        .gap_0p5()
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(120.))
+                        .flex_none()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(label.clone()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(probe_name.to_string()))
+                        .probe_bounds(probe_name.to_string(), gpui::Role::TextInput, label.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Input::new(state)
+                                .aria_label(label)
+                                .content_type(InputContentType::Password)
+                                .py(crate::theme::INPUT_PY),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .pl(px(132.))
+                .text_xs()
+                .text_color(theme.muted_foreground.opacity(0.8))
+                .child(hint),
+        )
 }
 
 /// Human-readable byte size for model rows.
