@@ -14,7 +14,7 @@
 //! What the pane has set in motion for an account (a reveal, an armed reset,
 //! a checkout or portal on its way) belongs to the gateway it was set in
 //! motion on: a switch drops it, and a landing from before the switch is
-//! refused by its generation (`selection_generation`).
+//! refused by its generation (`gateway_switch::Selection`).
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{CheckoutMint, PortalMint, SubscriptionState};
@@ -47,18 +47,15 @@ pub struct AccountView {
     config: Entity<ConfigStore>,
     account: Entity<AccountStore>,
     backends: Entity<BackendsStore>,
-    /// The gateway the reader chose; [`Self::backend`] falls back from it to
-    /// the first enabled gateway when it is not one.
-    selected: String,
-    /// The gateway the page last showed — what a change of [`Self::backend`]
-    /// is noticed against.
-    shown: String,
-    /// Whether Settings is showing this pane (between `pane_activated` and
-    /// `pane_deactivated`).
-    active: bool,
-    /// Bumped whenever the page starts showing another gateway. A view-owned
-    /// task captures it as it leaves and lands only if it still matches.
-    selection_generation: u64,
+    /// Which gateway the page shows and which reads that starts
+    /// (`gateway_switch::Selection`). Its generation moves whenever the page
+    /// starts showing another gateway; a view-owned task captures it as it
+    /// leaves and lands only if it still matches.
+    selection: crate::gateway_switch::Selection,
+    /// The pane's own handle: where the keyboard goes when the switcher
+    /// choice it stood on goes away.
+    root_focus: gpui::FocusHandle,
+    chips: crate::gateway_switch::ChipFocus,
     /// Two-step reset: the first click arms this; the second actually
     /// resets. Any other interaction (cancel) disarms.
     confirm_reset: bool,
@@ -97,10 +94,11 @@ impl AccountView {
             // It is then read — while the pane is the one Settings shows, since
             // a page nobody is looking at has no reason to ask a gateway
             // anything; activation reads it otherwise.
-            cx.observe(&backends, |this, _, cx| {
-                if this.sync_selection(cx) && this.active {
-                    this.read_gateway(cx);
-                }
+            cx.observe_in(&backends, window, |this, backends, window, cx| {
+                this.chips
+                    .release_gone(&backends, &this.root_focus, window, cx);
+                let step = this.selection.registry_changed(backends.read(cx));
+                this.take_step(step, cx);
                 cx.notify();
             }),
             cx.subscribe_in(
@@ -127,15 +125,13 @@ impl AccountView {
         // *window* opens, so a constructor-time read is a read for a reader
         // who may never come, and the only one they ever get if they do —
         // see `pane_activated`.
-        let seeded = eidola_app_core::EIDOLA_BACKEND_ID.to_string();
         Self {
             config,
             account,
             backends,
-            selected: seeded.clone(),
-            shown: seeded,
-            selection_generation: 0,
-            active: false,
+            selection: crate::gateway_switch::Selection::new(),
+            root_focus: cx.focus_handle(),
+            chips: crate::gateway_switch::ChipFocus::default(),
             confirm_reset: false,
             checkout_pending: None,
             checkout_error: None,
@@ -168,19 +164,30 @@ impl AccountView {
     /// quickly replaces an in-flight read rather than stacking on it, and a
     /// re-read over a value renders `Loaded { stale }` — never a blank.
     pub fn pane_activated(&mut self, cx: &mut Context<Self>) {
-        self.active = true;
-        self.sync_selection(cx);
-        self.read_gateway(cx);
+        let step = self.selection.activate(self.backends.read(cx));
+        self.take_step(step, cx);
     }
 
     /// Settings has moved off this pane.
     pub fn pane_deactivated(&mut self) {
-        self.active = false;
+        self.selection.deactivate();
     }
 
-    /// Ask for everything the page shows about the chosen gateway.
-    fn read_gateway(&mut self, cx: &mut Context<Self>) {
-        let backend = self.backend(cx);
+    /// Carry out what a change of the selection asks: a move drops what was
+    /// set in motion for the previous gateway's account, and a read asks for
+    /// everything the page shows about the gateway named.
+    fn take_step(&mut self, step: crate::gateway_switch::Step, cx: &mut Context<Self>) {
+        if step.moved {
+            self.forget_account_scoped_view_state();
+        }
+        if let Some(backend) = step.read {
+            self.read_gateway(&backend, cx);
+        }
+    }
+
+    /// Ask for everything the page shows about `backend`.
+    fn read_gateway(&mut self, backend: &str, cx: &mut Context<Self>) {
+        let backend = backend.to_string();
         let has_account = self.config.read(cx).account(&backend).has_account();
         self.account.update(cx, |s, cx| {
             s.refresh_prices(&backend, cx);
@@ -194,37 +201,26 @@ impl AccountView {
     /// The gateway whose account the page shows: the chosen one while it is
     /// an enabled gateway, else the first enabled one, else the seeded one.
     pub fn backend(&self, cx: &App) -> String {
-        crate::gateway_switch::effective(self.backends.read(cx), &self.selected)
+        self.selection.backend(self.backends.read(cx))
     }
 
     /// Choose the gateway whose account the page shows.
     pub fn select_gateway(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.selected = id.to_string();
-        if self.sync_selection(cx) {
-            self.read_gateway(cx);
-        }
+        let step = self.selection.choose(id, self.backends.read(cx));
+        self.take_step(step, cx);
         cx.notify();
     }
 
-    /// Notice the page has come to show another gateway (a choice, or the
-    /// chosen one leaving the registry): everything set in motion for the
-    /// previous one's account goes, and the generation moves so a landing
-    /// from before is refused. Answers whether it moved.
-    fn sync_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let now = self.backend(cx);
-        if now == self.shown {
-            return false;
-        }
-        self.shown = now;
-        self.selection_generation += 1;
-        self.forget_account_scoped_view_state();
-        true
+    /// Test seam: the pane's own handle, and the switcher choice for `id`.
+    #[doc(hidden)]
+    pub fn focus_for_test(&self, id: &str) -> (gpui::FocusHandle, Option<gpui::FocusHandle>) {
+        (self.root_focus.clone(), self.chips.handle_for_test(id))
     }
 
     /// Test seam: the current selection generation.
     #[doc(hidden)]
     pub fn selection_generation_for_test(&self) -> u64 {
-        self.selection_generation
+        self.selection.generation()
     }
 
     // --- Reset flow (public so behavior tests drive the same path) -------
@@ -277,7 +273,7 @@ impl AccountView {
             // Stub core: the in-flight marker above is the observable state.
             return;
         };
-        let generation = self.selection_generation;
+        let generation = self.selection.generation();
         // Own the await in the view's own slot — the checkout request dies
         // with this window (per the doctrine's `request_*` shape).
         self.checkout_task = Some(cx.spawn(
@@ -301,7 +297,7 @@ impl AccountView {
         res: Result<CheckoutMint, AppError>,
         cx: &mut Context<Self>,
     ) {
-        if generation != self.selection_generation {
+        if generation != self.selection.generation() {
             return;
         }
         self.finish_checkout(res, cx);
@@ -363,7 +359,7 @@ impl AccountView {
             // Stub core: the in-flight marker above is the observable state.
             return;
         };
-        let generation = self.selection_generation;
+        let generation = self.selection.generation();
         self.manage_task = Some(cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let res = rx.await.unwrap_or_else(|_| {
@@ -372,7 +368,7 @@ impl AccountView {
                     })
                 });
                 let _ = this.update(cx, |this, cx| {
-                    if generation == this.selection_generation {
+                    if generation == this.selection.generation() {
                         this.finish_manage(res, cx)
                     }
                 });
@@ -569,13 +565,19 @@ impl Render for AccountView {
             .account_op_error(&backend)
             .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
 
-        let mut col = v_flex().px_6().py_5().gap_4().w_full();
+        let mut col = v_flex()
+            .track_focus(&self.root_focus)
+            .px_6()
+            .py_5()
+            .gap_4()
+            .w_full();
         // The switcher, only while there is a choice to make.
         if let Some(switcher) = crate::gateway_switch::switcher(
             "settings/account/gateway",
             self.backends.read(cx),
             &backend,
             crate::gateway_switch::Surface::Account,
+            &self.chips,
             cx.listener(|this, id: &String, _, cx| this.select_gateway(id, cx)),
             cx,
         ) {

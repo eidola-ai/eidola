@@ -35,61 +35,79 @@ use crate::stores::{BackendsStore, WalletStore};
 pub struct WalletView {
     wallet: Entity<WalletStore>,
     backends: Entity<BackendsStore>,
-    /// The gateway the reader chose (view-local); see `backend`.
-    selected: String,
-    /// The gateway the page last read for.
-    shown: String,
+    /// Which gateway the page shows, and which read that starts
+    /// (`gateway_switch::Selection`).
+    selection: crate::gateway_switch::Selection,
+    /// The pane's own handle: where the keyboard goes when the switcher
+    /// choice it stood on goes away.
+    root_focus: gpui::FocusHandle,
+    chips: crate::gateway_switch::ChipFocus,
     _subscriptions: Vec<Subscription>,
 }
 
 impl WalletView {
-    pub fn new(
-        stores: crate::stores::Stores,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(stores: crate::stores::Stores, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let wallet = stores.wallet.clone();
         let backends = stores.backends.clone();
         let _subscriptions = vec![
             cx.observe(&wallet, |_, _, cx| cx.notify()),
             // A chosen gateway that is disabled or removed falls back to the
-            // first enabled one, which is then read.
-            cx.observe(&backends, |this, _, cx| {
-                this.sync_selection(cx);
+            // first enabled one, which is then read while the pane is shown.
+            cx.observe_in(&backends, window, |this, backends, window, cx| {
+                this.chips
+                    .release_gone(&backends, &this.root_focus, window, cx);
+                let step = this.selection.registry_changed(backends.read(cx));
+                this.take_step(step, cx);
                 cx.notify();
             }),
         ];
-        let seeded = eidola_app_core::EIDOLA_BACKEND_ID.to_string();
-        wallet.update(cx, |s, cx| s.refresh(&seeded, cx));
+        // Nothing is read here: Settings builds every pane when its window
+        // opens, and the gateway the page shows is known only once it is
+        // shown (`pane_activated`).
         Self {
             wallet,
             backends,
-            selected: seeded.clone(),
-            shown: seeded,
+            selection: crate::gateway_switch::Selection::new(),
+            root_focus: cx.focus_handle(),
+            chips: crate::gateway_switch::ChipFocus::default(),
             _subscriptions,
         }
     }
 
+    /// Test seam: the pane's own handle, and the switcher choice for `id`.
+    #[doc(hidden)]
+    pub fn focus_for_test(&self, id: &str) -> (gpui::FocusHandle, Option<gpui::FocusHandle>) {
+        (self.root_focus.clone(), self.chips.handle_for_test(id))
+    }
+
+    /// Settings shows this pane: read the wallet of the gateway it shows.
+    pub fn pane_activated(&mut self, cx: &mut Context<Self>) {
+        let step = self.selection.activate(self.backends.read(cx));
+        self.take_step(step, cx);
+        cx.notify();
+    }
+
+    /// Settings has moved off this pane.
+    pub fn pane_deactivated(&mut self) {
+        self.selection.deactivate();
+    }
+
     /// The gateway whose wallet the page shows.
     pub fn backend(&self, cx: &gpui::App) -> String {
-        crate::gateway_switch::effective(self.backends.read(cx), &self.selected)
+        self.selection.backend(self.backends.read(cx))
     }
 
     /// Choose the gateway whose wallet the page shows.
     pub fn select_gateway(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.selected = id.to_string();
-        self.sync_selection(cx);
+        let step = self.selection.choose(id, self.backends.read(cx));
+        self.take_step(step, cx);
         cx.notify();
     }
 
-    /// Read the gateway the page has come to show, once.
-    fn sync_selection(&mut self, cx: &mut Context<Self>) {
-        let now = self.backend(cx);
-        if now == self.shown {
-            return;
+    fn take_step(&mut self, step: crate::gateway_switch::Step, cx: &mut Context<Self>) {
+        if let Some(backend) = step.read {
+            self.wallet.update(cx, |s, cx| s.refresh(&backend, cx));
         }
-        self.shown = now.clone();
-        self.wallet.update(cx, |s, cx| s.refresh(&now, cx));
     }
 
     fn recover_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -185,6 +203,7 @@ impl Render for WalletView {
             self.backends.read(cx),
             &backend,
             crate::gateway_switch::Surface::Wallet,
+            &self.chips,
             cx.listener(|this, id: &String, _, cx| this.select_gateway(id, cx)),
             cx,
         );
@@ -199,7 +218,12 @@ impl Render for WalletView {
         let rows = store.lifecycle_rows(&backend).to_vec();
         let any_spending = rows.iter().any(|r| r.state == "spending");
 
-        let mut col = v_flex().px_6().py_5().gap_3().w_full();
+        let mut col = v_flex()
+            .track_focus(&self.root_focus)
+            .px_6()
+            .py_5()
+            .gap_3()
+            .w_full();
         if let Some(switcher) = switcher {
             col = col.child(switcher);
         }

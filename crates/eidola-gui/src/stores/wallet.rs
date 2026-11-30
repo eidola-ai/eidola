@@ -168,6 +168,12 @@ impl WalletStore {
     /// Answer `Change::Wallet(backend)`: re-read that gateway's listing, if a
     /// surface has read it. (A listing is a local read; it is scoped all the
     /// same, so the store's answer to an event is about that event's gateway.)
+    /// Whether a surface has read `backend`'s listing (test seam).
+    #[doc(hidden)]
+    pub fn has_read_for_test(&self, backend: &str) -> bool {
+        self.wallets.contains_key(backend)
+    }
+
     pub fn on_wallet_changed(&mut self, backend: &str, cx: &mut Context<Self>) {
         if self.wallets.contains_key(backend) {
             self.refresh(backend, cx);

@@ -3836,6 +3836,113 @@ fn account_and_wallet_choose_a_gateway_only_when_there_is_a_choice(cx: &mut Test
     view.read_with(cx, |v, cx| assert_eq!(v.backend(cx), "staging"));
 }
 
+/// **The gateway switcher is reached and used from the keyboard**: each
+/// choice is a tab stop (a probed `Role::Button`, as the add form's kind is),
+/// Tab walks from one to the next, and Enter chooses the one it stands on —
+/// in the Wallet pane and the Account pane alike.
+#[gpui::test]
+fn the_gateway_switcher_is_reached_and_used_from_the_keyboard(cx: &mut TestAppContext) {
+    use eidola_gui::account::AccountView;
+
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = gateways_fixture();
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| WalletView::new(stores.clone(), window, cx))
+    });
+    draw(cx, window);
+    let (_, staging) = view.read_with(cx, |v, _| v.focus_for_test("staging"));
+    let (_, seeded) = view.read_with(cx, |v, _| v.focus_for_test("eidola"));
+    let (staging, seeded) = (
+        staging.expect("the staging choice painted"),
+        seeded.expect("the seeded choice painted"),
+    );
+    let focused = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, _| h.is_focused(window))
+            .unwrap()
+    };
+    let mut tabs = 0;
+    while !focused(cx, &seeded) {
+        tabs += 1;
+        assert!(tabs < 12, "Tab never reached the first choice");
+        cx.update_window(window, |_, window, cx| window.focus_next(cx))
+            .unwrap();
+    }
+    cx.update_window(window, |_, window, cx| window.focus_next(cx))
+        .unwrap();
+    assert!(
+        focused(cx, &staging),
+        "the next Tab stands on the next choice"
+    );
+    press_enter(cx, window);
+    view.read_with(cx, |v, cx| assert_eq!(v.backend(cx), "staging"));
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AccountView::new(stores.clone(), window, cx))
+    });
+    draw(cx, window);
+    let (_, staging) = view.read_with(cx, |v, _| v.focus_for_test("staging"));
+    let staging = staging.expect("the staging choice painted");
+    cx.update_window(window, |_, window, cx| window.focus(&staging, cx))
+        .unwrap();
+    press_enter(cx, window);
+    view.read_with(cx, |v, cx| assert_eq!(v.backend(cx), "staging"));
+}
+
+/// **A switcher choice that goes away under the keyboard hands it to its
+/// pane**: the gateway it named disabled elsewhere, and the whole row once
+/// one gateway is left.
+#[gpui::test]
+fn a_switcher_choice_that_goes_away_hands_the_keyboard_to_its_pane(cx: &mut TestAppContext) {
+    use eidola_gui::account::AccountView;
+    use eidola_gui::loadable::Loadable;
+
+    let _guard = probes_on();
+    for pane in ["wallet", "account"] {
+        let stores = stub_stores(cx, |s| {
+            s.config_state = Some(probe_config_state());
+            s.backends = gateways_fixture();
+        });
+        let (window, focus) = if pane == "wallet" {
+            let (window, view) = open_view(cx, |window, cx| {
+                cx.new(|cx| WalletView::new(stores.clone(), window, cx))
+            });
+            draw(cx, window);
+            let focus = view.read_with(cx, |v, _| v.focus_for_test("staging"));
+            (window, focus)
+        } else {
+            let (window, view) = open_view(cx, |window, cx| {
+                cx.new(|cx| AccountView::new(stores.clone(), window, cx))
+            });
+            draw(cx, window);
+            let focus = view.read_with(cx, |v, _| v.focus_for_test("staging"));
+            (window, focus)
+        };
+        let (home, staging) = focus;
+        let staging = staging.expect("the staging choice painted");
+        cx.update_window(window, |_, window, cx| window.focus(&staging, cx))
+            .unwrap();
+        let mut list = gateways_fixture();
+        for b in &mut list {
+            if b.id == "staging" {
+                b.enabled = false;
+            }
+        }
+        stores.backends.update(cx, |s, cx| {
+            s.set_state_for_test(Loadable::loaded(list));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update_window(window, |_, window, _| home.is_focused(window))
+                .unwrap(),
+            "{pane}: the choice went with its gateway, and the pane took the keyboard"
+        );
+    }
+}
+
 /// **A late answer for the gateway the Account pane has left never reaches
 /// it.** Reads land in the gateway's own cell, so a balance arriving for the
 /// seeded gateway after the switch is not shown on the added one's page; and

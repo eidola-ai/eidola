@@ -159,7 +159,9 @@ impl SettingsView {
     /// `new`, at *window* creation, so a pane's constructor runs once for a
     /// reader who may never select it — and never again for one who selects
     /// it, leaves, and comes back. A pane whose data no `Change` can
-    /// invalidate (see `AccountView`) therefore has no other moment to ask.
+    /// invalidate (see `AccountView`) therefore has no other moment to ask,
+    /// and neither has a pane whose gateway is known only once it is shown
+    /// (Account and Wallet, `gateway_switch::Selection`).
     ///
     /// Called from every place the *shown* pane can change and nowhere else:
     /// `new`, `select`, and the registry observer (the two inputs to
@@ -170,12 +172,17 @@ impl SettingsView {
         if self.activated == Some(pane) {
             return;
         }
-        if self.activated == Some(SettingsPane::Account) {
-            self.account.update(cx, |v, _| v.pane_deactivated());
+        match self.activated {
+            Some(SettingsPane::Account) => self.account.update(cx, |v, _| v.pane_deactivated()),
+            Some(SettingsPane::Wallet) => self.wallet.update(cx, |v, _| v.pane_deactivated()),
+            _ => {}
         }
         self.activated = Some(pane);
         match pane {
             SettingsPane::Account => self.account.update(cx, |v, cx| v.pane_activated(cx)),
+            // The gateway the pane shows is read when it is shown, whichever
+            // that is by then (`gateway_switch::Selection`).
+            SettingsPane::Wallet => self.wallet.update(cx, |v, cx| v.pane_activated(cx)),
             SettingsPane::General => self.general.update(cx, |v, cx| v.pane_activated(cx)),
             // Detection is a live read of this machine, so the Local detail
             // showing again asks again.
@@ -183,8 +190,7 @@ impl SettingsView {
             SettingsPane::Network
             | SettingsPane::Templates
             | SettingsPane::Agents
-            | SettingsPane::Proxy
-            | SettingsPane::Wallet => {}
+            | SettingsPane::Proxy => {}
         }
     }
 
@@ -263,6 +269,12 @@ impl SettingsView {
     /// asserting the reset-confirm / checkout flows.
     pub fn account_pane(&self) -> Entity<AccountView> {
         self.account.clone()
+    }
+
+    /// The Wallet pane entity — exposed for tests asserting which gateway it
+    /// shows.
+    pub fn wallet_pane(&self) -> Entity<WalletView> {
+        self.wallet.clone()
     }
 
     /// The Space Templates pane entity — exposed for behavior tests asserting

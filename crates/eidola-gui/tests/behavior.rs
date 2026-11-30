@@ -19433,6 +19433,124 @@ fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) 
     );
 }
 
+/// A Settings window over `three_counted_gateways`, with the registry read
+/// and `disabled` turned off first (before the window opens). The window
+/// shows General.
+fn settings_over_counted_gateways(
+    cx: &mut TestAppContext,
+    disabled: &[&str],
+) -> (
+    Stores,
+    Backing,
+    AnyWindowHandle,
+    Entity<SettingsView>,
+    [CountingGateway; 3],
+) {
+    cx.executor().allow_parking();
+    let (core, dir, gateways) = three_counted_gateways();
+    for id in disabled {
+        core.runtime()
+            .block_on(core.set_backend_enabled((*id).into(), false))
+            .expect("disable");
+    }
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let backing = Backing::with_app(core.clone(), dir, cx);
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    // Loaded, not the optimistic answer before the read lands.
+    wait_until(cx, "the registry is read", |cx| {
+        stores.backends.read_with(cx, |b, _| {
+            b.get("gw-a").is_some() && disabled.iter().all(|id| !b.is_enabled(id))
+        })
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    (stores, backing, window, view, gateways)
+}
+
+/// Which gateways each pane has read: (Account, Wallet).
+fn panes_read(stores: &Stores, id: &str, cx: &mut TestAppContext) -> (bool, bool) {
+    (
+        stores.account.read_with(cx, |s, _| s.has_read_for_test(id)),
+        stores.wallet.read_with(cx, |s, _| s.has_read_for_test(id)),
+    )
+}
+
+/// **A pane that shows a gateway has started that gateway's read** — for the
+/// Account and the Wallet pane alike, one rule (`gateway_switch::Selection`).
+/// Settings opened with the seeded gateway already off: each pane, when
+/// shown, reads the gateway it shows (the first enabled), not the seeded one
+/// its choice starts on.
+#[gpui::test]
+fn each_pane_reads_the_gateway_it_opens_on(cx: &mut TestAppContext) {
+    let (stores, _backing, _window, view, _gateways) =
+        settings_over_counted_gateways(cx, &["eidola"]);
+    for pane in [SettingsPane::Wallet, SettingsPane::Account] {
+        view.update(cx, |v, cx| v.select(pane, cx));
+    }
+    assert_eq!(
+        panes_read(&stores, "gw-a", cx),
+        (true, true),
+        "each pane read the gateway it shows"
+    );
+    assert_eq!(
+        panes_read(&stores, "eidola", cx),
+        (false, false),
+        "and not the seeded one, which is off"
+    );
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.wallet_pane().read(cx).backend(cx), "gw-a");
+    });
+}
+
+/// The shown gateway goes away while the panes are hidden: neither reads
+/// then, and each reads the gateway it fell back to when it is shown.
+#[gpui::test]
+fn a_hidden_pane_reads_the_gateway_it_fell_back_to_when_shown(cx: &mut TestAppContext) {
+    let (stores, _backing, _window, view, _gateways) = settings_over_counted_gateways(cx, &[]);
+    let core = stores.app_core().expect("a real core");
+    core.runtime()
+        .block_on(core.set_backend_enabled("eidola".into(), false))
+        .expect("disable the seeded gateway elsewhere");
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry shows it off", |cx| {
+        !stores.backends.read_with(cx, |b, _| b.is_enabled("eidola"))
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        panes_read(&stores, "gw-a", cx),
+        (false, false),
+        "a hidden pane asks nothing"
+    );
+    view.update(cx, |v, cx| v.select(SettingsPane::Wallet, cx));
+    assert_eq!(panes_read(&stores, "gw-a", cx), (false, true));
+    view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
+    assert_eq!(panes_read(&stores, "gw-a", cx), (true, true));
+}
+
+/// The shown gateway goes away while a pane is shown: it reads the gateway
+/// it fell back to at once.
+#[gpui::test]
+fn a_shown_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) {
+    for pane in [SettingsPane::Wallet, SettingsPane::Account] {
+        let (stores, _backing, _window, view, _gateways) = settings_over_counted_gateways(cx, &[]);
+        view.update(cx, |v, cx| v.select(pane, cx));
+        let core = stores.app_core().expect("a real core");
+        core.runtime()
+            .block_on(core.set_backend_enabled("eidola".into(), false))
+            .expect("disable the seeded gateway elsewhere");
+        stores.backends.update(cx, |s, cx| s.refresh(cx));
+        wait_until(cx, "the registry shows it off", |cx| {
+            !stores.backends.read_with(cx, |b, _| b.is_enabled("eidola"))
+        });
+        let (account, wallet) = panes_read(&stores, "gw-a", cx);
+        match pane {
+            SettingsPane::Wallet => assert!(wallet && !account, "{pane:?}"),
+            _ => assert!(account && !wallet, "{pane:?}"),
+        }
+    }
+}
+
 /// The pane lists the registry, so the seeded singletons have to be in it
 /// before the Local detail has anything to draw: refresh it and wait until the
 /// listing has landed.
