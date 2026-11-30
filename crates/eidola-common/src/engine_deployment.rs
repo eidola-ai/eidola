@@ -658,15 +658,16 @@ pub fn device_weights_bytes(shape: &Shape, sizing: &Sizing) -> Option<u64> {
 /// Bytes a request's parses take per JSON value it holds (object keys
 /// included; `engine_protocol::check_request_json` counts them, and refuses
 /// a body of more than `MAX_REQUEST_JSON_VALUES` before either parse runs),
-/// both parses together: the strict `serde_json` tree and the chat crate's
-/// order-preserving tree, live at once in `api::parse_request`.
+/// for the strict `serde_json` tree and the chat crate's order-preserving
+/// tree, which `api::parse_request` builds one after the other, dropping the
+/// first before the second.
 ///
 /// Measured by `eidola-server-engine`'s `tests/parse_memory.rs` with a
 /// counting allocator, over the densest bodies at the value cap: the worst
-/// is 425.5 bytes a value (one-member objects nested 30 deep, `serde_json`'s
-/// default B-tree maps), and 414.3 with its `preserve_order` feature, which a
-/// whole-workspace build unifies in (single-element arrays nested 59 deep).
-/// Rounded up to 512.
+/// peak is 314.3 bytes a value (one-member objects nested 30 deep,
+/// `serde_json`'s default B-tree maps), and 287.4 with its `preserve_order`
+/// feature, which a whole-workspace build unifies in (single-element arrays
+/// nested 59 deep). 512 holds both trees at once with room.
 pub const PARSE_PER_VALUE_BYTES: u64 = 512;
 
 /// Bytes a request's parses take per byte of its body, beside the body
@@ -722,9 +723,10 @@ pub const PROCESS_HEADROOM_BYTES: u64 = 4 << 30;
 /// own code paths (`http::chat`, `api::parse_request`, `pipeline::prepare`),
 /// for bodies of up to `MAX_REQUEST_BODY_BYTES` and `MAX_REQUEST_JSON_VALUES`:
 ///
-/// - the **read pool**: `MAX_REQUESTS` slots, each a body live at once with
-///   its strict parse and its order-preserving parse (`parse_request` builds
-///   both from the body before the body is dropped): [`read_slot_bytes`];
+/// - the **read pool**: `MAX_REQUESTS` slots, each a body with its strict
+///   parse and its order-preserving parse (`parse_request` builds both from
+///   the body before the body is dropped, the second once the first is
+///   dropped; counted as if live at once): [`read_slot_bytes`];
 /// - the **admission pool**: `MAX_REQUESTS` admitted requests, each keeping
 ///   its order-preserving tree while the prompt is rendered and tokenized:
 ///   [`ordered_tree_bytes`] plus body × [`PREPARED_PER_BODY_BYTE`]. Both

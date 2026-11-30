@@ -1,7 +1,8 @@
 //! The host memory a request's parse takes, measured.
 //!
-//! `api::parse_request` holds the body, its strict parse and its order-preserving parse
-//! at once; `eidola_common::engine_deployment::read_slot_bytes` is what a deployment's
+//! `api::parse_request` holds the body with its strict parse, then with its
+//! order-preserving parse (the strict tree dropped first); its peak is held to the larger
+//! of the two parses alone. `eidola_common::engine_deployment::read_slot_bytes` is what a deployment's
 //! host-memory check budgets for that per read slot, and `ordered_tree_bytes` what an
 //! admitted request keeps. A counting global allocator measures the peak over the
 //! densest shapes a body within the JSON value cap
@@ -18,8 +19,8 @@ use eidola_common::engine_deployment::{
 use eidola_common::engine_protocol::{
     MAX_REQUEST_JSON_VALUES, check_request_json, check_tool_call_arguments,
 };
-use eidola_engine_chat::ChatInput;
-use eidola_server_engine::api::parse_request;
+use eidola_engine_chat::{ChatInput, json};
+use eidola_server_engine::api::{ChatCompletionRequest, parse_request};
 use eidola_server_engine::error::ApiError;
 
 struct Counting;
@@ -121,6 +122,10 @@ struct Measured {
     total: usize,
     /// Peak bytes while parsing, the body included.
     peak: usize,
+    /// Peak bytes of each parse alone (the strict types, the order-preserving tree),
+    /// the body not included.
+    strict_peak: usize,
+    ordered_peak: usize,
     /// Bytes the accepted request keeps.
     kept: usize,
     /// Bytes it keeps once its string tool-call arguments are decoded, as every
@@ -135,6 +140,16 @@ fn measure(body: &str) -> Measured {
         .expect("within the cap")
         .values;
     let total = total_values(body).expect("within the cap");
+    let alone = |parse: &dyn Fn()| {
+        let before = CURRENT.load(Ordering::SeqCst);
+        PEAK.store(before, Ordering::SeqCst);
+        parse();
+        PEAK.load(Ordering::SeqCst) - before
+    };
+    let strict_peak = alone(&|| {
+        drop(serde_json::from_str::<ChatCompletionRequest>(body).expect("a valid request"))
+    });
+    let ordered_peak = alone(&|| drop(json::parse(body).expect("valid JSON")));
     let before = CURRENT.load(Ordering::SeqCst);
     PEAK.store(before, Ordering::SeqCst);
     let request = parse_request(body.as_bytes(), "m").expect("a valid request");
@@ -156,6 +171,8 @@ fn measure(body: &str) -> Measured {
         values,
         total,
         peak: peak + body.len(),
+        strict_peak,
+        ordered_peak,
         kept,
         decoded,
         decode_peak,
@@ -259,12 +276,12 @@ fn the_densest_bodies_stay_within_the_read_and_admission_budgets() {
         ),
     ];
     // A per-byte budget cannot bound these: the read slot's budget before the value
-    // cap was 129 times the body (1 + 96 for the strict tree + 32 for the ordered one),
-    // and nested one-member objects exceed it.
+    // cap was 96 times the body for the strict tree and 32 for the ordered one, and
+    // nested one-member objects exceed it.
     let mut beyond_per_byte = false;
     for (name, body) in &shapes {
         let m = measure(body);
-        beyond_per_byte |= m.peak > 129 * m.body;
+        beyond_per_byte |= m.strict_peak > 96 * m.body || m.ordered_peak > 32 * m.body;
         let read = read_slot_bytes(m.body as u64, m.values as u64);
         let kept = ordered_tree_bytes(m.body as u64, m.total as u64);
         let prepared = kept + m.body as u64 * PREPARED_PER_BODY_BYTE;
@@ -281,6 +298,16 @@ fn the_densest_bodies_stay_within_the_read_and_admission_budgets() {
             m.decode_peak,
         );
         assert!(m.peak as u64 <= read, "{name}: peak {} > {read}", m.peak);
+        // The strict tree is dropped before the order-preserving parse: the peak is
+        // the larger parse's, not their sum.
+        let one_tree = m.body + m.strict_peak.max(m.ordered_peak) + (64 << 10);
+        assert!(
+            m.peak <= one_tree,
+            "{name}: peak {} holds both trees (strict {}, ordered {})",
+            m.peak,
+            m.strict_peak,
+            m.ordered_peak
+        );
         assert!(m.kept as u64 <= kept, "{name}: kept {} > {kept}", m.kept);
         assert!(
             m.decoded as u64 <= kept,

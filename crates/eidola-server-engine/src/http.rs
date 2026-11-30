@@ -279,8 +279,19 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
     let body = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|_| ApiError::PayloadTooLarge)?;
-    let req = api::parse_request(&body, &state.model_id)?;
-    drop(body);
+    // Parsing a dense body takes long enough to stall the runtime's workers (and with
+    // them every stream's tick), so it runs on the blocking pool. The read slot goes with
+    // the body and its parses and comes back with the result: a handler dropped meanwhile
+    // leaves the parse to finish inside the slot.
+    let parse_state = state.clone();
+    let (req, reading) = tokio::task::spawn_blocking(move || {
+        let req = api::parse_request(&body, &parse_state.model_id);
+        drop(body);
+        (req, reading)
+    })
+    .await
+    .map_err(|_| ApiError::Internal("request parsing panicked"))?;
+    let req = req?;
     let permit = state
         .admission
         .try_acquire()

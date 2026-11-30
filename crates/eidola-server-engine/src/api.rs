@@ -295,6 +295,11 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
             .flat_map(|m| m.tool_calls.iter().flatten()),
     )
     .map_err(invalid)?;
+    // The strict tree has said all it can: it is dropped before the second parse, so the
+    // two trees are never held at once.
+    let (max_completion_tokens, temperature, top_p) =
+        (req.max_completion_tokens, req.temperature, req.top_p);
+    drop(req);
 
     // The same body, parsed order-preserving for the template.
     let text = std::str::from_utf8(body).map_err(|_| ApiError::invalid("body is not UTF-8"))?;
@@ -325,9 +330,9 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
         messages,
         tools,
         parse_tools,
-        max_completion_tokens: req.max_completion_tokens,
-        temperature: req.temperature,
-        top_p: req.top_p,
+        max_completion_tokens,
+        temperature,
+        top_p,
         stop,
         cache_key,
         continuation,
