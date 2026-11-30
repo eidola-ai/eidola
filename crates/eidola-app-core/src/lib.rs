@@ -10211,8 +10211,15 @@ impl Inner {
     /// rejects `tools`", and if the toolless retry then succeeds the model
     /// silently loses its tools for the rest of the process — having been
     /// charged for both attempts. See [`ToolPolicy`].
+    ///
+    /// **Never a continuation** ([`ResponseMode::Continue`]): it offers the
+    /// tools its target's request offered, as that request spelled them, not
+    /// this turn's registry — an endpoint that already answered them, or none
+    /// at all — so its failure is no evidence about tools, and withdrawing the
+    /// registry's would send a request that is no longer its target's.
     fn should_degrade_tools(&self, prep: &TurnPrep, round: usize, err: &AppError) -> bool {
         round == 1
+            && !prep.continues
             && prep.auto_tools
             && prep.tool_policy.probes_on_failure()
             && matches!(err, AppError::Server { .. })

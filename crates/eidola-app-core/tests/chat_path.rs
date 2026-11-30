@@ -9035,6 +9035,65 @@ fn a_continuation_that_fails_leaves_the_answer_written_and_continuable() {
     }
 }
 
+/// REGRESSION: **a continuation that fails is not a tool-capability probe.**
+/// A continuation offers the tools its target's request offered, which this
+/// endpoint already answered; the toolless retry a first round gets on a
+/// failure withdrew this turn's registry instead, sending a request that was
+/// no longer its target's, and on its success filed the model as one that
+/// rejects tools, so every later turn lost them. The failure is reported as
+/// it is, and the answer stays continuable.
+#[test]
+fn a_failed_continuation_does_not_withdraw_tools() {
+    run(|| {
+        let config = ladder_config(
+            ChatBehavior::LongAnswer {
+                requests: 3,
+                fail_at: Some(2),
+            },
+            131_072,
+        );
+        let fail = config.fail_next_chat.clone();
+        let (mock, core, _dir) = setup(config);
+        with_account(&core);
+        // `remember` is a tool the turn adds itself, so a learned endpoint's
+        // failure could be taken for a refusal of it.
+        core.set_memory_enabled(true);
+        let (result, _, _) = ladder_turn(&core, "Tell me everything.", true);
+        let result = result.expect("the answer is written as it stood");
+        assert!(result.truncated && result.continuable);
+        let target = result.response_action_id.clone().expect("an answer");
+        assert!(
+            mock.chat_bodies()[0].get("tools").is_some(),
+            "tools offered"
+        );
+
+        *fail.lock().unwrap() = Some(500);
+        let (continued, _, _) = continue_streaming(&core, &target);
+        continued.expect_err("the continuation's failure is the turn's");
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 3, "no toolless retry: {:?}", bodies.last());
+        assert_eq!(
+            bodies[2]["tools"], bodies[0]["tools"],
+            "the continuation offered its target's tools"
+        );
+        assert!(
+            inferences(&core, &result.space_id)
+                .iter()
+                .any(|n| n.continuable),
+            "the answer is still continuable"
+        );
+
+        // The model keeps its tools.
+        turn(&core, "And then?", Some(result.space_id.clone()), None);
+        assert!(
+            mock.chat_bodies()
+                .last()
+                .is_some_and(|b| b.get("tools").is_some()),
+            "a later turn still offers its tools"
+        );
+    });
+}
+
 /// REGRESSION: **a continuation that never left changes nothing about what the
 /// answer cost**, on both transports. Its hold is released at no cost, which
 /// took the turn's spend with it — and the answer written as it stood then
