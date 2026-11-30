@@ -44,8 +44,13 @@ fn e2m1_nibble(v: f32) -> u8 {
         .unwrap_or_else(|| panic!("{v} is not an FP4 E2M1 value")) as u8
 }
 
-/// The E8M0 byte of a power-of-two scale.
+/// The E8M0 byte of a power-of-two scale. An infinite scale (an infinite activation in
+/// the block) is E8M0's NaN, `0xff`: the block reads back as NaNs, which is what the
+/// model's in-place quantiser leaves there (`code · ∞` with every code zero).
 fn e8m0_byte(s: f32) -> u8 {
+    if s == f32::INFINITY {
+        return 0xff;
+    }
     let b = ((s.to_bits() >> 23) & 0xff) as u8;
     assert_eq!(
         e8m0_to_f32(b).to_bits(),
@@ -215,6 +220,25 @@ mod tests {
                 fake(&mut expect);
                 let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&got), bits(&expect));
+            }
+        }
+        // An infinite activation: the power-of-two scales overflow and the block reads
+        // back as the quantiser's NaNs; the E4M3 scale saturates and reads back finite.
+        for (bytes, pack, unpack, fake, _) in forms {
+            let mut x: Vec<f32> = vectors()[3].clone();
+            x[5] = f32::INFINITY;
+            x[40] = f32::NEG_INFINITY;
+            let mut packed = vec![0u8; bytes(64)];
+            pack(&x, &mut packed);
+            let mut got = vec![0.0; 64];
+            unpack(&packed, &mut got);
+            let mut expect = x.clone();
+            fake(&mut expect);
+            for (j, (g, e)) in got.iter().zip(&expect).enumerate() {
+                assert!(
+                    g.to_bits() == e.to_bits() || (g.is_nan() && e.is_nan()),
+                    "element {j}: {g} against {e}"
+                );
             }
         }
         // The released shapes: 528 bytes of window KV, 288 + 68 of a global entry.
