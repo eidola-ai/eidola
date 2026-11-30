@@ -153,6 +153,11 @@ enum Mode {
     /// Refuse every chat request as the node does a prompt past its
     /// declaration (409 `prompt_budget_exceeded`).
     OverBudget,
+    /// Answer 400 and begin an error body that never ends, the connection
+    /// left open.
+    StallErrorBody,
+    /// Answer 400 with a padded body that is not the node's error shape.
+    GarbledError,
 }
 
 /// The completion tokens a counting mode's engine reports before it fails.
@@ -415,6 +420,21 @@ async fn chat(
         }
         Mode::PrefixMissing => return error(StatusCode::CONFLICT, kind::CACHED_PREFIX_MISSING),
         Mode::OverBudget => return error(StatusCode::CONFLICT, kind::PROMPT_BUDGET_EXCEEDED),
+        Mode::StallErrorBody => {
+            let begun = futures_util::stream::once(async {
+                Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"{\"error\":"))
+            })
+            .chain(futures_util::stream::pending());
+            return (
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                axum::body::Body::from_stream(begun),
+            )
+                .into_response();
+        }
+        Mode::GarbledError => {
+            return padded(StatusCode::BAD_REQUEST, "text/plain", b"refused".to_vec());
+        }
         _ => {}
     }
     let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1819,6 +1839,67 @@ async fn a_silent_engine_is_given_up_on_within_its_bounds() {
     );
 }
 
+/// **An error answer whose body does not come whole is a broken response.**
+/// A body that stalls is given up on within the idle bound, not at the
+/// request's deadline, and one that is not the node's error shape is read as
+/// none: either is returned with the engine's status, never tried elsewhere
+/// (nothing says it was refused before admission), and counts against the
+/// upstream, a 4xx included.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_answer_that_does_not_come_whole_is_a_failure() {
+    for mode in [Mode::StallErrorBody, Mode::GarbledError] {
+        let engines = [
+            engine(Identity::of(MODEL_A)).await,
+            engine(Identity::of(MODEL_A)).await,
+        ];
+        let refs: Vec<&Engine> = engines.iter().collect();
+        let config = RouterConfig {
+            stream_idle_limit: Duration::from_millis(500),
+            ..fast_config()
+        };
+        let router = router_with(&refs, models(), config);
+        let rows: Vec<EnginePlacementRow> = engines
+            .iter()
+            .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
+            .collect();
+        router.apply_placement(&rows).await;
+        router.probe_due().await;
+        let (broken, other) = (&engines[0], &engines[1]);
+        let key = key_text(key_ranking_first(
+            &router,
+            MODEL_A,
+            &broken.base_url,
+            &[&other.base_url],
+        ));
+        broken.set_mode(mode);
+        for _ in 0..2 {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                router.send_stream(&request(MODEL_A, Some(&key), true)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: the error body held the request"));
+            match result {
+                Err(ServerError::Backend {
+                    status: 400,
+                    error_type,
+                    ..
+                }) => assert_eq!(error_type, "unknown", "{mode:?}"),
+                other => panic!(
+                    "{mode:?}: expected the engine's 400, got ok={}",
+                    other.is_ok()
+                ),
+            }
+        }
+        assert_eq!(broken.chats().len(), 2, "{mode:?}");
+        assert!(other.chats().is_empty(), "{mode:?}: tried elsewhere");
+        assert!(
+            !upstream(&router, MODEL_A, &broken.base_url).routable(),
+            "{mode:?}: counted as failures"
+        );
+    }
+}
+
 /// A paid request ended early is settled on what was generated, through the
 /// chat handler's own settlement: an engine that fails partway or falls
 /// silent is charged the prompt and the output it reported by its last chunk,
@@ -2117,7 +2198,9 @@ async fn a_declared_prefix_refusal_is_returned_not_retried() {
 /// settlement: each of the node's two declared-prefix refusals, relayed with
 /// its status and type; a request outside the node's subset (a declaration
 /// without a `cache_key`), refused before routing; an engine's error before
-/// it answered; and no engine at all. The declared hold is the declaration's.
+/// it answered, and one whose error body never ends (given up on within the
+/// idle bound, not charged the hold at the request's deadline); and no engine
+/// at all. The declared hold is the declaration's.
 #[test]
 fn a_refused_paid_request_is_charged_the_fee() {
     // Signing a refund needs more stack than a test thread has.
@@ -2183,6 +2266,13 @@ async fn a_refused_paid_request() {
             &plain,
             500,
             kind::INTERNAL_ERROR,
+        ),
+        (
+            "an error body that never ends",
+            Some(Mode::StallErrorBody),
+            &plain,
+            400,
+            "unknown",
         ),
         ("no engine", None, &plain, 503, "service_unavailable"),
     ] {

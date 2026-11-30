@@ -900,14 +900,22 @@ impl EngineRouter {
         if status.is_success() {
             return Attempt::Response(response);
         }
-        let body = response.bytes().await.unwrap_or_default();
-        let (error_type, message) = match serde_json::from_slice::<ErrorResponse>(&body) {
-            Ok(e) => (e.error.error_type, e.error.message),
-            Err(_) => (
-                "unknown".to_string(),
-                "the engine refused the request".to_string(),
-            ),
+        // An answer whose error body does not arrive whole, within bounds,
+        // and as the node's error shape is a broken response: a failure of
+        // the upstream, and returned rather than retried, since nothing says
+        // the engine refused it before admission.
+        let Some(e) = read_error_body(response, self.inner.config.stream_idle_limit)
+            .await
+            .and_then(|body| serde_json::from_slice::<ErrorResponse>(&body).ok())
+        else {
+            in_flight.failed(config);
+            return Attempt::Fail(ServerError::Backend {
+                status: status.as_u16(),
+                error_type: "unknown".to_string(),
+                message: "the engine refused the request".to_string(),
+            });
         };
+        let (error_type, message) = (e.error.error_type, e.error.message);
         // A refusal of the request's declared cached prefix is returned to
         // the client as the node made it, never tried elsewhere: the cache a
         // declaration names is on the engine its key routes to, and another
@@ -1017,6 +1025,33 @@ impl EngineRouter {
         count_dispatch(model_id, "none_available");
         Err(no_engine())
     }
+}
+
+/// The most of an engine's error body the router reads. A node's error body
+/// is a short JSON error padded to its size bucket, the smallest of which is
+/// `stream_shape::MIN_BODY_BUCKET` (4 KiB); a body past this is not one.
+const MAX_ERROR_BODY_BYTES: usize = 64 << 10;
+
+/// The body of an engine's non-2xx answer, read whole within `limit` and at
+/// most [`MAX_ERROR_BODY_BYTES`]; `None` when it is not (it stalled, its
+/// connection broke, or it ran past the cap). The node writes its error body
+/// at once, so `limit` (the idle bound of a stream) is only reached by a
+/// node or a path that has stopped; without it a stalled body would hold the
+/// request, and its upstream's admission, to the request's deadline.
+async fn read_error_body(mut response: reqwest::Response, limit: Duration) -> Option<Vec<u8>> {
+    tokio::time::timeout(limit, async move {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > MAX_ERROR_BODY_BYTES {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Some(body)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The refusal when no engine could take a request.
