@@ -1290,9 +1290,11 @@ async fn handle_streaming_request(
 /// the metadata and no `[DONE]`, so a client reads it as the interrupted
 /// answer it is and still finds its refund in band.
 ///
-/// Abandoned at `until`, whatever ending it closes: a client that holds its
-/// connection open without reading does not hold the task past the request's
-/// deadline (and its grace), and the refund is stored before this runs.
+/// Abandoned at `until`, whatever ending it closes, and as soon as the client
+/// has stopped reading ([`CLIENT_STALL_LIMIT`]): a client that holds its
+/// connection open without reading holds the task no longer than it could
+/// while the engine was still answering, and the refund is stored before
+/// this runs.
 #[allow(clippy::too_many_arguments)]
 async fn send_metadata_event(
     tx: &padding::EventSender,
@@ -1305,13 +1307,17 @@ async fn send_metadata_event(
 ) {
     let stream_meta = EidolaStreamMetadata::new(chat_id, privacy, verification, refunds);
     let json_str = serde_json::to_string(&stream_meta).unwrap();
-    let _ = tokio::time::timeout_at(until, async {
+    let delivered = async {
         let _ = tx.send(StreamEvent::Json(json_str)).await;
         if finished {
             let _ = tx.send(StreamEvent::Done).await;
         }
-    })
-    .await;
+    };
+    tokio::select! {
+        () = delivered => {}
+        () = tokio::time::sleep_until(until) => {}
+        () = tx.stalled(CLIENT_STALL_LIMIT) => {}
+    }
 }
 
 /// Why a request ended before the engine said it was done.
@@ -2502,6 +2508,46 @@ pub(crate) mod tests {
                 assert!(text.contains("\"refunds\""), "{text}");
                 assert_eq!(text.contains("[DONE]"), finished, "{text}");
             }
+        }
+
+        /// **The terminal metadata write is abandoned once its client has
+        /// stopped reading**, not at the request's deadline: with the stream
+        /// full and nothing taking its frames, the write gives up within the
+        /// stall limit though its own bound is the deadline thirty minutes on,
+        /// so a client that stops reading after the engine has finished holds
+        /// the task no longer than one that stops while it is answering.
+        #[tokio::test(start_paused = true)]
+        async fn a_metadata_write_to_a_client_that_stopped_reading_is_abandoned() {
+            // Held, never read.
+            let (tx, _padded) = padding::channel(CADENCE);
+            // The stream full: the metadata event must wait for room.
+            tx.send(StreamEvent::Json("x".repeat(CADENCE.max_backlog_bytes)))
+                .await
+                .unwrap();
+            let auth = AuthContext {
+                method: AuthMethod::AnonymousCredential,
+            };
+            let refund = RefundInfo {
+                refund: "r".to_string(),
+                issuer_key_id: "k".to_string(),
+            };
+            let started = tokio::time::Instant::now();
+            send_metadata_event(
+                &tx,
+                vec![refund],
+                build_privacy_metadata(&auth, true, "p"),
+                build_verification_metadata(None),
+                String::new(),
+                true,
+                started + MAX_REQUEST_DURATION + DEADLINE_DELIVERY_GRACE,
+            )
+            .await;
+            let waited = started.elapsed();
+            assert!(
+                waited >= CLIENT_STALL_LIMIT
+                    && waited < CLIENT_STALL_LIMIT + Duration::from_secs(1),
+                "{waited:?}"
+            );
         }
 
         /// A chunk carrying the running count alone (a step that generated
