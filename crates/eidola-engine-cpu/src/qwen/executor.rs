@@ -4,10 +4,10 @@
 //! Every computation is the model crate's: the DeltaNet's per-token core
 //! (`deltanet::token_core`, and its state's part `deltanet::token_state` where no output
 //! is needed), its projections (`linear::linear_rows`, FP8 or BF16 as the
-//! checkpoint stores them, and `linear::linear_bf16_dense`), the norms and residual adds, the attention layer
-//! (`QwenModel::layer_forward` over the KV gathered from the pages), the MLP, the head
-//! and the drafter (`QwenModel::mtp_forward`). The executor only decides what runs where,
-//! and keeps what the seam says it keeps.
+//! checkpoint stores them, and `linear::linear_bf16_dense`), the norms and residual adds, the attention
+//! mixer (`QwenModel::attention_mix_many` over the KV gathered from the pages), the MLP, the
+//! head and the drafter (`QwenModel::mtp_forward`). The executor only decides what runs
+//! where, and keeps what the seam says it keeps.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -24,10 +24,11 @@ use eidola_engine::spec::{
 use eidola_engine_model::Matrix;
 use eidola_engine_model::qwen::config::LayerKind;
 use eidola_engine_model::qwen::deltanet::{CoreWeights, token_core, token_state};
+use eidola_engine_model::qwen::forward::AttentionSeq;
 use eidola_engine_model::qwen::forward::{residual_add, rms_norm_zc_rows};
 use eidola_engine_model::qwen::linear::{linear_bf16_dense, linear_rows};
 use eidola_engine_model::qwen::weights::{LayerWeights, MixerWeights};
-use eidola_engine_model::qwen::{DeltaNetState, KvCache, LayerState, LogitRows, QwenModel};
+use eidola_engine_model::qwen::{DeltaNetState, KvCache, LogitRows, QwenModel};
 
 use crate::page::{PageBuf, Tag};
 use crate::pool::{GroupLayout, Pool};
@@ -181,6 +182,29 @@ impl std::fmt::Debug for QwenCpuExecutor {
             .field("steps", &self.steps)
             .finish_non_exhaustive()
     }
+}
+
+/// One sequence of the target's pass ([`QwenCpuExecutor::target`]): its tokens at
+/// positions `start..`, the DeltaNet layers' states at `start` (advanced in place), the
+/// boundaries whose states it stores, and where those states go.
+struct Pass<'a> {
+    slot: Slot,
+    start: u32,
+    toks: &'a [u32],
+    states: &'a mut [DeltaNetState],
+    writes: &'a [u32],
+    snaps: &'a mut BTreeMap<u32, Vec<DeltaNetState>>,
+}
+
+/// A row between its fold and the target's pass ([`QwenCpuExecutor::prepare`]): the
+/// boundaries whose states it stores, its kept inputs from the base on, the DeltaNet
+/// layers' states at its `context_len`, and the states its fold stored.
+struct Prepared {
+    row: Row,
+    write_lens: Vec<u32>,
+    kept: Vec<TailEntry>,
+    states: Vec<DeltaNetState>,
+    snaps: BTreeMap<u32, Vec<DeltaNetState>>,
 }
 
 /// What one row carries through a step.
@@ -635,33 +659,34 @@ impl QwenCpuExecutor {
         }
     }
 
-    /// The target over `toks` at positions `start..`: every layer, from `states` (the
-    /// DeltaNet layers' states at `start`), writing the attention layers' KV into the
-    /// slot's pages. Returns the normed final rows and, per position, its recurrence
-    /// inputs; `snaps` gets the states at each boundary in `writes` the rows pass.
+    /// The target over each pass's tokens at its positions `start..`: every layer, from
+    /// the pass's `states` (the DeltaNet layers' states at `start`), writing the attention
+    /// layers' KV into its slot's pages. Every projection runs once over all the passes'
+    /// rows; each pass's recurrence and attention run over its own state and KV, so its
+    /// rows are the bits it gets alone. Returns, per pass, the normed final rows and, per
+    /// position, its recurrence inputs; its `snaps` gets the states at each boundary in
+    /// its `writes` the rows pass.
     fn target(
         &mut self,
-        slot: Slot,
-        start: u32,
-        toks: &[u32],
-        states: &mut [DeltaNetState],
-        writes: &[u32],
-        snaps: &mut BTreeMap<u32, Vec<DeltaNetState>>,
-    ) -> Result<(Matrix, Vec<TailEntry>), ExecutorError> {
+        passes: &mut [Pass<'_>],
+    ) -> Result<Vec<(Matrix, Vec<TailEntry>)>, ExecutorError> {
         let model = self.model.clone();
         let c = model.config();
         let eps = c.rms_norm_eps;
-        let n = toks.len();
-        let mut h = model.embed(toks).map_err(err)?;
-        let mut inputs: Vec<TailEntry> = vec![Vec::new(); n];
+        let toks: Vec<u32> = passes.iter().flat_map(|p| p.toks.iter().copied()).collect();
+        let mut h = model.embed(&toks).map_err(err)?;
+        let mut inputs: Vec<Vec<TailEntry>> = passes
+            .iter()
+            .map(|p| vec![Vec::new(); p.toks.len()])
+            .collect();
         let mut di = 0;
         let mut ai = 0;
         for (l, spec) in c.layers.iter().enumerate() {
             let lw = &model.weights.layers[l];
-            match (spec.kind, &lw.mixer) {
+            let x = rms_norm_zc_rows(&h, &lw.input_norm, eps);
+            let mix = match (spec.kind, &lw.mixer) {
                 (LayerKind::DeltaNet, MixerWeights::DeltaNet(dw)) => {
                     // The model's DeltaNet layer, its projections kept for the tail.
-                    let x = rms_norm_zc_rows(&h, &lw.input_norm, eps);
                     let mixed = linear_rows(&x, &dw.in_proj_qkv);
                     let z = linear_rows(&x, &dw.in_proj_z);
                     let b = linear_bf16_dense(&x, &dw.in_proj_b);
@@ -672,53 +697,82 @@ impl QwenCpuExecutor {
                         dt_bias: &dw.dt_bias,
                         norm: &dw.norm,
                     };
-                    let mut o = Matrix::zeros(n, c.deltanet.value_dim());
-                    for (r, kept) in inputs.iter_mut().enumerate() {
-                        let out = token_core(
-                            &c.deltanet,
-                            &mut states[di],
-                            mixed.row(r),
-                            z.row(r),
-                            a.row(r),
-                            b.row(r),
-                            &core,
-                            eps,
-                        );
-                        o.row_mut(r).copy_from_slice(&out);
-                        kept.push((mixed.row(r).to_vec(), a.row(r).to_vec(), b.row(r).to_vec()));
-                        let len = start + r as u32 + 1;
-                        if writes.contains(&len) {
-                            snaps
-                                .entry(len)
-                                .or_insert_with(|| Vec::with_capacity(states.len()))
-                                .push(states[di].clone());
+                    let mut o = Matrix::zeros(toks.len(), c.deltanet.value_dim());
+                    let mut r = 0;
+                    for (pass, kept) in passes.iter_mut().zip(&mut inputs) {
+                        for (j, kept) in kept.iter_mut().enumerate() {
+                            let out = token_core(
+                                &c.deltanet,
+                                &mut pass.states[di],
+                                mixed.row(r),
+                                z.row(r),
+                                a.row(r),
+                                b.row(r),
+                                &core,
+                                eps,
+                            );
+                            o.row_mut(r).copy_from_slice(&out);
+                            kept.push((
+                                mixed.row(r).to_vec(),
+                                a.row(r).to_vec(),
+                                b.row(r).to_vec(),
+                            ));
+                            let len = pass.start + j as u32 + 1;
+                            if pass.writes.contains(&len) {
+                                let layers = pass.states.len();
+                                pass.snaps
+                                    .entry(len)
+                                    .or_insert_with(|| Vec::with_capacity(layers))
+                                    .push(pass.states[di].clone());
+                            }
+                            r += 1;
                         }
                     }
-                    let mix = linear_rows(&o, &dw.out_proj);
-                    let mut h2 = h.clone();
-                    residual_add(&mut h2, &mix);
-                    let x2 = rms_norm_zc_rows(&h2, &lw.post_norm, eps);
-                    let m = model.mlp(&lw.mlp, &x2);
-                    residual_add(&mut h2, &m);
-                    h = h2;
                     di += 1;
+                    linear_rows(&o, &dw.out_proj)
                 }
-                (LayerKind::Attention, MixerWeights::Attention(_)) => {
-                    let cache = self.gather(slot, TARGET, ai, 0, start);
-                    let mut st = LayerState::Attention(cache);
-                    h = model
-                        .layer_forward(l, &mut st, &h, start as usize)
-                        .map_err(err)?;
-                    let LayerState::Attention(cache) = st else {
-                        unreachable!("an attention layer's state")
-                    };
-                    self.scatter(slot, TARGET, ai, start, &cache, start as usize, toks);
+                (LayerKind::Attention, MixerWeights::Attention(aw)) => {
+                    // The model's attention layer, over the KV gathered from each pass's
+                    // pages.
+                    let mut caches: Vec<KvCache> = passes
+                        .iter()
+                        .map(|p| self.gather(p.slot, TARGET, ai, 0, p.start))
+                        .collect();
+                    let mut seqs: Vec<AttentionSeq<'_>> = caches
+                        .iter_mut()
+                        .zip(passes.iter())
+                        .map(|(cache, p)| AttentionSeq {
+                            cache,
+                            start: p.start as usize,
+                            rows: p.toks.len(),
+                        })
+                        .collect();
+                    let mix = model.attention_mix_many(aw, &mut seqs, &x).map_err(err)?;
+                    for (cache, p) in caches.iter().zip(passes.iter()) {
+                        self.scatter(p.slot, TARGET, ai, p.start, cache, p.start as usize, p.toks);
+                    }
                     ai += 1;
+                    mix
                 }
                 _ => return Err(ExecutorError(format!("layer {l}: weights of another kind"))),
-            }
+            };
+            let mut h2 = h.clone();
+            residual_add(&mut h2, &mix);
+            let x2 = rms_norm_zc_rows(&h2, &lw.post_norm, eps);
+            let m = model.mlp(&lw.mlp, &x2);
+            residual_add(&mut h2, &m);
+            h = h2;
         }
-        Ok((model.final_norm(&h), inputs))
+        let normed = model.final_norm(&h);
+        let mut r = 0;
+        Ok(inputs
+            .into_iter()
+            .map(|kept| {
+                let rows: Vec<usize> = (r..r + kept.len()).collect();
+                r += kept.len();
+                (normed.select_rows(&rows), kept)
+            })
+            .collect())
     }
 
     /// The drafter's rows at positions `from..from + toks.len()` (`from >= 1`): row `s`
@@ -764,7 +818,8 @@ impl QwenCpuExecutor {
             .to_vec()
     }
 
-    fn run_row(&mut self, mut row: Row) -> Result<Row, ExecutorError> {
+    /// A row's checks and its fold (step 1): the states at its `context_len`.
+    fn prepare(&mut self, row: Row) -> Prepared {
         let slot = row.slot;
         let bs = self.cfg.block_size;
         let StateRow { base, base_len } = row.base;
@@ -845,11 +900,50 @@ impl QwenCpuExecutor {
                 snaps.insert(len, states.clone());
             }
         }
+        Prepared {
+            row,
+            write_lens,
+            kept,
+            states,
+            snaps,
+        }
+    }
 
-        // 2. The target over the host tokens.
+    /// The host rows whose target logits a row needs: its last for sampling, every one
+    /// when recording.
+    fn host_logit_rows(&self, row: &Row) -> Vec<usize> {
+        if self.cfg.record {
+            (0..row.toks.len()).collect()
+        } else if row.sample {
+            vec![row.toks.len() - 1]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// A row after the target's pass over its host tokens (step 2), which left `states`
+    /// at its last host position, its normed rows `normed_a`, its recurrence inputs
+    /// `inputs_a` and the head's logits `logits_a` at [`Self::host_logit_rows`]: the
+    /// states it stores, then steps 3 to 9.
+    fn finish(
+        &mut self,
+        prep: Prepared,
+        normed_a: Matrix,
+        inputs_a: Vec<TailEntry>,
+        logits_a: Matrix,
+    ) -> Result<Row, ExecutorError> {
+        let Prepared {
+            mut row,
+            kept,
+            mut states,
+            mut snaps,
+            ..
+        } = prep;
+        let slot = row.slot;
+        let bs = self.cfg.block_size;
+        let StateRow { base, base_len } = row.base;
+        let e_end = row.p + 1;
         let toks = row.toks.clone();
-        let (normed_a, inputs_a) =
-            self.target(slot, row.c, &toks, &mut states, &write_lens, &mut snaps)?;
         self.live.write(slot, e_end, &states);
         for w in &row.writes {
             let s = snaps
@@ -857,14 +951,7 @@ impl QwenCpuExecutor {
                 .unwrap_or_else(|| panic!("slot {slot}: no state at {}", w.len));
             self.store(slot, w.buffer, w.len, &s);
         }
-        let host_logit_rows: Vec<usize> = if self.cfg.record {
-            (0..toks.len()).collect()
-        } else if row.sample {
-            vec![toks.len() - 1]
-        } else {
-            Vec::new()
-        };
-        let logits_a = self.model.head(&normed_a.select_rows(&host_logit_rows));
+        let host_logit_rows = self.host_logit_rows(&row);
         for (i, &r) in host_logit_rows.iter().enumerate() {
             row.target_logits
                 .insert(row.c + r as u32, logits_a.row(i).to_vec());
@@ -953,7 +1040,17 @@ impl QwenCpuExecutor {
             (Matrix::zeros(0, normed_a.cols), Vec::new())
         } else {
             let mut none = BTreeMap::new();
-            self.target(slot, e_end, &drafts, &mut states, &[], &mut none)?
+            let pass = Pass {
+                slot,
+                start: e_end,
+                toks: &drafts,
+                states: &mut states,
+                writes: &[],
+                snaps: &mut none,
+            };
+            self.target(&mut [pass])?
+                .pop()
+                .expect("one pass, one result")
         };
         if !drafts.is_empty() {
             let rows: Vec<usize> = (0..drafts.len()).collect();
@@ -1236,9 +1333,39 @@ impl Executor for QwenCpuExecutor {
         for (i, e) in step.seqs.iter().enumerate() {
             rows.push(self.row_of(step, i, e, by_row.remove(&(i as u32)).unwrap_or_default()));
         }
-        let mut done = Vec::with_capacity(rows.len());
-        for row in rows {
-            done.push(self.run_row(row)?);
+        // Step 1 for every row, then the target's pass over every row's host tokens at
+        // once (step 2), and the head over the rows that need logits, then the rest of
+        // each row in turn.
+        let mut preps: Vec<Prepared> = rows.into_iter().map(|row| self.prepare(row)).collect();
+        let passes = {
+            let mut passes: Vec<Pass<'_>> = preps
+                .iter_mut()
+                .map(|p| Pass {
+                    slot: p.row.slot,
+                    start: p.row.c,
+                    toks: &p.row.toks,
+                    states: &mut p.states,
+                    writes: &p.write_lens,
+                    snaps: &mut p.snaps,
+                })
+                .collect();
+            self.target(&mut passes)?
+        };
+        let wanted: Vec<Vec<usize>> = preps.iter().map(|p| self.host_logit_rows(&p.row)).collect();
+        let mut picked = Vec::new();
+        for ((normed, _), rows) in passes.iter().zip(&wanted) {
+            picked.extend(rows.iter().map(|&r| normed.row(r).to_vec()));
+        }
+        let width = self.model.config().hidden_size;
+        let logits = self
+            .model
+            .head(&Matrix::from_vec(picked.len(), width, picked.concat()));
+        let mut done = Vec::with_capacity(preps.len());
+        let mut at = 0;
+        for ((prep, (normed_a, inputs_a)), rows) in preps.into_iter().zip(passes).zip(&wanted) {
+            let mine: Vec<usize> = (at..at + rows.len()).collect();
+            at += rows.len();
+            done.push(self.finish(prep, normed_a, inputs_a, logits.select_rows(&mine))?);
         }
 
         let stride = self.spec.max_draft_tokens + 1;
