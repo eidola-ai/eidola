@@ -230,23 +230,68 @@ pub fn rewrite_source(
 }
 
 /// The repo path of the image a relative destination names, resolved
-/// against the page's directory: the file the site publishes under
-/// [`MEDIA_ROUTE`]. `None` for anything else, which passes through.
+/// against the page's directory and percent-decoded (`my%20figure.png` is
+/// the file `my figure.png`): the file the site publishes under
+/// [`MEDIA_ROUTE`], at [`media_url`]. `None` for anything else, which
+/// passes through.
 pub fn image_path(dest: &str, source_dir: &str) -> Option<String> {
     if dest.starts_with('/') || dest.contains("://") || dest.starts_with("data:") {
         return None;
     }
-    let mut parts: Vec<&str> = source_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let mut parts: Vec<String> = source_dir
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
     for seg in dest.split(['#', '?']).next().unwrap_or("").split('/') {
         match seg {
             "" | "." => {}
             ".." => {
                 parts.pop();
             }
-            _ => parts.push(seg),
+            _ => parts.push(percent_decode(seg)),
         }
     }
     Some(parts.join("/"))
+}
+
+/// The site URL of a published image, from its repo path: [`MEDIA_ROUTE`]
+/// and the path, each byte outside a URL path's plain characters
+/// percent-encoded.
+pub fn media_url(path: &str) -> String {
+    let mut out = String::from(MEDIA_ROUTE);
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `%XX` escapes decoded; a malformed escape, or bytes that decode to no
+/// UTF-8, leave the text as written.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).and_then(|&b| hex(b)),
+                bytes.get(i + 2).and_then(|&b| hex(b)),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// Slugify heading text into an anchor id, matching GitHub's convention —
@@ -478,17 +523,36 @@ fn typeset_math(events: &mut Vec<Event>) {
     };
     let mut i = 0;
     while i < events.len() {
-        // A sole display formula: the paragraph becomes the block.
+        // A paragraph of nothing but display formulas — one, or several
+        // `$$` blocks with no blank line between, which the app reads as
+        // blocks of their own: each formula becomes a block.
         if matches!(events[i], Event::Start(Tag::Paragraph))
-            && let (Some(Event::DisplayMath(latex)), Some(Event::End(TagEnd::Paragraph))) =
-                (events.get(i + 1), events.get(i + 2))
+            && let Some(len) = events[i + 1..]
+                .iter()
+                .position(|e| matches!(e, Event::End(TagEnd::Paragraph)))
+            && events[i + 1..i + 1 + len]
+                .iter()
+                .any(|e| matches!(e, Event::DisplayMath(_)))
+            && events[i + 1..i + 1 + len].iter().all(|e| {
+                matches!(
+                    e,
+                    Event::DisplayMath(_) | Event::SoftBreak | Event::HardBreak
+                )
+            })
         {
-            let html = format!(
-                "<div class=\"math-display\">{}</div>\n",
-                formula(latex, true)
-            );
-            events.splice(i..i + 3, [Event::Html(CowStr::from(html))]);
-            i += 1;
+            let blocks: Vec<Event> = events[i + 1..i + 1 + len]
+                .iter()
+                .filter_map(|e| match e {
+                    Event::DisplayMath(latex) => Some(Event::Html(CowStr::from(format!(
+                        "<div class=\"math-display\">{}</div>\n",
+                        formula(latex, true)
+                    )))),
+                    _ => None,
+                })
+                .collect();
+            let n = blocks.len();
+            events.splice(i..i + len + 2, blocks);
+            i += n;
             continue;
         }
         let html = match &events[i] {
@@ -655,7 +719,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
                 if let Some(path) = image_path(dest_url, source_dir) {
-                    *dest_url = CowStr::from(format!("{MEDIA_ROUTE}{path}"));
+                    *dest_url = CowStr::from(media_url(&path));
                     images.push(path);
                 }
             }
@@ -1044,6 +1108,19 @@ mod tests {
     }
 
     #[test]
+    fn display_math_on_its_own_lines_is_a_block() {
+        // No blank line between the two: pulldown-cmark reads one
+        // paragraph, the app two blocks.
+        let r = render("Before.\n\n$$\na\n$$\n$$\nb\n$$\n\nAfter.\n", "").unwrap();
+        assert_eq!(
+            r.html.matches("<div class=\"math-display\"><svg").count(),
+            2,
+            "{}",
+            r.html
+        );
+    }
+
+    #[test]
     fn footnotes_are_numbered_as_the_app_numbers_them() {
         let r = render("Text[^b] and[^a].\n\n[^a]: Alpha.\n[^b]: Beta.\n", "").unwrap();
         assert!(
@@ -1087,6 +1164,18 @@ mod tests {
         assert!(
             r.html
                 .contains("<p>&lt;div&gt;<br />\nx <br />\n&lt;/div&gt;</p>"),
+            "{}",
+            r.html
+        );
+    }
+
+    #[test]
+    fn an_encoded_image_path_names_the_file_it_encodes() {
+        let r = render("![fig](assets/my%20figure.png)\n", "docs").unwrap();
+        assert_eq!(r.images, vec!["docs/assets/my figure.png".to_string()]);
+        assert!(
+            r.html
+                .contains("src=\"/media/docs/assets/my%20figure.png\""),
             "{}",
             r.html
         );

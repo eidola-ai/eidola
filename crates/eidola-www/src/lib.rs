@@ -368,7 +368,7 @@ fn markdown_copy(src: &str, source_dir: &str) -> Result<String, String> {
         if kind == Dest::Image
             && let Some(path) = markdown::image_path(dest, source_dir)
         {
-            return Some(format!("{}{path}", markdown::MEDIA_ROUTE));
+            return Some(markdown::media_url(&path));
         }
         match markdown::resolve(dest, source_dir) {
             Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
@@ -385,7 +385,7 @@ fn markdown_absolute(src: &str, source_dir: &str, rel: &str) -> Result<String, S
         if kind == Dest::Image
             && let Some(path) = markdown::image_path(dest, source_dir)
         {
-            return Some(format!("{BASE_URL}{}{path}", markdown::MEDIA_ROUTE));
+            return Some(format!("{BASE_URL}{}", markdown::media_url(&path)));
         }
         match markdown::resolve(dest, source_dir) {
             Target::Doc { rel, fragment } => Some(format!("{BASE_URL}/docs/{rel}{fragment}")),
