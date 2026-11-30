@@ -10,6 +10,7 @@ pub mod bridge;
 pub mod chrome;
 pub mod cli_link;
 pub mod focus;
+pub mod gateway_switch;
 pub mod general;
 pub mod i18n;
 /// The local control socket. Unix-only: the transport is a Unix domain socket,
@@ -205,12 +206,12 @@ pub fn run_with(opts: LaunchOptions) {
         // the first request that needs it, as app-core intends.
         stores.network.update(cx, |s, cx| s.refresh(cx));
 
-        // Best-effort recovery of any in-flight credentials left over from a
-        // previous run that crashed mid-spend. Owned by the WalletStore; the
-        // result surfaces on the wallet view next time the user opens it.
+        // The seeded gateway's wallet listing (a local read). Recovering
+        // holds left in flight by a previous run is each gateway's
+        // provisioner loop's, on that gateway's own random schedule: asking
+        // every gateway here, at launch, would line them up in time.
         stores.wallet.update(cx, |s, cx| {
-            s.refresh(cx);
-            s.recover(cx, |_, _, _| {});
+            s.refresh(eidola_app_core::EIDOLA_BACKEND_ID, cx)
         });
 
         cx.set_global(AppGlobal {

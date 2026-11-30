@@ -450,7 +450,8 @@ fn the_read_verbs_answer_from_the_open_profile() {
                 "the seeded registry came back through the socket"
             );
 
-            let wallet: WalletCredentialsResult = client.ok(&Call::WalletCredentials).await;
+            let wallet: WalletCredentialsResult =
+                client.ok(&Call::WalletCredentials { backend: None }).await;
             assert!(
                 wallet.credentials.is_empty(),
                 "a fresh profile has spent nothing"
@@ -587,7 +588,7 @@ fn a_verb_whose_operation_fails_comes_back_typed() {
         core.runtime().block_on(async {
             let mut client = Client::connect(&core);
             client.hello().await;
-            match client.call(&Call::AccountShow).await {
+            match client.call(&Call::AccountShow { backend: None }).await {
                 (_, Outcome::Err(RemoteError::App(e))) => {
                     assert!(
                         !e.to_string().is_empty(),

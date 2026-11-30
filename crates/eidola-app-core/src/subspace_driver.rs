@@ -346,6 +346,12 @@ impl DelegationFailure {
             | AppError::Socks { .. }
             | AppError::Server { .. }
             | AppError::Credential { .. } => Self::Upstream,
+            // A direct engine refused the request, or the client refused what
+            // it answered: one that passes (capacity, silence, a failure
+            // partway) is the upstream's; one only a person lifts (its token,
+            // weights, model or pins) is the room's configuration.
+            AppError::EngineRefused { refusal, .. } if refusal.is_retryable() => Self::Upstream,
+            AppError::EngineRefused { .. } => Self::Configuration,
             AppError::NoAccount
             | AppError::InsufficientBalance { .. }
             // The turn could not be paid for: its hold is past what a held
@@ -358,14 +364,23 @@ impl DelegationFailure {
             // No credential could be issued under the server's key.
             | AppError::IssuerKeyRefused { .. } => Self::Funding,
             AppError::NotConfigured { .. }
+            // The backend the room's model is on was turned off.
+            | AppError::BackendDisabled { .. }
             | AppError::ModelUnavailable { .. }
             | AppError::LocalModelNotDownloaded { .. }
+            // An added model whose file went away or changed: the reader's
+            // file to restore, or a new hash to accept.
+            | AppError::LocalModelMissing { .. }
+            | AppError::LocalModelChanged { .. }
             // Unreachable from a driven turn (only a notice's action raises
             // it); a stale choice of model is a configuration matter.
             | AppError::ModelNoticeStale { .. }
             | AppError::Config { .. }
             // Unreachable from a driven turn (only account creation raises it).
             | AppError::AccountNotSaved { .. }
+            // Unreachable from a driven turn (only the registry raises them).
+            | AppError::BackendHeld { .. }
+            | AppError::BackendRestorable { .. }
             | AppError::NotAParticipant { .. }
             | AppError::WrongPostKind { .. }
             | AppError::SpawnRefused { .. }
@@ -2247,6 +2262,34 @@ mod tests {
                 denomination: 1_000_000,
             }),
             DelegationFailure::Funding
+        );
+    }
+
+    /// **A direct engine's refusal is the upstream's when it passes and the
+    /// room's configuration when only a person can lift it.**
+    #[test]
+    fn an_engine_refusal_is_classified_by_whether_it_passes() {
+        use crate::direct_engine::EngineRefusal as R;
+        let of = |refusal| {
+            DelegationFailure::of(&AppError::EngineRefused {
+                backend: "node".into(),
+                refusal,
+            })
+        };
+        assert_eq!(of(R::Overloaded), DelegationFailure::Upstream);
+        assert_eq!(of(R::Unresponsive), DelegationFailure::Upstream);
+        assert_eq!(
+            of(R::Failed {
+                error_type: "internal_error".into()
+            }),
+            DelegationFailure::Upstream
+        );
+        assert_eq!(of(R::NoToken), DelegationFailure::Configuration);
+        assert_eq!(
+            of(R::UnboundPin {
+                sha256: "c".repeat(64)
+            }),
+            DelegationFailure::Configuration
         );
     }
 

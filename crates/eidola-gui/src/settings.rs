@@ -5,9 +5,9 @@
 //! tab strip, no boxes-in-boxes: the nav is quiet text, the content is
 //! hairline rows.
 //!
-//! **Account and Wallet are gated on the eidola backend being enabled** — the
-//! account *is* the eidola backend's configuration, and with the backend
-//! disabled ("on-device only") there is nothing to bill. Nav visibility
+//! **Account and Wallet are gated on an Eidola gateway being enabled** — an
+//! account *is* a gateway's configuration, and with none enabled ("on-device
+//! only") there is nothing to bill. With several, each pane chooses which. Nav visibility
 //! doubles as state; disabling eidola while one of those panes is selected
 //! falls the selection back to Backends (see `effective_selected`). The
 //! gating is optimistic: until the `BackendsStore` snapshot loads, the
@@ -159,7 +159,9 @@ impl SettingsView {
     /// `new`, at *window* creation, so a pane's constructor runs once for a
     /// reader who may never select it — and never again for one who selects
     /// it, leaves, and comes back. A pane whose data no `Change` can
-    /// invalidate (see `AccountView`) therefore has no other moment to ask.
+    /// invalidate (see `AccountView`) therefore has no other moment to ask,
+    /// and neither has a pane whose gateway is known only once it is shown
+    /// (Account and Wallet, `gateway_switch::Selection`).
     ///
     /// Called from every place the *shown* pane can change and nowhere else:
     /// `new`, `select`, and the registry observer (the two inputs to
@@ -170,25 +172,35 @@ impl SettingsView {
         if self.activated == Some(pane) {
             return;
         }
+        match self.activated {
+            Some(SettingsPane::Account) => self.account.update(cx, |v, _| v.pane_deactivated()),
+            Some(SettingsPane::Wallet) => self.wallet.update(cx, |v, _| v.pane_deactivated()),
+            _ => {}
+        }
         self.activated = Some(pane);
         match pane {
             SettingsPane::Account => self.account.update(cx, |v, cx| v.pane_activated(cx)),
+            // The gateway the pane shows is read when it is shown, whichever
+            // that is by then (`gateway_switch::Selection`).
+            SettingsPane::Wallet => self.wallet.update(cx, |v, cx| v.pane_activated(cx)),
             SettingsPane::General => self.general.update(cx, |v, cx| v.pane_activated(cx)),
-            SettingsPane::Backends
-            | SettingsPane::Network
+            // Detection is a live read of this machine, so the Local detail
+            // showing again asks again.
+            SettingsPane::Backends => self.backends.update(cx, |v, cx| v.pane_activated(cx)),
+            SettingsPane::Network
             | SettingsPane::Templates
             | SettingsPane::Agents
-            | SettingsPane::Proxy
-            | SettingsPane::Wallet => {}
+            | SettingsPane::Proxy => {}
         }
     }
 
-    /// Whether the eidola backend is enabled (gates the Account/Wallet panes).
-    /// Optimistic while the registry snapshot hasn't loaded — matches
+    /// Whether any Eidola gateway is enabled (gates the Account/Wallet panes,
+    /// which show one gateway's account and wallet at a time). Optimistic
+    /// while the registry snapshot hasn't loaded — matches
     /// `BackendsStore::is_enabled`, so a cold open shows the panes rather than
     /// hiding them until the first fetch lands.
     fn eidola_enabled(&self, cx: &gpui::App) -> bool {
-        self.backends_store.read(cx).is_enabled("eidola")
+        self.backends_store.read(cx).any_gateway_enabled()
     }
 
     /// The pane actually shown: `selected`, unless it requires eidola and the
@@ -248,7 +260,7 @@ impl SettingsView {
     }
 
     /// The Backends pane entity — exposed for behavior tests asserting the
-    /// backend + local-model affordances and the Eidola tab's trust surface.
+    /// list, each backend's detail and the add flow.
     pub fn backends_pane(&self) -> Entity<BackendsSettingsView> {
         self.backends.clone()
     }
@@ -257,6 +269,12 @@ impl SettingsView {
     /// asserting the reset-confirm / checkout flows.
     pub fn account_pane(&self) -> Entity<AccountView> {
         self.account.clone()
+    }
+
+    /// The Wallet pane entity — exposed for tests asserting which gateway it
+    /// shows.
+    pub fn wallet_pane(&self) -> Entity<WalletView> {
+        self.wallet.clone()
     }
 
     /// The Space Templates pane entity — exposed for behavior tests asserting

@@ -3,11 +3,13 @@
 //! (`crates/eidola-gui/src/stores/account.rs`, `wallet.rs`), cut to what the
 //! phone offers.
 //!
-//! - **The configured account** is a snapshot of the profile's config
+//! - **The configured account** is a snapshot of the default Eidola
+//!   backend's account as app-core's config state carries it
 //!   ([`AccountStore::config`]), re-read on `Change::Config`. It is a cache:
 //!   anything deciding whether a credential-bearing round trip still belongs
 //!   to the account configured *now* asks [`AccountStore::mint_is_current`],
-//!   which reads app-core's config past it (the desktop's rule).
+//!   which reads app-core's own copy of the account past it (the desktop's
+//!   rule).
 //! - **Balances, prices, the subscription and the terms** are live server
 //!   reads, each a [`Loadable`] with its own supersede slot. Nothing on the
 //!   bus invalidates them; the screens that show them ask on every visit.
@@ -17,8 +19,16 @@
 //! - **State that describes an account does not outlive it**: creating,
 //!   linking and resetting all drop the subscription and the balance
 //!   ([`AccountStore::identity_changed`], [`AccountStore::reset`]).
+//! - **The account steps are app-core's account setup**
+//!   (`AppCore::enter_account_setup` / `leave_account_setup`, the rule the
+//!   desktop and the CLI share): the terms read, a creation and a link each
+//!   enter it, which turns a disabled Eidola backend on (a disabled backend
+//!   is sent nothing); leaving them ([`AccountStore::leave_account_steps`])
+//!   turns it off again when no account came of them. Every step is ticketed
+//!   when the reader takes it, so a leave wins over a step still on its way.
 //! - **The wallet's lifecycle** ([`WalletStore`]) is read-only here, re-read
-//!   on `Change::Wallet` and `Change::Account`.
+//!   on `Change::Wallet` and `Change::Account` naming the default Eidola
+//!   backend (another gateway's event is not the phone's to answer).
 
 use std::rc::Rc;
 
@@ -31,8 +41,8 @@ use gpui::{Context, Task};
 
 use super::loadable::Loadable;
 
-/// The backend id the account belongs to.
-pub const EIDOLA_BACKEND: &str = "eidola";
+/// The backend id the account belongs to: the default Eidola backend.
+pub const EIDOLA_BACKEND: &str = eidola_app_core::EIDOLA_BACKEND_ID;
 
 pub struct AccountStore {
     core: Rc<AppCore>,
@@ -57,6 +67,7 @@ pub struct AccountStore {
     checkout_out: bool,
     create_task: Option<Task<()>>,
     create_outcome: Option<Result<CreatedAccount, AppError>>,
+    reset_task: Option<Task<()>>,
     link_task: Option<Task<()>>,
     link_outcome: Option<Result<i64, AppError>>,
     accept_task: Option<Task<()>>,
@@ -95,6 +106,7 @@ impl AccountStore {
             checkout_out: false,
             create_task: None,
             create_outcome: None,
+            reset_task: None,
             link_task: None,
             link_outcome: None,
             accept_task: None,
@@ -181,7 +193,7 @@ impl AccountStore {
         self.balances = std::mem::replace(&mut self.balances, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.balances_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.account_balances().await;
+            let result = core.account_balances(EIDOLA_BACKEND).await;
             this.update(cx, |this, cx| {
                 this.balances_task = None;
                 this.balances =
@@ -207,7 +219,7 @@ impl AccountStore {
         self.prices = std::mem::replace(&mut self.prices, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.prices_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.account_prices().await;
+            let result = core.account_prices(EIDOLA_BACKEND).await;
             this.update(cx, |this, cx| {
                 this.prices_task = None;
                 this.prices =
@@ -228,7 +240,7 @@ impl AccountStore {
             std::mem::replace(&mut self.subscription, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.subscription_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.account_subscription().await;
+            let result = core.account_subscription(EIDOLA_BACKEND).await;
             this.update(cx, |this, cx| {
                 this.subscription_task = None;
                 this.subscription =
@@ -242,11 +254,16 @@ impl AccountStore {
 
     /// Re-read the documents the server requires acceptance of. The consent
     /// screen renders this snapshot, and creation submits the same value.
+    /// A step of the account setup (`AppCore::enter_account_setup`).
     pub fn refresh_terms(&mut self, cx: &mut Context<Self>) {
         self.terms = std::mem::replace(&mut self.terms, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
+        let ticket = core.account_setup_ticket();
         self.terms_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.current_terms().await;
+            let result = match core.enter_account_setup(EIDOLA_BACKEND, ticket).await {
+                Ok(_) => core.current_terms(EIDOLA_BACKEND).await,
+                Err(e) => Err(e),
+            };
             this.update(cx, |this, cx| {
                 this.terms_task = None;
                 this.terms =
@@ -281,9 +298,24 @@ impl AccountStore {
         cx.notify();
     }
 
+    /// The account steps were left (`AppCore::leave_account_setup`): if they
+    /// turned the Eidola backend on and no account came of them, it goes off
+    /// again, as it was (so the first run stays closed). Ticketed now, so it
+    /// wins over a step still on its way.
+    pub fn leave_account_steps(&mut self, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let ticket = core.account_setup_ticket();
+        cx.spawn(async move |_, _| {
+            if let Err(e) = core.leave_account_setup(EIDOLA_BACKEND, ticket).await {
+                log::error!("could not leave the account setup: {e}");
+            }
+        })
+        .detach();
+    }
+
     /// Turn the Eidola backend on or off. Going on without an account turns
-    /// it off (so the first run does not open again); setting up an account
-    /// turns it back on.
+    /// it off (so the first run does not open again); the account steps turn
+    /// it on, since a disabled backend is sent nothing.
     pub fn set_eidola_enabled(
         &self,
         enabled: bool,
@@ -310,13 +342,12 @@ impl AccountStore {
         self.create_outcome = None;
         let core = self.core.clone();
         let agreed = accepted.clone();
+        let ticket = core.account_setup_ticket();
         self.create_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.account_create(accepted).await;
-            if result.is_ok()
-                && let Err(e) = core.set_backend_enabled(EIDOLA_BACKEND.into(), true).await
-            {
-                log::error!("could not turn the Eidola backend on: {e}");
-            }
+            let result = match core.enter_account_setup(EIDOLA_BACKEND, ticket).await {
+                Ok(_) => core.account_create(EIDOLA_BACKEND, accepted).await,
+                Err(e) => Err(e),
+            };
             this.update(cx, |this, cx| {
                 this.create_task = None;
                 this.create_outcome = Some(result.map(|created| CreatedAccount {
@@ -344,40 +375,27 @@ impl AccountStore {
         self.create_outcome.as_ref()
     }
 
-    /// Link an existing account: set its credentials, then read its balance;
-    /// a refused check rolls the credentials back, so a bad attempt leaves the
-    /// profile as it was.
-    ///
-    /// **The check and its rollback are one operation, owned here**: the
-    /// credentials are written before the balance is read, so a reader who
-    /// leaves the screen while the read is out must not take the rollback
-    /// with them (an unchecked pair would stay configured, and the first run
-    /// would never open again). Refused while one is running.
+    /// Link an existing account: its balance is read with the candidate
+    /// credentials, and they are written only if the check passes
+    /// (`AppCore::link_verified_account`), so a bad attempt leaves the profile
+    /// as it was and a reader who leaves while the check is out leaves no
+    /// account behind. The operation is the store's, not a screen's. Refused
+    /// while one is running.
     pub fn link(&mut self, id: String, secret: String, cx: &mut Context<Self>) -> bool {
         if self.identity_busy() {
             return false;
         }
         self.link_outcome = None;
         let core = self.core.clone();
+        let ticket = core.account_setup_ticket();
         self.link_task = Some(cx.spawn(async move |this, cx| {
             let result = async {
-                core.set_account_credentials(id, secret)?;
-                match core.account_balances().await {
-                    Ok(balances) => Ok(balances),
-                    Err(e) => {
-                        if let Err(reset) = core.reset_account() {
-                            log::error!("could not roll back a refused link: {reset}");
-                        }
-                        Err(e)
-                    }
-                }
+                core.enter_account_setup(EIDOLA_BACKEND, ticket).await?;
+                // Checked before anything is written: a refused pair never
+                // reaches the profile (`AppCore::link_verified_account`).
+                core.link_verified_account(EIDOLA_BACKEND, id, secret).await
             }
             .await;
-            if result.is_ok()
-                && let Err(e) = core.set_backend_enabled(EIDOLA_BACKEND.into(), true).await
-            {
-                log::error!("could not turn the Eidola backend on: {e}");
-            }
             this.update(cx, |this, cx| {
                 this.link_task = None;
                 match result {
@@ -422,7 +440,7 @@ impl AccountStore {
         self.accept_outcome = None;
         let core = self.core.clone();
         self.accept_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.accept_terms(presented).await;
+            let result = core.accept_terms(EIDOLA_BACKEND, presented).await;
             this.update(cx, |this, cx| {
                 this.accept_task = None;
                 this.accept_outcome = Some(result);
@@ -470,7 +488,7 @@ impl AccountStore {
         price_id: String,
     ) -> impl std::future::Future<Output = Result<CheckoutMint, AppError>> + 'static {
         let core = self.core.clone();
-        async move { core.account_checkout(price_id).await }
+        async move { core.account_checkout(EIDOLA_BACKEND, price_id).await }
     }
 
     /// Mint a billing-portal session at the moment of use (it is short-lived).
@@ -478,14 +496,14 @@ impl AccountStore {
         &self,
     ) -> impl std::future::Future<Output = Result<PortalMint, AppError>> + 'static {
         let core = self.core.clone();
-        async move { core.account_portal().await }
+        async move { core.account_portal(EIDOLA_BACKEND).await }
     }
 
     /// Whether a link minted for `minted_for` belongs to the account this
-    /// profile holds **now**: app-core's config, read past this store's
-    /// snapshot, which lags it by a bus tick.
+    /// profile holds **now**: app-core's own copy of the account, read past
+    /// this store's snapshot, which lags it by a bus tick.
     pub fn mint_is_current(&self, minted_for: &str) -> bool {
-        self.core.account_fingerprint().as_deref() == Some(minted_for)
+        self.core.account_fingerprint(EIDOLA_BACKEND).as_deref() == Some(minted_for)
     }
 
     /// A checkout link went to the browser.
@@ -504,16 +522,26 @@ impl AccountStore {
 
     /// Forget this profile's account credentials. The wallet's credentials
     /// stay (they are spendable without an account); the balance and the
-    /// subscription go with the account they described.
+    /// subscription go with the account they described. A database write, so
+    /// it runs as a task of the store's; its outcome lands when it commits.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.op_error = None;
-        match self.core.reset_account() {
-            Ok(()) => {
-                self.config = self.core.config_state();
-                self.forget_account_scoped_state();
-            }
-            Err(e) => self.op_error = Some(e),
-        }
+        let core = self.core.clone();
+        self.reset_task = Some(cx.spawn(async move |this, cx| {
+            let result = core.reset_account(EIDOLA_BACKEND).await;
+            this.update(cx, |this, cx| {
+                this.reset_task = None;
+                match result {
+                    Ok(()) => {
+                        this.config = this.core.config_state();
+                        this.forget_account_scoped_state();
+                    }
+                    Err(e) => this.op_error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 }
@@ -542,7 +570,7 @@ impl WalletStore {
         self.lifecycle = std::mem::replace(&mut self.lifecycle, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result = core.wallet_lifecycle().await;
+            let result = core.wallet_lifecycle(EIDOLA_BACKEND).await;
             this.update(cx, |this, cx| {
                 this.task = None;
                 this.lifecycle =

@@ -1,29 +1,57 @@
-//! `LocalModelsStore` — the local-inference domain: downloaded/downloading
-//! models, running llama.cpp engines, and the resolved engine binary.
+//! `LocalModelsStore` — the local-inference domain: the added models (and
+//! the downloads and adds that are becoming one), running llama.cpp engines,
+//! the resolved engine binary, and the models detection found on this
+//! machine.
 //! Refreshed at launch and on every `Change::LocalModels` (download
 //! progress, engine lifecycle transitions — app-core emits them all).
 //!
-//! Operations (download/cancel/delete/load/unload) write through app-core;
+//! Operations (download/cancel/delete/load/unload/add/forget/accept) write
+//! through app-core;
 //! the work itself is **core-owned** (transfer tasks and engine supervisors
 //! live on the core tokio runtime, surviving any window), so the store's
 //! per-operation task slots hold only the thin *initiating* call. Results
-//! land via the bus → `refresh`; a failed initiation surfaces in
-//! `op_error` (honest states — a button must never silently do nothing).
+//! land via the bus → `refresh`; a refused initiation stands as the typed
+//! error under the control that made it ([`LocalOp`]), worded at render
+//! (honest states — a button must never silently do nothing).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use eidola_app_core::{AppCore, LocalModelInfo, LocalModelStatus, LocalModelsState};
+use eidola_app_core::error::AppError;
+use eidola_app_core::{
+    AppCore, DetectedLocalModel, LocalModelInfo, LocalModelSpec, LocalModelStatus, LocalModelsState,
+};
 use gpui::{Context, Task};
 
 use crate::bridge::bridge;
 use crate::loadable::Loadable;
+
+/// The control a refused operation is reported under. A row's verbs are one
+/// control (the row), so a refusal stands beneath the row it was about and a
+/// new verb on that row clears it; each other surface is its own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LocalOp {
+    /// A verb on one model row (load, unload, pin, verify, forget, accept,
+    /// delete, cancel, dismiss), by the row's id.
+    Model(String),
+    /// A download, by its transfer identity ([`LocalModelsStore::download_key`]).
+    Download(String),
+    /// Adding one detected model, by its spec ([`LocalModelsStore::add_key`]).
+    Add(String),
+    /// Adding or removing a folder detection looks in.
+    Folders,
+}
 
 pub struct LocalModelsStore {
     app_core: Option<Arc<AppCore>>,
     state: Loadable<LocalModelsState>,
     /// Supersede slot for the snapshot refresh.
     task: Option<Task<()>>,
+    /// What detection found on this machine, read when the reader asks
+    /// (detection is on demand, never in the background).
+    detected: Loadable<Vec<DetectedLocalModel>>,
+    /// Supersede slot for the detection read.
+    scan_task: Option<Task<()>>,
     /// Keyed per-model operation slots (download/cancel/delete/load/unload
     /// initiations) — independent per model id, replace-cancels per key.
     op_tasks: HashMap<String, Task<()>>,
@@ -33,9 +61,9 @@ pub struct LocalModelsStore {
     awaiting_read: HashMap<String, u64>,
     /// The generation of the most recently issued snapshot read.
     read_generation: u64,
-    /// The most recent failed operation, as `(model_or_url, message)`.
-    /// Cleared when any new operation begins.
-    op_error: Option<String>,
+    /// Refusals, typed, keyed by the control that made them. An operation's
+    /// opening clears only its own key's.
+    op_errors: HashMap<LocalOp, AppError>,
 }
 
 impl LocalModelsStore {
@@ -44,10 +72,12 @@ impl LocalModelsStore {
             app_core,
             state: Loadable::NotLoaded,
             task: None,
+            detected: Loadable::NotLoaded,
+            scan_task: None,
             op_tasks: HashMap::new(),
             awaiting_read: HashMap::new(),
             read_generation: 0,
-            op_error: None,
+            op_errors: HashMap::new(),
         }
     }
 
@@ -60,10 +90,12 @@ impl LocalModelsStore {
                 None => Loadable::NotLoaded,
             },
             task: None,
+            detected: Loadable::NotLoaded,
+            scan_task: None,
             op_tasks: HashMap::new(),
             awaiting_read: HashMap::new(),
             read_generation: 0,
-            op_error: None,
+            op_errors: HashMap::new(),
         }
     }
 
@@ -98,58 +130,47 @@ impl LocalModelsStore {
             .collect()
     }
 
-    /// The managed store's *selectable* models — everything on disk
-    /// (loaded, warming, or not-yet-loaded; a request loads on demand).
-    /// The "On this device" group of the model picker.
+    /// The *selectable* local models — the added ones whose file is present
+    /// and whose hash stands (loaded, warming, or not-yet-loaded; a request
+    /// loads on demand). The "On this device" group of the model picker.
     ///
-    /// `on_disk` is the whole test: a row is not always a file. One still
-    /// downloading has only a `.part`, and a failed download leaves a row
-    /// carrying nothing but its error — picking either could only fail at
-    /// load time. Both stay in [`Self::models`], where Settings shows the
-    /// progress or the error.
+    /// `LocalModelInfo::selectable` is the whole test, app-core's own: a row
+    /// is not always an added model with its file. One still downloading has
+    /// only a `.part`, a failed download leaves a row carrying nothing but
+    /// its error, and a changed model waits for its new hash to be accepted
+    /// — picking any of them could only fail at load time. They stay in
+    /// [`Self::models`], where Settings shows the progress, the error or the
+    /// change.
     pub fn selectable_models(&self) -> Vec<LocalModelInfo> {
         self.models()
             .iter()
-            .filter(|m| m.on_disk)
+            .filter(|m| m.selectable())
             .cloned()
             .collect()
     }
 
-    /// The configured llamacpp backends' scanned directories (empty unless
-    /// loaded).
-    pub fn external(&self) -> &[eidola_app_core::ExternalEngineBackend] {
-        self.state
-            .value()
-            .map(|s| s.external.as_slice())
-            .unwrap_or(&[])
+    /// What detection last found on this machine.
+    pub fn detected(&self) -> &Loadable<Vec<DetectedLocalModel>> {
+        &self.detected
     }
 
-    /// One llamacpp backend's scanned models (empty when absent).
-    pub fn external_models(&self, backend_id: &str) -> Vec<LocalModelInfo> {
-        self.external()
-            .iter()
-            .find(|b| b.backend_id == backend_id)
-            .map(|b| b.models.clone())
-            .unwrap_or_default()
-    }
-
-    /// One llamacpp backend's currently loaded models — its group in the
-    /// model picker.
-    pub fn external_loaded_models(&self, backend_id: &str) -> Vec<LocalModelInfo> {
-        self.external_models(backend_id)
-            .into_iter()
-            .filter(|m| matches!(m.status, LocalModelStatus::Loaded { .. }))
-            .collect()
-    }
-
-    /// One llamacpp backend's *selectable* models — everything the scan
-    /// actually found (a request loads on demand); its group in the model
-    /// picker. Same `on_disk` test as [`Self::selectable_models`].
-    pub fn external_selectable_models(&self, backend_id: &str) -> Vec<LocalModelInfo> {
-        self.external_models(backend_id)
-            .into_iter()
-            .filter(|m| m.on_disk)
-            .collect()
+    /// Look for models on this machine (Ollama, LM Studio, the Hugging Face
+    /// cache, llama.cpp's cache, the models directory, the added folders).
+    /// Fire-and-notify; the store owns the slot.
+    pub fn scan(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.app_core.clone() else {
+            return;
+        };
+        self.detected = std::mem::take(&mut self.detected).to_loading();
+        self.scan_task = Some(cx.spawn(async move |this, cx| {
+            let result = bridge(core, |c| async move { c.detect_local_models().await }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.detected = std::mem::take(&mut this.detected).resolve(result);
+                this.scan_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// The resolved `llama-server` path, if one was found.
@@ -157,9 +178,49 @@ impl LocalModelsStore {
         self.state.value().and_then(|s| s.engine_path.clone())
     }
 
-    /// The last failed operation's message, until the next operation.
-    pub fn op_error(&self) -> Option<&str> {
-        self.op_error.as_deref()
+    /// The refusal standing under one control.
+    pub fn op_error(&self, op: &LocalOp) -> Option<&AppError> {
+        self.op_errors.get(op)
+    }
+
+    /// The transfers whose download was refused, by transfer identity.
+    pub fn download_refusals(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .op_errors
+            .keys()
+            .filter_map(|op| match op {
+                LocalOp::Download(key) => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Whether any refusal stands anywhere.
+    pub fn has_op_errors(&self) -> bool {
+        !self.op_errors.is_empty()
+    }
+
+    /// Acknowledge one control's refusal.
+    pub fn clear_op_error(&mut self, op: &LocalOp, cx: &mut Context<Self>) {
+        if self.op_errors.remove(op).is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Test seam: stand a refusal under one control.
+    #[doc(hidden)]
+    pub fn set_op_error_for_test(&mut self, op: LocalOp, error: AppError, cx: &mut Context<Self>) {
+        self.op_errors.insert(op, error);
+        cx.notify();
+    }
+
+    /// Test seam: seat what detection found (a stub store's scan starts
+    /// nothing, so a scene puts the result there itself).
+    #[doc(hidden)]
+    pub fn set_detected_for_test(&mut self, detected: Loadable<Vec<DetectedLocalModel>>) {
+        self.detected = detected;
     }
 
     /// Refresh the snapshot. Fire-and-notify; the store owns the slot.
@@ -232,21 +293,30 @@ impl LocalModelsStore {
     /// repeat of that very paste a no-op while the first is being refused, and
     /// the refusal is what the reader wants either way. The `?` prefix cannot
     /// collide with a slug, whose characters app-core restricts.
-    fn download_key(url: &str) -> String {
+    pub fn download_key(url: &str) -> String {
         match eidola_app_core::resolve_model_download(url) {
             Ok(target) => format!("download:{}", target.slug),
             Err(_) => format!("download:?{}", url.trim()),
         }
     }
 
-    /// Start a model download (curated entry or pasted URL). The transfer
+    /// What a transfer identity names, for a reader: the model's slug for a
+    /// URL app-core resolves, the pasted text for one it does not. Two keys
+    /// are two transfers, so two subjects are two things a reader can tell
+    /// apart.
+    pub fn download_subject(key: &str) -> &str {
+        let rest = key.strip_prefix("download:").unwrap_or(key);
+        rest.strip_prefix('?').unwrap_or(rest)
+    }
+
+    /// Start a model download (a pasted URL, or a failed row's Retry). The transfer
     /// itself is core-owned; progress arrives via `Change::LocalModels`.
     ///
     /// **Not re-entrant for a transfer that is already being started**
     /// ([`Self::download_key`] decides what "the same transfer" means, and
     /// answers as app-core does). Several surfaces open onto this one
-    /// operation — a failed row's Retry, the curated catalog's Download, the
-    /// paste-a-URL row — and they all ask for the *same* thing, so a second
+    /// operation — a failed row's Retry and the paste-a-URL row — and they
+    /// all ask for the *same* thing, so a second
     /// call is one request twice rather than a newer intent. [`Self::run_op`]'s keep-newest
     /// supersede is the wrong shape for that: the second `op_tasks.insert`
     /// drops the first continuation while the core call it issued runs on, and
@@ -268,8 +338,7 @@ impl LocalModelsStore {
     /// installs a snapshot read after app-core accepted the transfer. The
     /// initiating call's answer is not that moment: the read a
     /// `Change::LocalModels` drives is a second round trip behind it, and the
-    /// frames between would paint the failed row's Retry (or the catalog's
-    /// Download) as a live control over a transfer app-core is already running
+    /// frames between would paint the failed row's Retry as a live control over a transfer app-core is already running
     /// — a press there publishing "already downloading" over it. So an accepted
     /// download keeps its slot, issues [`Self::refresh`] and records that
     /// read's generation in `awaiting_read`; the refresh that lands clears
@@ -292,12 +361,12 @@ impl LocalModelsStore {
         if self.download_pending(&url) {
             return;
         }
-        self.op_error = None;
+        let key = Self::download_key(&url);
+        self.op_errors.remove(&LocalOp::Download(key.clone()));
         let Some(core) = self.app_core.clone() else {
             cx.notify();
             return;
         };
-        let key = Self::download_key(&url);
         let slot_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = bridge(
@@ -308,7 +377,8 @@ impl LocalModelsStore {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Err(e) => {
-                        this.op_error = Some(e.to_string());
+                        this.op_errors
+                            .insert(LocalOp::Download(slot_key.clone()), e);
                         this.op_tasks.remove(&slot_key);
                     }
                     Ok(_) => {
@@ -327,19 +397,19 @@ impl LocalModelsStore {
     /// Cancel an in-flight download.
     pub fn cancel_download(&mut self, id: String, cx: &mut Context<Self>) {
         let key = format!("cancel:{id}");
-        self.run_op(key, cx, move |c| async move {
+        self.run_op(key, LocalOp::Model(id.clone()), cx, move |c| async move {
             c.cancel_local_model_download(id).await
         });
     }
 
-    /// Delete a downloaded model from disk.
+    /// Delete a model Eidola keeps (a download, or a file in its models
+    /// directory): its file and its row.
     pub fn delete(&mut self, id: String, cx: &mut Context<Self>) {
         let key = format!("delete:{id}");
-        self.run_op(
-            key,
-            cx,
-            move |c| async move { c.delete_local_model(id).await },
-        );
+        let op = LocalOp::Model(id.clone());
+        self.run_op(key, op, cx, move |c| async move {
+            c.delete_local_model(id).await
+        });
     }
 
     /// Forget a standing download/load failure. Clears the report, nothing
@@ -347,7 +417,8 @@ impl LocalModelsStore {
     /// synthesizes goes with it.
     pub fn dismiss_failure(&mut self, id: String, cx: &mut Context<Self>) {
         let key = format!("dismiss:{id}");
-        self.run_op(key, cx, move |c| async move {
+        let op = LocalOp::Model(id.clone());
+        self.run_op(key, op, cx, move |c| async move {
             c.dismiss_local_model_failure(id).await
         });
     }
@@ -356,8 +427,10 @@ impl LocalModelsStore {
     /// Intermediate `Loading` state arrives via the bus.
     pub fn load(&mut self, id: String, cx: &mut Context<Self>) {
         let key = format!("load:{id}");
+        let op = LocalOp::Model(id.clone());
         self.run_op(
             key,
+            op,
             cx,
             move |c| async move { c.load_local_model(id).await },
         );
@@ -366,36 +439,159 @@ impl LocalModelsStore {
     /// Unload a model, stopping its engine.
     pub fn unload(&mut self, id: String, cx: &mut Context<Self>) {
         let key = format!("unload:{id}");
-        self.run_op(
-            key,
-            cx,
-            move |c| async move { c.unload_local_model(id).await },
-        );
+        let op = LocalOp::Model(id.clone());
+        self.run_op(key, op, cx, move |c| async move {
+            c.unload_local_model(id).await
+        });
+    }
+
+    /// Whether this detected model is being added right now.
+    pub fn add_pending(&self, spec: &LocalModelSpec) -> bool {
+        self.op_tasks.contains_key(&Self::add_key(spec))
+    }
+
+    /// The whole spec, root included: what a row is unique by.
+    pub fn add_key(spec: &LocalModelSpec) -> String {
+        format!("add:{spec:?}")
+    }
+
+    /// Add a detected model: its file is hashed and its row written (progress
+    /// on the bus). A finished add re-reads what detection found, so the row
+    /// says it is added.
+    pub fn add(&mut self, spec: LocalModelSpec, cx: &mut Context<Self>) {
+        if self.add_pending(&spec) {
+            return;
+        }
+        let key = Self::add_key(&spec);
+        let op = LocalOp::Add(key.clone());
+        self.op_errors.remove(&op);
+        let Some(core) = self.app_core.clone() else {
+            cx.notify();
+            return;
+        };
+        let slot_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = bridge(core, move |c| async move { c.add_local_model(spec).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(e) = result {
+                    this.op_errors.insert(op, e);
+                }
+                this.op_tasks.remove(&slot_key);
+                if this.detected.value().is_some() {
+                    this.scan(cx);
+                }
+                cx.notify();
+            });
+        });
+        self.op_tasks.insert(key, task);
+        cx.notify();
+    }
+
+    /// Forget an added model; its file stays where it is.
+    pub fn forget(&mut self, id: String, cx: &mut Context<Self>) {
+        let key = format!("forget:{id}");
+        let op = LocalOp::Model(id.clone());
+        self.run_op(key, op, cx, move |c| async move {
+            c.forget_local_model(id).await
+        });
+    }
+
+    /// Accept a changed model's new file.
+    pub fn accept_change(&mut self, id: String, cx: &mut Context<Self>) {
+        let key = format!("accept:{id}");
+        let op = LocalOp::Model(id.clone());
+        self.run_op(key, op, cx, move |c| async move {
+            c.accept_local_model_change(id).await
+        });
+    }
+
+    /// Rehash an added model's file whatever its stat says; another hash
+    /// marks it changed. Progress arrives as `Hashing` on the bus.
+    pub fn verify(&mut self, id: String, cx: &mut Context<Self>) {
+        let key = format!("verify:{id}");
+        let op = LocalOp::Model(id.clone());
+        self.run_op(key, op, cx, move |c| async move {
+            c.verify_local_model(id).await
+        });
+    }
+
+    /// Add a folder detection looks in. A detection already shown is read
+    /// again once the folder is recorded, so its models appear.
+    pub fn add_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        let key = format!("folder-add:{path}");
+        self.run_folder_op(key, cx, move |c| async move {
+            c.add_local_model_folder(path).await
+        });
+    }
+
+    /// Stop looking in a folder; models added from it stay added.
+    pub fn remove_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        let key = format!("folder-remove:{path}");
+        self.run_folder_op(key, cx, move |c| async move {
+            c.remove_local_model_folder(path).await
+        });
+    }
+
+    /// Whether a folder write is in flight.
+    pub fn folder_op_pending(&self) -> bool {
+        self.op_tasks.keys().any(|k| k.starts_with("folder-"))
+    }
+
+    /// A folder write, and — accepted, with detection already on screen — a
+    /// fresh detection, since what it finds is a function of the folders.
+    fn run_folder_op<F, Fut>(&mut self, key: String, cx: &mut Context<Self>, f: F)
+    where
+        F: FnOnce(Arc<AppCore>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), AppError>> + Send + 'static,
+    {
+        self.op_errors.remove(&LocalOp::Folders);
+        let Some(core) = self.app_core.clone() else {
+            cx.notify();
+            return;
+        };
+        let slot_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = bridge(core, f).await;
+            let _ = this.update(cx, |this, cx| {
+                let accepted = result.is_ok();
+                if let Err(e) = result {
+                    this.op_errors.insert(LocalOp::Folders, e);
+                }
+                this.op_tasks.remove(&slot_key);
+                if accepted && this.detected.value().is_some() {
+                    this.scan(cx);
+                }
+                cx.notify();
+            });
+        });
+        self.op_tasks.insert(key, task);
+        cx.notify();
     }
 
     /// Pin/unpin a loaded model's engine (protection from automatic LRU
     /// unloading; manual unload still applies).
     pub fn set_pinned(&mut self, id: String, pinned: bool, cx: &mut Context<Self>) {
         let key = format!("pin:{id}");
-        self.run_op(key, cx, move |c| async move {
+        let op = LocalOp::Model(id.clone());
+        self.run_op(key, op, cx, move |c| async move {
             c.set_local_model_pinned(id, pinned).await
         });
     }
 
-    /// Shared operation shape: clear the standing error, run the initiating
-    /// core call in this operation's keyed slot, and surface a failure in
-    /// `op_error`. Success needs no local action — the bus-driven refresh
-    /// carries the new state.
+    /// Shared operation shape: clear the refusal standing under this
+    /// operation's control, run the initiating core call in its keyed slot,
+    /// and file a refusal under that control. Success needs no local action
+    /// — the bus-driven refresh carries the new state.
     ///
     /// **Notify after the slot is occupied**, not before. A paint that runs
     /// off the notify must see `download_pending` (and its siblings) as true,
     /// or a failed row's Retry is still in the tree for a second press.
-    fn run_op<F, Fut>(&mut self, key: String, cx: &mut Context<Self>, f: F)
+    fn run_op<F, Fut>(&mut self, key: String, op: LocalOp, cx: &mut Context<Self>, f: F)
     where
         F: FnOnce(Arc<AppCore>) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(), eidola_app_core::error::AppError>> + Send + 'static,
+        Fut: Future<Output = Result<(), AppError>> + Send + 'static,
     {
-        self.op_error = None;
+        self.op_errors.remove(&op);
         let Some(core) = self.app_core.clone() else {
             cx.notify();
             return;
@@ -405,7 +601,7 @@ impl LocalModelsStore {
             let result = bridge(core, f).await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = result {
-                    this.op_error = Some(e.to_string());
+                    this.op_errors.insert(op, e);
                 }
                 this.op_tasks.remove(&slot_key);
                 cx.notify();
@@ -413,5 +609,25 @@ impl LocalModelsStore {
         });
         self.op_tasks.insert(key, task);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two detected models alike but for their root (one name in two
+    /// folders) are two adds, each with its own slot.
+    #[test]
+    fn an_add_is_keyed_by_its_whole_spec() {
+        let spec = |root: &str| LocalModelSpec {
+            source: eidola_app_core::LocalModelSource::Folder,
+            root: Some(root.into()),
+            locator: "model.gguf".into(),
+        };
+        assert_ne!(
+            LocalModelsStore::add_key(&spec("/a")),
+            LocalModelsStore::add_key(&spec("/b"))
+        );
     }
 }

@@ -1069,7 +1069,7 @@ impl ProxySettingsView {
         let theme = cx.theme();
         let exposed = settings.exposed_ids.contains(&backend.id);
         let switch_id = backend.id.clone();
-        let name = SharedString::from(backend.display_name.clone());
+        let name = SharedString::from(crate::backends_settings::spoken_name(backend, cx));
         h_flex()
             .gap_2()
             .items_center()

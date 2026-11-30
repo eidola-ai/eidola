@@ -91,10 +91,10 @@ Tests drive this pane over stub stores, a real database, and a stand-in Tor netw
 46. **IVPN by hand.** Connected to IVPN, add `socks5.<server>.wg.ivpn.net:1080` for a server other than the one you are connected to; a message goes through it. The row reads "… · no username" and never shows a password, here or in `eidola transport socks list`.
 47. **The connected server's proxy is refused.** Add `10.64.0.1:1080` (Mullvad's address for the server you are connected to): the band under the form explains it, in English (app-core's own words), and the pool is unchanged.
 48. **An empty pool.** Remove every proxy and turn the list off with SOCKS proxies chosen: the red warning reads "SOCKS proxies are chosen, but the pool is empty…", and a message sent fails with "there are no proxies in the pool — add one in Settings ▸ Network".
-49. **An external server over Tor.** Add an OpenAI-compatible server at an `http://` or LAN address, then pick **Tor** on its Network row in Settings → Backends → External: the choice springs back to Direct and the band under the row explains why. At an `https://` public address the choice stands and its requests go over Tor.
+49. **An external server over Tor.** Add an OpenAI-compatible server at an `http://` or LAN address, then pick **Tor** on its Network row in its detail under Settings → Backends: the choice springs back to Direct and the band under the row explains why. At an `https://` public address the choice stands and its requests go over Tor.
 50. **Another door.** With Settings → Network open, run `eidola configure --transport tor` in a terminal: the pane moves to Tor and Tor starts, without touching the window.
 51. **VoiceOver.** Each default chip reads "Default transport: …" with its selected state; each refusal band is read with the control's name first; the Mullvad switch reads its name and state.
-52. **Locale.** With `language = "fr"` (or `zh-Hans`) in `config.toml`, Settings → Network reads wholly in that language, the paths "Settings ▸ …" excepted; the Network row in Settings → Backends stays English with the rest of that page.
+52. **Locale.** With `language = "fr"` (or `zh-Hans`) in `config.toml`, Settings → Network reads wholly in that language, the paths "Settings ▸ …" excepted; the Network row in each backend's detail under Settings → Backends reads in it too, with the rest of that pane.
 
 ## Regression sweep (nothing here should have moved)
 

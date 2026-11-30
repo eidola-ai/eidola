@@ -1221,19 +1221,311 @@ mod driver {
                 },
             },
             Scene {
+                name: "settings_backends",
+                description: "Settings ▸ Backends: the list of a fresh profile — Eidola and Local",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores =
+                        backends_stores(cx, backends()[..2].to_vec(), local_models_varied(), None);
+                    root(backends_scene(stores, None, window, cx), window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_added",
+                description: "Settings ▸ Backends: the list with an added OpenAI-compatible server, a changed local model and trust overrides",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let mut stores_backends = backends();
+                    stores_backends[2].enabled = false;
+                    let stores = backends_stores(cx, stores_backends, local_models_varied(), None);
+                    stores.config.update(cx, |c, _| {
+                        let mut trust = eidola_trust();
+                        trust.base_url = "https://staging.eidola.example/v1".into();
+                        trust.base_url_is_override = true;
+                        c.set_eidola_trust_for_test(Some(trust));
+                    });
+                    root(backends_scene(stores, None, window, cx), window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_local",
+                description: "Settings ▸ Backends ▸ Local: added models in every state (a changed one with both hashes), what detection found grouped by source, folders, the URL row",
+                default_size: size(px(620.), px(900.)),
+                build: |window, cx| {
+                    let stores = backends_stores(
+                        cx,
+                        backends(),
+                        local_models_varied(),
+                        Some(detected_models()),
+                    );
+                    root(
+                        backends_scene(stores, Some("local"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_local_empty",
+                description: "Settings ▸ Backends ▸ Local: nothing added yet, nothing looked for",
+                default_size: size(px(620.), px(640.)),
+                build: |window, cx| {
+                    let state = eidola_app_core::LocalModelsState {
+                        engine_path: Some(
+                            "/Applications/Eidola.app/Contents/MacOS/llama-server".into(),
+                        ),
+                        models: Vec::new(),
+                        folders: Vec::new(),
+                    };
+                    let stores = backends_stores(cx, backends()[..2].to_vec(), state, None);
+                    root(
+                        backends_scene(stores, Some("local"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_eidola",
+                description: "Settings ▸ Backends ▸ Eidola: the connection and trust surface",
+                default_size: size(px(620.), px(720.)),
+                build: |window, cx| {
+                    let stores = backends_stores(cx, backends(), local_models_varied(), None);
+                    root(
+                        backends_scene(stores, Some("eidola"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_openai",
+                description: "Settings ▸ Backends ▸ an OpenAI-compatible server",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores = backends_stores(cx, backends(), local_models_varied(), None);
+                    root(
+                        backends_scene(stores, Some("my-vllm"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_add",
+                description: "Settings ▸ Backends: the add flow (an OpenAI-compatible server)",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    use eidola_gui::backends_settings::AddKind;
+                    let stores =
+                        backends_stores(cx, backends()[..2].to_vec(), local_models_varied(), None);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| p.begin_add(AddKind::OpenAi, window, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
                 name: "settings_backends_local_failed_download",
                 description: "Settings ▸ Backends ▸ Local: a download that failed and left nothing on disk — the row affords Retry and Dismiss",
+                default_size: size(px(620.), px(720.)),
+                build: |window, cx| {
+                    let stores =
+                        backends_stores(cx, backends(), local_models_with_failed_download(), None);
+                    root(
+                        backends_scene(stores, Some("local"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_add_engine",
+                description: "Settings ▸ Backends: the add flow with Eidola engine chosen — address, a masked token, what follows the app",
+                default_size: size(px(620.), px(600.)),
+                build: |window, cx| {
+                    use eidola_gui::backends_settings::AddKind;
+                    let stores = engine_stores(cx, false, false, None);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| p.begin_add(AddKind::EidolaEngine, window, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_engines",
+                description: "Settings ▸ Backends: the list with the Eidola service, Local, an OpenAI-compatible server and a direct engine with no token",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores = engine_stores(cx, false, false, None);
+                    root(backends_scene(stores, None, window, cx), window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_engine",
+                description: "Settings ▸ Backends ▸ a direct engine with no token and nothing checked yet",
+                default_size: size(px(620.), px(900.)),
+                build: |window, cx| {
+                    let stores = engine_stores(cx, false, false, None);
+                    root(
+                        backends_scene(stores, Some("my-node"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_engine_found",
+                description: "Settings ▸ Backends ▸ a direct engine with its token set and the model it serves found",
+                default_size: size(px(620.), px(900.)),
+                build: |window, cx| {
+                    let stores = engine_stores(cx, true, false, Some(Ok(engine_models())));
+                    root(
+                        backends_scene(stores, Some("my-node"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_engine_overrides",
+                description: "Settings ▸ Backends ▸ a direct engine on a measurement of the reader's own and a custom root CA: the danger band, this build's measurements shown untrusted",
+                default_size: size(px(620.), px(1000.)),
+                build: |window, cx| {
+                    let stores = engine_stores(cx, true, true, Some(Ok(engine_models())));
+                    root(
+                        backends_scene(stores, Some("my-node"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_engine_refused",
+                description: "Settings ▸ Backends ▸ a direct engine whose check was refused (the token was not accepted), with a refused token write standing under its row",
+                default_size: size(px(620.), px(960.)),
+                build: |window, cx| {
+                    let stores = engine_stores(
+                        cx,
+                        true,
+                        false,
+                        Some(Err(eidola_app_core::error::AppError::EngineRefused {
+                            backend: "my-node".into(),
+                            refusal: eidola_app_core::EngineRefusal::Misconfigured {
+                                status: 401,
+                                error_type: "authentication_error".into(),
+                            },
+                        })),
+                    );
+                    stores.config.update(cx, |c, _| {
+                        c.set_engine_error_for_test(
+                            "my-node",
+                            eidola_gui::stores::config::EngineControl::Token,
+                            eidola_gui::stores::config::EngineWriteError::TokenShape,
+                        )
+                    });
+                    let view = backends_scene(stores, Some("my-node"), window, cx);
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| p.begin_edit_token(window, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_gateways",
+                description: "Settings ▸ Backends: the list with a second Eidola gateway beside the seeded one",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    root(backends_scene(stores, None, window, cx), window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_add_gateway",
+                description: "Settings ▸ Backends: the add flow with Eidola gateway chosen",
                 default_size: size(px(620.), px(560.)),
                 build: |window, cx| {
-                    use eidola_gui::backends_settings::{BackendsSettingsView, BackendsTab};
-                    let stores = stub_stores(cx, |s| {
-                        s.config_state = Some(config_state(true));
-                        s.eidola_trust = Some(eidola_trust());
-                        s.backends = backends();
-                        s.local_models = Some(local_models_with_failed_download());
+                    use eidola_gui::backends_settings::AddKind;
+                    let stores = gateway_stores(cx);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| p.begin_add(AddKind::EidolaGateway, window, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_backends_gateway",
+                description: "Settings ▸ Backends ▸ an added Eidola gateway: its own address, this build's trust",
+                default_size: size(px(620.), px(760.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    root(
+                        backends_scene(stores, Some("staging"), window, cx),
+                        window,
+                        cx,
+                    )
+                },
+            },
+            Scene {
+                name: "settings_backends_gateway_removal",
+                description: "Settings ▸ Backends ▸ an added gateway that holds an account and credits: Remove shows what stays and asks again",
+                default_size: size(px(620.), px(760.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    let view = backends_scene(stores, Some("staging"), window, cx);
+                    let pane = view.read(cx).backends_pane();
+                    pane.update(cx, |p, cx| {
+                        p.remove_backend("staging".into(), window, cx);
+                        p.land_holdings(
+                            "staging",
+                            Ok(eidola_app_core::BackendHoldings {
+                                account: true,
+                                active_credits: 1_250_000,
+                                spending: 1,
+                                pending_issuances: 0,
+                                wallet_rows: 14,
+                            }),
+                            window,
+                            cx,
+                        );
                     });
-                    let view = cx.new(|cx| BackendsSettingsView::new(stores, window, cx));
-                    view.update(cx, |v, cx| v.select_tab(BackendsTab::Local, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_account_gateways",
+                description: "Settings ▸ Account with two Eidola gateways: the switcher at the top, the seeded gateway's account",
+                default_size: size(px(620.), px(620.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_account_gateway_other",
+                description: "Settings ▸ Account switched to an added gateway with no account",
+                default_size: size(px(620.), px(620.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
+                    let account = view.read(cx).account_pane();
+                    account.update(cx, |a, cx| a.select_gateway("staging", cx));
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "settings_wallet_gateways",
+                description: "Settings ▸ Wallet with two Eidola gateways: the switcher at the top",
+                default_size: size(px(620.), px(520.)),
+                build: |window, cx| {
+                    let stores = gateway_stores(cx);
+                    let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+                    view.update(cx, |v, cx| v.select(SettingsPane::Wallet, cx));
                     root(view, window, cx)
                 },
             },
@@ -1279,7 +1571,11 @@ mod driver {
                 build: |window, cx| {
                     let stores = account_stores(cx, None);
                     stores.account.update(cx, |s, cx| {
-                        s.set_subscription_for_test(Loadable::Loading, cx)
+                        s.set_subscription_for_test(
+                            eidola_app_core::EIDOLA_BACKEND_ID,
+                            Loadable::Loading,
+                            cx,
+                        )
                     });
                     let view = cx.new(|cx| SettingsView::new(stores, window, cx));
                     view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
@@ -1294,6 +1590,7 @@ mod driver {
                     let stores = account_stores(cx, None);
                     stores.account.update(cx, |s, cx| {
                         s.set_subscription_for_test(
+                            eidola_app_core::EIDOLA_BACKEND_ID,
                             Loadable::Failed {
                                 error: AppError::Network {
                                     message: "connection reset by peer".into(),
@@ -1316,6 +1613,7 @@ mod driver {
                     let stores = account_stores(cx, None);
                     stores.account.update(cx, |s, cx| {
                         s.set_subscription_for_test(
+                            eidola_app_core::EIDOLA_BACKEND_ID,
                             Loadable::Failed {
                                 error: AppError::Network {
                                     message: "connection reset by peer".into(),
@@ -1591,14 +1889,12 @@ mod driver {
             BackendInfo {
                 id: "eidola".into(),
                 kind: BackendKind::Eidola,
+                role: Some(eidola_app_core::EidolaRole::Gateway),
                 display_name: "Eidola".into(),
                 enabled: true,
                 base_url: None,
                 has_api_key: false,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 transport: eidola_app_core::TransportSetting::DIRECT,
                 resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 0,
@@ -1606,14 +1902,12 @@ mod driver {
             BackendInfo {
                 id: "local".into(),
                 kind: BackendKind::Local,
+                role: None,
                 display_name: "Local".into(),
                 enabled: true,
                 base_url: None,
                 has_api_key: false,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 transport: eidola_app_core::TransportSetting::DIRECT,
                 resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 0,
@@ -1621,14 +1915,12 @@ mod driver {
             BackendInfo {
                 id: "my-vllm".into(),
                 kind: BackendKind::OpenAi,
+                role: None,
                 display_name: "My vLLM box".into(),
                 enabled: true,
                 base_url: Some("http://192.168.1.20:8000".into()),
                 has_api_key: true,
-                models_dir: None,
                 model_overrides: Some(vec!["qwen3-8b".into()]),
-                engine_path: None,
-                auto_start: true,
                 transport: eidola_app_core::TransportSetting::DIRECT,
                 resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 1,
@@ -1643,7 +1935,7 @@ mod driver {
         use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState};
         LocalModelsState {
             engine_path: Some("/opt/homebrew/bin/llama-server".into()),
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![
                 LocalModelInfo {
                     id: "gemma-4-12b-it-qat-q4_0@local".into(),
@@ -1658,6 +1950,11 @@ mod driver {
                     },
                     last_error: None,
                     on_disk: false,
+                    spec: None,
+                    origin: eidola_app_core::LocalModelOrigin::Managed,
+                    path: None,
+                    sha256: None,
+                    integrity: None,
                 },
                 LocalModelInfo {
                     id: "gemma-4-E2B_q4_0-it@local".into(),
@@ -1673,6 +1970,11 @@ mod driver {
                     },
                     last_error: None,
                     on_disk: true,
+                    spec: None,
+                    origin: eidola_app_core::LocalModelOrigin::Managed,
+                    path: None,
+                    sha256: None,
+                    integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
                 },
                 LocalModelInfo {
                     id: "gemma-4-E4B_q4_0-it@local".into(),
@@ -1684,9 +1986,346 @@ mod driver {
                     status: LocalModelStatus::Available,
                     last_error: None,
                     on_disk: true,
+                    spec: None,
+                    origin: eidola_app_core::LocalModelOrigin::Managed,
+                    path: None,
+                    sha256: None,
+                    integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
                 },
             ],
         }
+    }
+
+    /// [`local_models_state`] plus the row a **failed download** leaves: no
+    /// file, no size, an error, and the URL a retry re-runs.
+    /// Stub stores for a Backends scene.
+    fn backends_stores(
+        cx: &mut App,
+        backends: Vec<eidola_app_core::BackendInfo>,
+        local: eidola_app_core::LocalModelsState,
+        detected: Option<Vec<eidola_app_core::DetectedLocalModel>>,
+    ) -> Stores {
+        stub_stores(cx, |s| {
+            s.config_state = Some(config_state(true));
+            s.eidola_trust = Some(eidola_trust());
+            s.backends = backends;
+            s.local_models = Some(local);
+            s.detected_local_models = detected;
+            s.transport_default = Some(eidola_app_core::BackendTransport::Direct);
+        })
+    }
+
+    /// A direct engine's registry row: the reader's own node at a LAN address.
+    fn engine_backend() -> eidola_app_core::BackendInfo {
+        eidola_app_core::BackendInfo {
+            id: "my-node".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Engine),
+            display_name: "my-node".into(),
+            enabled: true,
+            base_url: Some("https://node.lan:8443".into()),
+            has_api_key: false,
+            model_overrides: None,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
+            created_at: 2,
+        }
+    }
+
+    /// One engine pin, bound (or not) to a catalog row's weights.
+    fn engine_pin(
+        measurement: &str,
+        host_data: &str,
+        gpus: Option<u32>,
+        weights: Option<&str>,
+    ) -> eidola_app_core::EnginePinInfo {
+        eidola_app_core::EnginePinInfo {
+            measurement: eidola_app_core::MeasurementInfo {
+                platform: eidola_app_core::MeasurementPlatform::SevSnp,
+                measurement: measurement.repeat(96 / measurement.len()),
+                host_data: host_data.repeat(64 / host_data.len()),
+                guest_policy: "0x30133".into(),
+            },
+            expected_gpus: gpus,
+            pin_json: format!("{{\"platform\":\"sev_snp\",\"measurement\":\"{measurement}…\"}}"),
+            weights_sha256: weights.map(str::to_string),
+        }
+    }
+
+    /// The weights hash of the catalog row a tag names.
+    fn catalog_sha(tag: &str) -> &'static str {
+        eidola_app_core::model_catalog::CATALOG
+            .iter()
+            .find(|r| r.tags.contains(&tag))
+            .map(|r| r.sha256)
+            .expect("the catalog names the tag")
+    }
+
+    /// A direct engine's trust bundle: this build's pins, or one of the
+    /// reader's own (with a custom root CA) replacing them.
+    fn engine_trust_fixture(has_token: bool, own: bool) -> eidola_app_core::EngineTrust {
+        let compiled = vec![
+            engine_pin("a1b2c3", "d4e5f6", None, Some(catalog_sha("qwen3.5-2b"))),
+            engine_pin(
+                "0f1e2d",
+                "3c4b5a",
+                Some(1),
+                Some(catalog_sha("qwen3.8-27b")),
+            ),
+            engine_pin(
+                "9a8b7c",
+                "6d5e4f",
+                Some(1),
+                Some(catalog_sha("mimo-v2.6-flash")),
+            ),
+        ];
+        let trusted = if own {
+            vec![engine_pin("77aa55", "cc33ee", None, None)]
+        } else {
+            compiled.clone()
+        };
+        eidola_app_core::EngineTrust {
+            base_url: "https://node.lan:8443".into(),
+            has_token,
+            trusted_pins: trusted,
+            pins_are_override: own,
+            compiled_pins: compiled,
+            has_hardware_root_ca: own,
+            hardware_root_ca_pem: own
+                .then(|| "-----BEGIN CERTIFICATE-----\nMIIB…\n-----END CERTIFICATE-----".into()),
+            has_hardware_intermediate_ca: false,
+            hardware_intermediate_ca_pem: None,
+        }
+    }
+
+    /// The one model a direct engine on the Qwen3.5-2B weights lists.
+    fn engine_models() -> Vec<ModelInfo> {
+        vec![ModelInfo {
+            id: "qwen3.5-2b@my-node".into(),
+            sha256: Some(catalog_sha("qwen3.5-2b").into()),
+            tags: vec!["qwen3.5-2b".into()],
+            context_length: 32_768,
+            max_output_tokens: Some(8_192),
+            output_budget_class: None,
+            capabilities: Default::default(),
+            prompt_credits_per_token: 0.0,
+            completion_credits_per_token: 0.0,
+            request_credits: None,
+        }]
+    }
+
+    /// Stub stores with a direct engine beside the Eidola service, Local and
+    /// an OpenAI-compatible server; `check` is what its last check found.
+    fn engine_stores(
+        cx: &mut App,
+        has_token: bool,
+        own_pins: bool,
+        check: Option<Result<Vec<ModelInfo>, eidola_app_core::error::AppError>>,
+    ) -> Stores {
+        let mut list = backends();
+        list.push(engine_backend());
+        let stores = backends_stores(cx, list.clone(), local_models_varied(), None);
+        stores.config.update(cx, |c, _| {
+            c.set_engine_trust_for_test("my-node", Some(engine_trust_fixture(has_token, own_pins)))
+        });
+        stores.models.update(cx, |m, cx| {
+            m.reconcile_for_test(list, cx);
+            if let Some(result) = check
+                && let Some(generation) = m.begin_engine_check_for_test("my-node", cx)
+            {
+                m.land_engine_check_for_test("my-node", generation, result, cx);
+            }
+        });
+        stores
+    }
+
+    /// Settings on the Backends pane, with one backend's detail open.
+    fn backends_scene(
+        stores: Stores,
+        open: Option<&str>,
+        window: &mut gpui::Window,
+        cx: &mut App,
+    ) -> gpui::Entity<SettingsView> {
+        let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        if let Some(id) = open {
+            let pane = view.read(cx).backends_pane();
+            pane.update(cx, |p, cx| p.open_backend(id.to_string(), cx));
+        }
+        view
+    }
+
+    /// Added local models in every state the Local detail renders: loaded and
+    /// pinned, available, touched since hashed, hashing, changed (with both
+    /// hashes), missing, and mid-download.
+    fn local_models_varied() -> eidola_app_core::LocalModelsState {
+        use eidola_app_core::{
+            LocalModelInfo, LocalModelIntegrity as I, LocalModelOrigin as O, LocalModelSource as S,
+            LocalModelSpec, LocalModelStatus as St, LocalModelsState,
+        };
+        let added = |slug: &str,
+                     name: &str,
+                     size: u64,
+                     source: S,
+                     locator: &str,
+                     path: &str,
+                     status: St,
+                     integrity: I| LocalModelInfo {
+            id: format!("{slug}@local"),
+            slug: slug.into(),
+            display_name: name.into(),
+            file_name: format!("{slug}.gguf"),
+            size_bytes: Some(size),
+            source_url: None,
+            status,
+            last_error: None,
+            on_disk: !matches!(integrity, I::Missing),
+            spec: Some(LocalModelSpec {
+                source,
+                root: None,
+                locator: locator.into(),
+            }),
+            origin: source.origin(),
+            path: Some(path.into()),
+            sha256: Some("4f2b9c0e1d7a3b6c5e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d".into()),
+            integrity: Some(integrity),
+        };
+        let _ = O::Managed;
+        LocalModelsState {
+            engine_path: Some("/Applications/Eidola.app/Contents/MacOS/llama-server".into()),
+            folders: vec!["/Users/reader/models".into()],
+            models: vec![
+                added(
+                    "llama3.2-3b",
+                    "Llama 3.2 3B Instruct",
+                    2_019_377_696,
+                    S::Ollama,
+                    "llama3.2:3b",
+                    "/Users/reader/.ollama/models/blobs/sha256-dde5aa3fc5ff",
+                    St::Loaded {
+                        port: 51_432,
+                        context_tokens: 8192,
+                        pinned: true,
+                    },
+                    I::Intact,
+                ),
+                added(
+                    "gemma-4-e4b",
+                    "Gemma 4 E4B",
+                    5_154_939_136,
+                    S::Download,
+                    "gemma-4-e4b.gguf",
+                    "/Users/reader/Library/Application Support/Eidola/models/gemma-4-e4b.gguf",
+                    St::Available,
+                    I::Intact,
+                ),
+                added(
+                    "qwen3-8b",
+                    "Qwen3 8B",
+                    5_027_782_912,
+                    S::HuggingFace,
+                    "Qwen/Qwen3-8B-GGUF@main:Qwen3-8B-Q4_K_M.gguf",
+                    "/Users/reader/.cache/huggingface/hub/models--Qwen--Qwen3-8B-GGUF/snapshots/a1b2/Qwen3-8B-Q4_K_M.gguf",
+                    St::Available,
+                    I::Changed {
+                        found_sha256:
+                            "9e1d0c3b7a2f4e6d8c0b1a2f3e4d5c6b7a8f9e0d1c2b3a4f5e6d7c8b9a0f1e2d"
+                                .into(),
+                    },
+                ),
+                added(
+                    "mistral-7b",
+                    "Mistral 7B Instruct",
+                    4_368_439_584,
+                    S::LmStudio,
+                    "lmstudio-community/Mistral-7B-Instruct-v0.3-GGUF/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+                    "/Users/reader/.lmstudio/models/lmstudio-community/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+                    St::Hashing {
+                        hashed: 1_800_000_000,
+                        total: 4_368_439_584,
+                    },
+                    I::Unverified,
+                ),
+                added(
+                    "phi-4-mini",
+                    "Phi 4 Mini",
+                    2_491_874_304,
+                    S::Folder,
+                    "phi-4-mini-Q4_K_M.gguf",
+                    "/Users/reader/models/phi-4-mini-Q4_K_M.gguf",
+                    St::Available,
+                    I::Missing,
+                ),
+            ],
+        }
+    }
+
+    /// What detection found, across several sources.
+    fn detected_models() -> Vec<eidola_app_core::DetectedLocalModel> {
+        use eidola_app_core::{DetectedLocalModel, LocalModelSource as S, LocalModelSpec};
+        let found = |source: S,
+                     locator: &str,
+                     path: &str,
+                     name: &str,
+                     size: u64,
+                     q: &str,
+                     arch: &str,
+                     added: Option<&str>| DetectedLocalModel {
+            spec: LocalModelSpec {
+                source,
+                root: None,
+                locator: locator.into(),
+            },
+            path: path.into(),
+            parts: 1,
+            size_bytes: size,
+            display_name: name.into(),
+            architecture: Some(arch.into()),
+            quantization: Some(q.into()),
+            added_as: added.map(str::to_string),
+        };
+        vec![
+            found(
+                S::Ollama,
+                "llama3.2:3b",
+                "/Users/reader/.ollama/models/blobs/sha256-dde5aa3fc5ff",
+                "Llama 3.2 3B Instruct",
+                2_019_377_696,
+                "Q4_K_M",
+                "llama",
+                Some("llama3.2-3b@local"),
+            ),
+            found(
+                S::Ollama,
+                "deepseek-r1:8b",
+                "/Users/reader/.ollama/models/blobs/sha256-6340dc3229b0",
+                "DeepSeek R1 Distill Llama 8B",
+                4_920_738_752,
+                "Q4_K_M",
+                "llama",
+                None,
+            ),
+            found(
+                S::HuggingFace,
+                "unsloth/gemma-3-4b-it-GGUF@main:gemma-3-4b-it-Q8_0.gguf",
+                "/Users/reader/.cache/huggingface/hub/models--unsloth--gemma-3-4b-it-GGUF/snapshots/c3d4/gemma-3-4b-it-Q8_0.gguf",
+                "Gemma 3 4B It",
+                4_130_402_048,
+                "Q8_0",
+                "gemma3",
+                None,
+            ),
+            found(
+                S::Folder,
+                "granite-3.3-8b-Q5_K_M.gguf",
+                "/Users/reader/models/granite-3.3-8b-Q5_K_M.gguf",
+                "Granite 3.3 8B Instruct",
+                5_800_000_000,
+                "Q5_K_M",
+                "granite",
+                None,
+            ),
+        ]
     }
 
     /// [`local_models_state`] plus the row a **failed download** leaves: no
@@ -1710,6 +2349,11 @@ mod driver {
                 status: LocalModelStatus::Available,
                 last_error: Some("download failed: connection reset by peer".into()),
                 on_disk: false,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: None,
             },
         );
         state
@@ -2539,6 +3183,47 @@ mod driver {
             s.local_models = Some(local_models_state());
             s.subscription = subscription;
         })
+    }
+
+    /// The account scene's fixture with a second Eidola gateway, `staging`,
+    /// at its own address on this build's trust, with no account of its own.
+    fn gateway_stores(cx: &mut App) -> Stores {
+        let stores = account_stores(cx, Some(subscription(SubscriptionState::Active)));
+        let mut list = backends();
+        list.insert(
+            2,
+            eidola_app_core::BackendInfo {
+                id: "staging".into(),
+                kind: eidola_app_core::BackendKind::Eidola,
+                role: Some(eidola_app_core::EidolaRole::Gateway),
+                display_name: "staging".into(),
+                enabled: true,
+                base_url: Some("https://staging.eidola.example/v1".into()),
+                has_api_key: false,
+                model_overrides: None,
+                transport: eidola_app_core::TransportSetting::Default,
+                resolved_transport: eidola_app_core::BackendTransport::Direct,
+                created_at: 1,
+            },
+        );
+        stores.backends.update(cx, |b, _| {
+            b.set_state_for_test(eidola_gui::loadable::Loadable::loaded(list))
+        });
+        stores.config.update(cx, |c, _| {
+            let mut trust = eidola_trust();
+            trust.base_url = "https://staging.eidola.example/v1".into();
+            trust.base_url_is_override = true;
+            c.set_gateway_trust_for_test("staging", Some(trust));
+            c.set_gateway_account_for_test(
+                "staging",
+                eidola_gui::stores::GatewayAccount {
+                    account_id: None,
+                    account_secret: None,
+                    domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+                },
+            );
+        });
+        stores
     }
 
     fn subscription(state: SubscriptionState) -> SubscriptionInfo {

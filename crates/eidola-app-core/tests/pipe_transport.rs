@@ -94,16 +94,20 @@ fn stack(misbind: Option<Misbinding>, trusted: [u8; 48]) -> Stack {
     });
 
     core.runtime().block_on(async {
-        core.set_base_url(format!("https://127.0.0.1:{}", shim.local_addr.port()))
-            .await
-            .expect("base url");
-        core.set_hardware_root_ca(pem(&shim.ark_der))
+        core.set_base_url(
+            "eidola",
+            format!("https://127.0.0.1:{}", shim.local_addr.port()),
+        )
+        .await
+        .expect("base url");
+        core.set_hardware_root_ca("eidola", pem(&shim.ark_der))
             .await
             .expect("ARK");
-        core.set_hardware_intermediate_ca(pem(&shim.ask_der))
+        core.set_hardware_intermediate_ca("eidola", pem(&shim.ask_der))
             .await
             .expect("ASK");
         core.trust_measurement(
+            "eidola",
             hex::encode(trusted),
             hex::encode([0u8; 32]),
             format!("{:#x}", tinfoil_shim_mock::MOCK_GUEST_POLICY),
@@ -142,7 +146,7 @@ fn a_turn_is_paid_for_and_answered_over_attested_connections() {
         let wallet = stack
             .core
             .runtime()
-            .block_on(stack.core.wallet_credentials())
+            .block_on(stack.core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(!wallet.is_empty(), "a successor credential remains");
     });
@@ -162,7 +166,7 @@ fn refused(misbind: Option<Misbinding>, trusted: [u8; 48]) -> AppError {
         stack
             .core
             .runtime()
-            .block_on(stack.core.wallet_credentials())
+            .block_on(stack.core.wallet_credentials("eidola"))
             .expect("wallet")
             .is_empty(),
         "nothing was issued"

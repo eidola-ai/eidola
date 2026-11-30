@@ -1,15 +1,19 @@
-//! `WalletStore` — the credential lifecycle listing and in-flight recovery.
+//! `WalletStore` — each Eidola gateway's credential lifecycle listing and
+//! in-flight recovery, keyed by backend id.
 //!
-//! Owns two cells:
+//! Owns two cells per gateway:
 //! - `lifecycle` — every credential with its computed state (active /
 //!   spending / spent / expired), the Wallet pane's listing.
 //! - `credentials` — the active (spendable) credentials, which the chat
 //!   onboarding stage consults to decide whether to show the plans page.
 //!
 //! Both are refreshed together (one `wallet_lifecycle` + one
-//! `wallet_credentials` call) on `Change::Wallet` and at startup. Startup
-//! recovery (`recover`) moves here from `lib.rs::run()`.
+//! `wallet_credentials` call, local reads) on `Change::Wallet(backend)`, for
+//! that gateway only, and at startup for the seeded one. A read lands in the cell of
+//! the gateway it was issued for, so a pane that has switched gateways is
+//! never handed the previous one's listing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use eidola_app_core::{AppCore, CredentialInfo, CredentialLifecycleInfo};
@@ -20,6 +24,11 @@ use crate::loadable::Loadable;
 
 pub struct WalletStore {
     app_core: Option<Arc<AppCore>>,
+    wallets: HashMap<String, Cells>,
+}
+
+#[derive(Default)]
+struct Cells {
     lifecycle: Loadable<Vec<CredentialLifecycleInfo>>,
     credentials: Loadable<Vec<CredentialInfo>>,
     /// Supersede slot for the combined refresh.
@@ -29,21 +38,21 @@ pub struct WalletStore {
     recover_task: Option<Task<()>>,
 }
 
+static NOT_LOADED: std::sync::LazyLock<Loadable<Vec<CredentialLifecycleInfo>>> =
+    std::sync::LazyLock::new(|| Loadable::NotLoaded);
+
 impl WalletStore {
     pub fn new(app_core: Option<Arc<AppCore>>) -> Self {
         Self {
             app_core,
-            lifecycle: Loadable::NotLoaded,
-            credentials: Loadable::NotLoaded,
-            task: None,
-            recover_task: None,
+            wallets: HashMap::new(),
         }
     }
 
-    /// A stub store with fixture lifecycle + active-credential lists (tests).
+    /// A stub store with fixture lifecycle + active-credential lists for the
+    /// seeded gateway (tests).
     pub fn stub(lifecycle: Vec<CredentialLifecycleInfo>, credentials: Vec<CredentialInfo>) -> Self {
-        Self {
-            app_core: None,
+        let cells = Cells {
             lifecycle: if lifecycle.is_empty() {
                 Loadable::NotLoaded
             } else {
@@ -54,96 +63,163 @@ impl WalletStore {
             } else {
                 Loadable::loaded(credentials)
             },
-            task: None,
-            recover_task: None,
+            ..Cells::default()
+        };
+        Self {
+            app_core: None,
+            wallets: HashMap::from([(eidola_app_core::EIDOLA_BACKEND_ID.to_string(), cells)]),
         }
+    }
+
+    fn cells(&mut self, backend: &str) -> &mut Cells {
+        self.wallets.entry(backend.to_string()).or_default()
     }
 
     // -- Reads --------------------------------------------------------------
 
-    pub fn lifecycle(&self) -> &Loadable<Vec<CredentialLifecycleInfo>> {
-        &self.lifecycle
+    pub fn lifecycle(&self, backend: &str) -> &Loadable<Vec<CredentialLifecycleInfo>> {
+        self.wallets
+            .get(backend)
+            .map(|c| &c.lifecycle)
+            .unwrap_or(&NOT_LOADED)
     }
 
     /// The lifecycle rows as a slice.
-    pub fn lifecycle_rows(&self) -> &[CredentialLifecycleInfo] {
-        self.lifecycle.value().map(|v| v.as_slice()).unwrap_or(&[])
+    pub fn lifecycle_rows(&self, backend: &str) -> &[CredentialLifecycleInfo] {
+        self.lifecycle(backend)
+            .value()
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     /// The active (spendable) credentials as a slice.
-    pub fn credentials(&self) -> &[CredentialInfo] {
-        self.credentials
-            .value()
+    pub fn credentials(&self, backend: &str) -> &[CredentialInfo] {
+        self.wallets
+            .get(backend)
+            .and_then(|c| c.credentials.value())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
 
     /// True while either listing cell is doing an initial load or is stale —
     /// the wallet pane's "Loading…" hint.
-    pub fn is_loading(&self) -> bool {
-        self.lifecycle.is_loading() || self.lifecycle.is_stale() || self.recover_task.is_some()
+    pub fn is_loading(&self, backend: &str) -> bool {
+        let lifecycle = self.lifecycle(backend);
+        lifecycle.is_loading()
+            || lifecycle.is_stale()
+            || self
+                .wallets
+                .get(backend)
+                .is_some_and(|c| c.recover_task.is_some())
+    }
+
+    /// Test-only: seat `backend`'s listing.
+    #[doc(hidden)]
+    pub fn set_lifecycle_for_test(
+        &mut self,
+        backend: &str,
+        lifecycle: Loadable<Vec<CredentialLifecycleInfo>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cells(backend).lifecycle = lifecycle;
+        cx.notify();
     }
 
     // -- Refresh ------------------------------------------------------------
 
-    /// Refresh both the lifecycle listing and the active-credential list in
+    /// Refresh `backend`'s lifecycle listing and active-credential list in
     /// one task. Fire-and-notify supersede slot.
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh(&mut self, backend: &str, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        self.lifecycle = std::mem::take(&mut self.lifecycle).to_loading();
-        self.credentials = std::mem::take(&mut self.credentials).to_loading();
-        self.task = Some(cx.spawn(async move |this, cx| {
+        let key = backend.to_string();
+        let backend = key.clone();
+        let cells = self.cells(&key);
+        cells.lifecycle = std::mem::take(&mut cells.lifecycle).to_loading();
+        cells.credentials = std::mem::take(&mut cells.credentials).to_loading();
+        cells.task = Some(cx.spawn(async move |this, cx| {
             let result = bridge(core, |c| async move {
-                let lifecycle = c.wallet_lifecycle().await?;
-                let active = c.wallet_credentials().await?;
+                let lifecycle = c.wallet_lifecycle(&backend).await?;
+                let active = c.wallet_credentials(&backend).await?;
                 Ok((lifecycle, active))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
+                let cells = this.cells(&key);
                 match result {
                     Ok((lifecycle, active)) => {
-                        this.lifecycle = Loadable::loaded(lifecycle);
-                        this.credentials = Loadable::loaded(active);
+                        cells.lifecycle = Loadable::loaded(lifecycle);
+                        cells.credentials = Loadable::loaded(active);
                     }
                     Err(e) => {
-                        this.lifecycle =
-                            std::mem::take(&mut this.lifecycle).resolve(Err(e.clone()));
-                        this.credentials = std::mem::take(&mut this.credentials).resolve(Err(e));
+                        cells.lifecycle =
+                            std::mem::take(&mut cells.lifecycle).resolve(Err(e.clone()));
+                        cells.credentials = std::mem::take(&mut cells.credentials).resolve(Err(e));
                     }
                 }
-                this.task = None;
+                cells.task = None;
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    /// Attempt recovery of any in-flight credentials, then refresh the
-    /// listings. `on_done` receives the recovered nonces so the caller can
-    /// surface a result message. The whole flow is owned by `recover_task`.
+    /// Answer `Change::Wallet(backend)`: re-read that gateway's listing, if a
+    /// surface has read it. (A listing is a local read; it is scoped all the
+    /// same, so the store's answer to an event is about that event's gateway.)
+    /// Whether a surface has read `backend`'s listing (test seam).
+    #[doc(hidden)]
+    pub fn has_read_for_test(&self, backend: &str) -> bool {
+        self.wallets.contains_key(backend)
+    }
+
+    pub fn on_wallet_changed(&mut self, backend: &str, cx: &mut Context<Self>) {
+        if self.wallets.contains_key(backend) {
+            self.refresh(backend, cx);
+        }
+    }
+
+    /// Re-read every gateway's listing this store holds — local reads only,
+    /// the answer to a lagged bus, which may have dropped any of their
+    /// changes.
+    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self.wallets.keys().cloned().collect();
+        for key in keys {
+            self.refresh(&key, cx);
+        }
+    }
+
+    /// Attempt recovery of `backend`'s in-flight credentials, then refresh
+    /// its listings. `on_done` receives the recovered nonces so the caller can
+    /// surface a result message. The whole flow is owned by the gateway's
+    /// `recover_task`.
     pub fn recover(
         &mut self,
+        backend: &str,
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut WalletStore, Vec<String>, &mut Context<WalletStore>) + 'static,
     ) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        self.recover_task = Some(cx.spawn(async move |this, cx| {
+        let key = backend.to_string();
+        let backend = key.clone();
+        let slot = key.clone();
+        self.cells(&slot).recover_task = Some(cx.spawn(async move |this, cx| {
             let result = bridge(core, |c| async move {
-                let recovered = c.recover_spending_credentials().await?;
-                let lifecycle = c.wallet_lifecycle().await?;
-                let active = c.wallet_credentials().await?;
+                let recovered = c.recover_spending_credentials(&backend).await?;
+                let lifecycle = c.wallet_lifecycle(&backend).await?;
+                let active = c.wallet_credentials(&backend).await?;
                 Ok((recovered, lifecycle, active))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.recover_task = None;
+                let cells = this.cells(&key);
+                cells.recover_task = None;
                 if let Ok((recovered, lifecycle, active)) = result {
-                    this.lifecycle = Loadable::loaded(lifecycle);
-                    this.credentials = Loadable::loaded(active);
+                    cells.lifecycle = Loadable::loaded(lifecycle);
+                    cells.credentials = Loadable::loaded(active);
                     cx.notify();
                     on_done(this, recovered, cx);
                 } else {

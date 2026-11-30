@@ -707,6 +707,7 @@ async fn answer(
     fn failed(e: AppError) -> WireError {
         WireError::from_app_error(&e)
     }
+    use crate::accounts::backend_or_default;
 
     match call {
         Call::Hello => ok(HelloResult {
@@ -722,12 +723,18 @@ async fn answer(
             let spaces = core.list_spaces(include_archived).await.map_err(failed)?;
             ok(SpacesListResult { spaces })
         }
-        Call::AccountShow => {
-            let account = core.account_show().await.map_err(failed)?;
+        Call::AccountShow { backend } => {
+            let account = core
+                .account_show(backend_or_default(backend.as_deref()))
+                .await
+                .map_err(failed)?;
             ok(account)
         }
-        Call::WalletCredentials => {
-            let credentials = core.wallet_credentials().await.map_err(failed)?;
+        Call::WalletCredentials { backend } => {
+            let credentials = core
+                .wallet_credentials(backend_or_default(backend.as_deref()))
+                .await
+                .map_err(failed)?;
             ok(WalletCredentialsResult { credentials })
         }
         Call::SpacesArchive { space_id } => {
@@ -738,31 +745,52 @@ async fn answer(
             core.rename_space(space_id, title).await.map_err(failed)?;
             ok(super::Done {})
         }
-        Call::AccountPrices => {
-            let prices = core.account_prices().await.map_err(failed)?;
+        Call::AccountPrices { backend } => {
+            let prices = core
+                .account_prices(backend_or_default(backend.as_deref()))
+                .await
+                .map_err(failed)?;
             ok(super::AccountPricesResult { prices })
         }
-        Call::AccountBalances => {
-            let balances = core.account_balances().await.map_err(failed)?;
+        Call::AccountBalances { backend } => {
+            let balances = core
+                .account_balances(backend_or_default(backend.as_deref()))
+                .await
+                .map_err(failed)?;
             ok(balances)
         }
-        Call::AccountCheckout { price_id } => {
-            let mint = core.account_checkout(price_id).await.map_err(failed)?;
+        Call::AccountCheckout { price_id, backend } => {
+            let mint = core
+                .account_checkout(backend_or_default(backend.as_deref()), price_id)
+                .await
+                .map_err(failed)?;
             ok(super::AccountCheckoutResult {
                 url: mint.url,
                 minted_for: Some(mint.minted_for),
             })
         }
-        Call::WalletSpending => {
-            let credentials = core.wallet_spending_credentials().await.map_err(failed)?;
+        Call::AccountFingerprint { backend } => ok(super::AccountFingerprintResult {
+            fingerprint: core.account_fingerprint(backend_or_default(backend.as_deref())),
+        }),
+        Call::WalletSpending { backend } => {
+            let credentials = core
+                .wallet_spending_credentials(backend_or_default(backend.as_deref()))
+                .await
+                .map_err(failed)?;
             ok(super::WalletSpendingResult { credentials })
         }
-        Call::WalletLifecycle => {
-            let credentials = core.wallet_lifecycle().await.map_err(failed)?;
+        Call::WalletLifecycle { backend } => {
+            let credentials = core
+                .wallet_lifecycle(backend_or_default(backend.as_deref()))
+                .await
+                .map_err(failed)?;
             ok(super::WalletLifecycleResult { credentials })
         }
-        Call::WalletRecover => {
-            let recovered = core.recover_spending_credentials().await.map_err(failed)?;
+        Call::WalletRecover { backend } => {
+            let recovered = core
+                .recover_spending_credentials(backend_or_default(backend.as_deref()))
+                .await
+                .map_err(failed)?;
             ok(super::WalletRecoverResult { recovered })
         }
         Call::BackendList => {
@@ -823,9 +851,9 @@ async fn answer(
         }
         Call::ModelList => {
             let state = core.local_models_state().await.map_err(failed)?;
-            // Read after the scan, deliberately: the caller reconciles the two,
-            // and an engine that started during the scan is better reported as
-            // running-but-unlisted than as listed-but-not-running.
+            // Read after the snapshot, deliberately: the caller reconciles the
+            // two, and an engine that started during the snapshot is better
+            // reported as running-but-unlisted than as listed-but-not-running.
             let running = core.running_engines();
             ok(super::ModelListResult { state, running })
         }
@@ -849,6 +877,34 @@ async fn answer(
             core.set_local_model_pinned(id, pinned)
                 .await
                 .map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::ModelScan => {
+            let models = core.detect_local_models().await.map_err(failed)?;
+            ok(super::ModelScanResult { models })
+        }
+        Call::ModelAdd { spec } => {
+            let id = core.add_local_model(spec).await.map_err(failed)?;
+            ok(super::ModelAddResult { id })
+        }
+        Call::ModelForget { id } => {
+            core.forget_local_model(id).await.map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::ModelAccept { id } => {
+            core.accept_local_model_change(id).await.map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::ModelVerify { id } => {
+            core.verify_local_model(id).await.map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::ModelAddFolder { path } => {
+            core.add_local_model_folder(path).await.map_err(failed)?;
+            ok(super::Done {})
+        }
+        Call::ModelRemoveFolder { path } => {
+            core.remove_local_model_folder(path).await.map_err(failed)?;
             ok(super::Done {})
         }
         Call::UpdateCheck => ok(core.update_check().await),

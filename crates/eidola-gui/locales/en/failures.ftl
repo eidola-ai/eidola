@@ -1,5 +1,5 @@
 # The failure surfaces: Settings ▸ Backends ▸ Local's failed-download row
-# (src/backends_settings.rs), the space window's transcript-failure surfaces
+# (src/backends_settings/local.rs), the space window's transcript-failure surfaces
 # (src/space_view/mod.rs), and the startup-failure alert (src/startup.rs).
 #
 # English is the source locale: every message must exist here. A message missing
@@ -9,7 +9,7 @@
 # status is the same `Available` a real file carries, so the line has to say
 # what the row actually is — "downloaded" would be the plainest lie the pane
 # could tell. The reason is the error line beside it, not this.
-local-model-not-downloaded = not downloaded
+local-model-not-downloaded = Not downloaded
 
 # Re-runs the download the row remembers.
 local-model-retry = Retry
@@ -17,7 +17,7 @@ local-model-retry = Retry
 local-model-retry-label = Retry the download of { $model }
 # The transfer is being started. Not a verb — the slot says what is happening
 # while its own control is gone, so a second press cannot race the first.
-local-model-retry-starting = starting…
+local-model-retry-starting = Starting…
 
 # Forgets the standing failure, which is the whole of what such a row is.
 local-model-dismiss = Dismiss

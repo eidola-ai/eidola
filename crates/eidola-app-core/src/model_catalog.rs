@@ -14,7 +14,9 @@
 //! - what a reference resolves to here ([`resolve`]);
 //! - the **notices** a choice deserves ([`notices`]): a followed tag that now
 //!   names other weights than the last answer came from, a pin whose tag has
-//!   moved on to newer weights, weights that are deprecated or retired;
+//!   moved on to newer weights, weights that are deprecated or retired — and
+//!   for a local model, its accepted file having moved on from what its last
+//!   answer came from ([`local_notices`]);
 //! - each model's identity ([`identity`]): its hash, source and per-file
 //!   manifest, which a user can check independently
 //!   ([`MODEL_IDENTITY_DOC`]).
@@ -166,6 +168,34 @@ pub fn notices(
         Lifecycle::Retired { .. } => out.push(ModelNotice::Retired),
     }
     out
+}
+
+/// The notices a local model deserves, which is one at most: `Updated`,
+/// when the file its row accepts now is other bytes than the participant's
+/// last answer came from (a file the reader accepted a change of, an Ollama
+/// tag or a Hugging Face ref that moved). `slug` names it as `tag` does an
+/// Eidola tag; `last_sha256`, `accepted_sha256` and `acknowledged_sha256` are
+/// the last answer's hash, the row's accepted one (`None` once forgotten)
+/// and the weights a dismissal recorded. Dismissed through the same
+/// `model_update_ack` an Eidola notice is.
+pub fn local_notices(
+    slug: &str,
+    last_sha256: Option<&str>,
+    accepted_sha256: Option<&str>,
+    acknowledged_sha256: Option<&str>,
+) -> Vec<ModelNotice> {
+    match (last_sha256, accepted_sha256) {
+        (Some(previous), Some(current))
+            if previous != current && acknowledged_sha256 != Some(current) =>
+        {
+            vec![ModelNotice::Updated {
+                tag: slug.to_string(),
+                previous_sha256: previous.to_string(),
+                current_sha256: current.to_string(),
+            }]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The pin a `NewerAvailable` notice among `notices` offers to switch to:
@@ -341,6 +371,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// A local model's file moved on from what its last answer came from:
+    /// one `Updated` notice, until it is dismissed for those bytes or the
+    /// answers catch up.
+    #[test]
+    fn a_local_models_file_that_moved_on_says_the_model_was_updated() {
+        let updated = vec![ModelNotice::Updated {
+            tag: "llama3:latest".into(),
+            previous_sha256: FLASH_1.into(),
+            current_sha256: FLASH_2.into(),
+        }];
+        assert_eq!(
+            local_notices("llama3:latest", Some(FLASH_1), Some(FLASH_2), None),
+            updated
+        );
+        assert_eq!(updated_to(&updated), Some(FLASH_2));
+        assert_eq!(
+            local_notices("llama3:latest", Some(FLASH_1), Some(FLASH_2), Some(FLASH_2)),
+            vec![]
+        );
+        assert_eq!(
+            local_notices("llama3:latest", Some(FLASH_1), Some(FLASH_2), Some(OLD)).len(),
+            1
+        );
+        assert_eq!(
+            local_notices("m", Some(FLASH_2), Some(FLASH_2), None),
+            vec![]
+        );
+        assert_eq!(local_notices("m", None, Some(FLASH_2), None), vec![]);
+        assert_eq!(local_notices("m", Some(FLASH_1), None, None), vec![]);
+    }
+
     /// The pinned spelling of the newer weights a `NewerAvailable` notice
     /// offers, which the one-click switch writes.
     #[test]
@@ -424,10 +485,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The default of a build without local models is a bare tag of a
+    /// The hosted default — every build's default — is a bare tag of a
     /// current row: it routes to the Eidola backend and follows the tag. A
     /// catalog change that moves the tag off every current row, or retires
-    /// it, fails here rather than on a phone's first turn.
+    /// it, fails here rather than on a fresh profile's first turn.
     #[test]
     fn the_hosted_default_is_a_current_catalog_tag() {
         let model = crate::config::HOSTED_DEFAULT_MODEL;

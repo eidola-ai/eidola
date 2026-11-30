@@ -72,7 +72,7 @@ eidola chat -m qwen3.8-27b "Draft three bullet points for our release notes" > n
 To target a specific backend (for instance, a local model or an external server), append `@<backend>`:
 
 ```sh
-eidola chat -m gemma-4-e4b@local "Explain this regex in plain English"
+eidola chat -m llama3:latest@local "Explain this regex in plain English"
 ```
 
 If an answer stops at its length limit, `eidola` prints a warning with the exact command to continue it seamlessly:
@@ -87,9 +87,12 @@ eidola chat --continue <post-id>
 # Inspect a hosted model's exact weights hash and upstream files
 eidola model show qwen3.8-27b
 
-# List, download, or manage local models
+# Find, add, download, or manage local models
+eidola model scan                  # GGUF models already on this computer
+eidola model add <name-or-path>    # add one; records its SHA-256
 eidola model list
-eidola model download <model-or-url>
+eidola model download <url>
+eidola model accept <model>        # use a changed file's new bytes
 eidola model load <model>
 eidola model unload <model>
 ```

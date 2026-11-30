@@ -35,6 +35,10 @@ participants-router-off = Off
 # A followed tag now names newer weights than this participant's last answer
 # came from.
 participants-model-updated = Model updated: { $tag } now names newer weights.
+# The same notice for a model on this computer: the file it answers from is not
+# the one its last answer came from (a new file was accepted, or an Ollama tag
+# or Hugging Face ref moved and was accepted). $tag is the model's name there.
+participants-model-updated-local = Model updated: { $tag } is a different file from the one this agent last answered with.
 # A participant pinned to specific weights whose tag has moved on.
 participants-model-newer = Newer weights are available as { $tag }. This agent stays on the ones it is pinned to.
 # The weights are deprecated and will stop being served after the date.

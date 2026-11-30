@@ -5,6 +5,8 @@ mod session;
 use std::io::{IsTerminal, Write};
 
 use clap::{Parser, Subcommand};
+use eidola_app_core::EIDOLA_BACKEND_ID;
+use eidola_app_core::accounts::backend_or_default;
 use eidola_app_core::error::AppError;
 use eidola_app_core::ipc::ProtocolError;
 use eidola_app_core::{ChatStreamEvent, TermsAcceptance, TermsDocument, config};
@@ -135,6 +137,11 @@ enum SocksCommand {
 enum Command {
     /// Set the server base URL
     Configure {
+        /// The Eidola backend whose trust bundle and domain separator are set
+        /// (the default one, `eidola`, when not named). `--transport` is the
+        /// profile's, whichever backend is named.
+        #[arg(long)]
+        backend: Option<String>,
         #[arg(long)]
         base_url: Option<String>,
         /// Path to PEM-encoded SEV-SNP ARK (Root CA) certificate
@@ -148,6 +155,12 @@ enum Command {
         /// digest, the config hash it is launched with, the guest policy)
         #[arg(long)]
         trust_measurement: Option<String>,
+        /// Trust a whole pin, for a direct engine: a JSON
+        /// `AllowedMeasurement` (an SEV-SNP or TDX launch identity, its
+        /// machine policy, the GPUs it attests), or `@<path>` of a file
+        /// holding one. It replaces the compiled engine pins
+        #[arg(long)]
+        trust_pin: Option<String>,
         /// Remove a trusted server launch identity: `<measurement>:<host_data>`
         #[arg(long)]
         untrust_measurement: Option<String>,
@@ -174,14 +187,29 @@ enum Command {
         /// last two with no fallback
         #[arg(long, value_enum)]
         transport: Option<TransportArg>,
+        /// The domain separator the backend's issuer keys are checked under,
+        /// in place of the built-in one
+        #[arg(long)]
+        domain_separator: Option<String>,
+        /// Remove the domain-separator override (revert to the built-in one)
+        #[arg(long, conflicts_with = "domain_separator")]
+        clear_domain_separator: bool,
     },
     /// Manage account
     Account {
+        /// The Eidola backend whose account this is (the default one,
+        /// `eidola`, when not named)
+        #[arg(long, global = true)]
+        backend: Option<String>,
         #[command(subcommand)]
         command: Option<AccountCommand>,
     },
     /// Manage local wallet
     Wallet {
+        /// The Eidola backend whose credentials these are (the default one,
+        /// `eidola`, when not named)
+        #[arg(long, global = true)]
+        backend: Option<String>,
         #[command(subcommand)]
         command: WalletCommand,
     },
@@ -212,7 +240,8 @@ enum Command {
         #[command(subcommand)]
         command: SpacesCommand,
     },
-    /// Manage local inference models (llama.cpp)
+    /// Manage local models: the ones you added, the GGUF files on this
+    /// machine you can add, and their llama.cpp engines
     Model {
         #[command(subcommand)]
         command: ModelCommand,
@@ -312,8 +341,21 @@ enum AccountCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Remove stored account credentials
+    /// Remove stored account credentials (keep the secret first:
+    /// `eidola account export`)
     Reset,
+    /// Keep a copy of the account's id and secret: written to an owner-only
+    /// recovery file (beside the config unless `--file` names one), or with
+    /// `--stdout` printed. Needs the profile in this process: the secret
+    /// never crosses the control socket
+    Export {
+        /// Where to write the recovery file (must not exist)
+        #[arg(long, conflicts_with = "stdout")]
+        file: Option<String>,
+        /// Print the id and secret instead of writing a file
+        #[arg(long)]
+        stdout: bool,
+    },
     /// Set existing account credentials
     Configure {
         #[arg(long)]
@@ -359,39 +401,77 @@ enum CredentialsCommand {
 
 #[derive(Subcommand)]
 enum ModelCommand {
-    /// List local models (downloaded / loading / loaded) and the curated
-    /// Gemma 4 catalog
+    /// List the added local models: each one's state (available / loading /
+    /// loaded), whether its file is still the one accepted, and the folders
+    /// `scan` looks in
     List,
-    /// Download a model: a catalog id (see `model list`) or a `.gguf` URL
-    /// (direct or a Hugging Face file page). Waits with a progress line.
-    Download {
-        /// Catalog id (e.g. `gemma-4-e2b`) or URL
-        source: String,
+    /// Find GGUF models on this machine — in Ollama, LM Studio, the Hugging
+    /// Face cache, llama.cpp's cache, Eidola's models directory and your
+    /// folders — and say which are added
+    Scan,
+    /// Add a model so it can be chosen: a name `scan` prints (an Ollama
+    /// `name:tag`, a Hugging Face `<repo>@<ref>:<file>`, a path within its
+    /// folder) or a path to a `.gguf` file. Reads every byte to record its
+    /// SHA-256, which every answer from it records.
+    Add {
+        /// What `scan` names it, or a file's path
+        model: String,
     },
-    /// Delete a downloaded model
+    /// Forget an added model; its file stays where it is
+    Forget {
+        /// Model id (`<slug>@local`) or bare slug
+        id: String,
+    },
+    /// Accept a changed model's new file: its new SHA-256 becomes the one
+    /// answers record, and the model can be chosen again
+    Accept {
+        /// Model id (`<slug>@local`) or bare slug
+        id: String,
+    },
+    /// Rehash an added model's file whatever its size and modification time
+    /// say — the check for a rewrite that keeps both
+    Verify {
+        /// Model id (`<slug>@local`) or bare slug
+        id: String,
+    },
+    /// Manage the folders `scan` looks in beside the well-known places
+    Folder {
+        #[command(subcommand)]
+        command: ModelFolderCommand,
+    },
+    /// Download a model from a `.gguf` URL (direct, or a Hugging Face file
+    /// page) into Eidola's models directory; the finished download is added.
+    /// Waits with a progress line.
+    Download {
+        /// The model's URL
+        url: String,
+    },
+    /// Delete a model Eidola keeps (a download, or a file in its models
+    /// directory): the file and the model. Another tool's file is forgotten
+    /// instead.
     Delete {
         /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Load a model: start its llama-server engine and wait until ready
     Load {
-        /// Model id (`<slug>@<backend>`) or bare slug (the local store)
+        /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Unload a model, terminating its engine
     Unload {
-        /// Model id (`<slug>@<backend>`) or bare slug (the local store)
+        /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Pin a loaded model: protect it from automatic (LRU) unloading when
     /// another model needs the memory
     Pin {
-        /// Model id (`<slug>@<backend>`) or bare slug (the local store)
+        /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Unpin a loaded model
     Unpin {
-        /// Model id (`<slug>@<backend>`) or bare slug (the local store)
+        /// Model id (`<slug>@local`) or bare slug
         id: String,
     },
     /// Show an Eidola model's identity: the weights hash it resolves to,
@@ -403,6 +483,20 @@ enum ModelCommand {
         /// `tag`, `tag@sha256:<hex>` or `sha256:<hex>` (with or without
         /// `@eidola`)
         reference: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelFolderCommand {
+    /// Look for models in a folder too
+    Add {
+        /// The folder's path
+        path: String,
+    },
+    /// Stop looking in a folder (models added from it stay added)
+    Remove {
+        /// The folder's path, as `model list` prints it
+        path: String,
     },
 }
 
@@ -425,11 +519,34 @@ enum BackendCommand {
         /// Backend id
         id: String,
     },
-    /// Remove an external backend (its forensic trail is preserved;
-    /// re-adding the same id revives it)
+    /// Remove a backend you added (its forensic trail is preserved;
+    /// re-adding the same id revives it). An Eidola gateway holding an
+    /// account or credentials is refused unless `--keep-account` says you
+    /// know: both are then kept in this profile, out of reach, until
+    /// `eidola backend restore` brings the gateway back
     Remove {
         /// Backend id
         id: String,
+        /// Remove it although it holds an account or credentials, keeping
+        /// both for `eidola backend restore` (save the account's secret
+        /// first with `eidola account export --backend <id>`)
+        #[arg(long)]
+        keep_account: bool,
+    },
+    /// Bring a removed backend back as it was: its configuration, and with
+    /// it the account and credentials it held
+    Restore {
+        /// Backend id
+        id: String,
+    },
+    /// Set a direct engine's token, read from standard input (never from the
+    /// command line, never echoed), or clear it with `--clear`
+    Token {
+        /// Backend id of a direct engine
+        id: String,
+        /// Clear the token instead of setting one
+        #[arg(long)]
+        clear: bool,
     },
     /// List the models a backend offers (`model list` covers `local`)
     Models {
@@ -451,6 +568,38 @@ enum BackendCommand {
 
 #[derive(Subcommand)]
 enum BackendAddCommand {
+    /// Another Eidola gateway: on this build's trust-root pins and
+    /// certificates, each overridable with `eidola configure --backend <id>`,
+    /// reached over the default transport, with an account and wallet of its
+    /// own (`eidola account --backend <id>`, `eidola wallet --backend <id>`)
+    Eidola {
+        /// Backend id (lowercase letters, digits, hyphens) — models are then
+        /// addressed as `<model>@<id>`, pins as `<tag>@sha256:<hex>@<id>`
+        id: String,
+        /// Base URL, in place of the built-in pin's
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Display name (defaults to the id)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// An Eidola inference node of your own, reached directly: its bearer
+    /// token authenticates (`eidola backend token <id>`), nothing is billed,
+    /// its enclave is verified on every connection against this build's
+    /// engine pins (or pins of your own: `eidola configure --backend <id>
+    /// --trust-pin <json>`), and the one model it serves must be weights this
+    /// build's catalog serves
+    EidolaEngine {
+        /// Backend id (lowercase letters, digits, hyphens) — its model is
+        /// then addressed as `<tag>@<id>`
+        id: String,
+        /// The node's base URL (its attestation shim's, https)
+        #[arg(long)]
+        base_url: String,
+        /// Display name (defaults to the id)
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Any OpenAI-compatible HTTP server (self-hosted vLLM/Ollama/llama.cpp,
     /// or a conventional provider you choose to trust)
     Openai {
@@ -470,26 +619,6 @@ enum BackendAddCommand {
         /// GET /v1/models — not every "OpenAI-compatible" server offers it
         #[arg(long, value_delimiter = ',')]
         models: Option<Vec<String>>,
-    },
-    /// A llama.cpp install whose models you manage yourself: Eidola scans
-    /// the directory and starts/stops llama-server engines on demand
-    Llamacpp {
-        /// Backend id (lowercase letters, digits, hyphens)
-        id: String,
-        /// Directory of .gguf files (never written to by Eidola)
-        #[arg(long)]
-        models_dir: String,
-        /// Explicit llama-server binary path (default: discover on $PATH and
-        /// the usual install prefixes)
-        #[arg(long)]
-        engine_path: Option<String>,
-        /// Require models to be pre-loaded (`eidola model load …`) instead of
-        /// auto-starting an engine on the first request
-        #[arg(long)]
-        no_auto_start: bool,
-        /// Display name (defaults to the id)
-        #[arg(long)]
-        name: Option<String>,
     },
 }
 
@@ -553,6 +682,149 @@ fn read_ca_pem(path: Option<&str>, field_name: &str) -> Result<Option<String>, A
     }
     config::validate_cert_pem(&pem, field_name)?;
     Ok(Some(pem))
+}
+
+/// One secret line from standard input, its line ending taken off. Refused
+/// while standard input is a terminal, which would echo what is typed: the
+/// secret comes from a pipe or a file (`eidola backend token <id> < file`).
+fn read_secret_line(what: &str) -> Result<String, AppError> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(AppError::Config {
+            message: format!(
+                "the {what} is read from standard input, which here is a terminal that would \
+                 echo it: pipe it in, or redirect a file (`< token-file`)"
+            ),
+        });
+    }
+    let mut line = String::new();
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| AppError::Config {
+            message: format!("failed to read the {what}: {e}"),
+        })?;
+    let line = line.trim_end_matches(['\r', '\n']).to_string();
+    if line.is_empty() {
+        return Err(AppError::Config {
+            message: format!("no {what} on standard input"),
+        });
+    }
+    Ok(line)
+}
+
+/// What the status output says of a direct engine: a `backend <id>:`
+/// heading, then its URL, whether its token is set (never the token), and the
+/// pins its handshakes are verified against.
+fn engine_status_lines(
+    backend: &eidola_app_core::BackendInfo,
+    trust: &eidola_app_core::EngineTrust,
+) -> Vec<String> {
+    let set = |b: bool| if b { "<set>" } else { "<not set>" };
+    let mut out = vec![
+        format!(
+            "backend {} (direct engine):{}",
+            backend.id,
+            if backend.enabled { "" } else { " (disabled)" }
+        ),
+        format!("  base_url: {}", trust.base_url),
+        format!("  token: {}", set(trust.has_token)),
+        format!(
+            "  trusted_pins:{}",
+            if trust.pins_are_override {
+                " (override)"
+            } else {
+                " (this build's engine pins)"
+            }
+        ),
+    ];
+    for pin in &trust.trusted_pins {
+        let m = &pin.measurement;
+        let platform = match m.platform {
+            eidola_app_core::MeasurementPlatform::SevSnp => "sev_snp",
+            eidola_app_core::MeasurementPlatform::Tdx => "tdx",
+        };
+        out.push(format!("    - {platform}.measurement = {}", m.measurement));
+        out.push(format!("      {platform}.config_sha256 = {}", m.host_data));
+        if let Some(gpus) = pin.expected_gpus {
+            out.push(format!("      expected_gpus = {gpus}"));
+        }
+        if let Some(weights) = &pin.weights_sha256 {
+            out.push(format!("      weights = sha256:{weights}"));
+        }
+    }
+    out.push(format!(
+        "  hardware_root_ca: {}",
+        set(trust.has_hardware_root_ca)
+    ));
+    out.push(format!(
+        "  hardware_intermediate_ca: {}",
+        set(trust.has_hardware_intermediate_ca)
+    ));
+    out
+}
+
+/// What the status output says of an Eidola gateway beside the default one:
+/// a `backend <id>:` heading, then its trust bundle and whether an account is
+/// linked, indented, under the keys the default one's lines use.
+fn gateway_status_lines(
+    backend: &eidola_app_core::BackendInfo,
+    trust: &eidola_app_core::EidolaTrust,
+    account: &eidola_app_core::AccountState,
+) -> Vec<String> {
+    let set = |b: bool| if b { "<set>" } else { "<not set>" };
+    let mut out = vec![
+        format!(
+            "backend {}:{}",
+            backend.id,
+            if backend.enabled { "" } else { " (disabled)" }
+        ),
+        format!(
+            "  base_url: {}{}",
+            trust.base_url,
+            if trust.base_url_is_override {
+                format!(" (override; pin is {})", trust.base_url_pin)
+            } else {
+                " (built-in pin)".to_string()
+            }
+        ),
+        format!("  account_id: {}", set(account.account_id.is_some())),
+        format!(
+            "  account_secret: {}",
+            set(account.account_secret.is_some())
+        ),
+        format!(
+            "  trusted_measurements:{}",
+            if trust.trusted_measurements_are_override {
+                " (override)"
+            } else {
+                " (built-in pin)"
+            }
+        ),
+    ];
+    for m in &trust.trusted_measurements {
+        match m.platform {
+            eidola_app_core::MeasurementPlatform::SevSnp => {
+                out.push(format!("    - sev_snp.measurement = {}", m.measurement));
+                out.push(format!("      sev_snp.host_data = {}", m.host_data));
+                out.push(format!("      sev_snp.guest_policy = {}", m.guest_policy));
+            }
+            eidola_app_core::MeasurementPlatform::Tdx => {
+                out.push(format!("    - tdx.mrtd = {}", m.measurement));
+                out.push(format!("      tdx.config_sha256 = {}", m.host_data));
+            }
+        }
+    }
+    out.push(format!(
+        "  hardware_root_ca: {}",
+        set(trust.has_hardware_root_ca)
+    ));
+    out.push(format!(
+        "  hardware_intermediate_ca: {}",
+        set(trust.has_hardware_intermediate_ca)
+    ));
+    out
 }
 
 /// Print a failure plus, for the ones a user can act on, a hint.
@@ -764,26 +1036,44 @@ fn app_hint(e: &AppError) {
                  command) and run this again"
             );
         }
-        AppError::LocalModelNotDownloaded { model } => {
-            eprintln!("{}", not_downloaded_hint(model));
+        AppError::LocalModelNotDownloaded { .. } => {
+            eprintln!("{}", not_downloaded_hint());
+        }
+        AppError::BackendHeld { backend, .. } => {
+            eprintln!(
+                "hint: keep the account's secret with `eidola account export --backend \
+                 {backend}`, then `eidola backend remove {backend} --keep-account` removes it \
+                 and keeps the account and credentials for `eidola backend restore {backend}`"
+            );
+        }
+        AppError::BackendRestorable { backend, .. } => {
+            eprintln!(
+                "hint: `eidola backend restore {backend}` brings it back as it was, account and \
+                 credentials included; or add this one under another id"
+            );
+        }
+        AppError::LocalModelChanged { model, .. } => {
+            eprintln!(
+                "hint: if you meant to change it, `eidola model accept {model}` uses the new \
+                 file; otherwise put the old one back"
+            );
+        }
+        AppError::LocalModelMissing { model, .. } => {
+            eprintln!(
+                "hint: put the file back, or `eidola model forget {model}` if it is gone for \
+                 good"
+            );
         }
         _ => {}
     }
 }
 
-/// How to get an on-device model a turn named but this machine lacks: the
-/// download command for a curated one, else where to find the command.
-fn not_downloaded_hint(model: &str) -> String {
-    match eidola_app_core::catalog_entry_for_model_ref(model) {
-        Some(entry) => format!(
-            "hint: run `eidola model download {}` ({}), or pick another model with `--model`",
-            entry.id,
-            fmt_size(entry.size_bytes)
-        ),
-        None => "hint: download it with `eidola model download <url>`, or pick another \
-                 model with `--model`"
-            .to_string(),
-    }
+/// How to get an on-device model a turn named but this profile has not
+/// added.
+fn not_downloaded_hint() -> String {
+    "hint: add one `eidola model scan` finds with `eidola model add <name>`, download one \
+     with `eidola model download <url>`, or pick another model with `--model`"
+        .to_string()
 }
 
 fn main() {
@@ -888,8 +1178,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             // half of `configure`.
             let core = session.local("reading the trust bundle")?;
             let state = core.config_state();
+            let account = core.account_state(EIDOLA_BACKEND_ID).await?;
             let default_model = core.default_model().await?;
-            let trust = core.eidola_trust().await?;
+            let trust = core.eidola_trust(EIDOLA_BACKEND_ID).await?;
             println!("config path: {:?}", config::default_config_path());
             println!(
                 "base_url: {}{}",
@@ -904,7 +1195,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             println!("default_model: {default_model}");
             println!(
                 "account_id: {}",
-                if state.has_account {
+                if account.account_id.is_some() {
                     "<set>"
                 } else {
                     "<not set>"
@@ -912,7 +1203,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             );
             println!(
                 "account_secret: {}",
-                if state.has_account_secret {
+                if account.account_secret.is_some() {
                     "<set>"
                 } else {
                     "<not set>"
@@ -955,29 +1246,58 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     "<not set>"
                 }
             );
+            // Every other Eidola gateway after the default one's lines, which
+            // stay exactly as they were for whatever reads them.
+            for backend in core.list_backends().await? {
+                if backend.kind != eidola_app_core::BackendKind::Eidola
+                    || backend.id == EIDOLA_BACKEND_ID
+                {
+                    continue;
+                }
+                if backend.role == Some(eidola_app_core::EidolaRole::Engine) {
+                    let trust = core.engine_trust(&backend.id).await?;
+                    for line in engine_status_lines(&backend, &trust) {
+                        println!("{line}");
+                    }
+                    continue;
+                }
+                let trust = core.eidola_trust(&backend.id).await?;
+                let account = core.account_state(&backend.id).await?;
+                for line in gateway_status_lines(&backend, &trust, &account) {
+                    println!("{line}");
+                }
+            }
             Ok(())
         }
         Some(Command::Configure {
+            backend,
             base_url,
             hardware_root_ca,
             hardware_intermediate_ca,
             trust_measurement,
+            trust_pin,
             untrust_measurement,
             clear_trusted_measurements,
             clear_base_url,
             clear_hardware_root_ca,
             clear_hardware_intermediate_ca,
             transport,
+            domain_separator,
+            clear_domain_separator,
         }) => {
+            let backend = backend_or_default(backend.as_deref());
             let touches_trust = base_url.is_some()
                 || hardware_root_ca.is_some()
                 || hardware_intermediate_ca.is_some()
                 || trust_measurement.is_some()
+                || trust_pin.is_some()
                 || untrust_measurement.is_some()
                 || clear_trusted_measurements
                 || clear_base_url
                 || clear_hardware_root_ca
-                || clear_hardware_intermediate_ca;
+                || clear_hardware_intermediate_ca
+                || domain_separator.is_some()
+                || clear_domain_separator;
             if !touches_trust && transport.is_none() {
                 return Err(AppError::Config {
                     message: "specify at least one option (see --help)".into(),
@@ -992,16 +1312,20 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 let core = session.local("`eidola configure` (the trust bundle)")?;
                 configure_trust(
                     core,
+                    backend,
                     ConfigureTrust {
                         base_url,
                         hardware_root_ca,
                         hardware_intermediate_ca,
                         trust_measurement,
+                        trust_pin,
                         untrust_measurement,
                         clear_trusted_measurements,
                         clear_base_url,
                         clear_hardware_root_ca,
                         clear_hardware_intermediate_ca,
+                        domain_separator,
+                        clear_domain_separator,
                     },
                 )
                 .await?;
@@ -1018,244 +1342,255 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             }
             Ok(())
         }
-        Some(Command::Account { command }) => match command {
-            None => {
-                let info = session.account_show().await?;
-                println!("id: {}", info.id);
-                if let Some(customer_id) = &info.stripe_customer_id {
-                    println!("stripe_customer_id: {customer_id}");
-                }
-                println!("created_at: {}", info.created_at);
-                Ok(())
-            }
-            Some(AccountCommand::Create { accept_terms }) => {
-                let core = session.local("`eidola account create`")?;
-                // Consent is captured here, not in app-core: creating an
-                // account records acceptance of the terms/privacy versions,
-                // so the documents must be surfaced first. This exact
-                // snapshot is then what `account_create` submits.
-                let docs = core.current_terms().await?;
-                let consent = CreateConsent::decide(!docs.is_empty(), accept_terms);
-                if consent.displays() {
-                    // **Printed on every path that submits.** `--accept-terms`
-                    // skips the second invocation, never the display: the flag
-                    // claims agreement to these documents, and it could not
-                    // claim it about text this run never showed. Fetching once
-                    // and printing what is submitted also closes the rerun
-                    // race — read version 1, rerun with the flag after version
-                    // 2 is published, and version 2 is what gets printed.
-                    eprintln!("creating an account means agreeing to:");
-                    for line in terms_lines(&docs) {
-                        eprintln!("{line}");
+        Some(Command::Account { backend, command }) => {
+            let backend = backend.as_deref();
+            match command {
+                None => {
+                    let info = session.account_show(backend).await?;
+                    println!("id: {}", info.id);
+                    if let Some(customer_id) = &info.stripe_customer_id {
+                        println!("stripe_customer_id: {customer_id}");
                     }
+                    println!("created_at: {}", info.created_at);
+                    Ok(())
                 }
-                if !consent.creates() {
-                    eprintln!("re-run with --accept-terms to agree and create the account");
-                    std::process::exit(2);
-                }
-                let result = match core.account_create(docs).await {
-                    Ok(result) => result,
-                    // The server kept only the secret's hash: this is the one
-                    // chance to see it. Print it where the person is looking,
-                    // with the command that links it once the profile is fixed.
-                    Err(AppError::AccountNotSaved { account, reason }) => {
-                        eprintln!(
-                            "the account was created, but this profile could not save it: {reason}"
-                        );
-                        eprintln!("this is the only copy of its secret; save both lines now:");
-                        eprintln!("id: {}", account.account_id);
-                        eprintln!("secret: {}", account.secret.expose());
-                        eprintln!(
-                            "once the profile is fixed, link it with: eidola account configure --id <id> --secret <secret>"
-                        );
-                        if let Some(file) = &account.recovery_file {
-                            eprintln!(
-                                "a copy is also in {} (owner-only); delete it once the account is linked",
-                                file.display()
-                            );
-                        }
-                        report_terms_standing(&account.terms);
-                        std::process::exit(1);
+                Some(AccountCommand::Create { accept_terms }) => {
+                    let core = session.local("`eidola account create`")?;
+                    let backend = backend_or_default(backend);
+                    // One account setup, as every surface's is
+                    // (`AppCore::enter_account_setup`): a disabled backend is
+                    // turned on for it, since a disabled backend is sent
+                    // nothing, and off again unless an account comes of it.
+                    let turned_on = core
+                        .enter_account_setup(backend, core.account_setup_ticket())
+                        .await?;
+                    let steps = create_account_steps(core, backend, accept_terms).await;
+                    core.leave_account_setup(backend, core.account_setup_ticket())
+                        .await?;
+                    if let Some(code) = steps? {
+                        std::process::exit(code);
                     }
-                    Err(e) => return Err(e.into()),
-                };
-                println!("account created");
-                println!("id: {}", result.id);
-                println!("created_at: {}", result.created_at);
-                report_terms_standing(&result.terms);
-                Ok(())
-            }
-            Some(AccountCommand::AcceptTerms { yes }) => {
-                let core = session.local("`eidola account accept-terms`")?;
-                let docs = core.current_terms().await?;
-                if docs.is_empty() {
-                    println!("the server requires no terms acceptance");
-                    return Ok(());
-                }
-                // Unconditional, above the `--yes` branch: that flag skips
-                // the *prompt*, never the display.
-                println!("the server requires acceptance of:");
-                for line in terms_lines(&docs) {
-                    println!("{line}");
-                }
-                if !yes {
-                    use std::io::Write;
-                    print!("accept these documents? [y/N] ");
-                    std::io::stdout().flush().ok();
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer).ok();
-                    let answer = answer.trim().to_lowercase();
-                    if answer != "y" && answer != "yes" {
-                        eprintln!("not accepted");
-                        std::process::exit(2);
+                    if turned_on {
+                        println!("backend `{backend}` was turned on for the new account");
                     }
+                    Ok(())
                 }
-                // The displayed snapshot is what gets submitted. If a
-                // version advanced while the prompt was open, the server
-                // refuses the pair rather than recording agreement to text
-                // that was never printed.
-                let count = docs.len();
-                let standing = core.accept_terms(docs).await?;
-                println!("accepted {count} document(s)");
-                // Accepting every printed document is not the same as having
-                // nothing left to accept — a document that became required
-                // while the prompt was open was in no snapshot and refused by
-                // no submission. Say so rather than let the next purchase be
-                // the first the reader hears of it.
-                report_terms_standing(&standing);
-                Ok(())
-            }
-            Some(AccountCommand::Reset) => {
-                session.local("`eidola account reset`")?.reset_account()?;
-                println!("account credentials removed");
-                Ok(())
-            }
-            Some(AccountCommand::Configure { id, secret }) => {
-                session
-                    .local("`eidola account configure`")?
-                    .set_account_credentials(id, secret)?;
-                println!("account configured");
-                Ok(())
-            }
-            Some(AccountCommand::Prices) => {
-                let prices = session.account_prices().await?;
-                if prices.is_empty() {
-                    println!("no prices available");
-                    return Ok(());
-                }
-                for p in &prices {
-                    println!(
-                        "{}: {} ({}{}, {} credits)",
-                        p.id, p.product_name, p.amount_display, p.recurrence, p.credits
-                    );
-                    if let Some(desc) = &p.product_description {
-                        println!("  {desc}");
-                    }
-                }
-                Ok(())
-            }
-            Some(AccountCommand::Checkout {
-                price_id,
-                no_browser,
-            }) => {
-                // The link is minted against the credentials held when the
-                // request goes out, and that round trip is long enough for the
-                // account to be replaced under it — reset or reconfigured in
-                // the running app, which owns the profile in client mode.
-                // Printing it then would put a checkout that funds an account
-                // this machine no longer holds the secret for in front of the
-                // reader under the current account's name.
-                //
-                // **The answering side says which credentials it signed
-                // with**, and that is what the profile is checked against,
-                // because it is the only answer an account replaced and
-                // replaced back inside the round trip cannot fool. An answer
-                // that does not say is refused rather than fallen back on:
-                // there is nothing weaker to fall back *to* that this process
-                // could trust, since every look it can take of its own is the
-                // one that swap defeats.
-                let mint = session.account_checkout(price_id).await?;
-                let Some(minted_for) = mint.minted_for.as_deref() else {
-                    return Err(Failure::Incomplete {
-                        what: "which account it minted that link for",
-                    });
-                };
-                if session.account_fingerprint().as_deref() != Some(minted_for) {
-                    return Err(Failure::AccountReplaced {
-                        what: "that checkout link",
-                    });
-                }
-                let url = mint.url;
-                let should_open = !no_browser && std::io::stdout().is_terminal();
-                println!("{url}");
-                if should_open {
-                    let _ = open::that(&url);
-                }
-                Ok(())
-            }
-            Some(AccountCommand::Balances) => {
-                let balances = session.account_balances().await?;
-                println!("available: {} credits", balances.available);
-                for pool in &balances.pools {
-                    let expires = pool
-                        .expires_at
-                        .map(|e| format!(", {}", format_expiry(e)))
-                        .unwrap_or_default();
-                    println!("  {} credits ({}{})", pool.amount, pool.source, expires);
-                }
-                Ok(())
-            }
-            Some(AccountCommand::Allocate { credits }) => {
-                let result = session
-                    .local("`eidola account allocate`")?
-                    .account_allocate(credits)
-                    .await?;
-                println!("credential allocated: {}", result.nonce);
-                println!("credits: {}", result.credits);
-                println!("issuer_key_id: {}", result.issuer_key_id);
-                Ok(())
-            }
-        },
-        Some(Command::Wallet { command }) => match command {
-            WalletCommand::Credentials { command } => match command {
-                CredentialsCommand::List => {
-                    let wallet = wallet_listing(session).await?;
-                    let (spending, credentials) = wallet_sections(&wallet);
-                    if !spending.is_empty() {
-                        println!("in-flight credentials:");
-                        for c in &spending {
-                            println!("  {}", in_flight_line(c));
-                        }
-                        println!();
-                    }
-                    if credentials.is_empty() && spending.is_empty() {
-                        println!("no credentials");
+                Some(AccountCommand::AcceptTerms { yes }) => {
+                    let core = session.local("`eidola account accept-terms`")?;
+                    let docs = core.current_terms(backend_or_default(backend)).await?;
+                    if docs.is_empty() {
+                        println!("the server requires no terms acceptance");
                         return Ok(());
                     }
-                    if !credentials.is_empty() {
-                        println!("active credentials:");
-                        for c in &credentials {
-                            println!(
-                                "  {}: {} credits (gen {})",
-                                c.nonce, c.credits, c.generation
-                            );
+                    // Unconditional, above the `--yes` branch: that flag skips
+                    // the *prompt*, never the display.
+                    println!("the server requires acceptance of:");
+                    for line in terms_lines(&docs) {
+                        println!("{line}");
+                    }
+                    if !yes {
+                        use std::io::Write;
+                        print!("accept these documents? [y/N] ");
+                        std::io::stdout().flush().ok();
+                        let mut answer = String::new();
+                        std::io::stdin().read_line(&mut answer).ok();
+                        let answer = answer.trim().to_lowercase();
+                        if answer != "y" && answer != "yes" {
+                            eprintln!("not accepted");
+                            std::process::exit(2);
+                        }
+                    }
+                    // The displayed snapshot is what gets submitted. If a
+                    // version advanced while the prompt was open, the server
+                    // refuses the pair rather than recording agreement to text
+                    // that was never printed.
+                    let count = docs.len();
+                    let standing = core.accept_terms(backend_or_default(backend), docs).await?;
+                    println!("accepted {count} document(s)");
+                    // Accepting every printed document is not the same as having
+                    // nothing left to accept — a document that became required
+                    // while the prompt was open was in no snapshot and refused by
+                    // no submission. Say so rather than let the next purchase be
+                    // the first the reader hears of it.
+                    report_terms_standing(&standing);
+                    Ok(())
+                }
+                Some(AccountCommand::Reset) => {
+                    session
+                        .local("`eidola account reset`")?
+                        .reset_account(backend_or_default(backend))
+                        .await?;
+                    println!("account credentials removed");
+                    Ok(())
+                }
+                Some(AccountCommand::Export { file, stdout }) => {
+                    let core = session.local("`eidola account export`")?;
+                    let backend = backend_or_default(backend);
+                    if stdout {
+                        let account = core.account_state(backend).await?;
+                        let (Some(id), Some(secret)) = (account.account_id, account.account_secret)
+                        else {
+                            return Err(AppError::NotConfigured {
+                                message: format!("backend `{backend}` has no account linked"),
+                            }
+                            .into());
+                        };
+                        println!("id: {id}");
+                        println!("secret: {}", secret.expose());
+                        return Ok(());
+                    }
+                    let path = core
+                        .export_account(backend, file.map(std::path::PathBuf::from))
+                        .await?;
+                    println!("wrote {} (owner-only)", path.display());
+                    println!(
+                        "it holds the account's secret; link it again with `eidola account \
+                         configure --backend {backend} --id <id> --secret <secret>`"
+                    );
+                    Ok(())
+                }
+                Some(AccountCommand::Configure { id, secret }) => {
+                    let core = session.local("`eidola account configure`")?;
+                    let backend = backend_or_default(backend);
+                    // Linking is an account setup too: the backend the account
+                    // is for is turned on for it, and stays on once it is linked.
+                    let turned_on = core
+                        .enter_account_setup(backend, core.account_setup_ticket())
+                        .await?;
+                    let linked = core.set_account_credentials(backend, id, secret).await;
+                    core.leave_account_setup(backend, core.account_setup_ticket())
+                        .await?;
+                    linked?;
+                    println!("account configured");
+                    if turned_on {
+                        println!("backend `{backend}` was turned on for the account");
+                    }
+                    Ok(())
+                }
+                Some(AccountCommand::Prices) => {
+                    let prices = session.account_prices(backend).await?;
+                    if prices.is_empty() {
+                        println!("no prices available");
+                        return Ok(());
+                    }
+                    for p in &prices {
+                        println!(
+                            "{}: {} ({}{}, {} credits)",
+                            p.id, p.product_name, p.amount_display, p.recurrence, p.credits
+                        );
+                        if let Some(desc) = &p.product_description {
+                            println!("  {desc}");
                         }
                     }
                     Ok(())
                 }
-                CredentialsCommand::Recover => {
-                    // Both doors, always: a conversion whose answer was lost
-                    // leaves nothing in flight to announce it.
-                    let spends = session.recover_spending_credentials().await?;
-                    let still_spending = session.wallet_spending_credentials().await?.len();
-                    let issuances = session.recover_pending_issuances().await?;
-                    for line in recovery_report(&spends, still_spending, issuances.as_ref()) {
-                        println!("{line}");
+                Some(AccountCommand::Checkout {
+                    price_id,
+                    no_browser,
+                }) => {
+                    // The link is minted against the credentials held when the
+                    // request goes out, and that round trip is long enough for the
+                    // account to be replaced under it — reset or reconfigured in
+                    // the running app, which owns the profile in client mode.
+                    // Printing it then would put a checkout that funds an account
+                    // this machine no longer holds the secret for in front of the
+                    // reader under the current account's name.
+                    //
+                    // **The answering side says which credentials it signed
+                    // with**, and that is what the profile is checked against,
+                    // because it is the only answer an account replaced and
+                    // replaced back inside the round trip cannot fool. An answer
+                    // that does not say is refused rather than fallen back on:
+                    // there is nothing weaker to fall back *to* that this process
+                    // could trust, since every look it can take of its own is the
+                    // one that swap defeats.
+                    let mint = session.account_checkout(backend, price_id).await?;
+                    let Some(minted_for) = mint.minted_for.as_deref() else {
+                        return Err(Failure::Incomplete {
+                            what: "which account it minted that link for",
+                        });
+                    };
+                    if session.account_fingerprint(backend).await?.as_deref() != Some(minted_for) {
+                        return Err(Failure::AccountReplaced {
+                            what: "that checkout link",
+                        });
+                    }
+                    let url = mint.url;
+                    let should_open = !no_browser && std::io::stdout().is_terminal();
+                    println!("{url}");
+                    if should_open {
+                        let _ = open::that(&url);
                     }
                     Ok(())
                 }
-            },
-        },
+                Some(AccountCommand::Balances) => {
+                    let balances = session.account_balances(backend).await?;
+                    println!("available: {} credits", balances.available);
+                    for pool in &balances.pools {
+                        let expires = pool
+                            .expires_at
+                            .map(|e| format!(", {}", format_expiry(e)))
+                            .unwrap_or_default();
+                        println!("  {} credits ({}{})", pool.amount, pool.source, expires);
+                    }
+                    Ok(())
+                }
+                Some(AccountCommand::Allocate { credits }) => {
+                    let result = session
+                        .local("`eidola account allocate`")?
+                        .account_allocate(backend_or_default(backend), credits)
+                        .await?;
+                    println!("credential allocated: {}", result.nonce);
+                    println!("credits: {}", result.credits);
+                    println!("issuer_key_id: {}", result.issuer_key_id);
+                    Ok(())
+                }
+            }
+        }
+        Some(Command::Wallet { backend, command }) => {
+            let backend = backend.as_deref();
+            match command {
+                WalletCommand::Credentials { command } => match command {
+                    CredentialsCommand::List => {
+                        let wallet = wallet_listing(session, backend).await?;
+                        let (spending, credentials) = wallet_sections(&wallet);
+                        if !spending.is_empty() {
+                            println!("in-flight credentials:");
+                            for c in &spending {
+                                println!("  {}", in_flight_line(c));
+                            }
+                            println!();
+                        }
+                        if credentials.is_empty() && spending.is_empty() {
+                            println!("no credentials");
+                            return Ok(());
+                        }
+                        if !credentials.is_empty() {
+                            println!("active credentials:");
+                            for c in &credentials {
+                                println!(
+                                    "  {}: {} credits (gen {})",
+                                    c.nonce, c.credits, c.generation
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                    CredentialsCommand::Recover => {
+                        // Both doors, always: a conversion whose answer was lost
+                        // leaves nothing in flight to announce it.
+                        let spends = session.recover_spending_credentials(backend).await?;
+                        let still_spending =
+                            session.wallet_spending_credentials(backend).await?.len();
+                        let issuances = session.recover_pending_issuances(backend).await?;
+                        for line in recovery_report(&spends, still_spending, issuances.as_ref()) {
+                            println!("{line}");
+                        }
+                        Ok(())
+                    }
+                },
+            }
+        }
         Some(Command::Chat {
             prompt,
             model,
@@ -1288,13 +1623,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             // starts. The turn's closing report names the one that answered.
             if let Some(named) = model.as_deref() {
                 let mref = eidola_app_core::parse_model_ref(named);
-                let engine_backed = mref.backend_id == eidola_app_core::LOCAL_BACKEND_ID
-                    || session.list_backends().await?.iter().any(|b| {
-                        b.id == mref.backend_id
-                            && b.kind == eidola_app_core::BackendKind::LlamaCpp
-                            && b.auto_start
-                    });
-                if engine_backed {
+                if mref.backend_id == eidola_app_core::LOCAL_BACKEND_ID {
                     eprintln!("loading {named}… (a request loads the engine on demand)");
                 }
             }
@@ -1413,7 +1742,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         },
         Some(Command::Model { command }) => match command {
             ModelCommand::List => {
-                // The scan and the registry, from one moment — see
+                // The rows and the registry, from one moment — see
                 // `Session::models`.
                 let snapshot = session.models().await?;
                 let state = &snapshot.state;
@@ -1426,7 +1755,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 }
                 println!();
                 if state.models.is_empty() {
-                    println!("no local models yet");
+                    println!(
+                        "no local models yet — `eidola model scan` finds the ones on this \
+                         machine, `eidola model download <url>` fetches one"
+                    );
                 } else {
                     for m in &state.models {
                         let status = status_cell(m, &snapshot.running);
@@ -1436,12 +1768,15 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                             m.size_bytes.map(fmt_size).unwrap_or_default(),
                             status
                         );
+                        if let Some(line) = integrity_line(m) {
+                            println!("    {line}");
+                        }
                         if let Some(err) = &m.last_error {
                             println!("    last error: {}", err.lines().next().unwrap_or(err));
                         }
                     }
                 }
-                // The table above is a *scan*: an engine whose backing file
+                // The table above is the added models: an engine whose model
                 // went away mid-session has no row there while it still holds
                 // a port and its memory. The registry is the honest answer.
                 let unaccounted = unaccounted_engines(&snapshot.running, state);
@@ -1454,26 +1789,89 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         println!("stop one with `eidola model unload <id>`");
                     }
                 }
-                println!("\ncatalog (download with `eidola model download <id>`):");
-                for entry in eidola_app_core::LOCAL_MODEL_CATALOG {
-                    let installed = catalog_installed(&state.models, entry.file_name);
-                    println!(
-                        "{:<18} {:>9}  {}{}",
-                        entry.id,
-                        fmt_size(entry.size_bytes),
-                        entry.description,
-                        if installed { "  [installed]" } else { "" }
-                    );
+                if !state.folders.is_empty() {
+                    println!("\nfolders `scan` looks in:");
+                    for folder in &state.folders {
+                        println!("{folder}");
+                    }
                 }
                 Ok(())
             }
-            ModelCommand::Download { source } => {
-                // A catalog id resolves to its URL; anything else is a URL.
-                let url = eidola_app_core::LOCAL_MODEL_CATALOG
-                    .iter()
-                    .find(|c| c.id == source)
-                    .map(|c| c.url.to_string())
-                    .unwrap_or(source);
+            ModelCommand::Scan => {
+                let found = session.detect_local_models().await?;
+                if found.is_empty() {
+                    println!(
+                        "no GGUF models found — add a folder with `eidola model folder add \
+                         <path>`, or a file with `eidola model add <path>`"
+                    );
+                }
+                for line in scan_lines(&found) {
+                    println!("{line}");
+                }
+                Ok(())
+            }
+            ModelCommand::Add { model } => {
+                let found = session.detect_local_models().await?;
+                let as_path = std::path::absolute(&model).ok().filter(|p| p.is_file());
+                let spec = match choose_detected(&found, &model, as_path.as_deref())
+                    .map_err(|message| AppError::LocalModel { message })?
+                {
+                    Some(detected) => detected.spec.clone(),
+                    None => match as_path {
+                        Some(path) => eidola_app_core::LocalModelSpec {
+                            source: eidola_app_core::LocalModelSource::File,
+                            root: None,
+                            locator: path.display().to_string(),
+                        },
+                        None => {
+                            return Err(AppError::LocalModel {
+                                message: format!(
+                                    "`{model}` is neither a model `eidola model scan` found nor \
+                                     a file"
+                                ),
+                            }
+                            .into());
+                        }
+                    },
+                };
+                eprintln!("reading {} to record its hash…", spec.locator);
+                let id = session.add_local_model(spec).await?;
+                println!("added {id}");
+                println!("chat with it: `eidola chat \"hi\" --model {id}`");
+                Ok(())
+            }
+            ModelCommand::Forget { id } => {
+                session.forget_local_model(id.clone()).await?;
+                println!("forgot {id} — its file is where it was");
+                Ok(())
+            }
+            ModelCommand::Accept { id } => {
+                session.accept_local_model_change(id.clone()).await?;
+                println!("accepted {id}'s new file");
+                Ok(())
+            }
+            ModelCommand::Verify { id } => {
+                eprintln!("reading {id}'s file…");
+                session.verify_local_model(id.clone()).await?;
+                println!("{id}'s file is the one accepted");
+                Ok(())
+            }
+            ModelCommand::Folder { command } => match command {
+                ModelFolderCommand::Add { path } => {
+                    let path = std::path::absolute(&path)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or(path);
+                    session.add_local_model_folder(path.clone()).await?;
+                    println!("`eidola model scan` now looks in {path}");
+                    Ok(())
+                }
+                ModelFolderCommand::Remove { path } => {
+                    session.remove_local_model_folder(path.clone()).await?;
+                    println!("stopped looking in {path}");
+                    Ok(())
+                }
+            },
+            ModelCommand::Download { url } => {
                 let id = session.download_local_model(url).await?;
                 println!("downloading {id}…");
                 if session.is_client() {
@@ -1535,20 +1933,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 session.load_local_model(id.clone()).await?;
                 let state = session.models().await?.state;
                 let mref = eidola_app_core::parse_model_ref(&id);
-                let in_backend: Vec<&eidola_app_core::LocalModelInfo> = if mref.backend_id
-                    == eidola_app_core::EIDOLA_BACKEND_ID
-                    || mref.backend_id == eidola_app_core::LOCAL_BACKEND_ID
-                {
-                    state.models.iter().collect()
-                } else {
-                    state
-                        .external
-                        .iter()
-                        .find(|b| b.backend_id == mref.backend_id)
-                        .map(|b| b.models.iter().collect())
-                        .unwrap_or_default()
-                };
-                if let Some(m) = in_backend.iter().find(|m| {
+                if let Some(m) = state.models.iter().find(|m| {
                     matches!(m.status, eidola_app_core::LocalModelStatus::Loaded { .. })
                         && m.slug == mref.model
                 }) {
@@ -1598,13 +1983,11 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 let backends = session.list_backends().await?;
                 for b in &backends {
                     let state = if b.enabled { "enabled" } else { "disabled" };
-                    println!(
-                        "{:<16} {:<9} {:<9} {}",
-                        b.id,
-                        b.kind.as_str(),
-                        state,
-                        b.display_name
-                    );
+                    let kind = match b.role {
+                        Some(eidola_app_core::EidolaRole::Engine) => "engine",
+                        _ => b.kind.as_str(),
+                    };
+                    println!("{:<16} {:<9} {:<9} {}", b.id, kind, state, b.display_name);
                     if let Some(url) = &b.base_url {
                         println!(
                             "    url: {url}{}",
@@ -1616,19 +1999,6 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         eidola_app_core::BackendKind::Eidola | eidola_app_core::BackendKind::OpenAi
                     ) {
                         println!("    transport: {}", transport_line(b));
-                    }
-                    if let Some(dir) = &b.models_dir {
-                        println!("    models dir: {dir}");
-                    }
-                    if b.kind == eidola_app_core::BackendKind::LlamaCpp {
-                        println!(
-                            "    auto-start: {}",
-                            if b.auto_start { "on" } else { "off" }
-                        );
-                        match &b.engine_path {
-                            Some(p) => println!("    engine: {p}"),
-                            None => println!("    engine: discovered ($PATH / install prefixes)"),
-                        }
                     }
                     if let Some(pinned) = &b.model_overrides {
                         println!("    pinned models: {}", pinned.join(", "));
@@ -1663,7 +2033,37 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 // decision the trust bundle is — off the socket until there is
                 // a consent layer to gate it.
                 let core = session.local("`eidola backend add`")?;
+                if let BackendAddCommand::EidolaEngine { id, base_url, name } = kind {
+                    let added = core
+                        .add_engine_backend(eidola_app_core::NewEngineBackend {
+                            id,
+                            display_name: name.unwrap_or_default(),
+                            base_url,
+                        })
+                        .await?;
+                    println!("added direct engine `{}`", added.id);
+                    println!(
+                        "set its token: `eidola backend token {}` (read from standard input)",
+                        added.id
+                    );
+                    println!(
+                        "then its model is `<tag>@{}` (see `eidola backend models {}`)",
+                        added.id, added.id
+                    );
+                    return Ok(());
+                }
                 let new = match kind {
+                    BackendAddCommand::EidolaEngine { .. } => unreachable!("handled above"),
+                    BackendAddCommand::Eidola { id, base_url, name } => {
+                        eidola_app_core::NewBackend {
+                            id,
+                            kind: eidola_app_core::BackendKind::Eidola,
+                            display_name: name.unwrap_or_default(),
+                            base_url,
+                            api_key: None,
+                            model_overrides: None,
+                        }
+                    }
                     BackendAddCommand::Openai {
                         id,
                         url,
@@ -1676,27 +2076,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         display_name: name.unwrap_or_default(),
                         base_url: Some(url),
                         api_key,
-                        models_dir: None,
                         model_overrides: models,
-                        engine_path: None,
-                        auto_start: true,
-                    },
-                    BackendAddCommand::Llamacpp {
-                        id,
-                        models_dir,
-                        engine_path,
-                        no_auto_start,
-                        name,
-                    } => eidola_app_core::NewBackend {
-                        id,
-                        kind: eidola_app_core::BackendKind::LlamaCpp,
-                        display_name: name.unwrap_or_default(),
-                        base_url: None,
-                        api_key: None,
-                        models_dir: Some(models_dir),
-                        model_overrides: None,
-                        engine_path,
-                        auto_start: !no_auto_start,
                     },
                 };
                 let added = core.add_backend(new).await?;
@@ -1705,6 +2085,13 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     "address its models as `<model>@{}` (see `eidola backend models {}`)",
                     added.id, added.id
                 );
+                if added.kind == eidola_app_core::BackendKind::Eidola {
+                    println!(
+                        "it has no account yet: `eidola account create --backend {}` or \
+                         `eidola account configure --backend {} --id <id> --secret <secret>`",
+                        added.id, added.id
+                    );
+                }
                 Ok(())
             }
             BackendCommand::Enable { id } => {
@@ -1738,12 +2125,52 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 }
                 Ok(())
             }
-            BackendCommand::Remove { id } => {
-                session
-                    .local("`eidola backend remove`")?
-                    .remove_backend(id.clone())
+            BackendCommand::Remove { id, keep_account } => {
+                let core = session.local("`eidola backend remove`")?;
+                if keep_account {
+                    let holdings = core.backend_holdings(id.clone()).await?;
+                    core.remove_backend_keeping_holdings(id.clone()).await?;
+                    println!("removed backend `{id}`");
+                    if holdings.holds_anything() {
+                        println!(
+                            "kept in this profile, out of reach: {}; `eidola backend restore \
+                             {id}` brings them back",
+                            holdings.describe()
+                        );
+                    }
+                } else {
+                    core.remove_backend(id.clone()).await?;
+                    println!("removed backend `{id}`");
+                }
+                Ok(())
+            }
+            BackendCommand::Restore { id } => {
+                // Bringing a destination back is a registry membership
+                // decision, as adding one is.
+                let restored = session
+                    .local("`eidola backend restore`")?
+                    .restore_backend(id.clone())
                     .await?;
-                println!("removed backend `{id}`");
+                println!(
+                    "restored backend `{}` ({}) as it was removed",
+                    restored.id,
+                    restored.kind.as_str()
+                );
+                Ok(())
+            }
+            BackendCommand::Token { id, clear } => {
+                // A credential for a destination, like `backend add`'s key:
+                // set in the process holding the profile, never over the
+                // socket.
+                let core = session.local("`eidola backend token`")?;
+                if clear {
+                    core.clear_engine_token(&id).await?;
+                    println!("token of `{id}` cleared");
+                    return Ok(());
+                }
+                let token = read_secret_line("engine token")?;
+                core.set_engine_token(&id, token).await?;
+                println!("token of `{id}` set");
                 Ok(())
             }
             BackendCommand::Models { id } => {
@@ -1883,8 +2310,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
 /// why more than one read cannot be made coherent.
 async fn wallet_listing(
     session: &Session,
+    backend: Option<&str>,
 ) -> Result<Vec<eidola_app_core::CredentialLifecycleInfo>, Failure> {
-    session.wallet_lifecycle().await
+    session.wallet_lifecycle(backend).await
 }
 
 /// The two sections `eidola wallet credentials list` prints, split out of one
@@ -2044,9 +2472,9 @@ struct UnlistedEngine {
     port: u16,
     /// False while the engine is still warming.
     ready: bool,
-    /// No scanned model anywhere in the snapshot — managed store or any
-    /// `llamacpp` backend — carries this id: the backing `.gguf` went away
-    /// while the subprocess kept its port and its memory.
+    /// No added model whose file is present carries this id: the model was
+    /// forgotten or its file went away while the subprocess kept its port and
+    /// its memory.
     orphaned: bool,
 }
 
@@ -2058,7 +2486,7 @@ impl UnlistedEngine {
             if self.ready { "loaded" } else { "loading" },
             self.port,
             if self.orphaned {
-                " — backing file missing"
+                " — model or file missing"
             } else {
                 ""
             }
@@ -2082,6 +2510,10 @@ fn status_cell(
             Some(t) if t > 0 => format!("downloading {}%", received * 100 / t),
             _ => "downloading".to_string(),
         },
+        LocalModelStatus::Hashing { hashed, total } => match total {
+            0 => "hashing".to_string(),
+            t => format!("hashing {}%", hashed * 100 / t),
+        },
         LocalModelStatus::Available => "available".into(),
         LocalModelStatus::Loading => "loading".into(),
         LocalModelStatus::Loaded { port, pinned, .. } => format!(
@@ -2095,10 +2527,10 @@ fn status_cell(
 ///
 /// **The registry wins, and not as a matter of preference.** A row's
 /// `Loaded`/`Loading` comes from the very same engine map
-/// [`eidola_app_core::AppCore::running_engines`] reports: the scan takes that
-/// lock once per directory entry it walks, and the registry is read after the
-/// whole walk, so where the two disagree the registry is simply the later read
-/// of one map. A row claiming an engine the registry no longer carries is
+/// [`eidola_app_core::AppCore::running_engines`] reports: the snapshot takes
+/// that lock once per row, and the registry is read after the whole snapshot,
+/// so where the two disagree the registry is simply the later read of one
+/// map. A row claiming an engine the registry no longer carries is
 /// describing a subprocess that has since exited or been unloaded — and
 /// printing it as running would have the table contradict, in the same
 /// payload, the authority [`unaccounted_engines`] below already treats as
@@ -2108,24 +2540,28 @@ fn status_cell(
 /// so a port or a pin that moved is not printed stale.
 ///
 /// **It settles the question in both directions**, because the later read is
-/// the later read whichever way the two disagree. A row the scan found
+/// the later read whichever way the two disagree. A row the snapshot read as
 /// `Available` whose id the registry *does* carry is describing a moment
 /// before an engine started — another connection can load one between the
-/// scan's per-row peek and the whole-walk registry read, and in client mode
-/// the app answering has a long-lived registry and other callers to do it.
+/// snapshot's per-row peek and the registry read, and in client mode the app
+/// answering has a long-lived registry and other callers to do it.
 /// Left alone, that row printed `available` while [`unaccounted_engines`]
 /// printed the very same id as running, two lines apart in one payload.
 ///
-/// **Only a `Downloading` row is left alone.** An engine for its id is a real
-/// pair — re-downloading a slug whose engine is still up — and promoting it
-/// would hide the transfer the row exists to report. That engine earns its own
-/// line below instead, which is the other direction of the same reconciliation.
+/// **Only a `Downloading` or `Hashing` row is left alone.** An engine for its
+/// id is a real pair — re-downloading a slug whose engine is still up, or
+/// verifying a model while it serves — and promoting it would hide the work
+/// the row exists to report. That engine earns its own line below instead,
+/// which is the other direction of the same reconciliation.
 fn reconciled_status(
     row: &eidola_app_core::LocalModelInfo,
     running: &[eidola_app_core::RunningEngine],
 ) -> eidola_app_core::LocalModelStatus {
     use eidola_app_core::LocalModelStatus;
-    if matches!(row.status, LocalModelStatus::Downloading { .. }) {
+    if matches!(
+        row.status,
+        LocalModelStatus::Downloading { .. } | LocalModelStatus::Hashing { .. }
+    ) {
         return row.status.clone();
     }
     match running.iter().find(|e| e.id == row.id) {
@@ -2142,14 +2578,14 @@ fn reconciled_status(
 
 /// Which running engines `eidola model list` must name for itself.
 ///
-/// **Membership comes from the registry; the scan only decorates.**
+/// **Membership comes from the registry; the snapshot only decorates.**
 /// [`AppCore::running_engines`] is the in-process truth, while
-/// [`AppCore::local_models_state`] is reconstructed by *scanning* the model
-/// directories and consults the registry only to decorate a `.gguf` it
-/// already found — so an engine whose file was deleted or renamed under it
-/// (or whose backend row went away, or whose directory became unreadable) is
-/// absent from the table while it still holds a port and gigabytes of RAM.
-/// The table alone therefore claims less is running than actually is.
+/// [`AppCore::local_models_state`] is built from the added models' rows and
+/// consults the registry only to decorate a row it already has — so an
+/// engine whose model was forgotten, or whose file went missing, under it is
+/// absent from the table (or present without a file) while it still holds a
+/// port and gigabytes of RAM. The table alone therefore claims less is
+/// running than actually is.
 ///
 /// An engine is dropped here only when the printed table already said it is
 /// up — and *printed* is the operative word: the test is
@@ -2157,18 +2593,16 @@ fn reconciled_status(
 /// scan status underneath it. Asking the scan instead would put a row that
 /// this payload promotes to `loaded` back in this section as well, saying the
 /// same thing twice in two voices. Everything else earns a line — including
-/// an engine on a `llamacpp` backend, whose models this listing never prints
-/// at all, and a `Downloading` row's engine, which no printed row speaks for.
+/// a `Downloading` or `Hashing` row's engine, which no printed row speaks for.
 ///
 /// `orphaned` is the stronger claim and is made only on the stronger
-/// evidence: **no row the scan actually found** carries this id, external
-/// backends included. Row *existence* is not that evidence — the managed
-/// store synthesizes rows for an in-flight download and for a standing
-/// failure, neither of which has a `.gguf` on disk, so a re-download of the
-/// very slug whose file was deleted under a running engine would otherwise
-/// talk the flag away at exactly the moment it is true
-/// ([`eidola_app_core::LocalModelInfo::on_disk`]). An engine that is merely
-/// absent from the printed table is listed without the flag.
+/// evidence: **no added model whose file is present** carries this id. Row
+/// *existence* is not that evidence — the snapshot synthesizes rows for an
+/// in-flight download and for a standing failure, neither of which has a
+/// file, so a re-download of the very slug whose file was deleted under a
+/// running engine would otherwise talk the flag away at exactly the moment
+/// it is true ([`eidola_app_core::LocalModelInfo::on_disk`]). An engine that
+/// is merely absent from the printed table is listed without the flag.
 ///
 /// Ordering follows `running`, which app-core sorts by id.
 fn unaccounted_engines(
@@ -2189,34 +2623,112 @@ fn unaccounted_engines(
             if spoken_for {
                 return None;
             }
-            // Same evidence bar on the external side: those rows are
-            // scan-only today, but the rule is about files, not about which
-            // vec a row landed in.
-            let anywhere = listed.is_some()
-                || state
-                    .external
-                    .iter()
-                    .any(|b| b.models.iter().any(|m| m.id == engine.id && m.on_disk));
             Some(UnlistedEngine {
                 id: engine.id.clone(),
                 port: engine.port,
                 ready: engine.ready,
-                orphaned: !anywhere,
+                orphaned: listed.is_none(),
             })
         })
         .collect()
 }
 
-/// Whether a catalog entry's `.gguf` is actually on this machine.
-///
-/// The same evidence bar as [`unaccounted_engines`], asked of the other join
-/// key: a *file name*, not an id. `on_disk` rather than row existence,
-/// because a download of this very entry that failed — or is still streaming
-/// to `<file>.part` — leaves a synthesized row named `<slug>.gguf` with
-/// nothing behind it. Marking that installed would talk the reader out of the
-/// retry the row's own error line is asking for.
-fn catalog_installed(models: &[eidola_app_core::LocalModelInfo], file_name: &str) -> bool {
-    models.iter().any(|m| m.file_name == file_name && m.on_disk)
+/// What `model list` says under a row whose file is not the accepted one,
+/// or which is not an added model with a file at all.
+fn integrity_line(row: &eidola_app_core::LocalModelInfo) -> Option<String> {
+    use eidola_app_core::LocalModelIntegrity;
+    match row.integrity.as_ref()? {
+        LocalModelIntegrity::Intact => None,
+        LocalModelIntegrity::Unverified => Some(
+            "file touched since it was hashed — the next load (or `eidola model verify`) \
+             rehashes it"
+                .to_string(),
+        ),
+        LocalModelIntegrity::Changed { found_sha256 } => Some(format!(
+            "CHANGED: the file is now sha256:{found_sha256}, not the accepted sha256:{} — \
+             `eidola model accept {}` to use it",
+            row.sha256.as_deref().unwrap_or("?"),
+            row.id
+        )),
+        LocalModelIntegrity::Missing => Some(format!(
+            "MISSING: nothing is at {}",
+            row.path.as_deref().unwrap_or("its path")
+        )),
+    }
+}
+
+/// What `eidola model scan` prints: one line per model found, the name `add`
+/// takes, and under it where it is and what it is.
+fn scan_lines(found: &[eidola_app_core::DetectedLocalModel]) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in found {
+        out.push(format!(
+            "{:<14} {:<48} {:>9}  {}",
+            d.spec.source.as_str(),
+            add_name(d),
+            fmt_size(d.size_bytes),
+            match &d.added_as {
+                Some(id) => format!("added as {id}"),
+                None => "not added".to_string(),
+            }
+        ));
+        let what: Vec<&str> = [
+            Some(d.display_name.as_str()),
+            d.architecture.as_deref(),
+            d.quantization.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        out.push(format!("    {} — {}", what.join(", "), d.path));
+    }
+    out
+}
+
+/// The name `eidola model add` takes for a detected model: what its source
+/// calls it, or its path for a file only a folder walk could name.
+fn add_name(d: &eidola_app_core::DetectedLocalModel) -> String {
+    use eidola_app_core::LocalModelSource;
+    match d.spec.source {
+        LocalModelSource::Ollama | LocalModelSource::HuggingFace => d.spec.locator.clone(),
+        _ => d.path.clone(),
+    }
+}
+
+/// The detected model `eidola model add <arg>` names: by the name its source
+/// calls it, its locator, or its path (`as_path`, the argument resolved
+/// against this directory when it is a file). `Ok(None)` when nothing
+/// matches; `Err` when several do.
+fn choose_detected<'a>(
+    found: &'a [eidola_app_core::DetectedLocalModel],
+    arg: &str,
+    as_path: Option<&std::path::Path>,
+) -> Result<Option<&'a eidola_app_core::DetectedLocalModel>, String> {
+    let canonical = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or(p.to_path_buf());
+    let wanted = as_path.map(canonical);
+    let matches: Vec<&eidola_app_core::DetectedLocalModel> = found
+        .iter()
+        .filter(|d| {
+            d.spec.locator == arg
+                || add_name(d) == arg
+                || wanted
+                    .as_ref()
+                    .is_some_and(|w| canonical(std::path::Path::new(&d.path)) == *w)
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one)),
+        several => Err(format!(
+            "`{arg}` names {} models — add one by its path: {}",
+            several.len(),
+            several
+                .iter()
+                .map(|d| d.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// Print one `update check` outcome — the same five states the GUI's
@@ -2493,6 +3005,68 @@ fn chat_summary(result: &eidola_app_core::ChatResult) -> String {
     out
 }
 
+/// The steps of `eidola account create` inside its account setup: the terms
+/// read, the consent, the creation. `Some(code)` is the exit the command ends
+/// with (after the setup is left).
+async fn create_account_steps(
+    core: &eidola_app_core::AppCore,
+    backend: &str,
+    accept_terms: bool,
+) -> Result<Option<i32>, AppError> {
+    // Consent is captured here, not in app-core: creating an
+    // account records acceptance of the terms/privacy versions,
+    // so the documents must be surfaced first. This exact
+    // snapshot is then what `account_create` submits.
+    let docs = core.current_terms(backend).await?;
+    let consent = CreateConsent::decide(!docs.is_empty(), accept_terms);
+    if consent.displays() {
+        // **Printed on every path that submits.** `--accept-terms`
+        // skips the second invocation, never the display: the flag
+        // claims agreement to these documents, and it could not
+        // claim it about text this run never showed. Fetching once
+        // and printing what is submitted also closes the rerun
+        // race — read version 1, rerun with the flag after version
+        // 2 is published, and version 2 is what gets printed.
+        eprintln!("creating an account means agreeing to:");
+        for line in terms_lines(&docs) {
+            eprintln!("{line}");
+        }
+    }
+    if !consent.creates() {
+        eprintln!("re-run with --accept-terms to agree and create the account");
+        return Ok(Some(2));
+    }
+    let result = match core.account_create(backend, docs).await {
+        Ok(result) => result,
+        // The server kept only the secret's hash: this is the one
+        // chance to see it. Print it where the person is looking,
+        // with the command that links it once the profile is fixed.
+        Err(AppError::AccountNotSaved { account, reason }) => {
+            eprintln!("the account was created, but this profile could not save it: {reason}");
+            eprintln!("this is the only copy of its secret; save both lines now:");
+            eprintln!("id: {}", account.account_id);
+            eprintln!("secret: {}", account.secret.expose());
+            eprintln!(
+                "once the profile is fixed, link it with: eidola account configure --id <id> --secret <secret>"
+            );
+            if let Some(file) = &account.recovery_file {
+                eprintln!(
+                    "a copy is also in {} (owner-only); delete it once the account is linked",
+                    file.display()
+                );
+            }
+            report_terms_standing(&account.terms);
+            return Ok(Some(1));
+        }
+        Err(e) => return Err(e),
+    };
+    println!("account created");
+    println!("id: {}", result.id);
+    println!("created_at: {}", result.created_at);
+    report_terms_standing(&result.terms);
+    Ok(None)
+}
+
 fn report_terms_standing(standing: &TermsAcceptance) {
     match standing {
         TermsAcceptance::Complete => {}
@@ -2708,16 +3282,21 @@ struct ConfigureTrust {
     hardware_root_ca: Option<String>,
     hardware_intermediate_ca: Option<String>,
     trust_measurement: Option<String>,
+    trust_pin: Option<String>,
     untrust_measurement: Option<String>,
     clear_trusted_measurements: bool,
     clear_base_url: bool,
     clear_hardware_root_ca: bool,
     clear_hardware_intermediate_ca: bool,
+    domain_separator: Option<String>,
+    clear_domain_separator: bool,
 }
 
-/// Write `eidola configure`'s trust-bundle options to the eidola row.
+/// Write `eidola configure`'s trust-bundle options to Eidola backend
+/// `backend`'s row, and its domain separator beside it.
 async fn configure_trust(
     core: &eidola_app_core::AppCore,
+    backend: &str,
     options: ConfigureTrust,
 ) -> Result<(), Failure> {
     let ConfigureTrust {
@@ -2725,11 +3304,14 @@ async fn configure_trust(
         hardware_root_ca,
         hardware_intermediate_ca,
         trust_measurement,
+        trust_pin,
         untrust_measurement,
         clear_trusted_measurements,
         clear_base_url,
         clear_hardware_root_ca,
         clear_hardware_intermediate_ca,
+        domain_separator,
+        clear_domain_separator,
     } = options;
     // ── Resolve and validate every input before applying any of
     // them. `configure` writes the trust bundle one column at a
@@ -2753,39 +3335,90 @@ async fn configure_trust(
         Some(spec) => Some(config::parse_untrust_key(spec)?),
         None => None,
     };
+    let separator = domain_separator
+        .as_deref()
+        .map(config::parse_domain_separator)
+        .transpose()?;
+    let trust_pin_json = match trust_pin.as_deref() {
+        Some(arg) => Some(match arg.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path).map_err(|e| AppError::Config {
+                message: format!("failed to read {path}: {e}"),
+            })?,
+            None => arg.to_string(),
+        }),
+        None => None,
+    };
+    if let Some(json) = trust_pin_json.as_deref() {
+        config::parse_engine_pin(json)?;
+    }
+    // The backend named must be an Eidola one, live: another kind would take
+    // some of these writes (an OpenAI-compatible backend's base URL) and
+    // refuse the rest, after the first had committed. A direct engine takes
+    // the trust bundle and whole pins; a gateway takes trust specs and a
+    // domain separator. Whatever the role refuses is refused here, first.
+    let engine = match core.eidola_trust(backend).await {
+        Ok(_) => false,
+        Err(gateway_refusal) => match core.engine_trust(backend).await {
+            Ok(_) => true,
+            Err(_) => return Err(gateway_refusal.into()),
+        },
+    };
+    let refused = |what: &str| -> Failure {
+        AppError::Config {
+            message: format!("{what} (backend `{backend}`)"),
+        }
+        .into()
+    };
+    if engine && (separator.is_some() || clear_domain_separator) {
+        return Err(refused(
+            "a direct engine has no account, so no domain separator",
+        ));
+    }
+    if engine && clear_base_url {
+        return Err(refused(
+            "a direct engine's base URL is its own; there is no pin to clear it to",
+        ));
+    }
+    if !engine && trust_pin_json.is_some() {
+        return Err(refused(
+            "--trust-pin is for a direct engine; a gateway trusts trust specs",
+        ));
+    }
 
     if let Some(url) = base_url {
-        core.set_base_url(url.clone()).await?;
+        core.set_base_url(backend, url.clone()).await?;
         println!("base_url set to {url}");
     }
     if clear_base_url {
-        core.clear_base_url_override().await?;
+        core.clear_base_url_override(backend).await?;
         println!("base_url override removed (using the trust-root pin)");
     }
     if clear_hardware_root_ca {
-        core.clear_hardware_root_ca().await?;
+        core.clear_hardware_root_ca(backend).await?;
         println!("hardware_root_ca override removed (production AMD chain)");
     }
     if clear_hardware_intermediate_ca {
-        core.clear_hardware_intermediate_ca().await?;
+        core.clear_hardware_intermediate_ca(backend).await?;
         println!("hardware_intermediate_ca override removed (production AMD chain)");
     }
     if let Some(pem) = root_ca_pem {
-        core.set_hardware_root_ca(pem).await?;
+        core.set_hardware_root_ca(backend, pem).await?;
         println!(
             "hardware_root_ca set from {}",
             hardware_root_ca.unwrap_or_default()
         );
     }
     if let Some(pem) = intermediate_ca_pem {
-        core.set_hardware_intermediate_ca(pem).await?;
+        core.set_hardware_intermediate_ca(backend, pem).await?;
         println!(
             "hardware_intermediate_ca set from {}",
             hardware_intermediate_ca.unwrap_or_default()
         );
     }
     if let (Some(m), Some(spec)) = (trust_entry, trust_measurement.as_deref()) {
-        let added = core.trust_measurement_spec(spec.to_string()).await?;
+        let added = core
+            .trust_measurement_spec(backend, spec.to_string())
+            .await?;
         let (measurement, config_hash) = m.identity();
         if added {
             println!(
@@ -2800,16 +3433,32 @@ async fn configure_trust(
         }
     }
     if clear_trusted_measurements {
-        core.clear_trusted_measurements().await?;
+        core.clear_trusted_measurements(backend).await?;
         println!("trusted_measurements override removed (using the trust-root pin)");
     }
+    if let Some(json) = trust_pin_json {
+        if core.trust_engine_pin(backend, json).await? {
+            println!("added a trusted pin to `{backend}` (it replaces the compiled engine pins)");
+        } else {
+            println!("pin already trusted by `{backend}`");
+        }
+    }
     if let Some(key) = untrust_key {
-        let removed = core.untrust_measurement(key.clone()).await?;
+        let removed = core.untrust_measurement(backend, key.clone()).await?;
         if removed {
             println!("removed trusted measurement ({key})");
         } else {
             println!("measurement not found ({key})");
         }
+    }
+    if let Some(separator) = separator {
+        core.set_domain_separator(backend, Some(separator.clone()))
+            .await?;
+        println!("domain_separator set to {separator}");
+    }
+    if clear_domain_separator {
+        core.set_domain_separator(backend, None).await?;
+        println!("domain_separator override removed (using the built-in one)");
     }
     Ok(())
 }
@@ -2818,17 +3467,84 @@ async fn configure_trust(
 mod tests {
     use super::*;
 
-    /// The default model on a fresh profile is not downloaded; the hint
-    /// names the command that downloads it.
+    /// A local model this profile has not added: the hint names both ways to
+    /// get one.
     #[test]
-    fn a_curated_model_that_is_not_downloaded_hints_its_download_command() {
-        let hint = not_downloaded_hint(eidola_app_core::config::DEFAULT_MODEL);
+    fn a_model_that_is_not_added_hints_how_to_add_one() {
+        let hint = not_downloaded_hint();
+        assert!(hint.contains("`eidola model add <name>`"), "{hint}");
+        assert!(hint.contains("`eidola model download <url>`"), "{hint}");
+    }
+
+    fn detected(
+        source: eidola_app_core::LocalModelSource,
+        locator: &str,
+        path: &str,
+    ) -> eidola_app_core::DetectedLocalModel {
+        eidola_app_core::DetectedLocalModel {
+            spec: eidola_app_core::LocalModelSpec {
+                source,
+                root: Some("/root".into()),
+                locator: locator.into(),
+            },
+            path: path.into(),
+            parts: 1,
+            size_bytes: 4_000_000_000,
+            display_name: "Llama 3".into(),
+            architecture: Some("llama".into()),
+            quantization: Some("Q4_K_M".into()),
+            added_as: None,
+        }
+    }
+
+    /// `model add` takes the name `scan` prints — an Ollama name, a Hugging
+    /// Face locator, a path — and refuses to guess between two files a
+    /// relative locator could name.
+    #[test]
+    fn add_finds_a_detected_model_by_the_name_scan_prints() {
+        use eidola_app_core::LocalModelSource::{Folder, HuggingFace, Ollama};
+        let found = [
+            detected(Ollama, "llama3:latest", "/o/blobs/sha256-1"),
+            detected(HuggingFace, "org/r@main:r.gguf", "/hf/r.gguf"),
+            detected(Folder, "m.gguf", "/a/m.gguf"),
+            detected(Folder, "m.gguf", "/b/m.gguf"),
+        ];
+        let by = |arg: &str| choose_detected(&found, arg, None).map(|d| d.map(|d| d.path.clone()));
+        assert_eq!(by("llama3:latest"), Ok(Some("/o/blobs/sha256-1".into())));
+        assert_eq!(by("org/r@main:r.gguf"), Ok(Some("/hf/r.gguf".into())));
+        assert_eq!(by("/a/m.gguf"), Ok(Some("/a/m.gguf".into())));
+        assert_eq!(by("nothing"), Ok(None));
+        assert!(by("m.gguf").is_err(), "two folders hold an m.gguf");
+        let lines = scan_lines(&found);
+        assert!(lines[0].starts_with("ollama"), "{lines:?}");
+        assert!(lines[0].contains("llama3:latest"), "{lines:?}");
+        assert!(lines[0].contains("not added"), "{lines:?}");
+        assert!(lines[1].contains("Llama 3, llama, Q4_K_M"), "{lines:?}");
         assert!(
-            hint.contains("`eidola model download gemma-4-e4b`"),
-            "{hint}"
+            lines[4].contains("/a/m.gguf"),
+            "a folder's file is named by its path"
         );
-        let other = not_downloaded_hint("mine@local");
-        assert!(other.contains("`eidola model download <url>`"), "{other}");
+    }
+
+    /// Under a row whose file is not the accepted one, `model list` says so
+    /// and names the way out.
+    #[test]
+    fn a_changed_or_missing_model_is_said_under_its_row() {
+        use eidola_app_core::LocalModelIntegrity;
+        let row = |integrity| LocalModelInfo {
+            integrity: Some(integrity),
+            ..model("m@local", LocalModelStatus::Available)
+        };
+        assert_eq!(integrity_line(&row(LocalModelIntegrity::Intact)), None);
+        let changed = integrity_line(&row(LocalModelIntegrity::Changed {
+            found_sha256: "b".repeat(64),
+        }))
+        .unwrap();
+        assert!(changed.contains(&"b".repeat(64)), "{changed}");
+        assert!(changed.contains("eidola model accept m@local"), "{changed}");
+        let missing = integrity_line(&row(LocalModelIntegrity::Missing)).unwrap();
+        assert!(missing.contains("/models/m.gguf"), "{missing}");
+        assert!(integrity_line(&row(LocalModelIntegrity::Unverified)).is_some());
     }
 
     /// A conversion whose answer was lost leaves nothing in flight, so the
@@ -2991,9 +3707,7 @@ mod tests {
             );
         }
     }
-    use eidola_app_core::{
-        ExternalEngineBackend, LocalModelInfo, LocalModelStatus, LocalModelsState, RunningEngine,
-    };
+    use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState, RunningEngine};
 
     fn finished_turn(truncated: bool) -> eidola_app_core::ChatResult {
         eidola_app_core::ChatResult {
@@ -3234,7 +3948,7 @@ mod tests {
         );
         // And the section below adds nothing for it either — an engine in no
         // registry is spoken for by nobody. The table tells one story.
-        assert!(unaccounted_engines(&[], &state(vec![row], vec![])).is_empty());
+        assert!(unaccounted_engines(&[], &state(vec![row])).is_empty());
     }
 
     #[test]
@@ -3404,6 +4118,15 @@ mod tests {
             status,
             last_error: None,
             on_disk: true,
+            spec: Some(eidola_app_core::LocalModelSpec {
+                source: eidola_app_core::LocalModelSource::Store,
+                root: Some("/models".into()),
+                locator: format!("{slug}.gguf"),
+            }),
+            origin: eidola_app_core::LocalModelOrigin::Managed,
+            path: Some(format!("/models/{slug}.gguf")),
+            sha256: Some("a".repeat(64)),
+            integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
         }
     }
 
@@ -3414,39 +4137,28 @@ mod tests {
             size_bytes: None,
             last_error: last_error.map(str::to_string),
             on_disk: false,
+            spec: None,
+            path: None,
+            sha256: None,
+            integrity: None,
             ..model(id, status)
         }
     }
 
-    fn state(
-        models: Vec<LocalModelInfo>,
-        external: Vec<ExternalEngineBackend>,
-    ) -> LocalModelsState {
+    fn state(models: Vec<LocalModelInfo>) -> LocalModelsState {
         LocalModelsState {
             engine_path: Some("/usr/bin/llama-server".into()),
             models,
-            external,
+            folders: Vec::new(),
         }
     }
 
-    fn backend(id: &str, models: Vec<LocalModelInfo>) -> ExternalEngineBackend {
-        ExternalEngineBackend {
-            backend_id: id.to_string(),
-            display_name: id.to_string(),
-            enabled: true,
-            models_dir: "/models".into(),
-            engine_path: None,
-            auto_start: true,
-            models,
-        }
-    }
-
-    /// The whole point: the scan lost the file, the registry did not lose the
-    /// engine, and the listing must say so.
+    /// The whole point: the model's row is gone, the registry did not lose
+    /// the engine, and the listing must say so.
     #[test]
     fn an_engine_whose_file_vanished_is_reported_as_orphaned() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(vec![], vec![]);
+        let snapshot = state(vec![]);
 
         let out = unaccounted_engines(&running, &snapshot);
 
@@ -3460,24 +4172,21 @@ mod tests {
             }]
         );
         assert!(out[0].line().contains("127.0.0.1:52341"));
-        assert!(out[0].line().contains("backing file missing"));
+        assert!(out[0].line().contains("model or file missing"));
     }
 
     /// The normal case must add no noise: a loaded model already has its row.
     #[test]
     fn an_engine_the_table_already_shows_adds_nothing() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![model(
-                "gemma@local",
-                LocalModelStatus::Loaded {
-                    port: 52341,
-                    context_tokens: 4096,
-                    pinned: false,
-                },
-            )],
-            vec![],
-        );
+        let snapshot = state(vec![model(
+            "gemma@local",
+            LocalModelStatus::Loaded {
+                port: 52341,
+                context_tokens: 4096,
+                pinned: false,
+            },
+        )]);
 
         assert!(unaccounted_engines(&running, &snapshot).is_empty());
     }
@@ -3486,39 +4195,9 @@ mod tests {
     #[test]
     fn a_warming_engine_the_table_shows_adds_nothing() {
         let running = vec![engine("gemma@local", 52341, false)];
-        let snapshot = state(
-            vec![model("gemma@local", LocalModelStatus::Loading)],
-            vec![],
-        );
+        let snapshot = state(vec![model("gemma@local", LocalModelStatus::Loading)]);
 
         assert!(unaccounted_engines(&running, &snapshot).is_empty());
-    }
-
-    /// An engine on a `llamacpp` backend is invisible to this listing (which
-    /// prints only the managed store), so it earns a line — but its file is
-    /// right there, so it is not an orphan.
-    #[test]
-    fn an_external_backend_engine_is_listed_but_not_orphaned() {
-        let running = vec![engine("qwen@work", 52350, true)];
-        let snapshot = state(
-            vec![],
-            vec![backend(
-                "work",
-                vec![model(
-                    "qwen@work",
-                    LocalModelStatus::Loaded {
-                        port: 52350,
-                        context_tokens: 4096,
-                        pinned: false,
-                    },
-                )],
-            )],
-        );
-
-        let out = unaccounted_engines(&running, &snapshot);
-        assert_eq!(out.len(), 1);
-        assert!(!out[0].orphaned);
-        assert!(!out[0].line().contains("backing file missing"));
     }
 
     /// A stale `Available` row (the scan ran before the engine registered)
@@ -3532,16 +4211,13 @@ mod tests {
     #[test]
     fn a_row_that_does_not_claim_to_be_running_does_not_speak_for_the_engine() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![model(
-                "gemma@local",
-                LocalModelStatus::Downloading {
-                    received: 1_000,
-                    total: Some(1_000_000_000),
-                },
-            )],
-            vec![],
-        );
+        let snapshot = state(vec![model(
+            "gemma@local",
+            LocalModelStatus::Downloading {
+                received: 1_000,
+                total: Some(1_000_000_000),
+            },
+        )]);
 
         let out = unaccounted_engines(&running, &snapshot);
         assert_eq!(out.len(), 1);
@@ -3556,10 +4232,7 @@ mod tests {
     #[test]
     fn a_row_the_registry_has_since_started_an_engine_for_is_promoted() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![model("gemma@local", LocalModelStatus::Available)],
-            vec![],
-        );
+        let snapshot = state(vec![model("gemma@local", LocalModelStatus::Available)]);
 
         let row = &snapshot.models[0];
         assert_eq!(
@@ -3582,10 +4255,7 @@ mod tests {
     #[test]
     fn a_row_whose_engine_has_only_just_spawned_is_promoted_to_loading() {
         let running = vec![engine("gemma@local", 52341, false)];
-        let snapshot = state(
-            vec![model("gemma@local", LocalModelStatus::Available)],
-            vec![],
-        );
+        let snapshot = state(vec![model("gemma@local", LocalModelStatus::Available)]);
 
         assert_eq!(
             reconciled_status(&snapshot.models[0], &running),
@@ -3601,22 +4271,19 @@ mod tests {
     #[test]
     fn a_re_download_of_the_deleted_slug_does_not_talk_away_the_orphan_flag() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![synthetic(
-                "gemma@local",
-                LocalModelStatus::Downloading {
-                    received: 1_000,
-                    total: Some(1_000_000_000),
-                },
-                None,
-            )],
-            vec![],
-        );
+        let snapshot = state(vec![synthetic(
+            "gemma@local",
+            LocalModelStatus::Downloading {
+                received: 1_000,
+                total: Some(1_000_000_000),
+            },
+            None,
+        )]);
 
         let out = unaccounted_engines(&running, &snapshot);
         assert_eq!(out.len(), 1);
         assert!(out[0].orphaned);
-        assert!(out[0].line().contains("backing file missing"));
+        assert!(out[0].line().contains("model or file missing"));
     }
 
     /// The same, one step later: the re-download failed, leaving a row that
@@ -3624,48 +4291,20 @@ mod tests {
     #[test]
     fn a_failed_re_download_row_does_not_talk_away_the_orphan_flag() {
         let running = vec![engine("gemma@local", 52341, true)];
-        let snapshot = state(
-            vec![synthetic(
-                "gemma@local",
-                LocalModelStatus::Available,
-                Some("connection reset"),
-            )],
-            vec![],
-        );
+        let snapshot = state(vec![synthetic(
+            "gemma@local",
+            LocalModelStatus::Available,
+            Some("connection reset"),
+        )]);
 
         let out = unaccounted_engines(&running, &snapshot);
         assert_eq!(out.len(), 1);
         assert!(out[0].orphaned);
     }
 
-    /// The catalog marker answers "is this file here", so it reads the same
-    /// evidence: a failed download of a catalog entry leaves a row named
-    /// exactly like the entry, and calling that installed hides the retry.
-    #[test]
-    fn a_catalog_entry_is_installed_only_when_its_file_is() {
-        let real = model("gemma-4-E2B_q4_0-it@local", LocalModelStatus::Available);
-        assert!(catalog_installed(
-            std::slice::from_ref(&real),
-            "gemma-4-E2B_q4_0-it.gguf"
-        ));
-
-        let failed = synthetic(
-            "gemma-4-E2B_q4_0-it@local",
-            LocalModelStatus::Available,
-            Some("connection reset"),
-        );
-        assert!(!catalog_installed(
-            std::slice::from_ref(&failed),
-            "gemma-4-E2B_q4_0-it.gguf"
-        ));
-    }
-
     #[test]
     fn nothing_running_says_nothing() {
-        let snapshot = state(
-            vec![model("gemma@local", LocalModelStatus::Available)],
-            vec![],
-        );
+        let snapshot = state(vec![model("gemma@local", LocalModelStatus::Available)]);
         assert!(unaccounted_engines(&[], &snapshot).is_empty());
     }
 
@@ -3753,25 +4392,158 @@ mod tests {
             .clone()
     }
 
-    /// The credentials `config.toml` holds at this instant, named the way the
-    /// answering side names them.
-    fn fingerprint_at(config: &std::path::Path) -> Option<String> {
-        eidola_app_core::config::account_fingerprint(&eidola_app_core::config::Config::load_from(
-            config,
-        ))
+    /// The account a scripted app holds: the pair it answers
+    /// `account.fingerprint` from, which a test changes mid-round-trip.
+    type Held = Arc<Mutex<Option<(String, String)>>>;
+
+    fn held(id: &str, secret: &str) -> Held {
+        Arc::new(Mutex::new(Some((id.into(), secret.into()))))
     }
 
-    fn write_account(config: &std::path::Path, id: &str, secret: &str) {
-        std::fs::write(
-            config,
-            format!("account_id = \"{id}\"\naccount_secret = \"{secret}\"\n"),
-        )
-        .expect("write config");
+    /// The credentials `held` holds at this instant, named the way the
+    /// answering side names them.
+    fn fingerprint_at(held: &Held) -> Option<String> {
+        held.lock()
+            .expect("held")
+            .as_ref()
+            .map(|(id, secret)| eidola_app_core::config::fingerprint_of(id, secret))
+    }
+
+    fn write_account(held: &Held, id: &str, secret: &str) {
+        *held.lock().expect("held") = Some((id.into(), secret.into()));
+    }
+
+    /// The scripted app's answer to `account.fingerprint`: what it holds now.
+    fn fingerprint_answer(request: &Request, held: &Held) -> Vec<Response> {
+        vec![Response::end(
+            request.id,
+            &eidola_app_core::ipc::AccountFingerprintResult {
+                fingerprint: fingerprint_at(held),
+            },
+        )]
     }
 
     fn run_cli(session: &Session, args: &[&str]) -> Result<(), Failure> {
         let cli = Cli::parse_from(args);
         session.runtime().block_on(run(session, cli))
+    }
+
+    /// **`configure` writes nothing unless every input is valid.** An
+    /// invalid domain separator beside a base URL is refused before the URL
+    /// is written, and a backend that is not an Eidola one is refused before
+    /// any of its fields is: an OpenAI-compatible backend's URL is not moved
+    /// by a trust command.
+    #[test]
+    fn configure_refuses_every_input_before_it_writes_any() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session =
+            Session::open(dir.path().into(), dir.path().join("data"), false).expect("embedded");
+        let core = session.local("the test").expect("embedded");
+        let base_url = |backend: &str| {
+            session
+                .runtime()
+                .block_on(core.list_backends())
+                .expect("backends")
+                .into_iter()
+                .find(|b| b.id == backend)
+                .and_then(|b| b.base_url)
+        };
+        let before = base_url("eidola");
+
+        for bad in ["bad", "ACT-v1:too:few", "   "] {
+            assert!(
+                run_cli(
+                    &session,
+                    &[
+                        "eidola",
+                        "configure",
+                        "--base-url",
+                        "https://moved.example",
+                        "--domain-separator",
+                        bad,
+                    ],
+                )
+                .is_err(),
+                "{bad:?} was taken as a domain separator"
+            );
+        }
+        assert_eq!(base_url("eidola"), before, "the base URL moved anyway");
+        let state = session
+            .runtime()
+            .block_on(core.account_state("eidola"))
+            .expect("account");
+        assert_eq!(
+            state.domain_separator,
+            eidola_app_core::config::DEFAULT_DOMAIN_SEPARATOR
+        );
+
+        session
+            .runtime()
+            .block_on(core.add_backend(eidola_app_core::NewBackend {
+                id: "my-openai".into(),
+                kind: eidola_app_core::BackendKind::OpenAi,
+                display_name: String::new(),
+                base_url: Some("https://openai.example".into()),
+                api_key: None,
+                model_overrides: None,
+            }))
+            .expect("an OpenAI-compatible backend");
+        assert!(
+            run_cli(
+                &session,
+                &[
+                    "eidola",
+                    "configure",
+                    "--backend",
+                    "my-openai",
+                    "--base-url",
+                    "https://moved.example",
+                    "--trust-measurement",
+                    "not-a-measurement",
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            run_cli(
+                &session,
+                &[
+                    "eidola",
+                    "configure",
+                    "--backend",
+                    "my-openai",
+                    "--base-url",
+                    "https://moved.example",
+                    "--clear-hardware-root-ca",
+                ],
+            )
+            .is_err(),
+            "a trust command was taken for an OpenAI-compatible backend"
+        );
+        assert_eq!(
+            base_url("my-openai").as_deref(),
+            Some("https://openai.example"),
+            "an OpenAI-compatible backend's URL was moved by a trust command"
+        );
+
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "configure",
+                "--domain-separator",
+                " ACT-v1:eidola:inference:staging:2026-03-05 ",
+            ],
+        )
+        .expect("a valid separator, trimmed");
+        let state = session
+            .runtime()
+            .block_on(core.account_state("eidola"))
+            .expect("account");
+        assert_eq!(
+            state.domain_separator,
+            "ACT-v1:eidola:inference:staging:2026-03-05"
+        );
     }
 
     /// `configure --transport` beside a running app is the app's to apply:
@@ -3883,14 +4655,12 @@ mod tests {
             let row = eidola_app_core::BackendInfo {
                 id: "eidola".into(),
                 kind: eidola_app_core::BackendKind::Eidola,
+                role: Some(eidola_app_core::EidolaRole::Gateway),
                 display_name: "Eidola".into(),
                 enabled: true,
                 base_url: None,
                 has_api_key: false,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 transport: setting.clone(),
                 resolved_transport: resolved.clone(),
                 created_at: 0,
@@ -3934,14 +4704,12 @@ mod tests {
         let mut row = eidola_app_core::BackendInfo {
             id: "ext".into(),
             kind: eidola_app_core::BackendKind::OpenAi,
+            role: None,
             display_name: "ext".into(),
             enabled: true,
             base_url: Some("https://api.example".into()),
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::Default,
             resolved_transport: eidola_app_core::BackendTransport::Tor,
             created_at: 0,
@@ -3984,11 +4752,13 @@ mod tests {
         // configured when it went out; printing it would offer to fund an
         // account whose secret this machine no longer holds.
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("config.toml");
-        write_account(&config, "before", "s1");
+        let config = held("before", "s1");
         let minted_for = fingerprint_at(&config);
         let replaced = config.clone();
         let (server, seen) = scripted_app(dir.path(), move |request| {
+            if request.verb == "account.fingerprint" {
+                return fingerprint_answer(request, &replaced);
+            }
             if request.verb == "account.checkout" {
                 write_account(&replaced, "after", "s2");
             }
@@ -4009,7 +4779,10 @@ mod tests {
                 other.map(|_| ())
             ),
         }
-        assert_eq!(verbs(&seen), vec!["hello", "account.checkout"]);
+        assert_eq!(
+            verbs(&seen),
+            vec!["hello", "account.checkout", "account.fingerprint"]
+        );
         drop(session);
         server.join().expect("the server ends with the connection");
     }
@@ -4023,11 +4796,12 @@ mod tests {
         // the side that signed the request knows what it signed with, so that
         // is what the profile is checked against.
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("config.toml");
-        write_account(&config, "ours", "s1");
-        let restored = std::fs::read(&config).expect("the account we start and end with");
+        let config = held("ours", "s1");
         let swap = config.clone();
         let (server, _seen) = scripted_app(dir.path(), move |request| {
+            if request.verb == "account.fingerprint" {
+                return fingerprint_answer(request, &swap);
+            }
             let mut minted_for = None;
             if request.verb == "account.checkout" {
                 // Someone else's account was configured when the request was
@@ -4035,7 +4809,7 @@ mod tests {
                 write_account(&swap, "theirs", "s2");
                 minted_for = fingerprint_at(&swap);
                 // … and ours was put back before the answer arrived.
-                std::fs::write(&swap, &restored).expect("restore the account");
+                write_account(&swap, "ours", "s1");
             }
             vec![Response::end(
                 request.id,
@@ -4048,7 +4822,10 @@ mod tests {
 
         let session = client_session(dir.path());
         assert_eq!(
-            session.account_fingerprint(),
+            session
+                .runtime()
+                .block_on(session.account_fingerprint(None))
+                .expect("the app answers"),
             fingerprint_at(&config),
             "the profile ends where it started, which is the whole trap"
         );
@@ -4067,10 +4844,12 @@ mod tests {
     #[test]
     fn a_checkout_link_for_the_account_still_configured_is_offered() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("config.toml");
-        write_account(&config, "same", "s1");
+        let config = held("same", "s1");
         let minted_for = fingerprint_at(&config);
         let (server, _seen) = scripted_app(dir.path(), move |request| {
+            if request.verb == "account.fingerprint" {
+                return fingerprint_answer(request, &config);
+            }
             vec![Response::end(
                 request.id,
                 &AccountCheckoutResult {
@@ -4096,9 +4875,11 @@ mod tests {
         // defeats. So the link is not exposed, and the reason is the build,
         // not the account.
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("config.toml");
-        write_account(&config, "ours", "s1");
+        let config = held("ours", "s1");
         let (server, _seen) = scripted_app(dir.path(), move |request| {
+            if request.verb == "account.fingerprint" {
+                return fingerprint_answer(request, &config);
+            }
             vec![Response::end(
                 request.id,
                 &AccountCheckoutResult {
@@ -4220,5 +5001,267 @@ mod tests {
                 "the claim expectations are the app's too, not only its version: {note}"
             );
         }
+    }
+
+    /// What decides where prompts may go, and the account's secret, stay
+    /// with the process holding the profile: beside a running app, adding,
+    /// removing and restoring a gateway and exporting its account are refused
+    /// by name, and nothing but the greeting is sent.
+    #[test]
+    fn gateway_membership_and_the_account_secret_are_refused_beside_a_running_app() {
+        for args in [
+            &[
+                "eidola",
+                "backend",
+                "add",
+                "eidola",
+                "gw-2",
+                "--base-url",
+                "https://x",
+            ][..],
+            &["eidola", "backend", "remove", "gw-2", "--keep-account"],
+            &["eidola", "backend", "restore", "gw-2"],
+            &[
+                "eidola",
+                "account",
+                "--backend",
+                "gw-2",
+                "export",
+                "--stdout",
+            ],
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (server, seen) = scripted_app(dir.path(), |request| {
+                vec![Response::end(request.id, &eidola_app_core::ipc::Done {})]
+            });
+            let session = client_session(dir.path());
+            match run_cli(&session, args) {
+                Err(Failure::EmbeddedOnly { .. }) => {}
+                other => panic!("{args:?} was not refused by name: {:?}", other.map(|_| ())),
+            }
+            assert_eq!(verbs(&seen), vec!["hello"], "{args:?} sent something");
+            drop(session);
+            server.join().expect("the server ends with the connection");
+        }
+    }
+
+    /// A gateway's life through the CLI, with the profile here: added on the
+    /// build's pins but for its URL, its account linked, the plain removal
+    /// refused for holding it, the explicit one keeping it, the id refused
+    /// to a new configuration, the restore bringing it back, and the
+    /// account's secret exported to an owner-only file.
+    #[test]
+    fn a_gateway_is_added_removed_knowingly_restored_and_exported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = Session::open(dir.path().into(), dir.path().into(), true).expect("embedded");
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "backend",
+                "add",
+                "eidola",
+                "gw-2",
+                "--base-url",
+                "http://127.0.0.1:9",
+            ],
+        )
+        .expect("added");
+        let core = session.local("the test").expect("embedded");
+        let trust = session
+            .runtime()
+            .block_on(core.eidola_trust("gw-2"))
+            .expect("its trust bundle");
+        assert!(trust.base_url_is_override && !trust.trusted_measurements_are_override);
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "account",
+                "--backend",
+                "gw-2",
+                "configure",
+                "--id",
+                "acct",
+                "--secret",
+                "s3cret",
+            ],
+        )
+        .expect("linked");
+        match run_cli(&session, &["eidola", "backend", "remove", "gw-2"]) {
+            Err(Failure::App(AppError::BackendHeld { holdings, .. })) => {
+                assert!(holdings.account)
+            }
+            other => panic!("removed unasked: {:?}", other.map(|_| ())),
+        }
+        let file = dir.path().join("kept.toml");
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "account",
+                "--backend",
+                "gw-2",
+                "export",
+                "--file",
+                file.to_str().unwrap(),
+            ],
+        )
+        .expect("exported");
+        let text = std::fs::read_to_string(&file).expect("the file");
+        assert!(text.contains("s3cret") && text.contains("gw-2"), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "the file is the owner's alone");
+        }
+        assert!(
+            run_cli(
+                &session,
+                &[
+                    "eidola",
+                    "account",
+                    "--backend",
+                    "gw-2",
+                    "export",
+                    "--file",
+                    file.to_str().unwrap()
+                ],
+            )
+            .is_err(),
+            "an export overwrote a file"
+        );
+        run_cli(
+            &session,
+            &["eidola", "backend", "remove", "gw-2", "--keep-account"],
+        )
+        .expect("removed knowingly");
+        match run_cli(&session, &["eidola", "backend", "add", "eidola", "gw-2"]) {
+            Err(Failure::App(AppError::BackendRestorable { .. })) => {}
+            other => panic!("revived over its account: {:?}", other.map(|_| ())),
+        }
+        run_cli(&session, &["eidola", "backend", "restore", "gw-2"]).expect("restored");
+        let account = session
+            .runtime()
+            .block_on(core.account_state("gw-2"))
+            .expect("its account");
+        assert_eq!(account.account_id.as_deref(), Some("acct"));
+        match run_cli(&session, &["eidola", "backend", "remove", "eidola"]) {
+            Err(Failure::App(AppError::Config { .. })) => {}
+            other => panic!("the seeded gateway was removed: {:?}", other.map(|_| ())),
+        }
+    }
+
+    /// A direct engine's status: its URL, whether a token is set, and the
+    /// pins it is verified against, with the weights each compiled one is
+    /// bound to.
+    #[test]
+    fn a_direct_engines_status_names_its_pins_and_never_its_token() {
+        let backend = eidola_app_core::BackendInfo {
+            id: "node".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Engine),
+            display_name: "node".into(),
+            enabled: true,
+            base_url: Some("https://node.example".into()),
+            has_api_key: false,
+            model_overrides: None,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
+            created_at: 0,
+        };
+        let pin = eidola_app_core::EnginePinInfo {
+            measurement: eidola_app_core::MeasurementInfo {
+                platform: eidola_app_core::MeasurementPlatform::Tdx,
+                measurement: "m".into(),
+                host_data: "h".into(),
+                guest_policy: String::new(),
+            },
+            expected_gpus: Some(1),
+            pin_json: "{}".into(),
+            weights_sha256: Some("w".into()),
+        };
+        let trust = eidola_app_core::EngineTrust {
+            base_url: "https://node.example".into(),
+            has_token: true,
+            trusted_pins: vec![pin.clone()],
+            pins_are_override: false,
+            compiled_pins: vec![pin],
+            has_hardware_root_ca: false,
+            hardware_root_ca_pem: None,
+            has_hardware_intermediate_ca: false,
+            hardware_intermediate_ca_pem: None,
+        };
+        assert_eq!(
+            engine_status_lines(&backend, &trust),
+            vec![
+                "backend node (direct engine):",
+                "  base_url: https://node.example",
+                "  token: <set>",
+                "  trusted_pins: (this build's engine pins)",
+                "    - tdx.measurement = m",
+                "      tdx.config_sha256 = h",
+                "      expected_gpus = 1",
+                "      weights = sha256:w",
+                "  hardware_root_ca: <not set>",
+                "  hardware_intermediate_ca: <not set>",
+            ]
+        );
+    }
+
+    /// The status lines for a gateway beside the default one: a heading, then
+    /// the default one's keys, indented.
+    #[test]
+    fn a_second_gateways_status_names_its_trust_bundle_and_account() {
+        let backend = eidola_app_core::BackendInfo {
+            id: "gw-2".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
+            display_name: "gw-2".into(),
+            enabled: false,
+            base_url: Some("https://gw.example".into()),
+            has_api_key: false,
+            model_overrides: None,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
+            created_at: 0,
+        };
+        let trust = eidola_app_core::EidolaTrust {
+            base_url: "https://gw.example".into(),
+            base_url_pin: "https://pin.example".into(),
+            base_url_is_override: true,
+            trusted_measurements: Vec::new(),
+            trusted_measurements_are_override: false,
+            pinned_measurement: eidola_app_core::MeasurementInfo {
+                platform: eidola_app_core::MeasurementPlatform::SevSnp,
+                measurement: "m".into(),
+                host_data: "h".into(),
+                guest_policy: "p".into(),
+            },
+            has_hardware_root_ca: true,
+            hardware_root_ca_pem: None,
+            has_hardware_intermediate_ca: false,
+            hardware_intermediate_ca_pem: None,
+        };
+        let account = eidola_app_core::AccountState {
+            backend_id: "gw-2".into(),
+            account_id: None,
+            account_secret: None,
+            domain_separator: String::new(),
+            fingerprint: None,
+        };
+        assert_eq!(
+            gateway_status_lines(&backend, &trust, &account),
+            vec![
+                "backend gw-2: (disabled)",
+                "  base_url: https://gw.example (override; pin is https://pin.example)",
+                "  account_id: <not set>",
+                "  account_secret: <not set>",
+                "  trusted_measurements: (built-in pin)",
+                "  hardware_root_ca: <set>",
+                "  hardware_intermediate_ca: <not set>",
+            ]
+        );
     }
 }

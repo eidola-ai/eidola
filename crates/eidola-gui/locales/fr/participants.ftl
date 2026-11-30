@@ -10,3 +10,8 @@ participants-router-list = Modèles de routage
 # « Aucun » plutôt que « Désactivé » : l'absence de routeur est le choix par
 # défaut, pas une fonctionnalité coupée.
 participants-router-off = Aucun
+
+participants-model-updated = Modèle mis à jour : { $tag } désigne désormais des poids plus récents.
+participants-model-updated-local = Modèle mis à jour : { $tag } est un autre fichier que celui de la dernière réponse de cet agent.
+participants-model-dismiss-update = Ignorer
+participants-model-dismiss-update-for = Ignorer la mise à jour du modèle de { $name }

@@ -145,7 +145,7 @@ impl PipeClient {
         let mut response = match deadline {
             Some(deadline) => rt::timeout_at(deadline, sent)
                 .await
-                .map_err(|_| Error::request("operation timed out"))??,
+                .map_err(|_| Error::timed_out())??,
             None => sent.await?,
         };
         response.deadline = deadline;
@@ -600,7 +600,7 @@ impl PipeResponse {
                         Some(deadline) => match rt::timeout_at(deadline, next).await {
                             Ok(frame) => frame,
                             Err(_) => {
-                                return Some((Err(Error::request("operation timed out")), None));
+                                return Some((Err(Error::timed_out()), None));
                             }
                         },
                         None => next.await,

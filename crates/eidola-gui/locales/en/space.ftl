@@ -72,14 +72,24 @@ space-error-model-unavailable = { $model } is no longer offered by its backend, 
 # sent and charged, so do not say that nothing at all was sent or charged.
 space-error-hold-exceeds-denomination = This reply could cost more than a single request is allowed to hold, so the request was not sent and nothing was charged for it. Adding credit won’t change that — try a shorter conversation or a different model.
 # Shown in the conversation's recovery notice when the model this turn would
-# have used runs on this computer but has not been downloaded — what a new
-# profile meets first, since its default agent uses an on-device model. Says
-# that nothing was sent, and the two ways on: download that model, or choose
-# another one. Retry stays offered, for after the download.
-# TRANSLATORS: $model is the model's display name (e.g. "Gemma 4 E4B") or, for
-# a model with none, its id. Leave it verbatim. "Settings ▸ Backends ▸ Local"
-# names the app's own menus; use the translated names those menus show.
-space-error-local-model-not-downloaded = { $model } runs on this computer but isn't downloaded yet, so nothing was sent. Download it in Settings ▸ Backends ▸ Local, or pick a different model, then try again.
+# have used runs on this computer but is not one of the models added there
+# (never added, or forgotten since). Says that nothing was sent, and the ways
+# on: add or download a model, or choose another one. Retry stays offered.
+# TRANSLATORS: $model is the model's id (e.g. "llama3:latest@local"). Leave it
+# verbatim. "Settings ▸ Backends ▸ Local" stays as written in every locale:
+# the Settings navigation it points through is still English.
+space-error-local-model-not-added = { $model } runs on this computer but isn't one of the models added there, so nothing was sent. Add or download a model in Settings ▸ Backends ▸ Local, or pick a different one, then try again.
+# Shown when an added on-device model's file is no longer where it was added
+# from (deleted, moved, or its Ollama tag removed). Not a change: nothing was
+# sent, and the file coming back is what lifts it.
+# TRANSLATORS: $model is the model's id and $path the file it was added with.
+# Leave both verbatim.
+space-error-local-model-missing = { $model }'s file isn't there any more ({ $path }), so nothing was sent. Put it back, or forget the model in Settings ▸ Backends ▸ Local and pick a different one.
+# Shown when an added on-device model's file now holds different bytes than
+# the ones accepted when it was added (rewritten, or an Ollama tag or Hugging
+# Face ref that moved). Nothing loads it until the new file is accepted.
+# TRANSLATORS: $model is the model's id. Leave it verbatim.
+space-error-local-model-changed = { $model }'s file has changed since it was added, so nothing was sent. If you meant to change it, accept the new file in Settings ▸ Backends ▸ Local; otherwise put the old one back.
 # A quiet marker beneath a response a regeneration was asked for while one was
 # already running against it somewhere this window cannot see. Not a failure:
 # the first one is still going, and its result will arrive here.

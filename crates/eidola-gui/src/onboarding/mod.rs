@@ -73,6 +73,10 @@ use crate::space_view::nav::{ease_out_cubic, proximity_snap_target, snap_duratio
 use crate::stores::Stores;
 use crate::titlebar;
 
+/// Onboarding is about the seeded gateway: its account is the one Get
+/// Started creates or links.
+const GATEWAY: &str = eidola_app_core::EIDOLA_BACKEND_ID;
+
 mod slides;
 
 /// The identity of a terms snapshot **for consent purposes**: every document
@@ -254,6 +258,13 @@ impl OnboardingView {
         let secret_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholders.1.clone()));
 
+        // Closing the window, however it closes, leaves the account setup
+        // its steps entered: a gateway they turned on goes off again unless
+        // an account came of them.
+        cx.on_release(|this: &mut Self, cx| {
+            this.stores.account.read(cx).leave_account_setup(GATEWAY);
+        })
+        .detach();
         let _subs = vec![
             cx.observe(&stores.account, |_, _, cx| cx.notify()),
             cx.observe(&stores.config, |_, _, cx| cx.notify()),
@@ -446,14 +457,16 @@ impl OnboardingView {
         if next == Slide::Purchase {
             self.stores
                 .account
-                .update(cx, |s, cx| s.refresh_subscription(cx));
+                .update(cx, |s, cx| s.refresh_subscription(GATEWAY, cx));
         }
         // The consent slide must show the versions creation will submit, so
         // the snapshot is fetched when the slide is revealed rather than held
         // from launch — the fresher it is, the less chance the server refuses
         // it as stale on the way back out.
         if next == Slide::CreateAccount {
-            self.stores.account.update(cx, |s, cx| s.refresh_terms(cx));
+            self.stores
+                .account
+                .update(cx, |s, cx| s.refresh_terms(GATEWAY, cx));
         }
         self.pending_scroll = Some(target);
         cx.notify();
@@ -606,7 +619,7 @@ impl OnboardingView {
             self.stores
                 .account
                 .read(cx)
-                .terms()
+                .terms(GATEWAY)
                 .value()
                 .map(|docs| consent_fingerprint(docs))
         } else {
@@ -627,7 +640,7 @@ impl OnboardingView {
     /// It is re-evaluated at the click, not cached from the render, so a
     /// refresh landing between the two is caught too.
     fn consented_terms(&self, cx: &App) -> Option<Vec<TermsDocument>> {
-        let documents = self.stores.account.read(cx).terms().value()?.clone();
+        let documents = self.stores.account.read(cx).terms(GATEWAY).value()?.clone();
         let agreed_to = self.agreed_to.as_ref()?;
         (*agreed_to == consent_fingerprint(&documents)).then_some(documents)
     }
@@ -656,7 +669,7 @@ impl OnboardingView {
             .stores
             .account
             .read(cx)
-            .request_account_create(accepted_terms)
+            .request_account_create(GATEWAY, accepted_terms)
         else {
             // Stub / no backend: the in-flight marker is the observable state.
             return;
@@ -676,12 +689,12 @@ impl OnboardingView {
                         this.stores.config.update(cx, |c, cx| c.refresh(cx));
                         this.forget_account_scoped_view_state();
                         this.stores.account.update(cx, |s, cx| {
-                            s.refresh_prices(cx);
-                            s.refresh_balances(cx);
+                            s.refresh_prices(GATEWAY, cx);
+                            s.refresh_balances(GATEWAY, cx);
                             // The account this machine speaks for has just
                             // changed — drop what the last one owned and read
                             // the new one's standing.
-                            s.account_identity_changed(cx);
+                            s.account_identity_changed(GATEWAY, cx);
                         });
                         this.reveal(Slide::CreateAccount, Slide::NewAccount, cx);
                     }
@@ -715,7 +728,7 @@ impl OnboardingView {
             .stores
             .account
             .read(cx)
-            .request_verify_account(id, secret)
+            .request_verify_account(GATEWAY, id, secret)
         else {
             return;
         };
@@ -744,14 +757,14 @@ impl OnboardingView {
                 self.stores.config.update(cx, |c, cx| c.refresh(cx));
                 self.forget_account_scoped_view_state();
                 self.stores.account.update(cx, |s, cx| {
-                    s.set_balances(balances, cx);
-                    s.refresh_prices(cx);
+                    s.set_balances(GATEWAY, balances, cx);
+                    s.refresh_prices(GATEWAY, cx);
                     // Linking a *different* account changes whose
                     // subscription this is, and an Account pane already on
                     // screen has no other trigger to re-read: nothing on the
                     // bus invalidates that cell and activation only fires on
                     // a pane change.
-                    s.account_identity_changed(cx);
+                    s.account_identity_changed(GATEWAY, cx);
                 });
                 self.verify_result = Some(Ok(available));
             }
@@ -773,7 +786,12 @@ impl OnboardingView {
         // account while the request is in flight, so which credentials the
         // mint actually ran under is checked against this profile when the
         // link lands — see `mint_is_current`.
-        let Some(rx) = self.stores.account.read(cx).request_checkout(price_id) else {
+        let Some(rx) = self
+            .stores
+            .account
+            .read(cx)
+            .request_checkout(GATEWAY, price_id)
+        else {
             return;
         };
         self.checkout_task = Some(cx.spawn(async move |this, cx| {
@@ -896,6 +914,7 @@ impl OnboardingView {
     fn mint_is_current(&self, minted_for: &str, cx: &App) -> bool {
         let fallback = self.cached_credentials(cx);
         self.stores.account.read(cx).mint_is_current(
+            GATEWAY,
             minted_for,
             fallback.as_ref().map(|(i, s)| (i.as_str(), s.as_str())),
         )
@@ -1130,7 +1149,7 @@ impl OnboardingView {
             .into_any_element(),
             Slide::CreateAccount => {
                 let (documents, loading_documents, documents_error) = {
-                    let terms = self.stores.account.read(cx).terms();
+                    let terms = self.stores.account.read(cx).terms(GATEWAY);
                     (
                         terms.value().cloned(),
                         terms.is_loading(),
@@ -1154,7 +1173,9 @@ impl OnboardingView {
                     })),
                     on_create: Box::new(cx.listener(|this, _, _, cx| this.begin_create(cx))),
                     on_retry_documents: Box::new(cx.listener(|this, _, _, cx| {
-                        this.stores.account.update(cx, |s, cx| s.refresh_terms(cx));
+                        this.stores
+                            .account
+                            .update(cx, |s, cx| s.refresh_terms(GATEWAY, cx));
                     })),
                 }
                 .into_any_element()
@@ -1196,15 +1217,15 @@ impl OnboardingView {
                 // an existing subscription is Settings' job, so this slide
                 // says where rather than growing a second door.
                 let subscribed = account
-                    .subscription()
+                    .subscription(GATEWAY)
                     .value()
                     .is_some_and(|s| s.state == SubscriptionState::Active);
-                let prices = account.prices().value().cloned().unwrap_or_default();
+                let prices = account.prices(GATEWAY).value().cloned().unwrap_or_default();
                 slides::Purchase {
                     prose,
                     prices: plans::offered_plans(&prices, subscribed),
                     subscribed,
-                    loading: account.is_loading(),
+                    loading: account.is_loading(GATEWAY),
                     checkout_pending: self.checkout_pending.clone(),
                     checkout_error: self.checkout_error.clone(),
                     on_select,

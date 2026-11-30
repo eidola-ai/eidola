@@ -4,7 +4,7 @@
 //! A chore is a call the harness makes on its own behalf: routing a
 //! notification set ([`crate::router`]), summarizing a branch
 //! ([`crate::summaries`]). It routes through the ordinary backend registry, so
-//! an engine-backed reference (`local` / `llamacpp`) takes the zero-spend path
+//! a `local` reference takes the zero-spend path
 //! — no charge, no credential, no account — which is what makes a local chore
 //! runner genuinely free, while an `eidola` reference spends and settles a
 //! credential exactly like a turn's round would.
@@ -58,6 +58,9 @@ struct UtilityRoute {
     /// it; dropped on return.
     #[allow(dead_code)]
     engine_lease: Option<local_models::EngineLease>,
+    /// A direct engine's route: its weights, token and binding
+    /// ([`crate::direct_engine::EngineRoute`]).
+    engine: Option<crate::direct_engine::EngineRoute>,
 }
 
 /// Truncate to at most `max_bytes`, on a char boundary, marking the cut.
@@ -170,22 +173,13 @@ impl Inner {
     async fn open_utility_route(&self, target: &UtilityTarget) -> Result<UtilityRoute, AppError> {
         let backend = &target.backend;
         match target.kind {
-            backends::BackendKind::Local | backends::BackendKind::LlamaCpp => {
-                let (engine_url, _ctx, lease) = match self
-                    .local
-                    .lease_engine(&backend.id, &target.model)
-                {
+            backends::BackendKind::Local => {
+                // The change gate, as a turn passes it: an unadded, missing or
+                // changed model refuses before anything is sent.
+                self.gate_local_model_for_turn(&target.model).await?;
+                let leased = match self.local.lease_engine(&backend.id, &target.model) {
                     Some(leased) => leased,
                     None => {
-                        if target.kind == backends::BackendKind::LlamaCpp && !backend.auto_start {
-                            return Err(AppError::NotConfigured {
-                                message: format!(
-                                    "{} model `{}` is not loaded and backend `{}` has auto-start \
-                                     disabled",
-                                    target.chore, target.canonical, backend.id
-                                ),
-                            });
-                        }
                         self.load_local_model(&target.canonical).await?;
                         self.local
                             .lease_engine(&backend.id, &target.model)
@@ -199,11 +193,12 @@ impl Inner {
                 };
                 Ok(UtilityRoute {
                     client: self.completion_client()?,
-                    base_url: engine_url,
+                    base_url: leased.url,
                     wire_model: target.canonical.clone(),
                     pricing: None,
                     external_auth: None,
-                    engine_lease: Some(lease),
+                    engine_lease: Some(leased.lease),
+                    engine: None,
                 })
             }
             backends::BackendKind::OpenAi => {
@@ -223,16 +218,30 @@ impl Inner {
                     pricing: None,
                     external_auth: backend.api_key.as_ref().map(|k| format!("Bearer {k}")),
                     engine_lease: None,
+                    engine: None,
                 })
             }
             backends::BackendKind::Eidola => {
                 let conn = self.db_conn().await?;
-                let eidola =
-                    EidolaResolved::from_row(Some(backend), &backends::network(&conn).await?)?;
+                let eidola = EidolaResolved::from_row(
+                    &backend.id,
+                    Some(backend),
+                    &backends::network(&conn).await?,
+                )?;
                 // No attestation observer: the handshake is still verified,
                 // but a chore call writes no rows to hang a record from.
                 let client = self.build_client(&eidola, None).await?;
-                let models = fetch_models(&client, &eidola.base_url).await?;
+                // A direct engine says which weights it serves, listed from
+                // this build's catalog as its gateway would list them.
+                let (models, engine) = match eidola.role {
+                    backends::EidolaRole::Gateway => {
+                        (fetch_models(&client, &eidola.base_url).await?, None)
+                    }
+                    backends::EidolaRole::Engine => {
+                        let (route, _) = self.open_engine_route(&eidola, &client).await?;
+                        (self.engine_listing(&route), Some(route))
+                    }
+                };
                 // A chore's model reference goes stale exactly as a turn's
                 // does, and takes the same refusal (see
                 // [`AppError::ModelUnavailable`]). What each chore then does
@@ -250,10 +259,17 @@ impl Inner {
                 Ok(UtilityRoute {
                     client,
                     base_url: eidola.base_url.clone(),
-                    wire_model: target.model.clone(),
-                    pricing: Some(ChargePricing::from_catalog(&entry.pricing)),
+                    // A node is named by its weights; nothing is billed there.
+                    wire_model: match &engine {
+                        Some(route) => route.sha256.clone(),
+                        None => target.model.clone(),
+                    },
+                    pricing: engine
+                        .is_none()
+                        .then(|| ChargePricing::from_catalog(&entry.pricing)),
                     external_auth: None,
                     engine_lease: None,
+                    engine,
                 })
             }
         }
@@ -273,7 +289,6 @@ impl Inner {
         user: &str,
         max_completion_tokens: u32,
     ) -> Result<String, AppError> {
-        let cfg = self.load_config();
         let now = now_ms();
         let route = self.open_utility_route(target).await?;
 
@@ -300,8 +315,14 @@ impl Inner {
                     });
                 }
                 spend = Some(
-                    self.acquire_spend(&cfg, db_conn, charge, now, crate::Funding::MayConvert)
-                        .await?,
+                    self.acquire_spend(
+                        &target.backend.id,
+                        db_conn,
+                        charge,
+                        now,
+                        crate::Funding::MayConvert,
+                    )
+                    .await?,
                 );
                 None
             }
@@ -309,7 +330,7 @@ impl Inner {
 
         // A backend that answers chat only as a stream is asked for one, and
         // its answer assembled into the body read below (`whole_answer`).
-        let whole = WholeAnswer::for_backend(target.kind);
+        let whole = WholeAnswer::for_route(target.kind, route.engine.as_ref());
         let mut body = serde_json::json!({
             "model": route.wire_model,
             "messages": messages,
@@ -322,14 +343,30 @@ impl Inner {
             body["stream"] = true.into();
             request = request.header("Accept", "text/event-stream");
         }
+        // A node answers only a stream carrying its usage.
+        if route.engine.is_some() {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
         let mut request = crate::with_chat_body(
             request,
             &crate::body_with_spend(&body, spend.as_ref()),
-            target.kind == backends::BackendKind::Eidola,
+            crate::Padding::of_route(
+                target.kind == backends::BackendKind::Eidola,
+                route.engine.is_some(),
+            ),
         );
         request = crate::with_authorization(request, auth_value.as_deref());
-
-        let response = match request.send().await {
+        // A direct engine's request is prepared and sent by its route alone
+        // (`EngineRoute::{prepare, exchange}`). It is billed nothing, so a
+        // refusal there has no hold to settle.
+        let sent = match &route.engine {
+            Some(engine) => match engine.exchange(engine.prepare(request).send()).await {
+                Ok(response) => Ok(response),
+                Err(e) => return Err(e.into_app_error(&target.backend.id)),
+            },
+            None => request.send().await,
+        };
+        let response = match sent {
             Ok(resp) => resp,
             Err(e) => {
                 // A request that never left releases its hold at no cost; one
@@ -401,6 +438,11 @@ impl Inner {
         .await;
 
         if !status.is_success() {
+            if route.engine.is_some()
+                && let Some(refusal) = crate::direct_engine::refusal_of(status.as_u16(), &text)
+            {
+                return Err(crate::direct_engine::refused(&target.backend.id, refusal));
+            }
             return Err(AppError::Server {
                 status: status.as_u16(),
                 message: crate::parse_server_error_message(&text),

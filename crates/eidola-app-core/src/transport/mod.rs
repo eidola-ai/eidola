@@ -1287,6 +1287,9 @@ enum ErrorKind {
     Builder(String),
     /// Sending it, or reading its answer, failed.
     Request(String),
+    /// The request's own deadline (`RequestBuilder::timeout`) passed before
+    /// its answer, its body included, was read.
+    TimedOut,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1307,6 +1310,26 @@ impl Error {
             relay: None,
             // A request that could not be built was never sent.
             unsent: true,
+        }
+    }
+
+    /// The request's deadline passed.
+    pub(super) fn timed_out() -> Self {
+        Self {
+            kind: ErrorKind::TimedOut,
+            relay: None,
+            unsent: false,
+        }
+    }
+
+    /// Whether the request's own deadline (`RequestBuilder::timeout`) ended
+    /// it: on the response's head or while its body was read.
+    pub(crate) fn is_timeout(&self) -> bool {
+        match &self.kind {
+            #[cfg(not(target_family = "wasm"))]
+            ErrorKind::Native(e) => e.is_timeout(),
+            ErrorKind::TimedOut => true,
+            ErrorKind::Builder(_) | ErrorKind::Request(_) => false,
         }
     }
 
@@ -1411,7 +1434,7 @@ impl Error {
             #[cfg(not(target_family = "wasm"))]
             ErrorKind::Native(e) => e.is_builder(),
             ErrorKind::Builder(_) => true,
-            ErrorKind::Request(_) => false,
+            ErrorKind::Request(_) | ErrorKind::TimedOut => false,
         }
     }
 
@@ -1432,6 +1455,7 @@ impl Error {
             }
             ErrorKind::Builder(message) => format!("builder error: {message}"),
             ErrorKind::Request(message) => format!("error sending request: {message}"),
+            ErrorKind::TimedOut => "error sending request: operation timed out".to_string(),
         }
     }
 }
@@ -1443,6 +1467,7 @@ impl std::fmt::Display for Error {
             ErrorKind::Native(e) => e.fmt(f),
             ErrorKind::Builder(message) => write!(f, "builder error: {message}"),
             ErrorKind::Request(message) => write!(f, "error sending request: {message}"),
+            ErrorKind::TimedOut => f.write_str("error sending request: operation timed out"),
         }
     }
 }

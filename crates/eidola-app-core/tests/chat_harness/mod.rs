@@ -41,6 +41,8 @@
 
 #![allow(dead_code)]
 
+pub mod engine;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -463,8 +465,26 @@ pub const DECLINE_TOOL: &str = "decline";
 pub const TOOL_NAME: &str = "echo";
 
 /// The engine slug the may-decline router tests register against the mock
-/// (`test_register_loaded_local_model("local", ROUTER_SLUG, mock.port())`).
+/// (`local_engine(&core, ROUTER_SLUG, mock.port())`).
 pub const ROUTER_SLUG: &str = "router";
+
+/// Add `slug` as a local model and register a ready engine for it at `port`:
+/// what a local turn needs, since its gate reads the model's row before it
+/// leases the engine. Call outside the core's runtime; inside it, await
+/// `test_add_local_model` and register the engine directly.
+#[allow(dead_code)]
+pub fn local_engine(core: &AppCore, slug: &str, port: u16) {
+    let (_, sha256) = core
+        .runtime()
+        .block_on(core.test_add_local_model(slug))
+        .expect("add the local model");
+    core.test_register_loaded_local_model("local", slug, port, &sha256);
+}
+
+/// The weights a test-registered engine names when its test does not care
+/// which: a hash no file has.
+#[allow(dead_code)]
+pub const ANY_WEIGHTS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The qualified model reference a space's `router_model` is set to in the
 /// router tests. Engine-backed backends send the canonical qualified id as the
@@ -639,6 +659,12 @@ pub struct MockConfig {
     pub refund: RefundMode,
     /// Account available balance returned by `/v1/account/balances`.
     pub balance: i64,
+    /// `/v1/account/balances` refuses every account `401`: credentials that
+    /// do not check out.
+    pub balances_refused: bool,
+    /// `/v1/account/balances` answers this long after it is asked: a check
+    /// that is still out while something else happens.
+    pub balances_delay: std::time::Duration,
     /// When set, `GET /v1/models` responds with this HTTP status instead of the
     /// pricing catalog — simulating a `prepare_turn` setup failure (the fetch
     /// the original PR #218 screenshot failed on) before the turn's own error
@@ -1029,6 +1055,8 @@ impl Default for MockConfig {
             summary: SummaryBehavior::Passthrough,
             refund: RefundMode::Succeed,
             balance: 10_000_000,
+            balances_refused: false,
+            balances_delay: std::time::Duration::ZERO,
             models_status: None,
             catalog_omits: catalog_omissions(),
             tool_script: tool_script(),
@@ -1148,6 +1176,9 @@ pub struct MockServer {
     /// was refused before it did any work read this rather than `chat_hits`,
     /// which only notices once the turn is fully prepared.
     models_hits: Arc<AtomicU64>,
+    /// Every connection accepted, whatever it asked: the count a test reads
+    /// to say a gateway was sent nothing at all.
+    connections: Arc<AtomicU64>,
     /// The issuance switches the server was started with.
     issuance: IssuanceKnobs,
     /// The one-shot declared-request refusal the server was started with.
@@ -1227,6 +1258,10 @@ impl MockServer {
         for held in held {
             self.issuer.record_issuance(held);
         }
+    }
+    /// Every connection accepted (see `connections`).
+    pub fn connections(&self) -> u64 {
+        self.connections.load(Ordering::SeqCst)
     }
     /// Catalogue fetches (see `models_hits`).
     pub fn models_hits(&self) -> u64 {
@@ -1886,8 +1921,10 @@ pub async fn start(config: MockConfig) -> MockServer {
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let refund_hits = Arc::new(AtomicU64::new(0));
     let models_hits = Arc::new(AtomicU64::new(0));
+    let connections = Arc::new(AtomicU64::new(0));
 
     let task = {
+        let connections = connections.clone();
         let issuer = issuer.clone();
         let chat_hits = chat_hits.clone();
         let chat_bodies = chat_bodies.clone();
@@ -1912,6 +1949,7 @@ pub async fn start(config: MockConfig) -> MockServer {
                 let Ok((stream, _)) = accepted else {
                     break;
                 };
+                connections.fetch_add(1, Ordering::SeqCst);
                 let issuer = issuer.clone();
                 let config = config.clone();
                 let chat_hits = chat_hits.clone();
@@ -1956,6 +1994,7 @@ pub async fn start(config: MockConfig) -> MockServer {
         refund_hits,
         issuer,
         models_hits,
+        connections,
         issuance,
         refuse_next_declared,
         _task: task,
@@ -2144,6 +2183,10 @@ async fn handle_conn(
             write_json(&mut stream, 200, &keys_body(&issuer, &config)).await?;
         }
         ("GET", "/v1/account/balances") => {
+            tokio::time::sleep(config.balances_delay).await;
+            if config.balances_refused {
+                return write_json(&mut stream, 401, &error_body("unknown account")).await;
+            }
             let body = serde_json::json!({
                 "available": config.balance,
                 "pools": [{ "amount": config.balance, "source": "mock", "expires_at": null }],
@@ -4901,7 +4944,7 @@ pub fn core_for(config: MockConfig) -> (MockServer, AppCore, tempfile::TempDir) 
     }
     let mock = core.runtime().block_on(async { start(config).await });
     core.runtime()
-        .block_on(core.set_base_url(mock.base_url.clone()))
+        .block_on(core.set_base_url("eidola", mock.base_url.clone()))
         .expect("set base url");
     seat_default_agent_on_mock(&core);
     (mock, core, dir)
@@ -4923,7 +4966,7 @@ pub fn core_on_host(
     }
     let mock = core.runtime().block_on(async { start(config).await });
     core.runtime()
-        .block_on(core.set_base_url(mock.base_url.clone()))
+        .block_on(core.set_base_url("eidola", mock.base_url.clone()))
         .expect("set base url");
     seat_default_agent_on_mock(&core);
     (mock, core)
@@ -4993,20 +5036,24 @@ pub fn core_behind_shim(
         .expect("start the attestation shim");
     core.test_trust_tls_root(shim.tls_ca_der.clone());
     core.runtime()
-        .block_on(core.set_base_url(format!("https://127.0.0.1:{}", shim.local_addr.port())))
+        .block_on(core.set_base_url(
+            "eidola",
+            format!("https://127.0.0.1:{}", shim.local_addr.port()),
+        ))
         .expect("point the client at the shim");
     core.runtime()
         .block_on(core.trust_measurement(
+            "eidola",
             hex::encode(measurement),
             hex::encode(host_data),
             format!("{:#x}", tinfoil_shim_mock::MOCK_GUEST_POLICY),
         ))
         .expect("trust the shim's launch identity");
     core.runtime()
-        .block_on(core.set_hardware_root_ca(pem_certificate(&shim.ark_der)))
+        .block_on(core.set_hardware_root_ca("eidola", pem_certificate(&shim.ark_der)))
         .expect("trust the mock ARK");
     core.runtime()
-        .block_on(core.set_hardware_intermediate_ca(pem_certificate(&shim.ask_der)))
+        .block_on(core.set_hardware_intermediate_ca("eidola", pem_certificate(&shim.ask_der)))
         .expect("trust the mock ASK");
     seat_default_agent_on_mock(&core);
     (mock, shim, core, dir)
@@ -5049,7 +5096,7 @@ pub fn tls_front_over(
 /// The one directory every shim's persistent roots live in, created once so
 /// shims started by concurrent tests never race to create it (and the RSA
 /// roots are generated once per test process).
-fn shim_roots() -> std::path::PathBuf {
+pub fn shim_roots() -> std::path::PathBuf {
     static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     let dir = DIR.get_or_init(|| {
         let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -5061,7 +5108,7 @@ fn shim_roots() -> std::path::PathBuf {
 }
 
 /// A DER certificate as PEM.
-fn pem_certificate(der: &[u8]) -> String {
+pub fn pem_certificate(der: &[u8]) -> String {
     use base64::Engine as _;
     let body = base64::engine::general_purpose::STANDARD.encode(der);
     let lines: Vec<&str> = body
@@ -5094,9 +5141,27 @@ pub fn reopen_core(dir: &tempfile::TempDir, base_url: &str) -> AppCore {
     let core =
         AppCore::with_test_http_client(config_dir, data_dir, test_client()).expect("reopen core");
     core.runtime()
-        .block_on(core.set_base_url(base_url.to_string()))
+        .block_on(core.set_base_url("eidola", base_url.to_string()))
         .expect("set base url");
     core
+}
+
+/// Add an Eidola gateway `id` reaching `base_url` through the registry's
+/// public door (`AppCore::add_backend`), beside the seeded `eidola` row — on
+/// the build's pins but for its URL, as a reader adding a second gateway
+/// would. Its models are `<model>@<id>`.
+#[allow(dead_code)]
+pub fn add_gateway(core: &AppCore, id: &str, base_url: &str) -> eidola_app_core::BackendInfo {
+    core.runtime()
+        .block_on(core.add_backend(eidola_app_core::NewBackend {
+            id: id.to_string(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            display_name: String::new(),
+            base_url: Some(base_url.to_string()),
+            api_key: None,
+            model_overrides: None,
+        }))
+        .expect("an Eidola gateway is added")
 }
 
 /// Configure account credentials so auto-provisioning can reach the balance /
@@ -5110,7 +5175,8 @@ pub fn distinct_context() -> Scalar {
 }
 
 pub fn with_account(core: &AppCore) {
-    core.set_account_credentials(uuid_account_id(), "mock-secret".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", uuid_account_id(), "mock-secret".into()))
         .expect("set account credentials");
 }
 

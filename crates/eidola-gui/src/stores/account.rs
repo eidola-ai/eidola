@@ -3,6 +3,10 @@
 //! `crates/eidola-gui/STATE.md` the checkout *poll* is
 //! view-owned (it dies with its window); its result lands here via the bus.
 //!
+//! **A change at one gateway is answered at that gateway alone**
+//! ([`AccountStore::on_account_changed`]): `Change::Account(backend)` names
+//! it, and only a gateway a surface has read is read again.
+//!
 //! Two method shapes, distinguished by who owns the task:
 //!
 //! - `refresh_balances` / `refresh_prices` / `refresh_terms` —
@@ -14,6 +18,7 @@
 //!   checkout poll dies with its window). The durable write still happens
 //!   core-side and the bus still emits.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use eidola_app_core::config;
@@ -30,6 +35,16 @@ use crate::loadable::Loadable;
 
 pub struct AccountStore {
     app_core: Option<Arc<AppCore>>,
+    /// Each Eidola gateway's account cells and their slots, keyed by backend
+    /// id. A read lands in the cell of the backend it was issued for, so a
+    /// surface that has moved on to another gateway can never be handed the
+    /// previous one's answer: the key is the guard.
+    accounts: HashMap<String, Cells>,
+}
+
+/// One gateway's account surface.
+#[derive(Default)]
+struct Cells {
     balances: Loadable<BalancesResult>,
     prices: Loadable<Vec<PriceInfo>>,
     /// The account's subscription standing. Core-side this is a live read
@@ -54,30 +69,33 @@ pub struct AccountStore {
     account_op_error: Option<AppError>,
 }
 
+/// An empty cell, for a gateway nothing has been read for.
+static EMPTY: std::sync::LazyLock<EmptyCells> = std::sync::LazyLock::new(EmptyCells::default);
+
+#[derive(Default)]
+struct EmptyCells {
+    balances: Loadable<BalancesResult>,
+    prices: Loadable<Vec<PriceInfo>>,
+    subscription: Loadable<SubscriptionInfo>,
+    terms: Loadable<Vec<TermsDocument>>,
+}
+
 impl AccountStore {
     pub fn new(app_core: Option<Arc<AppCore>>) -> Self {
         Self {
             app_core,
-            balances: Loadable::NotLoaded,
-            prices: Loadable::NotLoaded,
-            subscription: Loadable::NotLoaded,
-            terms: Loadable::NotLoaded,
-            balances_task: None,
-            prices_task: None,
-            subscription_task: None,
-            terms_task: None,
-            account_op_error: None,
+            accounts: HashMap::new(),
         }
     }
 
-    /// A stub store with fixture balances/prices/subscription (tests).
+    /// A stub store with fixture balances/prices/subscription for the seeded
+    /// gateway (tests).
     pub fn stub(
         balances: Option<BalancesResult>,
         prices: Vec<PriceInfo>,
         subscription: Option<SubscriptionInfo>,
     ) -> Self {
-        Self {
-            app_core: None,
+        let cells = Cells {
             balances: match balances {
                 Some(b) => Loadable::loaded(b),
                 None => Loadable::NotLoaded,
@@ -91,72 +109,94 @@ impl AccountStore {
                 Some(s) => Loadable::loaded(s),
                 None => Loadable::NotLoaded,
             },
-            terms: Loadable::NotLoaded,
-            balances_task: None,
-            prices_task: None,
-            subscription_task: None,
-            terms_task: None,
-            account_op_error: None,
+            ..Cells::default()
+        };
+        Self {
+            app_core: None,
+            accounts: HashMap::from([(eidola_app_core::EIDOLA_BACKEND_ID.to_string(), cells)]),
         }
+    }
+
+    fn cells(&mut self, backend: &str) -> &mut Cells {
+        self.accounts.entry(backend.to_string()).or_default()
     }
 
     // -- Reads --------------------------------------------------------------
 
-    pub fn balances(&self) -> &Loadable<BalancesResult> {
-        &self.balances
+    pub fn balances(&self, backend: &str) -> &Loadable<BalancesResult> {
+        self.accounts
+            .get(backend)
+            .map(|c| &c.balances)
+            .unwrap_or(&EMPTY.balances)
     }
 
-    pub fn prices(&self) -> &Loadable<Vec<PriceInfo>> {
-        &self.prices
+    pub fn prices(&self, backend: &str) -> &Loadable<Vec<PriceInfo>> {
+        self.accounts
+            .get(backend)
+            .map(|c| &c.prices)
+            .unwrap_or(&EMPTY.prices)
     }
 
-    pub fn subscription(&self) -> &Loadable<SubscriptionInfo> {
-        &self.subscription
+    pub fn subscription(&self, backend: &str) -> &Loadable<SubscriptionInfo> {
+        self.accounts
+            .get(backend)
+            .map(|c| &c.subscription)
+            .unwrap_or(&EMPTY.subscription)
     }
 
     /// The document versions a consent surface must show before an account is
     /// created. See [`AccountStore::request_account_create`].
-    pub fn terms(&self) -> &Loadable<Vec<TermsDocument>> {
-        &self.terms
+    pub fn terms(&self, backend: &str) -> &Loadable<Vec<TermsDocument>> {
+        self.accounts
+            .get(backend)
+            .map(|c| &c.terms)
+            .unwrap_or(&EMPTY.terms)
     }
 
     /// True while either cell is doing an initial load — the panes' "Loading…"
     /// hint (replaces the old shared `busy` flag for account surfaces).
-    pub fn is_loading(&self) -> bool {
-        self.balances.is_loading()
-            || self.prices.is_loading()
-            || self.balances.is_stale()
-            || self.prices.is_stale()
+    pub fn is_loading(&self, backend: &str) -> bool {
+        let balances = self.balances(backend);
+        let prices = self.prices(backend);
+        balances.is_loading() || prices.is_loading() || balances.is_stale() || prices.is_stale()
     }
 
     // -- Refresh (fire-and-notify) -----------------------------------------
 
-    pub fn refresh_balances(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_balances(&mut self, backend: &str, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        self.balances = std::mem::take(&mut self.balances).to_loading();
-        self.balances_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.account_balances().await }).await;
+        let key = backend.to_string();
+        let backend = key.clone();
+        let cells = self.cells(&key);
+        cells.balances = std::mem::take(&mut cells.balances).to_loading();
+        cells.balances_task = Some(cx.spawn(async move |this, cx| {
+            let result = bridge(core, |c| async move { c.account_balances(&backend).await }).await;
             let _ = this.update(cx, |this, cx| {
-                this.balances = std::mem::take(&mut this.balances).resolve(result);
-                this.balances_task = None;
+                let cells = this.cells(&key);
+                cells.balances = std::mem::take(&mut cells.balances).resolve(result);
+                cells.balances_task = None;
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    pub fn refresh_prices(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_prices(&mut self, backend: &str, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        self.prices = std::mem::take(&mut self.prices).to_loading();
-        self.prices_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.account_prices().await }).await;
+        let key = backend.to_string();
+        let backend = key.clone();
+        let cells = self.cells(&key);
+        cells.prices = std::mem::take(&mut cells.prices).to_loading();
+        cells.prices_task = Some(cx.spawn(async move |this, cx| {
+            let result = bridge(core, |c| async move { c.account_prices(&backend).await }).await;
             let _ = this.update(cx, |this, cx| {
-                this.prices = std::mem::take(&mut this.prices).resolve(result);
-                this.prices_task = None;
+                let cells = this.cells(&key);
+                cells.prices = std::mem::take(&mut cells.prices).resolve(result);
+                cells.prices_task = None;
                 cx.notify();
             });
         }));
@@ -165,16 +205,24 @@ impl AccountStore {
 
     /// Re-read the account's subscription standing. Only meaningful with an
     /// account configured; callers gate on that the way they gate balances.
-    pub fn refresh_subscription(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_subscription(&mut self, backend: &str, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        self.subscription = std::mem::take(&mut self.subscription).to_loading();
-        self.subscription_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.account_subscription().await }).await;
+        let key = backend.to_string();
+        let backend = key.clone();
+        let cells = self.cells(&key);
+        cells.subscription = std::mem::take(&mut cells.subscription).to_loading();
+        cells.subscription_task = Some(cx.spawn(async move |this, cx| {
+            let result = bridge(
+                core,
+                |c| async move { c.account_subscription(&backend).await },
+            )
+            .await;
             let _ = this.update(cx, |this, cx| {
-                this.subscription = std::mem::take(&mut this.subscription).resolve(result);
-                this.subscription_task = None;
+                let cells = this.cells(&key);
+                cells.subscription = std::mem::take(&mut cells.subscription).resolve(result);
+                cells.subscription_task = None;
                 cx.notify();
             });
         }));
@@ -187,20 +235,49 @@ impl AccountStore {
     /// snapshot; the *same* snapshot is what
     /// [`AccountStore::request_account_create`] then submits. Public data —
     /// no account needed, and nothing here is account-scoped.
-    pub fn refresh_terms(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// **A step of the reader's account setup**, like the creation and the
+    /// link: each enters it first (`AppCore::enter_account_setup`, ticketed
+    /// now), which turns a disabled gateway on for it.
+    pub fn refresh_terms(&mut self, backend: &str, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
-        self.terms = std::mem::take(&mut self.terms).to_loading();
-        self.terms_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.current_terms().await }).await;
+        let ticket = core.account_setup_ticket();
+        let key = backend.to_string();
+        let backend = key.clone();
+        let cells = self.cells(&key);
+        cells.terms = std::mem::take(&mut cells.terms).to_loading();
+        cells.terms_task = Some(cx.spawn(async move |this, cx| {
+            let result = bridge(core, move |c| async move {
+                c.enter_account_setup(&backend, ticket).await?;
+                c.current_terms(&backend).await
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
-                this.terms = std::mem::take(&mut this.terms).resolve(result);
-                this.terms_task = None;
+                let cells = this.cells(&key);
+                cells.terms = std::mem::take(&mut cells.terms).resolve(result);
+                cells.terms_task = None;
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    /// Answer `Change::Account(backend)`: re-read **that** gateway's balance,
+    /// and only if a surface has read it — an event at one gateway never
+    /// becomes a request at another, and a gateway nothing has shown is read
+    /// when a surface asks for it.
+    pub fn on_account_changed(&mut self, backend: &str, cx: &mut Context<Self>) {
+        if self.accounts.contains_key(backend) {
+            self.refresh_balances(backend, cx);
+        }
+    }
+
+    /// Whether a surface has read anything for `backend` (test seam).
+    #[doc(hidden)]
+    pub fn has_read_for_test(&self, backend: &str) -> bool {
+        self.accounts.contains_key(backend)
     }
 
     /// Test-only: put the terms cell in an arbitrary state so a behavior test
@@ -208,16 +285,17 @@ impl AccountStore {
     #[doc(hidden)]
     pub fn set_terms_for_test(
         &mut self,
+        backend: &str,
         cell: Loadable<Vec<TermsDocument>>,
         cx: &mut Context<Self>,
     ) {
-        self.terms = cell;
+        self.cells(backend).terms = cell;
         cx.notify();
     }
 
     /// Drop everything this store holds that describes *a particular
-    /// account*, so an identity switch can never leave one account's answer
-    /// on screen under another's name.
+    /// account* of `backend`, so an identity switch can never leave one
+    /// account's answer on screen under another's name.
     ///
     /// The subscription is the whole set today: prices are a public catalog,
     /// and balances are written from the verified account's own response
@@ -225,14 +303,15 @@ impl AccountStore {
     /// deliberate — showing nothing while a surface re-reads is honest,
     /// where showing the previous account's standing is not, and on a
     /// billing surface that is the difference that matters.
-    pub fn forget_account_scoped_state(&mut self, cx: &mut Context<Self>) {
-        self.subscription = Loadable::NotLoaded;
-        self.subscription_task = None;
+    pub fn forget_account_scoped_state(&mut self, backend: &str, cx: &mut Context<Self>) {
+        let cells = self.cells(backend);
+        cells.subscription = Loadable::NotLoaded;
+        cells.subscription_task = None;
         cx.notify();
     }
 
-    /// The configured account is now a *different* account: drop what the
-    /// old one owned and read the new one's standing.
+    /// `backend`'s configured account is now a *different* account: drop what
+    /// the old one owned and read the new one's standing.
     ///
     /// **Called on the commit, never on the attempt.** Creating and linking
     /// both refuse outright when credentials already exist, so clearing when
@@ -243,18 +322,18 @@ impl AccountStore {
     /// previous account's value on screen as `Loaded { stale }` while the
     /// new read is in flight, which on a billing surface is the wrong
     /// account's answer wearing the right account's name.
-    pub fn account_identity_changed(&mut self, cx: &mut Context<Self>) {
-        self.forget_account_scoped_state(cx);
-        self.refresh_subscription(cx);
+    pub fn account_identity_changed(&mut self, backend: &str, cx: &mut Context<Self>) {
+        self.forget_account_scoped_state(backend, cx);
+        self.refresh_subscription(backend, cx);
     }
 
-    /// The name of the credentials this machine speaks for **right now**,
-    /// read straight from app-core's config.
+    /// The name of the credentials `backend` speaks for **right now**, read
+    /// straight from app-core.
     ///
     /// Deliberately not `ConfigStore`: that snapshot is a *cache* refreshed
-    /// from the bus, and every write here commits to config synchronously and
-    /// then emits `Change::Config`, so between the commit and the next bus
-    /// tick the cached id still names the account that has just been replaced.
+    /// from the bus, and every account write commits and then emits
+    /// `Change::Config`, so between the commit and the next bus tick the
+    /// cached id still names the account that has just been replaced.
     /// Anything deciding whether a credential-bearing round trip still belongs
     /// to the configured account has to read past that lag, or it is asking
     /// the stale copy about the staleness it exists to detect.
@@ -265,19 +344,30 @@ impl AccountStore {
     /// **The pair, not the account id.** A profile can be reset and
     /// reconfigured with the same id under a different secret, and an id-only
     /// answer calls those two the same thing — so the name is
-    /// [`eidola_app_core::config::account_fingerprint`], which is also the
-    /// name the mint reports itself by, making the two comparable.
-    pub fn account_fingerprint(&self, fallback: Option<(&str, &str)>) -> Option<String> {
+    /// [`eidola_app_core::config::fingerprint_of`], which is also the
+    /// name the mint reports itself by, making the two comparable. Read from
+    /// app-core's own copy of the account, which each account write
+    /// refreshes as it commits.
+    pub fn account_fingerprint(
+        &self,
+        backend: &str,
+        fallback: Option<(&str, &str)>,
+    ) -> Option<String> {
         match self.app_core.as_ref() {
-            Some(core) => core.account_fingerprint(),
+            Some(core) => core.account_fingerprint(backend),
             None => fallback.map(|(id, secret)| config::fingerprint_of(id, secret)),
         }
     }
 
     /// Whether a link the mint says it signed for `minted_for` may still be
-    /// opened — that is, whether this profile still holds those credentials.
-    pub fn mint_is_current(&self, minted_for: &str, fallback: Option<(&str, &str)>) -> bool {
-        self.account_fingerprint(fallback).as_deref() == Some(minted_for)
+    /// opened — that is, whether `backend` still holds those credentials.
+    pub fn mint_is_current(
+        &self,
+        backend: &str,
+        minted_for: &str,
+        fallback: Option<(&str, &str)>,
+    ) -> bool {
+        self.account_fingerprint(backend, fallback).as_deref() == Some(minted_for)
     }
 
     /// Test-only: put the subscription cell in an arbitrary state, so a
@@ -286,26 +376,46 @@ impl AccountStore {
     #[doc(hidden)]
     pub fn set_subscription_for_test(
         &mut self,
+        backend: &str,
         cell: Loadable<SubscriptionInfo>,
         cx: &mut Context<Self>,
     ) {
-        self.subscription = cell;
+        self.cells(backend).subscription = cell;
         cx.notify();
     }
 
-    /// Directly set the balances snapshot (used by the view-owned checkout
-    /// poll, which fetches balances inside its own window task and writes the
-    /// result back here — outside the bus, since the poll is the initiator).
-    pub fn set_balances(&mut self, balances: BalancesResult, cx: &mut Context<Self>) {
-        self.balances = Loadable::loaded(balances);
-        self.balances_task = None;
+    /// Directly set `backend`'s balances snapshot (used by the view-owned
+    /// checkout poll, which fetches balances inside its own window task and
+    /// writes the result back here — outside the bus, since the poll is the
+    /// initiator).
+    pub fn set_balances(
+        &mut self,
+        backend: &str,
+        balances: BalancesResult,
+        cx: &mut Context<Self>,
+    ) {
+        let cells = self.cells(backend);
+        cells.balances = Loadable::loaded(balances);
+        cells.balances_task = None;
+        cx.notify();
+    }
+
+    /// Test-only: seat `backend`'s prices.
+    #[doc(hidden)]
+    pub fn set_prices_for_test(
+        &mut self,
+        backend: &str,
+        prices: Vec<PriceInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cells(backend).prices = Loadable::loaded(prices);
         cx.notify();
     }
 
     // -- Awaitable (caller owns the task) ----------------------------------
 
-    /// Create a checkout session for `price_id`; the caller awaits the
-    /// returned receiver inside its own task. `None` on a stub.
+    /// Create a checkout session for `price_id` on `backend`; the caller
+    /// awaits the returned receiver inside its own task. `None` on a stub.
     ///
     /// **The whole mint travels, never the URL alone.** The link and the
     /// identity it was signed under are one answer, and a caller that could
@@ -313,17 +423,19 @@ impl AccountStore {
     /// cannot vouch for — see [`CheckoutMint`].
     pub fn request_checkout(
         &self,
+        backend: &str,
         price_id: String,
     ) -> Option<oneshot::Receiver<Result<CheckoutMint, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = backend.to_string();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
-            let _ = tx.send(core.account_checkout(price_id).await);
+            let _ = tx.send(core.account_checkout(&backend, price_id).await);
         });
         Some(rx)
     }
 
-    /// Create an anonymous account, recording its acceptance of
+    /// Create an anonymous account on `backend`, recording its acceptance of
     /// `accepted_terms` — **the snapshot the caller rendered**, read from
     /// [`AccountStore::terms`]. The caller (the consent flow) awaits the
     /// returned receiver inside its own task and refreshes config on success.
@@ -335,41 +447,62 @@ impl AccountStore {
     /// `AppCore::account_create`.
     pub fn request_account_create(
         &self,
+        backend: &str,
         accepted_terms: Vec<TermsDocument>,
     ) -> Option<oneshot::Receiver<Result<AccountCreateResult, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = backend.to_string();
+        let ticket = core.account_setup_ticket();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
-            let _ = tx.send(core.account_create(accepted_terms).await);
+            let result = match core.enter_account_setup(&backend, ticket).await {
+                Ok(_) => core.account_create(&backend, accepted_terms).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(result);
         });
         Some(rx)
     }
 
-    /// Verify an *existing* account entered by the user: set its credentials,
-    /// then fetch its balance. On success the credentials stay configured (the
-    /// user has now linked their account); on failure they are rolled back so a
-    /// bad ID/secret attempt doesn't strand broken credentials in the config.
-    /// The caller (onboarding "existing account" slide) awaits the returned
-    /// receiver in its own task slot. `None` on a stub.
+    /// The reader left account setup at `backend` (the onboarding window
+    /// closed): a gateway setup turned on goes off again unless an account
+    /// came of it (`AppCore::leave_account_setup`, ticketed now, so it wins
+    /// over a setup step still on its way).
+    pub fn leave_account_setup(&self, backend: &str) {
+        let Some(core) = self.app_core.clone() else {
+            return;
+        };
+        let backend = backend.to_string();
+        let ticket = core.account_setup_ticket();
+        core.runtime().handle().clone().spawn(async move {
+            if let Err(e) = core.leave_account_setup(&backend, ticket).await {
+                eprintln!("eidola-gui: could not leave the account setup: {e}");
+            }
+        });
+    }
+
+    /// Verify an *existing* account entered by the user: its balance is read
+    /// with the candidate credentials, and they are linked to `backend` only
+    /// if that succeeds (`AppCore::link_verified_account`) — a refused pair
+    /// is never written, so a setup left while the check is out sees no
+    /// account. The caller (onboarding "existing account" slide) awaits the
+    /// returned receiver in its own task slot. `None` on a stub.
     pub fn request_verify_account(
         &self,
+        backend: &str,
         id: String,
         secret: String,
     ) -> Option<oneshot::Receiver<Result<BalancesResult, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = backend.to_string();
+        let ticket = core.account_setup_ticket();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
             let result = async {
-                core.set_account_credentials(id, secret)?;
-                match core.account_balances().await {
-                    Ok(balances) => Ok(balances),
-                    Err(e) => {
-                        // Undo the just-written credentials so the config is
-                        // unchanged after a failed verification attempt.
-                        let _ = core.reset_account();
-                        Err(e)
-                    }
-                }
+                core.enter_account_setup(&backend, ticket).await?;
+                // Checked before anything is written: a refused pair never
+                // reaches the profile (`AppCore::link_verified_account`).
+                core.link_verified_account(&backend, id, secret).await
             }
             .await;
             let _ = tx.send(result);
@@ -377,38 +510,48 @@ impl AccountStore {
         Some(rx)
     }
 
-    /// Mint a billing-portal session for the click that is about to open it.
-    /// The link is short-lived, so it is asked for at the moment of use
-    /// rather than held from whenever the pane last read — the same shape as
-    /// `request_checkout`, down to the mint carrying the identity it was
-    /// signed under ([`PortalMint`]). The caller awaits inside its own slot.
-    /// `None` on a stub.
-    pub fn request_portal(&self) -> Option<oneshot::Receiver<Result<PortalMint, AppError>>> {
+    /// Mint a billing-portal session on `backend` for the click that is
+    /// about to open it. The link is short-lived, so it is asked for at the
+    /// moment of use rather than held from whenever the pane last read — the
+    /// same shape as `request_checkout`, down to the mint carrying the
+    /// identity it was signed under ([`PortalMint`]). The caller awaits
+    /// inside its own slot. `None` on a stub.
+    pub fn request_portal(
+        &self,
+        backend: &str,
+    ) -> Option<oneshot::Receiver<Result<PortalMint, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = backend.to_string();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
-            let _ = tx.send(core.account_portal().await);
+            let _ = tx.send(core.account_portal(&backend).await);
         });
         Some(rx)
     }
 
-    /// Fetch balances; the caller (checkout poll) awaits inside its own loop.
-    /// `None` on a stub.
-    pub fn request_balances(&self) -> Option<oneshot::Receiver<Result<BalancesResult, AppError>>> {
+    /// Fetch `backend`'s balances; the caller (checkout poll) awaits inside
+    /// its own loop. `None` on a stub.
+    pub fn request_balances(
+        &self,
+        backend: &str,
+    ) -> Option<oneshot::Receiver<Result<BalancesResult, AppError>>> {
         let core = self.app_core.clone()?;
+        let backend = backend.to_string();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
-            let _ = tx.send(core.account_balances().await);
+            let _ = tx.send(core.account_balances(&backend).await);
         });
         Some(rx)
     }
 
     // -- Account lifecycle writes ------------------------------------------
 
-    /// The last account-lifecycle error, if the most recent attempt failed.
-    /// Cleared at the start of the next attempt and on success.
-    pub fn account_op_error(&self) -> Option<&AppError> {
-        self.account_op_error.as_ref()
+    /// `backend`'s last account-lifecycle error, if the most recent attempt
+    /// failed. Cleared at the start of the next attempt and on success.
+    pub fn account_op_error(&self, backend: &str) -> Option<&AppError> {
+        self.accounts
+            .get(backend)
+            .and_then(|c| c.account_op_error.as_ref())
     }
 
     /// Test-only: set the account-op error directly so a behavior test can
@@ -416,33 +559,36 @@ impl AccountStore {
     #[doc(hidden)]
     pub fn set_account_op_error_for_test(
         &mut self,
+        backend: &str,
         error: Option<AppError>,
         cx: &mut Context<Self>,
     ) {
-        self.account_op_error = error;
+        self.cells(backend).account_op_error = error;
         cx.notify();
     }
 
-    /// Reset the account (forget local keys). Synchronous core write; refreshes
-    /// the local cells to their now-empty state on the next bus tick. A failed
-    /// reset is stored (the honest-states treatment) and rendered.
-    pub fn reset_account(&mut self, cx: &mut Context<Self>) {
-        self.account_op_error = None;
-        let Some(core) = self.app_core.as_ref() else {
+    /// Reset `backend`'s account (forget its local keys). A database write,
+    /// waited for on the core's runtime; refreshes the local cells to their
+    /// now-empty state on the next bus tick. A failed reset is stored (the
+    /// honest-states treatment) and rendered.
+    pub fn reset_account(&mut self, backend: &str, cx: &mut Context<Self>) {
+        self.cells(backend).account_op_error = None;
+        let Some(core) = self.app_core.clone() else {
             cx.notify();
             return;
         };
-        match core.reset_account() {
+        match core.runtime().block_on(core.reset_account(backend)) {
             Ok(()) => {
-                self.balances = Loadable::NotLoaded;
-                self.balances_task = None;
+                let cells = self.cells(backend);
+                cells.balances = Loadable::NotLoaded;
+                cells.balances_task = None;
                 // The subscription belonged to the account whose keys were
                 // just forgotten; keeping it on screen would attribute
                 // someone's subscription to nobody.
-                self.forget_account_scoped_state(cx);
+                self.forget_account_scoped_state(backend, cx);
             }
             Err(e) => {
-                self.account_op_error = Some(e);
+                self.cells(backend).account_op_error = Some(e);
             }
         }
         cx.notify();

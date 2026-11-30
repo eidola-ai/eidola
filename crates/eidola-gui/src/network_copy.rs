@@ -167,6 +167,10 @@ pub fn transport_error(error: &AppError, voice: Voice, cx: &App) -> Option<Share
 /// [`transport_error`], falling back to the error's own text — the
 /// house fallback for an error with no words of ours (English, from app-core).
 pub fn error_or_display(error: &AppError, voice: Voice, cx: &App) -> SharedString {
+    if let AppError::BackendDisabled { backend } = error {
+        // Any surface whose request met a gateway turned off meanwhile.
+        return crate::i18n::msg::backends_refused_disabled(cx, backend.clone());
+    }
     transport_error(error, voice, cx).unwrap_or_else(|| SharedString::from(error.to_string()))
 }
 

@@ -9,3 +9,8 @@ participants-router-label = 路由模型
 participants-router-list = 路由模型清單
 # 用「無」而不是「已關閉」：不設定路由是預設選項，並非被停用的功能。
 participants-router-off = 無
+
+participants-model-updated = 模型已更新：{ $tag } 現在指向更新的權重。
+participants-model-updated-local = 模型已更新：{ $tag } 與此代理上次回答時使用的檔案不同。
+participants-model-dismiss-update = 忽略
+participants-model-dismiss-update-for = 忽略 { $name } 的模型更新

@@ -200,7 +200,7 @@ struct Visible {
 fn visible(core: &AppCore) -> Visible {
     let rt = core.runtime();
     let mut credentials: Vec<_> = rt
-        .block_on(core.wallet_credentials())
+        .block_on(core.wallet_credentials("eidola"))
         .unwrap()
         .into_iter()
         .map(|c| (c.nonce, c.credits, c.generation))
@@ -218,7 +218,7 @@ fn visible(core: &AppCore) -> Visible {
     }
     spaces.sort();
     Visible {
-        account: core.account_fingerprint(),
+        account: core.account_fingerprint("eidola"),
         credentials,
         spaces,
     }
@@ -226,7 +226,7 @@ fn visible(core: &AppCore) -> Visible {
 
 /// **A profile on a host survives a restart.** A funded conversation writes
 /// the wallet (issuance, spend, refund) and the space; the account lands in
-/// the config. After a flush, the core is dropped and a new one opened from
+/// the database beside its backend's row. After a flush, the core is dropped and a new one opened from
 /// the same files shows all of it, through the host seam only.
 #[test]
 fn a_profile_on_a_host_reopens_with_its_wallet_spaces_and_account() {
@@ -264,15 +264,15 @@ fn a_profile_on_a_host_reopens_with_its_wallet_spaces_and_account() {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert!(names.contains(&"eidola.db".to_string()), "{names:?}");
-        assert!(names.contains(&"config.toml".to_string()), "{names:?}");
     })
     .join()
     .unwrap();
 }
 
-/// **A flush covers the config too, and one profile has one writer.** A
-/// second load of a profile whose core is open is refused, and the config
-/// saved before a flush is on the host's disk when it returns.
+/// **A flush covers the config and the account too, and one profile has one
+/// writer.** A second load of a profile whose core is open is refused, and
+/// the config and the account saved before a flush are on the host's disk
+/// when it returns: a profile loaded from those files alone has both.
 #[test]
 fn a_flush_makes_the_config_durable_and_a_second_load_is_refused() {
     std::thread::spawn(|| {
@@ -283,11 +283,22 @@ fn a_flush_makes_the_config_durable_and_a_second_load_is_refused() {
             .block_on(HostProfile::load(profile_dir.clone(), host.clone()))
             .unwrap();
         let core = AppCore::on_host(profile, None).unwrap();
-        core.set_account_credentials("00000000-0000-0000-0000-000000000001".into(), "s".into())
+        core.runtime()
+            .block_on(core.set_account_credentials(
+                "eidola",
+                "00000000-0000-0000-0000-000000000001".into(),
+                "s".into(),
+            ))
             .unwrap();
+        core.set_language(Some("de".into())).unwrap();
         core.runtime().block_on(core.flush_storage()).unwrap();
         let saved = std::fs::read_to_string(profile_dir.join("config.toml")).unwrap();
-        assert!(saved.contains("00000000-0000-0000-0000-000000000001"));
+        assert!(saved.contains("de"), "{saved}");
+        let copy = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(&profile_dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), copy.path().join(entry.file_name())).unwrap();
+        }
 
         let second = current_thread().block_on(HostProfile::load(profile_dir.clone(), host));
         assert!(
@@ -296,6 +307,23 @@ fn a_flush_makes_the_config_durable_and_a_second_load_is_refused() {
                 Err(eidola_app_core::error::AppError::DatabaseInUse { .. })
             ),
             "a second writer must be refused"
+        );
+        drop(core);
+
+        // What the host held when the flush returned, opened alone.
+        let host: Arc<dyn HostStorage> =
+            Arc::new(FsHostStorage::new(copy.path().to_path_buf()).unwrap());
+        let profile = current_thread()
+            .block_on(HostProfile::load(copy.path().to_path_buf(), host))
+            .unwrap();
+        let core = AppCore::on_host(profile, None).unwrap();
+        let account = core
+            .runtime()
+            .block_on(core.account_state("eidola"))
+            .unwrap();
+        assert_eq!(
+            account.account_id.as_deref(),
+            Some("00000000-0000-0000-0000-000000000001")
         );
     })
     .join()
@@ -388,7 +416,7 @@ fn a_request_waits_until_every_earlier_commit_is_durable_on_the_host() {
         }
         let rt = core.runtime();
         with_account(&core);
-        rt.block_on(core.set_base_url(format!("http://127.0.0.1:{port}")))
+        rt.block_on(core.set_base_url("eidola", format!("http://127.0.0.1:{port}")))
             .unwrap();
         rt.block_on(core.flush_storage()).unwrap();
 
@@ -398,7 +426,7 @@ fn a_request_waits_until_every_earlier_commit_is_durable_on_the_host() {
         let asking = {
             let core = core.clone();
             std::thread::spawn(move || {
-                let _ = core.runtime().block_on(core.account_balances());
+                let _ = core.runtime().block_on(core.account_balances("eidola"));
             })
         };
         std::thread::sleep(Duration::from_millis(500));
@@ -466,12 +494,12 @@ fn a_request_waits_on_its_own_profile_and_no_other() {
         let port = listener.local_addr().unwrap().port();
         let rt = core.runtime();
         with_account(&core);
-        rt.block_on(core.set_base_url(format!("http://127.0.0.1:{port}")))
+        rt.block_on(core.set_base_url("eidola", format!("http://127.0.0.1:{port}")))
             .unwrap();
         rt.block_on(core.post("a commit before the request".into(), None))
             .unwrap();
         std::thread::spawn(move || drop(listener.accept()));
-        let _ = rt.block_on(core.account_balances());
+        let _ = rt.block_on(core.account_balances("eidola"));
         drop((stalled, stalled_stream, stalled_db));
         let _ = done.send(());
     });
@@ -482,36 +510,45 @@ fn a_request_waits_on_its_own_profile_and_no_other() {
 
 /// [`MemHost`] that refuses every call on the config (`config.toml` and the
 /// temporary it is replaced through), as a full or failing disk would.
-struct ConfigRefusingHost(Arc<MemHost>);
+/// [`MemHost`] that, once armed, refuses every write to the database's
+/// files: a device out of space after the profile opened.
+struct DatabaseRefusingHost(Arc<MemHost>, Arc<std::sync::atomic::AtomicBool>);
 
-impl ConfigRefusingHost {
+impl DatabaseRefusingHost {
+    fn refuses(&self, name: &str) -> bool {
+        name.starts_with("eidola.db") && self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn refuse(name: &str) -> HostFuture<'static, io::Result<()>> {
         let refused = io::Error::other(format!("no space left for {name}"));
         Box::pin(async move { Err(refused) })
     }
 }
 
-impl HostStorage for ConfigRefusingHost {
+impl HostStorage for DatabaseRefusingHost {
     fn read(&self, name: &str) -> HostFuture<'_, io::Result<Option<Vec<u8>>>> {
         self.0.read(name)
     }
     fn write_at(&self, name: &str, offset: u64, bytes: Vec<u8>) -> HostFuture<'_, io::Result<()>> {
-        if name.starts_with("config.toml") {
+        if self.refuses(name) {
             return Self::refuse(name);
         }
         self.0.write_at(name, offset, bytes)
     }
     fn truncate(&self, name: &str, len: u64) -> HostFuture<'_, io::Result<()>> {
-        if name.starts_with("config.toml") {
+        if self.refuses(name) {
             return Self::refuse(name);
         }
         self.0.truncate(name, len)
     }
     fn sync(&self, name: &str) -> HostFuture<'_, io::Result<()>> {
+        if self.refuses(name) {
+            return Self::refuse(name);
+        }
         self.0.sync(name)
     }
     fn rename(&self, from: &str, to: &str) -> HostFuture<'_, io::Result<()>> {
-        if to.starts_with("config.toml") {
+        if self.refuses(to) {
             return Self::refuse(to);
         }
         self.0.rename(from, to)
@@ -525,16 +562,17 @@ impl HostStorage for ConfigRefusingHost {
 }
 
 /// **An account is created only once its secret is on the host.** On a
-/// profile its host owns, saving the config queues it; a host that then
-/// fails the write has kept nothing. The server holds only the secret's
-/// hash, so the creation must hand the credential back as unsaved — what a
-/// config that could not be written on the desktop does — and never report
-/// an account that the next launch will not have.
+/// profile its host owns, the account's database write queues it; a host
+/// that then fails the write has kept nothing. The server holds only the
+/// secret's hash, so the creation must hand the credential back as unsaved
+/// — what a database that could not be written on the desktop does — and
+/// never report an account that the next launch will not have.
 #[test]
 fn an_account_the_host_failed_to_keep_is_handed_back_as_unsaved() {
     std::thread::spawn(|| {
         let mem = MemHost::with_files(BTreeMap::new());
-        let host: Arc<dyn HostStorage> = Arc::new(ConfigRefusingHost(mem.clone()));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host: Arc<dyn HostStorage> = Arc::new(DatabaseRefusingHost(mem.clone(), armed.clone()));
         let dir = tempfile::tempdir().unwrap();
         let profile = current_thread()
             .block_on(HostProfile::load(dir.path().to_path_buf(), host))
@@ -565,9 +603,12 @@ fn an_account_the_host_failed_to_keep_is_handed_back_as_unsaved() {
                 .await;
             server
         });
-        rt.block_on(core.set_base_url(server.uri())).unwrap();
+        rt.block_on(core.set_base_url("eidola", server.uri()))
+            .unwrap();
+        rt.block_on(core.flush_storage()).unwrap();
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
 
-        match rt.block_on(core.account_create(Vec::new())) {
+        match rt.block_on(core.account_create("eidola", Vec::new())) {
             Err(eidola_app_core::error::AppError::AccountNotSaved { account, reason }) => {
                 assert_eq!(account.account_id, "00000000-0000-0000-0000-00000000000d");
                 assert_eq!(account.secret.expose(), "only-copy-of-the-new-secret");
@@ -583,10 +624,14 @@ fn an_account_the_host_failed_to_keep_is_handed_back_as_unsaved() {
             other => panic!("an account the host never kept was reported created: {other:?}"),
         }
         drop(core);
-        assert!(
-            !mem.files().contains_key("config.toml"),
-            "the host kept the config after all"
-        );
+        for (name, bytes) in mem.files() {
+            assert!(
+                !bytes
+                    .windows(b"only-copy-of-the-new-secret".len())
+                    .any(|w| w == b"only-copy-of-the-new-secret"),
+                "the host kept the secret in {name} after all"
+            );
+        }
     })
     .join()
     .unwrap();

@@ -1,0 +1,254 @@
+# Ajustes ▸ Backends — la lista de backends y el detalle de cada uno
+# (src/backends_settings/), en español.
+
+## La lista
+
+backends-title = Backends
+backends-lead = Adónde pueden ir las solicitudes de tus agentes. Abre un backend para verlo y cambiarlo.
+backends-loading = Cargando los backends…
+backends-load-failed = No se pudieron leer tus backends.
+backends-retry = Reintentar
+backends-stale = No se pudo actualizar — reintentar
+backends-row-name = { $name }
+backends-kind-eidola = Servicio Eidola
+backends-kind-local = En este ordenador
+backends-kind-openai = Servidor compatible con OpenAI
+backends-state-on = Activado
+backends-state-off = Desactivado
+backends-state-local = { $count ->
+        [0] Ningún modelo añadido
+        [one] 1 modelo
+       *[other] { $count } modelos
+    }{ $loaded ->
+        [0] {""}
+       *[other] , { $loaded } cargados
+    }
+backends-attention-overrides = Hay anulaciones de confianza activas
+backends-attention-local = { $count ->
+        [one] 1 requiere atención
+       *[other] { $count } requieren atención
+    }
+backends-add = Añadir backend…
+backends-add-name = Añadir un backend
+
+## El marco de un detalle
+
+backends-back = ‹ Todos los backends
+backends-back-name = Volver a la lista de backends
+backends-enable = Activar
+backends-disable = Desactivar
+backends-enable-name = Activar { $name }
+backends-disable-name = Desactivar { $name }
+backends-remove = Quitar
+backends-remove-name = Quitar { $name }
+backends-disabled-marker = desactivado
+backends-save = Guardar
+backends-cancel = Cancelar
+backends-copy = Copiar
+backends-error-about = { $subject }: { $message }
+backends-error-dismiss-name = Descartar el mensaje sobre { $subject }
+
+## Añadir
+
+backends-add-heading = Añadir un backend
+backends-add-kind = Tipo
+backends-add-kind-name = Añadir un backend: { $kind }
+backends-add-id = Nombre
+backends-add-id-hint = Minúsculas, dígitos y guiones. Los modelos se nombran como <model>@<name>.
+backends-add-url = URL base
+backends-add-key = Clave de API
+backends-add-key-hint = Opcional; se envía como token de portador.
+backends-add-submit = Añadir
+backends-add-submit-name = Añadir este backend
+backends-add-cancel-name = Cancelar la adición de un backend
+backends-adding = Añadiendo…
+
+## El servicio Eidola
+
+backends-eidola-subtitle = Inferencia confidencial a través del servicio Eidola: hardware atestiguado, créditos anónimos. Desactívalo para usar la app sin cuenta, solo en este ordenador.
+backends-eidola-disabled = Sin cuenta, solo en este ordenador. Activa Eidola para crear o vincular una cuenta y comprar créditos de inferencia confidencial.
+backends-eidola-loading = Cargando los ajustes de conexión…
+backends-eidola-warning-title = Hay anulaciones de confianza activas
+backends-eidola-overridden = Anulado: { $list }.
+backends-eidola-overridden-url = URL base
+backends-eidola-overridden-measurements = mediciones de confianza
+backends-eidola-overridden-root-ca = CA raíz de hardware
+backends-eidola-overridden-intermediate-ca = CA intermedia de hardware
+backends-eidola-warning-body = Este cliente ya no verifica contra la raíz de confianza integrada en este binario. Vuelve al valor fijado salvo que sepas exactamente por qué están establecidas.
+backends-eidola-warning-name = { $summary } Este cliente ya no verifica contra la raíz de confianza integrada en este binario.
+backends-eidola-url = URL base
+backends-eidola-url-override = Anulación — el valor fijado integrado es { $pin }.
+backends-eidola-url-pin = Valor fijado integrado — verificado contra la raíz de confianza de esta compilación.
+backends-eidola-row-status = { $row }: { $status }
+backends-eidola-revert = Volver al valor fijado
+backends-eidola-url-revert-name = Volver la URL base al valor fijado
+backends-eidola-change = Cambiar…
+backends-eidola-url-change-name = Cambiar la URL base
+backends-eidola-measurements = Mediciones de confianza
+backends-eidola-measurements-override = { $count ->
+        [one] 1 medición de confianza del usuario — anula el valor fijado.
+       *[other] { $count } mediciones de confianza del usuario — anulan el valor fijado.
+    }
+backends-eidola-measurements-pin = 1 medición — fijada en la compilación.
+backends-eidola-measurements-revert-name = Volver las mediciones de confianza al valor fijado
+backends-eidola-trust-new = Confiar en una medición…
+backends-eidola-trust-new-name = Confiar en una medición nueva
+backends-eidola-add-measurement-name = Añadir una medición de confianza
+backends-eidola-add-measurement-submit-name = Añadir la medición de confianza
+backends-eidola-add-measurement-cancel-name = Cancelar la adición de una medición
+backends-eidola-open-record = Examinar la evidencia de atestación en el Registro ({ $chord })
+backends-eidola-open-record-name = Examinar la evidencia de atestación en el Registro
+backends-eidola-pin-not-trusted = fijada — sin confianza
+backends-eidola-measurement-copy-name = Copiar la medición { $summary }
+backends-eidola-untrust = Retirar confianza
+backends-eidola-untrust-name = Retirar la confianza de la medición { $summary }
+backends-eidola-trust = Confiar
+backends-eidola-trust-pin-name = Confiar en la medición fijada de esta compilación
+backends-eidola-root-ca = CA raíz de hardware
+backends-eidola-intermediate-ca = CA intermedia
+backends-eidola-ca-override = Certificado personalizado — anula la cadena del fabricante AMD/Intel.
+backends-eidola-ca-pin = Cadena integrada del fabricante AMD/Intel.
+backends-eidola-ca-paste-name = Pegar el PEM de { $subject }
+backends-eidola-ca-set = Establecer
+backends-eidola-ca-set-name = Establecer { $subject }
+backends-eidola-ca-cancel-name = Cancelar la edición de { $subject }
+backends-eidola-ca-copy-name = Copiar { $subject }
+backends-eidola-ca-replace = Sustituir…
+backends-eidola-ca-replace-name = Sustituir { $subject }
+backends-eidola-ca-clear = Borrar
+backends-eidola-ca-clear-name = Borrar { $subject }
+backends-eidola-ca-set-custom = Establecer un certificado personalizado…
+backends-eidola-ca-set-custom-name = Establecer { $subject } personalizada
+backends-eidola-domain-separator = Separador de dominio
+
+## Un servidor compatible con OpenAI
+
+backends-openai-subtitle = Servidor compatible con OpenAI en { $url }. Sus modelos se nombran como <model>@{ $backend }.
+backends-openai-subtitle-key = Servidor compatible con OpenAI en { $url }, con una clave de API. Sus modelos se nombran como <model>@{ $backend }.
+backends-openai-no-url = sin URL
+backends-openai-pinned = Modelos fijados: { $models }
+
+## El backend local
+
+backends-local-subtitle = Modelos en este ordenador, ejecutados por un motor llama.cpp gestionado. Sin coste y sin cuenta.
+backends-local-engine = Motor: llama-server en { $path }
+backends-local-no-engine = Esta compilación no incluye un motor, así que no se pueden cargar modelos en este ordenador. (Compilaciones de desarrollo: ejecuta `just engine` o apunta el ajuste `llama_server_path` a un llama-server.) Añadir y descargar modelos sigue funcionando.
+backends-local-added = Modelos añadidos
+backends-local-loading = Cargando los modelos…
+backends-local-load-failed = No se pudieron leer los modelos de este ordenador.
+backends-local-none = Aún no hay modelos añadidos. Añade uno encontrado en este ordenador o descarga uno desde una URL.
+backends-local-origin = { $source } · { $place }
+backends-local-state-available = Disponible
+backends-local-state-unverified = Disponible — el archivo se modificó después de calcular su hash; al cargarlo se vuelve a comprobar.
+backends-local-state-changed = Ha cambiado desde que se añadió — nada lo carga hasta que aceptes el archivo nuevo.
+backends-local-state-missing = Falta — no hay nada en { $path }
+backends-local-state-downloading = Descargando — { $received }
+backends-local-state-downloading-of = Descargando — { $received } de { $total }
+backends-local-state-hashing = Leyendo el archivo para registrar su hash — { $hashed } de { $total }
+backends-local-state-loading = Iniciando el motor…
+backends-local-state-loaded = Cargado — sirviendo en 127.0.0.1:{ $port }
+backends-local-state-loaded-pinned = Cargado — sirviendo en 127.0.0.1:{ $port } · fijado
+backends-local-accepted-hash = Aceptado: { $hash }
+backends-local-found-hash = Encontrado ahora: { $hash }
+backends-local-load = Cargar
+backends-local-load-name = Cargar { $name }
+backends-local-unload = Descargar de memoria
+backends-local-unload-name = Descargar { $name } de memoria
+backends-local-pin = Fijar
+backends-local-pin-name = Fijar { $name }
+backends-local-unpin = No fijar
+backends-local-unpin-name = Dejar de fijar { $name }
+backends-local-verify = Verificar
+backends-local-verify-name = Verificar el archivo de { $name }
+backends-local-forget = Olvidar
+backends-local-forget-name = Olvidar { $name }
+backends-local-delete = Eliminar
+backends-local-delete-name = Eliminar { $name } y su archivo
+backends-local-accept = Aceptar el archivo nuevo
+backends-local-accept-name = Aceptar el archivo nuevo de { $name }
+backends-local-cancel-name = Cancelar la descarga de { $name }
+backends-local-refused-changed = El archivo contiene ahora { $found }, no el aceptado { $accepted }. Acepta el archivo nuevo para usarlo.
+backends-local-refused-missing = Ya no hay nada en { $path }.
+backends-local-refused-not-added = { $model } no es uno de los modelos añadidos aquí.
+
+## Detección
+
+backends-local-detected = En este ordenador
+backends-local-detected-lead = Modelos GGUF que Ollama, LM Studio, la caché de Hugging Face, llama.cpp o tus carpetas guardan aquí. Un modelo se ofrece cuando está añadido; añadirlo lee el archivo entero para registrar su hash.
+backends-local-find = Buscar modelos
+backends-local-find-again = Volver a buscar
+backends-local-find-name = Buscar modelos en este ordenador
+backends-local-looking = Buscando…
+backends-local-detected-none = No se encontraron modelos GGUF.
+backends-local-detect-failed = No se pudieron buscar modelos: { $error }
+backends-local-add = Añadir
+backends-local-add-name = Añadir { $name }
+backends-local-adding = Añadiendo…
+backends-local-added-as = Añadido como { $model }
+backends-local-source-download = Descargado
+backends-local-source-store = Carpeta de modelos de Eidola
+backends-local-source-ollama = Ollama
+backends-local-source-lmstudio = LM Studio
+backends-local-source-huggingface = Caché de Hugging Face
+backends-local-source-llamacpp = Caché de llama.cpp
+backends-local-source-folder = Tus carpetas
+backends-local-source-file = Archivos sueltos
+
+## Carpetas
+
+backends-local-folders = Carpetas
+backends-local-folders-lead = La detección también busca en las carpetas que añadas aquí.
+backends-local-folder-path = Ruta de la carpeta
+backends-local-folder-add = Añadir carpeta
+backends-local-folder-add-name = Añadir esta carpeta
+backends-local-folder-saving = Guardando…
+backends-local-folder-remove-name = Dejar de buscar en { $path }
+
+## Desde una URL
+
+backends-local-url-heading = Desde una URL
+backends-local-url-lead = Pega un enlace directo a un .gguf o la página de un archivo de Hugging Face.
+backends-local-url-name = URL del modelo
+backends-local-download = Descargar
+backends-local-download-name = Descargar desde la URL
+
+## Pasarelas de Eidola añadidas
+
+backends-kind-gateway = Pasarela de Eidola
+backends-add-gateway-url-hint = Opcional. Déjalo vacío para usar la dirección propia de Eidola.
+backends-add-gateway-note = Todo lo demás (las mediciones con las que se comprueba, los certificados de hardware) sigue a esta versión de la app hasta que lo cambies en los ajustes de la propia pasarela.
+backends-add-restore = Restaurar { $backend }
+backends-gateway-subtitle = Una pasarela de Eidola, comprobada con las mediciones de esta compilación salvo que se indique otra cosa abajo. Sus modelos se nombran como <model>@{ $backend }.
+backends-gateway-disabled = Esta pasarela está desactivada: no se le envía nada, ni siquiera una recuperación, y su cuenta y su monedero quedan como están. Las credenciales que quedaron en curso vuelven en cuanto se activa de nuevo.
+backends-eidola-url-gateway = La dirección de esta pasarela. La propia de Eidola es { $pin }.
+backends-holding-account = Una cuenta
+backends-holding-credits = { $credits } créditos
+backends-holding-spending = { $count ->
+        [one] 1 solicitud en curso o reembolso pendiente
+       *[other] { $count } solicitudes en curso o reembolsos pendientes
+    }
+backends-holding-issuances = { $count ->
+        [one] 1 compra de créditos aún sin respuesta
+       *[other] { $count } compras de créditos aún sin respuesta
+    }
+backends-holding-history = { $count ->
+        [one] El historial de 1 credencial
+       *[other] El historial de { $count } credenciales
+    }
+backends-removal-checking = Comprobando qué guarda esta pasarela…
+backends-removal-name = Quitar { $name }
+backends-removal-title = { $name } guarda cosas que quitarla conservaría
+backends-removal-body = Al quitarla, todo esto se conserva en este ordenador. Vuelve, tal como estaba, si añades de nuevo un backend llamado { $backend }.
+backends-removal-export = Guardar el archivo de recuperación de la cuenta
+backends-removal-export-name = Guardar la cuenta de esta pasarela en un archivo de recuperación
+backends-removal-saving = Guardando…
+backends-removal-saved = Guardado en { $path }. Guárdalo en un lugar seguro: contiene el secreto de la cuenta.
+backends-removal-confirm = Quitar y conservarlos
+backends-removal-confirm-name = Quitar { $name }, conservando su cuenta y su monedero
+backends-removal-keep = Mantener la pasarela
+backends-removal-cancel-name = Mantener { $name }
+backends-refused-held = { $backend } guarda ahora { $holdings }. Ábrela y elige Quitar de nuevo para ver qué se conservaría.
+backends-refused-restorable = Un backend quitado llamado { $backend } aún guarda { $holdings }. Restáuralo para recuperarlos, o añade este con otro nombre.
+backends-refused-disabled = { $backend } está desactivada, así que no se le envió nada. Actívala en Settings ▸ Backends para usarla; su cuenta y su monedero se conservan, y las credenciales que quedaron en curso vuelven en cuanto se activa.
+backends-models-failed = No se pudieron listar los modelos de { $backend }: { $reason }
+backends-models-retry-name = Reintentar listar los modelos de { $backend }

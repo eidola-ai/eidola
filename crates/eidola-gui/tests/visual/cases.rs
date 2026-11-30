@@ -13,7 +13,6 @@ use eidola_app_core::{
     OutputBudgetClass, PriceInfo, RequestDetail, RequestInfo, SpaceInfo, SpendTrailEntry,
 };
 use eidola_gui::about::AboutView;
-use eidola_gui::backends_settings::BackendsTab;
 use eidola_gui::library::LibraryView;
 use eidola_gui::onboarding::OnboardingView;
 use eidola_gui::record::{RecordDetail, RecordSection, RecordView};
@@ -999,14 +998,13 @@ fn network_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
     let row = |id: &str, kind, name: &str, url: Option<&str>, transport| BackendInfo {
         id: id.into(),
         kind,
+        role: (kind == eidola_app_core::BackendKind::Eidola)
+            .then_some(eidola_app_core::EidolaRole::Gateway),
         display_name: name.into(),
         enabled: true,
         base_url: url.map(Into::into),
         has_api_key: false,
-        models_dir: None,
         model_overrides: None,
-        engine_path: None,
-        auto_start: true,
         transport,
         resolved_transport: BackendTransport::Direct,
         created_at: 0,
@@ -1044,14 +1042,12 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
         BackendInfo {
             id: "eidola".into(),
             kind: BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "Eidola".into(),
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -1059,40 +1055,21 @@ fn settings_backends_fixture() -> Vec<eidola_app_core::BackendInfo> {
         BackendInfo {
             id: "local".into(),
             kind: BackendKind::Local,
+            role: None,
             display_name: "Local".into(),
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
-        },
-        BackendInfo {
-            id: "my-box".into(),
-            kind: BackendKind::LlamaCpp,
-            display_name: "My box".into(),
-            enabled: true,
-            base_url: None,
-            has_api_key: false,
-            models_dir: Some("/Users/me/models".into()),
-            model_overrides: None,
-            engine_path: None,
-            auto_start: false,
-            transport: eidola_app_core::TransportSetting::DIRECT,
-            resolved_transport: eidola_app_core::BackendTransport::Direct,
-            created_at: 1,
         },
     ]
 }
 
 fn settings_backends_stores(cx: &mut App) -> Stores {
-    use eidola_app_core::{
-        ExternalEngineBackend, LocalModelInfo, LocalModelStatus, LocalModelsState,
-    };
+    use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState};
     stub_stores(cx, |s| {
         s.config_state = Some(stub_config_state(true));
         s.eidola_trust = Some(stub_eidola_trust());
@@ -1141,25 +1118,6 @@ fn settings_backends_stores(cx: &mut App) -> Stores {
         s.backends = settings_backends_fixture();
         s.local_models = Some(LocalModelsState {
             engine_path: Some("/Applications/Eidola.app/Contents/MacOS/llama-server".into()),
-            external: vec![ExternalEngineBackend {
-                backend_id: "my-box".into(),
-                display_name: "My box".into(),
-                enabled: true,
-                models_dir: "/Users/me/models".into(),
-                engine_path: Some("/opt/homebrew/bin/llama-server".into()),
-                auto_start: false,
-                models: vec![LocalModelInfo {
-                    id: "qwen3-8b@my-box".into(),
-                    slug: "qwen3-8b".into(),
-                    display_name: "Qwen3 8B".into(),
-                    file_name: "qwen3-8b.gguf".into(),
-                    size_bytes: Some(5_200_000_000),
-                    source_url: None,
-                    status: LocalModelStatus::Available,
-                    last_error: None,
-                    on_disk: true,
-                }],
-            }],
             models: vec![
                 LocalModelInfo {
                     id: "gemma-4-E2B_q4_0-it@local".into(),
@@ -1171,6 +1129,11 @@ fn settings_backends_stores(cx: &mut App) -> Stores {
                     status: LocalModelStatus::Available,
                     last_error: None,
                     on_disk: true,
+                    spec: None,
+                    origin: eidola_app_core::LocalModelOrigin::Managed,
+                    path: None,
+                    sha256: None,
+                    integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
                 },
                 LocalModelInfo {
                     id: "gemma-4-E4B_q4_0-it@local".into(),
@@ -1186,8 +1149,14 @@ fn settings_backends_stores(cx: &mut App) -> Stores {
                     },
                     last_error: None,
                     on_disk: true,
+                    spec: None,
+                    origin: eidola_app_core::LocalModelOrigin::Managed,
+                    path: None,
+                    sha256: None,
+                    integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
                 },
             ],
+            folders: Vec::new(),
         });
     })
 }
@@ -1210,7 +1179,7 @@ fn register_settings(s: &mut Snapshots) {
         let view = cx.new(|cx| SettingsView::new(core, window, cx));
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
         let pane = view.read(cx).backends_pane();
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Eidola, cx));
+        pane.update(cx, |p, cx| p.open_backend("eidola", cx));
         view
     });
 
@@ -1250,14 +1219,12 @@ fn register_settings(s: &mut Snapshots) {
                     BackendInfo {
                         id: "eidola".into(),
                         kind: BackendKind::Eidola,
+                        role: Some(eidola_app_core::EidolaRole::Gateway),
                         display_name: "Eidola".into(),
                         enabled: true,
                         base_url: None,
                         has_api_key: false,
-                        models_dir: None,
                         model_overrides: None,
-                        engine_path: None,
-                        auto_start: true,
                         transport: eidola_app_core::TransportSetting::DIRECT,
                         resolved_transport: eidola_app_core::BackendTransport::Direct,
                         created_at: 0,
@@ -1265,14 +1232,12 @@ fn register_settings(s: &mut Snapshots) {
                     BackendInfo {
                         id: "local".into(),
                         kind: BackendKind::Local,
+                        role: None,
                         display_name: "Local".into(),
                         enabled: true,
                         base_url: None,
                         has_api_key: false,
-                        models_dir: None,
                         model_overrides: None,
-                        engine_path: None,
-                        auto_start: true,
                         transport: eidola_app_core::TransportSetting::DIRECT,
                         resolved_transport: eidola_app_core::BackendTransport::Direct,
                         created_at: 0,
@@ -1282,7 +1247,7 @@ fn register_settings(s: &mut Snapshots) {
             let view = cx.new(|cx| SettingsView::new(core, window, cx));
             view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
             let pane = view.read(cx).backends_pane();
-            pane.update(cx, |p, cx| p.select_tab(BackendsTab::Eidola, cx));
+            pane.update(cx, |p, cx| p.open_backend("eidola", cx));
             view
         },
     );
@@ -1300,7 +1265,7 @@ fn register_settings(s: &mut Snapshots) {
             view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
             let pane = view.read(cx).backends_pane();
             pane.update(cx, |p, cx| {
-                p.select_tab(BackendsTab::Eidola, cx);
+                p.open_backend("eidola", cx);
                 p.begin_add_measurement(window, cx);
                 p.begin_edit_ca(CaKind::Root, window, cx);
             });
@@ -1308,25 +1273,22 @@ fn register_settings(s: &mut Snapshots) {
         },
     );
 
-    // Backends → Local: the managed store — engine line, installed models,
-    // catalog, paste-a-URL.
+    // Backends → Local: the engine line, the added models, detection, the
+    // folders and paste-a-URL.
     s.add("settings_backends_local", settings_size, |window, cx| {
         let core = settings_backends_stores(cx);
         let view = cx.new(|cx| SettingsView::new(core, window, cx));
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
         let pane = view.read(cx).backends_pane();
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
         view
     });
 
-    // Backends → External: a llamacpp backend (engine line + auto-start +
-    // scanned models) and the add-a-backend affordances.
-    s.add("settings_backends_external", settings_size, |window, cx| {
+    // Backends: the list every detail opens from, and Add backend… beneath.
+    s.add("settings_backends_list", settings_size, |window, cx| {
         let core = settings_backends_stores(cx);
         let view = cx.new(|cx| SettingsView::new(core, window, cx));
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        let pane = view.read(cx).backends_pane();
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::External, cx));
         view
     });
 
@@ -1574,14 +1536,12 @@ fn register_settings(s: &mut Snapshots) {
                 BackendInfo {
                     id: "eidola".into(),
                     kind: BackendKind::Eidola,
+                    role: Some(eidola_app_core::EidolaRole::Gateway),
                     display_name: "Eidola".into(),
                     enabled: false,
                     base_url: None,
                     has_api_key: false,
-                    models_dir: None,
                     model_overrides: None,
-                    engine_path: None,
-                    auto_start: true,
                     transport: eidola_app_core::TransportSetting::DIRECT,
                     resolved_transport: eidola_app_core::BackendTransport::Direct,
                     created_at: 0,
@@ -1589,14 +1549,12 @@ fn register_settings(s: &mut Snapshots) {
                 BackendInfo {
                     id: "local".into(),
                     kind: BackendKind::Local,
+                    role: None,
                     display_name: "Local".into(),
                     enabled: true,
                     base_url: None,
                     has_api_key: false,
-                    models_dir: None,
                     model_overrides: None,
-                    engine_path: None,
-                    auto_start: true,
                     transport: eidola_app_core::TransportSetting::DIRECT,
                     resolved_transport: eidola_app_core::BackendTransport::Direct,
                     created_at: 0,

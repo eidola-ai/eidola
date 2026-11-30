@@ -2,27 +2,29 @@
 //!
 //! ## Design
 //!
-//! A **backend** is a configured inference destination. Four kinds exist
+//! A **backend** is a configured inference destination. Three kinds exist
 //! today, in decreasing expected frequency of use:
 //!
-//! - `eidola` — the confidential Eidola service (singleton). Attested
-//!   transport, anonymous-credential billing. A backend row describes how
-//!   to reach and trust that backend, so the eidola row owns the whole
-//!   connection + trust bundle: its `base_url`, `trusted_measurements`
-//!   (JSON overrides), and `hardware_root_ca` / `hardware_intermediate_ca`
-//!   (PEM ARK/ASK overrides). Each is NULL by default, which means "use the
-//!   embedded trust-root pin baked into this build"; `update_backend`
-//!   accepts exactly this bundle for the eidola row (and nothing else).
-//! - `local` — Eidola-managed on-device models (singleton): the curated
-//!   catalog and downloads under `<data_dir>/models`, served by managed
-//!   llama.cpp engines. Gated by device capability, no account required.
+//! - `eidola` — the confidential Eidola service. Attested transport. A
+//!   backend row describes how to reach and trust that backend, so an
+//!   eidola row owns the whole connection + trust bundle: its `base_url`,
+//!   `trusted_measurements` (JSON overrides), and `hardware_root_ca` /
+//!   `hardware_intermediate_ca` (PEM ARK/ASK overrides). Each is NULL by
+//!   default, which means "use the pins baked into this build";
+//!   `update_backend` accepts exactly this bundle (and its transport). Its
+//!   **role** ([`EidolaRole`]) is fixed: a **gateway** (the seeded row and
+//!   any added one: anonymous-credential billing, an attested catalog) or a
+//!   **direct engine** (one inference node reached with its bearer token,
+//!   no account and no credits; its URL is its own, and its default pins are
+//!   the engine pins compiled into this build).
+//! - `local` — on-device models (singleton): the models the reader added
+//!   (downloads under `<data_dir>/models`, and files found elsewhere — Ollama,
+//!   LM Studio, the Hugging Face cache, a folder; see `local_models`), served
+//!   by llama.cpp engines Eidola manages. No account required.
 //! - `openai` — any OpenAI-compatible HTTP server the user configures:
 //!   a self-hosted vLLM/llama.cpp/Ollama box, or a conventional provider
 //!   the user chooses to trust without confidential-computing guarantees.
 //!   Plain HTTPS + optional bearer key; no credential spend.
-//! - `llamacpp` — a user-owned llama.cpp install: Eidola scans the
-//!   backend's `models_dir` and starts/stops `llama-server` engines on
-//!   demand, but does **not** manage (download/delete) the model files.
 //!
 //! The planned self-hosted-device routing (an Eidola instance on your own
 //! Mac serving your phone) slots in as a future kind: one enum variant, one
@@ -68,12 +70,10 @@ pub const LOCAL_BACKEND_ID: &str = "local";
 pub enum BackendKind {
     /// The confidential Eidola service (singleton).
     Eidola,
-    /// Eidola-managed on-device models (singleton).
+    /// On-device models served by managed llama.cpp engines (singleton).
     Local,
     /// A user-configured OpenAI-compatible server.
     OpenAi,
-    /// A user-owned llama.cpp install whose engines Eidola manages.
-    LlamaCpp,
 }
 
 impl BackendKind {
@@ -82,7 +82,6 @@ impl BackendKind {
             BackendKind::Eidola => "eidola",
             BackendKind::Local => "local",
             BackendKind::OpenAi => "openai",
-            BackendKind::LlamaCpp => "llamacpp",
         }
     }
 
@@ -91,7 +90,6 @@ impl BackendKind {
             "eidola" => Some(BackendKind::Eidola),
             "local" => Some(BackendKind::Local),
             "openai" => Some(BackendKind::OpenAi),
-            "llamacpp" => Some(BackendKind::LlamaCpp),
             _ => None,
         }
     }
@@ -99,7 +97,88 @@ impl BackendKind {
     /// Whether this kind serves models through locally managed llama.cpp
     /// engines (vs. a remote catalog fetch).
     pub fn is_engine_backed(self) -> bool {
-        matches!(self, BackendKind::Local | BackendKind::LlamaCpp)
+        matches!(self, BackendKind::Local)
+    }
+}
+
+/// What an Eidola backend is: a gateway, or one inference node reached
+/// directly. Fixed for the row's life (the schema's `backend_role_is_fixed`).
+/// **Serialized by the local control protocol** ([`crate::ipc`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EidolaRole {
+    /// An Eidola gateway: an account, a wallet of anonymous credits, and its
+    /// attested catalog of models.
+    Gateway,
+    /// An Eidola inference node (`eidola-server-engine`) reached directly:
+    /// its bearer token authenticates, nothing is billed, and the one model
+    /// it serves must be a compiled catalog row.
+    Engine,
+}
+
+impl EidolaRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EidolaRole::Gateway => "gateway",
+            EidolaRole::Engine => "engine",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "gateway" => Some(EidolaRole::Gateway),
+            "engine" => Some(EidolaRole::Engine),
+            _ => None,
+        }
+    }
+
+    /// The role a row states: `None` for every kind but `eidola`.
+    pub(crate) fn of_row(row: &db::BackendRow) -> Result<Option<Self>, AppError> {
+        match row.role.as_deref() {
+            None => Ok(None),
+            Some(role) => Self::parse(role)
+                .map(Some)
+                .ok_or_else(|| AppError::Database {
+                    message: format!("unknown backend role `{role}` for `{}`", row.id),
+                }),
+        }
+    }
+}
+
+/// A direct engine's bearer token. Secret: printed redacted, scrubbed when
+/// dropped, stored beside the backend row (never on it) and never carried
+/// over the control socket.
+#[derive(Clone)]
+pub struct EngineToken(zeroize::Zeroizing<String>);
+
+impl EngineToken {
+    /// Wrap a token, refusing one outside the shape an engine boots with
+    /// (`eidola_common::engine_deployment::is_gateway_token`: visible ASCII,
+    /// bounded length), without echoing it.
+    pub fn new(token: String) -> Result<Self, AppError> {
+        let token = zeroize::Zeroizing::new(token);
+        if !eidola_common::engine_deployment::is_gateway_token(token.trim()) {
+            return Err(AppError::Config {
+                message: "an engine token is 16 to 1024 visible ASCII characters".into(),
+            });
+        }
+        Ok(Self(zeroize::Zeroizing::new(token.trim().to_string())))
+    }
+
+    /// A token read back from the database, as it was stored.
+    pub(crate) fn stored(token: String) -> Self {
+        Self(zeroize::Zeroizing::new(token))
+    }
+
+    /// The token itself, for the one header it travels in.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for EngineToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EngineToken(<redacted>)")
     }
 }
 
@@ -202,8 +281,7 @@ impl std::fmt::Display for BackendTransport {
 /// external backend is reached directly by default** and follows it only
 /// when it is set to [`Self::Default`]: turning Tor on for the profile never
 /// moves an OpenAI-compatible server the reader configured onto Tor unasked.
-/// Local engines (`local`, `llamacpp`) run on this machine and are always
-/// direct. An external backend reached any way but directly must be an
+/// The local engines run on this machine and are always direct. An external backend reached any way but directly must be an
 /// `https` URL on a public host ([`check_external_target`]).
 ///
 /// **Serialized by the local control protocol** ([`crate::ipc`]) and stored
@@ -392,6 +470,42 @@ impl Network {
     }
 }
 
+/// Every live Eidola backend's prefix-cache trust domain as it resolves now,
+/// by id.
+pub(crate) async fn eidola_domains(
+    conn: &turso::Connection,
+) -> Result<std::collections::BTreeMap<String, String>, AppError> {
+    let network = network(conn).await?;
+    let mut out = std::collections::BTreeMap::new();
+    for row in crate::accounts::eidola_backends(conn).await? {
+        let domain =
+            crate::EidolaResolved::from_row(&row.id, Some(&row), &network)?.cache_trust_domain();
+        out.insert(row.id, domain);
+    }
+    Ok(out)
+}
+
+/// Inside the caller's transaction, after a write to what backends resolve
+/// through (the profile's transport, the SOCKS pool): forget each Eidola
+/// backend's keys outside the trust domain it resolves to now. Returns how
+/// many were forgotten and the backends whose domain is not the one `before`
+/// recorded — the backends that resolve through what was written, whose
+/// pooled clients the caller retires.
+pub(crate) async fn forget_keys_outside_current_domains(
+    conn: &turso::Connection,
+    before: &std::collections::BTreeMap<String, String>,
+) -> Result<(u64, Vec<String>), AppError> {
+    let mut forgotten = 0;
+    let mut moved = Vec::new();
+    for (backend, domain) in eidola_domains(conn).await? {
+        forgotten += db::forget_cache_keys_outside(conn, &backend, &domain).await?;
+        if before.get(&backend) != Some(&domain) {
+            moved.push(backend);
+        }
+    }
+    Ok((forgotten, moved))
+}
+
 /// The profile's transport and SOCKS pool, as stored.
 pub(crate) async fn network(conn: &turso::Connection) -> Result<Network, AppError> {
     Ok(Network {
@@ -475,18 +589,15 @@ fn ipv4_is_local(ip: std::net::Ipv4Addr) -> bool {
 pub struct BackendInfo {
     pub id: String,
     pub kind: BackendKind,
+    /// An Eidola backend's role; `None` for every other kind.
+    #[serde(default)]
+    pub role: Option<EidolaRole>,
     pub display_name: String,
     pub enabled: bool,
     pub base_url: Option<String>,
     pub has_api_key: bool,
-    pub models_dir: Option<String>,
     /// Manually pinned model list; `None` = trust the backend's listing.
     pub model_overrides: Option<Vec<String>>,
-    /// `llamacpp` only: explicit `llama-server` path; `None` = discover it.
-    pub engine_path: Option<String>,
-    /// `llamacpp` only: may a request auto-start an engine on demand? The
-    /// `local` backend always auto-starts (it's Eidola's own engine).
-    pub auto_start: bool,
     /// What its row says its requests are carried over: the profile's
     /// transport, or one of its own.
     pub transport: TransportSetting,
@@ -509,19 +620,85 @@ impl BackendInfo {
         Ok(BackendInfo {
             id: row.id.clone(),
             kind,
+            role: EidolaRole::of_row(row)?,
             display_name: row.display_name.clone(),
             enabled: row.enabled,
             base_url: row.base_url.clone(),
             has_api_key: row.api_key.is_some(),
-            models_dir: row.models_dir.clone(),
             model_overrides: parse_overrides(row.model_overrides.as_deref())?,
-            engine_path: row.engine_path.clone(),
-            auto_start: row.auto_start,
             transport: setting.clone(),
             resolved_transport: setting.resolve(default),
             created_at: row.created_at,
         })
     }
+}
+
+/// What a backend holds that removing it must not lose without being told
+/// ([`crate::db::backend_holdings`]): a linked account, whose secret may be
+/// the only copy, and the wallet rows its gateway issued. Only an Eidola
+/// backend can hold any. **Carried by [`crate::error::AppError`]'s
+/// refusals, so serialized by the local control protocol**: a field rename
+/// is a wire change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendHoldings {
+    /// An account is linked.
+    pub account: bool,
+    /// Credits in credentials neither spent nor expired.
+    pub active_credits: i64,
+    /// Credentials whose spend has not settled: a request in flight, or a
+    /// hold whose refund is still to be asked for.
+    pub spending: i64,
+    /// Issuances whose answer never arrived, which may already have been
+    /// paid for.
+    pub pending_issuances: i64,
+    /// Every wallet row the backend's gateway issued or this client spent,
+    /// spent and expired ones included.
+    pub wallet_rows: i64,
+}
+
+impl BackendHoldings {
+    /// Whether there is anything a removal would put out of reach.
+    pub fn holds_anything(&self) -> bool {
+        self.account || self.wallet_rows > 0
+    }
+
+    /// The holdings in a phrase, for an error's sentence: what is held,
+    /// largest concern first.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.account {
+            parts.push("a linked account".to_string());
+        }
+        if self.active_credits > 0 {
+            parts.push(format!("{} credits", self.active_credits));
+        }
+        if self.spending > 0 {
+            parts.push(format!("{} credential(s) in flight", self.spending));
+        }
+        if self.pending_issuances > 0 {
+            parts.push(format!("{} unanswered issuance(s)", self.pending_issuances));
+        }
+        if parts.len() == usize::from(self.account) && self.wallet_rows > 0 {
+            parts.push("its wallet's history".to_string());
+        }
+        if parts.is_empty() {
+            "nothing".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// What a caller removing a backend says it knows
+/// ([`crate::AppCore::remove_backend_keeping_holdings`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// Remove it only if it holds nothing; otherwise refuse with
+    /// [`crate::error::AppError::BackendHeld`] and write nothing.
+    HoldingNothing,
+    /// Remove it whatever it holds. Its account and wallet stay in the
+    /// database, out of reach until it is restored.
+    KeepingHoldings,
 }
 
 /// A parsed model selection: which backend, and the model id the backend
@@ -626,13 +803,19 @@ pub struct NewBackend {
     pub display_name: String,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
-    pub models_dir: Option<String>,
     pub model_overrides: Option<Vec<String>>,
-    /// `llamacpp` only: explicit `llama-server` path (`None` = discover it).
-    pub engine_path: Option<String>,
-    /// `llamacpp` only: whether a request may auto-start an engine. Ignored
-    /// (and required `true`) for other kinds.
-    pub auto_start: bool,
+}
+
+/// Fields for adding (or reviving) a direct engine: an Eidola inference node
+/// reached at `base_url`, on this build's engine pins until its trust bundle
+/// is overridden. Its token is set beside it
+/// ([`crate::AppCore::set_engine_token`]).
+#[derive(Clone, Debug)]
+pub struct NewEngineBackend {
+    pub id: String,
+    /// Display name; defaults to the id when empty.
+    pub display_name: String,
+    pub base_url: String,
 }
 
 /// Partial update of an external backend's configuration. `None` leaves the
@@ -642,12 +825,7 @@ pub struct BackendUpdate {
     pub display_name: Option<String>,
     pub base_url: Option<Option<String>>,
     pub api_key: Option<Option<String>>,
-    pub models_dir: Option<Option<String>>,
     pub model_overrides: Option<Option<Vec<String>>>,
-    /// `llamacpp` only: set/clear the explicit engine path.
-    pub engine_path: Option<Option<String>>,
-    /// `llamacpp` only: flip request-triggered auto-start.
-    pub auto_start: Option<bool>,
     /// `eidola` only: set/clear the enclave-measurement override list (a JSON
     /// array of `config::TrustedMeasurement`: SEV-SNP pins in the
     /// `tinfoil_verifier::SevSnpPin` shape, the build's TDX pin whole).
@@ -710,6 +888,31 @@ impl Inner {
         gate.lock_owned().await
     }
 
+    /// Hold the configuration gate of **every live Eidola backend**, for a
+    /// write to what all of them resolve through (the profile's transport, the
+    /// SOCKS pool): each one's trust domain moves with it, so the write and
+    /// its cleanup of each one's keys and clients must not interleave a write
+    /// to that backend's row. Taken in id order, the one order anything holding
+    /// more than one gate takes them in, so two such writes cannot deadlock. A
+    /// backend added after the list is read is not gated: its row holds no key
+    /// or client yet, and the write reads it in its own transaction.
+    pub(crate) async fn lock_eidola_configs(
+        &self,
+    ) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, AppError> {
+        let conn = self.db_conn().await?;
+        let ids: std::collections::BTreeSet<String> = crate::accounts::eidola_backends(&conn)
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .chain(std::iter::once(EIDOLA_BACKEND_ID.to_string()))
+            .collect();
+        let mut guards = Vec::with_capacity(ids.len());
+        for id in ids {
+            guards.push(self.lock_backend_config(&id).await);
+        }
+        Ok(guards)
+    }
+
     pub(crate) async fn list_backends(&self) -> Result<Vec<BackendInfo>, AppError> {
         let conn = self.db_conn().await?;
         let default = transport_default(&conn).await?;
@@ -744,8 +947,21 @@ impl Inner {
         Ok(row)
     }
 
-    /// Add an external backend (kind `openai` or `llamacpp`), or revive a
-    /// soft-removed row with the same id. Emits [`Change::Backends`].
+    /// Add a backend — an Eidola gateway (kind `eidola`) or an
+    /// OpenAI-compatible server (kind `openai`) — or revive a soft-removed
+    /// row of the same id and kind that holds nothing (one that still holds
+    /// an account or wallet rows is refused with
+    /// [`AppError::BackendRestorable`]: [`Self::restore_backend`] brings it
+    /// back as it was). Emits [`Change::Backends`].
+    ///
+    /// **An Eidola gateway starts on this build's pins**: every connection
+    /// and trust column NULL, so the compiled-in URL, measurements and
+    /// certificates, except a `base_url` given here; each is overridable on
+    /// its row afterwards exactly as the seeded row's is. It follows the
+    /// profile's transport (`default`), as the seeded row does, and takes no
+    /// API key or pinned model list (its models are its attested catalog).
+    /// Its models are spelled `<ref>@<id>`; the bare spelling stays the
+    /// seeded `eidola` row's.
     pub(crate) async fn add_backend(&self, new: NewBackend) -> Result<BackendInfo, AppError> {
         validate_backend_id(&new.id)?;
         // Taken after validation, so a rejected id allocates no gate. A revive
@@ -753,10 +969,28 @@ impl Inner {
         // another operation's write-and-cleanup.
         let _config = self.lock_backend_config(&new.id).await;
         match new.kind {
-            BackendKind::Eidola | BackendKind::Local => {
+            BackendKind::Local => {
                 return Err(AppError::Config {
-                    message: "the eidola and local backends are built in".into(),
+                    message: "the local backend is built in".into(),
                 });
+            }
+            BackendKind::Eidola => {
+                if new.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+                    || new.model_overrides.is_some()
+                {
+                    return Err(AppError::Config {
+                        message: "an Eidola gateway takes no API key or pinned model list: its \
+                                  account pays, and its models are its attested catalog"
+                            .into(),
+                    });
+                }
+                if let Some(url) = new.base_url.as_deref().map(str::trim)
+                    && !(url.starts_with("http://") || url.starts_with("https://"))
+                {
+                    return Err(AppError::Config {
+                        message: "base URL must start with http:// or https://".into(),
+                    });
+                }
             }
             BackendKind::OpenAi => {
                 let url = new.base_url.as_deref().unwrap_or("").trim();
@@ -765,26 +999,6 @@ impl Inner {
                         message: "an OpenAI-compatible backend needs a base URL \
                                   (http:// or https://)"
                             .into(),
-                    });
-                }
-                // `engine_path` / `auto_start` are engine-backed concerns.
-                if new
-                    .engine_path
-                    .as_deref()
-                    .is_some_and(|p| !p.trim().is_empty())
-                    || !new.auto_start
-                {
-                    return Err(AppError::Config {
-                        message: "engine path and auto-start apply only to llama.cpp backends"
-                            .into(),
-                    });
-                }
-            }
-            BackendKind::LlamaCpp => {
-                let dir = new.models_dir.as_deref().unwrap_or("").trim();
-                if dir.is_empty() {
-                    return Err(AppError::Config {
-                        message: "a llama.cpp backend needs a models directory".into(),
                     });
                 }
             }
@@ -796,17 +1010,6 @@ impl Inner {
         } else {
             new.display_name.trim().to_string()
         };
-        // Only `llamacpp` carries an engine path / auto-start flag; every
-        // other kind stores `None` + the always-on default.
-        let (engine_path, auto_start) = match new.kind {
-            BackendKind::LlamaCpp => (
-                new.engine_path
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty()),
-                new.auto_start,
-            ),
-            _ => (None, true),
-        };
         let row = db::BackendRow {
             id: new.id.clone(),
             kind: new.kind.as_str().to_string(),
@@ -814,20 +1017,28 @@ impl Inner {
             enabled: true,
             base_url: new
                 .base_url
-                .map(|u| u.trim().trim_end_matches('/').to_string()),
+                .map(|u| u.trim().trim_end_matches('/').to_string())
+                .filter(|u| !u.is_empty()),
             api_key: new.api_key.filter(|k| !k.trim().is_empty()),
-            models_dir: new.models_dir.map(|d| d.trim().to_string()),
             model_overrides: overrides_to_json(new.model_overrides.as_deref()),
-            engine_path,
-            auto_start,
-            // The connection + trust bundle is the eidola row's alone; external
-            // backends never carry it.
+            // An Eidola gateway starts on this build's pins and certificates;
+            // an external backend never carries a trust bundle.
             trusted_measurements: None,
             hardware_root_ca: None,
             hardware_intermediate_ca: None,
-            // An external backend is reached directly until the reader sets
-            // otherwise: turning Tor on for the profile never moves it unasked.
-            transport: TransportSetting::DIRECT.as_str().to_string(),
+            // An Eidola gateway follows the profile's transport, as the seeded
+            // row does. An external backend is reached directly until the
+            // reader sets otherwise: turning Tor on for the profile never
+            // moves it unasked.
+            transport: match new.kind {
+                BackendKind::Eidola => TransportSetting::Default,
+                _ => TransportSetting::DIRECT,
+            }
+            .as_str()
+            .to_string(),
+            role: (new.kind == BackendKind::Eidola)
+                .then(|| EidolaRole::Gateway.as_str().to_string()),
+            engine_token: None,
             created_at: now,
             updated_at: now,
             removed_at: None,
@@ -836,8 +1047,88 @@ impl Inner {
         db::insert_backend(&conn, &row).await?;
         // A revived row may have been reached over Tor before its removal.
         self.forget_external_dialers(Some(&row.id));
-        self.bus.emit(Change::Backends);
+        self.announce_backend_write(&conn).await;
         BackendInfo::from_row(&row, &transport_default(&conn).await?)
+    }
+
+    /// Add a direct engine ([`NewEngineBackend`]), or revive a soft-removed
+    /// engine of the same id with this configuration (its old token goes
+    /// with the old configuration). It starts on this build's engine pins and
+    /// certificates (every trust column NULL), reached over the profile's
+    /// transport, with no token: requests to it are refused until one is set.
+    /// Its one model is spelled `<tag>@<id>`. Emits [`Change::Backends`].
+    pub(crate) async fn add_engine_backend(
+        &self,
+        new: NewEngineBackend,
+    ) -> Result<BackendInfo, AppError> {
+        validate_backend_id(&new.id)?;
+        let _config = self.lock_backend_config(&new.id).await;
+        let base_url = new.base_url.trim().trim_end_matches('/').to_string();
+        if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
+            return Err(AppError::Config {
+                message: "a direct engine needs its base URL (https://)".into(),
+            });
+        }
+        let now = now_ms();
+        let display_name = if new.display_name.trim().is_empty() {
+            new.id.clone()
+        } else {
+            new.display_name.trim().to_string()
+        };
+        let row = db::BackendRow {
+            id: new.id.clone(),
+            kind: BackendKind::Eidola.as_str().to_string(),
+            display_name,
+            enabled: true,
+            base_url: Some(base_url),
+            api_key: None,
+            model_overrides: None,
+            trusted_measurements: None,
+            hardware_root_ca: None,
+            hardware_intermediate_ca: None,
+            transport: TransportSetting::Default.as_str().to_string(),
+            role: Some(EidolaRole::Engine.as_str().to_string()),
+            engine_token: None,
+            created_at: now,
+            updated_at: now,
+            removed_at: None,
+        };
+        let conn = self.db_conn().await?;
+        db::insert_backend(&conn, &row).await?;
+        // On the compiled pins an engine is a backend the catalog describes,
+        // so adding one moves that set and tells the roster.
+        self.announce_backend_write(&conn).await;
+        BackendInfo::from_row(&row, &transport_default(&conn).await?)
+    }
+
+    /// Set (`Some`) or clear (`None`) direct engine `id`'s token, under its
+    /// configuration gate. Refused for any backend but a live direct engine.
+    /// Its pooled clients are retired: none of them may carry another token's
+    /// requests. Emits [`Change::Backends`].
+    pub(crate) async fn set_engine_token(
+        &self,
+        id: &str,
+        token: Option<EngineToken>,
+    ) -> Result<(), AppError> {
+        let _config = self.lock_backend_config(id).await;
+        let conn = self.db_conn().await?;
+        let row = db::get_backend(&conn, id)
+            .await?
+            .filter(|r| r.removed_at.is_none())
+            .ok_or_else(|| AppError::NotConfigured {
+                message: format!("no backend named `{id}` is configured"),
+            })?;
+        if EidolaRole::of_row(&row)? != Some(EidolaRole::Engine) {
+            return Err(AppError::Config {
+                message: format!(
+                    "backend `{id}` is not a direct engine: only an engine has a token"
+                ),
+            });
+        }
+        db::set_engine_token(&conn, id, token.as_ref(), now_ms()).await?;
+        self.client_pool.retire_backend(id);
+        self.announce_backend_write(&conn).await;
+        Ok(())
     }
 
     /// Enable/disable any backend, singletons included — disabling `eidola`
@@ -859,11 +1150,9 @@ impl Inner {
             // running under its id — and no client kept for one of its
             // lineages may stay open.
             self.retire_engines_for(id).await;
-            if id == EIDOLA_BACKEND_ID {
-                self.client_pool.retire_all();
-            }
+            self.client_pool.retire_backend(id);
         }
-        self.bus.emit(Change::Backends);
+        self.announce_backend_write(&conn).await;
         Ok(())
     }
 
@@ -871,10 +1160,9 @@ impl Inner {
     /// `eidola` row accepts exactly its connection + trust bundle
     /// (base_url / trusted_measurements / hardware CAs — each clearable back
     /// to NULL = the embedded pin) and its transport; `local` is built in and
-    /// accepts nothing; `openai` / `llamacpp` accept their own fields but
-    /// never the trust bundle; `openai` accepts a transport, judged with its
-    /// URL ([`check_external_target`]), and `llamacpp` only `direct`. Emits
-    /// [`Change::Backends`] on success.
+    /// accepts nothing; `openai` accepts its own fields but never the trust
+    /// bundle, and a transport, judged with its URL
+    /// ([`check_external_target`]). Emits [`Change::Backends`] on success.
     pub(crate) async fn update_backend(
         &self,
         id: &str,
@@ -883,6 +1171,17 @@ impl Inner {
         // Held from the read: the validation below is against this row, and a
         // write landing between the two would be validated against neither.
         let _config = self.lock_backend_config(id).await;
+        self.update_backend_locked(id, update).await
+    }
+
+    /// [`Self::update_backend`] for a caller already holding `id`'s
+    /// configuration gate — one whose update was computed from a read of the
+    /// row under it (the trusted-measurement list's read-modify-write).
+    pub(crate) async fn update_backend_locked(
+        &self,
+        id: &str,
+        update: BackendUpdate,
+    ) -> Result<(), AppError> {
         let conn = self.db_conn().await?;
         let row = db::get_backend(&conn, id)
             .await?
@@ -900,10 +1199,7 @@ impl Inner {
             || update.hardware_intermediate_ca.is_some();
         let touches_external = update.display_name.is_some()
             || update.api_key.is_some()
-            || update.models_dir.is_some()
-            || update.model_overrides.is_some()
-            || update.engine_path.is_some()
-            || update.auto_start.is_some();
+            || update.model_overrides.is_some();
 
         match kind {
             BackendKind::Local => {
@@ -912,6 +1208,18 @@ impl Inner {
                 });
             }
             BackendKind::Eidola => {
+                // A direct engine's URL is its own: there is no pin to clear
+                // it back to.
+                if EidolaRole::of_row(&row)? == Some(EidolaRole::Engine)
+                    && matches!(update.base_url, Some(None))
+                {
+                    return Err(AppError::Config {
+                        message: format!(
+                            "backend `{id}` is a direct engine, whose base URL is its own: set \
+                             another, or remove the backend"
+                        ),
+                    });
+                }
                 // The eidola row is the confidential service's connection +
                 // trust bundle — nothing else lives on it.
                 if touches_external {
@@ -936,27 +1244,11 @@ impl Inner {
                     self.check_transport_supported(&setting.resolve(&default))?;
                 }
             }
-            BackendKind::OpenAi | BackendKind::LlamaCpp => {
-                // A local engine runs on this machine: it is reached
-                // directly, and its row says so.
-                if kind == BackendKind::LlamaCpp
-                    && update
-                        .transport
-                        .as_ref()
-                        .is_some_and(|t| *t != TransportSetting::DIRECT)
-                {
-                    return Err(AppError::Config {
-                        message: "a llama.cpp backend runs on this machine and is reached only \
-                                  directly"
-                            .into(),
-                    });
-                }
+            BackendKind::OpenAi => {
                 // An external backend reached any way but directly needs an
                 // https URL on a public host, judged against the setting and
                 // the URL as they will stand after this write.
-                if kind == BackendKind::OpenAi
-                    && (update.transport.is_some() || update.base_url.is_some())
-                {
+                if update.transport.is_some() || update.base_url.is_some() {
                     let setting = match update.transport.as_ref() {
                         Some(setting) => setting.clone(),
                         None => TransportSetting::of_row(&row)?,
@@ -977,32 +1269,8 @@ impl Inner {
                             .into(),
                     });
                 }
-                // `engine_path` / `auto_start` are engine-backed concerns;
-                // refuse them on an `openai` backend rather than silently
-                // storing an inert value.
-                if (update.engine_path.is_some() || update.auto_start.is_some())
-                    && kind != BackendKind::LlamaCpp
-                {
-                    return Err(AppError::Config {
-                        message: "engine path and auto-start apply only to llama.cpp backends"
-                            .into(),
-                    });
-                }
             }
         }
-
-        // Repointing a backend at another models directory (or another
-        // `llama-server`) changes what `<slug>@<id>` *means*, so the engines
-        // already running under that id belong to a configuration that is
-        // about to stop existing — see [`Self::retire_backend_engines`].
-        let repointed = update
-            .models_dir
-            .as_ref()
-            .is_some_and(|d| d.as_deref() != row.models_dir.as_deref())
-            || update.engine_path.as_ref().is_some_and(|p| {
-                p.as_deref().map(|p| p.trim()).filter(|p| !p.is_empty())
-                    != row.engine_path.as_deref()
-            });
 
         let overrides_json = update
             .model_overrides
@@ -1028,13 +1296,7 @@ impl Inner {
                     .as_ref()
                     .map(|o| o.as_deref().map(|u| u.trim().trim_end_matches('/'))),
                 update.api_key.as_ref().map(|o| o.as_deref()),
-                update.models_dir.as_ref().map(|o| o.as_deref()),
                 overrides_json.as_ref().map(|o| o.as_deref()),
-                update
-                    .engine_path
-                    .as_ref()
-                    .map(|o| o.as_deref().map(|p| p.trim()).filter(|p| !p.is_empty())),
-                update.auto_start,
                 update
                     .trusted_measurements
                     .as_ref()
@@ -1062,9 +1324,12 @@ impl Inner {
             }
             let current = db::get_backend(&conn, id).await?;
             let network = network(&conn).await?;
-            let domain =
-                crate::EidolaResolved::from_row(current.as_ref(), &network)?.cache_trust_domain();
-            Ok((true, db::forget_cache_keys_outside(&conn, &domain).await?))
+            let domain = crate::EidolaResolved::from_row(id, current.as_ref(), &network)?
+                .cache_trust_domain();
+            Ok((
+                true,
+                db::forget_cache_keys_outside(&conn, id, &domain).await?,
+            ))
         }
         .await;
         let (updated, forgotten) = match written {
@@ -1083,12 +1348,14 @@ impl Inner {
             });
         }
         // **No pooled client outlives the configuration it was built under**
-        // (`crate::client_pool`): every client kept for a lineage was built
-        // from the eidola row's connection + trust bundle as it stood, so a
-        // write to that row retires all of them, and the next request of
-        // every lineage opens a fresh client under the row as written.
+        // (`crate::client_pool`): every client kept for one of this
+        // backend's lineages was built from its row's connection + trust
+        // bundle as it stood, so a write to that row retires all of them, and
+        // the next request of each of those lineages opens a fresh client
+        // under the row as written. Another backend's clients were built from
+        // its own row and stay.
         if kind == BackendKind::Eidola {
-            self.client_pool.retire_all();
+            self.client_pool.retire_backend(id);
         }
         // An external backend's kept dialer belongs to the transport and URL
         // it was made for.
@@ -1102,10 +1369,7 @@ impl Inner {
         if forgotten > 0 {
             db::truncate_log_after_forgetting_keys(&conn).await;
         }
-        if repointed {
-            self.retire_engines_for(id).await;
-        }
-        self.bus.emit(Change::Backends);
+        self.announce_backend_write(&conn).await;
         Ok(())
     }
 
@@ -1115,10 +1379,11 @@ impl Inner {
     ///
     /// **A change is a change of every backend that follows it**, and is
     /// treated exactly as a write of each of those rows would be: in one
-    /// transaction with the setting, every prefix-cache key outside the
+    /// transaction with the setting, every prefix-cache key outside its
     /// Eidola backend's trust domain as it resolves now is forgotten; every
-    /// pooled client and every external backend's kept dialer is retired;
-    /// and Tor, if nothing resolves to it any longer, is put to sleep.
+    /// pooled client of an Eidola backend whose trust domain moved, and every
+    /// external backend's kept dialer, is retired; and Tor, if nothing
+    /// resolves to it any longer, is put to sleep.
     /// Nothing is refused for an external backend that follows the setting:
     /// one that cannot be reached over the new transport (an `http` or local
     /// URL) fails each request with [`AppError::TransportTargetRefused`]
@@ -1131,26 +1396,26 @@ impl Inner {
         transport: BackendTransport,
     ) -> Result<(), AppError> {
         self.check_transport_supported(&transport)?;
-        // The Eidola row's gate: its trust domain is a function of this
-        // setting as much as of the row.
-        let _config = self.lock_backend_config(EIDOLA_BACKEND_ID).await;
+        // Every Eidola backend's gate: each one's trust domain is a function
+        // of this setting as much as of its row.
+        let _config = self.lock_eidola_configs().await?;
         let conn = self.db_conn().await?;
         db::begin_write(&conn).await?;
         let written = async {
             if transport_default(&conn).await? == transport {
                 return Ok(None);
             }
+            let before = eidola_domains(&conn).await?;
             db::set_network_transport(&conn, transport.as_str(), now_ms()).await?;
-            let eidola = db::get_backend(&conn, EIDOLA_BACKEND_ID).await?;
-            let domain = crate::EidolaResolved::from_row(eidola.as_ref(), &network(&conn).await?)?
-                .cache_trust_domain();
-            Ok(Some(db::forget_cache_keys_outside(&conn, &domain).await?))
+            Ok(Some(
+                forget_keys_outside_current_domains(&conn, &before).await?,
+            ))
         }
         .await;
-        let forgotten = match written {
-            Ok(Some(forgotten)) => {
+        let (forgotten, moved) = match written {
+            Ok(Some(done)) => {
                 conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                forgotten
+                done
             }
             Ok(None) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -1161,7 +1426,9 @@ impl Inner {
                 return Err(e);
             }
         };
-        self.client_pool.retire_all();
+        for backend in &moved {
+            self.client_pool.retire_backend(backend);
+        }
         self.forget_external_dialers(None);
         self.transport_changed().await;
         if forgotten > 0 {
@@ -1171,8 +1438,24 @@ impl Inner {
         Ok(())
     }
 
-    /// Soft-remove an external backend (forensic rows keep their target).
-    pub(crate) async fn remove_backend(&self, id: &str) -> Result<(), AppError> {
+    /// Soft-remove a backend the reader added (forensic rows keep their
+    /// target); the seeded `eidola` and `local` rows are built in and can only
+    /// be disabled.
+    ///
+    /// **A backend holding a linked account or wallet rows is removed only
+    /// when `held` says so** ([`Removal::KeepingHoldings`]); otherwise it is
+    /// refused with [`AppError::BackendHeld`], decided in the removal's own
+    /// transaction, and nothing is written. Either way the account and wallet
+    /// stay in the database: a removed backend resolves nothing, so nothing is
+    /// sent with them, and [`Self::restore_backend`] brings all of it back.
+    ///
+    /// The removal takes with it, in its transaction, the backend's proxy
+    /// exposure and every prefix-cache key it held (overwritten, the log
+    /// emptied after); after it, its engines, pooled clients and proxy
+    /// lineages and its kept dialers are retired. Emits [`Change::Backends`]
+    /// ([`Change::Participants`] too for a gateway the catalog described,
+    /// [`Self::announce_backend_write`]) and [`Change::Proxy`].
+    pub(crate) async fn remove_backend(&self, id: &str, held: Removal) -> Result<(), AppError> {
         let _config = self.lock_backend_config(id).await;
         if id == EIDOLA_BACKEND_ID || id == LOCAL_BACKEND_ID {
             return Err(AppError::Config {
@@ -1180,19 +1463,80 @@ impl Inner {
             });
         }
         let conn = self.db_conn().await?;
-        if !db::remove_backend(&conn, id, now_ms()).await? {
-            return Err(AppError::NotConfigured {
-                message: format!("no backend named `{id}` is configured"),
-            });
-        }
+        let forgotten = match db::remove_backend(&conn, id, held, now_ms()).await? {
+            db::RemovalOutcome::Removed { forgotten_keys, .. } => forgotten_keys,
+            db::RemovalOutcome::NotLive => {
+                return Err(AppError::NotConfigured {
+                    message: format!("no backend named `{id}` is configured"),
+                });
+            }
+            db::RemovalOutcome::Held(holdings) => {
+                return Err(AppError::BackendHeld {
+                    backend: id.to_string(),
+                    holdings,
+                });
+            }
+        };
         self.retire_engines_for(id).await;
+        // Its lineages' clients and the proxy's lineages for it: nothing is
+        // sent to a removed backend, and a restore starts each afresh.
+        self.client_pool.retire_backend(id);
         self.forget_external_dialers(Some(id));
         self.transport_changed().await;
-        self.bus.emit(Change::Backends);
+        if forgotten > 0 {
+            db::truncate_log_after_forgetting_keys(&conn).await;
+        }
+        self.announce_backend_write(&conn).await;
         // The removal took any proxy exposure with it (`db::remove_backend`),
         // so the stored proxy settings moved and every reader of them is stale.
         self.bus.emit(Change::Proxy);
         Ok(())
+    }
+
+    /// What `id` holds that a removal would put out of reach
+    /// ([`BackendHoldings`]), read now — for a surface asking before it
+    /// offers the removal. The removal asks again at its write.
+    pub(crate) async fn backend_holdings(&self, id: &str) -> Result<BackendHoldings, AppError> {
+        let conn = self.db_conn().await?;
+        if db::get_backend(&conn, id).await?.is_none() {
+            return Err(AppError::NotConfigured {
+                message: format!("no backend named `{id}` is configured"),
+            });
+        }
+        db::backend_holdings(&conn, id).await
+    }
+
+    /// **The door back to a removed backend's account and wallet**: bring it
+    /// back exactly as it was removed — the same configuration (endpoint,
+    /// trust bundle, transport; an external backend's URL, key and models),
+    /// so its account and its gateway's credentials are never handed to
+    /// another one. It then resolves again: its stranded holds and lost
+    /// issuances are asked for at their own gateway, by the provisioner or
+    /// the recovery doors. It comes back unexposed to the proxy (the removal
+    /// ended that) and with no prefix-cache key. Refused for an id that is
+    /// live or unknown. Emits [`Change::Backends`], and
+    /// [`Change::Participants`] for a gateway the catalog describes
+    /// ([`Self::announce_backend_write`]).
+    pub(crate) async fn restore_backend(&self, id: &str) -> Result<BackendInfo, AppError> {
+        let _config = self.lock_backend_config(id).await;
+        let conn = self.db_conn().await?;
+        if !db::restore_backend(&conn, id, now_ms()).await? {
+            return Err(AppError::NotConfigured {
+                message: match db::get_backend(&conn, id).await? {
+                    Some(_) => format!("backend `{id}` was not removed"),
+                    None => format!("no backend named `{id}` was ever configured"),
+                },
+            });
+        }
+        self.forget_external_dialers(Some(id));
+        self.transport_changed().await;
+        self.announce_backend_write(&conn).await;
+        let row = db::get_backend(&conn, id)
+            .await?
+            .ok_or_else(|| AppError::Database {
+                message: format!("restored backend `{id}` has no row"),
+            })?;
+        BackendInfo::from_row(&row, &transport_default(&conn).await?)
     }
 
     /// Stop every engine registered under `backend_id` and forget its engines'
@@ -1227,12 +1571,14 @@ impl Inner {
     /// The models a backend offers, as selectable entries whose `id` is the
     /// *qualified* selection string ([`qualified_model_id`]).
     ///
-    /// - `eidola` → the attested `/models` catalog (honest pricing).
+    /// - `eidola` → the attested `/models` catalog (honest pricing), each id
+    ///   qualified with the backend (bare for the seeded row).
     /// - `openai` → the pinned `model_overrides` when set, else
     ///   `GET /v1/models` with the backend's key. "OpenAI-compatible" does
     ///   not guarantee that endpoint, so a failed fetch surfaces an error
     ///   that suggests pinning models manually.
-    /// - `local` / `llamacpp` → the currently loaded engines.
+    /// - `local` → the added models that can be loaded
+    ///   ([`crate::LocalModelInfo::selectable`]).
     pub(crate) async fn backend_models(&self, id: &str) -> Result<Vec<ModelInfo>, AppError> {
         let conn = self.db_conn().await?;
         let row = db::get_backend(&conn, id)
@@ -1242,6 +1588,56 @@ impl Inner {
                 message: format!("no backend named `{id}` is configured"),
             })?;
         self.backend_models_for_row(&row).await
+    }
+
+    /// The route `id`'s catalog is fetched over, as one string: equal for two
+    /// reads exactly when a fetch made under the first answers for the
+    /// second. For an Eidola gateway it is its prefix-cache trust domain (its
+    /// address, its whole trust bundle, and what it is carried over —
+    /// [`Network::identity`]: the transport it resolves to, and the SOCKS
+    /// pool's digest when that is `socks5h`), so "the route moved" means the
+    /// same to a catalog as to a cache key. For an OpenAI-compatible server
+    /// it is its address, its pinned models, whether it has a key, and the
+    /// same network identity. A backend following the profile's transport
+    /// moves with it; one set to `direct` does not move with the pool.
+    ///
+    /// **A direct engine's route is its trust domain too**, as a gateway's
+    /// is: its address, the pins its handshakes are checked against, its
+    /// hardware roots and what it is carried over — never its token, which
+    /// moves nothing a reader's check found. No catalog is fetched for an
+    /// engine by its route; a surface keeps the model a check found while
+    /// the route stands, and drops it once it moves.
+    pub(crate) async fn catalog_route(&self, id: &str) -> Result<String, AppError> {
+        let conn = self.db_conn().await?;
+        let row = db::get_backend(&conn, id)
+            .await?
+            .filter(|r| r.removed_at.is_none())
+            .ok_or_else(|| AppError::NotConfigured {
+                message: format!("no backend named `{id}` is configured"),
+            })?;
+        let network = network(&conn).await?;
+        match BackendKind::parse(&row.kind) {
+            // A gateway and a direct engine alike (the resolution reads the
+            // role, and the trust domain is each one's own).
+            Some(BackendKind::Eidola) => {
+                Ok(
+                    crate::EidolaResolved::from_row(&row.id, Some(&row), &network)?
+                        .cache_trust_domain(),
+                )
+            }
+            Some(BackendKind::OpenAi) => {
+                let transport = resolved_transport(&row, &network.transport)?;
+                Ok(serde_json::json!([
+                    "openai",
+                    row.base_url,
+                    row.model_overrides,
+                    row.api_key.is_some(),
+                    network.identity(&transport),
+                ])
+                .to_string())
+            }
+            _ => Ok(String::from("local")),
+        }
     }
 
     /// The models **exactly this row** offers — reading no backend row of its
@@ -1255,10 +1651,9 @@ impl Inner {
     /// request went to a destination the reader never exposed, carrying the
     /// replacement's credential, and its answer went back to the caller. Every
     /// destination here comes from `row`: the Eidola configuration, an external
-    /// backend's URL and key, a `llamacpp` backend's models directory. (The
-    /// managed `local` store is the one exception, and an honest one: it is a
-    /// built-in that cannot be removed or re-added, and its directory is not a
-    /// row field at all.)
+    /// backend's URL and key. (The `local` backend is the one exception, and an
+    /// honest one: it is a built-in that cannot be removed or re-added, and its
+    /// models are the `local_model` table, not row fields.)
     pub(crate) async fn backend_models_for_row(
         &self,
         row: &db::BackendRow,
@@ -1271,11 +1666,21 @@ impl Inner {
         match kind {
             BackendKind::Eidola => {
                 let conn = self.db_conn().await?;
-                self.eidola_models(&crate::EidolaResolved::from_row(
-                    Some(row),
-                    &network(&conn).await?,
-                )?)
-                .await
+                // The gateway names its models as it serves them; a selection
+                // names the backend too (bare only for the seeded row).
+                Ok(self
+                    .eidola_models(&crate::EidolaResolved::from_row(
+                        &row.id,
+                        Some(row),
+                        &network(&conn).await?,
+                    )?)
+                    .await?
+                    .into_iter()
+                    .map(|m| ModelInfo {
+                        id: qualified_model_id(&m.id, &row.id),
+                        ..m
+                    })
+                    .collect())
             }
             BackendKind::OpenAi => {
                 if let Some(pinned) = parse_overrides(row.model_overrides.as_deref())? {
@@ -1327,66 +1732,47 @@ impl Inner {
                     .map(|m| plain_model_info(qualified_model_id(&m.id, &row.id)))
                     .collect())
             }
-            BackendKind::Local | BackendKind::LlamaCpp => {
-                let models = if kind == BackendKind::Local {
-                    self.local_models_state().await?.models
-                } else {
-                    // This row's directory, not whatever the id names now.
-                    match row.models_dir.as_deref() {
-                        Some(dir) => {
-                            self.scan_engine_dir(&row.id, std::path::Path::new(dir))
-                                .await
-                        }
-                        None => Vec::new(),
-                    }
-                };
-                // Every on-disk model is selectable — a request against an
-                // unloaded one loads its engine on demand. `on_disk` is the
-                // whole test, because a snapshot row is not always a file:
-                // one still downloading has only a `.part`, and a failed
-                // download leaves a row carrying nothing but its error.
-                // Offering either would hand the picker an id that can only
-                // fail at load time; both stay visible in the model *list*,
-                // where the error is the point. Context length is reported
-                // for running engines; 0 for not-yet-loaded models (honest:
-                // it's not known until the engine starts).
-                Ok(models
+            BackendKind::Local => {
+                // **Selectable = added**: a row of the `local_model` table whose
+                // file is present and whose hash stands. A request against an
+                // unloaded one loads its engine on demand. A download in flight
+                // or a failed one is a row of the *listing* only, where its
+                // progress or its error is the point; a changed model waits for
+                // its new hash to be accepted; a file this profile never added
+                // is detected, not offered. Context length is reported for a
+                // running engine, 0 otherwise (honest: it is not known until the
+                // engine starts).
+                Ok(self
+                    .local_models_state()
+                    .await?
+                    .models
                     .into_iter()
-                    .filter(|m| m.on_disk)
-                    .filter_map(|m| match m.status {
-                        crate::local_models::LocalModelStatus::Loaded {
-                            context_tokens, ..
-                        } => Some(ModelInfo {
+                    .filter(|m| m.selectable())
+                    .map(|m| {
+                        let context_length = match m.status {
+                            crate::local_models::LocalModelStatus::Loaded {
+                                context_tokens,
+                                ..
+                            } => context_tokens as u64,
+                            _ => 0,
+                        };
+                        ModelInfo {
                             id: m.id,
                             sha256: None,
                             tags: Vec::new(),
-                            context_length: context_tokens as u64,
-                            // A local model is a file someone supplied. What
-                            // it can do is a property of the chat template
-                            // baked into that file, which this build has never
-                            // seen — so there is no declaration to make, and
-                            // saying nothing is the only honest answer.
+                            context_length,
+                            // A local model is a file someone supplied. What it
+                            // can do is a property of the chat template baked
+                            // into that file, which this build has never seen —
+                            // so there is no declaration to make, and saying
+                            // nothing is the only honest answer.
                             max_output_tokens: None,
                             output_budget_class: None,
                             capabilities: ModelCapabilities::default(),
                             prompt_credits_per_token: 0.0,
                             completion_credits_per_token: 0.0,
                             request_credits: None,
-                        }),
-                        crate::local_models::LocalModelStatus::Available
-                        | crate::local_models::LocalModelStatus::Loading => Some(ModelInfo {
-                            id: m.id,
-                            sha256: None,
-                            tags: Vec::new(),
-                            context_length: 0,
-                            max_output_tokens: None,
-                            output_budget_class: None,
-                            capabilities: ModelCapabilities::default(),
-                            prompt_credits_per_token: 0.0,
-                            completion_credits_per_token: 0.0,
-                            request_credits: None,
-                        }),
-                        crate::local_models::LocalModelStatus::Downloading { .. } => None,
+                        }
                     })
                     .collect())
             }
@@ -1708,12 +2094,7 @@ mod tests {
 
     #[test]
     fn kind_round_trips() {
-        for kind in [
-            BackendKind::Eidola,
-            BackendKind::Local,
-            BackendKind::OpenAi,
-            BackendKind::LlamaCpp,
-        ] {
+        for kind in [BackendKind::Eidola, BackendKind::Local, BackendKind::OpenAi] {
             assert_eq!(BackendKind::parse(kind.as_str()), Some(kind));
         }
         assert_eq!(BackendKind::parse("nonsense"), None);

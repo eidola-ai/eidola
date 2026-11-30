@@ -121,20 +121,20 @@ Consider installing [bacon](https://github.com/Canop/bacon) (`cargo install baco
 The client can run models entirely on-device through its bundled inference engine (a statically-linked [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`, shipped inside every release desktop artifact) — no account, credentials, or network required for the inference itself, and no system llama.cpp install. For dev builds the sidecar isn't produced by cargo: run `just engine` once and point `EIDOLA_LLAMA_SERVER` at `crates/eidola-gui/build/llama-server/bin/llama-server` (or set `llama_server_path` in `config.toml`). Then:
 
 ```bash
-cargo run -p eidola-cli -- model list                   # curated Gemma 4 catalog + installed models
-cargo run -p eidola-cli -- model download gemma-4-e2b   # or any .gguf / Hugging Face file URL
-cargo run -p eidola-cli -- chat "hello" --model gemma-4-E2B_q4_0-it@local
+cargo run -p eidola-cli -- model scan                          # GGUF models Ollama, LM Studio, the Hugging Face cache or llama.cpp keep here
+cargo run -p eidola-cli -- model add llama3:latest             # add one (a name `scan` prints, or a .gguf path)
+cargo run -p eidola-cli -- model download <.gguf or Hugging Face file URL>
+cargo run -p eidola-cli -- chat "hello" --model llama3:latest@local
 ```
 
-Local models are identified as `<file-stem>@local` — the same `<model>@<backend>` form every configured backend uses — and stored under the app data directory (`~/Library/Application Support/eidola/models/` on macOS). Every downloaded model is selectable; **a request loads its engine on demand**, evicting least-recently-used idle engines when memory runs short (pin a loaded model in **Settings → Backends** — or `eidola model pin` — to protect it from automatic unloading). The model picker's "Local" group shows each model's load state, and posts attribute their author as the model's human name over its backend ("Gemma 4 E2B" / "Local").
+Local models are identified as `<slug>@local` — the same `<model>@<backend>` form every configured backend uses. A model is selectable once it is **added**: a download into the app data directory (`~/Library/Application Support/eidola/models/` on macOS) adds itself, and a file another tool keeps is found by `eidola model scan` (or **Settings → Backends → Local → Find models**) and added in place. Adding records the SHA-256 of the file's bytes, which every local answer records as the weights it came from; a file that changes afterwards (a rewrite, an Ollama tag or Hugging Face ref that moved) is not loaded until you accept its new hash (`eidola model accept`). **A request loads its engine on demand**, evicting least-recently-used idle engines when memory runs short (pin a loaded model in **Settings → Backends** — or `eidola model pin` — to protect it from automatic unloading).
 
 ### Backends
 
-Where an ask can be routed is configurable. Besides the built-in **Eidola** (confidential service) and **local** (managed on-device models) backends, you can add any OpenAI-compatible server — a self-hosted vLLM/Ollama box, or a conventional provider you choose to trust without confidential-computing guarantees — or point Eidola at a llama.cpp models directory you manage yourself (Eidola starts/stops the engines, never touches the files):
+Where an ask can be routed is configurable. Besides the built-in **Eidola** (confidential service) and **local** (on-device models) backends, you can add any OpenAI-compatible server — a self-hosted vLLM/Ollama box, or a conventional provider you choose to trust without confidential-computing guarantees:
 
 ```bash
 cargo run -p eidola-cli -- backend add openai my-vllm --url http://192.168.1.20:8000 --api-key sk-…
-cargo run -p eidola-cli -- backend add llamacpp my-box --models-dir ~/models
 cargo run -p eidola-cli -- chat "hello" --model "qwen3-8b@my-vllm"
 cargo run -p eidola-cli -- backend disable eidola   # no-account, on-device-only mode
 ```

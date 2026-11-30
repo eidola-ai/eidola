@@ -156,10 +156,7 @@ fn external_key(core: &AppCore, mock: &chat_harness::MockServer) -> String {
             display_name: "Acme".into(),
             base_url: Some(mock.base_url.clone()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         })
         .await
         .expect("add");
@@ -726,7 +723,9 @@ fn a_proxied_completion_pays_records_and_creates_no_conversation() {
         // off the wallet rather than off the recovery endpoint: nothing is left
         // `spending`, which is what "the hold settled rather than being
         // abandoned" means.
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             wallet.iter().any(|c| c.state == "spent"),
             "the credential this turn spent settled into its successor: {wallet:?}"
@@ -811,7 +810,9 @@ fn a_non_streamed_answer_cut_short_fails_and_settles_in_band() {
         assert_eq!(mock.blocking_asks(), 0);
 
         assert_eq!(mock.refund_hits(), 0, "settled from the refund in band");
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             !wallet.iter().any(|c| c.state == "spending"),
             "nothing is stranded: {wallet:?}"
@@ -996,7 +997,9 @@ fn a_streaming_refund_that_arrives_in_band_is_the_one_that_settles() {
             "no credential material travels downstream: {body}"
         );
 
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             wallet.iter().any(|c| c.state == "spent"),
             "the in-band token settled the hold: {wallet:?}"
@@ -1052,7 +1055,9 @@ fn a_padded_stream_is_forwarded_whole_and_recorded_without_its_padding() {
             "no credential travels downstream"
         );
 
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(wallet.iter().any(|c| c.state == "spent"), "{wallet:?}");
         assert!(!wallet.iter().any(|c| c.state == "spending"), "{wallet:?}");
         assert_eq!(mock.refund_hits(), 0, "settled in-band");
@@ -1406,7 +1411,9 @@ fn a_pre_stream_failure_still_settles_from_the_refund_it_carried() {
             "no credential material travels downstream, on this arm either: {body}"
         );
 
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             wallet.iter().any(|c| c.state == "spent"),
             "the token in the error body settled the hold: {wallet:?}"
@@ -1488,24 +1495,19 @@ fn an_oversized_answer_is_recorded_as_the_truncation_it_is() {
     });
 }
 
-/// REGRESSION: **the registry is authoritative for engine membership; the scan
-/// only decorates.**
+/// REGRESSION: **the listing offers what the route would serve, and the
+/// route serves only what the change gate passes.**
 ///
-/// `lease_engine` reads the in-memory registry and never touches the
-/// filesystem, so an engine whose backing `.gguf` was renamed or deleted — or
-/// whose model directory stopped being readable — stays ready and stays
-/// serviceable: `open_proxy_route` leases it before the exposure guard is even
-/// consulted. `backend_models` derives its candidates from a *directory scan*,
-/// so the model was missing from `/v1/models` while the proxy went on answering
-/// requests for it. A capability statement that hides a capability is the one
-/// thing this surface must not be.
-///
-/// The fixture is exactly that state and nothing else: a ready engine in the
-/// registry, an empty models directory, `Loaded` exposure.
+/// A running engine is not enough: the lease reads the model's row first
+/// (`gate_local_model_for_turn`), so an engine whose model is not added — forgotten
+/// while it ran, or never added — is refused there, and a listing that offered
+/// it would promise a model every request for it is refused. Under `Loaded`
+/// the listing is the leasable engines whose model is selectable: the same
+/// two halves the route asks.
 #[test]
-fn a_ready_engine_whose_file_vanished_is_still_offered() {
+fn a_ready_engine_offers_only_a_model_the_route_would_serve() {
     run(|| {
-        let (_mock, core, _dir) = core_for(MockConfig::default());
+        let (mock, core, _dir) = core_for(MockConfig::default());
         let key = core.runtime().block_on(async {
             core.set_proxy_backend_exposed("local".to_string(), true)
                 .await
@@ -1515,24 +1517,31 @@ fn a_ready_engine_whose_file_vanished_is_still_offered() {
                 .expect("mint")
                 .key
         });
-        // A ready engine the scan can never find — there is no file behind it,
-        // which is precisely the state the status menu already names
-        // "(file missing)" and the route already serves.
-        core.test_register_loaded_local_model("local", "orphaned", 5199);
+        // One ready engine with no model behind it, one with an added model.
+        core.test_register_loaded_local_model("local", "orphaned", 5199, chat_harness::ANY_WEIGHTS);
+        chat_harness::local_engine(&core, "added", mock.port());
         let core = Arc::new(core);
         let runtime = core.runtime();
 
         let (status, body) = runtime.block_on(exchange(&core, &get("/v1/models", Some(&key))));
         assert_eq!(status, 200, "{body}");
+        assert!(body.contains("added@local"), "{body}");
         assert!(
-            body.contains("orphaned@local"),
-            "a model the proxy will serve has to be in its listing: {body}"
+            !body.contains("orphaned@local"),
+            "an engine the route would refuse is not offered: {body}"
         );
-
-        // And nothing else was invented: an engine-backed backend under
-        // `Loaded` offers what is running and no more.
         let listed = body.matches("\"id\"").count();
-        assert_eq!(listed, 1, "one ready engine, one entry: {body}");
+        assert_eq!(listed, 1, "one servable engine, one entry: {body}");
+
+        let (status, body) = runtime.block_on(exchange(
+            &core,
+            &post(
+                "/v1/chat/completions",
+                &key,
+                r#"{"model":"orphaned@local","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+        ));
+        assert_ne!(status, 200, "and the route refuses it: {body}");
     });
 }
 
@@ -1723,7 +1732,9 @@ fn a_streamed_ask_answered_with_json_is_a_gateway_failure() {
 
         // The exchange is still evidence, and the credential still settles from
         // the token that body carried.
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             wallet.iter().any(|c| c.state == "spent"),
             "the completion the backend did send carried the refund: {wallet:?}"
@@ -1777,10 +1788,7 @@ fn a_request_that_cannot_be_built_is_still_recorded() {
                 // A newline cannot travel in a header value, so the request
                 // refuses at the build — after the route is open.
                 api_key: Some("bad\nkey".into()),
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add");
@@ -1875,10 +1883,7 @@ fn a_streamed_ask_carries_only_the_options_the_caller_sent() {
                 display_name: "Acme".into(),
                 base_url: Some(mock.base_url.clone()),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add");
@@ -1947,10 +1952,7 @@ fn a_removed_backend_takes_its_exposure_with_it() {
             display_name: "Acme".into(),
             base_url: Some(url.into()),
             api_key: key.map(str::to_string),
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         };
         core.runtime().block_on(async {
             core.add_backend(external("https://first.example", None))
@@ -2052,10 +2054,7 @@ fn a_proxied_completion_carries_no_user_agent() {
                 display_name: "A capture server".into(),
                 base_url: Some(format!("http://127.0.0.1:{port}")),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add the capture backend");
@@ -2139,10 +2138,7 @@ fn a_backend_that_never_answers_does_not_take_the_listing_with_it() {
                 display_name: "A wedged server".into(),
                 base_url: Some(format!("http://127.0.0.1:{wedged_port}")),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add the wedged backend");
@@ -2209,7 +2205,7 @@ fn a_backend_that_stalls_on_pricing_does_not_hold_the_completion() {
         with_account(&core);
         let key = armed(&core);
         core.runtime()
-            .block_on(core.set_base_url(format!("http://127.0.0.1:{wedged_port}")))
+            .block_on(core.set_base_url("eidola", format!("http://127.0.0.1:{wedged_port}")))
             .expect("point the eidola backend at the wedged listener");
         let core = Arc::new(core);
         let runtime = core.runtime();
@@ -2319,10 +2315,7 @@ fn a_proxied_completion_does_not_follow_a_redirect() {
                 display_name: "Acme".into(),
                 base_url: Some(format!("http://127.0.0.1:{backend_port}")),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
             })
             .await
             .expect("add");
@@ -2543,7 +2536,7 @@ fn an_enormous_prompt_is_recorded_as_the_truncation_it_is() {
         // The prompt holds more than one denomination, so the wallet starts
         // with one: drained beside a fresh one, the two pay it.
         core.runtime()
-            .block_on(core.account_allocate(eidola_app_core::DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", eidola_app_core::DEFAULT_ALLOCATION_CREDITS))
             .expect("an allocation");
         let key = armed(&core);
         let core = Arc::new(core);
@@ -2820,91 +2813,68 @@ fn a_local_exposure_withdrawn_mid_request_starts_no_engine() {
     });
 }
 
-/// REGRESSION: **a backend's auto-start is read where the engine would start,
-/// and so is its exposure.**
+/// REGRESSION: **a backend's exposure is read where the engine would start.**
 ///
-/// `auto_start` came from the row captured at resolution, and turning it off
-/// neither bumps the backend's epoch nor retires anything — so a request that
-/// had resolved before the reader withdrew it still started `llama-server`.
-/// The proxy's exposure of the backend is the same kind of permission and was
-/// carried the same way. Both are now one read at the start decision; the
-/// spawn counter says whether a subprocess was started at all.
+/// The proxy's exposure of a backend came from the row captured at
+/// resolution, and withdrawing it neither bumps the backend's epoch nor
+/// retires anything — so a request that had resolved before the reader
+/// withdrew it still started `llama-server`. It is now read at the start
+/// decision; the spawn counter says whether a subprocess was started at all.
 #[test]
 fn a_backend_permission_withdrawn_mid_request_starts_no_engine() {
-    for withdraw_exposure in [false, true] {
-        run(move || {
-            let (_mock, core, dir) = core_for(MockConfig::default());
-            let models = dir.path().join("models");
-            std::fs::create_dir_all(&models).expect("models dir");
-            std::fs::write(models.join("m.gguf"), b"gguf").expect("model file");
-            let engine = write_exiting_engine(dir.path());
-            let key = core.runtime().block_on(async {
-                core.update_proxy_settings(ProxySettingsUpdate {
-                    local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
-                    ..Default::default()
-                })
+    run(move || {
+        let (_mock, core, dir) = core_for(MockConfig::default());
+        exiting_local_engine(&core, dir.path());
+        let key = core.runtime().block_on(async {
+            core.update_proxy_settings(ProxySettingsUpdate {
+                local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
+                ..Default::default()
+            })
+            .await
+            .expect("open the permission");
+            core.set_proxy_backend_exposed("local".to_string(), true)
                 .await
-                .expect("open the permission");
-                core.add_backend(engine_backend("acme", &models, &engine))
-                    .await
-                    .expect("add");
-                core.set_proxy_backend_exposed("acme".to_string(), true)
-                    .await
-                    .expect("expose");
-                core.create_proxy_key("a tool".to_string())
-                    .await
-                    .expect("mint")
-                    .key
-            });
-            let core = Arc::new(core);
-            let runtime = core.runtime();
-
-            let mut window = core.test_open_proxy_authorized_window();
-            let asking = {
-                let core = Arc::clone(&core);
-                runtime.spawn(async move {
-                    exchange(
-                        &core,
-                        &post(
-                            "/v1/chat/completions",
-                            &key,
-                            r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
-                        ),
-                    )
-                    .await
-                })
-            };
-            let (status, body) = runtime.block_on(async {
-                // Past resolution: the row is in hand. Withdraw while the
-                // request waits between its authorization and the start.
-                let resume = window.recv().await.expect("the authorized request waits");
-                if withdraw_exposure {
-                    core.set_proxy_backend_exposed("acme".to_string(), false)
-                        .await
-                        .expect("withdraw the exposure");
-                } else {
-                    core.update_backend(
-                        "acme".to_string(),
-                        eidola_app_core::BackendUpdate {
-                            auto_start: Some(false),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .expect("turn auto-start off");
-                }
-                let _ = resume.send(());
-                asking.await.expect("the request finishes")
-            });
-            assert!(status >= 400, "{status} {body}");
-            assert_eq!(
-                core.test_engine_spawn_count(),
-                0,
-                "no subprocess was started after the permission was withdrawn \
-                 (exposure withdrawn: {withdraw_exposure}): {status} {body}"
-            );
+                .expect("expose");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
         });
-    }
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+
+        let mut window = core.test_open_proxy_authorized_window();
+        let asking = {
+            let core = Arc::clone(&core);
+            runtime.spawn(async move {
+                exchange(
+                    &core,
+                    &post(
+                        "/v1/chat/completions",
+                        &key,
+                        r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
+                    ),
+                )
+                .await
+            })
+        };
+        let (status, body) = runtime.block_on(async {
+            // Past resolution: the row is in hand. Withdraw while the request
+            // waits between its authorization and the start.
+            let resume = window.recv().await.expect("the authorized request waits");
+            core.set_proxy_backend_exposed("local".to_string(), false)
+                .await
+                .expect("withdraw the exposure");
+            let _ = resume.send(());
+            asking.await.expect("the request finishes")
+        });
+        assert!(status >= 400, "{status} {body}");
+        assert_eq!(
+            core.test_engine_spawn_count(),
+            0,
+            "no subprocess was started after the permission was withdrawn: {status} {body}"
+        );
+    });
 }
 
 /// A `llama-server` stand-in that starts and exits at once: enough for the
@@ -2917,23 +2887,25 @@ fn write_exiting_engine(dir: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// A `llamacpp` backend with its own models directory and engine.
-fn engine_backend(
-    id: &str,
-    models_dir: &std::path::Path,
-    engine: &str,
-) -> eidola_app_core::NewBackend {
-    eidola_app_core::NewBackend {
-        id: id.into(),
-        kind: eidola_app_core::BackendKind::LlamaCpp,
-        display_name: "Acme".into(),
-        base_url: None,
-        api_key: None,
-        models_dir: Some(models_dir.to_string_lossy().into_owned()),
-        model_overrides: None,
-        engine_path: Some(engine.to_string()),
-        auto_start: true,
-    }
+/// The local model `m`, added, with an engine binary that starts and exits
+/// at once (`write_exiting_engine`).
+fn exiting_local_engine(core: &AppCore, dir: &std::path::Path) {
+    core.runtime()
+        .block_on(core.test_add_local_model("m"))
+        .expect("add the model");
+    core.set_llama_server_path(Some(write_exiting_engine(dir)))
+        .expect("engine path");
+}
+
+/// Retire the `local` backend's incarnation, as a disable does, and enable it
+/// again: the same id, a new epoch.
+async fn retire_and_re_enable_local(core: &AppCore) {
+    core.set_backend_enabled("local".to_string(), false)
+        .await
+        .expect("disable");
+    core.set_backend_enabled("local".to_string(), true)
+        .await
+        .expect("enable");
 }
 
 /// REGRESSION: **the proxy reads an event's data as one value, so a payload
@@ -2976,7 +2948,9 @@ fn a_payload_split_across_data_fields_is_rewritten_and_settles() {
             !body.contains("\"refund\""),
             "and no credential material travels downstream: {body}"
         );
-        let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+        let wallet = runtime
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
         assert!(
             !wallet.iter().any(|c| c.state == "spending"),
             "the split refund was found and settled the hold: {wallet:?}"
@@ -3015,7 +2989,9 @@ fn a_cut_pre_stream_body(status: u16, content_type: &'static str) -> (u16, Strin
         .into_iter()
         .find(|r| r.path == "/v1/chat/completions")
         .expect("the exchange is recorded");
-    let wallet = runtime.block_on(core.wallet_lifecycle()).expect("wallet");
+    let wallet = runtime
+        .block_on(core.wallet_lifecycle("eidola"))
+        .expect("wallet");
     assert!(
         !wallet.iter().any(|c| c.state == "spending"),
         "a failed read still settles the hold: {wallet:?}"
@@ -3212,10 +3188,7 @@ fn a_backend_replaced_mid_listing_is_never_asked_for_its_catalog() {
             display_name: "Acme".into(),
             base_url: Some(url.into()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         };
         let key = core.runtime().block_on(async {
             core.add_backend(external(&authorized.base_url))
@@ -3265,22 +3238,18 @@ fn a_backend_replaced_mid_listing_is_never_asked_for_its_catalog() {
 /// REGRESSION: **the listing offers only engines the lease would take.**
 ///
 /// `/v1/models` matched a registry snapshot taken *before* its authorizing read
-/// to the authorized row by backend id alone, so a remove-and-re-add between
-/// the two published the retired incarnation's engine — a model in the
-/// capability statement that every request for it was refused. The listing now
-/// asks the lease's own predicate for the incarnation it authorized.
+/// to the authorized row by backend id alone, so a retirement and a fresh load
+/// between the two published the retired incarnation's engine — a model in
+/// the capability statement that every request for it was refused. The
+/// listing now asks the lease's own predicate for the incarnation it
+/// authorized.
 #[test]
 fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
     run(|| {
         let (mock, core, dir) = core_for(MockConfig::default());
-        let models = dir.path().join("models");
-        std::fs::create_dir_all(&models).expect("models dir");
-        let engine = write_exiting_engine(dir.path());
+        exiting_local_engine(&core, dir.path());
         let key = core.runtime().block_on(async {
-            core.add_backend(engine_backend("acme", &models, &engine))
-                .await
-                .expect("add");
-            core.set_proxy_backend_exposed("acme".to_string(), true)
+            core.set_proxy_backend_exposed("local".to_string(), true)
                 .await
                 .expect("expose");
             core.create_proxy_key("a tool".to_string())
@@ -3288,14 +3257,17 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
                 .expect("mint")
                 .key
         });
-        core.test_register_loaded_local_model("acme", "m", mock.port());
+        core.test_register_loaded_local_model("local", "m", mock.port(), chat_harness::ANY_WEIGHTS);
         let core = Arc::new(core);
         let runtime = core.runtime();
 
         // Control: the authorized incarnation's ready engine is listed.
         let (status, body) = runtime.block_on(exchange(&core, &get("/v1/models", Some(&key))));
         assert_eq!(status, 200, "{body}");
-        assert!(body.contains("m@acme"), "a ready engine is offered: {body}");
+        assert!(
+            body.contains("m@local"),
+            "a ready engine is offered: {body}"
+        );
 
         let mut window = core.test_open_proxy_authorized_window();
         let listing = {
@@ -3305,25 +3277,22 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
         };
         let (status, body) = runtime.block_on(async {
             let resume = window.recv().await.expect("the listing reaches its scan");
-            core.remove_backend("acme".to_string())
-                .await
-                .expect("remove");
-            core.add_backend(engine_backend("acme", &models, &engine))
-                .await
-                .expect("re-add under the same name");
-            core.set_proxy_backend_exposed("acme".to_string(), true)
-                .await
-                .expect("expose the replacement");
-            // The replacement loads the same slug: a ready engine under the
+            retire_and_re_enable_local(&core).await;
+            // The new incarnation loads the same slug: a ready engine under the
             // same key, belonging to an incarnation this listing never read.
-            core.test_register_loaded_local_model("acme", "m", mock.port());
+            core.test_register_loaded_local_model(
+                "local",
+                "m",
+                mock.port(),
+                chat_harness::ANY_WEIGHTS,
+            );
             let _ = resume.send(());
             listing.await.expect("the listing finishes")
         });
         drop(window);
         assert_eq!(status, 200, "{body}");
         assert!(
-            !body.contains("m@acme"),
+            !body.contains("m@local"),
             "a retired incarnation's engine is not offered: {body}"
         );
 
@@ -3333,7 +3302,7 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
         let (status, body) = runtime.block_on(exchange(&core, &get("/v1/models", Some(&key))));
         assert_eq!(status, 200, "{body}");
         assert!(
-            body.contains("m@acme"),
+            body.contains("m@local"),
             "the authorized incarnation's engine is offered: {body}"
         );
     });
@@ -3362,10 +3331,7 @@ fn a_plain_routes_destination_survives_the_backend_being_replaced() {
             display_name: "Acme".into(),
             base_url: Some(url.into()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         };
         let key = core.runtime().block_on(async {
             core.add_backend(external(&mock.base_url))
@@ -3446,7 +3412,7 @@ fn an_engine_routes_destination_is_recorded() {
                 .key
         });
         // A ready engine answering at the mock's address.
-        core.test_register_loaded_local_model("local", "engine", mock.port());
+        chat_harness::local_engine(&core, "engine", mock.port());
         let core = Arc::new(core);
         let runtime = core.runtime();
 
@@ -3506,104 +3472,11 @@ fn a_model_listing_writes_no_record_row() {
     });
 }
 
-/// REGRESSION: **the incarnation a request was authorized against is the one
-/// whose engine may start.**
-///
-/// Exposure now authorizes a backend *row* rather than an id, but the load that
-/// followed resolved its configuration by id all over again — so a
-/// remove-and-re-add landing between the two put a different models directory
-/// and a different `llama-server` behind the same name, and the subprocess
-/// started was the **replacement's**, holding a prompt leased to a destination
-/// nobody had exposed. (The replacement is not even exposed here: it never
-/// needed to be, which is the point.)
-///
-/// The fixture makes the two incarnations tell themselves apart by what they
-/// can serve: only the replacement's directory holds the model file. A load
-/// acting on the authorized row therefore cannot get as far as a process, and
-/// the spawn counter is the witness — a child killed microseconds after `fork`
-/// leaves no other trace.
-#[test]
-fn a_backend_replaced_mid_request_never_gets_its_engine_started() {
-    run(|| {
-        let (_mock, core, dir) = core_for(MockConfig::default());
-        let authorized = dir.path().join("authorized-models");
-        let replacement = dir.path().join("replacement-models");
-        std::fs::create_dir_all(&authorized).expect("authorized dir");
-        std::fs::create_dir_all(&replacement).expect("replacement dir");
-        std::fs::write(replacement.join("m.gguf"), b"gguf").expect("model file");
-        let engine = write_exiting_engine(dir.path());
-
-        let key = core.runtime().block_on(async {
-            core.update_proxy_settings(ProxySettingsUpdate {
-                local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
-                ..Default::default()
-            })
-            .await
-            .expect("open the permission");
-            core.add_backend(engine_backend("acme", &authorized, &engine))
-                .await
-                .expect("add");
-            core.set_proxy_backend_exposed("acme".to_string(), true)
-                .await
-                .expect("expose");
-            core.create_proxy_key("a tool".to_string())
-                .await
-                .expect("mint")
-                .key
-        });
-        core.test_set_engine_ready_timeout(std::time::Duration::from_millis(1500));
-        let core = Arc::new(core);
-        let runtime = core.runtime();
-
-        let mut window = core.test_open_proxy_authorized_window();
-        let asking = {
-            let core = Arc::clone(&core);
-            runtime.spawn(async move {
-                exchange(
-                    &core,
-                    &post(
-                        "/v1/chat/completions",
-                        &key,
-                        r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
-                    ),
-                )
-                .await
-            })
-        };
-
-        let (status, body) = runtime.block_on(async {
-            let resume = window
-                .recv()
-                .await
-                .expect("the authorized request reaches the engine start");
-            core.remove_backend("acme".to_string())
-                .await
-                .expect("remove");
-            core.add_backend(engine_backend("acme", &replacement, &engine))
-                .await
-                .expect("re-add a different backend under the same name");
-            let _ = resume.send(());
-            asking.await.expect("the request finishes")
-        });
-
-        assert_ne!(status, 200, "the request cannot be answered: {body}");
-        assert_eq!(
-            core.test_engine_spawn_count(),
-            0,
-            "a replacement nobody exposed must never have its engine started"
-        );
-        assert!(
-            core.running_engines().is_empty(),
-            "and nothing was left registered"
-        );
-    });
-}
-
-/// Stage the lease regressions: an exposed `llamacpp` backend authorizes a
-/// request, and while it waits past its authorization the backend is removed,
-/// re-added under the same name, and `replace` puts an engine for the same
-/// slug under the replacement. Returns what the caller saw, how long it took,
-/// and how many requests reached the replacement's engine.
+/// Stage the lease regressions: the exposed `local` backend authorizes a
+/// request, and while it waits past its authorization the backend is retired
+/// and enabled again, and `replace` puts an engine for the same slug under the
+/// new incarnation. Returns what the caller saw, how long it took, and how
+/// many requests reached the new incarnation's engine.
 fn a_replacement_engine_under_the_same_slug(
     replace: impl FnOnce(&AppCore, u16),
 ) -> (u16, String, std::time::Duration, u64) {
@@ -3611,10 +3484,7 @@ fn a_replacement_engine_under_the_same_slug(
         chat: ChatBehavior::OkBlocking,
         ..Default::default()
     });
-    let models = dir.path().join("models");
-    std::fs::create_dir_all(&models).expect("models dir");
-    std::fs::write(models.join("m.gguf"), b"gguf").expect("model file");
-    let engine = write_exiting_engine(dir.path());
+    exiting_local_engine(&core, dir.path());
     let key = core.runtime().block_on(async {
         core.update_proxy_settings(ProxySettingsUpdate {
             local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
@@ -3622,10 +3492,7 @@ fn a_replacement_engine_under_the_same_slug(
         })
         .await
         .expect("open the permission");
-        core.add_backend(engine_backend("acme", &models, &engine))
-            .await
-            .expect("add");
-        core.set_proxy_backend_exposed("acme".to_string(), true)
+        core.set_proxy_backend_exposed("local".to_string(), true)
             .await
             .expect("expose");
         core.create_proxy_key("a tool".to_string())
@@ -3647,7 +3514,7 @@ fn a_replacement_engine_under_the_same_slug(
                 &post(
                     "/v1/chat/completions",
                     &key,
-                    r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                    r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
                 ),
             )
             .await
@@ -3656,12 +3523,7 @@ fn a_replacement_engine_under_the_same_slug(
     let started = std::time::Instant::now();
     let (status, body) = runtime.block_on(async {
         let resume = window.recv().await.expect("the authorized request waits");
-        core.remove_backend("acme".to_string())
-            .await
-            .expect("remove");
-        core.add_backend(engine_backend("acme", &models, &engine))
-            .await
-            .expect("re-add under the same name");
+        retire_and_re_enable_local(&core).await;
         replace(&core, mock.port());
         let _ = resume.send(());
         tokio::time::timeout(std::time::Duration::from_secs(10), asking)
@@ -3676,21 +3538,21 @@ fn a_replacement_engine_under_the_same_slug(
 /// it.**
 ///
 /// The authorized row and its epoch reached the engine *start*, but the lease
-/// in front of it asked `(backend, slug)` alone — so a remove-and-re-add whose
-/// replacement had loaded the same slug left a ready engine under that key, and
-/// the request leased it: the prompt went to an engine belonging to a backend
-/// nobody exposed. "A leased engine is already running" was true; whose engine
-/// it was had not been asked.
+/// in front of it asked `(backend, slug)` alone — so a retirement whose next
+/// incarnation had loaded the same slug left a ready engine under that key, and
+/// the request leased it: the prompt went to an engine belonging to an
+/// incarnation the request was never authorized against. "A leased engine is
+/// already running" was true; whose engine it was had not been asked.
 #[test]
 fn a_ready_engine_of_the_replacement_is_never_leased() {
     run(|| {
         let (status, body, _, hits) = a_replacement_engine_under_the_same_slug(|core, port| {
-            core.test_register_loaded_local_model("acme", "m", port);
+            core.test_register_loaded_local_model("local", "m", port, chat_harness::ANY_WEIGHTS);
         });
         assert_ne!(status, 200, "the request cannot be served: {body}");
         assert_eq!(
             hits, 0,
-            "no prompt reached the engine of a backend nobody exposed"
+            "no prompt reached the engine of an incarnation nobody authorized"
         );
     });
 }
@@ -3704,7 +3566,7 @@ fn a_ready_engine_of_the_replacement_is_never_leased() {
 fn a_warming_engine_of_the_replacement_is_never_joined() {
     run(|| {
         let (status, body, took, hits) = a_replacement_engine_under_the_same_slug(|core, port| {
-            core.test_register_warming_local_model("acme", "m", port);
+            core.test_register_warming_local_model("local", "m", port);
         });
         assert_ne!(status, 200, "{body}");
         assert!(
@@ -3729,14 +3591,9 @@ fn a_warming_engine_of_the_replacement_is_never_joined() {
 fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
     run(|| {
         let (_mock, core, dir) = core_for(MockConfig::default());
-        let authorized = dir.path().join("authorized-models");
-        let replacement = dir.path().join("replacement-models");
-        std::fs::create_dir_all(&authorized).expect("authorized dir");
-        std::fs::create_dir_all(&replacement).expect("replacement dir");
-        // Both can serve it, so only the incarnation's identity separates them.
-        std::fs::write(authorized.join("m.gguf"), b"gguf").expect("model file");
-        std::fs::write(replacement.join("m.gguf"), b"gguf").expect("model file");
-        let engine = write_exiting_engine(dir.path());
+        // Both incarnations serve the same file, so only the incarnation's
+        // identity separates them.
+        exiting_local_engine(&core, dir.path());
 
         let key = core.runtime().block_on(async {
             core.update_proxy_settings(ProxySettingsUpdate {
@@ -3745,10 +3602,7 @@ fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
             })
             .await
             .expect("open the permission");
-            core.add_backend(engine_backend("acme", &authorized, &engine))
-                .await
-                .expect("add");
-            core.set_proxy_backend_exposed("acme".to_string(), true)
+            core.set_proxy_backend_exposed("local".to_string(), true)
                 .await
                 .expect("expose");
             core.create_proxy_key("a tool".to_string())
@@ -3769,7 +3623,7 @@ fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
                     &post(
                         "/v1/chat/completions",
                         &key,
-                        r#"{"model":"m@acme","messages":[{"role":"user","content":"hi"}]}"#,
+                        r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
                     ),
                 )
                 .await
@@ -3781,12 +3635,7 @@ fn an_authorized_incarnation_retired_mid_request_starts_nothing() {
                 .recv()
                 .await
                 .expect("the authorized request reaches the engine start");
-            core.remove_backend("acme".to_string())
-                .await
-                .expect("remove");
-            core.add_backend(engine_backend("acme", &replacement, &engine))
-                .await
-                .expect("re-add a different backend under the same name");
+            retire_and_re_enable_local(&core).await;
             let _ = resume.send(());
             asking.await.expect("the request finishes")
         });
@@ -4604,7 +4453,7 @@ fn a_refused_proxy_declaration_is_sent_again_undeclared() {
             );
             let wallet = core
                 .runtime()
-                .block_on(core.wallet_lifecycle())
+                .block_on(core.wallet_lifecycle("eidola"))
                 .expect("wallet");
             assert!(
                 wallet.iter().all(|c| c.state != "spending"),
@@ -4647,7 +4496,7 @@ fn the_proxys_undeclared_resend_never_converts() {
                 core_for(caching_config(ChatBehavior::StreamingWithMetadataRefund));
             with_account(&core);
             core.runtime()
-                .block_on(core.account_allocate(first_hold as i64))
+                .block_on(core.account_allocate("eidola", first_hold as i64))
                 .expect("exactly the first request's hold");
             let key = armed(&core);
             let core = Arc::new(core);
@@ -4909,5 +4758,600 @@ fn a_keyed_request_is_pinned_to_the_catalogs_weights() {
             "the tool reads its own model name: {}",
             answer["model"]
         );
+    });
+}
+
+/// **A second Eidola gateway is exposed, routed and paid as its own.** Only
+/// the added gateway is ticked: its models are listed by the names the
+/// registry spells them (`<model>@<id>`), a completion naming one goes to its
+/// gateway alone and is paid from its wallet, under its account, and the
+/// seeded `eidola` row — not exposed — is refused by name and sent nothing.
+#[test]
+fn a_second_gateway_is_exposed_routed_and_paid_as_its_own() {
+    run(|| {
+        let (mock_a, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        let mock_b = core.runtime().block_on(chat_harness::start(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        }));
+        chat_harness::add_gateway(&core, "gateway-2", &mock_b.base_url);
+        core.runtime()
+            .block_on(core.set_account_credentials(
+                "gateway-2",
+                "00000000-0000-0000-0000-000000000002".into(),
+                "mock-secret".into(),
+            ))
+            .expect("the gateway's account");
+        let key = core.runtime().block_on(async {
+            core.set_proxy_backend_exposed("gateway-2".to_string(), true)
+                .await
+                .expect("expose the gateway");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+
+        let (status, body) = runtime.block_on(exchange(&core, &get("/v1/models", Some(&key))));
+        assert_eq!(status, 200, "{body}");
+        let ids: Vec<String> = serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(ids.contains(&format!("{MODEL}@gateway-2")), "{ids:?}");
+        assert!(
+            !ids.contains(&MODEL.to_string()),
+            "the seeded row is not exposed"
+        );
+
+        let ask = |model: &str| {
+            runtime.block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{model}","messages":[{{"role":"user","content":"hello"}}]}}"#
+                    ),
+                ),
+            ))
+        };
+        let (status, body) = ask(&format!("{MODEL}@gateway-2"));
+        assert_eq!(status, 200, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["model"], format!("{MODEL}@gateway-2"));
+        assert!(mock_b.chat_hits() >= 1);
+        assert_eq!(mock_b.issuance_debits(), 1, "paid by an issuance there");
+        assert_eq!((mock_a.chat_hits(), mock_a.issuance_debits()), (0, 0));
+        let theirs = runtime
+            .block_on(core.wallet_lifecycle("gateway-2"))
+            .unwrap();
+        assert!(theirs.iter().any(|c| c.state == "spent"), "{theirs:?}");
+        assert!(
+            runtime
+                .block_on(core.wallet_lifecycle("eidola"))
+                .unwrap()
+                .is_empty(),
+            "the seeded row's wallet was touched"
+        );
+        let completion = runtime
+            .block_on(core.list_requests(20, 0))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.path == "/v1/chat/completions")
+            .expect("recorded");
+        assert_eq!(
+            runtime
+                .block_on(core.request_detail(completion.id))
+                .unwrap()
+                .unwrap()
+                .backend_id
+                .as_deref(),
+            Some("gateway-2")
+        );
+
+        let (status, body) = ask(MODEL);
+        assert_eq!(status, 404, "the unexposed seeded row answered: {body}");
+        assert_eq!((mock_a.chat_hits(), mock_a.issuance_debits()), (0, 0));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A direct engine through the proxy
+// ---------------------------------------------------------------------------
+
+/// **A tool reaches a direct engine through the proxy as the app's turns do**:
+/// the node is sent its token and weights header and a body its own parser
+/// accepts, nothing is billed, and the tool is answered in the OpenAI shape —
+/// a streamed answer without the node's running usage or count-only chunks,
+/// and with no usage chunk for a caller that asked for none.
+#[test]
+fn a_tool_reaches_a_direct_engine_through_the_proxy() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig, NodeReply};
+    run(|| {
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig {
+                script: vec![NodeReply::text("hello from the node")],
+                ..NodeConfig::default()
+            },
+            fake_engine::engine_catalog(None, None),
+        );
+        let key = core.runtime().block_on(async {
+            core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                .await
+                .expect("expose");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let model = fake_engine::engine_model();
+        let ask = |stream: bool| {
+            core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{model}","stream":{stream},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                    ),
+                ),
+            ))
+        };
+        let (status, body) = ask(false);
+        assert_eq!(status, 200, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            answer["choices"][0]["message"]["content"],
+            "hello from the node"
+        );
+        let (status, body) = ask(true);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("hello"), "{body}");
+        assert!(
+            !body.contains("\"usage\""),
+            "no usage asked, none forwarded: {body}"
+        );
+        let chunks: Vec<serde_json::Value> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str(d.trim()).ok())
+            .collect();
+        assert!(
+            chunks.iter().all(|c| {
+                let choice = &c["choices"][0];
+                !(choice["delta"] == serde_json::json!({}) && choice["finish_reason"].is_null())
+            }),
+            "no count-only chunk: {body}"
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c["choices"][0]["finish_reason"] == "stop"),
+            "the finish is forwarded: {body}"
+        );
+        assert!(body.contains("[DONE]"), "{body}");
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+        for chat in node.chats() {
+            assert_eq!(
+                chat.authorization.as_deref(),
+                Some(format!("Bearer {}", fake_engine::FAKE_TOKEN).as_str())
+            );
+            assert_eq!(chat.weights.as_deref(), Some(fake_engine::FAKE_WEIGHTS));
+            assert_eq!(chat.json()["model"], fake_engine::FAKE_WEIGHTS);
+        }
+        assert_eq!(node.chats().len(), 2);
+        // The Record never shows the token.
+        for row in completion_rows(&core) {
+            let detail = core
+                .runtime()
+                .block_on(core.request_detail(row.id.clone()))
+                .unwrap()
+                .unwrap();
+            assert!(
+                !format!("{detail:?}").contains(fake_engine::FAKE_TOKEN),
+                "the token is never recorded"
+            );
+        }
+    });
+}
+
+/// **A tool reaches no disabled direct engine**: through the proxy's plain
+/// route and its keyed one alike, the request is refused before a connection
+/// to the node is opened.
+#[test]
+fn a_tool_reaches_no_disabled_direct_engine() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig};
+    run(|| {
+        for (cache, ask_key) in [
+            (None, ""),
+            (
+                Some(eidola_app_core::direct_engine::EnginePromptCache {
+                    idle_ttl_secs: 900,
+                    max_age_secs: 7_200,
+                }),
+                r#","prompt_cache_key":"session-1""#,
+            ),
+        ] {
+            let (node, core, _dir) = fake_engine::core_with_engine(
+                NodeConfig::default(),
+                fake_engine::engine_catalog(cache, None),
+            );
+            let key = core.runtime().block_on(async {
+                core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                    .await
+                    .expect("expose");
+                core.set_backend_enabled(fake_engine::ENGINE_ID.to_string(), false)
+                    .await
+                    .expect("disable");
+                core.create_proxy_key("a tool".to_string())
+                    .await
+                    .expect("mint")
+                    .key
+            });
+            let core = Arc::new(core);
+            let model = fake_engine::engine_model();
+            for stream in [false, true] {
+                let (status, body) = core.runtime().block_on(exchange(
+                    &core,
+                    &post(
+                        "/v1/chat/completions",
+                        &key,
+                        &format!(
+                            r#"{{"model":"{model}","stream":{stream}{ask_key},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                        ),
+                    ),
+                ));
+                assert_ne!(status, 200, "{body}");
+            }
+            assert_eq!(node.connections(), 0, "nothing reached the node");
+        }
+    });
+}
+
+/// **A tool's request to a direct engine whose pin declares a prefix cache is
+/// keyed as a gateway request is**: by the proxy's own lineage, under a key of
+/// Eidola's own (the caller's `prompt_cache_key` never travels), one key for
+/// one lineage's requests, and nothing declared.
+#[test]
+fn a_tool_naming_a_cache_key_is_keyed_at_a_direct_engine() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig};
+    run(|| {
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig::default(),
+            fake_engine::engine_catalog(
+                Some(eidola_app_core::direct_engine::EnginePromptCache {
+                    idle_ttl_secs: 900,
+                    max_age_secs: 7_200,
+                }),
+                None,
+            ),
+        );
+        let key = core.runtime().block_on(async {
+            core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                .await
+                .expect("expose");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let model = fake_engine::engine_model();
+        for _ in 0..2 {
+            let (status, body) = core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{model}","prompt_cache_key":"session-1","messages":[{{"role":"user","content":"hello"}}]}}"#
+                    ),
+                ),
+            ));
+            assert_eq!(status, 200, "{body}");
+        }
+        let keys: Vec<String> = node
+            .chats()
+            .iter()
+            .map(|c| {
+                c.json()["cache_key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert!(eidola_common::engine_protocol::is_cache_key_text(&keys[0]));
+        assert_eq!(keys[0], keys[1], "one lineage, one key");
+        for chat in node.chats() {
+            let body = chat.json();
+            assert!(body.get("cached_prefix").is_none());
+            assert!(!String::from_utf8_lossy(&chat.body).contains("session-1"));
+        }
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+    });
+}
+
+/// **A proxied request to a node that keeps padding without progress is
+/// ended by the whole-exchange bound**, keyed or not, blocking or streamed: the
+/// proxy's engine request is prepared by the route that prepares every other
+/// engine request, its bound included.
+#[test]
+fn a_proxied_request_to_a_padding_node_is_ended_by_the_request_bound() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig, NodeReply};
+    run(|| {
+        for keyed in [false, true] {
+            for stream in [false, true] {
+                let (_node, core, _dir) = fake_engine::core_with_engine(
+                    NodeConfig {
+                        script: vec![NodeReply::PadForever],
+                        ..NodeConfig::default()
+                    },
+                    fake_engine::engine_catalog(
+                        Some(eidola_app_core::direct_engine::EnginePromptCache {
+                            idle_ttl_secs: 900,
+                            max_age_secs: 7_200,
+                        }),
+                        None,
+                    ),
+                );
+                core.test_set_engine_liveness(fake_engine::short_liveness(
+                    std::time::Duration::from_millis(800),
+                ));
+                let key = core.runtime().block_on(async {
+                    core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                        .await
+                        .expect("expose");
+                    core.create_proxy_key("a tool".to_string())
+                        .await
+                        .expect("mint")
+                        .key
+                });
+                let core = Arc::new(core);
+                let model = fake_engine::engine_model();
+                let cache = if keyed {
+                    r#","prompt_cache_key":"s""#
+                } else {
+                    ""
+                };
+                let started = std::time::Instant::now();
+                let (status, body) = core.runtime().block_on(exchange(
+                    &core,
+                    &post(
+                        "/v1/chat/completions",
+                        &key,
+                        &format!(
+                            r#"{{"model":"{model}","stream":{stream}{cache},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                        ),
+                    ),
+                ));
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(10),
+                    "keyed={keyed} stream={stream}: ended by the bound after {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    status >= 400 || !body.contains("[DONE]"),
+                    "keyed={keyed} stream={stream}: never a whole answer: {status} {body}"
+                );
+            }
+        }
+    });
+}
+
+/// **A direct engine's token travels only with the configuration it was read
+/// with.** A listing authorized against one engine, whose id is removed and
+/// re-added at another address with another token before its scan, asks the
+/// engine it authorized with that engine's token: the replacement's token
+/// never reaches the first address, and the replacement is not asked. The
+/// same for a completion authorized against the first engine.
+#[test]
+fn an_engine_id_replaced_mid_request_never_pairs_one_token_with_anothers_address() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig};
+    run(|| {
+        for completion in [false, true] {
+            let (first, core, _dir) = fake_engine::core_with_engine(
+                NodeConfig::default(),
+                fake_engine::engine_catalog(None, None),
+            );
+            let second = core.runtime().block_on(fake_engine::start(NodeConfig {
+                token: "the-replacements-token-0123456789".into(),
+                ..NodeConfig::default()
+            }));
+            let key = core.runtime().block_on(async {
+                core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                    .await
+                    .expect("expose");
+                core.create_proxy_key("a tool".to_string())
+                    .await
+                    .expect("mint")
+                    .key
+            });
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            let mut window = core.test_open_proxy_authorized_window();
+            let model = fake_engine::engine_model();
+            let asking = {
+                let core = Arc::clone(&core);
+                let request = if completion {
+                    post(
+                        "/v1/chat/completions",
+                        &key,
+                        &format!(
+                            r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#
+                        ),
+                    )
+                } else {
+                    get("/v1/models", Some(&key))
+                };
+                runtime.spawn(async move { exchange(&core, &request).await })
+            };
+            runtime.block_on(async {
+                let resume = window.recv().await.expect("the request reaches its window");
+                core.remove_backend(fake_engine::ENGINE_ID.to_string())
+                    .await
+                    .expect("remove");
+                core.add_engine_backend(eidola_app_core::NewEngineBackend {
+                    id: fake_engine::ENGINE_ID.to_string(),
+                    display_name: String::new(),
+                    base_url: second.base_url.clone(),
+                })
+                .await
+                .expect("re-add under the same id");
+                core.set_engine_token(
+                    fake_engine::ENGINE_ID,
+                    "the-replacements-token-0123456789".into(),
+                )
+                .await
+                .expect("set the replacement's token");
+                let _ = resume.send(());
+                asking.await.expect("the request finishes")
+            });
+            for request in first.received() {
+                assert_eq!(
+                    request.authorization.as_deref(),
+                    Some(format!("Bearer {}", fake_engine::FAKE_TOKEN).as_str()),
+                    "completion={completion}: the first address sees only its own token"
+                );
+            }
+            assert!(
+                second.received().is_empty(),
+                "completion={completion}: the replacement was never asked"
+            );
+        }
+    });
+}
+
+/// **A direct engine's refusal reaches a tool as what it is**, keyed or not,
+/// blocking or streamed: a refusal only a person can lift is a `428` naming
+/// it, one that passes a `5xx` a client may retry, and a stream that fails
+/// after its head went out ends with an error event, never as a whole
+/// answer. Nothing of the engine (its token, address or weights) is said.
+#[test]
+fn a_direct_engines_refusals_reach_a_tool_as_what_they_are() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig, NodeReply};
+    // (reply, clear the token, blocking status, code)
+    let cases: Vec<(NodeReply, bool, u16, &str)> = vec![
+        (
+            NodeReply::Refuse(401, "authentication_error"),
+            false,
+            428,
+            "engine_misconfigured",
+        ),
+        (
+            NodeReply::Refuse(412, "weights_hash_mismatch"),
+            false,
+            428,
+            "engine_misconfigured",
+        ),
+        (
+            NodeReply::Refuse(503, "overloaded"),
+            false,
+            503,
+            "engine_overloaded",
+        ),
+        (NodeReply::text("unused"), true, 428, "engine_token_missing"),
+        (
+            NodeReply::ErrorEvent("internal_error"),
+            false,
+            502,
+            "engine_failed",
+        ),
+        (NodeReply::PadForever, false, 504, "engine_unresponsive"),
+    ];
+    run(move || {
+        for (reply, clear_token, blocking_status, code) in cases {
+            for keyed in [false, true] {
+                for stream in [false, true] {
+                    let (node, core, _dir) = fake_engine::core_with_engine(
+                        NodeConfig {
+                            script: vec![reply.clone()],
+                            ..NodeConfig::default()
+                        },
+                        fake_engine::engine_catalog(
+                            Some(eidola_app_core::direct_engine::EnginePromptCache {
+                                idle_ttl_secs: 900,
+                                max_age_secs: 7_200,
+                            }),
+                            None,
+                        ),
+                    );
+                    core.test_set_engine_liveness(fake_engine::short_liveness(
+                        std::time::Duration::from_millis(800),
+                    ));
+                    let key = core.runtime().block_on(async {
+                        core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                            .await
+                            .expect("expose");
+                        if clear_token {
+                            core.clear_engine_token(fake_engine::ENGINE_ID)
+                                .await
+                                .expect("clear");
+                        }
+                        core.create_proxy_key("a tool".to_string())
+                            .await
+                            .expect("mint")
+                            .key
+                    });
+                    let core = Arc::new(core);
+                    let model = fake_engine::engine_model();
+                    let cache = if keyed {
+                        r#","prompt_cache_key":"s""#
+                    } else {
+                        ""
+                    };
+                    let (status, body) = core.runtime().block_on(exchange(
+                        &core,
+                        &post(
+                            "/v1/chat/completions",
+                            &key,
+                            &format!(
+                                r#"{{"model":"{model}","stream":{stream}{cache},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                            ),
+                        ),
+                    ));
+                    let at = format!("{reply:?} keyed={keyed} stream={stream}: {status} {body}");
+                    // A refusal before any stream has a status of its own; a
+                    // failure after the head went out is an error event in
+                    // the `200` stream, never a `[DONE]`.
+                    let after_head =
+                        stream && matches!(reply, NodeReply::ErrorEvent(_) | NodeReply::PadForever);
+                    if after_head {
+                        assert_eq!(status, 200, "{at}");
+                        assert!(!body.contains("[DONE]"), "{at}");
+                    } else {
+                        assert_eq!(status, blocking_status, "{at}");
+                    }
+                    assert!(body.contains(&format!("\"code\":\"{code}\"")), "{at}");
+                    for secret in [
+                        fake_engine::FAKE_TOKEN,
+                        fake_engine::FAKE_WEIGHTS,
+                        node.base_url.as_str(),
+                    ] {
+                        assert!(
+                            !body.contains(secret),
+                            "{at}: nothing of the engine is said"
+                        );
+                    }
+                }
+            }
+        }
     });
 }

@@ -29,12 +29,12 @@
 //!   own and never see this pool. A turn's public requests (its catalog fetch,
 //!   its refund recovery) go out on that turn's client.
 //! - **A client never outlives the configuration it was built with**: each
-//!   carries the identity of the eidola backend's configuration it was built
+//!   carries the identity of its Eidola backend's configuration it was built
 //!   under ([`crate::Inner::client_identity`]: everything a client is built
-//!   from — the endpoint, the trust bundle and the dialer its connections are
-//!   opened by), a checkout under another one finds nothing,
-//!   and any write to the eidola backend's row retires every pooled client
-//!   ([`ClientPool::retire_all`]).
+//!   from — the backend, the endpoint, the trust bundle and the dialer its
+//!   connections are opened by), a checkout under another one finds nothing,
+//!   and any write to a backend's row retires every pooled client of that
+//!   backend ([`ClientPool::retire_backend`]).
 //!
 //! The connections themselves are kept by the client's transport
 //! (`crate::transport`'s pipe client keeps an attested client's connections
@@ -489,23 +489,34 @@ impl ClientPool {
             .retain(|_, pooled| !Arc::ptr_eq(pooled, client));
     }
 
-    /// Retire every pooled client: the eidola backend's row was written (its
-    /// endpoint, trust bundle, or anything else a client is built from), and
-    /// no client may carry a request under a configuration other than the one
-    /// it was built with.
+    /// Retire every pooled client of Eidola backend `backend`: its row was
+    /// written (its endpoint, trust bundle, or anything else a client is
+    /// built from), or something it resolves through moved, and no client may
+    /// carry a request under a configuration other than the one it was built
+    /// with. Another backend's clients were built from its own row and stay.
     ///
-    /// **The proxy's keys go with them.** A proxy lineage's key lives only in
-    /// memory, beside the client that carries it, and was minted under the
-    /// configuration being replaced; its next request mints under the one as
-    /// written, as an app lineage's would under another trust domain.
-    pub(crate) fn retire_all(&self) {
+    /// **The proxy's keys for it go with them.** A proxy lineage's key lives
+    /// only in memory, beside the client that carries it, and was minted
+    /// under the configuration being replaced; its next request mints under
+    /// the one as written, as an app lineage's would under another trust
+    /// domain.
+    pub(crate) fn retire_backend(&self, backend: &str) {
         let mut entries = self.entries();
-        for client in entries.by_lineage.values() {
-            client.retire();
-        }
-        entries.by_lineage.clear();
+        entries.by_lineage.retain(|_, client| {
+            let of_backend = match &*client.state() {
+                State::Bound(binding) | State::Retired(Some(binding)) => {
+                    binding.scope.backend_id == backend
+                }
+                State::Unbound | State::Retired(None) => false,
+            };
+            if of_backend {
+                client.retire();
+            }
+            !of_backend
+        });
         drop(entries);
-        self.proxy_keys.forget(|_| true);
+        self.proxy_keys
+            .forget(|lineage| lineage.backend_id == backend);
     }
 
     /// Note that a turn of `lineage` sent a request on `client`.
@@ -679,6 +690,7 @@ mod tests {
                         max_age_ms: 7_200_000,
                     },
                     trust_domain: "domain".into(),
+                    backend_id: "eidola".into(),
                 },
             }));
             pool.entries()

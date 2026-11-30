@@ -1,5 +1,5 @@
-//! Local model management — download, storage, and llama.cpp engine
-//! lifecycle for on-device inference.
+//! Local models — what the reader added, where its files are, and the
+//! llama.cpp engines that serve them on this machine.
 //!
 //! ## Design
 //!
@@ -16,41 +16,50 @@
 //! kills the child, never the app, and the subprocess boundary is the same
 //! OpenAI-HTTP seam a self-hosted second-device server would plug into.
 //!
-//! Two backend kinds share this module's machinery (see `crate::backends`):
-//! the managed **`local`** singleton (Eidola's own model store under
-//! `<data_dir>/models/` — downloads, catalog, delete) and any number of
-//! **`llamacpp`** backends (a *user-owned* llama.cpp install: Eidola scans
-//! the backend's `models_dir` and starts/stops engines, but never
-//! downloads or deletes the files). Engines are keyed by
-//! `(backend_id, slug)`.
+//! ## What is a local model
+//!
+//! **A row of the `local_model` table** ([`rows`]): a model the reader
+//! *added* — a download into `<data_dir>/models`, or a GGUF file another tool
+//! keeps (Ollama, LM Studio, the Hugging Face cache, llama.cpp's cache, a
+//! folder, one file). Only rows are selectable; a file detection finds
+//! (`detect`, on demand) is offered for adding and nothing else. A row
+//! records what was added (its source and locator), the file that resolved
+//! to, and the **SHA-256 of its bytes**, which every local answer records as
+//! the weights it came from (`action.model_sha256`).
+//!
+//! **A changed file blocks.** Before every load and every turn the locator
+//! is followed again (an Ollama tag or a Hugging Face ref may name other
+//! bytes now) and the file stat'd; a moved path, size or modification time
+//! is rehashed, and bytes of another hash mark the row changed: nothing
+//! loads or offers it until the reader accepts the new hash. A missing file
+//! is its own state, not a change.
 //!
 //! ## State
 //!
-//! Durable truth is the filesystem: one `<file>.gguf` per model plus (in
-//! the managed store) a `<file>.gguf.meta.json` sidecar (display name,
-//! source URL, download time). A `.gguf` dropped in manually is picked up
-//! on the next scan — the sidecar is optional. In-flight downloads write
-//! `<file>.gguf.part` and rename on completion, so a crash never leaves a
-//! truncated file masquerading as a model.
+//! Durable truth is the database: the rows, and the folders detection also
+//! looks in. In-flight downloads write `<file>.gguf.part` and rename on
+//! completion, so a crash never leaves a truncated file masquerading as a
+//! model, and hash while they stream; the finished download adds its own row.
 //!
-//! Runtime state (downloads in progress, running engines) lives in
-//! [`LocalRuntime`] on `Inner`. Every state transition emits
+//! Runtime state (downloads and hashes in progress, running engines) lives
+//! in [`LocalRuntime`] on `Inner`. Every state transition emits
 //! [`Change::LocalModels`] so subscribers re-snapshot via
-//! `AppCore::local_models_state`; download progress emits throttled.
-//! Model ids are the uniform qualified form — `<file-stem>@<backend-id>`,
-//! e.g. `<file-stem>@local` for the managed store — and the id doubles as
-//! the spawned engine's `--alias`, so a chat body's `model` field matches
-//! the selection string verbatim.
+//! `AppCore::local_models_state`; progress emits throttled. Model ids are
+//! the uniform qualified form — `<slug>@local` — and the id doubles as the
+//! spawned engine's `--alias`, so a chat body's `model` field matches the
+//! selection string verbatim.
 //!
 //! ## Layout
 //!
-//! This module is what every build shares: the curated catalog, the
-//! snapshot types, download-URL resolution, and the plain HTTP clients
-//! engines and external backends are reached through. The engines
-//! themselves — the runtime, downloads, subprocess supervision — are
-//! `engine`, behind the `desktop` feature. Without it, `unavailable` stands
-//! in: no engine is ever registered, so the chat path's lease finds nothing
-//! and its load is refused with [`AppError::LocalModel`].
+//! This module is what every build shares: the snapshot types, the rows,
+//! download-URL resolution, and the plain HTTP clients engines and external
+//! backends are reached through. Detection, hashing, the change gate and the
+//! engines themselves — the runtime, downloads, subprocess supervision — are
+//! `engine`, `detect` and `gguf`, behind the `desktop` feature. Without it,
+//! `unavailable` stands in: no engine is ever registered, so the chat path's
+//! lease finds nothing and its load is refused with [`AppError::LocalModel`].
+//!
+//! [`Change::LocalModels`]: crate::changes::Change::LocalModels
 
 use serde::{Deserialize, Serialize};
 
@@ -58,100 +67,187 @@ use crate::error::AppError;
 use crate::transport::{Redirects, Transport};
 
 /// Context window requested from `llama-server` (`-c`). Deliberately
-/// bounded — KV-cache memory scales with it — and far below what Gemma 4
-/// supports; a later change can make this per-model configuration.
+/// bounded — KV-cache memory scales with it; a later change can make this
+/// per-model configuration.
 #[cfg(any(feature = "desktop", feature = "test-support"))]
 pub(crate) const LOCAL_CONTEXT_TOKENS: u32 = 8192;
 
+pub(crate) mod rows;
+
+#[cfg(feature = "desktop")]
+mod detect;
 #[cfg(feature = "desktop")]
 mod engine;
 #[cfg(feature = "desktop")]
 pub(crate) use engine::*;
+#[cfg(feature = "desktop")]
+mod gguf;
 
 #[cfg(not(feature = "desktop"))]
 mod unavailable;
 #[cfg(not(feature = "desktop"))]
 pub(crate) use unavailable::{EngineLease, LocalRuntime};
 
-// ============================================================================
-// Curated catalog — the official Google Gemma 4 QAT GGUF releases.
-// ============================================================================
-
-/// One curated downloadable model. `file_name` is the exact object name on
-/// Hugging Face; installed-state matching keys off it.
-#[derive(Clone, Copy, Debug)]
-pub struct LocalCatalogEntry {
-    pub id: &'static str,
-    pub display_name: &'static str,
-    pub description: &'static str,
-    pub url: &'static str,
-    pub file_name: &'static str,
-    pub size_bytes: u64,
+/// A ready engine leased for one turn: where it answers, its context, the
+/// weights hash of the file it was loaded from, and the hold that keeps it
+/// loaded until the turn ends.
+pub(crate) struct LeasedEngine {
+    pub(crate) url: String,
+    pub(crate) context_tokens: u32,
+    /// The accepted SHA-256 the load's change gate passed. An engine is
+    /// registered under it and retired whenever the accepted hash moves, so
+    /// it is the hash of what this engine serves, whatever the row says by
+    /// the time the turn records it.
+    pub(crate) sha256: String,
+    pub(crate) lease: EngineLease,
 }
 
-/// Official Gemma 4 instruction-tuned QAT Q4_0 GGUFs published by Google.
-/// Sizes are the exact object sizes reported by the Hugging Face tree API.
-pub const LOCAL_MODEL_CATALOG: &[LocalCatalogEntry] = &[
-    LocalCatalogEntry {
-        id: "gemma-4-e2b",
-        display_name: "Gemma 4 E2B",
-        description: "Fastest — ~2B effective parameters; light enough for any Apple-silicon Mac",
-        url: "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf/resolve/main/gemma-4-E2B_q4_0-it.gguf",
-        file_name: "gemma-4-E2B_q4_0-it.gguf",
-        size_bytes: 3_349_514_112,
-    },
-    LocalCatalogEntry {
-        id: "gemma-4-e4b",
-        display_name: "Gemma 4 E4B",
-        description: "Balanced — ~4B effective parameters; the everyday choice on 16 GB machines",
-        url: "https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B_q4_0-it.gguf",
-        file_name: "gemma-4-E4B_q4_0-it.gguf",
-        size_bytes: 5_154_939_136,
-    },
-    LocalCatalogEntry {
-        id: "gemma-4-12b",
-        display_name: "Gemma 4 12B",
-        description: "Strong general model; wants 16 GB+ of memory",
-        url: "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/resolve/main/gemma-4-12b-it-qat-q4_0.gguf",
-        file_name: "gemma-4-12b-it-qat-q4_0.gguf",
-        size_bytes: 6_975_877_728,
-    },
-    LocalCatalogEntry {
-        id: "gemma-4-26b-a4b",
-        display_name: "Gemma 4 26B (A4B)",
-        description: "Mixture-of-experts — 26B total, 4B active per token; fast for its quality, wants 32 GB+",
-        url: "https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf/resolve/main/gemma-4-26B_q4_0-it.gguf",
-        file_name: "gemma-4-26B_q4_0-it.gguf",
-        size_bytes: 14_439_361_440,
-    },
-    LocalCatalogEntry {
-        id: "gemma-4-31b",
-        display_name: "Gemma 4 31B",
-        description: "The flagship dense Gemma 4; wants 32 GB+ of memory",
-        url: "https://huggingface.co/google/gemma-4-31B-it-qat-q4_0-gguf/resolve/main/gemma-4-31B_q4_0-it.gguf",
-        file_name: "gemma-4-31B_q4_0-it.gguf",
-        size_bytes: 17_650_999_456,
-    },
-];
+// ============================================================================
+// What was added
+// ============================================================================
 
-impl LocalCatalogEntry {
-    /// The `<slug>@local` model reference this entry is selected by once it
-    /// is in the managed store — the slug is its file's stem, so the
-    /// reference is spelled from `file_name`, never from `id`.
-    pub fn model_ref(&self) -> String {
-        engine_model_id(
-            crate::backends::LOCAL_BACKEND_ID,
-            &slug_for_file(self.file_name),
-        )
+/// Where an added model's file came from.
+/// **Serialized by the local control protocol** ([`crate::ipc`]) and stored
+/// by [`Self::as_str`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LocalModelSource {
+    /// Downloaded into `<data_dir>/models` by this app.
+    #[serde(rename = "download")]
+    Download,
+    /// A file found in `<data_dir>/models` that this app did not download.
+    #[serde(rename = "store")]
+    Store,
+    /// An Ollama model, by its name (`llama3:latest`).
+    #[serde(rename = "ollama")]
+    Ollama,
+    /// A file in LM Studio's models directory.
+    #[serde(rename = "lmstudio")]
+    LmStudio,
+    /// A file in the Hugging Face hub cache, by repository, ref and path.
+    #[serde(rename = "huggingface")]
+    HuggingFace,
+    /// A file in llama.cpp's own download cache.
+    #[serde(rename = "llamacpp_cache")]
+    LlamaCppCache,
+    /// A file in a folder the reader added.
+    #[serde(rename = "folder")]
+    Folder,
+    /// One file the reader named by its path.
+    #[serde(rename = "file")]
+    File,
+}
+
+impl LocalModelSource {
+    /// The column's spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LocalModelSource::Download => "download",
+            LocalModelSource::Store => "store",
+            LocalModelSource::Ollama => "ollama",
+            LocalModelSource::LmStudio => "lmstudio",
+            LocalModelSource::HuggingFace => "huggingface",
+            LocalModelSource::LlamaCppCache => "llamacpp_cache",
+            LocalModelSource::Folder => "folder",
+            LocalModelSource::File => "file",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "download" => LocalModelSource::Download,
+            "store" => LocalModelSource::Store,
+            "ollama" => LocalModelSource::Ollama,
+            "lmstudio" => LocalModelSource::LmStudio,
+            "huggingface" => LocalModelSource::HuggingFace,
+            "llamacpp_cache" => LocalModelSource::LlamaCppCache,
+            "folder" => LocalModelSource::Folder,
+            "file" => LocalModelSource::File,
+            _ => return None,
+        })
+    }
+
+    /// Whose file it is: the two sources inside `<data_dir>/models` are this
+    /// app's to delete; every other file is never written or removed here.
+    pub fn origin(self) -> LocalModelOrigin {
+        match self {
+            LocalModelSource::Download | LocalModelSource::Store => LocalModelOrigin::Managed,
+            _ => LocalModelOrigin::External,
+        }
     }
 }
 
-/// The curated entry a model reference names in the managed local store, if
-/// any.
-pub fn catalog_entry_for_model_ref(model_ref: &str) -> Option<&'static LocalCatalogEntry> {
-    LOCAL_MODEL_CATALOG
-        .iter()
-        .find(|entry| entry.model_ref() == model_ref)
+/// Whose file an added model is.
+/// **Serialized by the local control protocol** ([`crate::ipc`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalModelOrigin {
+    /// A file in `<data_dir>/models`: Delete removes it.
+    Managed,
+    /// A file elsewhere: Forget is the only way out, and leaves it be.
+    External,
+}
+
+impl LocalModelOrigin {
+    /// The column's spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LocalModelOrigin::Managed => "managed",
+            LocalModelOrigin::External => "external",
+        }
+    }
+}
+
+/// What a model was added *as*: its source, the directory its locator
+/// resolves in (`None` for a single file), and the locator — an Ollama
+/// name, a Hugging Face `<repo>@<ref>:<file>`, a path relative to the root,
+/// or a single file's absolute path. Re-resolved before every check, so it
+/// follows a tag or ref that moved.
+/// **Serialized by the local control protocol** ([`crate::ipc`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LocalModelSpec {
+    pub source: LocalModelSource,
+    pub root: Option<String>,
+    pub locator: String,
+}
+
+/// Whether an added model's file is still the one whose hash was accepted.
+/// **Serialized by the local control protocol** ([`crate::ipc`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LocalModelIntegrity {
+    /// Present, at the accepted path, size and modification time.
+    Intact,
+    /// Present, but its path, size or modification time moved since its hash
+    /// was read: the next load or verify rehashes it, and a hash that
+    /// differs then marks it changed.
+    Unverified,
+    /// Its bytes are no longer the accepted hash's: nothing loads or offers
+    /// it until the reader accepts `found_sha256`.
+    Changed { found_sha256: String },
+    /// Its locator names no file.
+    Missing,
+}
+
+/// One GGUF model detection found.
+/// **Serialized by the local control protocol** ([`crate::ipc`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedLocalModel {
+    /// What adding it records ([`crate::AppCore::add_local_model`] takes
+    /// this).
+    pub spec: LocalModelSpec,
+    /// The file (the first part of a split GGUF).
+    pub path: String,
+    /// How many files it is (a split GGUF has several).
+    pub parts: u32,
+    pub size_bytes: u64,
+    /// The header's `general.name`, else a name from the file.
+    pub display_name: String,
+    /// The header's `general.architecture`.
+    pub architecture: Option<String>,
+    /// The header's `general.file_type`, as llama.cpp names it (`Q4_K_M`).
+    pub quantization: Option<String>,
+    /// The `<slug>@local` id of the added model this file already is.
+    pub added_as: Option<String>,
 }
 
 // ============================================================================
@@ -166,6 +262,9 @@ pub fn catalog_entry_for_model_ref(model_ref: &str) -> Option<&'static LocalCata
 pub enum LocalModelStatus {
     /// A download task is streaming this model to disk.
     Downloading { received: u64, total: Option<u64> },
+    /// Its file is being hashed: an add, a verify, or a check of a file
+    /// whose stat moved.
+    Hashing { hashed: u64, total: u64 },
     /// On disk, no engine running.
     Available,
     /// An engine subprocess is spawned and warming up (polling `/health`).
@@ -179,41 +278,60 @@ pub enum LocalModelStatus {
     },
 }
 
-/// One engine-served model as shown in Settings → Backends and (when
-/// loaded) the model picker.
+/// One local model as shown in Settings → Backends ▸ Local: an added model,
+/// or a transfer or a failure that has no row yet.
 /// **Serialized by the local control protocol** ([`crate::ipc`]): a field
 /// rename here is a wire change.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalModelInfo {
-    /// The chat-routable selection id: `<slug>@<backend-id>` (the managed
-    /// store's backend id is `local`).
+    /// The chat-routable selection id: `<slug>@local`.
     pub id: String,
-    /// The file stem.
     pub slug: String,
     pub display_name: String,
     pub file_name: String,
-    /// On-disk size (or bytes expected while downloading, if known).
+    /// The file's size (or bytes expected while downloading, if known).
     pub size_bytes: Option<u64>,
     pub source_url: Option<String>,
     pub status: LocalModelStatus,
     /// The most recent download/load failure for this slug, until a retry
     /// replaces it. Surfaced so failures are visible, never silent.
     pub last_error: Option<String>,
-    /// True when the directory scan found this row's `.gguf`.
+    /// True exactly for an added model whose file is present.
     ///
-    /// A snapshot's rows do not all come from the filesystem: the managed
-    /// store *synthesizes* a row for an in-flight download (which streams to
-    /// `<file>.part` and only becomes a `.gguf` at the final rename) and for
-    /// a standing failure with nothing left on disk, so a re-download of a
-    /// slug whose file was deleted out of band puts a row in the snapshot
-    /// while the file is gone. Any caller reasoning about *file presence* —
-    /// rather than about what to show the user — must read this, not the
-    /// row's existence or its status.
+    /// A snapshot's rows are not all added models: one is *synthesized* for
+    /// an in-flight download (which streams to `<file>.part` and only becomes
+    /// a file, and a row, at the end), for an add still hashing, and for a
+    /// standing failure with no row, and an added model's file can go
+    /// missing. Any caller reasoning about *file presence* — rather than
+    /// about what to show the user — must read this, not the row's existence
+    /// or its status.
     pub on_disk: bool,
+    /// What it was added as; `None` for a row that is not an added model.
+    pub spec: Option<LocalModelSpec>,
+    pub origin: LocalModelOrigin,
+    /// The file the accepted hash is of.
+    pub path: Option<String>,
+    /// The accepted SHA-256 of its bytes: what an answer from it records.
+    pub sha256: Option<String>,
+    /// Whether the file is still that one; `None` for a row that is not an
+    /// added model.
+    pub integrity: Option<LocalModelIntegrity>,
 }
 
-/// Snapshot of the whole local-inference domain: the managed `local`
-/// singleton plus every configured `llamacpp` backend's scanned directory.
+impl LocalModelInfo {
+    /// **Selectable = added, present, and not changed** — the one test every
+    /// picker and `backend_models("local")` applies. An unverified file is
+    /// offered: its load rehashes it first.
+    pub fn selectable(&self) -> bool {
+        self.on_disk
+            && matches!(
+                self.integrity,
+                Some(LocalModelIntegrity::Intact | LocalModelIntegrity::Unverified)
+            )
+    }
+}
+
+/// Snapshot of the whole local-inference domain.
 /// **Serialized by the local control protocol** ([`crate::ipc`]): a field
 /// rename here is a wire change.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -223,12 +341,11 @@ pub struct LocalModelsState {
     /// build ships no engine — the UI shows an honest "engine not present"
     /// state and the `llama_server_path` override is the escape hatch.
     pub engine_path: Option<String>,
-    /// The `local` singleton's models (Eidola-managed store).
+    /// The added models, and the downloads, adds and failures that have no
+    /// row yet.
     pub models: Vec<LocalModelInfo>,
-    /// Each configured `llamacpp` backend: its user-owned directory scanned
-    /// for `.gguf`s, with live engine status. Eidola never downloads or
-    /// deletes here — the verbs are load/unload only.
-    pub external: Vec<ExternalEngineBackend>,
+    /// The folders detection looks in beside the well-known places.
+    pub folders: Vec<String>,
 }
 
 /// One live engine, straight from the in-process registry.
@@ -236,8 +353,8 @@ pub struct LocalModelsState {
 /// This is deliberately **not** a [`LocalModelInfo`]: it carries only what
 /// the registry itself knows, and nothing that came from a directory scan.
 /// There is no `display_name` here because the registry has none — the
-/// pretty name lives in a `.meta.json` sidecar beside the `.gguf`, and the
-/// whole point of this type is to describe an engine whose file may be gone.
+/// pretty name lives on the model's row, and the whole point of this type is
+/// to describe an engine whose row or file may be gone.
 /// A caller that wants a nice name joins this to
 /// [`LocalModelsState`] on `id` and falls back to `slug`.
 /// **Serialized by the local control protocol** ([`crate::ipc`]): a field
@@ -248,8 +365,8 @@ pub struct RunningEngine {
     /// against [`LocalModelInfo::id`].
     pub id: String,
     pub backend_id: String,
-    /// The file stem the engine was loaded from. The truest name we still
-    /// have when the file itself has gone.
+    /// The slug the engine was loaded for. The truest name we still have
+    /// when its row or its file has gone.
     pub slug: String,
     /// The loopback port the engine serves on.
     pub port: u16,
@@ -257,23 +374,6 @@ pub struct RunningEngine {
     /// False while the engine is still warming (the `Loading` state).
     pub ready: bool,
     pub pinned: bool,
-}
-
-/// One `llamacpp` backend's scanned models.
-/// **Serialized by the local control protocol** ([`crate::ipc`]): a field
-/// rename here is a wire change.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExternalEngineBackend {
-    pub backend_id: String,
-    pub display_name: String,
-    pub enabled: bool,
-    pub models_dir: String,
-    /// The resolved `llama-server` for this backend (its explicit
-    /// `engine_path`, else discovery), if one was found.
-    pub engine_path: Option<String>,
-    /// Whether a request may auto-start an engine for this backend.
-    pub auto_start: bool,
-    pub models: Vec<LocalModelInfo>,
 }
 
 // ============================================================================
@@ -309,6 +409,73 @@ impl Retirement {
     pub(crate) fn changed(self) -> bool {
         self.engines > 0 || self.reports > 0
     }
+}
+
+/// Write a small GGUF file for `slug` under `<data_dir>/test-models/` and
+/// add it as a single file (`AppCore::test_add_local_model`); a slug already
+/// added is answered with its row.
+#[cfg(feature = "test-support")]
+pub(crate) async fn add_test_model(
+    conn: &turso::Connection,
+    data_dir: &std::path::Path,
+    slug: &str,
+) -> Result<(std::path::PathBuf, String), AppError> {
+    use sha2::Digest;
+    if let Some(row) = rows::get_local_model(conn, slug).await? {
+        return Ok((row.accepted.stat.path.into(), row.accepted.sha256));
+    }
+    let dir = data_dir.join("test-models");
+    let file: String = slug
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("{file}.gguf"));
+    let mut bytes = b"GGUF\x03\0\0\0".to_vec();
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(slug.as_bytes());
+    let io = |e: std::io::Error| AppError::Internal {
+        message: format!("writing a test model: {e}"),
+    };
+    std::fs::create_dir_all(&dir).map_err(io)?;
+    std::fs::write(&path, &bytes).map_err(io)?;
+    let meta = std::fs::metadata(&path).map_err(io)?;
+    let mtime_ms = meta
+        .modified()
+        .map_err(io)?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let sha256: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let now = crate::now_ms();
+    rows::insert_local_model(
+        conn,
+        &rows::LocalModelRow {
+            slug: slug.to_string(),
+            display_name: slug.to_string(),
+            spec: LocalModelSpec {
+                source: LocalModelSource::File,
+                root: None,
+                locator: path.display().to_string(),
+            },
+            accepted: rows::Observation {
+                stat: rows::FileStat {
+                    path: path.display().to_string(),
+                    size_bytes: meta.len(),
+                    mtime_ms,
+                },
+                sha256: sha256.clone(),
+            },
+            seen: None,
+            source_url: None,
+            added_at: now,
+            updated_at: now,
+        },
+    )
+    .await?;
+    Ok((path, sha256))
 }
 
 /// The selectable model id for an engine-backed backend's slug — the
@@ -353,7 +520,7 @@ pub struct ModelDownloadTarget {
     pub slug: String,
 }
 
-/// Resolve a pasted or curated model URL to its [`ModelDownloadTarget`].
+/// Resolve a pasted model URL to its [`ModelDownloadTarget`].
 ///
 /// **The single derivation of a download's identity.** `download_local_model`
 /// resolves through it, and so must anything outside app-core that keys work
@@ -458,16 +625,17 @@ pub fn normalize_model_url(input: &str) -> Result<(String, String), AppError> {
 /// extension strip is case-insensitive to match the directory scan, which
 /// accepts any case variant of `.gguf`.
 fn slug_for_file(file_name: &str) -> String {
-    match file_name
-        .len()
-        .checked_sub(5)
-        .and_then(|i| file_name.get(i..))
-    {
-        Some(ext) if ext.eq_ignore_ascii_case(".gguf") => {
-            file_name[..file_name.len() - 5].to_string()
-        }
-        _ => file_name.to_string(),
-    }
+    gguf_stem(file_name).unwrap_or(file_name).to_string()
+}
+
+/// A file name without its `.gguf` extension (any case), or `None` when it
+/// has none. **The one place a name's extension is cut**, and cut only at a
+/// character boundary: a name is any string a filesystem holds, and a byte
+/// offset counted from its end can land inside a character.
+pub(crate) fn gguf_stem(name: &str) -> Option<&str> {
+    let cut = name.len().checked_sub(".gguf".len())?;
+    let ext = name.get(cut..)?;
+    ext.eq_ignore_ascii_case(".gguf").then(|| &name[..cut])
 }
 
 /// A plain (non-attesting) HTTPS-capable client: native trust roots, used
@@ -543,6 +711,29 @@ pub(crate) fn completion_http_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A download URL's file name, non-ASCII or very short, is refused or
+    /// named, never cut inside a character.
+    #[test]
+    fn a_download_name_is_cut_only_at_a_character_boundary() {
+        for url in [
+            "https://example.com/模型.gguf",
+            "https://example.com/é",
+            "https://example.com/模",
+        ] {
+            assert!(resolve_model_download(url).is_err(), "{url}");
+        }
+        assert_eq!(
+            resolve_model_download("https://example.com/a.gguf")
+                .unwrap()
+                .slug,
+            "a"
+        );
+        assert_eq!(gguf_stem("模型.gguf"), Some("模型"));
+        assert_eq!(gguf_stem("模型.bin"), None);
+        assert_eq!(gguf_stem("é"), None);
+        assert_eq!(gguf_stem("模型.GGUF"), Some("模型"));
+    }
 
     #[test]
     fn normalize_accepts_direct_gguf_urls() {
@@ -629,49 +820,40 @@ mod tests {
     }
 
     #[test]
-    fn catalog_entries_are_consistent() {
-        for entry in LOCAL_MODEL_CATALOG {
-            let (url, name) = normalize_model_url(entry.url).expect("catalog URL must normalize");
-            assert_eq!(url, entry.url, "catalog URLs must already be direct");
-            assert_eq!(name, entry.file_name);
-            assert!(entry.size_bytes > 1_000_000_000);
-        }
-    }
-
-    #[test]
-    fn the_local_default_is_the_curated_e4b_in_the_local_store() {
-        let entry = catalog_entry_for_model_ref(crate::config::LOCAL_DEFAULT_MODEL)
-            .expect("the local default model must be a curated local catalog entry");
-        assert_eq!(entry.id, "gemma-4-e4b");
-        assert_eq!(entry.model_ref(), crate::config::LOCAL_DEFAULT_MODEL);
-    }
-
-    /// Each build defaults to a model it can run: the desktop to the curated
-    /// local model, a build without local engines to a hosted one.
-    #[test]
-    fn the_default_model_is_one_this_build_can_run() {
-        #[cfg(feature = "desktop")]
-        assert_eq!(
-            crate::config::DEFAULT_MODEL,
-            crate::config::LOCAL_DEFAULT_MODEL
-        );
-        #[cfg(not(feature = "desktop"))]
+    fn the_default_model_is_the_hosted_default_in_every_build() {
         assert_eq!(
             crate::config::DEFAULT_MODEL,
             crate::config::HOSTED_DEFAULT_MODEL
         );
+        // Labelled by its catalog name; anything else is title-cased by
+        // token, backend dropped.
+        assert_eq!(
+            crate::db::default_agent_label(crate::config::DEFAULT_MODEL),
+            "Qwen3.5-2B"
+        );
+        assert_eq!(crate::db::default_agent_label("qwen3-8b@ext"), "Qwen3 8b");
     }
 
     #[test]
-    fn a_curated_models_default_label_is_its_display_name() {
-        for entry in LOCAL_MODEL_CATALOG {
+    fn a_source_is_spelled_and_owned_as_its_column_says() {
+        for source in [
+            LocalModelSource::Download,
+            LocalModelSource::Store,
+            LocalModelSource::Ollama,
+            LocalModelSource::LmStudio,
+            LocalModelSource::HuggingFace,
+            LocalModelSource::LlamaCppCache,
+            LocalModelSource::Folder,
+            LocalModelSource::File,
+        ] {
+            assert_eq!(LocalModelSource::parse(source.as_str()), Some(source));
             assert_eq!(
-                crate::db::default_agent_label(&entry.model_ref()),
-                entry.display_name
+                serde_json::to_value(source).unwrap(),
+                serde_json::json!(source.as_str())
             );
+            let managed = matches!(source, LocalModelSource::Download | LocalModelSource::Store);
+            assert_eq!(source.origin() == LocalModelOrigin::Managed, managed);
         }
-        // Anything else is title-cased by token, backend dropped.
-        assert_eq!(crate::db::default_agent_label("qwen3-8b@ext"), "Qwen3 8b");
     }
 
     #[test]

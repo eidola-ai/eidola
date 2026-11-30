@@ -44,9 +44,9 @@ use gpui::{App, AppContext, AsyncApp, Entity};
 
 pub use account::AccountStore;
 pub use agents::AgentsStore;
-pub use backends::BackendsStore;
-pub use config::ConfigStore;
-pub use local_models::LocalModelsStore;
+pub use backends::{BackendOp, BackendsStore};
+pub use config::{ConfigStore, GatewayAccount};
+pub use local_models::{LocalModelsStore, LocalOp};
 pub use models::{BackendCatalog, ModelsStore};
 pub use network::NetworkStore;
 pub use participants::ParticipantsStore;
@@ -223,7 +223,14 @@ impl Stores {
             Some(catalogs) => ModelsStore::stub_catalogs(catalogs),
             None => ModelsStore::stub(fixture.models),
         });
-        let local_models = cx.new(|_| LocalModelsStore::stub(fixture.local_models));
+        let detected = fixture.detected_local_models;
+        let local_models = cx.new(|_| {
+            let mut store = LocalModelsStore::stub(fixture.local_models);
+            if let Some(found) = detected {
+                store.set_detected_for_test(crate::loadable::Loadable::loaded(found));
+            }
+            store
+        });
         let account =
             cx.new(|_| AccountStore::stub(fixture.balances, fixture.prices, fixture.subscription));
         let wallet =
@@ -276,6 +283,13 @@ impl Stores {
         let config = cx.new(|_| ConfigStore::new(app_core.clone()));
         let backends = cx.new(|_| BackendsStore::new(app_core.clone()));
         let models = cx.new(|_| ModelsStore::new(app_core.clone()));
+        // A key replaced here is fetched again under the new key, at that
+        // backend alone ([`backends::RowWritten`]).
+        let weak_models = models.downgrade();
+        cx.subscribe(&backends, move |_, backends::RowWritten(id), cx| {
+            let _ = weak_models.update(cx, |m, cx| m.refresh_backend(id.clone(), cx));
+        })
+        .detach();
         let local_models = cx.new(|_| LocalModelsStore::new(app_core.clone()));
         let account = cx.new(|_| AccountStore::new(app_core.clone()));
         let wallet = cx.new(|_| WalletStore::new(app_core.clone()));
@@ -359,6 +373,9 @@ pub struct StoresStub {
     /// Explicit per-backend catalogs for multi-backend scenes.
     pub backend_catalogs: Option<Vec<BackendCatalog>>,
     pub local_models: Option<eidola_app_core::LocalModelsState>,
+    /// What detection found (the Local detail's scene). `None` leaves the
+    /// cell `NotLoaded` — nothing asked yet.
+    pub detected_local_models: Option<Vec<eidola_app_core::DetectedLocalModel>>,
     pub balances: Option<eidola_app_core::BalancesResult>,
     pub prices: Vec<eidola_app_core::PriceInfo>,
     /// The account's subscription standing. `None` leaves the cell
@@ -581,11 +598,18 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
             // A base-URL flip invalidates the model list (different upstream).
             stores.models.update(cx, |s, cx| s.refresh(cx));
         }
-        Change::Account => {
-            stores.account.update(cx, |s, cx| s.refresh_balances(cx));
+        // Each names the gateway it is about, and only that gateway is asked
+        // again: an issuance at one gateway answered with balance reads at
+        // every gateway would line their accounts up in time.
+        Change::Account(backend) => {
+            stores
+                .account
+                .update(cx, |s, cx| s.on_account_changed(&backend, cx));
         }
-        Change::Wallet => {
-            stores.wallet.update(cx, |s, cx| s.refresh(cx));
+        Change::Wallet(backend) => {
+            stores
+                .wallet
+                .update(cx, |s, cx| s.on_wallet_changed(&backend, cx));
         }
         // The listing, and — because a rename emits this and nothing else —
         // every live space's cached reverse index, whose rows carry the
@@ -632,7 +656,7 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
         }
         // The set of configured destinations changed: re-snapshot the
         // registry, the per-backend model catalogs, and the engine domain
-        // (a llamacpp backend may have appeared/vanished). The eidola row also
+        // (disabling the local backend stops its engines). The eidola row also
         // carries the connection + trust bundle (base URL / measurements /
         // hardware CAs), so refresh the config store's `EidolaTrust` snapshot
         // too — the base-URL editor and trust rows live in Settings → Backends
@@ -705,11 +729,11 @@ fn refresh_everything(stores: &Stores, cx: &mut App) {
     stores.backends.update(cx, |s, cx| s.refresh(cx));
     stores.models.update(cx, |s, cx| s.refresh(cx));
     stores.local_models.update(cx, |s, cx| s.refresh(cx));
-    stores.account.update(cx, |s, cx| {
-        s.refresh_balances(cx);
-        s.refresh_prices(cx);
-    });
-    stores.wallet.update(cx, |s, cx| s.refresh(cx));
+    // Not the account store: its reads go to the gateways, and a lag is no
+    // gateway's event — reading every gateway's balance at once would line
+    // their accounts up. A surface showing one reads it when it is shown,
+    // and offers its own Refresh. The wallets are local reads.
+    stores.wallet.update(cx, |s, cx| s.refresh_all(cx));
     // The index *and* the live conversations. A store refresh re-reads only
     // the Library listing, so before this a lag that swallowed a rename left
     // every already-open transcript naming its authors as it did when it

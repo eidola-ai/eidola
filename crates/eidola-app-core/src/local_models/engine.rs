@@ -1,15 +1,17 @@
 //! The local engines: the runtime registry, downloads into the managed
 //! store, the memory budget and eviction planner, and the `llama-server`
-//! subprocesses and their supervision. Desktop-only (the `desktop` feature);
-//! the module above holds what every build shares.
+//! subprocesses and their supervision; and, in `added`, the models a reader
+//! added and the gate a load passes before it reads one. Desktop-only (the
+//! `desktop` feature); the module above holds what every build shares.
+
+mod added;
+pub(crate) use added::*;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use serde::{Deserialize, Serialize};
 
 use crate::Inner;
 use crate::changes::{BroadcastSource, Change};
@@ -38,14 +40,6 @@ const PROGRESS_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// where it means only "this transfer".
 const DOWNLOAD_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Sidecar metadata written next to each downloaded `.gguf`.
-#[derive(Serialize, Deserialize)]
-struct ModelSidecar {
-    display_name: String,
-    source_url: String,
-    downloaded_at_ms: i64,
-}
-
 // ============================================================================
 // Runtime state
 // ============================================================================
@@ -65,6 +59,15 @@ struct DownloadEntry {
     /// the partial file stayed, the map entry stayed, and every retry was
     /// refused as already downloading.
     cancel: tokio::sync::watch::Sender<bool>,
+}
+
+/// A hash in progress: an add's (whose slug has no row yet, so the snapshot
+/// synthesizes one from this) or a check's. Shared with the hashing thread
+/// via `Arc`, as a download's progress is.
+struct HashEntry {
+    display_name: String,
+    hashed: AtomicU64,
+    total: u64,
 }
 
 /// Identity of one engine **instance** — a single `llama-server` child and
@@ -146,6 +149,28 @@ struct EngineEntry {
     /// one a caller was authorized against. See
     /// [`LocalRuntime::lease_authorized_engine`].
     epoch: u64,
+    /// The accepted SHA-256 of the file this engine was loaded from, read by
+    /// the change gate under the slug's gate lock and held across the
+    /// reservation. Every move of the accepted hash retires the engine, so
+    /// a lease hands a turn the hash of the bytes it is served from.
+    sha256: String,
+}
+
+impl EngineEntry {
+    /// Lease this ready engine: bump the LRU clock and the in-flight count.
+    /// The caller holds the engines lock.
+    fn lease(&mut self) -> LeasedEngine {
+        self.last_used_ms = crate::now_ms();
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        LeasedEngine {
+            url: format!("http://127.0.0.1:{}", self.port),
+            context_tokens: self.context_tokens,
+            sha256: self.sha256.clone(),
+            lease: EngineLease {
+                in_flight: self.in_flight.clone(),
+            },
+        }
+    }
 }
 
 /// An in-flight-turn hold on an engine: taken when a turn routes to it,
@@ -192,9 +217,9 @@ impl Drop for ReservationGuard {
     }
 }
 
-/// Engine/failure map key: `(backend_id, slug)`. The `local` singleton and
-/// every `llamacpp` backend share one runtime, so the backend id is part of
-/// the identity (two backends may hold same-named files).
+/// Engine/failure map key: `(backend_id, slug)`. The backend is always the
+/// `local` singleton today; the key names it so an engine's identity says
+/// whose configuration it was started under ([`BackendEpoch`]).
 pub(crate) type EngineKey = (String, String);
 
 /// A standing failure for one `(backend, slug)` — everything the surface
@@ -226,8 +251,20 @@ impl EngineFailure {
 /// Plain `std::sync::Mutex` — never held across an `.await`.
 #[derive(Default)]
 pub(crate) struct LocalRuntime {
-    /// Downloads exist only for the managed `local` backend, keyed by slug.
+    /// Downloads in flight, keyed by slug. **A slug is claimed by a row, a
+    /// download or an add** — never two — so a download and an add check
+    /// each other's map under this lock, taken before [`Self::hashing`].
     downloads: StdMutex<HashMap<String, Arc<DownloadEntry>>>,
+    /// Hashes in flight, keyed by slug: an add's (its claim on the slug) or
+    /// a check's.
+    hashing: StdMutex<HashMap<String, Arc<HashEntry>>>,
+    /// Files an add is adding, by the canonical path of the first part
+    /// (`Adding`): one add of a file at a time, whatever it was found as.
+    adding: StdMutex<std::collections::HashSet<PathBuf>>,
+    /// One check of a model's file at a time, per slug: the gate, verify,
+    /// accept, forget and delete each hold it across their read and write of
+    /// the model's row, so none of them writes over another's finding.
+    gate_locks: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     engines: StdMutex<HashMap<EngineKey, EngineEntry>>,
     /// Last failure per (backend, slug) — download or load — until retried.
     failures: StdMutex<HashMap<EngineKey, EngineFailure>>,
@@ -240,6 +277,11 @@ pub(crate) struct LocalRuntime {
     /// `engines` lock guards a bare `HashMap` rather than a state struct
     /// (the same reason [`Self::shutting_down`] is an atomic).
     backend_epochs: StdMutex<HashMap<String, u64>>,
+    /// Test-only home directory detection reads every root from, with no
+    /// environment, so a test's detection sees its fixtures and nothing of
+    /// the machine it runs on.
+    #[cfg(feature = "test-support")]
+    detection_home: StdMutex<Option<PathBuf>>,
     /// Test-only pause at each of a load's hand-off points
     /// ([`Self::pause_at_load_checkpoint`]).
     #[cfg(feature = "test-support")]
@@ -286,25 +328,13 @@ impl LocalRuntime {
     /// Lease a ready engine for one turn: bumps the LRU clock and the
     /// in-flight count (released when the returned [`EngineLease`] drops).
     /// `None` while absent or still warming up.
-    pub(crate) fn lease_engine(
-        &self,
-        backend_id: &str,
-        slug: &str,
-    ) -> Option<(String, u32, EngineLease)> {
+    pub(crate) fn lease_engine(&self, backend_id: &str, slug: &str) -> Option<LeasedEngine> {
         let mut engines = self.engines.lock().expect("engines lock");
         let entry = engines.get_mut(&(backend_id.to_string(), slug.to_string()))?;
         if !entry.ready {
             return None;
         }
-        entry.last_used_ms = crate::now_ms();
-        entry.in_flight.fetch_add(1, Ordering::SeqCst);
-        Some((
-            format!("http://127.0.0.1:{}", entry.port),
-            entry.context_tokens,
-            EngineLease {
-                in_flight: entry.in_flight.clone(),
-            },
-        ))
+        Some(entry.lease())
     }
 
     /// Lease a ready engine **only if it belongs to the incarnation the caller
@@ -326,7 +356,7 @@ impl LocalRuntime {
         backend_id: &str,
         slug: &str,
         epoch: BackendEpoch,
-    ) -> Option<(String, u32, EngineLease)> {
+    ) -> Option<LeasedEngine> {
         let mut engines = self.engines.lock().expect("engines lock");
         if self.epoch_locked(backend_id) != epoch.0 {
             return None;
@@ -335,15 +365,7 @@ impl LocalRuntime {
         if !entry.ready || entry.epoch != epoch.0 {
             return None;
         }
-        entry.last_used_ms = crate::now_ms();
-        entry.in_flight.fetch_add(1, Ordering::SeqCst);
-        Some((
-            format!("http://127.0.0.1:{}", entry.port),
-            entry.context_tokens,
-            EngineLease {
-                in_flight: entry.in_flight.clone(),
-            },
-        ))
+        Some(entry.lease())
     }
 
     /// The engines [`Self::lease_authorized_engine`] would lease for this
@@ -410,6 +432,16 @@ impl LocalRuntime {
         BackendEpoch(self.epoch_locked(backend_id))
     }
 
+    /// The lock a check of `slug`'s file holds ([`Self::gate_locks`]).
+    fn gate_lock(&self, slug: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.gate_locks
+            .lock()
+            .expect("gate locks")
+            .entry(slug.to_string())
+            .or_default()
+            .clone()
+    }
+
     /// Whether an entry (ready or warming) exists for this key.
     fn engine_present(&self, key: &EngineKey) -> bool {
         self.engines.lock().expect("engines lock").contains_key(key)
@@ -431,6 +463,7 @@ impl LocalRuntime {
         footprint: u64,
         shutdown: tokio::sync::oneshot::Sender<()>,
         epoch: BackendEpoch,
+        sha256: &str,
     ) -> Result<Option<(EngineInstance, Vec<EngineKey>)>, String> {
         let mut engines = self.engines.lock().expect("engines lock");
         // The shutdown authority is checked *here*, inside the reservation's
@@ -481,6 +514,7 @@ impl LocalRuntime {
                 last_used_ms: crate::now_ms(),
                 in_flight: Arc::new(AtomicU64::new(0)),
                 epoch: epoch.0,
+                sha256: sha256.to_string(),
             },
         );
         Ok(Some((instance, victims)))
@@ -737,6 +771,13 @@ impl LocalRuntime {
         *self.load_pause.lock().expect("load pause lock") = Some(pause);
     }
 
+    /// Test seam: see [`Self::detection_home`].
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_detection_home_for_test(&self, home: PathBuf) {
+        *self.detection_home.lock().expect("detection home lock") = Some(home);
+    }
+
     /// Test seam: shorten the engine readiness budget so a test can observe
     /// the deadline without waiting out the real five minutes.
     #[doc(hidden)]
@@ -748,13 +789,22 @@ impl LocalRuntime {
             .expect("ready timeout lock") = Some(timeout);
     }
 
-    /// Test seam: register a fake "ready" engine at an arbitrary port so
-    /// integration tests can route local turns at a mock upstream without
-    /// spawning a real llama-server.
+    /// Test seam: register a fake "ready" engine at an arbitrary port, loaded
+    /// from weights of `sha256`, so integration tests can route local turns
+    /// at a mock upstream without spawning a real llama-server.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub(crate) fn register_for_test(&self, backend_id: &str, slug: &str, port: u16) {
-        self.register_engine_for_test(backend_id, slug, port, ENGINE_OVERHEAD_BYTES, false, 0);
+    pub(crate) fn register_for_test(&self, backend_id: &str, slug: &str, port: u16, sha256: &str) {
+        self.insert_engine_for_test(
+            backend_id,
+            slug,
+            port,
+            ENGINE_OVERHEAD_BYTES,
+            false,
+            0,
+            true,
+            sha256,
+        );
     }
 
     /// Test seam: like [`register_for_test`] but with explicit footprint,
@@ -778,6 +828,7 @@ impl LocalRuntime {
             pinned,
             last_used_ms,
             true,
+            UNNAMED_TEST_WEIGHTS,
         );
     }
 
@@ -795,6 +846,7 @@ impl LocalRuntime {
             false,
             0,
             false,
+            UNNAMED_TEST_WEIGHTS,
         );
     }
 
@@ -811,6 +863,7 @@ impl LocalRuntime {
         pinned: bool,
         last_used_ms: i64,
         ready: bool,
+        sha256: &str,
     ) {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let mut engines = self.engines.lock().expect("engines lock");
@@ -828,10 +881,17 @@ impl LocalRuntime {
                 last_used_ms,
                 in_flight: Arc::new(AtomicU64::new(0)),
                 epoch,
+                sha256: sha256.to_string(),
             },
         );
     }
 }
+
+/// The hash a test-registered engine names when its test does not say which
+/// weights it serves: one no file hashes to.
+#[cfg(any(test, feature = "test-support"))]
+const UNNAMED_TEST_WEIGHTS: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 // ============================================================================
 // Memory budget + the eviction planner
@@ -972,6 +1032,31 @@ pub(crate) fn models_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models")
 }
 
+/// **The store's one containment rule**: whether `resolved`, a path with
+/// every link along it followed, lies inside the store, resolved the same
+/// way. A lexical prefix says nothing, because a directory in the store can
+/// be a link to anywhere. Every decision that a path is the store's (a
+/// managed add, a delete) asks this, of a path resolved for its purpose
+/// ([`resolved_entry`] for an entry to remove, the whole path for bytes).
+pub(crate) fn within_store(store: &Path, resolved: &Path) -> bool {
+    std::fs::canonicalize(store)
+        .is_ok_and(|store| resolved != store.as_path() && resolved.starts_with(&store))
+}
+
+/// Where `path`'s directory entry really is: its directory with every link
+/// followed, its own name kept. A link that *is* the entry stays an entry of
+/// the directory holding it, and removing it removes the link; an entry in
+/// a directory reached through a link is wherever that link leads.
+pub(crate) fn resolved_entry(path: &Path) -> std::io::Result<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("`{}` names no file", path.display()),
+        ));
+    };
+    Ok(std::fs::canonicalize(dir)?.join(name))
+}
+
 /// Resolve a model-management argument (`<slug>@<backend>`, or a bare slug
 /// as shorthand for the managed local store — the natural spelling for
 /// `eidola model download/load/…`) to its engine key `(backend_id, slug)`.
@@ -986,31 +1071,8 @@ pub(crate) fn engine_key_for_id(id: &str) -> EngineKey {
     }
 }
 
-/// Resolve a slug back to its on-disk model file. The scan accepts any case
-/// variant of the `.gguf` extension, so on a case-sensitive filesystem the
-/// synthesized `<slug>.gguf` may not name the file that was advertised —
-/// fall back to scanning the directory for the file whose slug matches.
-async fn find_model_file(dir: &Path, slug: &str) -> Option<PathBuf> {
-    let exact = dir.join(format!("{slug}.gguf"));
-    if exact.is_file() {
-        return Some(exact);
-    }
-    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        let matches = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gguf") && slug_for_file(n) == slug);
-        if matches && path.is_file() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-/// A human display name derived from a file stem when no sidecar or
-/// catalog entry supplies one.
+/// A human display name derived from a file stem when nothing better
+/// supplies one.
 fn prettify_stem(stem: &str) -> String {
     stem.replace(['-', '_'], " ")
 }
@@ -1201,50 +1263,6 @@ fn macho_cpu_types(bytes: &[u8]) -> Option<Vec<u32>> {
     }
 }
 
-/// Resolve a **`llamacpp`** backend's engine: the row's explicit
-/// `engine_path` if set (a pin — set-but-missing resolves to `None`), else
-/// discovery across `discovery_dirs` (typically `$PATH` then the usual
-/// install prefixes). Pure over its injected inputs so it's unit-testable.
-fn resolve_external_engine_path(
-    engine_path: Option<&str>,
-    discovery_dirs: impl Iterator<Item = PathBuf>,
-    exists: &dyn Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    if let Some(p) = engine_path {
-        let p = PathBuf::from(p);
-        return exists(&p).then_some(p);
-    }
-    for dir in discovery_dirs {
-        let candidate = dir.join("llama-server");
-        if exists(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-/// The discovery search path for a user-owned `llama-server`: `$PATH` first,
-/// then the usual install prefixes (a GUI launched from Finder inherits no
-/// shell `$PATH`, so Homebrew's prefix is checked explicitly).
-fn external_discovery_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).collect())
-        .unwrap_or_default();
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-        dirs.push(PathBuf::from(dir));
-    }
-    dirs
-}
-
-/// A `llamacpp` backend's engine binary, resolved against the live system.
-pub(crate) fn resolve_external_engine(engine_path: Option<&str>) -> Option<PathBuf> {
-    resolve_external_engine_path(
-        engine_path,
-        external_discovery_dirs().into_iter(),
-        &usable_engine_binary,
-    )
-}
-
 /// Pick a free loopback port by binding port 0 and reading the assignment
 /// back. The tiny bind→spawn race window is acceptable on loopback.
 fn pick_free_port() -> Result<u16, AppError> {
@@ -1261,199 +1279,28 @@ fn pick_free_port() -> Result<u16, AppError> {
     Ok(port)
 }
 
-fn sidecar_path(gguf_path: &Path) -> PathBuf {
-    let mut os = gguf_path.as_os_str().to_owned();
-    os.push(".meta.json");
-    PathBuf::from(os)
-}
-
 // ============================================================================
 // Inner methods — the operations `AppCore` wraps.
 // ============================================================================
 
 impl Inner {
-    /// Snapshot the whole local-inference domain: resolved engine binary,
-    /// the managed `local` store (on disk, downloading, loading, loaded),
-    /// and every configured `llamacpp` backend's scanned directory.
-    pub(crate) async fn local_models_state(&self) -> Result<LocalModelsState, AppError> {
-        let cfg = self.load_config();
-        let engine_path = resolve_local_engine(&cfg).map(|p| p.display().to_string());
-        let dir = models_dir(&self.data_dir);
-
-        let mut models: Vec<LocalModelInfo> = self
-            .scan_engine_dir(crate::backends::LOCAL_BACKEND_ID, &dir)
-            .await;
-
-        // In-flight downloads (not yet on disk as `.gguf`) — the managed
-        // local store only.
-        {
-            let downloads = self.local.downloads.lock().expect("downloads lock");
-            for (slug, dl) in downloads.iter() {
-                if models.iter().any(|m| &m.slug == slug) {
-                    continue;
-                }
-                let total = dl.total.load(Ordering::Relaxed);
-                models.push(LocalModelInfo {
-                    id: engine_model_id(crate::backends::LOCAL_BACKEND_ID, slug),
-                    slug: slug.clone(),
-                    display_name: dl.display_name.clone(),
-                    file_name: format!("{slug}.gguf"),
-                    size_bytes: (total > 0).then_some(total),
-                    source_url: Some(dl.source_url.clone()),
-                    status: LocalModelStatus::Downloading {
-                        received: dl.received.load(Ordering::Relaxed),
-                        total: (total > 0).then_some(total),
-                    },
-                    last_error: None,
-                    // Streaming to `<file>.part`: no `.gguf` yet.
-                    on_disk: false,
-                });
-            }
-        }
-
-        // Failures for local slugs with no file and no active download (a
-        // failed download leaves nothing on disk — the error must stay
-        // visible).
-        {
-            let failures = self.local.failures.lock().expect("failures lock");
-            for ((backend_id, slug), failure) in failures.iter() {
-                if backend_id != crate::backends::LOCAL_BACKEND_ID
-                    || models.iter().any(|m| &m.slug == slug)
-                {
-                    continue;
-                }
-                models.push(LocalModelInfo {
-                    id: engine_model_id(crate::backends::LOCAL_BACKEND_ID, slug),
-                    slug: slug.clone(),
-                    display_name: prettify_stem(slug),
-                    file_name: format!("{slug}.gguf"),
-                    size_bytes: None,
-                    // Where the failed download was fetching from, so the row
-                    // can afford a retry: it is the only thing left of an
-                    // attempt that put nothing on disk.
-                    source_url: failure.source_url.clone(),
-                    status: LocalModelStatus::Available,
-                    last_error: Some(failure.message.clone()),
-                    // The failure is all that is left — the scan found no file.
-                    on_disk: false,
-                });
-            }
-        }
-
-        models.sort_by(|a, b| {
-            a.display_name
-                .to_lowercase()
-                .cmp(&b.display_name.to_lowercase())
-        });
-
-        // Configured llamacpp backends: scan each user-owned directory.
-        // Disabled backends are still listed (Settings shows them greyed);
-        // removed ones are not.
-        let mut external = Vec::new();
-        let db_conn = self.db_conn().await?;
-        for row in crate::db::list_backends(&db_conn).await? {
-            if row.kind != crate::backends::BackendKind::LlamaCpp.as_str() {
-                continue;
-            }
-            let Some(models_dir) = row.models_dir.clone() else {
-                continue;
-            };
-            let mut scanned = self.scan_engine_dir(&row.id, Path::new(&models_dir)).await;
-            scanned.sort_by(|a, b| {
-                a.display_name
-                    .to_lowercase()
-                    .cmp(&b.display_name.to_lowercase())
-            });
-            external.push(ExternalEngineBackend {
-                backend_id: row.id,
-                display_name: row.display_name,
-                enabled: row.enabled,
-                models_dir,
-                engine_path: resolve_external_engine(row.engine_path.as_deref())
-                    .map(|p| p.display().to_string()),
-                auto_start: row.auto_start,
-                models: scanned,
-            });
-        }
-
-        Ok(LocalModelsState {
-            engine_path,
-            models,
-            external,
+    /// Claim the file a download into `dir` will become, by the canonical
+    /// path an add of it would claim.
+    fn claim_download_file(&self, dir: &Path, file_name: &str) -> Result<added::Adding, AppError> {
+        let io = |e: std::io::Error| AppError::LocalModel {
+            message: format!("failed to create models directory: {e}"),
+        };
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let file = std::fs::canonicalize(dir).map_err(io)?.join(file_name);
+        added::Adding::claim(&self.local, file).ok_or_else(|| AppError::LocalModel {
+            message: format!("`{file_name}` is being added to the models directory"),
         })
-    }
-
-    /// Scan one directory of `.gguf`s for a backend, merging live engine
-    /// status and standing failures. Shared by the managed local store and
-    /// the user-owned llamacpp directories.
-    pub(crate) async fn scan_engine_dir(
-        &self,
-        backend_id: &str,
-        dir: &Path,
-    ) -> Vec<LocalModelInfo> {
-        let mut models: Vec<LocalModelInfo> = Vec::new();
-        if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !name.to_ascii_lowercase().ends_with(".gguf") {
-                    continue;
-                }
-                let slug = slug_for_file(name);
-                let size_bytes = entry.metadata().await.ok().map(|m| m.len());
-                let sidecar: Option<ModelSidecar> = tokio::fs::read(sidecar_path(&path))
-                    .await
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-
-                let key = (backend_id.to_string(), slug.clone());
-                let status = {
-                    let engines = self.local.engines.lock().expect("engines lock");
-                    match engines.get(&key) {
-                        Some(e) if e.ready => LocalModelStatus::Loaded {
-                            port: e.port,
-                            context_tokens: e.context_tokens,
-                            pinned: e.pinned,
-                        },
-                        Some(_) => LocalModelStatus::Loading,
-                        None => LocalModelStatus::Available,
-                    }
-                };
-                let last_error = self
-                    .local
-                    .failures
-                    .lock()
-                    .expect("failures lock")
-                    .get(&key)
-                    .map(|f| f.message.clone());
-
-                let display_name = sidecar
-                    .as_ref()
-                    .map(|s| s.display_name.clone())
-                    .unwrap_or_else(|| prettify_stem(&slug));
-
-                models.push(LocalModelInfo {
-                    id: engine_model_id(backend_id, &slug),
-                    slug,
-                    display_name,
-                    file_name: name.to_string(),
-                    size_bytes,
-                    source_url: sidecar.map(|s| s.source_url),
-                    status,
-                    last_error,
-                    on_disk: true,
-                });
-            }
-        }
-        models
     }
 
     /// Start downloading a model from `url` in the background. Returns the
     /// `<slug>@local` id immediately; progress and completion arrive as
-    /// [`Change::LocalModels`] emissions. If the URL matches a curated
-    /// catalog entry its display name is adopted.
+    /// [`Change::LocalModels`] emissions, and the finished download adds its
+    /// own row, with the hash computed as it streamed.
     pub(crate) async fn download_local_model(&self, url: &str) -> Result<String, AppError> {
         let ModelDownloadTarget {
             url: download_url,
@@ -1464,23 +1311,26 @@ impl Inner {
         let id = engine_model_id(crate::backends::LOCAL_BACKEND_ID, &slug);
         let dir = models_dir(&self.data_dir);
 
-        if dir.join(&file_name).exists() {
+        let conn = self.db_conn().await?;
+        if rows::get_local_model(&conn, &slug).await?.is_some() {
             return Err(AppError::LocalModel {
-                message: format!("`{file_name}` is already downloaded"),
+                message: format!("`{id}` is already added"),
+            });
+        }
+        if std::fs::symlink_metadata(dir.join(&file_name)).is_ok() {
+            return Err(AppError::LocalModel {
+                message: format!(
+                    "`{file_name}` is already in the models directory — add it rather than \
+                     download it again"
+                ),
             });
         }
 
-        let display_name = LOCAL_MODEL_CATALOG
-            .iter()
-            .find(|c| c.file_name == file_name || c.url == canonical_url)
-            .map(|c| c.display_name.to_string())
-            .unwrap_or_else(|| prettify_stem(&slug));
-
         let entry = Arc::new(DownloadEntry {
-            display_name,
-            // Provenance, not a request: the sidecar written beside the
-            // finished file records this, and a signed link's credentials
-            // must not be what is left on disk.
+            display_name: prettify_stem(&slug),
+            // Provenance, not a request: the row the finished download adds
+            // records this, and a signed link's credentials must not be what
+            // is left in the database.
             source_url: canonical_url,
             received: AtomicU64::new(0),
             total: AtomicU64::new(0),
@@ -1488,13 +1338,34 @@ impl Inner {
         });
         {
             let mut downloads = self.local.downloads.lock().expect("downloads lock");
-            if downloads.contains_key(&slug) {
+            if downloads.contains_key(&slug)
+                || self
+                    .local
+                    .hashing
+                    .lock()
+                    .expect("hashing lock")
+                    .contains_key(&slug)
+            {
                 return Err(AppError::LocalModel {
-                    message: format!("`{file_name}` is already downloading"),
+                    message: format!("`{file_name}` is already downloading or being added"),
                 });
             }
             downloads.insert(slug.clone(), entry.clone());
         }
+        // The file this download will be, claimed as an add claims it, until
+        // its row is written: an add of a file of that name in the store,
+        // meanwhile, is refused rather than becoming a second row.
+        let claim = match self.claim_download_file(&dir, &file_name) {
+            Ok(claim) => claim,
+            Err(e) => {
+                self.local
+                    .downloads
+                    .lock()
+                    .expect("downloads lock")
+                    .remove(&slug);
+                return Err(e);
+            }
+        };
         let key = (crate::backends::LOCAL_BACKEND_ID.to_string(), slug.clone());
         self.local
             .failures
@@ -1517,7 +1388,26 @@ impl Inner {
         // Core-owned transfer task: survives any window; cancellation is the
         // wakeable signal on the entry.
         tokio::spawn(async move {
-            let result = run_download(&client, &download_url, &dir, &file_name, &entry, &bus).await;
+            let result =
+                match run_download(&client, &download_url, &dir, &file_name, &entry, &bus).await {
+                    // The row is written while the download still holds the slug,
+                    // so there is no moment at which the slug is neither a row
+                    // nor claimed.
+                    Ok(Some(sha256)) => {
+                        add_downloaded_row(&conn, &dir, &file_name, &slug_task, &entry, sha256)
+                            .await
+                            .map_err(|e| EngineFailure {
+                                message: format!("downloaded, but could not be added: {e}"),
+                                source_url: None,
+                            })
+                    }
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(EngineFailure {
+                        message: e.to_string(),
+                        source_url: Some(retry_url),
+                    }),
+                };
+            drop(claim);
             // Retiring this transfer and filing its report happen in **one**
             // critical section, for the reason every other report in this
             // module names an instance: the slot is what a second download of
@@ -1530,13 +1420,10 @@ impl Inner {
             // clears it on the way in.
             let mut downloads = local.downloads.lock().expect("downloads lock");
             downloads.remove(&slug_task);
-            if let Err(e) = result {
+            if let Err(failure) = result {
                 local.failures.lock().expect("failures lock").insert(
                     (crate::backends::LOCAL_BACKEND_ID.to_string(), slug_task),
-                    EngineFailure {
-                        message: e.to_string(),
-                        source_url: Some(retry_url),
-                    },
+                    failure,
                 );
             }
             drop(downloads);
@@ -1562,22 +1449,22 @@ impl Inner {
         }
     }
 
-    /// Delete a downloaded model (its `.gguf` + sidecar). Refuses while the
-    /// model is loaded or loading — unload first, explicitly. Only the
-    /// managed `local` store deletes; llamacpp backends' files are the
-    /// user's own.
+    /// Delete a model this app keeps — a download, or a file found in
+    /// `<data_dir>/models` — removing its file and its row. Refuses while the
+    /// model is loaded or loading (unload first, explicitly), and for a model
+    /// whose file is another tool's or the reader's own: that is Forget, which
+    /// leaves the file be. With no row, clears a standing failure (a download
+    /// that failed leaves nothing else).
     pub(crate) async fn delete_local_model(&self, id: &str) -> Result<(), AppError> {
         let key = engine_key_for_id(id);
         if key.0 != crate::backends::LOCAL_BACKEND_ID {
             return Err(AppError::LocalModel {
-                message: format!(
-                    "models in the `{}` backend's directory are managed by you, not Eidola — \
-                     delete the file yourself if you mean to",
-                    key.0
-                ),
+                message: format!("backend `{}` has no local models", key.0),
             });
         }
         let slug = key.1.clone();
+        let lock = self.local.gate_lock(&slug);
+        let _checking = lock.lock().await;
         {
             let engines = self.local.engines.lock().expect("engines lock");
             if engines.contains_key(&key) {
@@ -1594,13 +1481,61 @@ impl Inner {
                 });
             }
         }
-        if let Some(path) = find_model_file(&models_dir(&self.data_dir), &slug).await {
-            tokio::fs::remove_file(&path)
-                .await
-                .map_err(|e| AppError::LocalModel {
-                    message: format!("failed to delete `{slug}`: {e}"),
-                })?;
-            let _ = tokio::fs::remove_file(sidecar_path(&path)).await;
+        let conn = self.db_conn().await?;
+        let row = rows::get_local_model(&conn, &slug).await?;
+        if let Some(row) = &row {
+            if row.spec.source.origin() != LocalModelOrigin::Managed {
+                return Err(AppError::LocalModel {
+                    message: format!(
+                        "`{slug}` is a file Eidola does not keep — forget it instead, which \
+                         leaves the file where it is"
+                    ),
+                });
+            }
+            let store = models_dir(&self.data_dir);
+            // Every part the row names, there or not: a split set with a
+            // part gone still has its others removed.
+            let parts = detect::expected_parts(&row.spec)
+                .map_err(|message| AppError::LocalModel { message })?;
+            // Nothing outside the store is removed: each part's entry is
+            // resolved and must be the store's, and one that is not refuses
+            // the whole delete before anything goes. What is removed is the
+            // resolved entry, so no link along the way is followed after the
+            // check.
+            let mut entries = Vec::new();
+            for part in &parts {
+                match resolved_entry(part) {
+                    Ok(entry) if within_store(&store, &entry) => entries.push(entry),
+                    Ok(_) => {
+                        return Err(AppError::LocalModel {
+                            message: format!(
+                                "`{}` is no longer inside the models directory — forget \
+                                 `{slug}` instead, which leaves the file where it is",
+                                part.display()
+                            ),
+                        });
+                    }
+                    // Its directory is gone, and the part with it.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(AppError::LocalModel {
+                            message: format!("failed to delete `{slug}`: {e}"),
+                        });
+                    }
+                }
+            }
+            for entry in entries {
+                match tokio::fs::remove_file(&entry).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(AppError::LocalModel {
+                            message: format!("failed to delete `{slug}`: {e}"),
+                        });
+                    }
+                }
+            }
+            rows::delete_local_model_row(&conn, &slug).await?;
         }
         // Also clears a lingering failure row when no file existed.
         self.local
@@ -1609,6 +1544,10 @@ impl Inner {
             .expect("failures lock")
             .remove(&key);
         self.bus.emit(Change::LocalModels);
+        if row.is_some() {
+            // A local participant's notices read the row it answers from.
+            self.bus.emit(Change::Participants);
+        }
         Ok(())
     }
 
@@ -1642,8 +1581,7 @@ impl Inner {
 
     /// Load a model: spawn `llama-server` on a free loopback port and wait
     /// until its `/health` endpoint reports ready (or the load fails).
-    /// Accepts `<slug>@<backend>` or a bare slug (shorthand for the
-    /// managed local store).
+    /// Accepts `<slug>@local` or a bare slug.
     ///
     /// **Idempotent**: a ready engine returns immediately; one still
     /// warming up is awaited rather than double-spawned (so a request that
@@ -1707,6 +1645,14 @@ impl Inner {
         let key: EngineKey = (backend_id.clone(), slug.to_string());
         let slug = slug.to_string();
         let cfg = self.load_config();
+        // **The change gate is where a load reads its configuration**: the
+        // model's row, its locator followed to the file it names now, and
+        // that file's hash when its stat moved. A changed or missing file
+        // refuses here, before an engine is joined or reserved. The gate's
+        // lock is held until the reservation is in place, so the engine is
+        // registered under the hash this check passed: a change recorded or
+        // accepted after it finds the reservation and retires it.
+        let (gated, checking) = self.gate_local_model_held(&slug).await?;
 
         // Already present: ready → done; warming → join the in-flight load —
         // **but only a load of the incarnation this caller acts for**
@@ -1718,81 +1664,31 @@ impl Inner {
             .engine_joinable(&key, epoch)
             .map_err(|message| AppError::LocalModel { message })?
         {
+            drop(checking);
             if self.local.ready_engine(&backend_id, &slug).is_some() {
                 return Ok(());
             }
             return self.await_engine_ready(&key).await;
         }
 
-        // Resolve the model file's directory by backend, and note how the
-        // engine binary resolves for it: the managed `local` store served by
-        // the bundled engine, or a `llamacpp` backend's user-owned directory
-        // served by the user's own (or discovered) `llama-server`. The engine
-        // itself is resolved *after* the model-file check so a missing file
-        // reports the clearer error.
-        enum EngineSource {
-            /// The bundled `local` engine.
-            Bundled,
-            /// A `llamacpp` backend's explicit path (`Some`) or discovery.
-            External(Option<String>),
+        if backend.kind != crate::backends::BackendKind::Local.as_str() {
+            return Err(AppError::LocalModel {
+                message: format!("backend `{backend_id}` does not serve local engines"),
+            });
         }
-        let (dir, engine_source) =
-            if backend_id == crate::backends::LOCAL_BACKEND_ID {
-                (models_dir(&self.data_dir), EngineSource::Bundled)
-            } else {
-                if backend.kind != crate::backends::BackendKind::LlamaCpp.as_str() {
-                    return Err(AppError::LocalModel {
-                        message: format!("backend `{backend_id}` does not serve local engines"),
-                    });
-                }
-                let dir = PathBuf::from(backend.models_dir.clone().ok_or_else(|| {
-                    AppError::LocalModel {
-                        message: format!("backend `{backend_id}` has no models directory"),
-                    }
-                })?);
-                (dir, EngineSource::External(backend.engine_path.clone()))
-            };
-
-        let model_path = find_model_file(&dir, &slug).await.ok_or_else(|| {
-            if backend_id == crate::backends::LOCAL_BACKEND_ID {
-                AppError::LocalModelNotDownloaded {
-                    model: engine_model_id(&backend_id, &slug),
-                }
-            } else {
-                AppError::LocalModel {
-                    message: format!("no model file for `{slug}` in `{}`", dir.display()),
-                }
-            }
+        let model_path = gated.parts[0].clone();
+        let engine = resolve_local_engine(&cfg).ok_or_else(|| AppError::LocalModel {
+            message: "this build doesn't include the bundled inference engine — set \
+                      `llama_server_path` in config to point at a `llama-server` binary"
+                .into(),
         })?;
-
-        let engine = match engine_source {
-            EngineSource::Bundled => {
-                resolve_local_engine(&cfg).ok_or_else(|| AppError::LocalModel {
-                    message: "this build doesn't include the bundled inference engine — set \
-                              `llama_server_path` in config to point at a `llama-server` binary"
-                        .into(),
-                })?
-            }
-            EngineSource::External(engine_path) => resolve_external_engine(engine_path.as_deref())
-                .ok_or_else(|| AppError::LocalModel {
-                    message: format!(
-                        "llama-server not found for backend `{backend_id}` — install \
-                             llama.cpp (e.g. `brew install llama.cpp`) or set its engine path"
-                    ),
-                })?,
-        };
 
         let port = pick_free_port()?;
         // The alias equals the selectable model id, so a chat body's
         // `model` field matches what the engine expects verbatim.
         let model_id = engine_model_id(&backend_id, &slug);
 
-        let footprint = engine_footprint(
-            tokio::fs::metadata(&model_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0),
-        );
+        let footprint = engine_footprint(gated.row.accepted.stat.size_bytes);
 
         // Test seam only: widen the window between the configuration read
         // above and the reservation below, so the race the epoch closes can be
@@ -1807,10 +1703,18 @@ impl Inner {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let reserved = self
             .local
-            .reserve_engine(&key, port, footprint, shutdown_tx, epoch)
+            .reserve_engine(
+                &key,
+                port,
+                footprint,
+                shutdown_tx,
+                epoch,
+                &gated.row.accepted.sha256,
+            )
             .map_err(|message| AppError::LocalModel {
                 message: format!("cannot load `{model_id}`: {message}"),
             })?;
+        drop(checking);
         let Some((instance, victims)) = reserved else {
             // Raced another load between the presence check and here — join
             // that load instead of double-spawning.
@@ -1964,15 +1868,12 @@ impl Inner {
     /// This reads the **engine registry** and nothing else — no filesystem,
     /// no database, no `Result`. That is the whole point of its existing
     /// separately from a loop over [`Self::local_models_state`]: that
-    /// snapshot is reconstructed by *scanning* the managed models directory
-    /// and every `llamacpp` backend's directory (one `read_dir`, a `stat`
-    /// and a sidecar read per `.gguf`, plus a DB round trip to list the
-    /// backends), consulting this map only to *decorate* a file it already
-    /// found. A running engine whose `.gguf` was renamed or deleted
-    /// mid-session is therefore absent from that snapshot while its
-    /// subprocess is very much alive — and a slow or large directory would
-    /// spend a shutdown budget on I/O before killing anything. Neither is
-    /// acceptable on a quit path.
+    /// snapshot is built from the database's rows and a `stat` of every
+    /// model's file, consulting this map only to *decorate* a row it already
+    /// has. A running engine whose row was forgotten mid-session is therefore
+    /// absent from that snapshot while its subprocess is very much alive —
+    /// and a slow disk would spend a shutdown budget on I/O before killing
+    /// anything. Neither is acceptable on a quit path.
     ///
     /// Draining alone would not be enough: a load already past its `await`s
     /// but not yet at [`LocalRuntime::reserve_engine`] would resume after
@@ -2034,12 +1935,11 @@ impl Inner {
     ///
     /// The read-only sibling of [`Self::shutdown_all_engines`], and it exists
     /// for the same reason: `local_models_state` answers "what engines are
-    /// running?" by *scanning the model directories* and consulting this map
-    /// only to decorate a file it already found, so an engine whose backing
-    /// `.gguf` was renamed or deleted mid-session — or whose backend row was
-    /// removed, or whose directory has become unreadable — is absent from
-    /// that snapshot while its subprocess is very much alive and holding
-    /// gigabytes. A readout of running engines must start here.
+    /// running?" from the added models' rows, consulting this map only to
+    /// decorate a row it already has, so an engine whose row went away
+    /// mid-session is absent from that snapshot while its subprocess is very
+    /// much alive and holding gigabytes. A readout of running engines must
+    /// start here.
     ///
     /// Synchronous, infallible, and touches no filesystem or database: it is
     /// one mutex acquisition over an in-memory map, which is what makes it
@@ -2074,9 +1974,10 @@ async fn remove_partial(path: &Path) {
     let _ = tokio::fs::remove_file(path).await;
 }
 
-/// Stream `url` to `<dir>/<file_name>.part`, then write the sidecar and
-/// rename into place. Any failure removes the partial file. Returns `Ok` for
-/// both completion and cancellation — only real failures are recorded.
+/// Stream `url` to `<dir>/<file_name>.part`, hashing as it arrives, then
+/// rename into place. Any failure removes the partial file. Returns the
+/// file's SHA-256 on completion and `None` on cancellation — only real
+/// failures are errors.
 ///
 /// Cancellation and the stall timeout race **every** network wait, from the
 /// request itself through each chunk: a press of Cancel has to reach a
@@ -2089,8 +1990,9 @@ async fn run_download(
     file_name: &str,
     entry: &DownloadEntry,
     bus: &BroadcastSource,
-) -> Result<(), AppError> {
+) -> Result<Option<String>, AppError> {
     use futures_util::StreamExt;
+    use sha2::Digest;
     use tokio::io::AsyncWriteExt;
 
     tokio::fs::create_dir_all(dir)
@@ -2128,7 +2030,7 @@ async fn run_download(
             message: format!("download failed: {}", crate::error::request_error_text(e)),
         })?,
         // Nothing was created yet, so there is nothing to clean up.
-        Err(Interrupted::Cancelled) => return Ok(()),
+        Err(Interrupted::Cancelled) => return Ok(None),
         Err(Interrupted::Stalled) => return Err(stalled()),
     };
     if !response.status().is_success() {
@@ -2140,13 +2042,29 @@ async fn run_download(
         entry.total.store(len, Ordering::Relaxed);
     }
 
-    let mut file = tokio::fs::File::create(&part_path)
+    // Written as a new file, never through whatever an entry of that name
+    // is: a leftover partial file is removed (a link, not where it leads),
+    // and the create refuses anything that appears in between.
+    match tokio::fs::remove_file(&part_path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(AppError::LocalModel {
+                message: format!("failed to create file: {e}"),
+            });
+        }
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
         .await
         .map_err(|e| AppError::LocalModel {
             message: format!("failed to create file: {e}"),
         })?;
 
     let mut stream = response.bytes_stream();
+    let mut hasher = sha2::Sha256::new();
     let mut last_emit = std::time::Instant::now();
     loop {
         // A fresh timer per chunk: the bound is on silence, not on the
@@ -2164,7 +2082,7 @@ async fn run_download(
             Err(Interrupted::Cancelled) => {
                 drop(file);
                 remove_partial(&part_path).await;
-                return Ok(());
+                return Ok(None);
             }
             Err(Interrupted::Stalled) => {
                 drop(file);
@@ -2185,6 +2103,7 @@ async fn run_download(
                 });
             }
         };
+        hasher.update(&bytes);
         if let Err(e) = file.write_all(&bytes).await {
             drop(file);
             remove_partial(&part_path).await;
@@ -2210,20 +2129,23 @@ async fn run_download(
     }
     drop(file);
 
-    let sidecar = ModelSidecar {
-        display_name: entry.display_name.clone(),
-        source_url: entry.source_url.clone(),
-        downloaded_at_ms: crate::now_ms(),
-    };
-    let sidecar_bytes = serde_json::to_vec_pretty(&sidecar).unwrap_or_default();
-    let _ = tokio::fs::write(sidecar_path(&final_path), sidecar_bytes).await;
-
+    // A file of this name that appeared in the store meanwhile is not this
+    // download's to replace.
+    if tokio::fs::symlink_metadata(&final_path).await.is_ok() {
+        remove_partial(&part_path).await;
+        return Err(AppError::LocalModel {
+            message: format!(
+                "`{file_name}` appeared in the models directory while it downloaded — it was \
+                 left as it is"
+            ),
+        });
+    }
     tokio::fs::rename(&part_path, &final_path)
         .await
         .map_err(|e| AppError::LocalModel {
             message: format!("failed to finalize download: {e}"),
         })?;
-    Ok(())
+    Ok(Some(detect::hex(&hasher.finalize())))
 }
 
 // ============================================================================
@@ -2564,7 +2486,14 @@ mod tests {
         let key_a = ("local".to_string(), "a".to_string());
         let (tx_a, _rx_a) = tokio::sync::oneshot::channel();
         let (_instance, victims) = runtime
-            .reserve_engine(&key_a, 4001, 6 * GIB, tx_a, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key_a,
+                4001,
+                6 * GIB,
+                tx_a,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap()
             .expect("the first load fits with no evictions");
         assert_eq!(victims, Vec::<EngineKey>::new());
@@ -2572,7 +2501,14 @@ mod tests {
         let key_b = ("local".to_string(), "b".to_string());
         let (tx_b, _rx_b) = tokio::sync::oneshot::channel();
         let err = runtime
-            .reserve_engine(&key_b, 4002, 6 * GIB, tx_b, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key_b,
+                4002,
+                6 * GIB,
+                tx_b,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap_err();
         assert!(err.contains("held"), "got {err}");
         assert!(
@@ -2584,7 +2520,14 @@ mod tests {
         let (tx_a2, _rx_a2) = tokio::sync::oneshot::channel();
         assert_eq!(
             runtime
-                .reserve_engine(&key_a, 4003, 6 * GIB, tx_a2, runtime.backend_epoch("local"))
+                .reserve_engine(
+                    &key_a,
+                    4003,
+                    6 * GIB,
+                    tx_a2,
+                    runtime.backend_epoch("local"),
+                    UNNAMED_TEST_WEIGHTS
+                )
                 .unwrap(),
             None
         );
@@ -2605,7 +2548,14 @@ mod tests {
         let key = ("local".to_string(), "late".to_string());
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let err = runtime
-            .reserve_engine(&key, 4004, GIB, tx, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key,
+                4004,
+                GIB,
+                tx,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap_err();
         assert!(err.contains("shutting down"), "got {err}");
         assert!(
@@ -2632,7 +2582,14 @@ mod tests {
         let reserve = |port| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let (instance, _) = runtime
-                .reserve_engine(&key, port, GIB, tx, runtime.backend_epoch("my-box"))
+                .reserve_engine(
+                    &key,
+                    port,
+                    GIB,
+                    tx,
+                    runtime.backend_epoch("my-box"),
+                    UNNAMED_TEST_WEIGHTS,
+                )
                 .unwrap()
                 .expect("reserved");
             (instance, rx)
@@ -2704,7 +2661,14 @@ mod tests {
 
         let (tx1, _rx1) = tokio::sync::oneshot::channel();
         let (first, _) = runtime
-            .reserve_engine(&key, 5001, GIB, tx1, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key,
+                5001,
+                GIB,
+                tx1,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap()
             .expect("reserved");
         // The user unloads (by key — that verb means "whatever is loaded
@@ -2712,7 +2676,14 @@ mod tests {
         assert!(runtime.take_engine(&key).is_some());
         let (tx2, _rx2) = tokio::sync::oneshot::channel();
         let (second, _) = runtime
-            .reserve_engine(&key, 5002, GIB, tx2, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key,
+                5002,
+                GIB,
+                tx2,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap()
             .expect("reserved again");
         assert_ne!(first, second, "instances are never reused");
@@ -2790,7 +2761,7 @@ mod tests {
         // ...and its reservation is refused when it finally arrives.
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let err = runtime
-            .reserve_engine(&key, 6001, GIB, tx, epoch)
+            .reserve_engine(&key, 6001, GIB, tx, epoch, UNNAMED_TEST_WEIGHTS)
             .unwrap_err();
         assert!(err.contains("changed while"), "got {err}");
         assert!(
@@ -2803,7 +2774,14 @@ mod tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert!(
             runtime
-                .reserve_engine(&key, 6002, GIB, tx, runtime.backend_epoch("my-box"))
+                .reserve_engine(
+                    &key,
+                    6002,
+                    GIB,
+                    tx,
+                    runtime.backend_epoch("my-box"),
+                    UNNAMED_TEST_WEIGHTS
+                )
                 .unwrap()
                 .is_some()
         );
@@ -2816,7 +2794,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert!(
             runtime
-                .reserve_engine(&other, 6003, GIB, tx, other_epoch)
+                .reserve_engine(&other, 6003, GIB, tx, other_epoch, UNNAMED_TEST_WEIGHTS)
                 .unwrap()
                 .is_some(),
             "another backend's retirement is not this load's business"
@@ -2845,7 +2823,14 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let (instance, _) = runtime
-            .reserve_engine(&key, 9001, GIB, tx, runtime.backend_epoch("local"))
+            .reserve_engine(
+                &key,
+                9001,
+                GIB,
+                tx,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
             .unwrap()
             .expect("reserved");
         // The user unloads: the entry goes, and nothing takes its place.
@@ -2913,9 +2898,9 @@ mod tests {
     #[test]
     fn retiring_a_backend_takes_its_engines_and_only_its_engines() {
         let runtime = LocalRuntime::default();
-        runtime.register_for_test("my-box", "tiny", 5101);
-        runtime.register_for_test("my-box", "other", 5102);
-        runtime.register_for_test("local", "tiny", 5103);
+        runtime.register_for_test("my-box", "tiny", 5101, UNNAMED_TEST_WEIGHTS);
+        runtime.register_for_test("my-box", "other", 5102, UNNAMED_TEST_WEIGHTS);
+        runtime.register_for_test("local", "tiny", 5103, UNNAMED_TEST_WEIGHTS);
 
         let (taken, _reports) = runtime.take_backend_engines("my-box");
         assert_eq!(taken.len(), 2);
@@ -3070,30 +3055,6 @@ mod tests {
     }
 
     #[test]
-    fn external_engine_path_is_preferred_over_discovery() {
-        let dirs = || vec![PathBuf::from("/usr/bin")].into_iter();
-        // engine_path set + exists → used even though discovery would match.
-        assert_eq!(
-            resolve_external_engine_path(Some("/custom/llama-server"), dirs(), &|_| true),
-            Some(PathBuf::from("/custom/llama-server"))
-        );
-        // engine_path set + missing → None (a pin, no fall-through).
-        assert_eq!(
-            resolve_external_engine_path(Some("/custom/llama-server"), dirs(), &|p| p
-                == Path::new("/usr/bin/llama-server")),
-            None
-        );
-        // No engine_path → discovery finds it under a search dir.
-        assert_eq!(
-            resolve_external_engine_path(None, dirs(), &|p| p
-                == Path::new("/usr/bin/llama-server")),
-            Some(PathBuf::from("/usr/bin/llama-server"))
-        );
-        // No engine_path, nothing on the search path → None.
-        assert_eq!(resolve_external_engine_path(None, dirs(), &|_| false), None);
-    }
-
-    #[test]
     fn engine_ids_and_keys_round_trip_per_backend() {
         // Every engine backend uses the uniform qualified form; the alias
         // equals the selection id.
@@ -3102,12 +3063,11 @@ mod tests {
             engine_key_for_id("tiny@local"),
             ("local".to_string(), "tiny".to_string())
         );
-        assert_eq!(engine_model_id("my-box", "tiny"), "tiny@my-box");
         assert_eq!(
-            engine_key_for_id("tiny@my-box"),
-            ("my-box".to_string(), "tiny".to_string())
+            engine_key_for_id("llama3:latest@local"),
+            ("local".to_string(), "llama3:latest".to_string())
         );
-        // A bare slug is the managed-store shorthand for the management
+        // A bare slug is the shorthand for the management
         // verbs (`eidola model load tiny`).
         assert_eq!(
             engine_key_for_id("tiny"),

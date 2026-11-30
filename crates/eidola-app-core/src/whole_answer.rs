@@ -40,6 +40,26 @@ pub(crate) enum WholeAnswer {
     Body,
     /// The backend answers chat only as a stream, which is assembled here.
     Assembled,
+    /// An Eidola inference node reached directly: a stream, as the gateway's
+    /// is, read **strictly** ([`Strictness::Node`]), silence bounded by its
+    /// route's idle bound.
+    Node(std::time::Duration),
+}
+
+/// How a stream's events are read ([`read_events`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Strictness {
+    /// What every backend but a direct engine streams: an event that is not
+    /// UTF-8 or not JSON is skipped, and a stream that said it finished (by
+    /// `[DONE]` or a finish reason) is whole.
+    Lenient,
+    /// An inference node's framed stream (`eidola_common::stream_shape`),
+    /// read as the gateway reads it: every block through the shared
+    /// [`StreamReader`](eidola_common::stream_shape::StreamReader), and
+    /// anything it cannot read, an `event: error`, a chunk that is not JSON,
+    /// silence past the route's idle bound (`EngineLiveness::idle`), or an end
+    /// before `[DONE]` is a failed stream, never a whole one.
+    Node(std::time::Duration),
 }
 
 /// A whole answer: its body as a blocking backend writes it, and what the
@@ -65,13 +85,33 @@ impl WholeAnswer {
     pub(crate) fn for_backend(kind: BackendKind) -> Self {
         match kind {
             BackendKind::Eidola => WholeAnswer::Assembled,
-            BackendKind::Local | BackendKind::OpenAi | BackendKind::LlamaCpp => WholeAnswer::Body,
+            BackendKind::Local | BackendKind::OpenAi => WholeAnswer::Body,
+        }
+    }
+
+    /// [`Self::for_backend`], for a route that is a direct engine when it
+    /// has one.
+    pub(crate) fn for_route(
+        kind: BackendKind,
+        engine: Option<&crate::direct_engine::EngineRoute>,
+    ) -> Self {
+        match engine {
+            Some(route) => WholeAnswer::Node(route.liveness.idle),
+            None => Self::for_backend(kind),
         }
     }
 
     /// The request's `stream` member.
     pub(crate) fn streams(self) -> bool {
-        self == WholeAnswer::Assembled
+        self != WholeAnswer::Body
+    }
+
+    /// How its stream is read.
+    pub(crate) fn strictness(self) -> Strictness {
+        match self {
+            WholeAnswer::Node(idle) => Strictness::Node(idle),
+            WholeAnswer::Body | WholeAnswer::Assembled => Strictness::Lenient,
+        }
     }
 
     /// Read `response` into one answer of at most `ceiling` bytes: a body's
@@ -112,7 +152,7 @@ impl WholeAnswer {
         }
         let mut assembler = Assembler::under(ceiling);
         let envelope = peer_read::MAX_ASSEMBLED_STREAM_BYTES.max(ceiling);
-        let read = read_events(response, backend_id, envelope, |event| {
+        let read = read_events(response, backend_id, envelope, self.strictness(), |event| {
             assembler.push(event)
         })
         .await;
@@ -223,6 +263,7 @@ pub(crate) async fn read_events(
     response: crate::transport::Response,
     backend_id: &str,
     ceiling: usize,
+    strictness: Strictness,
     mut on_event: impl FnMut(&Value),
 ) -> EventsRead {
     use futures_util::StreamExt;
@@ -233,13 +274,43 @@ pub(crate) async fn read_events(
     let mut read_error: Option<AppError> = None;
     let mut finished = false;
     let mut refund: Option<Value> = None;
+    let idle = match strictness {
+        Strictness::Node(idle) => Some(idle),
+        Strictness::Lenient => None,
+    };
+    let strict = idle.is_some();
 
-    while let Some(chunk) = byte_stream.next().await {
+    loop {
+        // A node writes a frame on every tick whatever its engine is doing,
+        // so a strict read that hears nothing for its idle bound is a node or
+        // a path that stopped.
+        let chunk = if let Some(idle) = idle {
+            match crate::rt::timeout(idle, byte_stream.next()).await {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    read_error = Some(crate::direct_engine::refused(
+                        backend_id,
+                        crate::direct_engine::EngineRefusal::Unresponsive,
+                    ));
+                    break;
+                }
+            }
+        } else {
+            byte_stream.next().await
+        };
+        let Some(chunk) = chunk else { break };
         let bytes = match chunk {
             Ok(bytes) => bytes,
             Err(e) => {
-                read_error = Some(AppError::Network {
-                    message: format!("stream read failed: {e}"),
+                read_error = Some(match strict {
+                    // A node's request ran out its whole-exchange bound.
+                    true if e.is_timeout() => crate::direct_engine::refused(
+                        backend_id,
+                        crate::direct_engine::EngineRefusal::Unresponsive,
+                    ),
+                    _ => AppError::Network {
+                        message: format!("stream read failed: {e}"),
+                    },
                 });
                 break;
             }
@@ -247,7 +318,7 @@ pub(crate) async fn read_events(
         buf.extend_from_slice(&bytes);
 
         let mut oversized = false;
-        let mut past_ceiling = false;
+        let mut stopped = false;
         while let Some((pos, boundary_len)) = crate::find_event_boundary(&buf) {
             // The frame ceiling is asked of a complete event **before** it is
             // drained (`peer_read::event_past_ceiling`).
@@ -260,19 +331,39 @@ pub(crate) async fn read_events(
             // terminators matched — goes to the Record with its event.
             let boundary = buf.drain(..boundary_len).collect::<Vec<u8>>();
             raw.push_event(&event_bytes, &boundary);
+            // A node's block is read by the shared reader, which knows only
+            // what a node writes: anything else ends the stream as a failure.
+            if strict {
+                match node_event(&event_bytes, &boundary, backend_id) {
+                    Ok(None) => continue,
+                    Ok(Some(NodeEvent::Done)) => {
+                        finished = true;
+                        continue;
+                    }
+                    Ok(Some(NodeEvent::Json(json))) => {
+                        if raw.payload_received() > ceiling {
+                            read_error = Some(past_stream_ceiling(ceiling));
+                            stopped = true;
+                            break;
+                        }
+                        on_event(&json);
+                        continue;
+                    }
+                    Err(e) => {
+                        read_error = Some(e);
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
             // **The ceiling bounds what the stream is made of, not padding**,
             // so it is asked of each event once it is classified, never of a
             // transport chunk: the Eidola server streams fixed-size frames on
             // a fixed tick, filled with comment events for as long as the
             // answer runs. The event that crosses the ceiling is not used.
             if raw.payload_received() > ceiling {
-                read_error = Some(AppError::Network {
-                    message: format!(
-                        "the model's response stream passed the {ceiling}-byte ceiling this app \
-                         reads for one answer's stream"
-                    ),
-                });
-                past_ceiling = true;
+                read_error = Some(past_stream_ceiling(ceiling));
+                stopped = true;
                 break;
             }
             let Ok(event) = std::str::from_utf8(&event_bytes) else {
@@ -300,7 +391,7 @@ pub(crate) async fn read_events(
         // **What is left over is an event still being accumulated**, and a
         // backend that never terminates one grows it without end: the other
         // half of the frame ceiling, beside the complete event refused above.
-        if past_ceiling {
+        if stopped {
             break;
         }
         if oversized || peer_read::event_past_ceiling(None, buf.len()) {
@@ -337,6 +428,12 @@ pub(crate) async fn read_events(
     // what followed `[DONE]`) is recorded as it came.
     raw.push_event(&buf, &[]);
 
+    // A node's stream is whole only once it said `[DONE]`: a finish reason
+    // on a chunk is the engine's, and the stream may still fail after it.
+    if strict && read_error.is_none() && !finished {
+        read_error = Some(stream_ended_unfinished());
+    }
+
     // An unterminated final event is not an event the format delivers, so
     // nothing in it becomes part of the answer; a refund in it is still the
     // credential's successor, and wallet material settles wherever the server
@@ -356,6 +453,66 @@ pub(crate) async fn read_events(
         read_error,
         finished,
         refund,
+    }
+}
+
+/// The refusal of a stream that delivered more than `ceiling` bytes.
+fn past_stream_ceiling(ceiling: usize) -> AppError {
+    AppError::Network {
+        message: format!(
+            "the model's response stream passed the {ceiling}-byte ceiling this app reads for one \
+             answer's stream"
+        ),
+    }
+}
+
+/// One event of a node's stream.
+pub(crate) enum NodeEvent {
+    Json(Value),
+    Done,
+}
+
+/// One block of a node's stream (`event`, then the blank line ending it),
+/// read by the shared [`StreamReader`](eidola_common::stream_shape::StreamReader):
+/// `None` for padding, the event otherwise, and an error for everything a
+/// node does not write — a block not ended by `\n\n`, one that is not UTF-8,
+/// an unknown event type, a data event that is not JSON — and for its
+/// `event: error`, which is the engine's failure.
+pub(crate) fn node_event(
+    event: &[u8],
+    boundary: &[u8],
+    backend_id: &str,
+) -> Result<Option<NodeEvent>, AppError> {
+    use eidola_common::stream_shape::{StreamEvent, StreamReader};
+    let unreadable = |what: &str| AppError::Network {
+        message: format!("the engine's stream {what}"),
+    };
+    if boundary != b"\n\n" {
+        // Blank lines after `[DONE]` are the last frame's padding.
+        if event.iter().all(|b| *b == b'\n' || *b == b'\r') {
+            return Ok(None);
+        }
+        return Err(unreadable("ended an event other than a node does"));
+    }
+    let mut reader = StreamReader::new();
+    reader.push(event);
+    reader.push(boundary);
+    match reader.next_event() {
+        Ok(None) => Ok(None),
+        Ok(Some(StreamEvent::Done)) => Ok(Some(NodeEvent::Done)),
+        Ok(Some(StreamEvent::Json(data))) => serde_json::from_str(&data)
+            .map(|json| Some(NodeEvent::Json(json)))
+            .map_err(|_| unreadable("carried a chunk that is not JSON")),
+        Ok(Some(StreamEvent::Error(data))) => Err(crate::direct_engine::refused(
+            backend_id,
+            crate::direct_engine::EngineRefusal::Failed {
+                error_type: crate::direct_engine::stream_error_type(&data),
+            },
+        )),
+        Err(eidola_common::stream_shape::Unreadable::NotUtf8) => Err(unreadable("was not UTF-8")),
+        Err(eidola_common::stream_shape::Unreadable::UnknownEvent) => {
+            Err(unreadable("carried an event type a node does not send"))
+        }
     }
 }
 

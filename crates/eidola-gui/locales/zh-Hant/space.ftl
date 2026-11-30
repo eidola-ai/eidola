@@ -18,6 +18,9 @@ space-footnote-delegation-failed = 已中止：{ $reason ->
 
 space-regenerating = 正在重新產生…
 space-error-model-unavailable = { $model } 所在的後端已不再提供該模型，也不會由其他模型代為作答。沒有發送任何請求，也沒有產生任何費用——請改選一個模型後重試。
+space-error-local-model-not-added = { $model } 在這台電腦上執行，但不是這裡已加入的模型，因此沒有傳送任何內容。請在 Settings ▸ Backends ▸ Local 中加入或下載一個模型，或改選其他模型後重試。
+space-error-local-model-missing = { $model } 的檔案已不在原處（{ $path }），因此沒有傳送任何內容。請把它放回去，或在 Settings ▸ Backends ▸ Local 中忘記該模型並改選其他模型。
+space-error-local-model-changed = { $model } 的檔案自加入以來已變更，因此沒有傳送任何內容。如果這是你有意的變更，請在 Settings ▸ Backends ▸ Local 中接受新檔案；否則請放回原來的檔案。
 space-error-hold-exceeds-denomination = 這則回覆的費用可能超出單一請求允許預留的額度，因此該請求沒有發送，也沒有為它產生任何費用。儲值無法解決這個問題——請縮短對話或改用其他模型。
 space-regenerating-elsewhere = 這則回覆正在重新產生。
 space-answer-cut-off = 這則回覆在長度上限處停下。

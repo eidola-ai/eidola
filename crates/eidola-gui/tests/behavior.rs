@@ -59,12 +59,20 @@ fn stub_stores_start_empty(cx: &mut TestAppContext) {
         .config
         .read_with(cx, |c, _| assert!(c.state().is_none()));
     stores.account.read_with(cx, |a, _| {
-        assert!(a.balances().value().is_none());
-        assert!(a.prices().value().is_none());
+        assert!(
+            a.balances(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none()
+        );
+        assert!(
+            a.prices(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none()
+        );
     });
-    stores
-        .wallet
-        .read_with(cx, |w, _| assert!(w.credentials().is_empty()));
+    stores.wallet.read_with(cx, |w, _| {
+        assert!(w.credentials(eidola_app_core::EIDOLA_BACKEND_ID).is_empty())
+    });
     stores
         .models
         .read_with(cx, |m, _| assert!(m.list().is_empty()));
@@ -84,19 +92,29 @@ fn stub_store_refreshes_are_noops(cx: &mut TestAppContext) {
     let stores = stub_stores(cx, |_| {});
 
     stores.account.update(cx, |a, cx| {
-        a.refresh_balances(cx);
-        a.refresh_prices(cx);
+        a.refresh_balances(eidola_app_core::EIDOLA_BACKEND_ID, cx);
+        a.refresh_prices(eidola_app_core::EIDOLA_BACKEND_ID, cx);
     });
     stores.models.update(cx, |m, cx| m.refresh(cx));
-    stores.wallet.update(cx, |w, cx| w.refresh(cx));
+    stores.wallet.update(cx, |w, cx| {
+        w.refresh(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
     cx.run_until_parked();
 
     // No backend: every cell stays NotLoaded (a refresh with no `app_core`
     // returns before touching the cell — no spurious Loading spinner).
     stores.account.read_with(cx, |a, _| {
-        assert!(a.balances().value().is_none());
-        assert!(!a.balances().is_loading());
-        assert!(a.prices().value().is_none());
+        assert!(
+            a.balances(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none()
+        );
+        assert!(!a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading());
+        assert!(
+            a.prices(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none()
+        );
     });
     stores
         .models
@@ -146,11 +164,11 @@ fn wallet_view_constructs_against_stub_stores(cx: &mut TestAppContext) {
 
     stores.wallet.read_with(cx, |w, _| {
         assert_eq!(
-            w.lifecycle_rows().len(),
+            w.lifecycle_rows(eidola_app_core::EIDOLA_BACKEND_ID).len(),
             1,
             "stub credential listing must survive view construction"
         );
-        assert!(!w.is_loading());
+        assert!(!w.is_loading(eidola_app_core::EIDOLA_BACKEND_ID));
     });
 }
 
@@ -341,13 +359,18 @@ fn account_op_error_surfaces_and_clears(cx: &mut TestAppContext) {
 
     // No error at rest.
     stores.account.read_with(cx, |s, _| {
-        assert!(s.account_op_error().is_none(), "no error at rest");
+        assert!(
+            s.account_op_error(eidola_app_core::EIDOLA_BACKEND_ID)
+                .is_none(),
+            "no error at rest"
+        );
     });
 
     // Stub a failing op by setting the field directly (no failing backend in
     // the stub harness).
     stores.account.update(cx, |s, cx| {
         s.set_account_op_error_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             Some(AppError::Network {
                 message: "create failed".into(),
             }),
@@ -357,7 +380,8 @@ fn account_op_error_surfaces_and_clears(cx: &mut TestAppContext) {
     cx.run_until_parked();
     stores.account.read_with(cx, |s, _| {
         assert_eq!(
-            s.account_op_error().map(|e| e.to_string()),
+            s.account_op_error(eidola_app_core::EIDOLA_BACKEND_ID)
+                .map(|e| e.to_string()),
             Some("network error: create failed".to_string()),
             "the failure is stored, not dropped",
         );
@@ -368,11 +392,14 @@ fn account_op_error_surfaces_and_clears(cx: &mut TestAppContext) {
 
     // A retry clears the error at the start of the attempt. On a stub there is
     // no backend, so `reset_account` clears the field and early-returns.
-    stores.account.update(cx, |s, cx| s.reset_account(cx));
+    stores.account.update(cx, |s, cx| {
+        s.reset_account(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
     cx.run_until_parked();
     stores.account.read_with(cx, |s, _| {
         assert!(
-            s.account_op_error().is_none(),
+            s.account_op_error(eidola_app_core::EIDOLA_BACKEND_ID)
+                .is_none(),
             "the next attempt clears the prior error",
         );
     });
@@ -1120,30 +1147,55 @@ fn settings_nav_switches_panes(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert_eq!(v.selected(), SettingsPane::Backends));
 }
 
+/// The Backends pane rests on its list; a row opens that backend's detail in
+/// the list's place, and back returns to the list. A backend removed while its
+/// detail is open (here, from anywhere — the store's own edit) closes the
+/// detail rather than leaving a page about nothing.
 #[gpui::test]
-fn settings_backends_tabs_switch(cx: &mut TestAppContext) {
-    use eidola_gui::backends_settings::BackendsTab;
-
-    // The Backends pane's internal tab strip is view-local state. The three
-    // tabs (Eidola · Local · External) split the registry; the Eidola tab is
-    // the connection + trust surface (base URL / measurements / hardware CAs).
-    let stores = stub_stores_with_config(cx);
-    let (_window, view) = open_view(cx, |window, cx| {
+fn settings_backends_list_opens_each_detail_and_backs_out(cx: &mut TestAppContext) {
+    let mut backends = backends_fixture(true);
+    let mut added = backends[1].clone();
+    added.id = "my-box".into();
+    added.kind = eidola_app_core::BackendKind::OpenAi;
+    added.display_name = "My box".into();
+    added.created_at = 1;
+    backends.push(added);
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends;
+    });
+    let (window, view) = open_view(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
     });
     let pane = view.read_with(cx, |v, _| v.backends_pane());
 
-    // Eidola is the resting tab.
-    pane.read_with(cx, |p, _| assert_eq!(p.tab(), BackendsTab::Eidola));
+    // The list is where the pane rests.
+    pane.read_with(cx, |p, _| assert_eq!(p.open_backend_id(), None));
 
-    pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
-    pane.read_with(cx, |p, _| assert_eq!(p.tab(), BackendsTab::Local));
+    for id in ["eidola", "local", "my-box"] {
+        pane.update(cx, |p, cx| p.open_backend(id, cx));
+        pane.read_with(cx, |p, _| assert_eq!(p.open_backend_id(), Some(id)));
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |p, cx| p.back_to_list(window, cx));
+        })
+        .unwrap();
+        pane.read_with(cx, |p, _| assert_eq!(p.open_backend_id(), None));
+    }
 
-    pane.update(cx, |p, cx| p.select_tab(BackendsTab::External, cx));
-    pane.read_with(cx, |p, _| assert_eq!(p.tab(), BackendsTab::External));
-
-    pane.update(cx, |p, cx| p.select_tab(BackendsTab::Eidola, cx));
-    pane.read_with(cx, |p, _| assert_eq!(p.tab(), BackendsTab::Eidola));
+    // Removed while open: the detail closes.
+    pane.update(cx, |p, cx| p.open_backend("my-box", cx));
+    stores
+        .backends
+        .update(cx, |b, cx| b.remove("my-box".into(), cx));
+    cx.run_until_parked();
+    pane.read_with(cx, |p, _| {
+        assert_eq!(
+            p.open_backend_id(),
+            None,
+            "a detail whose backend is gone closes"
+        )
+    });
 }
 
 #[gpui::test]
@@ -1203,6 +1255,73 @@ fn settings_nav_gates_account_wallet_on_eidola(cx: &mut TestAppContext) {
             "eidola disabled hides Account and Wallet"
         );
     });
+}
+
+/// **Account and Wallet show while any gateway is enabled**, not only the
+/// seeded one: an added gateway's account lives there too.
+#[gpui::test]
+fn settings_shows_account_and_wallet_while_any_gateway_is_enabled(cx: &mut TestAppContext) {
+    let mut backends = backends_fixture(false);
+    let mut staging = backends[0].clone();
+    staging.id = "staging".into();
+    staging.display_name = "staging".into();
+    staging.enabled = true;
+    staging.created_at = 1;
+    backends.push(staging);
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends;
+    });
+    let (_w, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    view.read_with(cx, |v, cx| {
+        let panes = v.visible_panes(cx);
+        assert!(panes.contains(&SettingsPane::Account), "{panes:?}");
+        assert!(panes.contains(&SettingsPane::Wallet), "{panes:?}");
+    });
+    // The pane shows the gateway that is enabled.
+    let account = view.read_with(cx, |v, _| v.account_pane());
+    account.read_with(cx, |a, cx| assert_eq!(a.backend(cx), "staging"));
+}
+
+/// **A direct engine is not a gateway**: with only an engine enabled there is
+/// no account or wallet to show, and its row renders, in the list and opened.
+#[gpui::test]
+fn a_direct_engine_is_no_gateway_and_renders_in_backends(cx: &mut TestAppContext) {
+    let mut backends = backends_fixture(false);
+    let mut engine = backends[0].clone();
+    engine.id = "my-node".into();
+    engine.display_name = "my-node".into();
+    engine.role = Some(eidola_app_core::EidolaRole::Engine);
+    engine.base_url = Some("https://node.example".into());
+    engine.enabled = true;
+    engine.created_at = 1;
+    backends.push(engine);
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends;
+    });
+    let gateways: Vec<String> = stores.backends.read_with(cx, |b, _| {
+        b.gateways().iter().map(|g| g.id.clone()).collect()
+    });
+    assert!(!gateways.contains(&"my-node".to_string()), "{gateways:?}");
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    view.read_with(cx, |v, cx| {
+        let panes = v.visible_panes(cx);
+        assert!(!panes.contains(&SettingsPane::Account), "{panes:?}");
+        assert!(!panes.contains(&SettingsPane::Wallet), "{panes:?}");
+    });
+    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+    draw_frame(cx, window);
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    pane.update(cx, |p, cx| p.open_backend("my-node", cx));
+    draw_frame(cx, window);
+    pane.read_with(cx, |p, _| assert_eq!(p.open_backend_id(), Some("my-node")));
 }
 
 #[gpui::test]
@@ -1475,11 +1594,12 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     // A configured account is what makes the balance and subscription reads
     // meaningful; the pane gates them on exactly this.
-    core.set_account_credentials("acct".into(), "secret".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "acct".into(), "secret".into()))
         .unwrap();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
     let _backing = Backing::with_app(core, dir, cx);
@@ -1493,11 +1613,17 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     // reads has been asked for.
     stores.account.read_with(cx, |s, _| {
         assert!(
-            matches!(s.subscription(), Loadable::NotLoaded),
+            matches!(
+                s.subscription(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::NotLoaded
+            ),
             "building the pane must not read the subscription"
         );
         assert!(
-            matches!(s.balances(), Loadable::NotLoaded),
+            matches!(
+                s.balances(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::NotLoaded
+            ),
             "building the pane must not read the balance"
         );
     });
@@ -1505,11 +1631,17 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
     stores.account.read_with(cx, |s, _| {
         assert!(
-            !matches!(s.subscription(), Loadable::NotLoaded),
+            !matches!(
+                s.subscription(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::NotLoaded
+            ),
             "selecting the pane must ask for the subscription"
         );
         assert!(
-            !matches!(s.balances(), Loadable::NotLoaded),
+            !matches!(
+                s.balances(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::NotLoaded
+            ),
             "selecting the pane must ask for the balance"
         );
     });
@@ -1519,6 +1651,7 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     // second visit has something it could wrongly leave alone.
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             Loadable::loaded(eidola_app_core::SubscriptionInfo {
                 state: eidola_app_core::SubscriptionState::Active,
                 status: Some("active".into()),
@@ -1531,7 +1664,10 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
     stores.account.read_with(cx, |s, _| {
         assert!(
-            !matches!(s.subscription(), Loadable::Loaded { stale: false, .. }),
+            !matches!(
+                s.subscription(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::Loaded { stale: false, .. }
+            ),
             "coming back to the pane must re-ask rather than leave the \
              previous answer standing as current"
         );
@@ -1546,7 +1682,7 @@ fn settings_backends_pane_stub_ops_stop_at_backend_guard(cx: &mut TestAppContext
     let stores = stub_stores(cx, |s| {
         s.local_models = Some(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![eidola_app_core::LocalModelInfo {
                 id: "tiny@local".into(),
                 slug: "tiny".into(),
@@ -1561,6 +1697,11 @@ fn settings_backends_pane_stub_ops_stop_at_backend_guard(cx: &mut TestAppContext
                 },
                 last_error: None,
                 on_disk: true,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
             }],
         });
     });
@@ -1569,13 +1710,16 @@ fn settings_backends_pane_stub_ops_stop_at_backend_guard(cx: &mut TestAppContext
     });
 
     let backends_view = view.read_with(cx, |v, _| v.backends_pane());
-    backends_view.update(cx, |m, cx| {
-        m.download_catalog("https://example.com/some.gguf", cx)
+    backends_view.update(cx, |m, cx| m.find_local_models(cx));
+    stores.local_models.update(cx, |s, cx| {
+        s.download("https://example.com/some.gguf".into(), cx);
+        s.forget("tiny@local".into(), cx);
+        s.accept_change("tiny@local".into(), cx);
     });
     cx.run_until_parked();
 
     stores.local_models.read_with(cx, |s, _| {
-        assert!(s.op_error().is_none(), "stub ops must not surface errors");
+        assert!(!s.has_op_errors(), "stub ops must not surface errors");
         // The fixture snapshot survives untouched (no refresh happened).
         assert_eq!(s.models().len(), 1);
         assert_eq!(s.loaded_models().len(), 1);
@@ -1591,14 +1735,12 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
             eidola_app_core::BackendInfo {
                 id: "local".into(),
                 kind: eidola_app_core::BackendKind::Local,
+                role: None,
                 display_name: "Local".into(),
                 enabled: true,
                 base_url: None,
                 has_api_key: false,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 transport: eidola_app_core::TransportSetting::DIRECT,
                 resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 0,
@@ -1606,14 +1748,12 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
             eidola_app_core::BackendInfo {
                 id: "my-vllm".into(),
                 kind: eidola_app_core::BackendKind::OpenAi,
+                role: None,
                 display_name: "My vLLM box".into(),
                 enabled: true,
                 base_url: Some("http://x".into()),
                 has_api_key: false,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 transport: eidola_app_core::TransportSetting::DIRECT,
                 resolved_transport: eidola_app_core::BackendTransport::Direct,
                 created_at: 1,
@@ -1621,7 +1761,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
         ];
         s.local_models = Some(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![eidola_app_core::LocalModelInfo {
                 id: "gemma-4-E2B_q4_0-it@local".into(),
                 slug: "gemma-4-E2B_q4_0-it".into(),
@@ -1632,6 +1772,11 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
                 status: eidola_app_core::LocalModelStatus::Available,
                 last_error: None,
                 on_disk: true,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
             }],
         });
     });
@@ -1640,7 +1785,7 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
     });
 
     view.read_with(cx, |v, cx| {
-        // An engine model resolves to its sidecar display name + "Local".
+        // A local model resolves to its row's display name + "Local".
         assert_eq!(
             v.model_display("gemma-4-E2B_q4_0-it@local", cx),
             ("Gemma 4 E2B".into(), "Local".into())
@@ -1659,22 +1804,27 @@ fn space_model_display_splits_name_and_backend(cx: &mut TestAppContext) {
             v.model_display("gone@local", cx),
             ("gone".into(), "Local".into())
         );
-        // A curated model with no file yet — a fresh profile's default — is
-        // still called by its catalog name.
+        // The default — a hosted model — names its backend.
         assert_eq!(
             v.model_display(eidola_app_core::config::DEFAULT_MODEL, cx),
-            ("Gemma 4 E4B".into(), "Local".into())
+            (
+                eidola_app_core::config::DEFAULT_MODEL.into(),
+                "Eidola".into()
+            )
         );
     });
 }
 
-/// The picker offers files, and a snapshot row is not always one: a failed
-/// download leaves a row carrying only its error, and a mid-download row's
-/// bytes are still in a `.part`. Both belong in Settings (that is where the
-/// error and the progress are read) and neither can be picked.
+/// The picker offers added models whose file stands, and a snapshot row is
+/// not always one: a failed download leaves a row carrying only its error, a
+/// mid-download row's bytes are still in a `.part`, a missing file is
+/// missing, and a changed one waits for its new hash to be accepted. All of
+/// them belong in Settings (that is where the error, the progress and the
+/// change are read) and none can be picked.
 #[gpui::test]
-fn model_picker_offers_only_rows_with_a_file_behind_them(cx: &mut TestAppContext) {
-    let row = |id: &str, status, on_disk| eidola_app_core::LocalModelInfo {
+fn model_picker_offers_only_added_models_whose_file_stands(cx: &mut TestAppContext) {
+    use eidola_app_core::LocalModelIntegrity as I;
+    let row = |id: &str, status, on_disk, integrity: Option<I>| eidola_app_core::LocalModelInfo {
         id: id.into(),
         slug: id.split('@').next().unwrap().into(),
         display_name: id.into(),
@@ -1684,22 +1834,21 @@ fn model_picker_offers_only_rows_with_a_file_behind_them(cx: &mut TestAppContext
         status,
         last_error: None,
         on_disk,
+        spec: None,
+        origin: eidola_app_core::LocalModelOrigin::Managed,
+        path: None,
+        sha256: None,
+        integrity,
     };
+    let available = || eidola_app_core::LocalModelStatus::Available;
     let stores = stub_stores(cx, |s| {
         s.local_models = Some(eidola_app_core::LocalModelsState {
             engine_path: None,
             models: vec![
-                row(
-                    "here@local",
-                    eidola_app_core::LocalModelStatus::Available,
-                    true,
-                ),
+                row("here@local", available(), true, Some(I::Intact)),
+                row("touched@local", available(), true, Some(I::Unverified)),
                 // The failed re-download of a slug whose file went away.
-                row(
-                    "gone@local",
-                    eidola_app_core::LocalModelStatus::Available,
-                    false,
-                ),
+                row("gone@local", available(), false, None),
                 row(
                     "coming@local",
                     eidola_app_core::LocalModelStatus::Downloading {
@@ -1707,28 +1856,19 @@ fn model_picker_offers_only_rows_with_a_file_behind_them(cx: &mut TestAppContext
                         total: None,
                     },
                     false,
+                    None,
+                ),
+                row("missing@local", available(), false, Some(I::Missing)),
+                row(
+                    "changed@local",
+                    available(),
+                    true,
+                    Some(I::Changed {
+                        found_sha256: "b".repeat(64),
+                    }),
                 ),
             ],
-            external: vec![eidola_app_core::ExternalEngineBackend {
-                backend_id: "mine".into(),
-                display_name: "Mine".into(),
-                enabled: true,
-                models_dir: "/models".into(),
-                engine_path: None,
-                auto_start: false,
-                models: vec![
-                    row(
-                        "there@mine",
-                        eidola_app_core::LocalModelStatus::Available,
-                        true,
-                    ),
-                    row(
-                        "ghost@mine",
-                        eidola_app_core::LocalModelStatus::Available,
-                        false,
-                    ),
-                ],
-            }],
+            folders: Vec::new(),
         });
     });
     stores.local_models.read_with(cx, |s, _| {
@@ -1737,18 +1877,10 @@ fn model_picker_offers_only_rows_with_a_file_behind_them(cx: &mut TestAppContext
                 .iter()
                 .map(|m| m.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["here@local"]
+            vec!["here@local", "touched@local"]
         );
-        assert_eq!(
-            s.external_selectable_models("mine")
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["there@mine"]
-        );
-        // Settings still shows every row — the error and the progress live there.
-        assert_eq!(s.models().len(), 3);
-        assert_eq!(s.external_models("mine").len(), 2);
+        // Settings still shows every row.
+        assert_eq!(s.models().len(), 6);
     });
 }
 
@@ -1760,7 +1892,7 @@ fn local_models_store_pin_op_is_stub_safe(cx: &mut TestAppContext) {
     let stores = stub_stores(cx, |s| {
         s.local_models = Some(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![eidola_app_core::LocalModelInfo {
                 id: "tiny@local".into(),
                 slug: "tiny".into(),
@@ -1775,6 +1907,11 @@ fn local_models_store_pin_op_is_stub_safe(cx: &mut TestAppContext) {
                 },
                 last_error: None,
                 on_disk: true,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
             }],
         });
     });
@@ -1783,7 +1920,7 @@ fn local_models_store_pin_op_is_stub_safe(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     stores.local_models.read_with(cx, |s, _| {
-        assert!(s.op_error().is_none(), "stub ops must not surface errors");
+        assert!(!s.has_op_errors(), "stub ops must not surface errors");
         // The fixture snapshot is untouched (no backend, no refresh) —
         // the real pin lands via Change::LocalModels in production.
         assert_eq!(s.selectable_models().len(), 1);
@@ -1798,14 +1935,12 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
         s.backends = vec![eidola_app_core::BackendInfo {
             id: "eidola".into(),
             kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "Eidola".into(),
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -1826,19 +1961,15 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
             .unwrap();
     });
     pane.read_with(cx, |p, _| assert_eq!(p.adding(), Some(AddKind::OpenAi)));
-    cx.update(|cx| {
-        _window
-            .update(cx, |_, window, cx| {
-                pane.update(cx, |p, cx| p.begin_add(AddKind::LlamaCpp, window, cx));
-            })
-            .unwrap();
-    });
-    pane.read_with(cx, |p, _| assert_eq!(p.adding(), Some(AddKind::LlamaCpp)));
     pane.update(cx, |p, cx| p.cancel_add(cx));
     pane.read_with(cx, |p, _| assert_eq!(p.adding(), None));
 
     // Submitting with no form open is a quiet no-op.
-    pane.update(cx, |p, cx| p.submit_add(cx));
+    _window
+        .update(cx, |_, window, cx| {
+            pane.update(cx, |p, cx| p.submit_add(window, cx))
+        })
+        .unwrap();
     pane.read_with(cx, |p, _| assert_eq!(p.adding(), None));
 
     // Disabling the eidola backend flips the cached row immediately (the
@@ -1846,43 +1977,7 @@ fn settings_backends_pane_add_form_and_toggle(cx: &mut TestAppContext) {
     pane.update(cx, |p, cx| p.toggle_backend("eidola".into(), false, cx));
     stores.backends.read_with(cx, |b, _| {
         assert!(!b.is_enabled("eidola"), "optimistic flip must be visible");
-        assert!(b.op_error().is_none(), "stub ops must not surface errors");
-    });
-}
-
-#[gpui::test]
-fn settings_backends_pane_auto_start_toggle(cx: &mut TestAppContext) {
-    // A llamacpp backend's auto-start toggle flips the cached row optimistically
-    // and stops at the stub backend guard (no phantom op-error).
-    let stores = stub_stores(cx, |s| {
-        s.backends = vec![eidola_app_core::BackendInfo {
-            id: "my-box".into(),
-            kind: eidola_app_core::BackendKind::LlamaCpp,
-            display_name: "My box".into(),
-            enabled: true,
-            base_url: None,
-            has_api_key: false,
-            models_dir: Some("/Users/me/models".into()),
-            model_overrides: None,
-            engine_path: None,
-            auto_start: true,
-            transport: eidola_app_core::TransportSetting::DIRECT,
-            resolved_transport: eidola_app_core::BackendTransport::Direct,
-            created_at: 0,
-        }];
-    });
-    let (_window, view) = open_view(cx, |window, cx| {
-        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
-    });
-    let pane = view.read_with(cx, |v, _| v.backends_pane());
-
-    pane.update(cx, |p, cx| p.set_auto_start("my-box".into(), false, cx));
-    stores.backends.read_with(cx, |b, _| {
-        assert!(
-            !b.get("my-box").unwrap().auto_start,
-            "optimistic auto-start flip must be visible"
-        );
-        assert!(b.op_error().is_none(), "stub ops must not surface errors");
+        assert!(!b.has_op_errors(), "stub ops must not surface errors");
     });
 }
 
@@ -2073,9 +2168,10 @@ fn a_reset_disowns_a_pending_link_before_the_bus_catches_up(cx: &mut TestAppCont
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
-    core.set_account_credentials("acct-a".into(), "secret-a".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "acct-a".into(), "secret-a".into()))
         .unwrap();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
     let _backing = Backing::with_app(core.clone(), dir, cx);
@@ -2090,7 +2186,9 @@ fn a_reset_disowns_a_pending_link_before_the_bus_catches_up(cx: &mut TestAppCont
 
     // The account is forgotten. Nothing is pumped, so the cache still says
     // "acct-a" — which is precisely the state a cache-reading guard trusts.
-    core.reset_account().expect("reset");
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .expect("reset");
     stores.config.read_with(cx, |c, _| {
         assert_eq!(
             c.state().and_then(|s| s.account_id.as_deref()),
@@ -2727,7 +2825,7 @@ fn record_refresh_supersedes_in_flight_fetch(cx: &mut TestAppContext) {
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
     // The drain barrier. Each page fetch — including the one `refresh`
@@ -2826,14 +2924,12 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
         BackendInfo {
             id: "eidola".into(),
             kind: BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "Eidola".into(),
             enabled: eidola_enabled,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -2841,14 +2937,12 @@ fn backends_fixture(eidola_enabled: bool) -> Vec<eidola_app_core::BackendInfo> {
         BackendInfo {
             id: "local".into(),
             kind: BackendKind::Local,
+            role: None,
             display_name: "Local".into(),
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -7672,7 +7766,11 @@ fn terms_doc(document: &str, version: i64, sha_seed: char) -> eidola_app_core::T
 
 fn set_terms(stores: &Stores, cx: &mut TestAppContext, docs: Vec<eidola_app_core::TermsDocument>) {
     stores.account.update(cx, |s, cx| {
-        s.set_terms_for_test(eidola_gui::loadable::Loadable::loaded(docs), cx);
+        s.set_terms_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            eidola_gui::loadable::Loadable::loaded(docs),
+            cx,
+        );
     });
 }
 
@@ -7849,14 +7947,12 @@ fn onboarding_skip_account_disables_eidola_and_hands_off_to_a_space(cx: &mut Tes
         s.backends = vec![eidola_app_core::BackendInfo {
             id: "eidola".into(),
             kind: eidola_app_core::BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
             display_name: "Eidola".into(),
             enabled: true,
             base_url: None,
             has_api_key: false,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
             transport: eidola_app_core::TransportSetting::DIRECT,
             resolved_transport: eidola_app_core::BackendTransport::Direct,
             created_at: 0,
@@ -8720,7 +8816,7 @@ fn participants_scene(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     let space = core
         .runtime()
@@ -17996,18 +18092,13 @@ async fn a_hold_past_one_denomination_is_explained_without_offering_to_sell_cred
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
 
-/// **A fresh profile's first post names the model to download.**
-///
-/// The default agent uses an on-device model, and a new profile has not
-/// downloaded it, so the first turn meets `AppError::LocalModelNotDownloaded`.
-/// The notice says which model by the name Settings lists it under, says
-/// nothing was sent, and points at the download — never the log-shaped
-/// `Display`, which names neither and is English in every locale. Retry
-/// stands, for after the download.
+/// **A local model that cannot answer says what is true now.** One the
+/// profile never added (or forgot), one whose file went away, one whose file
+/// changed: each notice names the model, says nothing was sent, and points
+/// at the way on in Settings ▸ Backends ▸ Local — never the log-shaped
+/// `Display`, which is English in every locale.
 #[gpui::test]
-async fn a_model_that_is_not_downloaded_says_which_and_where_to_get_it(
-    cx: &mut gpui::TestAppContext,
-) {
+async fn a_local_model_that_cannot_answer_says_what_is_true_now(cx: &mut gpui::TestAppContext) {
     let stores = stub_stores_with_agents(cx, "s");
     let (window, view) = open_space(cx, &stores, Some("s".into()));
     let space = view.read_with(cx, |v, _| v.space().clone());
@@ -18020,41 +18111,65 @@ async fn a_model_that_is_not_downloaded_says_which_and_where_to_get_it(
     .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(window, |_, _, cx| {
-        space.update(cx, |s, cx| {
-            s.apply_turn_failure_for_test(
-                "agent-b",
-                "a1",
-                AppError::LocalModelNotDownloaded {
-                    model: eidola_app_core::config::DEFAULT_MODEL.into(),
-                },
-                cx,
-            )
-        });
-    })
-    .unwrap();
-    cx.run_until_parked();
+    let fail = |cx: &mut gpui::TestAppContext, error: AppError| {
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_failure_for_test("agent-b", "a1", error, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"))
+    };
 
-    let notice = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"));
-    assert!(
-        notice.contains("Gemma 4 E4B"),
-        "the notice names the model by its catalog name: {notice}"
+    // Never added (or forgotten): not a download that has yet to happen.
+    let notice = fail(
+        cx,
+        AppError::LocalModelNotDownloaded {
+            model: "llama3:latest@local".into(),
+        },
     );
     assert!(
-        notice.contains("Settings ▸ Backends ▸ Local"),
-        "and says where to download it: {notice}"
+        notice.contains("llama3:latest@local"),
+        "names the model: {notice}"
+    );
+    assert!(notice.contains("isn't one of the models added"), "{notice}");
+    assert!(!notice.contains("downloaded yet"), "{notice}");
+    assert!(notice.contains("Settings ▸ Backends ▸ Local"), "{notice}");
+    assert!(notice.contains("nothing was sent"), "{notice}");
+    space.read_with(cx, |s, _| {
+        assert!(s.can_retry(), "Retry stands for after the model is added")
+    });
+
+    // Its file went away.
+    let notice = fail(
+        cx,
+        AppError::LocalModelMissing {
+            model: "tiny@local".into(),
+            path: "/models/tiny.gguf".into(),
+        },
     );
     assert!(
-        notice.contains("nothing was sent"),
-        "and that nothing was sent: {notice}"
+        notice.contains("/models/tiny.gguf"),
+        "names the file: {notice}"
     );
+    assert!(notice.contains("nothing was sent"), "{notice}");
+
+    // Its file changed.
+    let notice = fail(
+        cx,
+        AppError::LocalModelChanged {
+            model: "tiny@local".into(),
+            accepted_sha256: "a".repeat(64),
+            found_sha256: "b".repeat(64),
+        },
+    );
+    assert!(notice.contains("has changed"), "{notice}");
+    assert!(notice.contains("accept the new file"), "{notice}");
     assert!(
-        !notice.contains("is not downloaded"),
+        !notice.contains(&"b".repeat(64)),
         "the raw Display must not be what a reader sees: {notice}"
     );
-    space.read_with(cx, |s, _| {
-        assert!(s.can_retry(), "Retry stands for after the download")
-    });
 }
 
 /// **An affordance that cannot succeed is worse than none.**
@@ -18255,7 +18370,6 @@ fn a_watching_reader_may_quote_elsewhere_but_not_here(cx: &mut TestAppContext) {
 #[gpui::test]
 fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppContext) {
     use eidola_app_core::{LocalModelInfo, LocalModelStatus, LocalModelsState};
-    use eidola_gui::backends_settings::BackendsTab;
 
     let failed = LocalModelInfo {
         id: "wisp@local".into(),
@@ -18267,6 +18381,11 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         status: LocalModelStatus::Available,
         last_error: Some("HTTP 500".into()),
         on_disk: false,
+        spec: None,
+        origin: eidola_app_core::LocalModelOrigin::Managed,
+        path: None,
+        sha256: None,
+        integrity: None,
     };
     let intact = LocalModelInfo {
         id: "tiny@local".into(),
@@ -18278,6 +18397,11 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         status: LocalModelStatus::Available,
         last_error: None,
         on_disk: true,
+        spec: None,
+        origin: eidola_app_core::LocalModelOrigin::Managed,
+        path: None,
+        sha256: None,
+        integrity: Some(eidola_app_core::LocalModelIntegrity::Intact),
     };
     let stores = stub_stores(cx, |s| {
         s.config_state = Some(config_state(true));
@@ -18286,7 +18410,7 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         s.local_models = Some(LocalModelsState {
             engine_path: None,
             models: vec![failed, intact],
-            external: Vec::new(),
+            folders: Vec::new(),
         });
     });
     let (window, view) = open_view(cx, |window, cx| {
@@ -18295,17 +18419,18 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
     let pane = view.read_with(cx, |v, _| v.backends_pane());
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
     })
     .unwrap();
     draw_window(cx, window);
 
-    let root = pane.read_with(cx, |p, _| p.focus_handle());
+    // The keyboard goes to the open page: it survives every verb inside it.
+    let root = pane.read_with(cx, |p, _| p.page_focus_for_test());
     // **The target has to be a node the reader is told about.** gpui only
     // reports focus on a node the a11y tree actually has, and an element with a
     // tracked handle but no role never gets one — the adapter logs "it has an
     // id but no role" and leaves focus at the window root, which is the whole
-    // of what a handback was supposed to prevent. So the pane names itself.
+    // of what a handback was supposed to prevent. So the page names itself.
     {
         use eidola_gui::probe;
         let _probes = probes_on();
@@ -18314,14 +18439,14 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
         let entries = probe::window_entries(window.window_id().as_u64());
         let (_, entry) = entries
             .iter()
-            .find(|(n, _)| n == "settings/backends/pane")
-            .expect("the pane carries its own landmark");
+            .find(|(n, _)| n == "settings/backends/page")
+            .expect("the open page carries its own landmark");
         assert_eq!(
             entry.role,
             gpui::Role::Region,
             "the handback target is a named region, not a role-less div"
         );
-        assert_eq!(entry.label, "Backends");
+        assert_eq!(entry.label, "Local");
     }
 
     let row = |cx: &mut TestAppContext, id: &str| {
@@ -18383,8 +18508,1265 @@ fn backends_a_failed_download_verb_hands_the_keyboard_back(cx: &mut TestAppConte
     );
 }
 
+/// **Opening a detail and leaving it each unmount what the keyboard stood
+/// on**, so each hands it along: a row pressed from the keyboard puts it on
+/// the page that replaced the row, and back puts it on the row it came from.
+/// A pointer press takes nothing from a reader standing elsewhere.
+#[gpui::test]
+fn backends_opening_and_leaving_a_detail_hands_the_keyboard_along(cx: &mut TestAppContext) {
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends_fixture(true);
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+
+    let local_row = pane
+        .read_with(cx, |p, _| p.list_row_focus_for_test("local"))
+        .expect("the local row painted");
+    cx.update_window(window, |_, window, cx| window.focus(&local_row, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.open_backend_from_row("local", window, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    assert!(
+        cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap(),
+        "the row's press hands the keyboard to the page that replaced it"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.back_to_list(window, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    assert!(
+        cx.update_window(window, |_, window, _| local_row.is_focused(window))
+            .unwrap(),
+        "back lands on the row the reader came from"
+    );
+
+    // From the pointer, with the keyboard elsewhere: nothing moves.
+    let other = pane
+        .read_with(cx, |p, _| p.list_row_focus_for_test("eidola"))
+        .expect("the eidola row painted");
+    cx.update_window(window, |_, window, cx| window.focus(&other, cx))
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.open_backend_from_row("local", window, cx));
+    })
+    .unwrap();
+    assert!(
+        !cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap(),
+        "a press that did not hold the keyboard takes it nowhere"
+    );
+}
+
+/// **The add flow keeps the reader's fields until the add has landed.** A
+/// refused add leaves the form open with what was typed and the refusal
+/// beneath it; an accepted one closes the form and the new row is in the
+/// list. (Real core: app-core is what refuses an id it cannot take.)
+#[gpui::test]
+fn backends_the_add_flow_keeps_its_fields_until_the_add_lands(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::AddKind;
+    use eidola_gui::stores::BackendOp;
+
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    load_the_registry(cx, &stores);
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    let fill = |cx: &mut TestAppContext, id: &str| {
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |p, cx| p.begin_add(AddKind::OpenAi, window, cx));
+            let (id_in, url_in, _) = pane.read(cx).add_inputs_for_test().expect("the form");
+            id_in.update(cx, |s, cx| s.set_value(id, window, cx));
+            url_in.update(cx, |s, cx| s.set_value("http://127.0.0.1:9/v1", window, cx));
+            pane.update(cx, |p, cx| p.submit_add(window, cx));
+        })
+        .unwrap();
+    };
+
+    // Refused: an id app-core will not take.
+    fill(cx, "Not An Id!");
+    wait_until(cx, "the refusal lands", |cx| {
+        stores
+            .backends
+            .read_with(cx, |b, _| b.op_error(&BackendOp::Add).is_some())
+    });
+    cx.run_until_parked();
+    pane.read_with(cx, |p, cx| {
+        assert_eq!(p.adding(), Some(AddKind::OpenAi), "the form stays open");
+        let (id_in, _, _) = p.add_inputs_for_test().unwrap();
+        assert_eq!(id_in.read(cx).value(), "Not An Id!", "with what was typed");
+    });
+
+    // Accepted: the form closes once the add has landed, and the row is there.
+    cx.update_window(window, |_, _, cx| pane.update(cx, |p, cx| p.cancel_add(cx)))
+        .unwrap();
+    fill(cx, "my-box");
+    wait_until(cx, "the add settles", |cx| {
+        pane.read_with(cx, |p, _| p.adding().is_none())
+            || stores
+                .backends
+                .read_with(cx, |b, _| b.op_error(&BackendOp::Add).is_some())
+    });
+    stores.backends.read_with(cx, |b, _| {
+        assert!(
+            b.op_error(&BackendOp::Add).is_none(),
+            "an accepted add stands no refusal: {:?}",
+            b.op_error(&BackendOp::Add)
+        );
+    });
+    pane.read_with(cx, |p, _| assert!(p.adding().is_none(), "the form closes"));
+    // (These stores have no bus bridge; production re-reads on the add's own
+    // `Change::Backends`.)
+    load_the_registry(cx, &stores);
+    wait_until(cx, "the new row is listed", |cx| {
+        stores
+            .backends
+            .read_with(cx, |b, _| b.get("my-box").is_some())
+    });
+}
+
+/// Press a probed control with the pointer, at its centre, after a fresh frame
+/// has recorded where it is.
+fn press_probe(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, name: &str) {
+    use eidola_gui::probe;
+    probe::clear_window(window.window_id().as_u64());
+    draw_window(cx, window);
+    let entries = probe::window_entries(window.window_id().as_u64());
+    let (_, control) = entries
+        .iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("{name} painted"));
+    let centre = control.bounds.center();
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_click(centre, gpui::Modifiers::default());
+}
+
+/// **A submit that replaces its own verb hands the keyboard back.** The
+/// folders' Add stands aside for "Saving…" while its write is out, and the
+/// add form's Add becomes "Adding…": a reader who pressed either from the
+/// keyboard is otherwise left on a handle nobody paints. Each press reaches the
+/// verb through its real listener, with the keyboard on the verb's own subtree.
+/// (Real core: the replacement *is* the live op slot, which a stub store never
+/// occupies.)
+///
+/// And Enter in the folder field submits without unmounting the field, so the
+/// keyboard stays where it is.
+#[gpui::test]
+fn backends_a_submit_that_replaces_its_verb_hands_the_keyboard_back(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::AddKind;
+
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("models");
+    std::fs::create_dir_all(&folder).unwrap();
+    let other_folder = dir.path().join("more-models");
+    std::fs::create_dir_all(&other_folder).unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    load_the_registry(cx, &stores);
+    stores.local_models.update(cx, |s, _| {
+        s.set_state_for_test(eidola_app_core::LocalModelsState {
+            engine_path: None,
+            folders: Vec::new(),
+            models: Vec::new(),
+        })
+    });
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
+    })
+    .unwrap();
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let focused = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, _| h.is_focused(window))
+            .unwrap()
+    };
+
+    // The folders' Add, from the keyboard.
+    let field = pane.read_with(cx, |p, _| p.folder_input_for_test());
+    let path = folder.to_string_lossy().into_owned();
+    cx.update_window(window, |_, window, cx| {
+        field.update(cx, |s, cx| s.set_value(&path, window, cx))
+    })
+    .unwrap();
+    let add = pane
+        .read_with(cx, |p, _| p.folder_add_focus_for_test())
+        .expect("the folders' Add painted");
+    cx.update_window(window, |_, window, cx| window.focus(&add, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/local/folders/add");
+    assert!(
+        stores
+            .local_models
+            .read_with(cx, |s, _| s.folder_op_pending()),
+        "the press started the write, so Add stands aside for \"Saving…\""
+    );
+    assert!(
+        focused(cx, &page),
+        "Add took itself away under the keyboard, so it owed the keyboard back"
+    );
+    wait_until(cx, "the folder write lands", |cx| {
+        !stores
+            .local_models
+            .read_with(cx, |s, _| s.folder_op_pending())
+    });
+
+    // Enter in the field: the field stands, and keeps the keyboard.
+    let path = other_folder.to_string_lossy().into_owned();
+    cx.update_window(window, |_, window, cx| {
+        field.update(cx, |s, cx| {
+            s.set_value(&path, window, cx);
+            s.focus(window, cx);
+        })
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.submit_folder(window, cx))
+    })
+    .unwrap();
+    assert!(
+        cx.update_window(window, |_, window, cx| {
+            field.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .unwrap(),
+        "a submit from the field leaves the reader in the field"
+    );
+    wait_until(cx, "the second folder write lands", |cx| {
+        !stores
+            .local_models
+            .read_with(cx, |s, _| s.folder_op_pending())
+    });
+
+    // The add form's Add, from the keyboard.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_add(AddKind::OpenAi, window, cx));
+        let (id_in, url_in, _) = pane.read(cx).add_inputs_for_test().expect("the form");
+        id_in.update(cx, |s, cx| s.set_value("Not An Id!", window, cx));
+        url_in.update(cx, |s, cx| s.set_value("http://127.0.0.1:9/v1", window, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let submit = pane
+        .read_with(cx, |p, _| p.add_submit_focus_for_test())
+        .expect("the form's Add painted");
+    cx.update_window(window, |_, window, cx| window.focus(&submit, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/add/submit");
+    assert!(
+        stores.backends.read_with(cx, |b, _| b.add_pending()),
+        "the press handed the add off, so Add reads \"Adding…\""
+    );
+    assert!(
+        focused(cx, &page),
+        "Add became a state under the keyboard, so it owed the keyboard back"
+    );
+    wait_until(cx, "the refusal lands", |cx| {
+        stores.backends.read_with(cx, |b, _| {
+            b.op_error(&eidola_gui::stores::BackendOp::Add).is_some()
+        })
+    });
+}
+
+/// **The Eidola trust rows' verbs hand the keyboard back when they take their
+/// own control away**: Save and Cancel end the base-URL editor, Cancel ends
+/// the measurement field, and a CA row's Cancel ends its textarea. Each press
+/// goes through its real listener with the keyboard on the row; one that
+/// leaves its control standing (Save with nothing typed) moves nothing.
+#[gpui::test]
+fn backends_a_trust_row_verb_that_unmounts_itself_hands_the_keyboard_back(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::CaKind;
+
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends_fixture(true);
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.open_backend("eidola", cx));
+    })
+    .unwrap();
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let row = |cx: &mut TestAppContext, name: &str| {
+        pane.read_with(cx, |p, _| p.trust_row_focus_for_test(name))
+            .unwrap_or_else(|| panic!("the {name} row painted"))
+    };
+    let focused = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, _| h.is_focused(window))
+            .unwrap()
+    };
+    let stand_on = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, cx| window.focus(h, cx))
+            .unwrap()
+    };
+
+    // Save with an empty field saves nothing and leaves the editor standing.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_base_url(window, cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let url_row = row(cx, "url");
+    let url_field = pane.read_with(cx, |p, _| p.base_url_input_for_test());
+    cx.update_window(window, |_, window, cx| {
+        url_field.update(cx, |s, cx| s.set_value("", window, cx))
+    })
+    .unwrap();
+    stand_on(cx, &url_row);
+    press_probe(cx, window, "settings/backends/eidola/url/save");
+    assert!(
+        pane.read_with(cx, |p, _| p.editing_base_url()),
+        "nothing to save"
+    );
+    assert!(
+        focused(cx, &url_row),
+        "a press that unmounted nothing takes nobody's place"
+    );
+
+    // Save: the editor goes.
+    cx.update_window(window, |_, window, cx| {
+        url_field.update(cx, |s, cx| s.set_value("https://example.test", window, cx))
+    })
+    .unwrap();
+    stand_on(cx, &url_row);
+    press_probe(cx, window, "settings/backends/eidola/url/save");
+    assert!(!pane.read_with(cx, |p, _| p.editing_base_url()));
+    assert!(
+        focused(cx, &page),
+        "Save ended the editor under the keyboard"
+    );
+
+    // Cancel: the editor goes.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_base_url(window, cx))
+    })
+    .unwrap();
+    stand_on(cx, &url_row);
+    press_probe(cx, window, "settings/backends/eidola/url/cancel");
+    assert!(!pane.read_with(cx, |p, _| p.editing_base_url()));
+    assert!(
+        focused(cx, &page),
+        "Cancel ended the editor under the keyboard"
+    );
+
+    // The measurement field's Cancel.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_add_measurement(window, cx))
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let measurements = row(cx, "measurements");
+    stand_on(cx, &measurements);
+    press_probe(
+        cx,
+        window,
+        "settings/backends/eidola/measurements/add/cancel",
+    );
+    assert!(!pane.read_with(cx, |p, _| p.adding_measurement()));
+    assert!(
+        focused(cx, &page),
+        "Cancel ended the field under the keyboard"
+    );
+
+    // A CA row's Cancel.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_ca(CaKind::Root, window, cx))
+    })
+    .unwrap();
+    draw_window(cx, window);
+    let ca = row(cx, "ca/root");
+    stand_on(cx, &ca);
+    press_probe(cx, window, "settings/backends/eidola/ca/root/cancel");
+    assert_eq!(pane.read_with(cx, |p, _| p.editing_ca()), None);
+    assert!(
+        focused(cx, &page),
+        "Cancel ended the textarea under the keyboard"
+    );
+}
+
+/// **Saving a removal's recovery file from the keyboard hands the keyboard
+/// on.** The verb becomes "Saving…" at the press and, once saved, the line
+/// saying where, so it is gone from under the reader either way: the page
+/// takes the keyboard, and keeps it when the save lands.
+#[gpui::test]
+fn backends_the_recovery_file_verb_hands_the_keyboard_back(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendHoldings, BackendInfo, BackendKind};
+    use eidola_gui::backends_settings::ExportState;
+
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        let mut list = backends_fixture(true);
+        list.push(BackendInfo {
+            id: "staging".into(),
+            kind: BackendKind::Eidola,
+            role: Some(eidola_app_core::EidolaRole::Gateway),
+            display_name: "staging".into(),
+            enabled: true,
+            base_url: Some("https://staging.eidola.example/v1".into()),
+            has_api_key: false,
+            model_overrides: None,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
+            created_at: 1,
+        });
+        s.backends = list;
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| {
+            p.open_backend("staging", cx);
+            p.remove_backend("staging".into(), window, cx);
+            p.land_holdings(
+                "staging",
+                Ok(BackendHoldings {
+                    account: true,
+                    ..BackendHoldings::default()
+                }),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let export = pane
+        .read_with(cx, |p, _| p.export_focus_for_test())
+        .expect("the recovery-file verb painted");
+    cx.update_window(window, |_, window, cx| window.focus(&export, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/staging/removal/export");
+    pane.read_with(cx, |p, _| {
+        assert!(matches!(p.export_state(), Some(ExportState::Saving)))
+    });
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap()
+    };
+    assert!(
+        focused(cx),
+        "the verb became \"Saving…\" under the keyboard, so it owed the keyboard back"
+    );
+    pane.update(cx, |p, cx| {
+        p.land_export("staging", Ok("/tmp/staging-account.json".into()), cx)
+    });
+    draw_window(cx, window);
+    assert!(
+        focused(cx),
+        "the saved line leaves the reader where they were"
+    );
+}
+
+/// **A removed gateway that still holds an account comes back by Restore,
+/// in place.** Adding a gateway under the name of one removed while it held
+/// an account is refused (`BackendRestorable`), and the add form offers to
+/// restore it: pressed, the removed gateway returns with its account, and
+/// the form closes. Restore is pressed from the keyboard: it lives in the
+/// refusal the press clears, so it goes at once, and hands the keyboard to
+/// the page. (Real core: the holdings and the refusal are app-core's.)
+#[gpui::test]
+fn backends_a_gateway_removed_with_an_account_is_restored_from_the_add_form(
+    cx: &mut TestAppContext,
+) {
+    use eidola_gui::backends_settings::AddKind;
+    use eidola_gui::stores::BackendOp;
+
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    // A gateway with an account, removed keeping it.
+    core.runtime()
+        .block_on(core.add_backend(eidola_app_core::NewBackend {
+            id: "staging".into(),
+            kind: eidola_app_core::BackendKind::Eidola,
+            display_name: String::new(),
+            base_url: Some("https://127.0.0.1:1/v1".into()),
+            api_key: None,
+            model_overrides: None,
+        }))
+        .expect("add the gateway");
+    core.runtime()
+        .block_on(core.set_account_credentials("staging", "acct".into(), "secret".into()))
+        .expect("link an account");
+    core.runtime()
+        .block_on(core.remove_backend_keeping_holdings("staging".into()))
+        .expect("remove it keeping the account");
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    load_the_registry(cx, &stores);
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.begin_add(AddKind::EidolaGateway, window, cx));
+        let (id_in, _, _) = pane.read(cx).add_inputs_for_test().expect("the form");
+        id_in.update(cx, |s, cx| s.set_value("staging", window, cx));
+        pane.update(cx, |p, cx| p.submit_add(window, cx));
+    })
+    .unwrap();
+    wait_until(cx, "the add is refused as restorable", |cx| {
+        stores.backends.read_with(cx, |b, _| {
+            matches!(
+                b.op_error(&BackendOp::Add),
+                Some(eidola_app_core::error::AppError::BackendRestorable { .. })
+            )
+        })
+    });
+    cx.run_until_parked();
+    pane.read_with(cx, |p, _| {
+        assert_eq!(p.adding(), Some(AddKind::EidolaGateway), "the form stays")
+    });
+
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let restore = pane
+        .read_with(cx, |p, _| p.add_restore_focus_for_test())
+        .expect("the refusal's Restore painted");
+    cx.update_window(window, |_, window, cx| window.focus(&restore, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/add/restore");
+    assert!(
+        stores
+            .backends
+            .read_with(cx, |b, _| b.op_error(&BackendOp::Add).is_none()),
+        "the press cleared the refusal Restore lives in"
+    );
+    assert!(
+        cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap(),
+        "Restore took itself away under the keyboard, so it owed the keyboard back"
+    );
+    wait_until(cx, "the form closes once restored", |cx| {
+        pane.read_with(cx, |p, _| p.adding().is_none())
+    });
+    stores.backends.read_with(cx, |b, _| {
+        assert!(
+            b.op_error(&BackendOp::Add).is_none(),
+            "{:?}",
+            b.op_error(&BackendOp::Add)
+        )
+    });
+    assert!(
+        core.runtime()
+            .block_on(core.account_state("staging"))
+            .expect("read the account")
+            .has_account(),
+        "the account came back with it"
+    );
+}
+
+/// A server that counts the connections made to it and answers none: a
+/// gateway's request counter. Every read a store sends it is one more
+/// connection, whatever the client then makes of the silence.
+struct CountingGateway {
+    url: String,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingGateway {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        Self {
+            url: format!("https://127.0.0.1:{port}/v1"),
+            hits,
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A real core whose seeded gateway and two added ones (`gw-a`, `gw-b`) are
+/// each a [`CountingGateway`], every one with an account linked.
+fn three_counted_gateways() -> (
+    std::sync::Arc<AppCore>,
+    tempfile::TempDir,
+    [CountingGateway; 3],
+) {
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    let gateways = [
+        CountingGateway::start(),
+        CountingGateway::start(),
+        CountingGateway::start(),
+    ];
+    core.runtime()
+        .block_on(core.set_base_url("eidola", gateways[0].url.clone()))
+        .expect("point the seeded gateway at its counter");
+    for (id, gateway) in [("gw-a", &gateways[1]), ("gw-b", &gateways[2])] {
+        core.runtime()
+            .block_on(core.add_backend(eidola_app_core::NewBackend {
+                id: id.into(),
+                kind: eidola_app_core::BackendKind::Eidola,
+                display_name: String::new(),
+                base_url: Some(gateway.url.clone()),
+                api_key: None,
+                model_overrides: None,
+            }))
+            .expect("add the gateway");
+    }
+    for id in ["eidola", "gw-a", "gw-b"] {
+        core.runtime()
+            .block_on(core.set_account_credentials(id, "acct".into(), "secret".into()))
+            .expect("link an account");
+    }
+    (core, dir, gateways)
+}
+
+/// Long enough for a connection a store set off to have reached its server.
+fn let_requests_land(cx: &mut TestAppContext) {
+    for _ in 0..8 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+/// **An event at one gateway is answered at that gateway alone.** After the
+/// Account and Wallet panes have shown two gateways, an account change and a
+/// wallet change at `gw-a` (an issuance, a spend, a refund, a provisioner
+/// pass — every one is announced as these two, naming its gateway) re-read
+/// `gw-a`'s balance and nothing at `gw-b`; and a lagged bus, which names no
+/// gateway, asks no gateway anything. Counted at the gateways themselves.
+#[gpui::test]
+fn an_event_at_one_gateway_is_answered_at_that_gateway_alone(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir, [seeded, gw_a, gw_b]) = three_counted_gateways();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+
+    // Launch has read every catalog (the added gateways' after their
+    // delays), and the panes have shown both added gateways.
+    stores.models.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry is read", |cx| {
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test("gw-b") > 0)
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    for id in ["gw-a", "gw-b"] {
+        stores
+            .account
+            .update(cx, |s, cx| s.refresh_balances(id, cx));
+        stores.wallet.update(cx, |s, cx| s.refresh(id, cx));
+    }
+    wait_until(cx, "both balances and every catalog answer", |cx| {
+        stores.account.read_with(cx, |s, _| {
+            !s.balances("gw-a").is_loading() && !s.balances("gw-b").is_loading()
+        }) && stores.models.read_with(cx, |m, _| {
+            ["eidola", "gw-a", "gw-b"]
+                .iter()
+                .all(|id| m.catalog(id).error().is_some())
+        })
+    });
+    let_requests_land(cx);
+    let (a0, b0, s0) = (gw_a.hits(), gw_b.hits(), seeded.hits());
+    assert!(
+        a0 > 0 && b0 > 0,
+        "each gateway counted its read: {a0}, {b0}"
+    );
+
+    for change in [
+        Change::Account("gw-a".into()),
+        Change::Wallet("gw-a".into()),
+    ] {
+        cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(change), cx));
+    }
+    stores.account.read_with(cx, |s, _| {
+        assert!(
+            s.balances("gw-a").is_loading(),
+            "gw-a's balance is asked again"
+        );
+        assert!(
+            !s.balances("gw-b").is_loading(),
+            "gw-b's is not: the event was not about it"
+        );
+    });
+    wait_until(cx, "gw-a's balance answers again", |cx| {
+        stores
+            .account
+            .read_with(cx, |s, _| !s.balances("gw-a").is_loading())
+    });
+    let_requests_land(cx);
+    assert!(gw_a.hits() > a0, "gw-a was asked again");
+    assert_eq!(gw_b.hits(), b0, "gw-b heard nothing of gw-a's event");
+    assert_eq!(seeded.hits(), s0, "nor did the seeded gateway");
+
+    // A lag names no gateway, so it asks none: the catalogs' routes are
+    // where they were, and the account store is not re-read.
+    let (a1, b1) = (gw_a.hits(), gw_b.hits());
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, None, cx));
+    stores.account.read_with(cx, |s, _| {
+        assert!(!s.balances("gw-a").is_loading() && !s.balances("gw-b").is_loading())
+    });
+    let_requests_land(cx);
+    assert_eq!(
+        (gw_a.hits(), gw_b.hits(), seeded.hits()),
+        (a1, b1, s0),
+        "a lagged bus is no gateway's event"
+    );
+}
+
+/// **A catalog is fetched again only when its own backend's route moved, and
+/// the added gateways' first fetches are spread out at launch.** The seeded
+/// gateway's catalog is fetched at once and the added ones' only once their
+/// own delays have passed; a write moving `gw-a`'s address fetches `gw-a`'s
+/// catalog at its new address and nothing at `gw-b`; a write that moves no
+/// route (a display name) fetches nothing; and a key replaced through the
+/// store fetches that backend's catalog alone. Counted at the servers.
+#[gpui::test]
+fn a_write_to_one_backends_row_fetches_that_catalog_alone(cx: &mut TestAppContext) {
+    use eidola_app_core::BackendUpdate;
+
+    cx.executor().allow_parking();
+    let (core, dir, [seeded, gw_a, gw_b]) = three_counted_gateways();
+    let openai = CountingGateway::start();
+    core.runtime()
+        .block_on(core.add_backend(eidola_app_core::NewBackend {
+            id: "oa".into(),
+            kind: eidola_app_core::BackendKind::OpenAi,
+            display_name: String::new(),
+            base_url: Some(openai.url.replace("https://", "http://")),
+            api_key: Some("first".into()),
+            model_overrides: None,
+        }))
+        .expect("add an OpenAI-compatible backend");
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    let fetches = |cx: &mut TestAppContext, id: &str| {
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test(id))
+    };
+    let settled = |cx: &mut TestAppContext, ids: &[&str]| {
+        stores.models.read_with(cx, |m, _| {
+            ids.iter().all(|id| {
+                let c = m.catalog(id);
+                !c.is_loading() && (c.has_value() || c.error().is_some())
+            })
+        })
+    };
+
+    // Launch.
+    stores.models.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the seeded catalog answers", |cx| {
+        settled(cx, &["eidola", "oa"])
+    });
+    let_requests_land(cx);
+    assert!(seeded.hits() > 0, "the seeded gateway is read at once");
+    assert_eq!(
+        (gw_a.hits(), gw_b.hits()),
+        (0, 0),
+        "the added gateways wait their own delays"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    wait_until(cx, "every catalog answers", |cx| {
+        settled(cx, &["eidola", "gw-a", "gw-b", "oa"])
+    });
+    let_requests_land(cx);
+    assert!(gw_a.hits() > 0 && gw_b.hits() > 0);
+    let (b0, s0, o0) = (gw_b.hits(), seeded.hits(), openai.hits());
+    let (fa, fb, fs, fo) = (
+        fetches(cx, "gw-a"),
+        fetches(cx, "gw-b"),
+        fetches(cx, "eidola"),
+        fetches(cx, "oa"),
+    );
+
+    // gw-a moves.
+    let moved = CountingGateway::start();
+    core.runtime()
+        .block_on(core.set_base_url("gw-a", moved.url.clone()))
+        .expect("move gw-a");
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
+    wait_until(cx, "gw-a's catalog is fetched at its new address", |cx| {
+        fetches(cx, "gw-a") == fa + 1 && settled(cx, &["gw-a"])
+    });
+    let_requests_land(cx);
+    assert!(moved.hits() > 0, "gw-a's new address was asked");
+    assert_eq!(
+        (
+            fetches(cx, "gw-b"),
+            fetches(cx, "eidola"),
+            fetches(cx, "oa")
+        ),
+        (fb, fs, fo),
+        "no other catalog was fetched"
+    );
+    assert_eq!((gw_b.hits(), seeded.hits(), openai.hits()), (b0, s0, o0));
+
+    // A write that moves no route.
+    core.runtime()
+        .block_on(core.update_backend(
+            "oa".into(),
+            BackendUpdate {
+                display_name: Some("Provider".into()),
+                ..Default::default()
+            },
+        ))
+        .expect("rename oa");
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
+    let_requests_land(cx);
+    assert_eq!(
+        [
+            fetches(cx, "gw-a"),
+            fetches(cx, "gw-b"),
+            fetches(cx, "eidola"),
+            fetches(cx, "oa")
+        ],
+        [fa + 1, fb, fs, fo],
+        "a name is not a route"
+    );
+
+    // A key replaced from here: that backend's catalog alone.
+    stores.backends.update(cx, |s, cx| {
+        s.update_config(
+            "oa".into(),
+            BackendUpdate {
+                api_key: Some(Some("second".into())),
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    wait_until(cx, "oa's catalog is fetched under the new key", |cx| {
+        fetches(cx, "oa") == fo + 1 && settled(cx, &["oa"])
+    });
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
+    let_requests_land(cx);
+    assert_eq!(
+        [
+            fetches(cx, "gw-a"),
+            fetches(cx, "gw-b"),
+            fetches(cx, "eidola")
+        ],
+        [fa + 1, fb, fs],
+    );
+    assert_eq!((gw_b.hits(), seeded.hits()), (b0, s0));
+}
+
+/// **When the gateway the Account pane shows goes away, the one it falls
+/// back to is read** — while the pane is shown. Disabling `gw-a` from
+/// elsewhere moves the page to the seeded gateway, whose prices and balance
+/// are then asked for, as a choice of it would; a pane Settings is not
+/// showing asks nothing.
+#[gpui::test]
+fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir, [seeded, gw_a, _gw_b]) = three_counted_gateways();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry lists both added gateways", |cx| {
+        stores
+            .backends
+            .read_with(cx, |b, _| b.is_enabled("gw-a") && b.is_enabled("gw-b"))
+    });
+    let (_window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AccountView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| {
+        v.pane_activated(cx);
+        v.select_gateway("gw-a", cx);
+    });
+    let_requests_land(cx);
+    assert!(gw_a.hits() > 0, "the chosen gateway is read");
+    let s0 = seeded.hits();
+
+    core.runtime()
+        .block_on(core.set_backend_enabled("gw-a".into(), false))
+        .expect("disable gw-a elsewhere");
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry shows gw-a disabled", |cx| {
+        !stores.backends.read_with(cx, |b, _| b.is_enabled("gw-a"))
+    });
+    view.read_with(cx, |v, cx| assert_eq!(v.backend(cx), "eidola"));
+    let_requests_land(cx);
+    assert!(
+        seeded.hits() > s0,
+        "the gateway the page fell back to was read"
+    );
+
+    // Off the pane, a fallback waits for the pane to be shown.
+    view.update(cx, |v, cx| {
+        v.select_gateway("gw-b", cx);
+        v.pane_deactivated();
+    });
+    let_requests_land(cx);
+    let s1 = seeded.hits();
+    core.runtime()
+        .block_on(core.set_backend_enabled("gw-b".into(), false))
+        .expect("disable gw-b elsewhere");
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry shows gw-b disabled", |cx| {
+        !stores.backends.read_with(cx, |b, _| b.is_enabled("gw-b"))
+    });
+    let_requests_land(cx);
+    assert_eq!(
+        seeded.hits(),
+        s1,
+        "a pane nobody is looking at asks nothing"
+    );
+}
+
+/// **Get Started after "Continue without an account" turns the seeded
+/// gateway on for the setup, and closing it turns it off again** — the rule
+/// app-core states once (`enter_account_setup` / `leave_account_setup`). The
+/// consent slide's terms read and the existing-account check each reach the
+/// gateway (counted at it), and the window closing without an account leaves
+/// it as it was: off.
+#[gpui::test]
+fn get_started_after_going_on_without_an_account_turns_the_gateway_on_for_it(
+    cx: &mut TestAppContext,
+) {
+    use eidola_gui::onboarding::{OnboardingView, Slide};
+
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    let gateway = CountingGateway::start();
+    core.runtime()
+        .block_on(core.set_base_url("eidola", gateway.url.clone()))
+        .unwrap();
+    // "Continue without an account".
+    core.runtime()
+        .block_on(core.set_backend_enabled("eidola".into(), false))
+        .unwrap();
+    let enabled = |core: &AppCore| {
+        core.runtime()
+            .block_on(core.list_backends())
+            .unwrap()
+            .iter()
+            .any(|b| b.id == "eidola" && b.enabled)
+    };
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+
+    for branch in ["create", "existing"] {
+        let (window, view) = open_view(cx, |window, cx| {
+            cx.new(|cx| OnboardingView::new(stores.clone(), window, cx))
+        });
+        let before = gateway.hits();
+        view.update(cx, |v, cx| {
+            v.reveal(Slide::Pause, Slide::Control, cx);
+            v.reveal(Slide::Control, Slide::Responsibility, cx);
+            v.reveal(Slide::Responsibility, Slide::GetStarted, cx);
+        });
+        if branch == "create" {
+            view.update(cx, |v, cx| {
+                v.reveal(Slide::GetStarted, Slide::CreateAccount, cx)
+            });
+            wait_until(cx, "the terms read settles", |cx| {
+                stores
+                    .account
+                    .read_with(cx, |s, _| !s.terms("eidola").is_loading())
+            });
+        } else {
+            view.update(cx, |v, cx| {
+                v.reveal(Slide::GetStarted, Slide::ExistingAccount, cx)
+            });
+            let (id, secret) = view.read_with(cx, |v, _| v.existing_inputs_for_test());
+            cx.update_window(window, |_, window, cx| {
+                id.update(cx, |s, cx| s.set_value("acct", window, cx));
+                secret.update(cx, |s, cx| s.set_value("secret", window, cx));
+            })
+            .unwrap();
+            view.update(cx, |v, cx| v.begin_verify(cx));
+            wait_until(cx, "the check settles", |cx| {
+                view.read_with(cx, |v, _| v.verify_result_for_test().is_some())
+            });
+            assert!(
+                !core
+                    .runtime()
+                    .block_on(core.account_state("eidola"))
+                    .unwrap()
+                    .has_account(),
+                "the refused check rolled the credentials back"
+            );
+        }
+        assert!(enabled(&core), "{branch}: setup turned the gateway on");
+        assert!(gateway.hits() > before, "{branch}: and reached it");
+
+        let weak = view.downgrade();
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+        drop(view);
+        // Releases are flushed with the next effects.
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert!(weak.upgrade().is_none(), "the window took the view with it");
+        wait_until(cx, "the setup is left", |_| !enabled(&core));
+    }
+}
+
+/// **A failed catalog's way back is the reader's, for that backend alone.**
+/// Every gateway's catalog fails; the open gateway's detail says so and
+/// offers Retry, which asks that gateway again and no other (counted at each),
+/// and hands the keyboard to the page since the failure goes while it asks.
+#[gpui::test]
+fn a_failed_catalog_is_retried_from_its_backends_detail_alone(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir, [seeded, gw_a, gw_b]) = three_counted_gateways();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    stores.models.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry is read", |cx| {
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test("gw-b") > 0)
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    wait_until(cx, "every catalog fails", |cx| {
+        stores.models.read_with(cx, |m, _| {
+            ["eidola", "gw-a", "gw-b"]
+                .iter()
+                .all(|id| m.catalog(id).error().is_some() && !m.catalog(id).is_loading())
+        })
+    });
+    let_requests_land(cx);
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+    pane.update(cx, |p, cx| p.open_backend("gw-a", cx));
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let retry = pane
+        .read_with(cx, |p, _| p.models_retry_focus_for_test())
+        .expect("the failed catalog's Retry painted");
+    let fetches = |cx: &mut TestAppContext, id: &str| {
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test(id))
+    };
+    let (fa, fb, fs) = (
+        fetches(cx, "gw-a"),
+        fetches(cx, "gw-b"),
+        fetches(cx, "eidola"),
+    );
+    let (a0, b0, s0) = (gw_a.hits(), gw_b.hits(), seeded.hits());
+
+    cx.update_window(window, |_, window, cx| window.focus(&retry, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/gw-a/models/retry");
+    assert_eq!(fetches(cx, "gw-a"), fa + 1, "gw-a is asked again");
+    assert!(
+        cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap(),
+        "Retry went with the failure, so the page took the keyboard"
+    );
+    wait_until(cx, "gw-a answers again", |cx| {
+        stores
+            .models
+            .read_with(cx, |m, _| !m.catalog("gw-a").is_loading())
+    });
+    let_requests_land(cx);
+    assert!(gw_a.hits() > a0);
+    assert_eq!((fetches(cx, "gw-b"), fetches(cx, "eidola")), (fb, fs));
+    assert_eq!(
+        (gw_b.hits(), seeded.hits()),
+        (b0, s0),
+        "no other backend was asked"
+    );
+}
+
+/// A Settings window over `three_counted_gateways`, with the registry read
+/// and `disabled` turned off first (before the window opens). The window
+/// shows General.
+fn settings_over_counted_gateways(
+    cx: &mut TestAppContext,
+    disabled: &[&str],
+) -> (
+    Stores,
+    Backing,
+    AnyWindowHandle,
+    Entity<SettingsView>,
+    [CountingGateway; 3],
+) {
+    cx.executor().allow_parking();
+    let (core, dir, gateways) = three_counted_gateways();
+    for id in disabled {
+        core.runtime()
+            .block_on(core.set_backend_enabled((*id).into(), false))
+            .expect("disable");
+    }
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let backing = Backing::with_app(core.clone(), dir, cx);
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    // Loaded, not the optimistic answer before the read lands.
+    wait_until(cx, "the registry is read", |cx| {
+        stores.backends.read_with(cx, |b, _| {
+            b.get("gw-a").is_some() && disabled.iter().all(|id| !b.is_enabled(id))
+        })
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    (stores, backing, window, view, gateways)
+}
+
+/// Which gateways each pane has read: (Account, Wallet).
+fn panes_read(stores: &Stores, id: &str, cx: &mut TestAppContext) -> (bool, bool) {
+    (
+        stores.account.read_with(cx, |s, _| s.has_read_for_test(id)),
+        stores.wallet.read_with(cx, |s, _| s.has_read_for_test(id)),
+    )
+}
+
+/// **A pane that shows a gateway has started that gateway's read** — for the
+/// Account and the Wallet pane alike, one rule (`gateway_switch::Selection`).
+/// Settings opened with the seeded gateway already off: each pane, when
+/// shown, reads the gateway it shows (the first enabled), not the seeded one
+/// its choice starts on.
+#[gpui::test]
+fn each_pane_reads_the_gateway_it_opens_on(cx: &mut TestAppContext) {
+    let (stores, _backing, _window, view, _gateways) =
+        settings_over_counted_gateways(cx, &["eidola"]);
+    for pane in [SettingsPane::Wallet, SettingsPane::Account] {
+        view.update(cx, |v, cx| v.select(pane, cx));
+    }
+    assert_eq!(
+        panes_read(&stores, "gw-a", cx),
+        (true, true),
+        "each pane read the gateway it shows"
+    );
+    assert_eq!(
+        panes_read(&stores, "eidola", cx),
+        (false, false),
+        "and not the seeded one, which is off"
+    );
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.wallet_pane().read(cx).backend(cx), "gw-a");
+    });
+}
+
+/// The shown gateway goes away while the panes are hidden: neither reads
+/// then, and each reads the gateway it fell back to when it is shown.
+#[gpui::test]
+fn a_hidden_pane_reads_the_gateway_it_fell_back_to_when_shown(cx: &mut TestAppContext) {
+    let (stores, _backing, _window, view, _gateways) = settings_over_counted_gateways(cx, &[]);
+    let core = stores.app_core().expect("a real core");
+    core.runtime()
+        .block_on(core.set_backend_enabled("eidola".into(), false))
+        .expect("disable the seeded gateway elsewhere");
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry shows it off", |cx| {
+        !stores.backends.read_with(cx, |b, _| b.is_enabled("eidola"))
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        panes_read(&stores, "gw-a", cx),
+        (false, false),
+        "a hidden pane asks nothing"
+    );
+    view.update(cx, |v, cx| v.select(SettingsPane::Wallet, cx));
+    assert_eq!(panes_read(&stores, "gw-a", cx), (false, true));
+    view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
+    assert_eq!(panes_read(&stores, "gw-a", cx), (true, true));
+}
+
+/// The shown gateway goes away while a pane is shown: it reads the gateway
+/// it fell back to at once.
+#[gpui::test]
+fn a_shown_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) {
+    for pane in [SettingsPane::Wallet, SettingsPane::Account] {
+        let (stores, _backing, _window, view, _gateways) = settings_over_counted_gateways(cx, &[]);
+        view.update(cx, |v, cx| v.select(pane, cx));
+        let core = stores.app_core().expect("a real core");
+        core.runtime()
+            .block_on(core.set_backend_enabled("eidola".into(), false))
+            .expect("disable the seeded gateway elsewhere");
+        stores.backends.update(cx, |s, cx| s.refresh(cx));
+        wait_until(cx, "the registry shows it off", |cx| {
+            !stores.backends.read_with(cx, |b, _| b.is_enabled("eidola"))
+        });
+        let (account, wallet) = panes_read(&stores, "gw-a", cx);
+        match pane {
+            SettingsPane::Wallet => assert!(wallet && !account, "{pane:?}"),
+            _ => assert!(account && !wallet, "{pane:?}"),
+        }
+    }
+}
+
 /// The pane lists the registry, so the seeded singletons have to be in it
-/// before the Local tab has anything to draw: refresh it and wait until the
+/// before the Local detail has anything to draw: refresh it and wait until the
 /// listing has landed.
 fn load_the_registry(cx: &mut TestAppContext, stores: &Stores) {
     stores.backends.update(cx, |s, cx| s.refresh(cx));
@@ -18421,7 +19803,6 @@ fn load_the_registry(cx: &mut TestAppContext, stores: &Stores) {
 #[gpui::test]
 fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext) {
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
-    use eidola_gui::backends_settings::BackendsTab;
     use eidola_gui::probe;
 
     cx.executor().allow_parking();
@@ -18448,7 +19829,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
     stores.local_models.update(cx, |s, _| {
         s.set_state_for_test(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![LocalModelInfo {
                 id: "wisp@local".into(),
                 slug: "wisp".into(),
@@ -18459,6 +19840,11 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
                 status: LocalModelStatus::Available,
                 last_error: Some("HTTP 500".into()),
                 on_disk: false,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: None,
             }],
         })
     });
@@ -18469,7 +19855,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
     let pane = view.read_with(cx, |v, _| v.backends_pane());
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
     })
     .unwrap();
 
@@ -18569,19 +19955,17 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
         "a press on a row whose transfer is running must start nothing"
     );
     assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.op_error().is_none()),
+        stores.local_models.read_with(cx, |s, _| !s.has_op_errors()),
         "a doubled press must not publish `already downloading` over a working retry: {:?}",
         stores
             .local_models
-            .read_with(cx, |s, _| s.op_error().map(str::to_string))
+            .read_with(cx, |s, _| s.download_refusals())
     );
 }
 
-/// **The catalog's Download and the failed row's Retry are one operation.** Both
-/// hand `LocalModelsStore::download` the same URL, so both land in the same
-/// keyed op slot — which is keep-newest, so pressing the second door while the
+/// **Every door onto a download and the failed row's Retry are one
+/// operation.** Each hands `LocalModelsStore::download` the same URL, so all
+/// land in the same keyed op slot — which is keep-newest, so pressing the second door while the
 /// first door's transfer was being started superseded it: the first
 /// continuation was dropped while the core call it had already issued ran on,
 /// and app-core then refused the duplicate ("already downloading"), publishing
@@ -18592,7 +19976,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
 /// The window is **staged, not hoped for**: one `tick` polls the retry's task,
 /// which issues its core call on the runtime and parks on the answer, and
 /// nothing polls it again — so the transfer is genuinely running while the slot
-/// is still the first press's, which is exactly the window the catalog door used
+/// is still the first press's, which is exactly the window a second door used
 /// to reach into. The URL is a listener that accepts and never answers, so the
 /// transfer stays in flight for the rest of the test.
 ///
@@ -18600,9 +19984,8 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
 /// press supersedes a call that has already gone out, and app-core's refusal of
 /// the duplicate is what lands in the dropped continuation's place.
 #[gpui::test]
-fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) {
+fn backends_a_second_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) {
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
-    use eidola_gui::backends_settings::BackendsTab;
 
     cx.executor().allow_parking();
     let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -18624,7 +20007,7 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
     stores.local_models.update(cx, |s, _| {
         s.set_state_for_test(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![LocalModelInfo {
                 id: "wisp@local".into(),
                 slug: "wisp".into(),
@@ -18635,6 +20018,11 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
                 status: LocalModelStatus::Available,
                 last_error: Some("HTTP 500".into()),
                 on_disk: false,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: None,
             }],
         })
     });
@@ -18645,7 +20033,7 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
     let pane = view.read_with(cx, |v, _| v.backends_pane());
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
     })
     .unwrap();
     draw_window(cx, window);
@@ -18702,11 +20090,10 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
         "…and its continuation has not landed, so the slot is still the retry's"
     );
 
-    // The catalog's door, onto that same URL.
-    cx.update_window(window, |_, _, cx| {
-        pane.update(cx, |p, cx| p.download_catalog(&url, cx));
-    })
-    .unwrap();
+    // A second door, onto that same URL.
+    stores
+        .local_models
+        .update(cx, |s, cx| s.download(url.clone(), cx));
     // Whichever press owns the slot at the end, it clears only once its
     // answer has landed — a refusal clears it with `op_error` set, an
     // acceptance once a read shows the transfer — so waiting for it is waiting
@@ -18718,13 +20105,11 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
     });
 
     assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.op_error().is_none()),
+        stores.local_models.read_with(cx, |s, _| !s.has_op_errors()),
         "a second door must start nothing rather than supersede a working transfer: {:?}",
         stores
             .local_models
-            .read_with(cx, |s, _| s.op_error().map(str::to_string))
+            .read_with(cx, |s, _| s.download_refusals())
     );
 
     let live = core
@@ -18745,191 +20130,12 @@ fn backends_a_catalog_press_cannot_race_a_pending_retry(cx: &mut TestAppContext)
     assert_eq!(downloading[0].slug, "wisp");
 }
 
-/// **Two downloads started together cannot take each other's row away.** Each
-/// accepted download keeps its pending slot until a snapshot showing the
-/// transfer is installed, and the snapshot has exactly one writer — the
-/// store's superseding refresh. A snapshot carried by the operation itself
-/// would be a second writer with no ordering: the first download's read
-/// samples the transfer list before the second starts, stalls in the rest of
-/// `local_models_state`, and lands last — a list without the second transfer,
-/// after the second's slot had already cleared, so its row is gone and nothing
-/// stands in the way of a second press.
-///
-/// The stall is **staged, not hoped for**: a configured llamacpp backend's
-/// directory holds a model whose sidecar is a FIFO, and the scan opens every
-/// sidecar after the managed transfers are sampled. A read reaching it blocks
-/// until a writer opens it; the test opens it non-blocking (which succeeds only
-/// once a reader is there, so it doubles as the signal that the first read is
-/// stalled past its sample) and holds it open, so the read stays parked on the
-/// data. The FIFO is then unlinked from the directory — reached through a hard
-/// link outside it — so every later read scans past it, and released only once
-/// the second download has settled.
-#[gpui::test]
-fn two_downloads_started_together_both_keep_their_rows(cx: &mut TestAppContext) {
-    use eidola_app_core::LocalModelStatus;
-
-    cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
-    let dir = tempfile::tempdir().unwrap();
-    let core = std::sync::Arc::new(
-        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
-    );
-    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
-    // The drain barrier. Everything that keeps a core-side task running — the
-    // FIFO a read parks on, the listener the transfers wait on — is declared
-    // after it, so on every exit, a failed assertion included, it is released
-    // before the barrier waits, and the wait stays bounded.
-    let _backing = Backing::with_app(core.clone(), dir, cx);
-
-    /// The FIFO sidecar a scan parks on, and the write end that holds a parked
-    /// read on its data. Dropping it unparks every read, present and future:
-    /// the sidecar leaves the directory (a later open fails rather than
-    /// blocking), a held write end closes (the parked read sees end of file),
-    /// and a read still blocked opening the FIFO is let through by a writer
-    /// that opens and closes at once.
-    struct FifoGate {
-        sidecar: std::path::PathBuf,
-        link: std::path::PathBuf,
-        writer: Option<std::fs::File>,
-    }
-    impl FifoGate {
-        /// A write end, if a read is blocked opening the FIFO right now.
-        fn open_writer(&self) -> Option<std::fs::File> {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&self.link)
-                .ok()
-        }
-    }
-    impl Drop for FifoGate {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.sidecar);
-            self.writer = None;
-            drop(self.open_writer());
-        }
-    }
-
-    // The external directory with its stalling sidecar, and the hard link the
-    // test keeps hold of it by.
-    let external = tempfile::tempdir().unwrap();
-    let held = tempfile::tempdir().unwrap();
-    std::fs::write(external.path().join("slow.gguf"), b"").unwrap();
-    let sidecar = external.path().join("slow.gguf.meta.json");
-    let fifo = std::ffi::CString::new(sidecar.to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
-    let link = held.path().join("gate");
-    std::fs::hard_link(&sidecar, &link).unwrap();
-    let mut gate = FifoGate {
-        sidecar: sidecar.clone(),
-        link,
-        writer: None,
-    };
-    core.runtime()
-        .block_on(core.add_backend(eidola_app_core::NewBackend {
-            id: "shelf".into(),
-            kind: eidola_app_core::BackendKind::LlamaCpp,
-            display_name: "Shelf".into(),
-            base_url: None,
-            api_key: None,
-            models_dir: Some(external.path().to_str().unwrap().into()),
-            model_overrides: None,
-            engine_path: None,
-            auto_start: false,
-        }))
-        .expect("add the llamacpp backend");
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let host = listener.local_addr().unwrap();
-    let first = format!("http://{host}/first.gguf");
-    let second = format!("http://{host}/second.gguf");
-    let pending = |cx: &mut TestAppContext, url: &str| {
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.download_pending(url))
-    };
-
-    // The first download, and a read after its acceptance that stalls on the
-    // FIFO once it has sampled the transfer list.
-    stores
-        .local_models
-        .update(cx, |s, cx| s.download(first.clone(), cx));
-    for _ in 0..400 {
-        cx.run_until_parked();
-        gate.writer = gate.open_writer();
-        if gate.writer.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        gate.writer.is_some(),
-        "a read after the first acceptance reaches the sidecar"
-    );
-    std::fs::remove_file(&sidecar).unwrap();
-    assert!(
-        pending(cx, &first),
-        "no snapshot showing the first transfer has landed, so its slot stands"
-    );
-
-    // The second download settles while the first read is still parked.
-    stores
-        .local_models
-        .update(cx, |s, cx| s.download(second.clone(), cx));
-    for _ in 0..400 {
-        cx.run_until_parked();
-        if !pending(cx, &second) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(!pending(cx, &second), "the second download settles");
-
-    // Release the parked read and let anything it would land, land. Closing
-    // the listener resets the transfers' connections, so once the parked read
-    // has finished too the runtime goes idle — which is what establishes that
-    // every read has finished, and then the last park delivers whatever any of
-    // them would still land here.
-    drop(listener);
-    drop(gate);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while core.runtime().metrics().num_alive_tasks() > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the released read and the reset transfers finish"
-        );
-        cx.run_until_parked();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    cx.run_until_parked();
-
-    let downloading: Vec<String> = stores.local_models.read_with(cx, |s, _| {
-        s.models()
-            .iter()
-            .filter(|m| matches!(m.status, LocalModelStatus::Downloading { .. }))
-            .map(|m| m.slug.clone())
-            .collect()
-    });
-    assert!(
-        downloading.contains(&"first".to_string()) && downloading.contains(&"second".to_string()),
-        "both accepted transfers keep their rows, whatever order the reads ran in: {downloading:?}"
-    );
-    assert!(!pending(cx, &first) && !pending(cx, &second));
-    assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.op_error().is_none()),
-        "neither download was refused"
-    );
-}
-
 /// **One transfer is one transfer however its URL is spelled.** App-core keys
 /// its download map by the model's slug, and `normalize_model_url` folds
 /// equivalent spellings onto it: a Hugging Face `/blob/` file page and its
 /// `/resolve/` object are the same bytes, as is either with `?download=true`.
 /// A pending key taken from the raw text separates what app-core joins — the
-/// failed row remembers the spelling that was pasted, the catalog offers its
+/// failed row remembers the spelling that was pasted, another door holds its
 /// own — so the second door missed the lookup, reached app-core, and had its
 /// "already downloading" refusal published over the transfer that was working.
 /// The key is therefore derived, by `resolve_model_download`, from the same
@@ -18946,7 +20152,6 @@ fn two_downloads_started_together_both_keep_their_rows(cx: &mut TestAppContext) 
 #[gpui::test]
 fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppContext) {
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
-    use eidola_gui::backends_settings::BackendsTab;
 
     cx.executor().allow_parking();
     let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -18973,7 +20178,7 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
     stores.local_models.update(cx, |s, _| {
         s.set_state_for_test(eidola_app_core::LocalModelsState {
             engine_path: None,
-            external: Vec::new(),
+            folders: Vec::new(),
             models: vec![LocalModelInfo {
                 id: "wisp@local".into(),
                 slug: "wisp".into(),
@@ -18984,6 +20189,11 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
                 status: LocalModelStatus::Available,
                 last_error: Some("HTTP 500".into()),
                 on_disk: false,
+                spec: None,
+                origin: eidola_app_core::LocalModelOrigin::Managed,
+                path: None,
+                sha256: None,
+                integrity: None,
             }],
         })
     });
@@ -18994,7 +20204,7 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
     let pane = view.read_with(cx, |v, _| v.backends_pane());
     cx.update_window(window, |_, _, cx| {
         view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
+        pane.update(cx, |p, cx| p.open_backend("local", cx));
     })
     .unwrap();
     draw_window(cx, window);
@@ -19055,8 +20265,12 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
 
     // Two more doors onto the same model, each under a spelling of its own.
     cx.update_window(window, |_, _, cx| {
-        pane.update(cx, |p, cx| p.download_catalog(&resolve_url, cx));
-        pane.update(cx, |p, cx| p.download_catalog(&query_url, cx));
+        stores
+            .local_models
+            .update(cx, |s, cx| s.download(resolve_url.clone(), cx));
+        stores
+            .local_models
+            .update(cx, |s, cx| s.download(query_url.clone(), cx));
     })
     .unwrap();
     // The slot clears only once the answer of whichever press owns it has
@@ -19068,13 +20282,11 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
     });
 
     assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.op_error().is_none()),
+        stores.local_models.read_with(cx, |s, _| !s.has_op_errors()),
         "an equivalent spelling must start nothing rather than refuse the transfer it names: {:?}",
         stores
             .local_models
-            .read_with(cx, |s, _| s.op_error().map(str::to_string))
+            .read_with(cx, |s, _| s.download_refusals())
     );
 
     let live = core
@@ -19093,134 +20305,6 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
         live.models
     );
     assert_eq!(downloading[0].slug, "wisp");
-}
-
-/// **The catalog row yields its verb the way the Retry verb does.** A curated
-/// entry is `Installed` only once its file is on disk, so while a Retry-started
-/// transfer of that very entry is being set up the row went on painting a live
-/// Download onto the operation already in flight. The store makes pressing it
-/// harmless (above); this is the other half — a control over a settled decision
-/// is not a control, so the slot says what is happening instead, with no id and
-/// no probe: no tab stop, nothing to activate.
-///
-/// Staged with the real catalog URL, because the URL *is* what joins the two
-/// doors. The press is never meant to complete, so the entry's file is put on
-/// disk first: `download_local_model` refuses a file it already has before it
-/// opens any connection, which keeps the settle at teardown local to this
-/// machine. The frame is taken synchronously — pumping the executor would run
-/// the continuation and end the very state being drawn.
-#[gpui::test]
-fn backends_a_catalog_row_stands_down_while_its_transfer_starts(cx: &mut TestAppContext) {
-    use eidola_app_core::{LOCAL_MODEL_CATALOG, LocalModelInfo, LocalModelStatus};
-    use eidola_gui::backends_settings::BackendsTab;
-    use eidola_gui::probe;
-
-    cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
-    let dir = tempfile::tempdir().unwrap();
-    let entry = &LOCAL_MODEL_CATALOG[0];
-    let models_dir = dir.path().join("data").join("models");
-    std::fs::create_dir_all(&models_dir).unwrap();
-    std::fs::write(models_dir.join(entry.file_name), b"").unwrap();
-
-    let core = std::sync::Arc::new(
-        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
-    );
-    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
-    // The drain barrier; it also runs the press this test never pumps, whose
-    // refusal of a file already on disk is what lets the runtime go idle.
-    let _backing = Backing::with_app(core, dir, cx);
-
-    load_the_registry(cx, &stores);
-
-    // The reader's situation: this catalog entry's download failed and left
-    // nothing behind, so the row remembers the entry's own URL — and the
-    // catalog, seeing no file, still offers Download.
-    let seed = |cx: &mut TestAppContext| {
-        stores.local_models.update(cx, |s, _| {
-            s.set_state_for_test(eidola_app_core::LocalModelsState {
-                engine_path: None,
-                external: Vec::new(),
-                models: vec![LocalModelInfo {
-                    id: "wisp@local".into(),
-                    slug: "wisp".into(),
-                    display_name: "Wisp".into(),
-                    file_name: "wisp.gguf".into(),
-                    size_bytes: None,
-                    source_url: Some(entry.url.to_string()),
-                    status: LocalModelStatus::Available,
-                    last_error: Some("HTTP 500".into()),
-                    on_disk: false,
-                }],
-            })
-        });
-    };
-    seed(cx);
-
-    let (window, view) = open_view(cx, |window, cx| {
-        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
-    });
-    let pane = view.read_with(cx, |v, _| v.backends_pane());
-    cx.update_window(window, |_, _, cx| {
-        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
-        pane.update(cx, |p, cx| p.select_tab(BackendsTab::Local, cx));
-    })
-    .unwrap();
-    draw_window(cx, window);
-    seed(cx);
-
-    let probes = |cx: &mut TestAppContext| -> Vec<String> {
-        let _probes = probes_on();
-        probe::clear_window(window.window_id().as_u64());
-        // Synchronous: `draw_window` would run the pending continuation with it.
-        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-            .unwrap();
-        let names: Vec<String> = probe::window_entries(window.window_id().as_u64())
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-        names
-    };
-
-    let before = probes(cx);
-    assert!(
-        before.contains(&"settings/backends/local/catalog/0/download".to_string()),
-        "the entry is not installed, so its door stands: {before:?}"
-    );
-
-    cx.update_window(window, |_, window, cx| {
-        pane.update(cx, |p, cx| {
-            p.retry_failed_download("wisp@local", entry.url.to_string(), window, cx)
-        });
-    })
-    .unwrap();
-    assert!(
-        stores
-            .local_models
-            .read_with(cx, |s, _| s.download_pending(entry.url)),
-        "the retry owns this entry's transfer"
-    );
-    assert!(
-        stores.local_models.read_with(cx, |s, _| !s
-            .models()
-            .iter()
-            .any(|m| m.file_name == entry.file_name && m.on_disk)),
-        "nothing here is installed, so the row below can only be about pendingness"
-    );
-
-    let during = probes(cx);
-    assert!(
-        !during.contains(&"settings/backends/local/catalog/0/download".to_string()),
-        "the catalog must not offer a second door onto a transfer already starting: {during:?}"
-    );
-    assert!(
-        !during.contains(&"settings/backends/local/installed/0/retry".to_string()),
-        "nor may the row that started it"
-    );
-    assert!(
-        during.contains(&"settings/backends/local/catalog/1/download".to_string()),
-        "only this entry's door yields — the rest of the catalog is untouched: {during:?}"
-    );
 }
 
 /// **A transcript Retry hands the keyboard back, because pressing it takes the
@@ -26082,7 +27166,7 @@ fn the_network_panes_registry_retries_read_the_registry(cx: &mut TestAppContext)
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
     );
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
     let _backing = Backing::with_app(core, dir, cx);
@@ -26141,4 +27225,638 @@ fn the_network_panes_registry_retries_read_the_registry(cx: &mut TestAppContext)
         });
         wait_until(cx, "the registry read lands", registry_read);
     }
+}
+
+// ---------------------------------------------------------------------------
+// A direct engine: the reader's own Eidola inference node
+// ---------------------------------------------------------------------------
+
+/// A token of the shape a node is started with, distinctive enough to find
+/// anywhere it leaked.
+const ENGINE_TOKEN: &str = "engine-token-Zq7X-0123456789abcdef";
+
+/// A TCP listener on loopback that counts every connection made to it — the
+/// witness that nothing asked an engine anything. Stops on drop.
+struct CountingListener {
+    port: u16,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CountingListener {
+    fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (a, s) = (accepted.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        a.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+        });
+        Self {
+            port,
+            accepted,
+            stop,
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountingListener {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A real core over a temporary profile whose Eidola service points nowhere,
+/// so nothing a test does reaches a real gateway.
+fn engine_test_core() -> (std::sync::Arc<AppCore>, tempfile::TempDir) {
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core");
+    core.runtime()
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
+        .unwrap();
+    (std::sync::Arc::new(core), dir)
+}
+
+/// **Nothing asks an engine anything until the reader presses Check.** A
+/// profile with a direct engine (its token set, its address a listener that
+/// counts connections) goes through everything that refreshes the model
+/// catalogs — launch, a registry change, a configuration change, a lagged bus
+/// — and its detail is opened, with the Backends pane selected: the engine is
+/// contacted zero times. Check is what asks, and its answer stands in the
+/// detail.
+#[gpui::test]
+fn an_engine_is_asked_nothing_until_the_reader_presses_check(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir) = engine_test_core();
+    let node = CountingListener::start();
+    core.runtime()
+        .block_on(core.add_engine_backend(eidola_app_core::NewEngineBackend {
+            id: "my-node".into(),
+            display_name: String::new(),
+            base_url: format!("https://127.0.0.1:{}", node.port),
+        }))
+        .unwrap();
+    core.runtime()
+        .block_on(core.set_engine_token("my-node", ENGINE_TOKEN.into()))
+        .unwrap();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let backing = Backing::with_app(core.clone(), dir, cx);
+
+    // Launch, and every signal that re-reads the catalogs.
+    load_the_registry(cx, &stores);
+    stores.models.update(cx, |m, cx| m.refresh(cx));
+    for change in [Some(Change::Backends), Some(Change::Config), None] {
+        cx.update(|cx| stores::dispatch_change_for_test(&stores, change, cx));
+    }
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.open_backend("my-node", cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    wait_until(cx, "the catalogs know the engine", |cx| {
+        stores.models.read_with(cx, |m, _| {
+            m.catalogs().iter().any(|c| c.backend.id == "my-node")
+        })
+    });
+    backing.settle();
+    assert_eq!(node.accepted(), 0, "nothing was asked of the engine");
+    stores.models.read_with(cx, |m, _| {
+        assert!(
+            matches!(
+                m.catalog("my-node"),
+                eidola_gui::loadable::Loadable::NotLoaded
+            ),
+            "and nothing was found"
+        )
+    });
+
+    // The failed-catalog Retry's door is not one into an engine.
+    stores
+        .models
+        .update(cx, |m, cx| m.refresh_backend("my-node".into(), cx));
+    backing.settle();
+    assert_eq!(
+        node.accepted(),
+        0,
+        "refresh_backend asked the engine nothing"
+    );
+    assert_eq!(
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test("my-node")),
+        0
+    );
+
+    // The reader asks.
+    pane.update(cx, |p, cx| p.check_engine(cx));
+    wait_until(cx, "the check reaches the engine and answers", |cx| {
+        node.accepted() > 0
+            && stores.models.read_with(cx, |m, _| {
+                matches!(
+                    m.catalog("my-node"),
+                    eidola_gui::loadable::Loadable::Failed { .. }
+                )
+            })
+    });
+    backing.settle();
+}
+
+/// Every probe the window painted, as one searchable text: names, labels and
+/// values.
+fn painted_text(cx: &mut TestAppContext, window: AnyWindowHandle) -> String {
+    use eidola_gui::probe;
+    probe::clear_window(window.window_id().as_u64());
+    draw_window(cx, window);
+    probe::window_entries(window.window_id().as_u64())
+        .into_iter()
+        .map(|(n, e)| {
+            format!(
+                "{n}\u{1}{}\u{1}{}",
+                e.label,
+                e.value.map(|v| v.to_string()).unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// **An engine's token is handed over and then stands nowhere**: not in the
+/// field it was typed into (emptied the moment it is submitted, accepted or
+/// refused), not in any probe's name, label or value, not in a refusal's
+/// words, not in what the stores print. A malformed token is refused before
+/// anything is written, and its text goes the same way.
+#[gpui::test]
+fn an_engines_token_appears_nowhere_once_handed_over(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::{AddKind, AddRefusal};
+    use eidola_gui::stores::config::{EngineControl, EngineWriteError};
+
+    cx.executor().allow_parking();
+    let (core, dir) = engine_test_core();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let backing = Backing::with_app(core.clone(), dir, cx);
+    load_the_registry(cx, &stores);
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.begin_add(AddKind::EidolaEngine, window, cx));
+    })
+    .unwrap();
+    let _probes = probes_on();
+    let type_into = |cx: &mut TestAppContext,
+                     field: &gpui::Entity<gpui_component::input::InputState>,
+                     text: &str| {
+        cx.update_window(window, |_, window, cx| {
+            field.update(cx, |s, cx| s.set_value(text, window, cx))
+        })
+        .unwrap();
+    };
+
+    // A malformed token in the add form: refused before any write, and gone.
+    let (id, url, _) = pane.read_with(cx, |p, _| p.add_inputs_for_test()).unwrap();
+    let token = pane
+        .read_with(cx, |p, _| p.add_token_input_for_test())
+        .unwrap();
+    type_into(cx, &id, "other-node");
+    type_into(cx, &url, "https://127.0.0.1:1");
+    type_into(cx, &token, "not a token");
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.submit_add(window, cx))
+    })
+    .unwrap();
+    pane.read_with(cx, |p, _| {
+        assert_eq!(p.add_refusal(), Some(AddRefusal::TokenShape))
+    });
+    token.read_with(cx, |s, _| assert_eq!(s.value(), "", "the field is emptied"));
+    let text = painted_text(cx, window);
+    assert!(
+        text.contains("settings/backends/add/token/error"),
+        "the refusal stands"
+    );
+    assert!(!text.contains("not a token"), "{text}");
+
+    // A well-formed one: the engine is added with it, and the field empties
+    // the moment the form is submitted.
+    type_into(cx, &id, "my-node");
+    type_into(cx, &token, ENGINE_TOKEN);
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.submit_add(window, cx))
+    })
+    .unwrap();
+    token.read_with(cx, |s, _| assert_eq!(s.value(), ""));
+    wait_until(cx, "the engine is added with its token", |cx| {
+        stores.backends.update(cx, |b, cx| b.refresh(cx));
+        stores.config.update(cx, |c, cx| c.refresh(cx));
+        stores.config.read_with(cx, |c, _| {
+            c.engine_trust("my-node").is_some_and(|t| t.has_token)
+        })
+    });
+    assert!(
+        stores
+            .backends
+            .read_with(cx, |b, _| b.get("other-node").is_none()),
+        "the refused add wrote nothing"
+    );
+
+    // Replaced in the detail: the same.
+    pane.update(cx, |p, cx| p.open_backend("my-node", cx));
+    draw_window(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_token(window, cx))
+    })
+    .unwrap();
+    let field = pane.read_with(cx, |p, _| p.token_input_for_test());
+    let second = "engine-token-Second-fedcba9876543210";
+    type_into(cx, &field, second);
+    let closed = cx
+        .update_window(window, |_, window, cx| {
+            pane.update(cx, |p, cx| p.save_engine_token(window, cx))
+        })
+        .unwrap();
+    assert!(closed, "an accepted token closes the field");
+    field.read_with(cx, |s, _| assert_eq!(s.value(), ""));
+
+    // And refused in the detail: the field empties and stays open, the
+    // refusal standing beneath it in its own words.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_token(window, cx))
+    })
+    .unwrap();
+    type_into(cx, &field, "still not a token");
+    let closed = cx
+        .update_window(window, |_, window, cx| {
+            pane.update(cx, |p, cx| p.save_engine_token(window, cx))
+        })
+        .unwrap();
+    assert!(!closed);
+    field.read_with(cx, |s, _| assert_eq!(s.value(), ""));
+    stores.config.read_with(cx, |c, _| {
+        assert!(matches!(
+            c.engine_error("my-node", EngineControl::Token),
+            Some(EngineWriteError::TokenShape)
+        ))
+    });
+
+    let text = painted_text(cx, window);
+    assert!(
+        text.contains("settings/backends/engine/token/error"),
+        "{text}"
+    );
+    for secret in [ENGINE_TOKEN, second, "still not a token"] {
+        assert!(!text.contains(secret), "{secret} painted: {text}");
+    }
+    let printed = stores.config.read_with(cx, |c, _| {
+        format!(
+            "{:?} {:?}",
+            c.engine_trust("my-node"),
+            c.engine_error("my-node", EngineControl::Token)
+        )
+    });
+    for secret in [ENGINE_TOKEN, second, "still not a token"] {
+        assert!(!printed.contains(secret), "{secret} printed: {printed}");
+    }
+    assert!(
+        core.runtime()
+            .block_on(core.engine_trust("my-node"))
+            .unwrap()
+            .has_token
+    );
+    backing.settle();
+}
+
+/// **Every engine verb that takes its own control away hands the keyboard
+/// back** — Check (which becomes "Asking the engine…"), the token field's
+/// Save, and the pin field's Save — through the same `press_unmounting` the
+/// gateway rows use.
+#[gpui::test]
+fn engine_verbs_that_unmount_themselves_hand_the_keyboard_back(cx: &mut TestAppContext) {
+    let mut backends = backends_fixture(true);
+    let mut engine = backends[0].clone();
+    engine.id = "my-node".into();
+    engine.display_name = "my-node".into();
+    engine.role = Some(eidola_app_core::EidolaRole::Engine);
+    engine.base_url = Some("https://node.lan:8443".into());
+    engine.created_at = 3;
+    backends.push(engine);
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends.clone();
+    });
+    stores.config.update(cx, |c, _| {
+        c.set_engine_trust_for_test(
+            "my-node",
+            Some(eidola_app_core::EngineTrust {
+                base_url: "https://node.lan:8443".into(),
+                has_token: true,
+                trusted_pins: Vec::new(),
+                pins_are_override: false,
+                compiled_pins: Vec::new(),
+                has_hardware_root_ca: false,
+                hardware_root_ca_pem: None,
+                has_hardware_intermediate_ca: false,
+                hardware_intermediate_ca_pem: None,
+            }),
+        )
+    });
+    stores
+        .models
+        .update(cx, |m, cx| m.reconcile_for_test(backends, cx));
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.open_backend("my-node", cx));
+    })
+    .unwrap();
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let row = |cx: &mut TestAppContext, name: &str| {
+        pane.read_with(cx, |p, _| p.engine_row_focus_for_test(name))
+            .unwrap_or_else(|| panic!("the {name} row painted"))
+    };
+    let focused = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, _| h.is_focused(window))
+            .unwrap()
+    };
+    let stand_on = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, cx| window.focus(h, cx))
+            .unwrap()
+    };
+
+    // Check.
+    let model_row = row(cx, "model");
+    stand_on(cx, &model_row);
+    press_probe(cx, window, "settings/backends/engine/model/check");
+    assert!(focused(cx, &page), "Check took its own verb away");
+
+    // The token field's Save, with nothing typed: nothing moves.
+    press_probe(cx, window, "settings/backends/engine/token/set");
+    assert!(pane.read_with(cx, |p, _| p.editing_token()));
+    let token_row = row(cx, "token");
+    stand_on(cx, &token_row);
+    press_probe(cx, window, "settings/backends/engine/token/save");
+    assert!(
+        pane.read_with(cx, |p, _| p.editing_token()),
+        "nothing to save"
+    );
+    assert!(
+        focused(cx, &token_row),
+        "a press that unmounted nothing moves nothing"
+    );
+    // With a token typed: the field goes, emptied, and the keyboard with it.
+    let field = pane.read_with(cx, |p, _| p.token_input_for_test());
+    cx.update_window(window, |_, window, cx| {
+        field.update(cx, |s, cx| s.set_value(ENGINE_TOKEN, window, cx))
+    })
+    .unwrap();
+    stand_on(cx, &token_row);
+    press_probe(cx, window, "settings/backends/engine/token/save");
+    assert!(!pane.read_with(cx, |p, _| p.editing_token()));
+    field.read_with(cx, |s, _| assert_eq!(s.value(), ""));
+    assert!(
+        focused(cx, &page),
+        "Save ended the field under the keyboard"
+    );
+
+    // The pin field's Save and Cancel.
+    press_probe(cx, window, "settings/backends/engine/pins/trust-new");
+    assert!(pane.read_with(cx, |p, _| p.adding_pin()));
+    let pins_row = row(cx, "pins");
+    stand_on(cx, &pins_row);
+    press_probe(cx, window, "settings/backends/engine/pins/add/cancel");
+    assert!(!pane.read_with(cx, |p, _| p.adding_pin()));
+    assert!(
+        focused(cx, &page),
+        "Cancel ended the field under the keyboard"
+    );
+}
+
+/// **A conversation says what a direct engine refused, in the reader's
+/// language, and where to act on it** — the engine's own detail — and Retry
+/// stays, since what lifts it (a token set, the engine back) happens
+/// elsewhere.
+#[gpui::test]
+async fn a_direct_engines_refusal_says_what_happened_in_the_readers_language(
+    cx: &mut gpui::TestAppContext,
+) {
+    use eidola_app_core::EngineRefusal;
+
+    let stores = stub_stores_with_agents(cx, "s");
+    let (window, view) = open_space(cx, &stores, Some("s".into()));
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update_window(window, |_, _, cx| {
+        space.update(cx, |s, cx| {
+            s.set_post_tree_for_test(vec![fixture_user_post("a1", "the only post")], cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let fail = |cx: &mut gpui::TestAppContext, refusal: EngineRefusal| {
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_failure_for_test(
+                    "agent-b",
+                    "a1",
+                    AppError::EngineRefused {
+                        backend: "my-node".into(),
+                        refusal,
+                    },
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"))
+    };
+
+    let notice = fail(cx, EngineRefusal::NoToken);
+    assert!(notice.contains("my-node has no token set"), "{notice}");
+    assert!(notice.contains("Settings ▸ Backends ▸ my-node"), "{notice}");
+    space.read_with(cx, |s, _| assert!(s.can_retry()));
+
+    let notice = fail(
+        cx,
+        EngineRefusal::Misconfigured {
+            status: 401,
+            error_type: "authentication_error".into(),
+        },
+    );
+    assert!(notice.contains("didn't accept its token"), "{notice}");
+
+    let sha = "c".repeat(64);
+    let notice = fail(
+        cx,
+        EngineRefusal::UnknownWeights {
+            sha256: sha.clone(),
+        },
+    );
+    assert!(
+        notice.contains(&format!("sha256:{}…", &sha[..12])),
+        "{notice}"
+    );
+    assert!(!notice.contains(&sha), "a hash is said short: {notice}");
+
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    cx.run_until_parked();
+    let notice = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("still shown"));
+    assert!(
+        notice.contains("que cette version de l'app ne connaît pas"),
+        "{notice}"
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+    // An engine that is off: its own words, with no account or wallet in
+    // them, where a gateway that is off keeps the gateway's.
+    let mut list = backends_fixture(true);
+    let mut engine = list[0].clone();
+    engine.id = "my-node".into();
+    engine.display_name = "my-node".into();
+    engine.role = Some(eidola_app_core::EidolaRole::Engine);
+    engine.created_at = 3;
+    list.push(engine);
+    stores.backends.update(cx, |b, _| {
+        b.set_state_for_test(eidola_gui::loadable::Loadable::loaded(list))
+    });
+    let off = |cx: &mut gpui::TestAppContext, backend: &str| {
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_failure_for_test(
+                    "agent-b",
+                    "a1",
+                    AppError::BackendDisabled {
+                        backend: backend.into(),
+                    },
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"))
+    };
+    let notice = off(cx, "my-node");
+    assert!(notice.contains("my-node is off"), "{notice}");
+    assert!(notice.contains("Settings ▸ Backends ▸ my-node"), "{notice}");
+    assert!(!notice.contains("wallet"), "{notice}");
+    let notice = off(cx, "eidola");
+    assert!(
+        notice.contains("wallet"),
+        "a gateway keeps its own words: {notice}"
+    );
+}
+
+/// **A write to one backend asks no other backend anything.** The catalog
+/// refreshes the bus drives name no backend, so the store re-fetches only the
+/// catalogs that are new or whose source moved: an engine added and given its
+/// token, a configuration change and a lagged bus send nothing to two servers
+/// whose catalogs were read at launch; moving one server's address asks that
+/// server, and only it.
+#[gpui::test]
+fn a_write_to_one_backend_asks_no_other_backend_anything(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir) = engine_test_core();
+    let a = CountingListener::start();
+    let b = CountingListener::start();
+    for (id, node) in [("server-a", &a), ("server-b", &b)] {
+        core.runtime()
+            .block_on(core.add_backend(eidola_app_core::NewBackend {
+                id: id.into(),
+                kind: eidola_app_core::BackendKind::OpenAi,
+                display_name: String::new(),
+                base_url: Some(format!("http://127.0.0.1:{}", node.port)),
+                api_key: None,
+                model_overrides: None,
+            }))
+            .unwrap();
+    }
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let backing = Backing::with_app(core.clone(), dir, cx);
+    let answered = |cx: &mut TestAppContext, id: &str| {
+        stores.models.read_with(cx, |m, _| {
+            matches!(
+                m.catalog(id),
+                eidola_gui::loadable::Loadable::Failed { .. }
+                    | eidola_gui::loadable::Loadable::Loaded { .. }
+            )
+        })
+    };
+
+    // Launch reads both.
+    stores.models.update(cx, |m, cx| m.refresh(cx));
+    wait_until(cx, "both servers' catalogs are read", |cx| {
+        a.accepted() > 0 && b.accepted() > 0 && answered(cx, "server-a") && answered(cx, "server-b")
+    });
+    backing.settle();
+    let (at_launch_a, at_launch_b) = (a.accepted(), b.accepted());
+
+    // A write to another backend, a configuration change and a lagged bus.
+    core.runtime()
+        .block_on(core.add_engine_backend(eidola_app_core::NewEngineBackend {
+            id: "my-node".into(),
+            display_name: String::new(),
+            base_url: "https://127.0.0.1:1".into(),
+        }))
+        .unwrap();
+    core.runtime()
+        .block_on(core.set_engine_token("my-node", ENGINE_TOKEN.into()))
+        .unwrap();
+    for change in [Some(Change::Backends), Some(Change::Config), None] {
+        cx.update(|cx| stores::dispatch_change_for_test(&stores, change, cx));
+    }
+    wait_until(cx, "the registry read lands", |cx| {
+        stores.models.read_with(cx, |m, _| {
+            m.catalogs().iter().any(|c| c.backend.id == "my-node")
+        })
+    });
+    backing.settle();
+    assert_eq!(a.accepted(), at_launch_a, "server-a was asked again");
+    assert_eq!(b.accepted(), at_launch_b, "server-b was asked again");
+
+    // Moving server-a's address asks server-a.
+    core.runtime()
+        .block_on(core.update_backend(
+            "server-a".into(),
+            eidola_app_core::BackendUpdate {
+                base_url: Some(Some(format!("http://127.0.0.1:{}/v2", a.port))),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
+    wait_until(cx, "server-a is asked at its new address", |_| {
+        a.accepted() > at_launch_a
+    });
+    backing.settle();
+    assert_eq!(
+        b.accepted(),
+        at_launch_b,
+        "server-b was asked for server-a's move"
+    );
 }

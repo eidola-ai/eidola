@@ -20,6 +20,14 @@
 //!     choice resolves to, when a tag has moved, and when a model retires,
 //!     without asking anyone.
 //!
+//!   * `releases/trust/engine-enclaves.json` — the Eidola inference-engine
+//!     deployments this build accepts, per weights hash: read with the
+//!     gateway's own typed parse (`tinfoil_verifier::engine_pins`), every
+//!     pin compiled by the attesting client's pin compiler, bound to the
+//!     catalog rows one to one by hash, and embedded with each served row's
+//!     capabilities as `$OUT_DIR/engine_pins.gen.rs`, so a client can talk
+//!     to an engine directly under the pins its gateway would.
+//!
 //! Each input file is rerun-watched; the generator validates that everything
 //! parses as JSON before emitting. The server URL is derived as
 //! `template.replace("{hash}", sha256(launch_measurement_bytes ||
@@ -264,11 +272,127 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("trust_root.gen.rs"), out).expect("write trust_root.gen.rs");
+    let (catalog_rs, rows) = model_catalog(&workspace_root);
+    fs::write(out_dir.join("model_catalog.gen.rs"), catalog_rs)
+        .expect("write model_catalog.gen.rs");
     fs::write(
-        out_dir.join("model_catalog.gen.rs"),
-        model_catalog(&workspace_root),
+        out_dir.join("engine_pins.gen.rs"),
+        engine_pins(&workspace_root, &rows),
     )
-    .expect("write model_catalog.gen.rs");
+    .expect("write engine_pins.gen.rs");
+}
+
+/// The engine pins under `releases/trust/engine-enclaves.json`, read by the
+/// gateway's own parse and checked as its build checks the binding: every
+/// pin compiles under the attesting client's rules, every served catalog row
+/// has a pin of its weights and every pin a served row, agreeing on the
+/// weights' source, and every deployment of one model applies one
+/// prompt-cache policy. Rendered as the file itself (`ENGINE_ENCLAVES_JSON`,
+/// read again at run time with the same parse) and each served row's
+/// capabilities (`ENGINE_MODELS`). The checks against the committed
+/// deployment configs are the gateway build's, which runs on every tree.
+fn engine_pins(workspace_root: &Path, rows: &[eidola_common::model_catalog::Row]) -> String {
+    use eidola_common::model_catalog as catalog;
+    use std::fmt::Write as _;
+
+    let path = workspace_root.join("releases/trust/engine-enclaves.json");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let file = tinfoil_verifier::engine_pins::parse(&bytes)
+        .unwrap_or_else(|e| panic!("the engine pins are not valid: {e}"));
+    if file.schema_version != 1 {
+        panic!(
+            "engine-enclaves.json schema_version `{}` is not supported by this build.rs \
+             (expected `1`)",
+            file.schema_version
+        );
+    }
+    for (sha256, deployments) in &file.models {
+        let pins: Vec<_> = deployments.iter().map(|d| d.pin.clone()).collect();
+        tinfoil_verifier::validate_pins(&pins)
+            .unwrap_or_else(|e| panic!("engine-enclaves.json pins of {sha256}: {e}"));
+        let Some(first) = deployments.first() else {
+            panic!("engine-enclaves.json lists {sha256} with no deployment");
+        };
+        for d in deployments {
+            if d.weights.sha256 != *sha256 {
+                panic!(
+                    "engine-enclaves.json lists {} under {sha256}",
+                    d.weights.sha256
+                );
+            }
+            if d.weights.repo != first.weights.repo
+                || d.weights.revision != first.weights.revision
+                || d.prompt_cache.enabled != first.prompt_cache.enabled
+                || d.prompt_cache.idle_ttl_secs != first.prompt_cache.idle_ttl_secs
+                || d.prompt_cache.max_age_secs != first.prompt_cache.max_age_secs
+            {
+                panic!("engine-enclaves.json's deployments of {sha256} disagree");
+            }
+        }
+    }
+    let pins: Vec<catalog::PinView<'_>> = file
+        .models
+        .iter()
+        .map(|(sha256, deployments)| {
+            let row = rows.iter().find(|r| r.sha256 == *sha256);
+            catalog::PinView {
+                sha256,
+                // The architecture a deployment states is its sidecar's, which
+                // the gateway's build compares with the row; this side binds
+                // the hash and the source.
+                architecture: row.map_or(
+                    eidola_common::architecture::Architecture::MimoV26Flash,
+                    |r| r.architecture,
+                ),
+                repo: &deployments[0].weights.repo,
+                revision: &deployments[0].weights.revision,
+            }
+        })
+        .collect();
+    catalog::check_binding(rows, &pins)
+        .unwrap_or_else(|e| panic!("the model catalog and the engine pins disagree: {e}"));
+
+    let mut out = String::from(
+        "// @generated by build.rs from releases/trust/engine-enclaves.json and models/ — do not \
+         edit.\n",
+    );
+    writeln!(
+        out,
+        "pub const ENGINE_ENCLAVES_JSON: &str = include_str!({:?});",
+        path
+    )
+    .unwrap();
+    out.push_str("pub const ENGINE_MODELS: &[EngineModel] = &[\n");
+    for row in rows.iter().filter(|r| !r.lifecycle.is_retired()) {
+        let cache = &file.models[&row.sha256][0].prompt_cache;
+        let prompt_cache = if cache.enabled {
+            format!(
+                "Some(EnginePromptCache {{ idle_ttl_secs: {}, max_age_secs: {} }})",
+                cache.idle_ttl_secs, cache.max_age_secs
+            )
+        } else {
+            "None".to_string()
+        };
+        writeln!(
+            out,
+            "    EngineModel {{ sha256: {:?}, context_length: {}, max_output_tokens: {:?}, \
+             output_budget_class: {:?}, tool_calling: {}, reasoning: {}, input_modalities: &{:?}, \
+             output_modalities: &{:?}, prompt_cache: {} }},",
+            row.sha256,
+            row.context_length,
+            row.max_output_tokens,
+            row.output_budget_class,
+            row.tool_calling,
+            row.reasoning,
+            row.input_modalities,
+            row.output_modalities,
+            prompt_cache,
+        )
+        .unwrap();
+    }
+    out.push_str("];\n");
+    out
 }
 
 fn read_json(path: &Path) -> serde_json::Value {
@@ -416,9 +540,8 @@ fn push_u32_slice_const(out: &mut String, name: &str, values: &[u32]) {
 /// reader, rendered as `CATALOG: &[CatalogRow]` (the types live in
 /// `src/model_catalog.rs`). Only what the client shows and reasons about is
 /// compiled in: identity, tags, display name, provenance and manifest, and
-/// lifecycle. The gateway's build additionally binds the rows to its engine
-/// pins; the client has no pins, so that check is the gateway's alone.
-fn model_catalog(workspace_root: &Path) -> String {
+/// lifecycle. The rows are bound to the engine pins by [`engine_pins`].
+fn model_catalog(workspace_root: &Path) -> (String, Vec<eidola_common::model_catalog::Row>) {
     use eidola_common::model_catalog::{self as catalog, Lifecycle};
     use std::fmt::Write as _;
 
@@ -495,5 +618,5 @@ fn model_catalog(workspace_root: &Path) -> String {
         .unwrap();
     }
     out.push_str("];\n");
-    out
+    (out, rows)
 }

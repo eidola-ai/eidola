@@ -420,17 +420,118 @@ fn a_conversation_reopened_during_its_disposal_is_read_when_kept(cx: &mut TestAp
     });
 }
 
-/// A link whose balance check is refused, started with nothing but the store
-/// holding it (the onboarding screen it came from may be gone): the
-/// credentials it set are rolled back and the refusal waits for whoever looks.
+/// **The account steps turn a disabled Eidola backend on for themselves, and
+/// off again when left without an account.** After going on without an
+/// account the backend is off, and a disabled backend is sent nothing; the
+/// consent page's terms read is the reader asking for it, so it turns the
+/// backend on and reaches the gateway (counted at a listener standing in for
+/// it), and leaving the steps with no account turns it off again.
 #[gpui::test]
-fn a_refused_link_is_rolled_back_with_no_screen_holding_it(cx: &mut TestAppContext) {
+fn the_account_steps_turn_the_gateway_on_and_off_again(cx: &mut TestAppContext) {
+    let model = Model::start(Duration::ZERO);
+    let (stores, _dir) = stores(cx, &model);
+    let core = stores.core.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let count = || hits.load(std::sync::atomic::Ordering::SeqCst);
+    core.runtime()
+        .block_on(core.set_base_url("eidola", format!("https://127.0.0.1:{port}")))
+        .unwrap();
+    core.runtime()
+        .block_on(core.set_backend_enabled("eidola".into(), false))
+        .unwrap();
+    let enabled = |core: &AppCore| {
+        core.runtime()
+            .block_on(core.list_backends())
+            .unwrap()
+            .iter()
+            .any(|b| b.id == "eidola" && b.enabled)
+    };
+
+    stores.account.update(cx, |a, cx| a.refresh_terms(cx));
+    wait_until(cx, "the terms read settles", |cx| {
+        stores.account.read_with(cx, |a, _| !a.terms().is_loading())
+    });
+    assert!(enabled(&core), "the account steps turned the backend on");
+    assert!(count() > 0, "the terms read reached the gateway");
+
+    stores.account.update(cx, |a, cx| a.leave_account_steps(cx));
+    wait_until(cx, "the backend is off again", |_| !enabled(&core));
+
+    // Left while the read is still on its way: it stays off once both land.
+    stores.account.update(cx, |a, cx| {
+        a.refresh_terms(cx);
+        a.leave_account_steps(cx);
+    });
+    wait_until(cx, "the read settles", |cx| {
+        stores.account.read_with(cx, |a, _| !a.terms().is_loading())
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(!enabled(&core), "the late read left it off");
+}
+
+/// **The onboarding screen going away leaves the account steps, whatever
+/// took it away.** Opened on the agreement page with the gateway off, the
+/// screen's terms read turns it on; the screen then goes without any of its
+/// own controls (as Android's back gesture pops it, or the stack is reset),
+/// and the gateway goes off again.
+#[gpui::test]
+fn the_onboarding_screen_going_away_leaves_the_account_steps(cx: &mut TestAppContext) {
+    use eidola_mobile::ui::onboarding::{OnboardingStart, OnboardingView};
+
+    let model = Model::start(Duration::ZERO);
+    let (stores, _dir) = stores(cx, &model);
+    let core = stores.core.clone();
+    core.runtime()
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1".into()))
+        .unwrap();
+    core.runtime()
+        .block_on(core.set_backend_enabled("eidola".into(), false))
+        .unwrap();
+    let enabled = |core: &AppCore| {
+        core.runtime()
+            .block_on(core.list_backends())
+            .unwrap()
+            .iter()
+            .any(|b| b.id == "eidola" && b.enabled)
+    };
+    cx.update(eidola_mobile::ui::init);
+    let window = cx.add_window(|window, cx| {
+        OnboardingView::new(stores.clone(), OnboardingStart::AcceptTerms, window, cx)
+    });
+    wait_until(cx, "the screen's terms read turns the gateway on", |cx| {
+        enabled(&core) && stores.account.read_with(cx, |a, _| !a.terms().is_loading())
+    });
+
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    // Releases are flushed with the next effects.
+    cx.update(|_| {});
+    wait_until(cx, "the gateway is off again", |_| !enabled(&core));
+}
+
+/// A link whose balance check is refused, started with nothing but the store
+/// holding it (the onboarding screen it came from may be gone): its
+/// credentials never reach the profile and the refusal waits for whoever
+/// looks.
+#[gpui::test]
+fn a_refused_link_leaves_nothing_with_no_screen_holding_it(cx: &mut TestAppContext) {
     let model = Model::start(Duration::ZERO);
     let (stores, _dir) = stores(cx, &model);
     let core = stores.core.clone();
     // Nothing answers here: the check fails.
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1".into()))
         .unwrap();
 
     assert!(

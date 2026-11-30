@@ -4,8 +4,21 @@ PRAGMA foreign_keys = ON;
 -- #  LAYER 0 — WALLET                                        #
 -- ############################################################
 
+-- Every wallet row belongs to the Eidola backend that issued it
+-- (`backend_id`), and the foreign keys below carry that backend through
+-- every link: a key, the issuances and spends made under it, the
+-- credentials they produced and the inputs of one request all name one
+-- backend, so a credential issued by one gateway can never be spent at,
+-- refunded by or recorded against another.
+-- The roots of that chain (`issuer_key`, `issuer_key_epoch`,
+-- `spend_group`) name their backend by its gateway role too, so a direct
+-- engine (an Eidola backend whose role is `engine`) and every other kind
+-- can hold no wallet row at all.
 CREATE TABLE issuer_key (
-    id              TEXT PRIMARY KEY,
+    backend_id      TEXT NOT NULL REFERENCES backend(id),
+    -- Only a gateway issues credentials; a direct engine bills nothing.
+    backend_role    TEXT NOT NULL DEFAULT 'gateway' CHECK (backend_role = 'gateway'),
+    id              TEXT NOT NULL,
     params_hash     TEXT NOT NULL,
     public_key_data BLOB NOT NULL,
     params_data     BLOB NOT NULL,
@@ -23,32 +36,53 @@ CREATE TABLE issuer_key (
     accept_until    INTEGER NOT NULL,
     created_at      INTEGER NOT NULL,
 
+    PRIMARY KEY (backend_id, id),
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role),
     CHECK (spend_until <= accept_until)
 );
 
 -- The issuer key this client has seen for each epoch of the public issuer
--- calendar, per server (`scope`: the eidola backend's base URL). The first
--- key seen for an epoch is the only one this client will issue under for
--- it: an honest server has exactly one key per epoch and never rotates
--- within one, so a second key for an epoch already recorded is refused
--- (`AppError::IssuerKeyRefused`). Written from every `GET /v1/keys` listing
--- the client acts on, which includes the next epoch's key a whole epoch
--- before it issues. Rows whose epoch can no longer be listed are pruned.
+-- calendar, per backend and server (`scope`: the base URL the backend
+-- resolved to when the listing was read). The first key seen for an epoch
+-- is the only one this client will issue under for it: an honest server has
+-- exactly one key per epoch and never rotates within one, so a second key
+-- for an epoch already recorded is refused (`AppError::IssuerKeyRefused`).
+-- Written from every `GET /v1/keys` listing the client acts on, which
+-- includes the next epoch's key a whole epoch before it issues. Rows whose
+-- epoch can no longer be listed are pruned.
 CREATE TABLE issuer_key_epoch (
+    backend_id    TEXT NOT NULL REFERENCES backend(id),
+    backend_role  TEXT NOT NULL DEFAULT 'gateway' CHECK (backend_role = 'gateway'),
     scope         TEXT NOT NULL,
     epoch         INTEGER NOT NULL,
     issuer_key_id TEXT NOT NULL,
     -- ms since epoch; for the reader, nothing decides on it.
     first_seen    INTEGER NOT NULL,
 
-    PRIMARY KEY (scope, epoch)
+    PRIMARY KEY (backend_id, scope, epoch),
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role)
+);
+
+-- The inputs one request presents: one credential, or a drain and a fill.
+-- Each input's spend row names its group, and the group names the backend
+-- the request goes to, so every input of one request is a credential of
+-- that backend.
+CREATE TABLE spend_group (
+    id          TEXT PRIMARY KEY,                  -- UUIDv7
+    backend_id  TEXT NOT NULL REFERENCES backend(id),
+    backend_role TEXT NOT NULL DEFAULT 'gateway' CHECK (backend_role = 'gateway'),
+    created_at  INTEGER NOT NULL,
+
+    UNIQUE (id, backend_id),
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role)
 );
 
 CREATE TABLE pre_credential (
     id               TEXT PRIMARY KEY,         -- UUIDv7
+    backend_id       TEXT NOT NULL,
     type             TEXT NOT NULL CHECK (type IN ('issuance', 'refund')),
-    credential_nonce TEXT REFERENCES credential(nonce),
-    issuer_key_id    TEXT NOT NULL REFERENCES issuer_key(id),
+    credential_nonce TEXT,
+    issuer_key_id    TEXT NOT NULL,
     data             BLOB NOT NULL,
     credits          INTEGER,
     spend_amount     INTEGER,
@@ -76,6 +110,10 @@ CREATE TABLE pre_credential (
     abandoned_at     INTEGER,
     created_at       INTEGER NOT NULL,
 
+    UNIQUE (id, backend_id),
+    FOREIGN KEY (backend_id, issuer_key_id) REFERENCES issuer_key(backend_id, id),
+    FOREIGN KEY (backend_id, credential_nonce) REFERENCES credential(backend_id, nonce),
+    FOREIGN KEY (spend_group, backend_id) REFERENCES spend_group(id, backend_id),
     CHECK (
         (type = 'issuance'
             AND credential_nonce IS NULL
@@ -111,14 +149,17 @@ CREATE INDEX idx_spend_group
 
 CREATE TABLE credential (
     nonce             TEXT PRIMARY KEY,
-    pre_credential_id TEXT NOT NULL UNIQUE
-                      REFERENCES pre_credential(id),
-    issuer_key_id     TEXT NOT NULL
-                      REFERENCES issuer_key(id),
+    backend_id        TEXT NOT NULL,
+    pre_credential_id TEXT NOT NULL UNIQUE,
+    issuer_key_id     TEXT NOT NULL,
     data              BLOB NOT NULL,
     credits           INTEGER NOT NULL,
     generation        INTEGER NOT NULL DEFAULT 0,
-    created_at        INTEGER NOT NULL
+    created_at        INTEGER NOT NULL,
+
+    UNIQUE (backend_id, nonce),
+    FOREIGN KEY (pre_credential_id, backend_id) REFERENCES pre_credential(id, backend_id),
+    FOREIGN KEY (backend_id, issuer_key_id) REFERENCES issuer_key(backend_id, id)
 );
 
 
@@ -136,33 +177,24 @@ CREATE TABLE credential (
 -- A backend row describes how to reach and trust that backend.
 --
 -- kind:
---   eidola    the confidential Eidola service (singleton). Its
---             base_url + trust columns (trusted_measurements,
---             hardware_root_ca, hardware_intermediate_ca) are the
---             connection + trust bundle; each is NULL by default,
---             which means "use the embedded trust-root pin baked
---             into this build."
---   local     Eidola-managed on-device models (singleton; the
---             models live in <data_dir>/models)
+--   eidola    an Eidola gateway: the seeded `eidola` row, which is
+--             never removed, and any the reader adds. Its base_url +
+--             trust columns (trusted_measurements, hardware_root_ca,
+--             hardware_intermediate_ca) are the connection + trust
+--             bundle; each is NULL by default, which means "use the
+--             embedded trust-root pin baked into this build."
+--             Its `role` says which: a gateway, or a direct engine
+--             (one inference node: base_url its own, trust columns
+--             NULL = the engine pins compiled into this build).
+--   local     on-device models served by llama.cpp engines
+--             (singleton; its models are the `local_model` rows)
 --   openai    any OpenAI-compatible HTTP server the user
 --             configures (base_url + optional api_key)
---   llamacpp  a user-owned llama.cpp install: Eidola scans
---             models_dir and starts/stops llama-server engines,
---             but does NOT manage (download/delete) the models
 --
 -- model_overrides: JSON array of model ids. "OpenAI-compatible"
 -- does not guarantee GET /v1/models (Azure's deployment model,
 -- scoped gateway keys, partial proxy listings), so a backend's
 -- model list can be pinned manually; NULL = trust the listing.
---
--- engine_path: for 'llamacpp' backends only, an explicit path to
--- the user's llama-server binary; NULL = discover it ($PATH, then
--- the usual install prefixes). The managed 'local' engine is the
--- bundled sidecar and never reads this column.
---
--- auto_start: for 'llamacpp' backends only, whether a request may
--- start an engine on demand (1) or must be pre-loaded explicitly
--- (0). The 'local' backend always auto-starts (it's ours).
 --
 -- trusted_measurements: for the 'eidola' backend only, a JSON
 -- array of SEV-SNP launch-identity overrides ({measurement,
@@ -175,22 +207,21 @@ CREATE TABLE credential (
 -- chain baked into the verifier.
 --
 -- removed_at: soft delete. Forensic rows (request.backend_id)
--- keep a valid FK target forever; re-adding the same id revives
--- the row.
+-- keep a valid FK target forever. Re-adding the same id revives
+-- the row with the new configuration, unless it still holds an
+-- account or wallet rows: then only a restore brings it back, as
+-- it was (`db::insert_backend`, `db::restore_backend`).
 -- ============================================================
 CREATE TABLE backend (
     id              TEXT PRIMARY KEY,          -- user-visible slug
     kind            TEXT NOT NULL CHECK (kind IN (
-                        'eidola', 'local', 'openai', 'llamacpp'
+                        'eidola', 'local', 'openai'
                     )),
     display_name    TEXT NOT NULL,
     enabled         INTEGER NOT NULL DEFAULT 1,
     base_url        TEXT,
     api_key         TEXT,
-    models_dir      TEXT,
     model_overrides TEXT,                      -- JSON array
-    engine_path     TEXT,                      -- llamacpp: explicit binary path
-    auto_start      INTEGER NOT NULL DEFAULT 1, -- llamacpp: start engines on request
     trusted_measurements     TEXT,             -- eidola: JSON array of measurement overrides
     hardware_root_ca         TEXT,             -- eidola: PEM ARK override
     hardware_intermediate_ca TEXT,             -- eidola: PEM ASK override
@@ -199,15 +230,23 @@ CREATE TABLE backend (
     -- `direct` is a connection from this machine; `tor` is Tor, and
     -- `socks5h` the profile's pool of SOCKS5 proxies (`socks_proxy`),
     -- each with no fallback. The eidola row starts at `default` and an
-    -- openai row at `direct`; local engines (`local`, `llamacpp`) run on
-    -- this machine and are always `direct`.
+    -- openai row at `direct`; the local engines run on this machine and
+    -- are always `direct`.
     transport       TEXT NOT NULL DEFAULT 'direct' CHECK (transport IN (
                         'default', 'direct', 'tor', 'socks5h'
                     )),
+    -- An Eidola backend's role: `gateway` (an Eidola gateway: account,
+    -- wallet, attested catalog) or `engine` (one inference node reached
+    -- directly with its bearer token, no account and no credits). NULL
+    -- for every other kind. Fixed for the row's life.
+    role            TEXT CHECK (role IN ('gateway', 'engine')),
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL,
     removed_at      INTEGER,
-    CHECK (kind IN ('eidola', 'openai') OR transport = 'direct')
+    CHECK (kind IN ('eidola', 'openai') OR transport = 'direct'),
+    CHECK ((kind = 'eidola') = (role IS NOT NULL)),
+    -- A direct engine has no compiled-in address: its URL is its own.
+    CHECK (role IS NULL OR role <> 'engine' OR base_url IS NOT NULL)
 );
 
 -- ============================================================
@@ -262,11 +301,177 @@ CREATE TABLE socks_proxy (
     CHECK ((username IS NULL) = (password IS NULL))
 );
 
--- The eidola and local backends are singletons; externally
--- configured kinds may have any number of rows.
+-- The local backend is a singleton; every other kind may have any
+-- number of rows.
 CREATE UNIQUE INDEX idx_backend_singleton
     ON backend (kind)
-    WHERE kind IN ('eidola', 'local');
+    WHERE kind = 'local';
+
+-- A backend never changes kind: its account, wallet, prefix-cache keys
+-- and the Record's rows name it as the kind it was, removed or not.
+CREATE TRIGGER backend_kind_is_fixed
+BEFORE UPDATE OF kind ON backend
+WHEN NEW.kind <> OLD.kind
+BEGIN
+    SELECT RAISE(ABORT, 'a backend never changes kind');
+END;
+
+-- What `backend_account` names a backend by: an account belongs only to an
+-- Eidola backend.
+CREATE UNIQUE INDEX idx_backend_id_kind ON backend (id, kind);
+
+-- What the account, the wallet's roots and the engine token name a
+-- backend by: an account and a wallet belong only to a gateway, a token
+-- only to a direct engine.
+CREATE UNIQUE INDEX idx_backend_id_role ON backend (id, role);
+
+-- A backend never changes role either, for the reason it never changes
+-- kind.
+CREATE TRIGGER backend_role_is_fixed
+BEFORE UPDATE OF role ON backend
+WHEN COALESCE(NEW.role, '') <> COALESCE(OLD.role, '')
+BEGIN
+    SELECT RAISE(ABORT, 'a backend never changes role');
+END;
+
+-- ============================================================
+-- An Eidola backend's account: the credentials its account
+-- surface is called with, and the domain separator its issuer
+-- keys are checked under. Beside the backend row, never on it:
+-- the row travels over the control socket and the secret never
+-- does (no control-protocol verb reads this table).
+--
+-- account_id / account_secret: both set or both NULL. A linked
+-- account is never overwritten — `db::link_account` writes only
+-- where none is set — so the one copy of a secret is replaced
+-- only by an explicit reset.
+--
+-- domain_separator: NULL = the compiled-in separator.
+--
+-- The row outlives a soft-removed backend: it may hold the only
+-- copy of a secret. Reviving a backend whose id still holds an
+-- account is refused rather than handing the old account to a
+-- new configuration (`db::insert_backend`); restoring it brings
+-- the account back with the configuration it was made under.
+-- ============================================================
+CREATE TABLE backend_account (
+    backend_id       TEXT PRIMARY KEY,
+    backend_kind     TEXT NOT NULL DEFAULT 'eidola' CHECK (backend_kind = 'eidola'),
+    backend_role     TEXT NOT NULL DEFAULT 'gateway' CHECK (backend_role = 'gateway'),
+    account_id       TEXT,
+    account_secret   TEXT,
+    domain_separator TEXT,
+    updated_at       INTEGER NOT NULL,
+
+    FOREIGN KEY (backend_id, backend_kind) REFERENCES backend(id, kind),
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role),
+    CHECK ((account_id IS NULL) = (account_secret IS NULL)),
+    CHECK (account_id IS NULL OR length(account_id) > 0),
+    CHECK (account_secret IS NULL OR length(account_secret) > 0)
+);
+
+-- ============================================================
+-- A direct engine's bearer token: what the inference node
+-- authenticates a request by. Beside the backend row, never on
+-- it, for the account secret's reason: the row travels over the
+-- control socket and the token never does (no control-protocol
+-- verb reads this table). Only an engine holds one.
+--
+-- Not a holding: the node's operator issued it and can issue it
+-- again, so removing the backend does not ask about it. Reviving
+-- a removed engine's id with a new configuration drops it; a
+-- restore keeps it with the configuration it was set for.
+-- ============================================================
+CREATE TABLE backend_engine_token (
+    backend_id   TEXT PRIMARY KEY,
+    backend_role TEXT NOT NULL DEFAULT 'engine' CHECK (backend_role = 'engine'),
+    token        TEXT NOT NULL CHECK (length(token) > 0),
+    updated_at   INTEGER NOT NULL,
+
+    FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role)
+);
+
+-- ============================================================
+-- Local models: one row per model the reader ADDED to the local
+-- backend, which is what its pickers offer. A GGUF file found
+-- elsewhere (Ollama, LM Studio, the Hugging Face hub cache,
+-- llama.cpp's cache, <data_dir>/models, a `local_model_folder`)
+-- is only detected until it has a row here.
+--
+-- slug: the `<slug>@local` name, and the engine's identity.
+-- origin: `managed` is a file in <data_dir>/models (downloaded,
+--   or found there), which Delete may remove; `external` is a
+--   file elsewhere, which Eidola never writes or removes.
+-- source / root / locator: what was added, re-resolved before
+--   every check, so a moved Ollama tag or Hugging Face ref is
+--   followed to the bytes it names now:
+--     download, store      file name in root (<data_dir>/models)
+--     ollama               Ollama model name (`name:tag`) in root
+--                          (Ollama's models directory)
+--     huggingface          `<repo>@<ref>:<file>` in root (the hub
+--                          cache)
+--     lmstudio, llamacpp_cache, folder
+--                          path relative to root
+--     file                 the absolute path; root is NULL
+-- path / sha256 / size_bytes / mtime_ms: the accepted file (the
+--   first part of a split GGUF), the lowercase hex SHA-256 of its
+--   bytes (every part's, in order, for a split GGUF), its size and
+--   modification time (summed and latest across parts). A check
+--   rehashes only when the path, size or mtime moved; it detects a
+--   change, not a rewrite that keeps both.
+-- seen_*: a check found the locator naming bytes of another hash:
+--   the row is changed, offered and loaded by nothing until the
+--   reader accepts the new hash (seen_* becomes the accepted
+--   state). All NULL otherwise.
+-- source_url: where a download came from, its query stripped.
+-- ============================================================
+CREATE TABLE local_model (
+    slug            TEXT PRIMARY KEY CHECK (slug <> '' AND length(slug) <= 128
+                        AND slug NOT GLOB '*[^A-Za-z0-9._:/+-]*'),
+    display_name    TEXT NOT NULL,
+    origin          TEXT NOT NULL CHECK (origin IN ('managed', 'external')),
+    source          TEXT NOT NULL CHECK (source IN (
+                        'download', 'store', 'ollama', 'lmstudio', 'huggingface',
+                        'llamacpp_cache', 'folder', 'file'
+                    )),
+    root            TEXT,
+    locator         TEXT NOT NULL CHECK (locator <> ''),
+    path            TEXT NOT NULL,
+    sha256          TEXT NOT NULL CHECK (length(sha256) = 64
+                        AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    size_bytes      INTEGER NOT NULL CHECK (size_bytes >= 0),
+    mtime_ms        INTEGER NOT NULL,
+    seen_path       TEXT,
+    seen_sha256     TEXT CHECK (seen_sha256 IS NULL OR (length(seen_sha256) = 64
+                        AND seen_sha256 NOT GLOB '*[^0-9a-f]*')),
+    seen_size_bytes INTEGER CHECK (seen_size_bytes IS NULL OR seen_size_bytes >= 0),
+    seen_mtime_ms   INTEGER,
+    source_url      TEXT,
+    added_at        INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    CHECK ((origin = 'managed') = (source IN ('download', 'store'))),
+    CHECK ((root IS NULL) = (source = 'file')),
+    CHECK ((source_url IS NOT NULL) = (source = 'download')),
+    CHECK ((seen_sha256 IS NULL) = (seen_path IS NULL)
+        AND (seen_sha256 IS NULL) = (seen_size_bytes IS NULL)
+        AND (seen_sha256 IS NULL) = (seen_mtime_ms IS NULL)),
+    CHECK (seen_sha256 IS NULL OR seen_sha256 <> sha256)
+);
+
+-- A model is added once by what it was added as: one row per spec. A single
+-- file has no root, and NULLs never collide in a unique index, so its spec
+-- is its locator alone.
+CREATE UNIQUE INDEX idx_local_model_spec ON local_model (source, root, locator)
+    WHERE root IS NOT NULL;
+CREATE UNIQUE INDEX idx_local_model_file ON local_model (locator)
+    WHERE root IS NULL;
+
+-- Folders the reader asked detection to look in, beside the
+-- well-known places. Removing one forgets no model added from it.
+CREATE TABLE local_model_folder (
+    path        TEXT PRIMARY KEY CHECK (path <> ''),
+    added_at    INTEGER NOT NULL
+);
 
 CREATE TABLE provider (
     id          TEXT PRIMARY KEY,              -- UUIDv7
@@ -1053,8 +1258,11 @@ CREATE TABLE request (
 
     -- The configured backend this request was routed through, when the
     -- request belongs to one (chat turns; NULL for traffic that isn't
-    -- addressed to a configured backend).
-    backend_id        TEXT REFERENCES backend(id)
+    -- addressed to a configured backend). A request that spent a credential
+    -- spent one of this backend's.
+    backend_id        TEXT REFERENCES backend(id),
+
+    FOREIGN KEY (backend_id, credential_nonce) REFERENCES credential(backend_id, nonce)
 );
 
 CREATE INDEX idx_request_action
@@ -1090,10 +1298,12 @@ CREATE INDEX idx_request_credential
 -- older than `max_age_secs` — or when it would cross a boundary:
 -- a different `model` (the weights hash the turn resolved to,
 -- `sha256:<hex>`, or the selection where the catalog publishes
--- none), a different `trust_domain` (the digest of the eidola
--- endpoint and trust bundle it was minted under), or a clock
--- that ran backwards. So no key outlives the cache it
--- unlocks, and none reaches two trust domains.
+-- none), a different `trust_domain` (the digest of the Eidola
+-- backend, its endpoint and trust bundle it was minted under), or
+-- a clock that ran backwards. So no key outlives the cache it
+-- unlocks, and none reaches two trust domains. `backend_id` names
+-- the backend whose trust domain it is, so a write to one backend
+-- forgets only that backend's keys.
 --
 -- A key is overwritten in place before it is replaced or
 -- deleted, and deleted as soon as its lineage can no longer send
@@ -1143,6 +1353,7 @@ CREATE TABLE model_update_ack (
 CREATE TABLE prefix_cache_key (
     space_id        TEXT NOT NULL REFERENCES space(id),
     participant_id  TEXT NOT NULL REFERENCES participant(id),
+    backend_id      TEXT NOT NULL REFERENCES backend(id),
     model           TEXT NOT NULL,
     trust_domain    TEXT NOT NULL,
     generation      INTEGER NOT NULL,
@@ -1308,6 +1519,7 @@ SELECT
     c.generation,
     c.created_at,
     c.issuer_key_id,
+    c.backend_id,
     -- `expired` is reached two ways. A credential with no spend begun lapses
     -- at its key's `spend_until`: no new spend may start under it. One with a
     -- spend in flight (or settled) lapses only at `accept_until`, so recovery
@@ -1328,7 +1540,8 @@ SELECT
     c_next.nonce            AS successor_nonce
 FROM credential c
 JOIN issuer_key ik
-    ON  ik.id = c.issuer_key_id
+    ON  ik.backend_id = c.backend_id
+    AND ik.id = c.issuer_key_id
 LEFT JOIN pre_credential pc_spend
     ON  pc_spend.credential_nonce = c.nonce
     AND pc_spend.type = 'refund'

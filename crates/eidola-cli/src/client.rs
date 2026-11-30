@@ -874,7 +874,7 @@ mod tests {
             .await
             .expect("connect");
         let listing: WalletRecoverResult = client
-            .call(&Call::WalletRecover)
+            .call(&Call::WalletRecover { backend: None })
             .await
             .expect("a large listing is an answer, not a malfunction");
         assert_eq!(listing.recovered.len(), expected);
@@ -892,7 +892,7 @@ mod tests {
             .await
             .expect("connect");
         let refused = client
-            .call::<AccountPricesResult>(&Call::AccountPrices)
+            .call::<AccountPricesResult>(&Call::AccountPrices { backend: None })
             .await;
         match refused {
             Err(Failure::Protocol(ProtocolError::UnknownVerb { verb })) => {
@@ -975,7 +975,7 @@ mod tests {
             .await
             .expect("connect");
         match client
-            .call::<AccountPricesResult>(&Call::AccountPrices)
+            .call::<AccountPricesResult>(&Call::AccountPrices { backend: None })
             .await
         {
             Err(Failure::App(AppError::InsufficientBalance {

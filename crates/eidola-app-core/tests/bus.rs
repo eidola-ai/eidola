@@ -35,6 +35,11 @@
 //! BOTH the typed error AND the emitted `Change`s — turning these from
 //! asserted-by-inspection into regression-gated.
 //!
+//! Every `Wallet` and `Account` below names the Eidola backend the write was
+//! at (`Change::Wallet(backend)`, `Change::Account(backend)`), and never
+//! another (`eidola_backends.rs`,
+//! `every_wallet_and_account_change_names_its_gateway_and_contacts_no_other`).
+//!
 //! | Exit point | Writes committed | Emissions | Tested here |
 //! |---|---|---|---|
 //! | `prepare_turn` setup failure (client build / `/v1/models` fetch / attestation flush) | The posted user turn (post committed it) | `Space(id)`, `SpaceIndex` (from post) | `chat_path.rs` (`streaming_setup_failure_keeps_single_space`, `blocking_setup_failure_leaves_the_saved_post`) — the post survives and exactly one space exists (PR #218 review) |
@@ -65,6 +70,9 @@
 //! | `chat` (Ok arm) — the bounded body read fails (the row keeps the prefix that arrived), a **2xx** body is not JSON, or the read stopped at `MAX_RESPONSE_BYTES` (refused **whatever it parses as and whatever its status**: the ceiling, not the parse or a non-2xx's lenient reading, decides — no error generation is written from a fragment). A non-2xx body is never required to parse — see the tool-degrade row | User turn; the round's raw request row attached to **no action**, its `error` this app's verdict (the read failure, the parse failure, the ceiling) and its body sealed as the truncation it is; the hold settled through recovery (nothing parsed, so no in-band token is readable) | `Space(id)`, `SpaceIndex`?, `Record`; `Wallet` if the hold settled | `chat_path.rs` (`a_blocking_answer_past_the_read_ceiling_is_refused_rather_than_parsed` — the padded complete object, from an engine; `an_assembled_answer_past_the_read_ceiling_is_refused` — the Eidola backend's stream past the ceiling; `a_blocking_body_cut_short_is_recorded_with_what_arrived`; `a_non_2xx_body_past_the_read_ceiling_is_refused_too` for both transports) |
 //! | `chat` — refund-from-body `process_refund` fails (including a refund naming an issuer key other than the spent credential's, which is refused rather than stored) | User turn; the credential stays `spending` | `Space(id)`, `SpaceIndex`? | `chat_path.rs` (`a_refund_naming_another_key_is_not_stored`) |
 //! | `chat_stream` (Ok arm) — `flush_attestations` fails | User turn | `Space(id)`, `SpaceIndex`? | No — `flush_attestations` is a no-op under the no-attestation seam |
+//! | `chat`/`chat_stream`/a chore/the proxy — against a **direct engine** (an Eidola backend whose role is `engine`): `prepare_turn` asks the node what it serves (`GET /v1/engine/info`, with its token) and refuses, before anything of the conversation is sent, no token (`EngineRefusal::NoToken`), weights this build's catalog does not serve (`UnknownWeights`), a model named other than by its weights (`UnpinnedModelName`), and on the compiled pins weights not bound to the pin the handshake satisfied (`UnboundPin`, asked again of every response's connection in `TurnPrep::send`); a refusal before admission is classified by its exact pair (`Misconfigured`, or `Overloaded`, retryable) | The posted user turn only: nothing billed, no request row for a refused discovery or an unbound connection | `Space(id)`, `SpaceIndex` (from post); never `Wallet`. Error is `AppError::EngineRefused` | `chat_path.rs` (`a_direct_engine_without_a_token_is_sent_nothing`, `a_direct_engine_serving_weights_outside_the_catalog_is_refused`, `a_direct_engines_refusals_before_admission_are_classified`); `engine_direct.rs` (`a_handshake_satisfying_a_pin_of_other_weights_is_refused`, `a_handshake_satisfying_no_pin_is_an_attestation_failure`) |
+//! | `chat`/`chat_stream` — a **direct engine's** stream, read strictly (`whole_answer::Strictness::Node`, every block through `stream_shape::StreamReader`): an `event: error` (`EngineRefusal::Failed`), a block it cannot read, silence past the idle bound (`Unresponsive`), or an end before `[DONE]` even after a finish reason | The posted user turn and the round's raw request row attached to **no action**, its `error` the failure; no generation | `Space(id)`, `SpaceIndex`?, `Record`; never `Wallet` | `chat_path.rs` (`a_direct_engines_stream_cut_before_done_is_never_an_answer`, `a_direct_engines_error_event_is_a_typed_failure`, both transports) |
+//! | `chat`/`chat_stream` — a **direct engine's** answer, a tool round, a continuation by the reader | Exactly a gateway turn's rows, with `credits_charged` 0, no credential nonce on any request row, and `action.model_sha256` the node's weights | `Space(id)`, `Record`; never `Wallet` | `chat_path.rs` (`a_direct_engines_turn_is_sent_what_its_node_accepts`, `a_direct_engines_stream_is_read_through_its_counting_chunks`, `a_direct_engines_tool_round_runs_through_the_loop`, `a_direct_engines_answer_at_its_limit_is_continued_by_the_reader`, `a_direct_engine_with_a_prefix_cache_is_sent_its_lineages_key`); `engine_direct.rs` (`a_turn_on_the_real_node_is_answered_directly`) |
 //! | `chat_stream` — the read stopped before the upstream's end: a mid-SSE read failure (`chunk` `Err`), one event past `MAX_SSE_EVENT_BYTES` (the frame buffer's ceiling, asked of each complete event before it is drained and of the residual after), or the whole stream past `MAX_ASSEMBLED_STREAM_BYTES` (its envelope, padding aside) | User turn; the round's raw request row attached to **no action**, its `error` the failure, its body sealed with a lower bound rather than a size (a read this app stopped knows how far it got); the hold settled — from a refund already seen in band, otherwise through recovery. No `inference`: the upstream never claimed a completion | `Space(id)`, `SpaceIndex`?, `Record`; `Wallet` if the hold settled. **Error is `AppError::Network`** | `chat_path.rs` (`mid_sse_abort_*`, `an_event_that_never_ends_fails_the_turn_rather_than_accumulating`, `an_oversized_complete_event_fails_the_turn`) |
 //! | `chat_stream` — the answer assembled from the stream (its deltas: content, reasoning, tool calls) passes `MAX_RESPONSE_BYTES`. Nothing more is kept or forwarded to the caller, and the stream is **read to its end**, where its refunds are; then the turn is refused `answer_past_ceiling`, as the blocking twin refuses an assembled answer past the ceiling. A stream whose envelope passes that ceiling while its answer does not is an ordinary answer | User turn; the round's raw request row attached to **no action**, its `error` the refusal, its body what the retention cap keeps of the whole stream; the hold settled from the stream's in-band refunds, recovery only for their absence. No `inference` | `Space(id)`, `SpaceIndex`?, `Record`; `Wallet` when the hold settled. **Error is `AppError::Network`** | `chat_path.rs` (`a_stream_past_the_read_ceiling_fails_the_turn` under `RefundMode::NotStored`; `a_stream_whose_envelope_passes_the_read_ceiling_is_an_answer` for the envelope) |
 //! | `chat` — non-2xx response, after `insert_request` | Space, user-message, request rows; a current `status='error'` inference generation | `Space(id)`, `SpaceIndex`?, `Record`; **plus `Space(room)` per other space the turn's attached references quote** (`Inner::announce_rooms_quoted_by` — a Revise's replicated edges make the error generation hide a delegation report, and nothing else can arm the room it unsettled) | `chat_path.rs` (`non_2xx_emits_record_and_space_*`); `subspace_driver.rs` (`a_failed_regeneration_arms_the_room_it_unsettled` for the quoted-rooms arm) |
@@ -81,11 +89,19 @@
 //! | `run_turn`/`run_turn_stream` — each request of a turn on a model whose catalog row declares a **prefix cache**, as the transport first asks for its body, after connection and attestation (`keyed_body` → `db::claim_prefix_cache_key`: the lineage's key reused or rotated) | The `prefix_cache_key` row for `(space, responding participant)`: `last_used_at` stamped, or the key minted or rotated (the old one overwritten, the log emptied). The key is bound to the weights hash the turn resolved to, so a followed tag that moved, or a continuation pinned to earlier weights, rotates it. Nothing for a request whose connection never opened, nor for a lineage closed, or switched to another model, since the turn was prepared; a failed or refused claim writes nothing and the request carries a one-use key stored nowhere | **None.** No surface reads a key, and none may; the turn's own emissions are unchanged | `chat_path.rs` (`a_keyed_turn_emits_exactly_what_an_unkeyed_one_does` — the whole emission sequence of a keyed turn equals an unkeyed one's; the lineage and rotation tests beside it, `no_key_reaches_two_weights_when_a_followed_tag_moves`) |
 //! | `archive_space` / `retire_participant` / `remove_space_participant` — a write that **ends a lineage** | Additionally, inside the same transaction, the keys of every lineage that can no longer send (`db::forget_unsendable_cache_keys`), each overwritten before it is deleted; the log emptied after commit when any went | **Unchanged** — the door's own emissions; no surface reads a key | `chat_path.rs` (`archiving_a_conversation_forgets_its_keys_and_leaves_no_copy_on_disk`, `a_participant_that_leaves_forgets_its_key_and_the_others_keep_theirs`, `a_shared_agent_that_leaves_one_space_or_retires_forgets_those_keys`) |
 //! | `switch_to_newer_weights` — a pinned participant with a `NewerAvailable` notice **re-pinned** to the weights its tag names now (the notice's one-click action) | The participant's `model_ref` (an owned agent) or this space's `override_model_ref` (a shared one), conditioned in the write's own `WHERE` on the model the notice was read from; the lineage's prefix-cache key forgotten by the schema trigger in that statement, the log emptied after | `Participants`. **Nothing** when the notice no longer applies (not a member, no such notice, or the model moved since it was read): `AppError::ModelNoticeStale`, nothing written | `chat_path.rs` (`a_pin_whose_tag_moved_can_switch_to_the_newer_weights`; `db::tests::a_model_premise_refuses_a_write_once_the_model_moved` for the conditioned write) |
+//! | `prepare_turn` (and a chore's or a proxied route's lease) on a **local** model — the change gate refuses: not added (`AppError::LocalModelNotDownloaded`), its file gone (`LocalModelMissing`), or its file's bytes no longer the accepted hash (`LocalModelChanged`) | The posted user turn; for a change, the found file's stat and hash on the model's row (`local_model.seen_*`) and its engine stopped. Nothing sent, no request row, no generation | `Space(id)`, `SpaceIndex` (from post); `LocalModels` when the gate hashed or recorded a change. **No `Record`, no `Wallet`** | `local_models.rs` (`a_local_answer_records_its_hash_and_an_accepted_change_is_an_update`, `local_chat_with_missing_model_is_typed_error`, `an_ollama_tag_that_moved_blocks_until_its_new_weights_are_accepted`) |
+//! | A local turn's model-call actions | `action.model_sha256` = the model's accepted hash, in each action's own transaction, as an Eidola turn records its weights | As the turn's own rows; `Participants` when that hash moves the participant's last recorded one in the space | `local_models.rs` (`a_local_answer_records_its_hash_and_an_accepted_change_is_an_update`); `chat_path.rs` (`a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused`, both builds) |
+//! | `accept_local_model_change` / `forget_local_model` / `delete_local_model` (a row) | The model's row (its accepted hash moved, or the row gone, with a managed file) | `LocalModels`, `Participants` (a local participant's notices read the row) | `local_models.rs` (`an_ollama_tag_that_moved_blocks_until_its_new_weights_are_accepted`, `delete_removes_files_and_emits`) |
 //! | `dismiss_model_update` — an `Updated` notice **dismissed** | The `model_update_ack` row for `(space, participant, selection)`: the weights the tag names now | `Participants`. **Nothing** when there is no such notice any more: `AppError::ModelNoticeStale`, nothing written | `chat_path.rs` (`a_moved_tags_update_notice_is_shown_and_can_be_dismissed`) |
 //! | `update_backend` on the **eidola** row (base URL, measurements, hardware CAs) | In one transaction with the configuration write, every key minted under another trust domain (`db::forget_cache_keys_outside`), overwritten first; the log emptied after commit when any went. A write that changed nothing keeps every key; a failure in either step rolls both back | `Backends` after commit, as before; **nothing** when the transaction rolled back | `chat_path.rs` (`a_key_never_crosses_from_one_trust_domain_to_another`, `a_configuration_write_and_its_key_cleanup_are_one_transaction`) |
 //! | `chat`/`chat_stream` (and a chore, and a proxied turn) — the send fails **before any byte of the request was written** (`transport::Error::never_left`: no connection opened — a dial Tor, a SOCKS proxy or TCP could not complete, a TLS handshake or an attestation refused, a client that could not be built (the SOCKS pool empty included) — or the barrier or the deferred body refused it) | The posted user turn; the round's hold **released**: each input's spend row deleted in one transaction (`db::release_unsent_spend`), so its credential is `active` again with its whole balance and nothing is asked of the gateway (no recovery, no fee). A release that fails to commit falls back to recovery | `Wallet` (at the spend start, and again at the release), `Space(id)`. Error is the transport's, `AppError::Tor` when Tor could not carry it, `AppError::Socks` when the SOCKS pool could not | `chat_path.rs` (`a_request_that_never_left_releases_its_hold`, blocking and streaming, a Tor and a SOCKS dial failure); `tor_transport.rs` (`a_failed_tor_dial_fails_with_its_reason_and_sends_nothing`); `socks_transport.rs` (`a_failed_socks_dial_fails_with_its_reason_and_sends_nothing`) |
 //! | `set_backend_transport` (`update_backend` with a `transport`) on the **eidola** row, or `set_transport_default` (the profile's transport, which the eidola row follows while it says `default`) | The setting, in one transaction with the forgetting of every prefix-cache key minted under another trust domain (the resolved transport is part of it); every pooled client retired after commit; the Tor client, if one exists and nothing resolves to Tor any longer, put in soft dormancy. Refused before anything is written where the core cannot carry Tor (`AppError::TransportUnsupported`); a profile change that changes nothing writes nothing | `Backends`; **nothing** on a refusal | `tor_transport.rs` (`a_transport_change_retires_pooled_clients_and_rotates_keys`, `a_change_of_the_profiles_transport_retires_pooled_clients_and_rotates_keys`, `tor_is_refused_where_the_core_cannot_carry_it`) |
-//! | `set_backend_transport` / `update_backend` on an **openai** row (its transport or URL) | The row; its kept Tor dialer dropped after commit, Tor put to sleep if nothing resolves to it any longer. Refused before anything is written for a non-direct resolution at a plain or local URL (`AppError::TransportTargetRefused`) or one the core cannot carry (`TransportUnsupported`); a `llamacpp` row refuses any transport but `direct` (`Config`) | `Backends`; **nothing** on a refusal | `tor_transport.rs` (`a_non_direct_external_backend_refuses_plain_and_local_urls`, `an_external_backend_over_tor_keeps_one_isolation_group`) |
+//! | `set_account_credentials(backend, …)` / `reset_account(backend)` / `set_domain_separator(backend, …)` (the account beside an Eidola backend's row) | The `backend_account` row and the core's copy of it, in one step; a link only where none is linked | `Config` when a link, a reset of a linked account or a separator write committed; **nothing** for a refused link (one already linked, or a backend that is not an Eidola one) or a reset of nothing | `set_account_credentials_emits_config`, `reset_account_emits_config`, `an_account_write_that_changes_nothing_emits_nothing`, `set_domain_separator_emits_config` |
+//! | `update_backend` on an **Eidola** row that moves which backends the compiled catalog describes (a trusted-measurement override added to a row on the build's own measurements, or the last one removed), or a removal of such a row | The row; the registry's copy refreshed (`announce_backend_write`) | `Backends`, then `Participants` — the write changes whether a participant's model notices, identity and pins apply; a write that leaves the described set as it was emits `Backends` alone | `backends.rs` (`eidola_row_owns_connection_and_trust_bundle`), `eidola_backends.rs` (`removing_a_described_backend_tells_the_roster`) |
+//! | `add_backend` of an **Eidola gateway** (kind `eidola`: every trust column NULL, its URL the one override it may start with, transport `default`), or a revival of a removed row of the same id and kind that holds nothing (its leftover separator-only account row deleted) | The row, and the core's copy of the registry (`announce_backend_write`) | `Backends`, then `Participants` for a gateway on the build's own measurements (it moves which backends the catalog describes); **nothing** for a refusal: the seeded or a live id, an API key or model list, a URL that is not http(s), another kind's removed id (`Config`), or a removed row that still holds an account or wallet rows (`AppError::BackendRestorable`) | `eidola_backends.rs` (`an_added_gateway_starts_on_the_builds_pins_and_is_spelled_qualified`, `a_gateway_holding_nothing_is_removed_plainly_and_revived_afresh`, `a_gateway_holding_an_account_is_removed_only_when_asked_and_restored_whole`) |
+//! | `remove_backend` / `remove_backend_keeping_holdings` — a backend the reader added | In one transaction: what it holds read (`db::backend_holdings`), the soft removal, its proxy exposure dropped and every prefix-cache key of it forgotten (overwritten first; the log emptied after commit when any went); after commit its engines, pooled clients, proxy lineages and kept dialers retired. Its account and wallet stay | `Backends`, `Participants` where the catalog described it (`announce_backend_write`), `Proxy`; **nothing** for the plain door on a backend holding an account or wallet rows (`AppError::BackendHeld`, carrying them), for the built-ins (`Config`) or an id not live (`NotConfigured`) | `eidola_backends.rs` (`a_gateway_holding_an_account_is_removed_only_when_asked_and_restored_whole`, `removing_a_gateway_forgets_its_keys_and_clients_only`); `proxy.rs` (`a_removed_backend_takes_its_exposure_with_it`) |
+//! | `restore_backend` — a removed backend brought back as it was | `removed_at` cleared, every other column as it stood; its account and wallet resolve again | `Backends`, `Participants` where the catalog describes it (`announce_backend_write`); **nothing** for an id that is live or was never configured (`NotConfigured`) | `eidola_backends.rs` (`a_gateway_holding_an_account_is_removed_only_when_asked_and_restored_whole`, `a_hold_stranded_at_removal_is_recovered_after_restore`) |
+//! | `set_backend_transport` / `update_backend` on an **openai** row (its transport or URL) | The row; its kept Tor dialer dropped after commit, Tor put to sleep if nothing resolves to it any longer. Refused before anything is written for a non-direct resolution at a plain or local URL (`AppError::TransportTargetRefused`) or one the core cannot carry (`TransportUnsupported`); the `local` row refuses any transport (`Config`) | `Backends`; **nothing** on a refusal | `tor_transport.rs` (`a_non_direct_external_backend_refuses_plain_and_local_urls`, `an_external_backend_over_tor_keeps_one_isolation_group`) |
 //! | The Tor client's status moves in a way a surface would show (its state, a blockage's reason, progress by ten points) | Nothing durable: the state is held in memory | `Tor` — **`Unattended`** | `tor.rs` (`a_status_change_is_announced_only_when_a_surface_would_show_it`) |
 //! | A write to the **SOCKS pool** (`add_socks_proxy`, `remove_socks_proxy`, `set_socks_preset`, `refresh_socks_preset`, and the background fetch of a preset's list a day old, which is **`Unattended`**) | The pool's rows and the preset, in one transaction with the forgetting of every prefix-cache key outside the trust domain the eidola backend resolves to after it (the pool's digest is part of a `socks5h` domain); when the pool's membership or credentials moved, every pooled client retired and every external backend's dialer through the pool dropped after commit. Refused before anything is written for the connected VPN server's proxy (`Config`), where the core cannot carry the transport (`TransportUnsupported`), or when a provider's list fails to fetch or names no proxies | `Backends`; **nothing** on a refusal | `socks_transport.rs` (`a_pool_change_retires_pooled_clients_and_rotates_keys`, `a_preset_fills_the_pool_from_the_providers_list`, `the_connected_servers_proxy_is_never_added`, `socks_is_refused_where_the_core_cannot_carry_it`) |
 //!
@@ -199,16 +215,18 @@
 //! `respond_stream_failure_keeps_single_post`), which assert the
 //! no-duplicate-post and no-`SpaceIndex` distinctions.
 //!
-//! **Local turns (`local/<slug>` models).** `prepare_turn` routes these to the
-//! loopback llama.cpp engine with `TurnPrep.spend = None`: no credential is
-//! provisioned, no `Authorization` header is sent, and every `Wallet` emission
-//! above is skipped (spend-start, refund-recovery, and the success emission are
-//! all gated on `spend`). The rows otherwise apply unchanged — same
-//! `Space`/`SpaceIndex`/`Record` placement. A local model that is not loaded
-//! fails in the routing step (typed `AppError::LocalModel`, post surviving) — executed
-//! in `tests/local_models.rs` (`local_blocking_chat_has_no_spend_no_auth_no_wallet`,
+//! **Local turns (`<slug>@local` models).** `prepare_turn` passes the change
+//! gate (the rows above) and routes these to the loopback llama.cpp engine
+//! with `TurnPrep.spend = None`: no credential is provisioned, no
+//! `Authorization` header is sent, and every `Wallet` emission above is
+//! skipped (spend-start, refund-recovery, and the success emission are all
+//! gated on `spend`). The rows otherwise apply unchanged — same
+//! `Space`/`SpaceIndex`/`Record` placement. A local model that is not added
+//! fails in the routing step (typed `AppError::LocalModelNotDownloaded`, post
+//! surviving) — executed in `tests/local_models.rs`
+//! (`local_blocking_chat_has_no_spend_no_auth_no_wallet`,
 //! `local_streaming_chat_streams_and_persists_without_wallet`,
-//! `local_chat_with_unloaded_model_is_typed_error`). The local-domain
+//! `local_chat_with_missing_model_is_typed_error`). The local-domain
 //! lifecycle emissions (`Change::LocalModels` on download start / throttled
 //! progress / completion / failure / delete / engine load / ready / unload /
 //! crash) are asserted there too and never touch the chat-domain rows.
@@ -372,7 +390,7 @@ fn set_base_url_emits_backends() {
         let mut rx = core.subscribe_changes();
 
         core.runtime()
-            .block_on(core.set_base_url("https://example.com".into()))
+            .block_on(core.set_base_url("eidola", "https://example.com".into()))
             .unwrap();
         let changes = drain(&mut rx);
         assert!(
@@ -555,12 +573,12 @@ fn clear_base_url_override_emits_backends() {
     run_in_thread(|| {
         let (core, _dir) = make_core();
         core.runtime()
-            .block_on(core.set_base_url("https://example.com".into()))
+            .block_on(core.set_base_url("eidola", "https://example.com".into()))
             .unwrap();
 
         let mut rx = core.subscribe_changes();
         core.runtime()
-            .block_on(core.clear_base_url_override())
+            .block_on(core.clear_base_url_override("eidola"))
             .unwrap();
         let changes = drain(&mut rx);
         assert!(
@@ -575,7 +593,8 @@ fn set_account_credentials_emits_config() {
     let (core, _dir) = make_core();
     let mut rx = core.subscribe_changes();
 
-    core.set_account_credentials("id123".into(), "secret456".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "id123".into(), "secret456".into()))
         .unwrap();
     let changes = drain(&mut rx);
     assert!(
@@ -584,14 +603,68 @@ fn set_account_credentials_emits_config() {
     );
 }
 
+/// A link refused because an account is already linked writes nothing and
+/// emits nothing; nor does a reset with nothing linked, nor a link to a
+/// backend that is not an Eidola one.
+#[test]
+fn an_account_write_that_changes_nothing_emits_nothing() {
+    let (core, _dir) = make_core();
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "id123".into(), "secret456".into()))
+        .unwrap();
+    let mut rx = core.subscribe_changes();
+    assert!(
+        core.runtime()
+            .block_on(core.set_account_credentials("eidola", "id2".into(), "s2".into()))
+            .is_err()
+    );
+    assert!(
+        core.runtime()
+            .block_on(core.set_account_credentials("local", "id2".into(), "s2".into()))
+            .is_err()
+    );
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .unwrap();
+    let _ = drain(&mut rx);
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .unwrap();
+    assert!(drain(&mut rx).is_empty(), "a reset of nothing emitted");
+}
+
+/// The domain-separator override is an account write: it emits `Config`.
+#[test]
+fn set_domain_separator_emits_config() {
+    let (core, _dir) = make_core();
+    let mut rx = core.subscribe_changes();
+    core.runtime()
+        .block_on(core.set_domain_separator(
+            "eidola",
+            Some("ACT-v1:eidola:inference:staging:2026-03-05".into()),
+        ))
+        .unwrap();
+    assert!(drain(&mut rx).contains(&Change::Config));
+    assert_eq!(
+        core.runtime()
+            .block_on(core.account_state("eidola"))
+            .unwrap()
+            .domain_separator,
+        "ACT-v1:eidola:inference:staging:2026-03-05"
+    );
+}
+
 #[test]
 fn reset_account_emits_config() {
     let (core, _dir) = make_core();
-    core.set_account_credentials("id123".into(), "secret456".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "id123".into(), "secret456".into()))
         .unwrap();
 
     let mut rx = core.subscribe_changes();
-    core.reset_account().unwrap();
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .unwrap();
     let changes = drain(&mut rx);
     assert!(
         changes.contains(&Change::Config),
@@ -1558,9 +1631,12 @@ fn set_account_credentials_followed_by_reset_emits_config_each_time() {
     let (core, _dir) = make_core();
     let mut rx = core.subscribe_changes();
 
-    core.set_account_credentials("id1".into(), "sec1".into())
+    core.runtime()
+        .block_on(core.set_account_credentials("eidola", "id1".into(), "sec1".into()))
         .unwrap();
-    core.reset_account().unwrap();
+    core.runtime()
+        .block_on(core.reset_account("eidola"))
+        .unwrap();
 
     let changes = drain(&mut rx);
     let config_count = changes.iter().filter(|c| **c == Change::Config).count();

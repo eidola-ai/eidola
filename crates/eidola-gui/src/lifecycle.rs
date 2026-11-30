@@ -264,15 +264,13 @@ pub fn close_all_windows(cx: &mut App) {
 /// **It enumerates the live engine registry, not a model snapshot.**
 /// `AppCore::shutdown_engines` is synchronous, infallible and touches no
 /// filesystem — which is the whole reason it exists rather than a loop over
-/// `local_models_state`. That snapshot is *reconstructed by scanning* the
-/// managed models directory and every `llamacpp` backend's directory (a
-/// `read_dir`, a `stat` and a sidecar read per `.gguf`, plus a DB round trip
-/// to list the backends), consulting the engine map only to decorate a file
-/// it already found. So an engine whose backing `.gguf` was renamed or
-/// deleted mid-session is *absent* from it while its subprocess is very much
-/// alive, a `Result` means an unreadable directory could skip the sweep
-/// entirely, and a large or slow directory could spend the whole budget on
-/// I/O before killing anything. On a quit path none of that is acceptable.
+/// `local_models_state`. That snapshot is built from the added models' rows
+/// (a DB round trip, and a `stat` of every model's file), consulting the
+/// engine map only to decorate a row it already has. So an engine whose model
+/// was forgotten mid-session is *absent* from it while its subprocess is very
+/// much alive, a `Result` means a failed read could skip the sweep entirely,
+/// and a slow disk could spend the whole budget on I/O before killing
+/// anything. On a quit path none of that is acceptable.
 ///
 /// Signalling is not reaping — the supervisor task owns the child — so the
 /// hook yields briefly afterwards to let the runtime run them. The timer is on

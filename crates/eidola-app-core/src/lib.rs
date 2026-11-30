@@ -1,9 +1,11 @@
+pub mod accounts;
 pub mod backends;
 pub mod changes;
 mod client_pool;
 pub mod config;
 pub mod db;
 pub mod decline;
+pub mod direct_engine;
 pub mod discovery;
 mod durability;
 pub mod error;
@@ -53,23 +55,25 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub use accounts::AccountState;
 pub use backends::{
-    BackendInfo, BackendKind, BackendTransport, BackendUpdate, EIDOLA_BACKEND_ID, LOCAL_BACKEND_ID,
-    ModelRef, NewBackend, TransportSetting, TransportTargetRefusal, parse_model_ref,
-    qualified_model_id,
+    BackendHoldings, BackendInfo, BackendKind, BackendTransport, BackendUpdate, EIDOLA_BACKEND_ID,
+    EidolaRole, LOCAL_BACKEND_ID, ModelRef, NewBackend, NewEngineBackend, Removal,
+    TransportSetting, TransportTargetRefusal, parse_model_ref, qualified_model_id,
 };
 use changes::{BroadcastSource, Change, ChangeSource};
 use config::Config;
 pub use config::DEFAULT_TEMPLATE_ID;
 pub use db::HUMAN_PARTICIPANT_ID;
+pub use direct_engine::EngineRefusal;
 /// The Eidola model reference grammar (`tag`, `tag@sha256:<hex>`,
 /// `sha256:<hex>`), shared with the gateway.
 pub use eidola_common::model_reference;
 use error::{AppError, IssuerKeyRefusal};
 pub use local_models::{
-    ExternalEngineBackend, LOCAL_MODEL_CATALOG, LocalCatalogEntry, LocalModelInfo,
-    LocalModelStatus, LocalModelsState, ModelDownloadTarget, RunningEngine,
-    catalog_entry_for_model_ref, resolve_model_download,
+    DetectedLocalModel, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelSource,
+    LocalModelSpec, LocalModelStatus, LocalModelsState, ModelDownloadTarget, RunningEngine,
+    resolve_model_download,
 };
 pub use socks::{
     SocksCredentials, SocksEndpoint, SocksFailure, SocksPoolInfo, SocksPreset, SocksProvider,
@@ -93,9 +97,10 @@ use utility::clip_middle;
 
 /// Snapshot of the current config for display.
 ///
-/// Purely config-backed (resolvable without the database). The eidola
-/// connection + trust bundle (base URL, trusted measurements, hardware CAs)
-/// moved to the `eidola` backend row — see [`EidolaTrust`] and
+/// Resolvable without reading the database: the config file, and the core's
+/// in-memory copy of the default Eidola backend's account. An Eidola
+/// backend's connection + trust bundle (base URL, trusted measurements,
+/// hardware CAs) is on its backend row — see [`EidolaTrust`] and
 /// [`AppCore::eidola_trust`].
 #[derive(Clone, Debug)]
 pub struct ConfigState {
@@ -106,12 +111,18 @@ pub struct ConfigState {
     /// async [`AppCore::default_model`] instead (a nested `block_on` in
     /// `config_state` panicked when called from inside the core runtime).
     pub default_template: String,
+    /// The default Eidola backend's (`eidola`) account, from the core's copy
+    /// of the database's account rows ([`accounts`]), which each account
+    /// write refreshes as it commits; none before the database has opened.
+    /// [`AppCore::account_state`] reads any backend's from the database.
     pub has_account: bool,
     pub has_account_secret: bool,
-    /// Locally configured account id, shown by trusted clients for copy/audit.
+    /// The linked account id, shown by trusted clients for copy/audit.
     pub account_id: Option<String>,
-    /// Locally configured account secret, shown by trusted clients for copy.
+    /// The linked account secret, shown by trusted clients for copy.
     pub account_secret: Option<String>,
+    /// The domain separator the default Eidola backend's issuer keys are
+    /// checked under.
     pub domain_separator: String,
     /// The resolved circadian day/night axis (`appearance` override if set,
     /// otherwise `system`).
@@ -167,6 +178,59 @@ pub struct EidolaTrust {
     pub has_hardware_intermediate_ca: bool,
     /// The custom intermediate-CA PEM override, if set (`None` = vendor chain).
     pub hardware_intermediate_ca_pem: Option<String>,
+}
+
+/// A direct engine's resolved connection + trust bundle (see
+/// [`AppCore::engine_trust`]): its URL (always its own), the pins its
+/// handshakes are verified against — the engine pins compiled into this build
+/// unless the row overrides them — and its hardware-CA overrides. Whether a
+/// token is set, never the token.
+#[derive(Clone, Debug)]
+pub struct EngineTrust {
+    pub base_url: String,
+    pub has_token: bool,
+    /// The pins a handshake must satisfy.
+    pub trusted_pins: Vec<EnginePinInfo>,
+    /// Whether `trusted_pins` is the row's override list (`true`) or the
+    /// compiled engine pins (`false`).
+    pub pins_are_override: bool,
+    /// The engine pins compiled into this build, each with the weights it is
+    /// bound to: present whatever the override state, for audit and to re-add
+    /// beside pins of the reader's own.
+    pub compiled_pins: Vec<EnginePinInfo>,
+    pub has_hardware_root_ca: bool,
+    pub hardware_root_ca_pem: Option<String>,
+    pub has_hardware_intermediate_ca: bool,
+    pub hardware_intermediate_ca_pem: Option<String>,
+}
+
+/// One pin of a direct engine: its launch identity, the GPUs it requires
+/// evidence of, the whole pin as the JSON `AppCore::trust_engine_pin` reads,
+/// and (for a compiled pin) the weights hash it is bound to.
+#[derive(Clone, Debug)]
+pub struct EnginePinInfo {
+    pub measurement: MeasurementInfo,
+    pub expected_gpus: Option<u32>,
+    pub pin_json: String,
+    pub weights_sha256: Option<String>,
+}
+
+impl EnginePinInfo {
+    fn of(pin: &tinfoil_verifier::AllowedMeasurement, weights_sha256: Option<&str>) -> Self {
+        Self {
+            measurement: MeasurementInfo::of(&config::TrustedMeasurement::from_pin(pin.clone())),
+            expected_gpus: pin.expected_gpus,
+            pin_json: serde_json::to_string(pin).expect("a pin serializes"),
+            weights_sha256: weights_sha256.map(str::to_string),
+        }
+    }
+}
+
+/// What a backend serves as a direct engine, for [`AppCore::model_pins`].
+enum EngineServes {
+    NotAnEngine,
+    Undiscovered,
+    Weights(String),
 }
 
 /// The TEE a trusted server launch identity is for.
@@ -2045,6 +2109,11 @@ const ISSUANCE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// [`ISSUANCE_REQUEST_TIMEOUT`], and this bounds their sum.
 const PROVISION_PASS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
+/// How often the provisioner's supervisor reads the registry for an Eidola
+/// backend it has no loop for (one added or restored since): a read of the
+/// local database, sending nothing. At most the shortest look interval.
+const PROVISION_DISCOVER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// What one pass of the provisioner did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProvisionOutcome {
@@ -2318,6 +2387,27 @@ impl ToolPolicy {
     }
 }
 
+/// One async gate per backend id, made on first use: a critical section per
+/// Eidola backend, so work at two gateways never waits on the other.
+#[derive(Default)]
+pub(crate) struct BackendGates(
+    Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+);
+
+impl BackendGates {
+    /// Wait for `backend`'s gate.
+    pub(crate) async fn lock(&self, backend: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(backend.to_string())
+            .or_default()
+            .clone();
+        gate.lock_owned().await
+    }
+}
+
 // ============================================================================
 // Inner — shared state used by AppCore, wrapped in Arc so it can move into
 // spawned futures on the owned tokio runtime.
@@ -2334,6 +2424,24 @@ struct Inner {
     /// load through the rename that publishes the save (see
     /// [`Inner::update_config`]).
     config_write: Mutex<()>,
+    /// The one lock under which the in-memory copy of the registry is
+    /// written ([`accounts::RegistryLock`]): every refresh takes it, and every
+    /// account write holds it from its database write through the refresh
+    /// that follows, so copies are published in the order they were read.
+    registry_write: tokio::sync::Mutex<accounts::RegistryLock>,
+    /// Each Eidola backend's account setup, as a reader's setup session left
+    /// it ([`AppCore::enter_account_setup`]); held across the enable or
+    /// disable it decides, so setup steps are taken one at a time.
+    account_setups: tokio::sync::Mutex<std::collections::HashMap<String, accounts::AccountSetup>>,
+    /// Where [`AppCore::account_setup_ticket`] counts from.
+    account_setup_tickets: std::sync::atomic::AtomicU64,
+    /// A refresh to stop between its two reads, for a test that stands a
+    /// write in that gap ([`AppCore::test_pause_next_registry_refresh`]).
+    #[cfg(feature = "test-support")]
+    registry_pause: Mutex<Option<accounts::RefreshPause>>,
+    /// The registry as this process last committed it, for the synchronous
+    /// readers ([`accounts::RegistryMirror`]).
+    registry: std::sync::RwLock<accounts::RegistryMirror>,
     data_dir: PathBuf,
     /// Where the config, the update state and the database are read and
     /// written: the filesystem, or a host's files ([`storage`]).
@@ -2356,6 +2464,20 @@ struct Inner {
     /// replaces it (`test_set_model_catalog`), because the shipped catalog is
     /// empty until the first model is pinned.
     model_catalog: std::sync::RwLock<&'static [model_catalog::CatalogRow]>,
+    /// The engines this core may talk to directly: the compiled engine pins
+    /// and the capabilities of the rows they serve. Only a test replaces it
+    /// (`test_set_engine_catalog`): a development node's weights are in no
+    /// catalog.
+    engine_catalog: std::sync::RwLock<Arc<direct_engine::EngineCatalog>>,
+    /// The weights each direct engine was last found serving, by backend id:
+    /// set by a discovery that passed, dropped by one that failed and by
+    /// every backend write ([`Inner::announce_backend_write`]). What
+    /// [`AppCore::model_pins`] offers for an engine, which serves one model.
+    engine_served: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The liveness bounds this core holds direct engines to
+    /// ([`direct_engine::EngineLiveness`]): the defaults, shortened only by a
+    /// test (`test_set_engine_liveness`).
+    engine_liveness: std::sync::Mutex<direct_engine::EngineLiveness>,
     /// Runtime local-inference state (downloads in flight, running
     /// llama.cpp engines). `Arc` so core-owned transfer/supervisor tasks
     /// can hold it beyond the initiating call.
@@ -2368,20 +2490,27 @@ struct Inner {
     /// another active credential, auto-allocates fresh from balance (the
     /// pool), or waits bounded for an in-flight refund. Held only around the
     /// provisioning step in `prepare_turn`; the HTTP request runs outside it.
-    spend_gate: tokio::sync::Mutex<()>,
+    /// **One per Eidola backend** ([`BackendGates`]): a backend's inputs are
+    /// its own by the schema, so turns at two backends never contend for one,
+    /// and neither waits on the other.
+    spend_gate: BackendGates,
     /// Serializes every issuance this process makes — the explicit
     /// `account_allocate`, the just-in-time path inside the provisioning queue,
     /// the ahead-of-need provisioner, and the recovery of lost issuance
     /// responses — so two of them never convert credit for the same need, and
     /// a pending issuance is never retried while this process still has it in
     /// flight. Never held across a spend; the just-in-time path takes it under
-    /// `spend_gate`, nothing takes them in the other order.
-    issuance_gate: tokio::sync::Mutex<()>,
+    /// `spend_gate`, nothing takes them in the other order. **One per Eidola
+    /// backend**: an issuance, its pending record and the account it debits
+    /// are one backend's, so two backends' issuances never convert for one
+    /// need, and one gateway's slow issuance never holds up another's.
+    issuance_gate: BackendGates,
     /// Serializes recovery of stranded holds
     /// ([`Inner::recover_stranded_spends`]), so two callers never ask for,
-    /// and settle, the same hold at once.
-    spend_recovery_gate: tokio::sync::Mutex<()>,
-    /// Latch so `start_credential_provisioner` spawns at most one loop.
+    /// and settle, the same hold at once. One per Eidola backend: a hold is
+    /// one backend's.
+    spend_recovery_gate: BackendGates,
+    /// Latch so `start_credential_provisioner` spawns at most one supervisor.
     provisioner_started: std::sync::atomic::AtomicBool,
     /// The provisioner's look interval bounds in milliseconds (see
     /// [`PROVISION_CHECK_MIN`]); only a test moves them.
@@ -2641,6 +2770,10 @@ struct Inner {
     /// test can hold the write and its cleanup to one transaction.
     #[cfg(feature = "test-support")]
     fail_cache_key_cleanup: std::sync::atomic::AtomicBool,
+    /// Make every account write fail, so a test can stand an account the
+    /// server created that the database could not keep.
+    #[cfg(feature = "test-support")]
+    pub(crate) fail_account_writes: std::sync::atomic::AtomicBool,
     /// The calendar issuer key windows are checked against. A release build
     /// has no field here and reads [`ISSUER_CALENDAR`], the one the gateway
     /// uses; under `test-support` a test may stand a boundary seconds from
@@ -2717,13 +2850,6 @@ impl Inner {
         self.files.load_config(&self.config_path)
     }
 
-    /// The config a setter is about to rewrite whole: see
-    /// [`Config::load_for_update`] (an unreadable file refuses the write
-    /// rather than reading as defaults the save would then persist).
-    fn load_config_for_update(&self) -> Result<Config, AppError> {
-        self.files.load_config_for_update(&self.config_path)
-    }
-
     /// Rewrite the config: load it strictly, apply `change`, save it whole —
     /// under this core's config lock for the whole span. The lock is per
     /// `AppCore`, which is per profile: the database's exclusive lock refuses
@@ -2748,15 +2874,6 @@ impl Inner {
         let mut cfg = self.files.load_config_for_update(&self.config_path)?;
         change(&mut cfg)?;
         self.files.save_config(&cfg, &self.config_path)
-    }
-
-    fn require_credentials<'a>(&self, cfg: &'a Config) -> Result<(&'a str, &'a str), AppError> {
-        match (&cfg.account_id, &cfg.account_secret) {
-            (Some(id), Some(secret)) => Ok((id, secret)),
-            _ => Err(AppError::NotConfigured {
-                message: "account not configured".into(),
-            }),
-        }
     }
 
     /// The **live** default-template id: the configured `default_template` when
@@ -2996,6 +3113,48 @@ impl Inner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// What `backend`, as the registry last read it, serves as a direct
+    /// engine ([`Inner::engine_served`]).
+    fn engine_serves(&self, backend: &str) -> EngineServes {
+        if !self.registry_engine(backend) {
+            return EngineServes::NotAnEngine;
+        }
+        match self
+            .engine_served
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(backend)
+        {
+            Some(sha256) => EngineServes::Weights(sha256.clone()),
+            None => EngineServes::Undiscovered,
+        }
+    }
+
+    /// The liveness bounds this core holds direct engines to.
+    fn engine_liveness(&self) -> direct_engine::EngineLiveness {
+        *self
+            .engine_liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forget what every direct engine was found serving: a backend write may
+    /// have pointed one elsewhere.
+    pub(crate) fn forget_engines_served(&self) {
+        self.engine_served
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// The engines this core may talk to directly ([`Inner::engine_catalog`]).
+    fn engine_catalog(&self) -> Arc<direct_engine::EngineCatalog> {
+        self.engine_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     async fn db_conn(&self) -> Result<turso::Connection, AppError> {
         let database = self
             .db
@@ -3003,6 +3162,9 @@ impl Inner {
                 let database = self.files.open_database(&self.data_dir).await?;
                 self.forget_other_domains_cache_keys(&database).await;
                 self.sweep_pristine_spaces(&database).await;
+                if let Ok(conn) = db::connect(&database).await {
+                    self.refresh_registry(&conn).await;
+                }
                 Ok::<_, AppError>(database)
             })
             .await?;
@@ -3012,8 +3174,9 @@ impl Inner {
     }
 
     /// Forget every prefix-cache key minted under a trust domain other than
-    /// the one this process resolves, once per process — inside the
-    /// `OnceCell` initializer, before any turn can claim.
+    /// the one its backend resolves to in this process, and every key of a
+    /// backend that is gone, once per process — inside the `OnceCell`
+    /// initializer, before any turn can claim.
     ///
     /// **The trust domain can change with no write to the eidola row**: a
     /// build with another compiled-in server URL or measurement resolves
@@ -3029,11 +3192,22 @@ impl Inner {
     async fn forget_other_domains_cache_keys(&self, database: &turso::Database) {
         let forgotten = async {
             let conn = db::connect(database).await?;
-            let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID).await?;
             let network = backends::network(&conn).await?;
-            let domain = EidolaResolved::from_row(row.as_ref(), &network)?.cache_trust_domain();
+            let mut domains = Vec::new();
+            for row in accounts::eidola_backends(&conn).await? {
+                let domain =
+                    EidolaResolved::from_row(&row.id, Some(&row), &network)?.cache_trust_domain();
+                domains.push((row.id, domain));
+            }
             db::begin_write(&conn).await?;
-            let forgotten = match db::forget_cache_keys_outside(&conn, &domain).await {
+            let forget = async {
+                let mut n = db::forget_cache_keys_of_gone_backends(&conn).await?;
+                for (backend, domain) in &domains {
+                    n += db::forget_cache_keys_outside(&conn, backend, domain).await?;
+                }
+                Ok::<u64, AppError>(n)
+            };
+            let forgotten = match forget.await {
                 Ok(n) => {
                     conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
                     n
@@ -3082,20 +3256,55 @@ impl Inner {
         }
     }
 
-    /// Load the `eidola` backend row and resolve its connection + trust
-    /// bundle against the embedded trust-root pin. This is the single place
-    /// URL / measurements / hardware CAs are sourced now that they live on
-    /// the row instead of `Config`.
-    async fn eidola_resolved(&self) -> Result<EidolaResolved, AppError> {
+    /// Load Eidola backend `backend`'s row and resolve its connection +
+    /// trust bundle against the embedded trust-root pin. This is the single
+    /// place URL / measurements / hardware CAs are sourced. Refused for a
+    /// backend that is not an Eidola one or has been removed, so nothing is
+    /// sent to a configuration the reader took away; the seeded `eidola` backend
+    /// resolves to the pin even before its row exists.
+    async fn eidola_resolved(&self, backend: &str) -> Result<EidolaResolved, AppError> {
+        let resolved = self.eidola_backend_resolved(backend).await?;
+        if resolved.role == backends::EidolaRole::Engine {
+            return Err(AppError::Config {
+                message: format!(
+                    "backend `{backend}` is a direct engine: it has no account, wallet or \
+                     catalog of a gateway"
+                ),
+            });
+        }
+        Ok(resolved)
+    }
+
+    /// [`Self::eidola_resolved`] for an Eidola backend of either role: what
+    /// its trust bundle and its requests are resolved from.
+    async fn eidola_backend_resolved(&self, backend: &str) -> Result<EidolaResolved, AppError> {
         let conn = self.db_conn().await?;
-        let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID).await?;
-        EidolaResolved::from_row(row.as_ref(), &backends::network(&conn).await?)
+        let row = db::get_backend(&conn, backend).await?;
+        match &row {
+            Some(row) if row.kind != backends::BackendKind::Eidola.as_str() => {
+                return Err(AppError::Config {
+                    message: format!("backend `{backend}` is not an Eidola backend"),
+                });
+            }
+            Some(row) if row.removed_at.is_some() => {
+                return Err(AppError::NotConfigured {
+                    message: format!("backend `{backend}` has been removed"),
+                });
+            }
+            None if backend != backends::EIDOLA_BACKEND_ID => {
+                return Err(AppError::NotConfigured {
+                    message: format!("no backend named `{backend}` is configured"),
+                });
+            }
+            _ => {}
+        }
+        EidolaResolved::from_row(backend, row.as_ref(), &backends::network(&conn).await?)
     }
 
     /// The public [`EidolaTrust`] DTO: the resolved bundle plus the
     /// override-vs-pin honesty flags the UIs render.
-    async fn eidola_trust(&self) -> Result<EidolaTrust, AppError> {
-        let resolved = self.eidola_resolved().await?;
+    async fn eidola_trust(&self, backend: &str) -> Result<EidolaTrust, AppError> {
+        let resolved = self.eidola_resolved(backend).await?;
         let to_info = MeasurementInfo::of;
         Ok(EidolaTrust {
             base_url: resolved.base_url.clone(),
@@ -3113,14 +3322,52 @@ impl Inner {
         })
     }
 
+    /// Direct engine `backend`'s [`EngineTrust`]. Refused for any other
+    /// backend.
+    async fn engine_trust(&self, backend: &str) -> Result<EngineTrust, AppError> {
+        let resolved = self.eidola_backend_resolved(backend).await?;
+        if resolved.role != backends::EidolaRole::Engine {
+            return Err(AppError::Config {
+                message: format!("backend `{backend}` is not a direct engine"),
+            });
+        }
+        let catalog = self.engine_catalog();
+        let compiled_pins: Vec<EnginePinInfo> = catalog
+            .pins
+            .iter()
+            .map(|p| EnginePinInfo::of(&p.pin, Some(&p.weights_sha256)))
+            .collect();
+        let trusted_pins = if resolved.measurements_are_override {
+            resolved
+                .measurements
+                .iter()
+                .map(|m| EnginePinInfo::of(&m.allowed(), None))
+                .collect()
+        } else {
+            compiled_pins.clone()
+        };
+        Ok(EngineTrust {
+            base_url: resolved.base_url.clone(),
+            has_token: resolved.engine_token.is_some(),
+            trusted_pins,
+            pins_are_override: resolved.measurements_are_override,
+            compiled_pins,
+            has_hardware_root_ca: resolved.hardware_root_ca.is_some(),
+            hardware_root_ca_pem: resolved.hardware_root_ca.clone(),
+            has_hardware_intermediate_ca: resolved.hardware_intermediate_ca.is_some(),
+            hardware_intermediate_ca_pem: resolved.hardware_intermediate_ca.clone(),
+        })
+    }
+
     /// Read the eidola row's raw enclave-measurement override list (the
     /// *stored* overrides, not the pin-resolved set). Empty when the column
     /// is NULL — the read-modify-write base for trust/untrust.
     async fn eidola_measurement_overrides(
         &self,
+        backend: &str,
     ) -> Result<Vec<config::TrustedMeasurement>, AppError> {
         let conn = self.db_conn().await?;
-        let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID).await?;
+        let row = db::get_backend(&conn, backend).await?;
         match row.and_then(|r| r.trusted_measurements) {
             Some(json) if !json.trim().is_empty() => {
                 serde_json::from_str(&json).map_err(|e| AppError::Database {
@@ -3135,8 +3382,15 @@ impl Inner {
     /// launch identity, digest and HOST_DATA). Returns whether it was newly
     /// added; an entry for the same identity under another guest policy is
     /// not added beside it.
-    async fn trust_measurement(&self, entry: config::TrustedMeasurement) -> Result<bool, AppError> {
-        let mut list = self.eidola_measurement_overrides().await?;
+    async fn trust_measurement(
+        &self,
+        backend: &str,
+        entry: config::TrustedMeasurement,
+    ) -> Result<bool, AppError> {
+        // The list is read and written back under the backend's own gate, so
+        // two edits of one backend's list never lose one another.
+        let _config = self.lock_backend_config(backend).await;
+        let mut list = self.eidola_measurement_overrides(backend).await?;
         let key = config::measurement_key(&entry);
         if list.iter().any(|m| config::measurement_key(m) == key) {
             return Ok(false);
@@ -3145,8 +3399,8 @@ impl Inner {
         let json = serde_json::to_string(&list).map_err(|e| AppError::Database {
             message: format!("failed to serialize trusted_measurements: {e}"),
         })?;
-        self.update_backend(
-            backends::EIDOLA_BACKEND_ID,
+        self.update_backend_locked(
+            backend,
             backends::BackendUpdate {
                 trusted_measurements: Some(Some(json)),
                 ..Default::default()
@@ -3159,8 +3413,9 @@ impl Inner {
     /// Remove a measurement (by its `<measurement>:<host_data>` key) from the
     /// eidola row's override list. Clears the column back to NULL (= pin)
     /// when the list empties. Returns whether a measurement was removed.
-    async fn untrust_measurement(&self, key: String) -> Result<bool, AppError> {
-        let mut list = self.eidola_measurement_overrides().await?;
+    async fn untrust_measurement(&self, backend: &str, key: String) -> Result<bool, AppError> {
+        let _config = self.lock_backend_config(backend).await;
+        let mut list = self.eidola_measurement_overrides(backend).await?;
         let Some(pos) = list.iter().position(|m| config::measurement_key(m) == key) else {
             return Ok(false);
         };
@@ -3174,8 +3429,8 @@ impl Inner {
                 })?,
             )
         };
-        self.update_backend(
-            backends::EIDOLA_BACKEND_ID,
+        self.update_backend_locked(
+            backend,
             backends::BackendUpdate {
                 trusted_measurements: Some(json),
                 ..Default::default()
@@ -3189,6 +3444,7 @@ impl Inner {
     /// `pem = None` clears back to the vendor chain.
     async fn set_hardware_ca(
         &self,
+        backend: &str,
         which: HardwareCa,
         pem: Option<String>,
     ) -> Result<(), AppError> {
@@ -3209,8 +3465,7 @@ impl Inner {
                 ..Default::default()
             },
         };
-        self.update_backend(backends::EIDOLA_BACKEND_ID, update)
-            .await
+        self.update_backend(backend, update).await
     }
 
     /// **The one constructor of every client that talks to the Eidola
@@ -3220,11 +3475,22 @@ impl Inner {
     /// arrives through the resolved configuration and reaches every caller
     /// here. Each call builds a new client; none is ever handed out twice
     /// (the pool keeps turn clients, never this).
+    ///
+    /// **A disabled gateway gets no client** ([`AppError::BackendDisabled`]):
+    /// the one place every request to a gateway passes, so "nothing is sent
+    /// to it" holds for every caller, a reader's explicit recovery included
+    /// (enabling it is how its in-flight credentials come back). Disabling
+    /// retires the pool's clients for it, so no kept client outlives it.
     async fn build_client(
         &self,
         eidola: &EidolaResolved,
         attestation_observer: Option<tinfoil_verifier::AttestationObserver>,
     ) -> Result<crate::transport::Client, AppError> {
+        if !eidola.enabled {
+            return Err(AppError::BackendDisabled {
+                backend: eidola.backend_id.clone(),
+            });
+        }
         #[cfg(feature = "test-support")]
         self.client_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3250,11 +3516,16 @@ impl Inner {
         // The server is pinned on the TEE its release names (or on the
         // overrides' own): evidence from any other is refused before it is
         // authenticated.
-        let allowed: Vec<tinfoil_verifier::AllowedMeasurement> = eidola
-            .measurements
-            .iter()
-            .map(config::TrustedMeasurement::allowed)
-            .collect();
+        let allowed: Vec<tinfoil_verifier::AllowedMeasurement> =
+            if eidola.role == backends::EidolaRole::Engine && !eidola.measurements_are_override {
+                self.engine_catalog().all_pins()
+            } else {
+                eidola
+                    .measurements
+                    .iter()
+                    .map(config::TrustedMeasurement::allowed)
+                    .collect()
+            };
         transport::attesting_client(
             &self.transport,
             self.via(&eidola.transport, &eidola.network)?,
@@ -3513,6 +3784,12 @@ impl Inner {
         row: &db::BackendRow,
         purpose: ExternalPurpose,
     ) -> Result<ExternalClient, AppError> {
+        // A disabled backend is sent nothing (`AppError::BackendDisabled`).
+        if !row.enabled {
+            return Err(AppError::BackendDisabled {
+                backend: row.id.clone(),
+            });
+        }
         let network = self.network().await?;
         let transport = backends::resolved_transport(row, &network.transport)?;
         if transport.is_direct() {
@@ -3663,7 +3940,132 @@ impl Inner {
         {
             return true;
         }
-        !eidola.base_url_is_override && !eidola.measurements_are_override
+        match eidola.role {
+            backends::EidolaRole::Gateway => {
+                !eidola.base_url_is_override && !eidola.measurements_are_override
+            }
+            // A direct engine's URL is always its own; what vouches for its
+            // weights is the pin its handshake satisfied.
+            backends::EidolaRole::Engine => !eidola.measurements_are_override,
+        }
+    }
+
+    /// Whether this core's attested clients are a test's plain-HTTP override,
+    /// which attests nothing.
+    fn clients_are_unattested(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.http_override.is_some() {
+            return true;
+        }
+        false
+    }
+
+    /// What direct engine `eidola` serves, asked over `client`: the node's
+    /// `GET /v1/engine/info`, with its token, checked against this core's
+    /// engine catalog ([`direct_engine::route_from_info`]) — the weights must
+    /// be a catalog row this build serves, and on the compiled pins the
+    /// connection's attestation a pin bound to them. Returns the route every
+    /// request of the operation takes, and the connection the answer came
+    /// over. Bounded by [`direct_engine::HEADERS_LIMIT`] and the route's
+    /// connection allowance.
+    async fn open_engine_route(
+        &self,
+        eidola: &EidolaResolved,
+        client: &crate::transport::Client,
+    ) -> Result<
+        (
+            direct_engine::EngineRoute,
+            Option<transport::ConnectionInfo>,
+        ),
+        AppError,
+    > {
+        let refused = |r| direct_engine::refused(&eidola.backend_id, r);
+        // The token read with the configuration being resolved, never again by
+        // id: one incarnation's token never travels to another's address.
+        let token = eidola
+            .engine_token
+            .clone()
+            .ok_or_else(|| refused(direct_engine::EngineRefusal::NoToken))?;
+        let liveness = self.engine_liveness();
+        let allowance = eidola.connection_allowance();
+        let asked = async {
+            let response = liveness
+                .bound(direct_engine::authorize(
+                    client.get(format!("{}/v1/engine/info", eidola.base_url)),
+                    &token,
+                    None,
+                ))
+                .send()
+                .await
+                .map_err(AppError::from_request)?;
+            let connection = response.connection();
+            let (status, text) =
+                peer_read::read_api_answer(response, "the engine's description").await?;
+            Ok::<_, AppError>((status, text, connection))
+        };
+        // The description is small: its head and body share the head bound.
+        let (status, text, connection) =
+            liveness.head(allowance, asked).await.map_err(refused)??;
+        if !status.is_success() {
+            return Err(match direct_engine::refusal_of(status.as_u16(), &text) {
+                Some(refusal) => refused(refusal),
+                None => AppError::Server {
+                    status: status.as_u16(),
+                    message: parse_server_error_message(&text),
+                },
+            });
+        }
+        let info: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| refused(direct_engine::EngineRefusal::InfoUnreadable))?;
+        let route = direct_engine::route_from_info(
+            &info,
+            connection.as_ref(),
+            &self.engine_catalog(),
+            eidola.measurements_are_override,
+            token,
+            self.clients_are_unattested(),
+            liveness,
+            allowance,
+        );
+        let mut served = self
+            .engine_served
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &route {
+            Ok(route) => {
+                served.insert(eidola.backend_id.clone(), route.sha256.clone());
+            }
+            Err(_) => {
+                served.remove(&eidola.backend_id);
+            }
+        }
+        drop(served);
+        Ok((route.map_err(refused)?, connection))
+    }
+
+    /// The listing a gateway would give the weights `route` serves: one row,
+    /// named by the first tag the catalog gives them (their digest where it
+    /// gives none), read by the reader a gateway's listing is.
+    fn engine_listing(&self, route: &direct_engine::EngineRoute) -> ModelsResponseInfo {
+        let tags: Vec<&str> = self
+            .catalog()
+            .iter()
+            .find(|row| row.sha256 == route.sha256)
+            .map(|row| row.tags.to_vec())
+            .unwrap_or_default();
+        let id = tags.first().map_or_else(
+            || {
+                format!(
+                    "{}{}",
+                    eidola_common::model_reference::DIGEST_PREFIX,
+                    route.sha256
+                )
+            },
+            |tag| (*tag).to_string(),
+        );
+        let entry = serde_json::from_value(route.model.listing(&id, &tags))
+            .expect("an engine model's listing is a listing");
+        ModelsResponseInfo { data: vec![entry] }
     }
 }
 
@@ -3716,6 +4118,15 @@ pub(crate) struct ExternalClient {
 /// the request-URL construction so both agree on where they're talking.
 #[derive(Clone)]
 struct EidolaResolved {
+    /// The Eidola backend this is the configuration of.
+    backend_id: String,
+    /// What it is: a gateway, or one engine reached directly.
+    role: backends::EidolaRole,
+    /// A direct engine's token, from the same read as this configuration
+    /// (`db::BackendRow::engine_token`): a request built from it carries the
+    /// token of the engine its address and pins name, never one read again by
+    /// id. Prints redacted.
+    engine_token: Option<backends::EngineToken>,
     base_url: String,
     base_url_is_override: bool,
     measurements: Vec<config::TrustedMeasurement>,
@@ -3725,6 +4136,10 @@ struct EidolaResolved {
     /// What every request to the backend is carried over: its row's
     /// setting, resolved against the profile's transport.
     transport: backends::BackendTransport,
+    /// Whether the row is enabled. A disabled gateway resolves (its trust is
+    /// still shown and edited) but no client is built for it
+    /// ([`Inner::build_client`]).
+    enabled: bool,
     /// The profile's network as it was read with the row: the SOCKS pool a
     /// `socks5h` resolution draws its dialer from, the pool its trust domain
     /// names.
@@ -3742,6 +4157,7 @@ impl EidolaResolved {
         let measurements =
             serde_json::to_string(&self.measurements).unwrap_or_else(|_| String::new());
         prefix_cache::trust_domain(
+            &self.backend_id,
             &self.base_url,
             &measurements,
             self.hardware_root_ca.as_deref(),
@@ -3762,16 +4178,32 @@ impl EidolaResolved {
         transport::Route::of(&self.transport, core.has_host())
     }
 
-    /// The row's bundle, its transport resolved against the profile's
-    /// (`network.transport`): a missing row follows the profile's.
+    /// Eidola backend `backend_id`'s bundle from its row, its transport
+    /// resolved against the profile's (`network.transport`): a missing row
+    /// is the pin, following the profile's transport.
     fn from_row(
+        backend_id: &str,
         row: Option<&db::BackendRow>,
         network: &backends::Network,
     ) -> Result<Self, AppError> {
         let default = &network.transport;
+        let role = match row {
+            Some(row) => {
+                backends::EidolaRole::of_row(row)?.unwrap_or(backends::EidolaRole::Gateway)
+            }
+            None => backends::EidolaRole::Gateway,
+        };
         let base_url_override = row.and_then(|r| r.base_url.clone());
         let base_url_is_override = base_url_override.is_some();
-        let base_url = base_url_override.unwrap_or_else(|| trust_root::SERVER_URL.to_string());
+        let base_url = match (base_url_override, role) {
+            (Some(url), _) => url,
+            (None, backends::EidolaRole::Gateway) => trust_root::SERVER_URL.to_string(),
+            (None, backends::EidolaRole::Engine) => {
+                return Err(AppError::Database {
+                    message: format!("direct engine `{backend_id}` has no base URL"),
+                });
+            }
+        };
 
         let measurements_override: Vec<config::TrustedMeasurement> =
             match row.and_then(|r| r.trusted_measurements.as_deref()) {
@@ -3783,15 +4215,25 @@ impl EidolaResolved {
                 _ => Vec::new(),
             };
         let measurements_are_override = !measurements_override.is_empty();
-        let measurements = if measurements_are_override {
-            measurements_override
-        } else {
-            vec![config::TrustedMeasurement::from_pin(
+        let measurements = match (measurements_are_override, role) {
+            (true, _) => measurements_override,
+            (false, backends::EidolaRole::Gateway) => vec![config::TrustedMeasurement::from_pin(
                 trust_root::server_pin(),
-            )]
+            )],
+            // Every engine pin compiled into this build: the attestation a
+            // connection presents decides which, and the weights the engine
+            // then reports must be bound to it (`direct_engine`).
+            (false, backends::EidolaRole::Engine) => direct_engine::EngineCatalog::compiled()
+                .all_pins()
+                .into_iter()
+                .map(config::TrustedMeasurement::from_pin)
+                .collect(),
         };
 
         Ok(EidolaResolved {
+            backend_id: backend_id.to_string(),
+            role,
+            engine_token: row.and_then(|r| r.engine_token.clone()),
             base_url,
             base_url_is_override,
             measurements,
@@ -3802,6 +4244,7 @@ impl EidolaResolved {
                 Some(row) => backends::resolved_transport(row, default)?,
                 None => backends::TransportSetting::Default.resolve(default),
             },
+            enabled: row.is_none_or(|r| r.enabled),
             network: network.clone(),
         })
     }
@@ -3826,16 +4269,15 @@ impl HardwareCa {
 // --- High-level async operations (run on the owned tokio runtime) ------------
 
 impl Inner {
-    async fn account_show(&self) -> Result<AccountShowResult, AppError> {
-        let cfg = self.load_config();
-        let eidola = self.eidola_resolved().await?;
+    async fn account_show(&self, backend: &str) -> Result<AccountShowResult, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
-        let (id, secret) = self.require_credentials(&cfg)?;
+        let (id, secret) = self.require_credentials(backend).await?;
 
         let client = self.build_client(&eidola, None).await?;
         let resp = client
             .get(format!("{base_url}/v1/account"))
-            .basic_auth(id, Some(secret))
+            .basic_auth(&id, Some(secret.expose()))
             .send()
             .await
             .map_err(AppError::from_request)?;
@@ -3857,17 +4299,16 @@ impl Inner {
 
     async fn account_create(
         &self,
+        backend: &str,
         accepted_terms: Vec<TermsDocument>,
     ) -> Result<AccountCreateResult, AppError> {
-        let cfg = self.load_config_for_update()?;
-
-        if cfg.account_id.is_some() || cfg.account_secret.is_some() {
+        if self.account_state(backend).await?.has_account() {
             return Err(AppError::Config {
                 message: "account credentials already configured — reset first".into(),
             });
         }
 
-        let eidola = self.eidola_resolved().await?;
+        let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
         let client = self.build_client(&eidola, None).await?;
         let resp = client
@@ -3886,28 +4327,25 @@ impl Inner {
 
         // From here the server holds only the secret's hash: a failure to
         // keep it must hand it back, never drop it with an ordinary error.
-        // The preflight above ran before the request; an account linked
-        // while it was in flight is seen only under the write lock, and is
-        // never overwritten (its secret would be the one lost).
-        let saved = self.update_config(|cfg| {
-            if cfg.account_id.is_some() || cfg.account_secret.is_some() {
-                return Err(AppError::Config {
-                    message: "an account was configured while this one was being created".into(),
-                });
-            }
-            cfg.account_id = Some(created.account_id.to_string());
-            cfg.account_secret = Some(created.secret.clone());
-            Ok(())
-        });
-        if saved.is_ok() {
-            self.bus.emit(Change::Config);
-        }
-        // Kept means durable. On a profile its host owns, the save above only
-        // queued the config for the host; a host that then fails the write has
-        // kept nothing, and the next launch would have no account. So the
-        // creation waits for the host (within the durability barrier's bound)
-        // and a failure is an unsaved account, like a config that could not
-        // be written at all. On the filesystem the save is already durable.
+        // The check above ran before the request; an account linked while it
+        // was in flight is seen by the write itself, and is never overwritten
+        // (its secret would be the one lost).
+        let saved = match self
+            .link_account(backend, &created.account_id.to_string(), &created.secret)
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(AppError::Config {
+                message: "an account was configured while this one was being created".into(),
+            }),
+            Err(e) => Err(e),
+        };
+        // Kept means durable. On a profile its host owns, the write above only
+        // queued the database's pages for the host; a host that then fails the
+        // write has kept nothing, and the next launch would have no account.
+        // So the creation waits for the host (within the durability barrier's
+        // bound) and a failure is an unsaved account, like a write that could
+        // not be made at all. On the filesystem the commit is already durable.
         let saved = match saved {
             Ok(()) => self.files.durable().await,
             Err(e) => Err(e),
@@ -3916,20 +4354,23 @@ impl Inner {
         // profile, now, before any more network. The returned error carries it
         // too, but a caller can drop that (a window closed mid-create, a
         // process quitting during the terms round trip) and it is the only
-        // copy. Same `save_to` as the profile: whole-file, owner-only, synced.
-        // A separate file because the profile is exactly what could not be
-        // written (unreadable, or another account's).
+        // copy. Whole-file, owner-only, synced, like the config. A separate
+        // file because the database is exactly what could not be written (or
+        // holds another account).
         let recovery_file = if saved.is_err() {
             let path = self
                 .config_path
                 .with_file_name(format!("account-recovery-{}.toml", created.account_id));
-            let recovery = Config {
-                account_id: Some(created.account_id.to_string()),
-                account_secret: Some(created.secret.clone()),
-                ..Config::default()
+            let recovery = config::AccountRecovery {
+                backend: backend.to_string(),
+                account_id: created.account_id.to_string(),
+                account_secret: created.secret.clone(),
             };
             // Named only once it is durable, as the profile would have been.
-            match self.files.save_config(&recovery, &path) {
+            let written = recovery
+                .to_toml()
+                .and_then(|text| self.files.save_private_file(&path, text));
+            match written {
                 Ok(()) if self.files.durable().await.is_ok() => Some(path),
                 _ => None,
             }
@@ -3958,11 +4399,11 @@ impl Inner {
         // nothing on the onboarding path that could accept for it again.
         let account_id = created.account_id.to_string();
         let terms = match self
-            .submit_terms_as(&account_id, &created.secret, &accepted_terms)
+            .submit_terms_as(backend, &account_id, &created.secret, &accepted_terms)
             .await
         {
-            Ok(()) => self.terms_standing(&accepted_terms).await,
-            Err(_) => self.terms_standing(&[]).await,
+            Ok(()) => self.terms_standing(backend, &accepted_terms).await,
+            Err(_) => self.terms_standing(backend, &[]).await,
         };
 
         if let Err(e) = saved {
@@ -3989,8 +4430,8 @@ impl Inner {
     /// versions the server requires accounts to accept, with published URLs
     /// and content hashes. Empty when the server has no acceptance gate
     /// configured.
-    async fn current_terms(&self) -> Result<Vec<TermsDocument>, AppError> {
-        let eidola = self.eidola_resolved().await?;
+    async fn current_terms(&self, backend: &str) -> Result<Vec<TermsDocument>, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
 
         let client = self.build_client(&eidola, None).await?;
@@ -4029,10 +4470,11 @@ impl Inner {
     /// which may still be [`TermsAcceptance::Outstanding`].
     async fn accept_terms(
         &self,
+        backend: &str,
         presented: Vec<TermsDocument>,
     ) -> Result<TermsAcceptance, AppError> {
-        self.submit_terms(&presented).await?;
-        Ok(self.terms_standing(&presented).await)
+        self.submit_terms(backend, &presented).await?;
+        Ok(self.terms_standing(backend, &presented).await)
     }
 
     /// **The only path that records anything.** Submits exactly the documents
@@ -4046,13 +4488,17 @@ impl Inner {
     /// `(document, sha256)` pair only while it is still required, so a
     /// version that advanced mid-flow surfaces as a conflict instead of a
     /// silent acceptance.
-    async fn submit_terms(&self, presented: &[TermsDocument]) -> Result<(), AppError> {
+    async fn submit_terms(
+        &self,
+        backend: &str,
+        presented: &[TermsDocument],
+    ) -> Result<(), AppError> {
         if presented.is_empty() {
             return Ok(());
         }
-        let cfg = self.load_config();
-        let (id, secret) = self.require_credentials(&cfg)?;
-        self.submit_terms_as(id, secret, presented).await
+        let (id, secret) = self.require_credentials(backend).await?;
+        self.submit_terms_as(backend, &id, secret.expose(), presented)
+            .await
     }
 
     /// [`Self::submit_terms`] for named credentials rather than the
@@ -4060,6 +4506,7 @@ impl Inner {
     /// which the profile may have been unable to keep.
     async fn submit_terms_as(
         &self,
+        backend: &str,
         id: &str,
         secret: &str,
         presented: &[TermsDocument],
@@ -4068,7 +4515,7 @@ impl Inner {
             return Ok(());
         }
 
-        let eidola = self.eidola_resolved().await?;
+        let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
         let client = self.build_client(&eidola, None).await?;
 
@@ -4108,8 +4555,8 @@ impl Inner {
     /// Never fails: an unreadable server is [`TermsAcceptance::Unknown`],
     /// because "I could not check" is an answer and `Complete` would be a
     /// lie.
-    async fn terms_standing(&self, recorded: &[TermsDocument]) -> TermsAcceptance {
-        match self.current_terms().await {
+    async fn terms_standing(&self, backend: &str, recorded: &[TermsDocument]) -> TermsAcceptance {
+        match self.current_terms(backend).await {
             Ok(required) => {
                 let documents = documents_not_covered(&required, recorded);
                 if documents.is_empty() {
@@ -4122,8 +4569,8 @@ impl Inner {
         }
     }
 
-    async fn account_prices(&self) -> Result<Vec<PriceInfo>, AppError> {
-        let eidola = self.eidola_resolved().await?;
+    async fn account_prices(&self, backend: &str) -> Result<Vec<PriceInfo>, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
 
         let client = self.build_client(&eidola, None).await?;
@@ -4194,21 +4641,23 @@ impl Inner {
             .collect())
     }
 
-    async fn account_checkout(&self, price_id: &str) -> Result<CheckoutMint, AppError> {
-        let cfg = self.load_config();
-        let eidola = self.eidola_resolved().await?;
+    async fn account_checkout(
+        &self,
+        backend: &str,
+        price_id: &str,
+    ) -> Result<CheckoutMint, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
-        let (id, secret) = self.require_credentials(&cfg)?;
-        // Taken from the very config the request is about to be signed with,
-        // so what comes back is bound to the credentials that produced it
-        // rather than to whatever a caller happened to read.
-        let minted_for = config::account_fingerprint(&cfg)
-            .expect("credentials just required are credentials to name");
+        let (id, secret) = self.require_credentials(backend).await?;
+        // Taken from the very credentials the request is about to be signed
+        // with, so what comes back is bound to the credentials that produced
+        // it rather than to whatever a caller happened to read.
+        let minted_for = config::fingerprint_of(&id, secret.expose());
 
         let client = self.build_client(&eidola, None).await?;
         let resp = client
             .post(format!("{base_url}/v1/account/checkout"))
-            .basic_auth(id, Some(secret))
+            .basic_auth(&id, Some(secret.expose()))
             .json(&serde_json::json!({ "price_id": price_id }))
             .send()
             .await
@@ -4234,16 +4683,15 @@ impl Inner {
     /// commit to announce, and caching a billing-portal session link or a
     /// subscription status would be caching someone else's truth. Callers
     /// that want it fresh ask again.
-    async fn account_subscription(&self) -> Result<SubscriptionInfo, AppError> {
-        let cfg = self.load_config();
-        let eidola = self.eidola_resolved().await?;
+    async fn account_subscription(&self, backend: &str) -> Result<SubscriptionInfo, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
-        let (id, secret) = self.require_credentials(&cfg)?;
+        let (id, secret) = self.require_credentials(backend).await?;
 
         let client = self.build_client(&eidola, None).await?;
         let resp = client
             .get(format!("{base_url}/v1/account/subscription"))
-            .basic_auth(id, Some(secret))
+            .basic_auth(&id, Some(secret.expose()))
             .send()
             .await
             .map_err(AppError::from_request)?;
@@ -4286,20 +4734,18 @@ impl Inner {
     /// Its own call, matching its own endpoint: the session is a write the
     /// payment processor performs and it expires quickly, so it is asked
     /// for at the moment the reader is about to open it and never held.
-    async fn account_portal(&self) -> Result<PortalMint, AppError> {
-        let cfg = self.load_config();
-        let eidola = self.eidola_resolved().await?;
+    async fn account_portal(&self, backend: &str) -> Result<PortalMint, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
-        let (id, secret) = self.require_credentials(&cfg)?;
-        // Taken from the very config the request is about to be signed with,
-        // for the reason [`PortalMint`] gives.
-        let minted_for = config::account_fingerprint(&cfg)
-            .expect("credentials just required are credentials to name");
+        let (id, secret) = self.require_credentials(backend).await?;
+        // Taken from the very credentials the request is about to be signed
+        // with, for the reason [`PortalMint`] gives.
+        let minted_for = config::fingerprint_of(&id, secret.expose());
 
         let client = self.build_client(&eidola, None).await?;
         let resp = client
             .post(format!("{base_url}/v1/account/portal"))
-            .basic_auth(id, Some(secret))
+            .basic_auth(&id, Some(secret.expose()))
             .send()
             .await
             .map_err(AppError::from_request)?;
@@ -4317,12 +4763,47 @@ impl Inner {
         })
     }
 
-    async fn account_balances(&self) -> Result<BalancesResult, AppError> {
-        let cfg = self.load_config();
-        let eidola = self.eidola_resolved().await?;
-        let base_url = eidola.base_url.as_str();
-        let (id, secret) = self.require_credentials(&cfg)?;
+    async fn account_balances(&self, backend: &str) -> Result<BalancesResult, AppError> {
+        let (id, secret) = self.require_credentials(backend).await?;
+        self.account_balances_as(backend, &id, secret.expose())
+            .await
+    }
 
+    /// See [`AppCore::link_verified_account`].
+    async fn link_verified_account(
+        &self,
+        backend: &str,
+        id: &str,
+        secret: &str,
+    ) -> Result<BalancesResult, AppError> {
+        let already = || AppError::Config {
+            message: "account credentials already configured — reset first".into(),
+        };
+        if id.is_empty() || secret.is_empty() {
+            return Err(AppError::Config {
+                message: "an account id and secret are both required".into(),
+            });
+        }
+        if self.account_state(backend).await?.has_account() {
+            return Err(already());
+        }
+        let balances = self.account_balances_as(backend, id, secret).await?;
+        if !self.link_account(backend, id, secret).await? {
+            return Err(already());
+        }
+        Ok(balances)
+    }
+
+    /// `backend`'s balance as the account `id` / `secret` sees it, whether or
+    /// not those are the credentials it holds.
+    async fn account_balances_as(
+        &self,
+        backend: &str,
+        id: &str,
+        secret: &str,
+    ) -> Result<BalancesResult, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
+        let base_url = eidola.base_url.as_str();
         let client = self.build_client(&eidola, None).await?;
         let resp = client
             .get(format!("{base_url}/v1/account/balances"))
@@ -4385,23 +4866,24 @@ impl Inner {
     /// rather than left waiting — a turn waits here holding `spend_gate`.
     async fn lock_issuance_gate(
         &self,
+        backend: &str,
         deadline: rt::Instant,
-    ) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
-        rt::timeout_at(deadline, self.issuance_gate.lock())
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
+        rt::timeout_at(deadline, self.issuance_gate.lock(backend))
             .await
             .map_err(|_| AppError::ProvisioningTimeout {
                 message: "timed out waiting for another credential issuance to finish".into(),
             })
     }
 
-    /// The account balance, read under the issuance deadline.
-    async fn account_balances_bounded(&self) -> Result<BalancesResult, AppError> {
+    /// `backend`'s account balance, read under the issuance deadline.
+    async fn account_balances_bounded(&self, backend: &str) -> Result<BalancesResult, AppError> {
         // The bound is sized for a direct connection, and a connection the
         // backend's transport takes longer to open must not spend it.
-        let allowance = self.eidola_resolved().await?.connection_allowance();
+        let allowance = self.eidola_resolved(backend).await?.connection_allowance();
         rt::timeout(
             self.issuance_request_timeout() + allowance,
-            self.account_balances(),
+            self.account_balances(backend),
         )
         .await
         .map_err(|_| AppError::Network {
@@ -4409,10 +4891,10 @@ impl Inner {
         })?
     }
 
-    /// Whether the Eidola backend is configured to be used at all.
-    async fn eidola_enabled(&self) -> Result<bool, AppError> {
+    /// Whether Eidola backend `backend` is configured to be used at all.
+    async fn eidola_enabled(&self, backend: &str) -> Result<bool, AppError> {
         let conn = self.db_conn().await?;
-        Ok(db::get_backend(&conn, backends::EIDOLA_BACKEND_ID)
+        Ok(db::get_backend(&conn, backend)
             .await?
             .is_some_and(|row| row.enabled && row.removed_at.is_none()))
     }
@@ -4439,11 +4921,15 @@ impl Inner {
     /// account's still pending is asked for again first, and nothing new is
     /// converted in a call that finds one: repeating a conversion whose
     /// answer was lost would otherwise debit once per attempt.
-    async fn account_allocate(&self, credits: i64) -> Result<AllocateResult, AppError> {
+    async fn account_allocate(
+        &self,
+        backend: &str,
+        credits: i64,
+    ) -> Result<AllocateResult, AppError> {
         let _issuing = self
-            .lock_issuance_gate(rt::Instant::now() + self.provision_wait())
+            .lock_issuance_gate(backend, rt::Instant::now() + self.provision_wait())
             .await?;
-        let recovered = Box::pin(self.resolve_pending_issuances_locked()).await?;
+        let recovered = Box::pin(self.resolve_pending_issuances_locked(backend)).await?;
         if !recovered.is_empty() {
             return Err(AppError::Credential {
                 message: format!(
@@ -4454,30 +4940,35 @@ impl Inner {
                 ),
             });
         }
-        Box::pin(self.allocate_locked(credits)).await
+        Box::pin(self.allocate_locked(backend, credits)).await
     }
 
     /// [`Inner::account_allocate`] for a caller already holding
     /// [`Inner::issuance_gate`].
-    async fn allocate_locked(&self, credits: i64) -> Result<AllocateResult, AppError> {
+    async fn allocate_locked(
+        &self,
+        backend: &str,
+        credits: i64,
+    ) -> Result<AllocateResult, AppError> {
         if credits <= 0 {
             return Err(AppError::Credential {
                 message: "credits must be greater than 0".into(),
             });
         }
-        let cfg = self.load_config();
-        let eidola = self.eidola_resolved().await?;
+        let separator = self.domain_separator(backend).await?;
+        let eidola = self.eidola_resolved(backend).await?;
         let client = self.build_client(&eidola, None).await?;
         let key = current_issuer_key(
             &client,
+            backend,
             &eidola.base_url,
-            cfg.domain_separator(),
+            &separator,
             self.issuance_request_timeout(),
             &self.issuer_calendar(),
             &self.db_conn().await?,
         )
         .await?;
-        Box::pin(self.allocate_with_key(&cfg, &client, &eidola.base_url, &key, credits)).await
+        Box::pin(self.allocate_with_key(backend, &client, &eidola.base_url, &key, credits)).await
     }
 
     /// [`Inner::allocate_locked`] on a task of its own, for the just-in-time
@@ -4486,13 +4977,18 @@ impl Inner {
     /// top of a worker's stack rather than from the bottom of the turn's. It
     /// also finishes if the turn is dropped meanwhile, so a request the server
     /// may have debited for is never abandoned half-sent.
-    async fn allocate_on_its_own_task(&self, credits: i64) -> Result<AllocateResult, AppError> {
+    async fn allocate_on_its_own_task(
+        &self,
+        backend: &str,
+        credits: i64,
+    ) -> Result<AllocateResult, AppError> {
         let Some(inner) = self.self_ref.upgrade() else {
             return Err(AppError::Credential {
                 message: "the core is shutting down".into(),
             });
         };
-        rt::spawn(async move { inner.allocate_locked(credits).await })
+        let backend = backend.to_string();
+        rt::spawn(async move { inner.allocate_locked(&backend, credits).await })
             .await
             .map_err(join_err)?
     }
@@ -4511,13 +5007,14 @@ impl Inner {
     /// abandons the row; a dropped connection or a server error leaves it.
     async fn allocate_with_key(
         &self,
-        cfg: &Config,
+        backend: &str,
         client: &crate::transport::Client,
         base_url: &str,
         key: &CurrentIssuerKey,
         credits: i64,
     ) -> Result<AllocateResult, AppError> {
-        let (account_id, secret) = self.require_credentials(cfg)?;
+        let (account_id, secret) = self.require_credentials(backend).await?;
+        let (account_id, secret) = (account_id.as_str(), secret.expose());
         let now = now_ms();
         // The account is debited at issuance, so a credential that would be
         // born past its own spend deadline is value thrown away. The server's
@@ -4536,6 +5033,7 @@ impl Inner {
         let db_conn = self.db_conn().await?;
         db::upsert_issuer_key(
             &db_conn,
+            backend,
             &key.listed.id,
             blake3::hash(key.listed.domain_separator.as_bytes())
                 .to_hex()
@@ -4564,6 +5062,7 @@ impl Inner {
             &db_conn,
             &db::PreIssuanceRecord {
                 id: &pre_credential_id,
+                backend_id: backend,
                 issuer_key_id: &key.listed.id,
                 data: &pre_issuance_cbor,
                 credits,
@@ -4576,6 +5075,7 @@ impl Inner {
         .await?;
 
         let pending = PendingIssuanceRef {
+            backend,
             id: &pre_credential_id,
             issuer_key_id: &key.listed.id,
             pre_issuance: Box::new(pre_issuance),
@@ -4623,8 +5123,8 @@ impl Inner {
             Ok(result) => {
                 // Allocation moves credits from the account balance into a
                 // credential: both the wallet and account domains changed.
-                self.bus.emit(Change::Wallet);
-                self.bus.emit(Change::Account);
+                self.bus.emit(Change::Wallet(pending.backend.to_string()));
+                self.bus.emit(Change::Account(pending.backend.to_string()));
                 Ok(result)
             }
             Err(e @ AppError::Credential { .. }) => {
@@ -4642,15 +5142,18 @@ impl Inner {
     /// original attempt the server may still be processing is never raced by
     /// its retry. Only the account each row was sent for is asked. With
     /// nothing pending, nothing is sent. Returns the recovered nonces.
-    async fn recover_pending_issuances_locked(&self) -> Result<Vec<String>, AppError> {
-        let cfg = self.load_config();
-        let Ok((account_id, secret)) = self.require_credentials(&cfg) else {
+    async fn recover_pending_issuances_locked(
+        &self,
+        backend: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let Ok((account_id, secret)) = self.require_credentials(backend).await else {
             return Ok(Vec::new());
         };
+        let (account_id, secret) = (account_id.as_str(), secret.expose());
         let db_conn = self.db_conn().await?;
         let now = now_ms();
         let settle_ms = self.issuance_settle_age_ms();
-        let rows: Vec<db::PendingIssuance> = db::list_pending_issuances(&db_conn, now)
+        let rows: Vec<db::PendingIssuance> = db::list_pending_issuances(&db_conn, backend, now)
             .await?
             .into_iter()
             .filter(|r| r.account_id == account_id && r.created_at <= now - settle_ms)
@@ -4658,9 +5161,9 @@ impl Inner {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let eidola = self.eidola_resolved().await?;
+        let eidola = self.eidola_resolved(backend).await?;
         let client = self.build_client(&eidola, None).await?;
-        let params = params_from_domain_separator(cfg.domain_separator())?;
+        let params = params_from_domain_separator(&self.domain_separator(backend).await?)?;
         let mut recovered = Vec::new();
         for row in rows {
             let Ok(idempotency_key) = <[u8; 32]>::try_from(row.idempotency_key.as_slice()) else {
@@ -4674,6 +5177,7 @@ impl Inner {
                 continue;
             };
             let pending = PendingIssuanceRef {
+                backend,
                 id: &row.id,
                 issuer_key_id: &row.issuer_key_id,
                 pre_issuance: Box::new(pre_issuance),
@@ -4709,21 +5213,21 @@ impl Inner {
     /// [`PROVISION_CREDENTIALS_PER_KEY`] issuances under the current key, or
     /// one more once it has them. Every rule here is a public constant or a fact about
     /// the wallet; nothing about a request that is about to be made enters it.
-    async fn provision_once(&self) -> Result<ProvisionOutcome, AppError> {
+    async fn provision_once(&self, backend: &str) -> Result<ProvisionOutcome, AppError> {
         let _issuing = self
-            .lock_issuance_gate(rt::Instant::now() + self.provision_wait())
+            .lock_issuance_gate(backend, rt::Instant::now() + self.provision_wait())
             .await?;
         // A disabled backend is asked for nothing, not even a recovery: the
         // reader has turned the service off, and nothing unattended converts
         // balance for it.
-        if !self.eidola_enabled().await? {
+        if !self.eidola_enabled(backend).await? {
             return Ok(ProvisionOutcome::BackendDisabled);
         }
-        let cfg = self.load_config();
-        let Ok((account_id, _)) = self.require_credentials(&cfg) else {
+        let Ok((account_id, _)) = self.require_credentials(backend).await else {
             return Ok(ProvisionOutcome::NoAccount);
         };
-        let _ = Box::pin(self.recover_pending_issuances_locked()).await;
+        let account_id = account_id.as_str();
+        let _ = Box::pin(self.recover_pending_issuances_locked(backend)).await;
 
         let db_conn = self.db_conn().await?;
         let now = now_ms();
@@ -4734,12 +5238,12 @@ impl Inner {
         // pass whose recovery failed would convert another allocation, and
         // what is held would no longer be bounded by the threshold plus
         // [`PROVISION_CREDENTIALS_PER_KEY`] allocations.
-        let pending: Vec<db::PendingIssuance> = db::list_pending_issuances(&db_conn, now)
+        let pending: Vec<db::PendingIssuance> = db::list_pending_issuances(&db_conn, backend, now)
             .await?
             .into_iter()
             .filter(|r| r.account_id == account_id)
             .collect();
-        let held = db::spendable_credits_until(&db_conn, now, horizon_until)
+        let held = db::spendable_credits_until(&db_conn, backend, now, horizon_until)
             .await?
             .saturating_add(pending.iter().map(|r| r.credits).sum::<i64>());
         // A pair left unfinished under the current key (its second issuance
@@ -4748,19 +5252,21 @@ impl Inner {
         // covered, so the account still ends up with two issuances under the
         // key. Only while one more allocation keeps what is held within the
         // threshold plus two.
-        let eidola = self.eidola_resolved().await?;
+        let eidola = self.eidola_resolved(backend).await?;
         let unfinished_pair = match u64::try_from(now.div_euclid(1000))
             .ok()
             .and_then(|secs| self.issuer_calendar().epoch_at(secs))
         {
-            Some(epoch) => match db::issuer_key_for_epoch(&db_conn, &eidola.base_url, epoch).await?
-            {
-                Some(key_id) => {
-                    let issued = db::issuances_under_key(&db_conn, account_id, &key_id).await?;
-                    (1..PROVISION_CREDENTIALS_PER_KEY).contains(&issued)
+            Some(epoch) => {
+                match db::issuer_key_for_epoch(&db_conn, backend, &eidola.base_url, epoch).await? {
+                    Some(key_id) => {
+                        let issued =
+                            db::issuances_under_key(&db_conn, backend, account_id, &key_id).await?;
+                        (1..PROVISION_CREDENTIALS_PER_KEY).contains(&issued)
+                    }
+                    None => false,
                 }
-                None => false,
-            },
+            }
             None => false,
         };
         if held >= PROVISION_THRESHOLD_CREDITS
@@ -4774,7 +5280,7 @@ impl Inner {
         // A wallet that has not spent lately keeps no buffer: a credential
         // issued for it would most likely lapse unspent.
         let active_since = now.saturating_sub(duration_ms(PROVISION_ACTIVITY_WINDOW));
-        if !db::last_spend_at(&db_conn)
+        if !db::last_spend_at(&db_conn, backend)
             .await?
             .is_some_and(|at| at >= active_since)
         {
@@ -4784,8 +5290,9 @@ impl Inner {
         let client = self.build_client(&eidola, None).await?;
         let key = current_issuer_key(
             &client,
+            backend,
             &eidola.base_url,
-            cfg.domain_separator(),
+            &self.domain_separator(backend).await?,
             self.issuance_request_timeout(),
             &self.issuer_calendar(),
             &self.db_conn().await?,
@@ -4810,7 +5317,7 @@ impl Inner {
         // Background issuance is always the standard size. A balance that
         // cannot cover it is left for the just-in-time path to convert when a
         // request needs it.
-        let balances = self.account_balances_bounded().await?;
+        let balances = self.account_balances_bounded(backend).await?;
         if balances.available < DEFAULT_ALLOCATION_CREDITS {
             return Ok(ProvisionOutcome::LowBalance);
         }
@@ -4819,14 +5326,15 @@ impl Inner {
         // key is placed among every provisioning account, not the heavy users
         // ([`PROVISION_CREDENTIALS_PER_KEY`]). Issuances this account already
         // has under the key, just-in-time and unresolved ones included, count.
-        let already = db::issuances_under_key(&db_conn, account_id, &key.listed.id).await?;
+        let already =
+            db::issuances_under_key(&db_conn, backend, account_id, &key.listed.id).await?;
         let wanted = (PROVISION_CREDENTIALS_PER_KEY - already)
             .max(1)
             .min(balances.available / DEFAULT_ALLOCATION_CREDITS);
         let mut nonces = Vec::new();
         for _ in 0..wanted {
             match Box::pin(self.allocate_with_key(
-                &cfg,
+                backend,
                 &client,
                 &eidola.base_url,
                 &key,
@@ -4848,9 +5356,9 @@ impl Inner {
         Ok(ProvisionOutcome::Issued { nonces })
     }
 
-    async fn wallet_credentials(&self) -> Result<Vec<CredentialInfo>, AppError> {
+    async fn wallet_credentials(&self, backend: &str) -> Result<Vec<CredentialInfo>, AppError> {
         let db_conn = self.db_conn().await?;
-        let rows = db::list_active_credentials(&db_conn).await?;
+        let rows = db::list_active_credentials(&db_conn, backend).await?;
         Ok(rows
             .into_iter()
             .map(|c| CredentialInfo {
@@ -4861,9 +5369,12 @@ impl Inner {
             .collect())
     }
 
-    async fn wallet_spending_credentials(&self) -> Result<Vec<InFlightCredentialInfo>, AppError> {
+    async fn wallet_spending_credentials(
+        &self,
+        backend: &str,
+    ) -> Result<Vec<InFlightCredentialInfo>, AppError> {
         let db_conn = self.db_conn().await?;
-        let rows = db::list_spending_credentials(&db_conn).await?;
+        let rows = db::list_spending_credentials(&db_conn, backend).await?;
         Ok(rows
             .into_iter()
             .map(|r| InFlightCredentialInfo {
@@ -4875,9 +5386,12 @@ impl Inner {
             .collect())
     }
 
-    async fn wallet_lifecycle(&self) -> Result<Vec<CredentialLifecycleInfo>, AppError> {
+    async fn wallet_lifecycle(
+        &self,
+        backend: &str,
+    ) -> Result<Vec<CredentialLifecycleInfo>, AppError> {
         let db_conn = self.db_conn().await?;
-        let rows = db::list_credential_lifecycle(&db_conn).await?;
+        let rows = db::list_credential_lifecycle(&db_conn, backend).await?;
         Ok(rows
             .into_iter()
             .map(|r| CredentialLifecycleInfo {
@@ -5017,10 +5531,10 @@ impl Inner {
     /// long-lived process at random times
     /// ([`AppCore::start_credential_provisioner`]); and the reader, through
     /// [`AppCore::recover_spending_credentials`].
-    async fn recover_stranded_spends(&self) -> Result<Vec<String>, AppError> {
-        let _recovering = self.spend_recovery_gate.lock().await;
+    async fn recover_stranded_spends(&self, backend: &str) -> Result<Vec<String>, AppError> {
+        let _recovering = self.spend_recovery_gate.lock(backend).await;
         let db_conn = self.db_conn().await?;
-        let rows = db::list_spending_credentials(&db_conn).await?;
+        let rows = db::list_spending_credentials(&db_conn, backend).await?;
 
         // **A hold a request is still flying with is not a stranded hold.**
         // Recovery asks the server to refund a spend it has no record of, and
@@ -5043,11 +5557,10 @@ impl Inner {
             return Ok(Vec::new());
         }
 
-        let cfg = self.load_config();
-        let eidola = self.eidola_resolved().await?;
+        let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
         let client = self.build_client(&eidola, None).await?;
-        let params = params_from_domain_separator(cfg.domain_separator())?;
+        let params = params_from_domain_separator(&self.domain_separator(backend).await?)?;
         let now = now_ms();
         let mut recovered = Vec::new();
 
@@ -5096,7 +5609,7 @@ impl Inner {
                 .is_ok()
             {
                 // Each successor is durable at its own write.
-                self.bus.emit(Change::Wallet);
+                self.bus.emit(Change::Wallet(backend.to_string()));
                 recovered.push(row.nonce);
             }
         }
@@ -5104,13 +5617,82 @@ impl Inner {
         Ok(recovered)
     }
 
-    /// [`Inner::recover_stranded_spends`] for the unattended loop: nothing is
-    /// sent for a backend the reader has turned off.
-    async fn sweep_stranded_spends(&self) -> Result<Vec<String>, AppError> {
-        if !self.eidola_enabled().await? {
+    /// [`Inner::recover_stranded_spends`] for `backend`'s unattended loop:
+    /// nothing is sent for a backend the reader has turned off or removed.
+    async fn sweep_stranded_spends(&self, backend: &str) -> Result<Vec<String>, AppError> {
+        if !self.eidola_enabled(backend).await? {
             return Ok(Vec::new());
         }
-        self.recover_stranded_spends().await
+        Box::pin(self.recover_stranded_spends(backend)).await
+    }
+
+    /// **One Eidola backend's provisioner**, for as long as it is a live one:
+    /// its own random look interval, its own stranded-hold sweep inside it,
+    /// its own pass. Each backend's loop draws its times on its own, so what
+    /// one gateway sees of this client's issuance and recovery times says
+    /// nothing about when another gateway sees them, and a gateway that
+    /// stalls a pass never delays another's. Ends when the backend is
+    /// removed (or is no longer an Eidola one); a restored one gets a new
+    /// loop from [`AppCore::start_credential_provisioner`]'s supervisor.
+    async fn provision_backend_loop(self: Arc<Self>, backend: String) {
+        loop {
+            let (min, max) = *self
+                .provision_check_ms
+                .lock()
+                .expect("provision timing lock poisoned");
+            let interval = provision_delay(
+                std::time::Duration::from_millis(min),
+                std::time::Duration::from_millis(max),
+            );
+            // The look for stranded holds is an unlinked request and the
+            // provisioner's pass an account-authenticated one, so they
+            // are kept at least a quarter of the interval apart.
+            let before_sweep = provision_delay(interval / 4, interval * 3 / 4);
+            rt::sleep(before_sweep).await;
+            if !self.provisioned_backend_live(&backend).await {
+                return;
+            }
+            // Offline, signed out, a server error: each is simply another
+            // look later. Nothing here is the reader's to see, and nobody
+            // is waiting on these writes.
+            let _ = rt::timeout(
+                PROVISION_PASS_DEADLINE,
+                changes::with_origin(
+                    changes::ChangeOrigin::Unattended,
+                    Box::pin(self.sweep_stranded_spends(&backend)),
+                ),
+            )
+            .await;
+            rt::sleep(interval.saturating_sub(before_sweep)).await;
+            if !self.provisioned_backend_live(&backend).await {
+                return;
+            }
+            let _ = rt::timeout(
+                PROVISION_PASS_DEADLINE,
+                changes::with_origin(
+                    changes::ChangeOrigin::Unattended,
+                    Box::pin(self.provision_once(&backend)),
+                ),
+            )
+            .await;
+        }
+    }
+
+    /// Whether `backend` is still a live Eidola backend its loop looks after
+    /// (disabled is still live: its pass answers `BackendDisabled` and sends
+    /// nothing). A read that fails keeps the loop.
+    async fn provisioned_backend_live(&self, backend: &str) -> bool {
+        let Ok(conn) = self.db_conn().await else {
+            return true;
+        };
+        match db::get_backend(&conn, backend).await {
+            Ok(row) => row.is_some_and(|r| {
+                r.removed_at.is_none()
+                    && r.kind == backends::BackendKind::Eidola.as_str()
+                    && r.role.as_deref() != Some(backends::EidolaRole::Engine.as_str())
+            }),
+            Err(_) => true,
+        }
     }
 
     /// Ask again for every issuance of this account whose response never
@@ -5118,12 +5700,12 @@ impl Inner {
     /// [`Inner::recover_pending_issuances_locked`], for a process with no
     /// provisioner. Account-authenticated, so it is never run beside a spend
     /// or its recovery except on the reader's own instruction.
-    async fn recover_pending_issuances(&self) -> Result<IssuanceRecovery, AppError> {
+    async fn recover_pending_issuances(&self, backend: &str) -> Result<IssuanceRecovery, AppError> {
         let _issuing = self
-            .lock_issuance_gate(rt::Instant::now() + self.provision_wait())
+            .lock_issuance_gate(backend, rt::Instant::now() + self.provision_wait())
             .await?;
-        let recovered = Box::pin(self.recover_pending_issuances_locked()).await?;
-        let (waiting, unresolved) = self.pending_issuance_counts().await?;
+        let recovered = Box::pin(self.recover_pending_issuances_locked(backend)).await?;
+        let (waiting, unresolved) = self.pending_issuance_counts(backend).await?;
         Ok(IssuanceRecovery {
             recovered,
             waiting,
@@ -5134,16 +5716,15 @@ impl Inner {
     /// This account's pending issuances at this instant: how many are too
     /// young to be asked for again ([`ISSUANCE_SETTLE_AGE`]), and how many
     /// are old enough and still unanswered.
-    async fn pending_issuance_counts(&self) -> Result<(usize, usize), AppError> {
-        let cfg = self.load_config();
-        let Ok((account_id, _)) = self.require_credentials(&cfg) else {
+    async fn pending_issuance_counts(&self, backend: &str) -> Result<(usize, usize), AppError> {
+        let Ok((account_id, _)) = self.require_credentials(backend).await else {
             return Ok((0, 0));
         };
         let db_conn = self.db_conn().await?;
         let now = now_ms();
         let settled_before = now.saturating_sub(self.issuance_settle_age_ms());
         let (mut waiting, mut unresolved) = (0, 0);
-        for row in db::list_pending_issuances(&db_conn, now).await? {
+        for row in db::list_pending_issuances(&db_conn, backend, now).await? {
             if row.account_id != account_id {
                 continue;
             }
@@ -5162,12 +5743,15 @@ impl Inner {
     /// for, and each is asked for again until it is answered, so converting
     /// beside it would debit once per attempt. The caller holds
     /// [`Inner::issuance_gate`]. Returns the nonces recovered.
-    async fn resolve_pending_issuances_locked(&self) -> Result<Vec<String>, AppError> {
-        let recovered = Box::pin(self.recover_pending_issuances_locked()).await?;
+    async fn resolve_pending_issuances_locked(
+        &self,
+        backend: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let recovered = Box::pin(self.recover_pending_issuances_locked(backend)).await?;
         if !recovered.is_empty() {
             return Ok(recovered);
         }
-        let (waiting, unresolved) = self.pending_issuance_counts().await?;
+        let (waiting, unresolved) = self.pending_issuance_counts(backend).await?;
         if waiting + unresolved > 0 {
             return Err(AppError::ProvisioningTimeout {
                 message: "an earlier credit conversion has not been answered yet, and it is                           asked for again before another is made; try again in a few minutes"
@@ -5177,8 +5761,8 @@ impl Inner {
         Ok(recovered)
     }
 
-    async fn available_models(&self) -> Result<Vec<ModelInfo>, AppError> {
-        let eidola = self.eidola_resolved().await?;
+    async fn available_models(&self, backend: &str) -> Result<Vec<ModelInfo>, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
         self.eidola_models(&eidola).await
     }
 
@@ -5188,7 +5772,16 @@ impl Inner {
     async fn eidola_models(&self, eidola: &EidolaResolved) -> Result<Vec<ModelInfo>, AppError> {
         let client = self.build_client(eidola, None).await?;
 
-        let models = fetch_models(&client, &eidola.base_url).await?;
+        // A direct engine serves one model: the weights it says it serves,
+        // once they are found to be a catalog row this build serves under a
+        // pin bound to them, listed as its gateway would list them.
+        let models = match eidola.role {
+            backends::EidolaRole::Gateway => fetch_models(&client, &eidola.base_url).await?,
+            backends::EidolaRole::Engine => {
+                let (route, _) = self.open_engine_route(eidola, &client).await?;
+                self.engine_listing(&route)
+            }
+        };
         Ok(models
             .data
             .into_iter()
@@ -5980,7 +6573,14 @@ impl Inner {
             participant_id: participant_id.to_string(),
         };
         let pin = model_catalog::newer_pin(&participant.model_notices).ok_or_else(stale)?;
-        let selection = backends::qualified_model_id(&pin, backends::EIDOLA_BACKEND_ID);
+        // The newer weights on the backend the notice was read for: the one
+        // the participant's model names.
+        let backend = participant
+            .model_ref
+            .as_deref()
+            .map(|m| backends::parse_model_ref(m).backend_id)
+            .ok_or_else(stale)?;
+        let selection = backends::qualified_model_id(&pin, &backend);
         // The notice was read from the model the participant had then; the
         // write is conditioned on that model still being there, in its own
         // statement, so a choice made elsewhere since is never overwritten
@@ -7738,7 +8338,7 @@ impl Inner {
     /// apart from one an attempt that may convert would.
     async fn ensure_spend_inputs(
         &self,
-        cfg: &Config,
+        backend: &str,
         db_conn: &turso::Connection,
         charge_credits: i64,
         funding: Funding,
@@ -7752,7 +8352,7 @@ impl Inner {
         let last_ask_at = deadline - wait / 4;
         let mut stranded_asks = 2;
         loop {
-            if let Ok(inputs) = chosen_inputs(db_conn, charge_credits).await? {
+            if let Ok(inputs) = chosen_inputs(db_conn, backend, charge_credits).await? {
                 return Ok(inputs);
             }
 
@@ -7767,12 +8367,12 @@ impl Inner {
             // flight and its successor as held, which can only raise the
             // bound; read the other way it would be in neither list, and a
             // payable request would be refused for good.
-            let in_flight: Vec<i64> = db::list_spending_credentials(db_conn)
+            let in_flight: Vec<i64> = db::list_spending_credentials(db_conn, backend)
                 .await?
                 .into_iter()
                 .map(|c| c.credits)
                 .collect();
-            let held: Vec<i64> = db::spendable_credentials(db_conn)
+            let held: Vec<i64> = db::spendable_credentials(db_conn, backend)
                 .await?
                 .into_iter()
                 .map(|c| c.credits)
@@ -7786,7 +8386,7 @@ impl Inner {
 
             if stranded_asks == 2 {
                 stranded_asks = 1;
-                if self.recover_stranded_spends_by(deadline).await {
+                if self.recover_stranded_spends_by(backend, deadline).await {
                     continue;
                 }
             }
@@ -7794,12 +8394,12 @@ impl Inner {
             if funding == Funding::HeldOnly {
                 // Nothing is converted: what the wallet holds pays, or what a
                 // settlement in flight returns to it, or nothing does.
-                let in_flight: Vec<i64> = db::list_spending_credentials(db_conn)
+                let in_flight: Vec<i64> = db::list_spending_credentials(db_conn, backend)
                     .await?
                     .into_iter()
                     .map(|c| c.credits)
                     .collect();
-                let held: Vec<i64> = db::spendable_credentials(db_conn)
+                let held: Vec<i64> = db::spendable_credentials(db_conn, backend)
                     .await?
                     .into_iter()
                     .map(|c| c.credits)
@@ -7810,13 +8410,13 @@ impl Inner {
                     rt::sleep(PROVISION_POLL_INTERVAL).await;
                     continue;
                 }
-                return match chosen_inputs(db_conn, charge_credits).await? {
+                return match chosen_inputs(db_conn, backend, charge_credits).await? {
                     Ok(inputs) => Ok(inputs),
                     Err(_) => Err(AppError::UncachedRetryUnfunded),
                 };
             }
 
-            if cfg.account_id.is_none() || cfg.account_secret.is_none() {
+            if !self.account_state(backend).await?.has_account() {
                 return Err(AppError::NoAccount);
             }
 
@@ -7828,8 +8428,8 @@ impl Inner {
                 // Bounded by the queue's own deadline: this wait happens with
                 // `spend_gate` held, so an unbounded one would stall every
                 // paid turn behind it.
-                let _issuing = self.lock_issuance_gate(deadline).await?;
-                let need = match chosen_inputs(db_conn, charge_credits).await? {
+                let _issuing = self.lock_issuance_gate(backend, deadline).await?;
+                let need = match chosen_inputs(db_conn, backend, charge_credits).await? {
                     Ok(inputs) => return Ok(inputs),
                     Err(need) => need,
                 };
@@ -7838,16 +8438,16 @@ impl Inner {
                 // again from here: that request is account-authenticated,
                 // and this pass may just have asked for a stranded hold. The
                 // request can still be paid by what is in flight.
-                let (waiting, unresolved) = self.pending_issuance_counts().await?;
+                let (waiting, unresolved) = self.pending_issuance_counts(backend).await?;
                 if waiting + unresolved > 0 {
                     (None, need)
                 } else {
-                    let balances = self.account_balances_bounded().await?;
+                    let balances = self.account_balances_bounded(backend).await?;
                     // The amount is the denomination or the whole balance,
                     // whatever the request; what is missing decides only
                     // whether it is issued.
                     if let Some(amount) = auto_allocation_amount(balances.available, need) {
-                        self.allocate_on_its_own_task(amount).await?;
+                        self.allocate_on_its_own_task(backend, amount).await?;
                         continue;
                     }
                     (Some(balances.available), need)
@@ -7870,12 +8470,12 @@ impl Inner {
             // denomination, or the balance when less; the in-flight
             // credential drained, the issuance filling the rest); otherwise
             // this is a true shortfall.
-            let in_flight: Vec<i64> = db::list_spending_credentials(db_conn)
+            let in_flight: Vec<i64> = db::list_spending_credentials(db_conn, backend)
                 .await?
                 .into_iter()
                 .map(|c| c.credits)
                 .collect();
-            let held: Vec<i64> = db::spendable_credentials(db_conn)
+            let held: Vec<i64> = db::spendable_credentials(db_conn, backend)
                 .await?
                 .into_iter()
                 .map(|c| c.credits)
@@ -7887,7 +8487,7 @@ impl Inner {
             if recoverable && rt::Instant::now() < deadline {
                 if stranded_asks == 1 && rt::Instant::now() >= last_ask_at {
                     stranded_asks = 0;
-                    if self.recover_stranded_spends_by(deadline).await {
+                    if self.recover_stranded_spends_by(backend, deadline).await {
                         continue;
                     }
                 }
@@ -7924,7 +8524,7 @@ impl Inner {
             // amount smaller (its successor is now the drain), so small that
             // the balance read above covers it: then the allocation decision
             // is taken again rather than refused on the stale amount.
-            match chosen_inputs(db_conn, charge_credits).await? {
+            match chosen_inputs(db_conn, backend, charge_credits).await? {
                 Ok(inputs) => return Ok(inputs),
                 Err(missing)
                     if missing < need && auto_allocation_amount(available, missing).is_some() =>
@@ -7962,11 +8562,12 @@ impl Inner {
     ///
     /// On a task of its own: a turn's future is deep already, and settling a
     /// refund checks its proof on the stack.
-    async fn recover_stranded_spends_by(&self, deadline: rt::Instant) -> bool {
+    async fn recover_stranded_spends_by(&self, backend: &str, deadline: rt::Instant) -> bool {
         let Some(inner) = self.self_ref.upgrade() else {
             return false;
         };
-        let recovery = rt::spawn(async move { inner.recover_stranded_spends().await });
+        let backend = backend.to_string();
+        let recovery = rt::spawn(async move { inner.recover_stranded_spends(&backend).await });
         matches!(
             rt::timeout_at(deadline, recovery).await,
             Ok(Ok(Ok(recovered))) if !recovered.is_empty()
@@ -8080,8 +8681,8 @@ impl Inner {
 
         // Resolve the selection to its backend, then route on the backend's
         // *kind*: `eidola` keeps the attested + credential-spend path;
-        // engine-backed kinds (`local`, `llamacpp`) run against their
-        // loopback llama.cpp engine; `openai` runs plain HTTPS with an
+        // `local` runs against its loopback llama.cpp engine; `openai` runs
+        // plain HTTPS with an
         // optional bearer key. Only the eidola kind carries pricing —
         // `remote_pricing` is `Some((prompt_rate, completion_rate,
         // scale_factor))` there, and its absence is what disables the whole
@@ -8159,6 +8760,9 @@ impl Inner {
         // An Eidola turn's connection + trust bundle, kept so a fresh client
         // can be built for it mid-turn ([`TurnPrep::send`]).
         let mut turn_eidola: Option<EidolaResolved> = None;
+        // A direct engine's route: the weights it serves and the token every
+        // request carries ([`direct_engine`]).
+        let mut engine_route: Option<Arc<direct_engine::EngineRoute>> = None;
         // The space's agent for a bare model selection, found before the
         // catalog fetch so the turn knows its lineage — and so whether a
         // pooled client may carry it — before its first request.
@@ -8178,44 +8782,40 @@ impl Inner {
             cache_scope,
             declared_max_output,
         ) = match backend_kind {
-            BackendKind::Local | BackendKind::LlamaCpp => {
+            BackendKind::Local => {
+                // **The change gate first** (`local_models`): the model must be
+                // added, its file present, and its bytes the hash the reader
+                // accepted. A changed or missing file refuses here, before
+                // anything is sent, whether or not an engine is already
+                // serving it.
+                self.gate_local_model_for_turn(&mref.model).await?;
                 // A request *is* the load trigger: an unloaded engine is
                 // loaded on demand (the eviction planner makes room by
                 // unloading LRU idle, unpinned engines first) and a warming
                 // one is awaited. The turn then holds a lease on the engine
                 // — bumping the LRU clock and shielding it from auto-unload
                 // until the turn ends (`TurnPrep` carries the lease; its
-                // drop releases).
-                let (engine_url, context_tokens, lease) =
-                    match self.local.lease_engine(&backend.id, &mref.model) {
-                        Some(leased) => leased,
-                        None => {
-                            // Auto-start gate: a `llamacpp` backend with
-                            // auto-start disabled refuses request-triggered
-                            // loads before any spawn — the engine must be
-                            // pre-loaded explicitly. `local` always
-                            // auto-starts (it's ours).
-                            if backend_kind == BackendKind::LlamaCpp && !backend.auto_start {
-                                return Err(AppError::NotConfigured {
-                                    message: format!(
-                                        "`{model}` is not loaded and backend `{}` has auto-start \
-                                         disabled — load it explicitly (`eidola model load \
-                                         {model}`) or enable auto-start",
-                                        backend.id
-                                    ),
-                                });
-                            }
-                            self.load_local_model(model).await?;
-                            self.local
-                                .lease_engine(&backend.id, &mref.model)
-                                .ok_or_else(|| AppError::LocalModel {
-                                    message: format!(
-                                        "`{model}` was unloaded while the request was starting"
-                                    ),
-                                })?
-                        }
-                    };
-                engine_lease = Some(lease);
+                // drop releases). The hash this turn's actions record
+                // (`action.model_sha256`) is the leased engine's — the weights
+                // it was loaded from, as an Eidola turn records the weights its
+                // tag resolved to — never a second read of the row, which an
+                // accept can move after the gate.
+                let leased = match self.local.lease_engine(&backend.id, &mref.model) {
+                    Some(leased) => leased,
+                    None => {
+                        self.load_local_model(model).await?;
+                        self.local
+                            .lease_engine(&backend.id, &mref.model)
+                            .ok_or_else(|| AppError::LocalModel {
+                                message: format!(
+                                    "`{model}` was unloaded while the request was starting"
+                                ),
+                            })?
+                    }
+                };
+                resolved_sha256 = Some(leased.sha256);
+                engine_lease = Some(leased.lease);
+                let (engine_url, context_tokens) = (leased.url, leased.context_tokens);
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
                 let client = client_pool::TurnClient::plain(
@@ -8271,8 +8871,11 @@ impl Inner {
                 // above — resolve its connection + trust bundle straight from
                 // it (base URL / measurements / hardware CAs, falling back to
                 // the embedded pin per column).
-                let eidola =
-                    EidolaResolved::from_row(Some(&backend), &backends::network(&db_conn).await?)?;
+                let eidola = EidolaResolved::from_row(
+                    &backend.id,
+                    Some(&backend),
+                    &backends::network(&db_conn).await?,
+                )?;
                 let base_url = eidola.base_url.clone();
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
@@ -8313,7 +8916,21 @@ impl Inner {
                     None => self.fresh_turn_client(&eidola).await?,
                 };
 
-                let (models, carried_by) = fetch_models_on(client.client(), &base_url).await?;
+                // A gateway lists what it serves; a direct engine says which
+                // weights it serves, and they are listed from this build's
+                // catalog as its gateway would list them.
+                let (models, carried_by) = match eidola.role {
+                    backends::EidolaRole::Gateway => {
+                        fetch_models_on(client.client(), &base_url).await?
+                    }
+                    backends::EidolaRole::Engine => {
+                        let (route, carried_by) =
+                            self.open_engine_route(&eidola, client.client()).await?;
+                        let models = self.engine_listing(&route);
+                        engine_route = Some(Arc::new(route));
+                        (models, carried_by)
+                    }
+                };
                 let connection_id = client
                     .connection_of(carried_by, &db_conn, &provider_id, &base_url, now)
                     .await?;
@@ -8336,7 +8953,12 @@ impl Inner {
                 // catalog gives it now, so a tool round or continuation later
                 // in the turn cannot land on other weights if a release moves
                 // the tag mid-turn; a pin stays the pin it was.
-                if let Some(sha256) = model_entry.sha256.as_deref()
+                // A node is named by its weights: every request names the
+                // hash it serves, bare.
+                if let Some(route) = &engine_route {
+                    wire_model = route.sha256.clone();
+                    resolved_sha256 = Some(route.sha256.clone());
+                } else if let Some(sha256) = model_entry.sha256.as_deref()
                     && eidola_common::model_reference::is_digest_hex(sha256)
                     && let Ok(reference) =
                         eidola_common::model_reference::ModelReference::parse(&wire_model)
@@ -8344,7 +8966,10 @@ impl Inner {
                     wire_model = eidola_common::model_reference::pinned(reference.tag(), sha256);
                     resolved_sha256 = Some(sha256.to_string());
                 }
-                let pricing = ChargePricing::from_catalog(&model_entry.pricing);
+                // A direct engine bills nothing.
+                let pricing = engine_route
+                    .is_none()
+                    .then(|| ChargePricing::from_catalog(&model_entry.pricing));
                 // Whose catalog is this? Declarations are acted on only when
                 // the client is talking to the trust root it was built with:
                 // an overridden base URL or measurement set means some other
@@ -8363,7 +8988,7 @@ impl Inner {
                     base_url,
                     connection_id,
                     model_entry.context_length,
-                    Some(pricing),
+                    pricing,
                     None,
                     tool_policy,
                     // Whether this model's engine reuses a prompt prefix, and
@@ -8377,6 +9002,7 @@ impl Inner {
                         .map(|policy| prefix_cache::CacheScope {
                             policy,
                             trust_domain: eidola.cache_trust_domain(),
+                            backend_id: eidola.backend_id.clone(),
                         }),
                     // The largest completion the catalog says this model may
                     // be asked for — what the turn's ceiling is, below.
@@ -9133,8 +9759,10 @@ impl Inner {
             model_participant_id,
             max_completion_tokens,
             output_limit: max_completion_tokens,
+            // A direct engine is asked for the model's whole declared limit at
+            // once (nothing is priced, so there is no ladder to climb): an
+            // answer that reaches it is written continuable, for the reader.
             continues_automatically: backend_kind == BackendKind::Eidola
-                && can_continue(Some(model))
                 && remote_pricing.is_some(),
             answer: AnswerSoFar::default(),
             continues: continuation.is_some(),
@@ -9167,7 +9795,8 @@ impl Inner {
             external_auth: auth_value,
             plain_route: backend_kind != BackendKind::Eidola,
             route_transport,
-            whole: whole_answer::WholeAnswer::for_backend(backend_kind),
+            whole: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref()),
+            engine: engine_route,
             bus: self.bus.clone(),
         };
         // The spend side runs only for eidola turns (a no-op otherwise): the
@@ -9215,8 +9844,8 @@ impl Inner {
         let decision_id = prep.persist_decision(&reason).await?;
 
         self.bus.emit(Change::Space(prep.space_id.clone()));
-        if prep.spend.is_some() {
-            self.bus.emit(Change::Wallet);
+        if let Some(spend) = &prep.spend {
+            self.bus.emit(Change::Wallet(spend.backend.clone()));
         }
         self.bus.emit(Change::Record);
 
@@ -9263,7 +9892,7 @@ impl Inner {
     /// the round succeeds.
     async fn acquire_spend(
         &self,
-        cfg: &Config,
+        backend: &str,
         db_conn: &turso::Connection,
         charge_credits: u128,
         now: i64,
@@ -9281,12 +9910,12 @@ impl Inner {
                 hold: i64::MAX,
                 denomination: DEFAULT_ALLOCATION_CREDITS,
             })?;
-        let _spend_guard = self.spend_gate.lock().await;
+        let _spend_guard = self.spend_gate.lock(backend).await;
         // Boxed: the provisioning queue's own future (with an issuance inside
         // it) is large, and it sits inside every turn's.
-        let chosen = Box::pin(self.ensure_spend_inputs(cfg, db_conn, hold, funding)).await?;
+        let chosen = Box::pin(self.ensure_spend_inputs(backend, db_conn, hold, funding)).await?;
 
-        let params = params_from_domain_separator(cfg.domain_separator())?;
+        let params = params_from_domain_separator(&self.domain_separator(backend).await?)?;
         let mut inputs = Vec::with_capacity(chosen.len());
         let mut proofs = Vec::with_capacity(chosen.len());
         for (cred, share) in chosen {
@@ -9361,12 +9990,16 @@ impl Inner {
             )
             .collect();
         let spend_group = Uuid::now_v7().to_string();
-        db::insert_spend_inputs(db_conn, &spend_group, &records, now).await?;
+        db::insert_spend_inputs(db_conn, backend, &spend_group, &records, now).await?;
         // Inputs flipped to "spending" — wallet state changed regardless of
         // whether the rest of the operation succeeds.
-        self.bus.emit(Change::Wallet);
+        self.bus.emit(Change::Wallet(backend.to_string()));
 
-        Ok(SpendPrep { params, inputs })
+        Ok(SpendPrep {
+            backend: backend.to_string(),
+            params,
+            inputs,
+        })
     }
 
     /// Begin the next round of a turn's tool loop: re-estimate the charge over
@@ -9374,7 +10007,7 @@ impl Inner {
     /// and acquire a fresh hold (see [`Inner::acquire_spend`] for why a hold
     /// cannot be reused).
     ///
-    /// Non-spend turns (local / llamacpp / openai backends) fall through
+    /// Non-spend turns (local / openai backends) fall through
     /// untouched — they have no pricing, so a round costs nothing to start.
     async fn begin_next_round(&self, prep: &mut TurnPrep) -> Result<(), AppError> {
         if prep.remote_pricing.is_none() {
@@ -9447,9 +10080,14 @@ impl Inner {
         // Spend budget ceiling — checked *per round*, so a tool loop's later
         // rounds re-check it against their own (grown) estimate.
         check_turn_budget(charge_credits, prep.budget)?;
-        let cfg = self.load_config();
         let spend = self
-            .acquire_spend(&cfg, &prep.db_conn, charge_credits, prep.now, funding)
+            .acquire_spend(
+                &prep.backend_id,
+                &prep.db_conn,
+                charge_credits,
+                prep.now,
+                funding,
+            )
             .await?;
         prep.charge_credits = charge_credits;
         prep.total_credits += charge_credits;
@@ -9729,8 +10367,8 @@ impl Inner {
             .await?;
         if response_action_id.is_some() {
             self.bus.emit(Change::Space(prep.space_id.clone()));
-            if prep.spend.is_some() {
-                self.bus.emit(Change::Wallet);
+            if let Some(spend) = &prep.spend {
+                self.bus.emit(Change::Wallet(spend.backend.clone()));
             }
         }
         self.bus.emit(Change::Record);
@@ -10090,10 +10728,7 @@ impl Inner {
         // exact `tools` field the endpoint refused. Same predicate as the
         // loop's, so "did not persist" and "will retry" cannot disagree.
         if !status.is_success() {
-            let rejected = AppError::Server {
-                status: status.as_u16(),
-                message: parse_server_error_message(&response_text),
-            };
+            let rejected = prep.upstream_error(status, &response_text);
             // Nor when the request continued an answer this turn is
             // carrying: the loop writes that answer as it stood, under the
             // turn's item.
@@ -10229,10 +10864,7 @@ impl Inner {
             // decide what is actually owed.
             self.announce_rooms_quoted_by(prep).await;
             self.bus.emit(Change::Record);
-            return Err(AppError::Server {
-                status: status.as_u16(),
-                message: parse_server_error_message(&response_text),
-            });
+            return Err(prep.upstream_error(status, &response_text));
         }
 
         // All durable writes succeeded — emit per affected domain. post owns the
@@ -10240,8 +10872,8 @@ impl Inner {
         // listing's identity. Local turns touched no credential, so no
         // Wallet emission.
         self.bus.emit(Change::Space(prep.space_id.clone()));
-        if prep.spend.is_some() {
-            self.bus.emit(Change::Wallet);
+        if let Some(spend) = &prep.spend {
+            self.bus.emit(Change::Wallet(spend.backend.clone()));
         }
         self.bus.emit(Change::Record);
 
@@ -10799,10 +11431,7 @@ impl Inner {
             } else if status.is_success() {
                 whole_answer::not_an_event_stream(&prep.backend_id, status.as_u16())
             } else {
-                AppError::Server {
-                    status: status.as_u16(),
-                    message: parse_server_error_message(&response_text),
-                }
+                prep.upstream_error(status, &response_text)
             };
             prep.insert_unattached_request(
                 &request_body_json,
@@ -10876,6 +11505,7 @@ impl Inner {
             resp,
             &prep.backend_id,
             peer_read::MAX_ASSEMBLED_STREAM_BYTES,
+            prep.whole.strictness(),
             |json| {
                 if answer_hold.past_ceiling() {
                     return;
@@ -11226,8 +11856,8 @@ impl Inner {
         // SpaceIndex (new space / auto-title). Local turns touched no
         // credential, so no Wallet emission.
         self.bus.emit(Change::Space(prep.space_id.clone()));
-        if prep.spend.is_some() {
-            self.bus.emit(Change::Wallet);
+        if let Some(spend) = &prep.spend {
+            self.bus.emit(Change::Wallet(spend.backend.clone()));
         }
         self.bus.emit(Change::Record);
 
@@ -12547,6 +13177,40 @@ impl AppCore {
             .store(fail, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// **Test-only seam.** Make every account write fail (`true`) or succeed
+    /// again (`false`).
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_fail_account_writes(&self, fail: bool) {
+        self.inner
+            .fail_account_writes
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// **Test-only seam.** Stop the next registry refresh between its read of
+    /// the account rows and its read of the backend rows, until the returned
+    /// sender fires; the receiver says when it has stopped there.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_pause_next_registry_refresh(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self
+            .inner
+            .registry_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(accounts::RefreshPause {
+            reached: reached_tx,
+            release: release_rx,
+        });
+        (reached_rx, release_tx)
+    }
+
     /// **Test-only seam.** Check issuer key windows against `calendar` instead
     /// of the production one, so a test can put a key's deadlines seconds
     /// from now and still be on a calendar.
@@ -12608,6 +13272,12 @@ impl AppCore {
                 self_ref: self_ref.clone(),
                 config_path: config_dir.join("config.toml"),
                 config_write: Mutex::new(()),
+                registry_write: tokio::sync::Mutex::new(accounts::RegistryLock),
+                account_setups: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+                account_setup_tickets: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "test-support")]
+                registry_pause: Mutex::new(None),
+                registry: std::sync::RwLock::default(),
                 data_dir,
                 files,
                 db: tokio::sync::OnceCell::new(),
@@ -12616,9 +13286,9 @@ impl AppCore {
                 update_polling: std::sync::atomic::AtomicBool::new(false),
                 bus: bus.clone(),
                 local: Arc::new(local_models::LocalRuntime::default()),
-                spend_gate: tokio::sync::Mutex::new(()),
-                issuance_gate: tokio::sync::Mutex::new(()),
-                spend_recovery_gate: tokio::sync::Mutex::new(()),
+                spend_gate: BackendGates::default(),
+                issuance_gate: BackendGates::default(),
+                spend_recovery_gate: BackendGates::default(),
                 provisioner_started: std::sync::atomic::AtomicBool::new(false),
                 provision_check_ms: Mutex::new((
                     duration_ms(PROVISION_CHECK_MIN) as u64,
@@ -12639,6 +13309,9 @@ impl AppCore {
                 #[cfg(feature = "test-support")]
                 backend_config_pause: Mutex::new(None),
                 model_catalog: std::sync::RwLock::new(model_catalog::CATALOG),
+                engine_catalog: std::sync::RwLock::new(direct_engine::EngineCatalog::compiled()),
+                engine_served: std::sync::Mutex::default(),
+                engine_liveness: std::sync::Mutex::default(),
                 subspace_driver_started: std::sync::atomic::AtomicBool::new(false),
                 subspace_drivers: Mutex::new(std::collections::HashMap::new()),
                 subspace_walks: Mutex::new(std::collections::HashMap::new()),
@@ -12705,6 +13378,8 @@ impl AppCore {
                 client_builds: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "test-support")]
                 fail_cache_key_cleanup: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-support")]
+                fail_account_writes: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "test-support")]
                 issuer_calendar: Mutex::new(ISSUER_CALENDAR),
                 _db_lock: db_lock,
@@ -12789,13 +13464,14 @@ impl AppCore {
     /// DB); callers that need it use the async [`AppCore::default_model`].
     pub fn config_state(&self) -> ConfigState {
         let cfg = self.inner.load_config();
+        let account = self.inner.mirrored_account(backends::EIDOLA_BACKEND_ID);
         ConfigState {
             default_template: cfg.default_template().to_string(),
-            has_account: cfg.account_id.is_some(),
-            has_account_secret: cfg.account_secret.is_some(),
-            account_id: cfg.account_id.clone(),
-            account_secret: cfg.account_secret.clone(),
-            domain_separator: cfg.domain_separator().to_string(),
+            has_account: account.account_id.is_some(),
+            has_account_secret: account.account_secret.is_some(),
+            account_id: account.account_id,
+            account_secret: account.account_secret.map(|s| s.expose().to_string()),
+            domain_separator: account.domain_separator,
             appearance: cfg.appearance(),
             time_of_day_tint: cfg.time_of_day_tint(),
             light_character: cfg.light_character(),
@@ -12804,22 +13480,26 @@ impl AppCore {
         }
     }
 
-    /// The name of the credential pair this profile holds **right now**, or
-    /// `None` when no account is configured
-    /// ([`config::account_fingerprint`]).
+    /// The name of the credential pair Eidola backend `backend` holds **right
+    /// now**, or `None` when no account is linked
+    /// ([`config::fingerprint_of`]).
     ///
-    /// Read from the config file on every call, because the question it
-    /// answers is about *now*: anything checking whether a minted link still
-    /// belongs here has to read past every cached copy, since a cache
-    /// refreshed after the fact is the stale answer the check exists to
-    /// catch. Synchronous and lock-free, so a caller landing a round trip on
-    /// its own thread can take it on the spot.
+    /// The question it answers is about *now*: anything checking whether a
+    /// minted link still belongs here has to read past every copy a surface
+    /// keeps, since a copy refreshed after the fact is the stale answer the
+    /// check exists to catch. It reads the core's own copy of the account
+    /// rows, which every account write refreshes in the same step as its
+    /// commit, under the profile's one writer lock — so it is never behind the
+    /// database — and is synchronous and lock-free, so a caller landing a
+    /// round trip on its own thread can take it on the spot. Before the
+    /// database has opened it is `None`, which refuses a link rather than
+    /// opening one.
     ///
     /// The **pair**, not the account id: a profile can be reset and
     /// reconfigured with the same id under a different secret, and an
     /// id-only answer calls those two the same thing.
-    pub fn account_fingerprint(&self) -> Option<String> {
-        config::account_fingerprint(&self.inner.load_config())
+    pub fn account_fingerprint(&self, backend: &str) -> Option<String> {
+        self.inner.mirrored_account(backend).fingerprint
     }
 
     /// The transitional resolved default inference model (see the
@@ -12841,23 +13521,25 @@ impl AppCore {
     /// measurements, hardware CAs) with the override-vs-pin honesty flags —
     /// read from the `eidola` backend row. Async because it reads the DB;
     /// UIs cache the snapshot and refresh it on [`Change::Backends`].
-    pub async fn eidola_trust(&self) -> Result<EidolaTrust, AppError> {
+    pub async fn eidola_trust(&self, backend: &str) -> Result<EidolaTrust, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.eidola_trust().await })
+            .spawn(async move { inner.eidola_trust(&backend).await })
             .await
             .map_err(join_err)?
     }
 
     /// Set the eidola server URL override (persisted on the `eidola` backend
     /// row). Validated before write; emits [`Change::Backends`].
-    pub async fn set_base_url(&self, url: String) -> Result<(), AppError> {
+    pub async fn set_base_url(&self, backend: &str, url: String) -> Result<(), AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
             .spawn(async move {
                 inner
                     .update_backend(
-                        backends::EIDOLA_BACKEND_ID,
+                        &backend,
                         backends::BackendUpdate {
                             base_url: Some(Some(url)),
                             ..Default::default()
@@ -12974,13 +13656,14 @@ impl AppCore {
     /// Remove the eidola base-URL override (clears the row column back to
     /// NULL), reverting to the trust-root pin baked into this binary. Emits
     /// [`Change::Backends`].
-    pub async fn clear_base_url_override(&self) -> Result<(), AppError> {
+    pub async fn clear_base_url_override(&self, backend: &str) -> Result<(), AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
             .spawn(async move {
                 inner
                     .update_backend(
-                        backends::EIDOLA_BACKEND_ID,
+                        &backend,
                         backends::BackendUpdate {
                             base_url: Some(None),
                             ..Default::default()
@@ -12994,22 +13677,32 @@ impl AppCore {
 
     /// Set the eidola hardware root CA (ARK) PEM override on the backend row.
     /// Validated before write; emits [`Change::Backends`].
-    pub async fn set_hardware_root_ca(&self, pem: String) -> Result<(), AppError> {
+    pub async fn set_hardware_root_ca(&self, backend: &str, pem: String) -> Result<(), AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.set_hardware_ca(HardwareCa::Root, Some(pem)).await })
+            .spawn(async move {
+                inner
+                    .set_hardware_ca(&backend, HardwareCa::Root, Some(pem))
+                    .await
+            })
             .await
             .map_err(join_err)?
     }
 
     /// Set the eidola hardware intermediate CA (ASK) PEM override on the
     /// backend row. Validated before write; emits [`Change::Backends`].
-    pub async fn set_hardware_intermediate_ca(&self, pem: String) -> Result<(), AppError> {
+    pub async fn set_hardware_intermediate_ca(
+        &self,
+        backend: &str,
+        pem: String,
+    ) -> Result<(), AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
             .spawn(async move {
                 inner
-                    .set_hardware_ca(HardwareCa::Intermediate, Some(pem))
+                    .set_hardware_ca(&backend, HardwareCa::Intermediate, Some(pem))
                     .await
             })
             .await
@@ -13019,10 +13712,15 @@ impl AppCore {
     /// Remove the eidola hardware root CA (ARK) override (row column back to
     /// NULL), reverting to the production AMD chain. Emits
     /// [`Change::Backends`].
-    pub async fn clear_hardware_root_ca(&self) -> Result<(), AppError> {
+    pub async fn clear_hardware_root_ca(&self, backend: &str) -> Result<(), AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.set_hardware_ca(HardwareCa::Root, None).await })
+            .spawn(async move {
+                inner
+                    .set_hardware_ca(&backend, HardwareCa::Root, None)
+                    .await
+            })
             .await
             .map_err(join_err)?
     }
@@ -13030,10 +13728,15 @@ impl AppCore {
     /// Remove the eidola hardware intermediate CA (ASK) override (row column
     /// back to NULL), reverting to the production AMD chain. Emits
     /// [`Change::Backends`].
-    pub async fn clear_hardware_intermediate_ca(&self) -> Result<(), AppError> {
+    pub async fn clear_hardware_intermediate_ca(&self, backend: &str) -> Result<(), AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.set_hardware_ca(HardwareCa::Intermediate, None).await })
+            .spawn(async move {
+                inner
+                    .set_hardware_ca(&backend, HardwareCa::Intermediate, None)
+                    .await
+            })
             .await
             .map_err(join_err)?
     }
@@ -13044,11 +13747,12 @@ impl AppCore {
     /// by digest and HOST_DATA). Emits [`Change::Backends`] when it writes.
     pub async fn trust_measurement(
         &self,
+        backend: &str,
         measurement: String,
         host_data: String,
         guest_policy: String,
     ) -> Result<bool, AppError> {
-        self.trust_measurement_spec(format!("{measurement}:{host_data}:{guest_policy}"))
+        self.trust_measurement_spec(backend, format!("{measurement}:{host_data}:{guest_policy}"))
             .await
     }
 
@@ -13057,11 +13761,16 @@ impl AppCore {
     /// the eidola backend row's override list. Returns whether it was newly
     /// added (idempotent by launch identity). Emits [`Change::Backends`] when
     /// it writes.
-    pub async fn trust_measurement_spec(&self, spec: String) -> Result<bool, AppError> {
+    pub async fn trust_measurement_spec(
+        &self,
+        backend: &str,
+        spec: String,
+    ) -> Result<bool, AppError> {
         let entry = config::parse_trust_measurement(&spec)?;
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.trust_measurement(entry).await })
+            .spawn(async move { inner.trust_measurement(&backend, entry).await })
             .await
             .map_err(join_err)?
     }
@@ -13070,11 +13779,12 @@ impl AppCore {
     /// or its whole trust spec) from the eidola backend row's override list.
     /// Returns whether one was removed; clearing the last reverts to the
     /// pin. Emits [`Change::Backends`] when it writes.
-    pub async fn untrust_measurement(&self, key: String) -> Result<bool, AppError> {
+    pub async fn untrust_measurement(&self, backend: &str, key: String) -> Result<bool, AppError> {
         let key = config::parse_untrust_key(&key)?;
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.untrust_measurement(key).await })
+            .spawn(async move { inner.untrust_measurement(&backend, key).await })
             .await
             .map_err(join_err)?
     }
@@ -13086,13 +13796,14 @@ impl AppCore {
     /// hardware CAs already have a clear-to-pin verb, so a caller reverting
     /// the bundle had to know every key it had ever trusted. Emits
     /// [`Change::Backends`].
-    pub async fn clear_trusted_measurements(&self) -> Result<(), AppError> {
+    pub async fn clear_trusted_measurements(&self, backend: &str) -> Result<(), AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
             .spawn(async move {
                 inner
                     .update_backend(
-                        backends::EIDOLA_BACKEND_ID,
+                        &backend,
                         backends::BackendUpdate {
                             trusted_measurements: Some(None),
                             ..Default::default()
@@ -13104,29 +13815,180 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    pub fn set_account_credentials(&self, id: String, secret: String) -> Result<(), AppError> {
-        self.inner.update_config(|cfg| {
-            if cfg.account_id.is_some() || cfg.account_secret.is_some() {
-                return Err(AppError::Config {
-                    message: "account credentials already configured — reset first".into(),
-                });
-            }
-            cfg.account_id = Some(id);
-            cfg.account_secret = Some(secret);
-            Ok(())
-        })?;
-        self.bus.emit(Change::Config);
-        Ok(())
+    /// Link an existing account to Eidola backend `backend`. Refused when
+    /// the backend already holds one (a linked account is never
+    /// overwritten: reset it first). Emits [`Change::Config`].
+    pub async fn set_account_credentials(
+        &self,
+        backend: &str,
+        id: String,
+        secret: String,
+    ) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move {
+                if inner.link_account(&backend, &id, &secret).await? {
+                    Ok(())
+                } else {
+                    Err(AppError::Config {
+                        message: "account credentials already configured — reset first".into(),
+                    })
+                }
+            })
+            .await
+            .map_err(join_err)?
     }
 
-    pub fn reset_account(&self) -> Result<(), AppError> {
-        self.inner.update_config(|cfg| {
-            cfg.account_id = None;
-            cfg.account_secret = None;
-            Ok(())
-        })?;
-        self.bus.emit(Change::Config);
-        Ok(())
+    /// A ticket for one step of a reader's account setup
+    /// ([`Self::enter_account_setup`], [`Self::leave_account_setup`]). Taken
+    /// synchronously, at the moment the reader acts, so the order of the
+    /// reader's steps is fixed before anything waits: a later ticket always
+    /// supersedes an earlier one, whichever reaches the core first.
+    pub fn account_setup_ticket(&self) -> u64 {
+        self.inner
+            .account_setup_tickets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// **The reader is setting up an account at `backend`.** A disabled
+    /// backend is sent nothing ([`AppError::BackendDisabled`]), and an
+    /// account is for the backend it is made at, so setting one up turns it
+    /// on — recorded as this setup's doing before it is written. Answers
+    /// whether this step turned it on. A step whose ticket an earlier-issued
+    /// [`Self::leave_account_setup`] has superseded does nothing.
+    ///
+    /// The rule is one pair of verbs for every surface: the desktop's
+    /// onboarding, the phone's account steps, the CLI's `account create` and
+    /// `account configure`.
+    pub async fn enter_account_setup(&self, backend: &str, ticket: u64) -> Result<bool, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.enter_account_setup(&backend, ticket).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// **The reader left account setup at `backend`.** If setup turned the
+    /// backend on and no account came of it, it is turned off again, as it
+    /// was; with an account it stays on. Idempotent, and it wins over any
+    /// step ticketed before it: an enter still on its way when the reader
+    /// left does nothing once it arrives. An account linked after a leave
+    /// that turned the backend off turns it back on (`link_account`), since
+    /// the account is for it.
+    pub async fn leave_account_setup(&self, backend: &str, ticket: u64) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.leave_account_setup(&backend, ticket).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Link an existing account to `backend` **only once its credentials
+    /// have been checked**: its balance is read with them, and they are
+    /// written to the profile only if the gateway answers for them. A wrong
+    /// secret is never stored, not even for the length of the check, so
+    /// there is no window in which the backend holds an account that is not
+    /// one — and an account setup left while the check is out sees no
+    /// account and turns the backend off, as it should; a check that passes
+    /// afterwards links it, which turns it back on (`link_account`). Answers
+    /// the balance read. Refused where an account is linked already.
+    pub async fn link_verified_account(
+        &self,
+        backend: &str,
+        id: String,
+        secret: String,
+    ) -> Result<BalancesResult, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.link_verified_account(&backend, &id, &secret).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Unlink `backend`'s account. The wallet's credentials stay: they are
+    /// spendable without an account. Emits [`Change::Config`] when one was
+    /// linked.
+    pub async fn reset_account(&self, backend: &str) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.reset_account(&backend).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Set (or clear, with `None`, back to the compiled-in one) the domain
+    /// separator `backend`'s issuer keys are checked under. Not part of the
+    /// control protocol: it decides which keys this client accepts. Emits
+    /// [`Change::Config`].
+    pub async fn set_domain_separator(
+        &self,
+        backend: &str,
+        separator: Option<String>,
+    ) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.set_domain_separator(&backend, separator).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Write `backend`'s linked account to a recovery file — the shape a
+    /// create the profile could not keep leaves (`config::AccountRecovery`),
+    /// owner-only and whole — at `path`, or beside the config as
+    /// `account-recovery-<account id>.toml`. For a reader keeping the secret
+    /// before a reset or a removal. Refused for a backend with no account and
+    /// for a path that exists (nothing is overwritten). Returns where it was
+    /// written. In-process and on the filesystem only — no control-protocol
+    /// verb reaches it. Writes nothing to the database and emits nothing.
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn export_account(
+        &self,
+        backend: &str,
+        path: Option<PathBuf>,
+    ) -> Result<PathBuf, AppError> {
+        let account = self.account_state(backend).await?;
+        let (Some(account_id), Some(secret)) = (account.account_id, account.account_secret) else {
+            return Err(AppError::NotConfigured {
+                message: format!("backend `{backend}` has no account linked"),
+            });
+        };
+        let path = path.unwrap_or_else(|| {
+            self.inner
+                .config_path
+                .with_file_name(format!("account-recovery-{account_id}.toml"))
+        });
+        if path.exists() {
+            return Err(AppError::Config {
+                message: format!("{} exists; choose another file", path.display()),
+            });
+        }
+        let text = config::AccountRecovery {
+            backend: backend.to_string(),
+            account_id,
+            account_secret: secret.expose().to_string(),
+        }
+        .to_toml()?;
+        config::save_private_file(&path, &text)?;
+        Ok(path)
+    }
+
+    /// `backend`'s account, read from the database: its credentials (the
+    /// secret prints redacted), its domain separator and their fingerprint.
+    /// In-process only — no control-protocol verb returns it.
+    pub async fn account_state(&self, backend: &str) -> Result<AccountState, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.account_state(&backend).await })
+            .await
+            .map_err(join_err)?
     }
 
     // -----------------------------------------------------------------------
@@ -13313,13 +14175,19 @@ impl AppCore {
     /// random point of its middle half, so the unlinked recovery of a spend
     /// and the account-authenticated pass are never adjacent.
     ///
+    /// **One loop per Eidola backend, each on its own random times**
+    /// ([`Inner::provision_backend_loop`]): two gateways never see this
+    /// client's passes at related moments, and one that stalls holds up no
+    /// other. A backend added or restored later gets its loop when the
+    /// supervisor next reads the registry ([`PROVISION_DISCOVER_INTERVAL`]).
+    ///
     /// **For the long-lived process only** — the app, which holds the profile
     /// and answers for it over the control socket. A one-shot CLI invocation
     /// does not start it: it would exit before its first look. **On by
     /// default, with no setting**: the amounts and times are public constants,
     /// what is held at once is bounded by the threshold plus
     /// [`PROVISION_CREDENTIALS_PER_KEY`] allocations, an idle wallet is left alone, and turning it off would only restore the
-    /// linkable default. Idempotent — at most one loop is ever spawned.
+    /// linkable default. Idempotent — at most one supervisor is ever spawned.
     pub fn start_credential_provisioner(&self) {
         if self
             .inner
@@ -13330,40 +14198,34 @@ impl AppCore {
         }
         let inner = self.inner.clone();
         self.runtime.spawn(async move {
+            // The supervisor: a loop for every live Eidola gateway, started
+            // when it is first seen (the first look one interval after that,
+            // never at once), so a backend added or restored later is looked
+            // after too. It reads only the registry, never a wallet.
+            let running: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
             loop {
-                let (min, max) = *inner
+                if let Ok(conn) = inner.db_conn().await
+                    && let Ok(rows) = accounts::gateway_backends(&conn).await
+                {
+                    for row in rows {
+                        let mut set = running.lock().expect("provisioner set");
+                        if !set.insert(row.id.clone()) {
+                            continue;
+                        }
+                        drop(set);
+                        let (inner, running) = (inner.clone(), running.clone());
+                        crate::rt::spawn(async move {
+                            inner.clone().provision_backend_loop(row.id.clone()).await;
+                            running.lock().expect("provisioner set").remove(&row.id);
+                        });
+                    }
+                }
+                let (min, _) = *inner
                     .provision_check_ms
                     .lock()
                     .expect("provision timing lock poisoned");
-                let interval = provision_delay(
-                    std::time::Duration::from_millis(min),
-                    std::time::Duration::from_millis(max),
-                );
-                // The look for stranded holds is an unlinked request and the
-                // provisioner's pass an account-authenticated one, so they
-                // are kept at least a quarter of the interval apart.
-                let before_sweep = provision_delay(interval / 4, interval * 3 / 4);
-                rt::sleep(before_sweep).await;
-                let _ = rt::timeout(
-                    PROVISION_PASS_DEADLINE,
-                    changes::with_origin(
-                        changes::ChangeOrigin::Unattended,
-                        Box::pin(inner.sweep_stranded_spends()),
-                    ),
-                )
-                .await;
-                rt::sleep(interval.saturating_sub(before_sweep)).await;
-                // Offline, signed out, a server error: each is simply another
-                // look later. Nothing here is the reader's to see.
-                // Nobody is waiting on these writes.
-                let _ = rt::timeout(
-                    PROVISION_PASS_DEADLINE,
-                    changes::with_origin(
-                        changes::ChangeOrigin::Unattended,
-                        Box::pin(inner.provision_once()),
-                    ),
-                )
-                .await;
+                rt::sleep(PROVISION_DISCOVER_INTERVAL.min(std::time::Duration::from_millis(min)))
+                    .await;
             }
         });
     }
@@ -13371,10 +14233,11 @@ impl AppCore {
     /// **Test-only seam.** One provisioner pass, now, rather than at the next
     /// random look.
     #[cfg(feature = "test-support")]
-    pub async fn test_provision_once(&self) -> Result<ProvisionOutcome, AppError> {
+    pub async fn test_provision_once(&self, backend: &str) -> Result<ProvisionOutcome, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { Box::pin(inner.provision_once()).await })
+            .spawn(async move { Box::pin(inner.provision_once(&backend)).await })
             .await
             .map_err(join_err)?
     }
@@ -13426,10 +14289,11 @@ impl AppCore {
     // Async methods — spawn onto the owned tokio runtime
     // -----------------------------------------------------------------------
 
-    pub async fn account_show(&self) -> Result<AccountShowResult, AppError> {
+    pub async fn account_show(&self, backend: &str) -> Result<AccountShowResult, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.account_show().await })
+            .spawn(async move { inner.account_show(&backend).await })
             .await
             .map_err(join_err)?
     }
@@ -13440,11 +14304,13 @@ impl AppCore {
     /// when nothing was required to present.
     pub async fn account_create(
         &self,
+        backend: &str,
         accepted_terms: Vec<TermsDocument>,
     ) -> Result<AccountCreateResult, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.account_create(accepted_terms).await })
+            .spawn(async move { inner.account_create(&backend, accepted_terms).await })
             .await
             .map_err(join_err)?
     }
@@ -13452,10 +14318,11 @@ impl AppCore {
     /// The documents (terms of service, privacy policy) whose current
     /// versions the server requires accounts to accept. Empty when the
     /// server has no acceptance gate configured.
-    pub async fn current_terms(&self) -> Result<Vec<TermsDocument>, AppError> {
+    pub async fn current_terms(&self, backend: &str) -> Result<Vec<TermsDocument>, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.current_terms().await })
+            .spawn(async move { inner.current_terms(&backend).await })
             .await
             .map_err(join_err)?
     }
@@ -13478,37 +14345,46 @@ impl AppCore {
     /// means the submission itself failed.
     pub async fn accept_terms(
         &self,
+        backend: &str,
         presented: Vec<TermsDocument>,
     ) -> Result<TermsAcceptance, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.accept_terms(presented).await })
+            .spawn(async move { inner.accept_terms(&backend, presented).await })
             .await
             .map_err(join_err)?
     }
 
-    pub async fn account_prices(&self) -> Result<Vec<PriceInfo>, AppError> {
+    pub async fn account_prices(&self, backend: &str) -> Result<Vec<PriceInfo>, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.account_prices().await })
+            .spawn(async move { inner.account_prices(&backend).await })
             .await
             .map_err(join_err)?
     }
 
-    pub async fn account_checkout(&self, price_id: String) -> Result<CheckoutMint, AppError> {
+    pub async fn account_checkout(
+        &self,
+        backend: &str,
+        price_id: String,
+    ) -> Result<CheckoutMint, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.account_checkout(&price_id).await })
+            .spawn(async move { inner.account_checkout(&backend, &price_id).await })
             .await
             .map_err(join_err)?
     }
 
     /// The account's subscription standing. Live read, nothing persisted,
     /// no [`Change`] emitted.
-    pub async fn account_subscription(&self) -> Result<SubscriptionInfo, AppError> {
+    pub async fn account_subscription(&self, backend: &str) -> Result<SubscriptionInfo, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.account_subscription().await })
+            .spawn(async move { inner.account_subscription(&backend).await })
             .await
             .map_err(join_err)?
     }
@@ -13516,54 +14392,68 @@ impl AppCore {
     /// A billing-portal session to open in a browser, with the identity the
     /// mint ran under. Minted on demand and never held — see
     /// [`Inner::account_portal`] and [`PortalMint`].
-    pub async fn account_portal(&self) -> Result<PortalMint, AppError> {
+    pub async fn account_portal(&self, backend: &str) -> Result<PortalMint, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.account_portal().await })
+            .spawn(async move { inner.account_portal(&backend).await })
             .await
             .map_err(join_err)?
     }
 
-    pub async fn account_balances(&self) -> Result<BalancesResult, AppError> {
+    pub async fn account_balances(&self, backend: &str) -> Result<BalancesResult, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.account_balances().await })
+            .spawn(async move { inner.account_balances(&backend).await })
             .await
             .map_err(join_err)?
     }
 
-    pub async fn account_allocate(&self, credits: i64) -> Result<AllocateResult, AppError> {
+    pub async fn account_allocate(
+        &self,
+        backend: &str,
+        credits: i64,
+    ) -> Result<AllocateResult, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.account_allocate(credits).await })
+            .spawn(async move { inner.account_allocate(&backend, credits).await })
             .await
             .map_err(join_err)?
     }
 
-    pub async fn wallet_credentials(&self) -> Result<Vec<CredentialInfo>, AppError> {
+    pub async fn wallet_credentials(&self, backend: &str) -> Result<Vec<CredentialInfo>, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.wallet_credentials().await })
+            .spawn(async move { inner.wallet_credentials(&backend).await })
             .await
             .map_err(join_err)?
     }
 
     pub async fn wallet_spending_credentials(
         &self,
+        backend: &str,
     ) -> Result<Vec<InFlightCredentialInfo>, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.wallet_spending_credentials().await })
+            .spawn(async move { inner.wallet_spending_credentials(&backend).await })
             .await
             .map_err(join_err)?
     }
 
-    /// Every credential in the local wallet with its lifecycle state
+    /// Every credential in `backend`'s wallet with its lifecycle state
     /// (`active` / `spending` / `spent` / `expired`), newest first.
-    pub async fn wallet_lifecycle(&self) -> Result<Vec<CredentialLifecycleInfo>, AppError> {
+    pub async fn wallet_lifecycle(
+        &self,
+        backend: &str,
+    ) -> Result<Vec<CredentialLifecycleInfo>, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.wallet_lifecycle().await })
+            .spawn(async move { inner.wallet_lifecycle(&backend).await })
             .await
             .map_err(join_err)?
     }
@@ -13573,10 +14463,14 @@ impl AppCore {
     /// return the nonces settled. Unlinked requests only: a lost issuance
     /// response is [`Self::recover_pending_issuances`]'s, and the
     /// provisioner's.
-    pub async fn recover_spending_credentials(&self) -> Result<Vec<String>, AppError> {
+    pub async fn recover_spending_credentials(
+        &self,
+        backend: &str,
+    ) -> Result<Vec<String>, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.recover_stranded_spends().await })
+            .spawn(async move { inner.recover_stranded_spends(&backend).await })
             .await
             .map_err(join_err)?
     }
@@ -13585,10 +14479,14 @@ impl AppCore {
     /// arrived. Account-authenticated: the provisioner does this at its own
     /// random times, and this door is for the reader's explicit instruction
     /// in a process that runs no provisioner.
-    pub async fn recover_pending_issuances(&self) -> Result<IssuanceRecovery, AppError> {
+    pub async fn recover_pending_issuances(
+        &self,
+        backend: &str,
+    ) -> Result<IssuanceRecovery, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.recover_pending_issuances().await })
+            .spawn(async move { inner.recover_pending_issuances(&backend).await })
             .await
             .map_err(join_err)?
     }
@@ -13656,10 +14554,11 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    pub async fn available_models(&self) -> Result<Vec<ModelInfo>, AppError> {
+    pub async fn available_models(&self, backend: &str) -> Result<Vec<ModelInfo>, AppError> {
         let inner = self.inner.clone();
+        let backend = backend.to_string();
         self.runtime
-            .spawn(async move { inner.available_models().await })
+            .spawn(async move { inner.available_models(&backend).await })
             .await
             .map_err(join_err)?
     }
@@ -13679,12 +14578,102 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Add an external backend (kind `openai` or `llamacpp`), or revive a
-    /// previously removed one with the same id.
+    /// Add a backend: an Eidola gateway (kind `eidola`: on this build's pins
+    /// and certificates, `base_url` the one override it may start with, its
+    /// models spelled `<ref>@<id>`) or an OpenAI-compatible server (kind
+    /// `openai`). Revives a removed one of the same id and kind that holds
+    /// nothing; one that still holds an account or wallet rows is refused
+    /// with [`AppError::BackendRestorable`] — [`Self::restore_backend`] is
+    /// the door back to them. Emits [`Change::Backends`].
     pub async fn add_backend(&self, new: NewBackend) -> Result<BackendInfo, AppError> {
         let inner = self.inner.clone();
         self.runtime
             .spawn(async move { inner.add_backend(new).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Add a direct engine: an Eidola inference node reached at its own URL
+    /// with its bearer token, no account and nothing billed, its handshakes
+    /// verified against this build's engine pins until its trust bundle is
+    /// overridden ([`Self::trust_engine_pin`]), and its one model — weights
+    /// this build's catalog serves — spelled `<tag>@<id>`. It has no token
+    /// until [`Self::set_engine_token`]; until then every request to it is
+    /// refused ([`EngineRefusal::NoToken`]). Revives a removed engine of the
+    /// same id with this configuration. Emits [`Change::Backends`].
+    pub async fn add_engine_backend(&self, new: NewEngineBackend) -> Result<BackendInfo, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.add_engine_backend(new).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Set direct engine `backend`'s bearer token: kept beside its row, never
+    /// on it, never shown and never carried over the control socket. Refused
+    /// for a token outside the shape an engine boots with (16 to 1024 visible
+    /// ASCII characters), without echoing it. Emits [`Change::Backends`].
+    pub async fn set_engine_token(&self, backend: &str, token: String) -> Result<(), AppError> {
+        let token = backends::EngineToken::new(token)?;
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.set_engine_token(&backend, Some(token)).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Clear direct engine `backend`'s token. Emits [`Change::Backends`].
+    pub async fn clear_engine_token(&self, backend: &str) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.set_engine_token(&backend, None).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Direct engine `backend`'s resolved trust bundle and whether its token
+    /// is set ([`EngineTrust`]). UIs refresh it on [`Change::Backends`].
+    pub async fn engine_trust(&self, backend: &str) -> Result<EngineTrust, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.engine_trust(&backend).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Add a whole pin (`tinfoil_verifier::AllowedMeasurement` as JSON: an
+    /// SEV-SNP or TDX launch identity, its machine policy and the GPUs it
+    /// attests) to direct engine `backend`'s trusted list, which then
+    /// replaces the compiled engine pins. Refused unless the attesting
+    /// client's own pin compiler accepts it, and for any backend but a direct
+    /// engine. Returns whether it was newly added (by launch identity). The
+    /// model the engine serves must still be weights this build's catalog
+    /// serves. Emits [`Change::Backends`] when it writes.
+    pub async fn trust_engine_pin(
+        &self,
+        backend: &str,
+        pin_json: String,
+    ) -> Result<bool, AppError> {
+        let pin = config::parse_engine_pin(&pin_json)?;
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move {
+                if inner.eidola_backend_resolved(&backend).await?.role
+                    != backends::EidolaRole::Engine
+                {
+                    return Err(AppError::Config {
+                        message: format!(
+                            "backend `{backend}` is not a direct engine: a gateway's pins are \
+                             trusted by trust spec"
+                        ),
+                    });
+                }
+                inner.trust_measurement(&backend, pin).await
+            })
             .await
             .map_err(join_err)?
     }
@@ -13716,8 +14705,8 @@ impl AppCore {
     /// the setting resolves to (Tor on a host's network or files, or on
     /// wasm32); with [`AppError::TransportTargetRefused`] for an external
     /// backend that would be reached other than directly at an `http` URL or
-    /// a local host; and with [`AppError::Config`] for a local engine
-    /// (`llamacpp`, `local`), which is always reached directly. The Tor
+    /// a local host; and with [`AppError::Config`] for the local engines,
+    /// which are always reached directly. The Tor
     /// client is not started by this: the first request starts it, or
     /// [`Self::tor_bootstrap`] ahead of one.
     pub async fn set_backend_transport(
@@ -13895,12 +14884,65 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Soft-remove an external backend. Its forensic trail (request rows)
-    /// stays resolvable; re-adding the same id revives the row.
+    /// Soft-remove a backend the reader added (the built-in `eidola` and
+    /// `local` can only be disabled). Its forensic trail (request rows) stays
+    /// resolvable. **Refused with [`AppError::BackendHeld`], nothing written,
+    /// when it holds a linked account or wallet rows** — removing such a
+    /// backend is [`Self::remove_backend_keeping_holdings`]. Emits
+    /// [`Change::Backends`] and [`Change::Proxy`].
     pub async fn remove_backend(&self, id: String) -> Result<(), AppError> {
         let inner = self.inner.clone();
         self.runtime
-            .spawn(async move { inner.remove_backend(&id).await })
+            .spawn(async move {
+                inner
+                    .remove_backend(&id, backends::Removal::HoldingNothing)
+                    .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Soft-remove a backend **whatever it holds**: the answer to
+    /// [`AppError::BackendHeld`], for a caller that has told the reader what
+    /// the backend holds ([`Self::backend_holdings`]). Its account and wallet
+    /// stay in this profile, out of reach — nothing is sent to a removed
+    /// backend, so its credentials cannot be spent and its holds and lost
+    /// issuances are not asked for — until [`Self::restore_backend`] brings it
+    /// back. A credential's key lapses on its own calendar meanwhile. Its
+    /// prefix-cache keys, pooled clients and proxy exposure go with it. Emits
+    /// [`Change::Backends`] and [`Change::Proxy`].
+    pub async fn remove_backend_keeping_holdings(&self, id: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                inner
+                    .remove_backend(&id, backends::Removal::KeepingHoldings)
+                    .await
+            })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// What backend `id` holds that removing it would put out of reach: a
+    /// linked account, and its wallet's credits, holds in flight, unanswered
+    /// issuances and history ([`BackendHoldings`]). A removed backend's are
+    /// read too. Local-only, like the removal it informs.
+    pub async fn backend_holdings(&self, id: String) -> Result<BackendHoldings, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.backend_holdings(&id).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Bring a removed backend back as it was removed: its configuration,
+    /// and with it its account and wallet, which resolve and are recovered at
+    /// their own gateway again. Refused for an id that is live or was never
+    /// configured. Emits [`Change::Backends`].
+    pub async fn restore_backend(&self, id: String) -> Result<BackendInfo, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.restore_backend(&id).await })
             .await
             .map_err(join_err)?
     }
@@ -13918,24 +14960,115 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    // -----------------------------------------------------------------------
-    // Local models — download, delete, and llama.cpp engine lifecycle
-    // -----------------------------------------------------------------------
-
-    /// The curated downloadable-model catalog (static data; installed
-    /// state comes from [`AppCore::local_models_state`]).
-    pub fn local_model_catalog(&self) -> &'static [LocalCatalogEntry] {
-        LOCAL_MODEL_CATALOG
+    /// The route a catalog of `id` is fetched over, as one comparable string
+    /// (a local read): a catalog fetched under one route answers for another
+    /// read of the same route, and no other. The same identity a gateway's
+    /// prefix-cache keys are bound to. Not part of the control protocol.
+    pub async fn catalog_route(&self, id: String) -> Result<String, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.catalog_route(&id).await })
+            .await
+            .map_err(join_err)?
     }
 
-    /// Snapshot of the local-inference domain: resolved engine binary and
-    /// every model with its lifecycle state. Refresh on
+    // -----------------------------------------------------------------------
+    // Local models — the added models, detection, downloads, the change
+    // gate, and the llama.cpp engine lifecycle
+    // -----------------------------------------------------------------------
+
+    /// Snapshot of the local-inference domain: resolved engine binary, every
+    /// added model with its lifecycle state and what a `stat` of its file
+    /// says, and the folders detection looks in. Refresh on
     /// [`Change::LocalModels`].
     #[cfg(feature = "desktop")]
     pub async fn local_models_state(&self) -> Result<LocalModelsState, AppError> {
         let inner = self.inner.clone();
         self.runtime
             .spawn(async move { inner.local_models_state().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Every GGUF model detection can see on this machine — in Ollama, LM
+    /// Studio, the Hugging Face cache, llama.cpp's cache, this profile's
+    /// models directory and the added folders — each with the added model it
+    /// already is. On demand only; adds, hashes and writes nothing.
+    #[cfg(feature = "desktop")]
+    pub async fn detect_local_models(&self) -> Result<Vec<DetectedLocalModel>, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.detect_local_models().await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Add a model detection found (or a single file, as
+    /// [`LocalModelSource::File`]): its file is hashed — progress on
+    /// [`Change::LocalModels`] — and its row written, which is what makes it
+    /// selectable. Resolves to its `<slug>@local` id once added; the hash
+    /// runs to completion even if the caller stops waiting.
+    #[cfg(feature = "desktop")]
+    pub async fn add_local_model(&self, spec: LocalModelSpec) -> Result<String, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.add_local_model(spec).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Forget an added model: it stops being selectable and its file stays
+    /// where it is. Refused while it is loaded.
+    #[cfg(feature = "desktop")]
+    pub async fn forget_local_model(&self, id: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.forget_local_model(&id).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Accept a changed model's new file ([`AppError::LocalModelChanged`]):
+    /// the hash its last check found becomes the one answers record, and
+    /// the model is selectable again. Refused, naming the new hash, when the
+    /// file moved again since.
+    #[cfg(feature = "desktop")]
+    pub async fn accept_local_model_change(&self, id: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.accept_local_model_change(&id).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Rehash an added model's file whatever its stat says — the check for a
+    /// rewrite that kept size and modification time. Another hash marks it
+    /// changed ([`AppError::LocalModelChanged`]).
+    #[cfg(feature = "desktop")]
+    pub async fn verify_local_model(&self, id: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.verify_local_model(&id).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Add a folder detection looks in (an absolute path to a directory).
+    #[cfg(feature = "desktop")]
+    pub async fn add_local_model_folder(&self, path: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.add_local_model_folder(&path).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Stop looking in a folder; models added from it stay added.
+    #[cfg(feature = "desktop")]
+    pub async fn remove_local_model_folder(&self, path: String) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.remove_local_model_folder(&path).await })
             .await
             .map_err(join_err)?
     }
@@ -13962,8 +15095,10 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Delete a downloaded model from disk. Fails while the model is
-    /// loaded (unload first) or downloading (cancel instead).
+    /// Delete a model this app keeps (a download, or a file found in its
+    /// models directory): its file and its row. Fails while the model is
+    /// loaded (unload first) or downloading (cancel instead), and for another
+    /// tool's file, which is Forget.
     #[cfg(feature = "desktop")]
     pub async fn delete_local_model(&self, id: String) -> Result<(), AppError> {
         let inner = self.inner.clone();
@@ -14068,13 +15203,47 @@ impl AppCore {
     }
 
     /// Test-only seam: mark `slug` as a loaded engine model for
-    /// `backend_id` served at `127.0.0.1:<port>`, so integration tests can
-    /// drive engine-backed chat turns against a mock upstream without
+    /// `backend_id` served at `127.0.0.1:<port>`, loaded from weights of
+    /// `sha256` (the hash a turn leasing it records), so integration tests
+    /// can drive engine-backed chat turns against a mock upstream without
     /// spawning a real `llama-server`.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub fn test_register_loaded_local_model(&self, backend_id: &str, slug: &str, port: u16) {
-        self.inner.local.register_for_test(backend_id, slug, port);
+    pub fn test_register_loaded_local_model(
+        &self,
+        backend_id: &str,
+        slug: &str,
+        port: u16,
+        sha256: &str,
+    ) {
+        self.inner
+            .local
+            .register_for_test(backend_id, slug, port, sha256);
+    }
+
+    /// Test-only seam: add `slug` as a local model whose file is a small GGUF
+    /// written under the data directory, as a single file — what a turn's
+    /// gate requires before it leases an engine. Returns the file and its
+    /// SHA-256 (an added slug's own, if it is one already). Works in every
+    /// build: a build without engines still reads the row a turn names.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_add_local_model(
+        &self,
+        slug: &str,
+    ) -> Result<(std::path::PathBuf, String), AppError> {
+        let conn = self.inner.db_conn().await?;
+        local_models::add_test_model(&conn, &self.inner.data_dir, slug).await
+    }
+
+    /// Test-only seam: detection reads every root from `home` (Ollama's
+    /// `.ollama/models`, the Hugging Face cache under `.cache`, LM Studio's,
+    /// llama.cpp's cache) and nothing from the environment, so a test sees
+    /// its fixtures and nothing of the machine it runs on.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", feature = "desktop"))]
+    pub fn test_set_detection_home(&self, home: std::path::PathBuf) {
+        self.inner.local.set_detection_home_for_test(home);
     }
 
     /// Test-only seam: register an engine that is **still warming** for
@@ -15223,25 +16392,40 @@ impl AppCore {
     /// backend, or one this build's catalog does not know. Reads only the
     /// catalog compiled into this build.
     pub fn model_identity(&self, selection: &str) -> Option<model_catalog::ModelIdentity> {
-        model_identity_in(self.inner.catalog(), selection)
+        model_identity_in(self.inner.catalog(), selection, |backend| {
+            self.inner.catalog_describes_backend(backend)
+        })
     }
 
     /// The pinned selection and the hash for each Eidola model this build's
-    /// catalog knows and serves: what a picker offers as "pin to these
-    /// weights" beside following a tag. `(tag, pin)` per tag, where `pin` is
-    /// `tag@sha256:<hex>@eidola`.
-    pub fn model_pins(&self) -> Vec<(String, String)> {
+    /// catalog knows and serves, at `backend`: what a picker offers as "pin
+    /// to these weights" beside following a tag. `(tag, pin)` per tag, where
+    /// `pin` is `tag@sha256:<hex>@<backend>`. Empty for a backend the catalog
+    /// does not describe ([`accounts::catalog_describes`]).
+    ///
+    /// A direct engine serves one model: its pins are those of the weights
+    /// it was last found serving, and none before a discovery has passed.
+    pub fn model_pins(&self, backend: &str) -> Vec<(String, String)> {
+        if !self.inner.catalog_describes_backend(backend) {
+            return Vec::new();
+        }
+        let engine_serves = self.inner.engine_serves(backend);
         self.inner
             .catalog()
             .iter()
             .filter(|row| !matches!(row.lifecycle, model_catalog::Lifecycle::Retired { .. }))
+            .filter(|row| match &engine_serves {
+                EngineServes::NotAnEngine => true,
+                EngineServes::Weights(sha256) => row.sha256 == sha256,
+                EngineServes::Undiscovered => false,
+            })
             .flat_map(|row| {
                 row.tags.iter().map(move |tag| {
                     (
                         (*tag).to_string(),
                         backends::qualified_model_id(
                             &eidola_common::model_reference::pinned(Some(tag), row.sha256),
-                            backends::EIDOLA_BACKEND_ID,
+                            backend,
                         ),
                     )
                 })
@@ -15304,6 +16488,61 @@ impl AppCore {
             .model_catalog
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
+    }
+
+    /// **Test-only seam.** Try to give `backend` each root a wallet or an
+    /// account hangs from (an issuer key, an issuer-key epoch, a spend group,
+    /// an account row) by raw insert, bypassing every door: `Ok` if the schema
+    /// let any of them in. A direct engine must hold none.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_insert_wallet_root(&self, backend: &str) -> Result<(), AppError> {
+        let conn = self.inner.db_conn().await?;
+        let id = turso::Value::Text(backend.to_string());
+        let attempts = [
+            "INSERT INTO issuer_key (backend_id, id, params_hash, public_key_data, \
+             params_data, spend_until, accept_until, created_at) \
+             VALUES (?1, 'k', 'h', x'00', x'00', 1, 2, 0)",
+            "INSERT INTO issuer_key_epoch (backend_id, scope, epoch, issuer_key_id, first_seen) \
+             VALUES (?1, 's', 1, 'k', 0)",
+            "INSERT INTO spend_group (id, backend_id, created_at) VALUES ('g-' || ?1, ?1, 0)",
+            "INSERT INTO backend_account (backend_id, updated_at) VALUES (?1, 0)",
+        ];
+        for sql in attempts {
+            if conn.execute(sql, (id.clone(),)).await.is_ok() {
+                return Ok(());
+            }
+        }
+        Err(AppError::Database {
+            message: "every wallet and account root was refused".into(),
+        })
+    }
+
+    /// **Test-only seam.** Hold this core's direct engines to `liveness` in
+    /// place of the defaults, so a bound can be reached without waiting it
+    /// out. Emits nothing.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_set_engine_liveness(&self, liveness: direct_engine::EngineLiveness) {
+        *self
+            .inner
+            .engine_liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = liveness;
+    }
+
+    /// **Test-only seam.** Replace the engines this core may talk to
+    /// directly — the models a direct engine may serve and the pins bound to
+    /// them, a direct engine's default trust — with `catalog`: a development
+    /// node serves weights no catalog does. Emits nothing.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_set_engine_catalog(&self, catalog: direct_engine::EngineCatalog) {
+        *self
+            .inner
+            .engine_catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(catalog);
     }
 
     /// Add a new agent participant to a space. Emits [`Change::Participants`].
@@ -16075,7 +17314,7 @@ const CACHE_KEY_PLACEHOLDER: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::Body, usize) {
     // Padded before the key goes in, which is the placeholder's length: the
     // padding trails the value, so the member is found where it always was.
-    let mut bytes = wire_body(body, !prep.plain_route);
+    let mut bytes = wire_body(body, prep.padding());
     // Object members serialize sorted, and `cache_key` sorts first among the
     // body's members, so the first unescaped occurrence is the member itself
     // (a message's text holding the same characters is escaped).
@@ -16441,6 +17680,10 @@ struct TurnPrep {
     /// backend's key); `None` for every Eidola turn, whose spend travels in
     /// the body ([`TurnPrep::with_body`]).
     external_auth: Option<String>,
+    /// A direct engine's route: the weights every request names, the token it
+    /// carries, and what each response's connection must have attested
+    /// ([`direct_engine::EngineRoute`]). `None` for every other turn.
+    engine: Option<Arc<direct_engine::EngineRoute>>,
     /// The invalidation bus, so the one place a settled hold is durably
     /// committed ([`Self::process_refund_obj`]) can emit at the write.
     bus: BroadcastSource,
@@ -16521,6 +17764,9 @@ struct SendFailure {
 /// the order the request presents them (one credential, or a drain and a
 /// fill), each with its proof materials and pending-refund row.
 pub(crate) struct SpendPrep {
+    /// The Eidola backend the request spends at — what its wallet writes
+    /// announce.
+    backend: String,
     params: Params,
     inputs: Vec<SpendInput>,
 }
@@ -16591,7 +17837,7 @@ impl SpendPrep {
             .collect();
         match db::release_unsent_spend(db_conn, &ids).await {
             Ok(_) => {
-                bus.emit(Change::Wallet);
+                bus.emit(Change::Wallet(self.backend.clone()));
                 Ok(())
             }
             Err(e) => Err((self, e)),
@@ -16665,7 +17911,7 @@ impl SpendPrep {
                 Ok(credits) => {
                     input.settled = Some(credits);
                     written += 1;
-                    bus.emit(Change::Wallet);
+                    bus.emit(Change::Wallet(self.backend.clone()));
                 }
                 Err(e) => {
                     first_error.get_or_insert(e);
@@ -16747,9 +17993,10 @@ fn settlement_could_cover(in_flight: &[i64], held: &[i64], worst: i64) -> bool {
 /// `Err(need)`, what a new credential must cover.
 async fn chosen_inputs(
     db_conn: &turso::Connection,
+    backend: &str,
     worst: i64,
 ) -> Result<Result<Vec<(db::SpendableCredential, i64)>, i64>, AppError> {
-    let mut wallet = db::spendable_credentials(db_conn).await?;
+    let mut wallet = db::spendable_credentials(db_conn, backend).await?;
     let balances: Vec<i64> = wallet.iter().map(|c| c.credits).collect();
     Ok(match choose_inputs(&balances, worst) {
         InputChoice::One(i) => Ok(vec![(wallet.swap_remove(i), worst)]),
@@ -17054,6 +18301,26 @@ impl TurnPrep {
         }
     }
 
+    /// How this turn's chat bodies are padded ([`Padding`]).
+    fn padding(&self) -> Padding {
+        Padding::of_route(!self.plain_route, self.engine.is_some())
+    }
+
+    /// The failure a non-2xx answer is: a direct engine's refusal before
+    /// admission by its exact pair ([`direct_engine::refusal_of`]), and the
+    /// server's status and message otherwise.
+    fn upstream_error(&self, status: http::StatusCode, text: &str) -> AppError {
+        if self.engine.is_some()
+            && let Some(refusal) = direct_engine::refusal_of(status.as_u16(), text)
+        {
+            return direct_engine::refused(&self.backend_id, refusal);
+        }
+        AppError::Server {
+            status: status.as_u16(),
+            message: parse_server_error_message(text),
+        }
+    }
+
     /// The output a request that stopped at its ceiling counts against the
     /// model's declared limit: the ceiling it asked for, or what it reported
     /// generating where that is more, so a server that under-reports cannot
@@ -17145,7 +18412,7 @@ impl TurnPrep {
     ) -> crate::transport::RequestBuilder {
         let body = body_with_spend(body, self.spend.as_ref());
         if self.cache_scope.is_none() {
-            return with_chat_body(request, &body, !self.plain_route);
+            return with_chat_body(request, &body, self.padding());
         }
         let (stream, len) = keyed_body(self, &body);
         request
@@ -17275,6 +18542,16 @@ impl TurnPrep {
             error,
             never_left: true,
         };
+        // A direct engine's request is prepared and sent by its route alone
+        // (`EngineRoute::{prepare, exchange}`): its token and weights header,
+        // the liveness bounds this client holds it to, and the binding of the
+        // weights to the pin the carrying connection's handshake satisfied —
+        // on every connection a request of the turn rides, not only the one
+        // the discovery did.
+        let request = match &self.engine {
+            Some(route) => route.prepare(request),
+            None => request,
+        };
         let request = request
             .build()
             .map_err(|e| unsent(AppError::from_request(e)))?;
@@ -17284,14 +18561,18 @@ impl TurnPrep {
         let client = self.turn_client();
         #[cfg(feature = "test-support")]
         self.pool.note_send(&self.lineage, &client);
-        client
-            .client()
-            .execute(request)
-            .await
-            .map_err(|e| SendFailure {
+        let sent = client.client().execute(request);
+        let response = match &self.engine {
+            Some(route) => route.exchange(sent).await.map_err(|e| SendFailure {
+                never_left: e.never_left(),
+                error: e.into_app_error(&self.backend_id),
+            })?,
+            None => sent.await.map_err(|e| SendFailure {
                 never_left: e.never_left(),
                 error: AppError::from_request(e),
-            })
+            })?,
+        };
+        Ok(response)
     }
 
     /// The client the turn's next request goes out on.
@@ -19743,8 +21024,12 @@ pub fn post_stamp(created_at_ms: i64) -> String {
 /// `participant_id` in `space_id` (`model_catalog::notices`), from `catalog`:
 /// a followed tag that now names other weights than the participant's last
 /// answer there came from (`action.model_sha256`), a pin whose tag has moved
-/// on, weights that are deprecated or retired. Empty for a choice on any
-/// other backend, and for no choice. Reads only the local database.
+/// on, weights that are deprecated or retired; for a local model, its
+/// accepted file being other bytes than that last answer came from
+/// (`model_catalog::local_notices`). Empty for a choice on any other backend
+/// the compiled catalog does not describe ([`accounts::catalog_describes`]:
+/// an Eidola backend on this build's own measurements), and for no choice.
+/// Reads only the local database.
 async fn model_notices_for(
     conn: &turso::Connection,
     space_id: &str,
@@ -19756,13 +21041,29 @@ async fn model_notices_for(
         return Ok(Vec::new());
     };
     let mref = backends::parse_model_ref(selection);
-    if mref.backend_id != backends::EIDOLA_BACKEND_ID {
+    let local = mref.backend_id == backends::LOCAL_BACKEND_ID;
+    if !local
+        && !db::get_backend(conn, &mref.backend_id)
+            .await?
+            .is_some_and(|row| row.removed_at.is_none() && accounts::catalog_describes(&row))
+    {
         return Ok(Vec::new());
     }
     let canonical = backends::qualified_model_id(&mref.model, &mref.backend_id);
     let last = db::last_model_sha256(conn, space_id, participant_id, &canonical).await?;
     let acknowledged =
         db::acknowledged_model_update(conn, space_id, participant_id, &canonical).await?;
+    if local {
+        let accepted = local_models::rows::get_local_model(conn, &mref.model)
+            .await?
+            .map(|row| row.accepted.sha256);
+        return Ok(model_catalog::local_notices(
+            &mref.model,
+            last.as_deref(),
+            accepted.as_deref(),
+            acknowledged.as_deref(),
+        ));
+    }
     let today = &post_stamp(now_ms())[..10];
     Ok(model_catalog::notices(
         catalog,
@@ -19773,13 +21074,15 @@ async fn model_notices_for(
     ))
 }
 
-/// The identity of the Eidola model `selection` names in `catalog`.
+/// The identity of the Eidola model `selection` names in `catalog`, when
+/// `describes` says the catalog describes the backend it names.
 fn model_identity_in(
     catalog: &[model_catalog::CatalogRow],
     selection: &str,
+    describes: impl FnOnce(&str) -> bool,
 ) -> Option<model_catalog::ModelIdentity> {
     let mref = backends::parse_model_ref(selection);
-    if mref.backend_id != backends::EIDOLA_BACKEND_ID {
+    if !describes(&mref.backend_id) {
         return None;
     }
     model_catalog::identity(catalog, &mref.model)
@@ -20023,16 +21326,31 @@ pub(crate) fn ladder_ceiling(
 }
 
 /// Whether an answer recorded under `model` can be continued: it was served
-/// by Eidola's backend, whose engines honour `continue_final_message` and
-/// whose catalog is the only one this app knows to. Elsewhere — a local
-/// llama.cpp engine, an arbitrary OpenAI-compatible server — a request ending
-/// in a partial assistant message may be answered with a new turn instead,
-/// and that answer would be written as the rest of this one.
+/// by an Eidola backend (`kind_of` answers what kind the backend a model
+/// names is), whose engines honour `continue_final_message`. Elsewhere — a
+/// local llama.cpp engine, an arbitrary OpenAI-compatible server — a request
+/// ending in a partial assistant message may be answered with a new turn
+/// instead, and that answer would be written as the rest of this one.
 ///
-/// Pure, so a surface can decide to offer the verb with exactly the rule the
-/// door applies ([`PostNode::continuable`]).
-pub fn can_continue(model: Option<&str>) -> bool {
-    model.is_some_and(|m| backends::parse_model_ref(m).backend_id == backends::EIDOLA_BACKEND_ID)
+/// Pure over the backend's kind, so a surface can decide to offer the verb
+/// with exactly the rule the door applies ([`PostNode::continuable`]).
+pub fn can_continue(
+    model: Option<&str>,
+    kind_of: impl FnOnce(&str) -> Option<BackendKind>,
+) -> bool {
+    model.is_some_and(|m| {
+        kind_of(&backends::parse_model_ref(m).backend_id) == Some(BackendKind::Eidola)
+    })
+}
+
+/// The kind of backend `id` as its row says, `None` when no row names it.
+async fn backend_kind_of(
+    conn: &turso::Connection,
+    id: &str,
+) -> Result<Option<BackendKind>, AppError> {
+    Ok(db::get_backend(conn, id)
+        .await?
+        .and_then(|row| BackendKind::parse(&row.kind)))
 }
 
 /// The canonical spelling of a model selection (`qualified_model_id` of its
@@ -20096,10 +21414,11 @@ async fn continuation_basis(
     let Some(model) = source.model.as_deref().map(canonical_model) else {
         return Ok(None);
     };
+    let kind = backend_kind_of(conn, &backends::parse_model_ref(&model).backend_id).await?;
     if source.action_type != "inference"
         || !source.truncated
         || !source.resumable
-        || !can_continue(Some(&model))
+        || !can_continue(Some(&model), |_| kind)
     {
         return Ok(None);
     }
@@ -20309,12 +21628,25 @@ mod ceiling_and_continuation_tests {
 
     #[test]
     fn only_eidola_answers_can_be_continued() {
-        assert!(can_continue(Some("mimo-v2.6-flash")));
-        assert!(can_continue(Some("mimo-v2.6-flash@eidola")));
-        for other in ["gemma@local", "qwen@my-llama", "gpt@openai-compat"] {
-            assert!(!can_continue(Some(other)), "{other}");
+        let kind_of = |id: &str| match id {
+            "eidola" | "gateway-2" => Some(BackendKind::Eidola),
+            "local" => Some(BackendKind::Local),
+            "my-openai" => Some(BackendKind::OpenAi),
+            _ => None,
+        };
+        assert!(can_continue(Some("mimo-v2.6-flash"), kind_of));
+        assert!(can_continue(Some("mimo-v2.6-flash@eidola"), kind_of));
+        assert!(
+            can_continue(Some("mimo-v2.6-flash@gateway-2"), kind_of),
+            "any Eidola backend, not the default one alone"
+        );
+        for other in ["gemma@local", "qwen@my-llama", "gpt@my-openai"] {
+            assert!(!can_continue(Some(other), kind_of), "{other}");
         }
-        assert!(!can_continue(None), "a post with no model was not inferred");
+        assert!(
+            !can_continue(None, kind_of),
+            "a post with no model was not inferred"
+        );
     }
 }
 
@@ -20855,9 +22187,9 @@ fn build_post_tree(data: db::SpaceTreeData) -> Vec<PostNode> {
             model: row.model.clone(),
             credits_consumed: row.credits_consumed,
             truncated: row.truncated,
-            continuable: row.truncated
-                && row.action_type == "inference"
-                && can_continue(row.model.as_deref()),
+            // A candidate only: which backend wrote it, and everything else
+            // that decides, is the door's (`continuation_basis`).
+            continuable: row.truncated && row.action_type == "inference" && row.model.is_some(),
             relation: reply_parent.get(&action_id).map(|_| "reply".to_string()),
             depth,
             is_branch,
@@ -21738,6 +23070,7 @@ struct CurrentIssuerKey {
 /// it out, and the honest design has no rotation within an epoch.
 async fn current_issuer_key(
     client: &crate::transport::Client,
+    backend: &str,
     base_url: &str,
     expected_ds: &str,
     timeout: std::time::Duration,
@@ -21800,6 +23133,7 @@ async fn current_issuer_key(
     for &(listed_epoch, listed) in &listing {
         let pinned = db::pin_issuer_key_epoch(
             db_conn,
+            backend,
             base_url,
             listed_epoch,
             &listed.id,
@@ -21842,6 +23176,8 @@ async fn current_issuer_key(
 /// One issuance as it is sent and settled: what the pre-credential row holds,
 /// decoded.
 struct PendingIssuanceRef<'a> {
+    /// The Eidola backend the issuance is at — what its settlement announces.
+    backend: &'a str,
     id: &'a str,
     issuer_key_id: &'a str,
     pre_issuance: Box<PreIssuance>,
@@ -22231,39 +23567,69 @@ pub(crate) fn body_with_spend<'a>(
     with_credentials(body, spend.map(SpendPrep::credentials))
 }
 
-/// `body` as the bytes a chat request carries: padded with trailing spaces to
-/// its size bucket ([`eidola_common::stream_shape::request_bucket`], capped
-/// at what the gateway reads) when it goes to Eidola's gateway, so its length
-/// names the bucket rather than the conversation (privacy guarantees §3.8).
-/// Trailing whitespace leaves the JSON value unchanged, and the gateway prices
-/// the parsed value, never the bytes. Only the wire copy is padded: the body
-/// the Record keeps is not. Engines and external backends are sent the body
-/// as it is.
-pub(crate) fn wire_body(body: &serde_json::Value, to_gateway: bool) -> Vec<u8> {
-    let bytes = serde_json::to_vec(body).expect("a JSON value serializes");
-    if to_gateway {
-        eidola_common::stream_shape::pad_request_body(
-            bytes,
-            eidola_common::engine_protocol::GATEWAY_MAX_REQUEST_BODY_BYTES,
-        )
-    } else {
-        bytes
+/// How a chat request's body is padded on its way out ([`wire_body`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Padding {
+    /// Sent as it is: a local engine, an external backend.
+    None,
+    /// To its size bucket, capped at what Eidola's gateway reads.
+    Gateway,
+    /// To its size bucket, capped at what an Eidola inference node reads: a
+    /// direct engine.
+    Node,
+}
+
+impl Padding {
+    /// The padding of an Eidola route (`eidola`): a direct engine's, or a
+    /// gateway's; every other route sends its body as it is.
+    pub(crate) fn of_route(eidola: bool, engine: bool) -> Self {
+        match (eidola, engine) {
+            (true, true) => Padding::Node,
+            (true, false) => Padding::Gateway,
+            (false, _) => Padding::None,
+        }
+    }
+
+    fn limit(self) -> Option<usize> {
+        match self {
+            Padding::None => None,
+            Padding::Gateway => {
+                Some(eidola_common::engine_protocol::GATEWAY_MAX_REQUEST_BODY_BYTES)
+            }
+            Padding::Node => Some(eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES),
+        }
     }
 }
 
-/// `request` with `body` as its JSON, padded ([`wire_body`]) when it goes to
-/// Eidola's gateway.
+/// `body` as the bytes a chat request carries: padded with trailing spaces to
+/// its size bucket ([`eidola_common::stream_shape::request_bucket`], capped
+/// at what its reader reads) when it goes to Eidola's gateway or to an
+/// inference node directly, so its length names the bucket rather than the
+/// conversation (privacy guarantees §3.8). Trailing whitespace leaves the
+/// JSON value unchanged, and the gateway prices the parsed value, never the
+/// bytes. Only the wire copy is padded: the body the Record keeps is not.
+/// Local engines and external backends are sent the body as it is.
+pub(crate) fn wire_body(body: &serde_json::Value, padding: Padding) -> Vec<u8> {
+    let bytes = serde_json::to_vec(body).expect("a JSON value serializes");
+    match padding.limit() {
+        Some(limit) => eidola_common::stream_shape::pad_request_body(bytes, limit),
+        None => bytes,
+    }
+}
+
+/// `request` with `body` as its JSON, padded ([`wire_body`]) as `padding`
+/// says.
 pub(crate) fn with_chat_body(
     request: crate::transport::RequestBuilder,
     body: &serde_json::Value,
-    to_gateway: bool,
+    padding: Padding,
 ) -> crate::transport::RequestBuilder {
-    if !to_gateway {
+    if padding == Padding::None {
         return request.json(body);
     }
     request
         .header(http::header::CONTENT_TYPE, "application/json")
-        .body(wire_body(body, true))
+        .body(wire_body(body, padding))
 }
 
 /// `body` with `credentials` as its `credentials` member, on a copy; `body`
@@ -22402,7 +23768,7 @@ pub fn iso_to_ms(s: &str) -> Result<i64, AppError> {
     Ok(secs * 1000)
 }
 
-fn params_from_domain_separator(ds: &str) -> Result<Params, AppError> {
+pub(crate) fn params_from_domain_separator(ds: &str) -> Result<Params, AppError> {
     let parts: Vec<&str> = ds.split(':').collect();
     if parts.len() != 5 {
         return Err(AppError::Config {
@@ -23358,10 +24724,13 @@ mod tests {
             let row = db::get_backend(&conn, backends::EIDOLA_BACKEND_ID)
                 .await
                 .unwrap();
-            let here =
-                EidolaResolved::from_row(row.as_ref(), &backends::network(&conn).await.unwrap())
-                    .unwrap()
-                    .cache_trust_domain();
+            let here = EidolaResolved::from_row(
+                backends::EIDOLA_BACKEND_ID,
+                row.as_ref(),
+                &backends::network(&conn).await.unwrap(),
+            )
+            .unwrap()
+            .cache_trust_domain();
             let mut keys = Vec::new();
             // A lineage keyed by a build that resolved another domain, never
             // used since; and one keyed under this build's.
@@ -23381,6 +24750,7 @@ mod tests {
                         max_age_ms: 7_200_000,
                     },
                     trust_domain: domain,
+                    backend_id: backends::EIDOLA_BACKEND_ID.into(),
                 };
                 let model = canonical_model(agent.model_ref.as_deref().unwrap());
                 let claimed = db::claim_prefix_cache_key(

@@ -437,6 +437,7 @@ mod tests {
         CacheScope {
             policy: POLICY,
             trust_domain: "d".into(),
+            backend_id: "eidola".into(),
         }
     }
 

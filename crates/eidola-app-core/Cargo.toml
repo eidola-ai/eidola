@@ -124,6 +124,10 @@ eidola-common = { path = "../eidola-common", features = ["catalog"] }
 eidola-attestation = { path = "../eidola-attestation" }
 serde_json = "1"
 sha2 = "0.11"
+# The engine pins file's one typed parse and the attesting client's own pin
+# compiler (`engine_pins`, `validate_pins`), so the engine pins compiled into
+# the client are read and checked exactly as the gateway's build reads them.
+tinfoil-verifier = { path = "../tinfoil-verifier" }
 
 [dev-dependencies]
 # Self-reference: turns the `test-support` feature on for this crate's own
@@ -135,6 +139,15 @@ eidola-app-core = { path = ".", default-features = false, features = ["test-supp
 # Strict chat-request acceptance bridge for the real HTTP harness captures.
 # Test-only: app-core's production dependency graph must not include server.
 eidola-server-gateway = { path = "../eidola-server-gateway", features = ["test-support"] }
+# The inference node, for a direct engine: its strict request parser checks
+# every body the client sends a fake node (`tests/chat_harness/engine.rs`),
+# and `tests/engine_direct.rs` drives the client against the real node, in
+# process, on its synthetic dev model, behind an attestation shim. Test-only,
+# as the gateway above: app-core's production graph must not include it.
+eidola-server-engine = { path = "../eidola-server-engine" }
+# The dev model's derivation (`eidola-server-engine/tests/common/fixture.rs`,
+# included by path) reads the committed fixtures compressed.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 tempfile = "3"
 # In-process attestation shims (real SEV-SNP-shaped reports under mock

@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 27;
+const LATEST_VERSION: i64 = 31;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -49,13 +49,17 @@ const DEFAULT_TEMPLATE_AGENT_ID: &str = "00000000-0000-7000-8000-000000000011";
 const DEFAULT_AGENT_SYSTEM_PROMPT: &str =
     "You are a helpful assistant. Answer clearly and concisely.";
 
-/// A readable default label derived from a model reference: a curated local
-/// model's display name (`Gemma 4 E4B`), else the model title-cased by
-/// hyphen tokens (`my-model@ext` → `My Model`). Only a *default* — the user
-/// edits it — so it never needs to be canonical.
+/// A readable default label derived from a model reference: an Eidola
+/// model's name in the compiled catalog (`Qwen3.5-2B`), else the model
+/// title-cased by hyphen tokens (`my-model@ext` → `My Model`). Only a
+/// *default* — the user edits it — so it never needs to be canonical.
 pub fn default_agent_label(model_ref: &str) -> String {
-    if let Some(entry) = crate::local_models::catalog_entry_for_model_ref(model_ref) {
-        return entry.display_name.to_string();
+    let mref = crate::backends::parse_model_ref(model_ref);
+    if mref.backend_id == crate::backends::EIDOLA_BACKEND_ID
+        && let Some((row, _)) =
+            crate::model_catalog::resolve(crate::model_catalog::CATALOG, &mref.model)
+    {
+        return row.name.to_string();
     }
     // Drop any `@backend` suffix, then title-case hyphen/underscore tokens.
     let model = model_ref
@@ -158,19 +162,15 @@ impl DbLock {
     pub fn acquire(data_dir: &Path, holder: LockHolder) -> Result<Self, AppError> {
         use fs4::{FileExt, TryLockError};
 
-        std::fs::create_dir_all(data_dir).map_err(|e| AppError::Database {
-            message: format!("failed to create data directory: {e}"),
-        })?;
+        owner_only_data_dir(data_dir)?;
         let path = data_dir.join(LOCK_FILE_NAME);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| AppError::Database {
-                message: format!("failed to open database lockfile {}: {e}", path.display()),
-            })?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY_FILE);
+        let file = options.open(&path).map_err(|e| AppError::Database {
+            message: format!("failed to open database lockfile {}: {e}", path.display()),
+        })?;
 
         match FileExt::try_lock(&file) {
             Ok(()) => {}
@@ -295,15 +295,90 @@ pub fn lock_holder(data_dir: &Path) -> Option<LockHolder> {
     read_lock_record(&data_dir.join(LOCK_FILE_NAME)).1
 }
 
+/// The mode of a profile's data directory: its owner's alone.
+#[cfg(unix)]
+const OWNER_ONLY_DIR: u32 = 0o700;
+
+/// The mode of the database, its log and the lockfile: their owner's alone.
+#[cfg(unix)]
+const OWNER_ONLY_FILE: u32 = 0o600;
+
+/// Create `data_dir` if it is missing and make it its owner's alone,
+/// tightening one an earlier build or another tool left wider. **The data
+/// directory is the profile's protection on disk**: the database in it holds
+/// the account secret and the wallet, and a file created inside it later —
+/// a log or journal the database engine makes with the process's umask, a
+/// model, the update state — is unreachable to anyone else through it. A
+/// profile directory shared with other users is not a supported
+/// configuration, so a wider one is tightened rather than refused: refusing
+/// would leave the reader no way into their own profile but a `chmod`.
+/// Nothing on a platform without Unix modes.
+pub(crate) fn owner_only_data_dir(data_dir: &Path) -> Result<(), AppError> {
+    std::fs::create_dir_all(data_dir).map_err(|e| AppError::Database {
+        message: format!("failed to create data directory: {e}"),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(data_dir).map_err(|e| AppError::Database {
+            message: format!("failed to read the data directory: {e}"),
+        })?;
+        if meta.permissions().mode() & 0o777 != OWNER_ONLY_DIR {
+            std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(OWNER_ONLY_DIR))
+                .map_err(|e| AppError::Database {
+                    message: format!("failed to make the data directory private: {e}"),
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// Make the database and every file beside it named for it (its log, shared
+/// memory, journal, the lockfile) its owner's alone, creating the database
+/// file owner-only when it does not exist yet, so the engine opens a file
+/// whose mode is already set. A file the engine creates afterwards takes the
+/// process's umask, and the owner-only directory is what protects it until
+/// the next open tightens it too.
+fn owner_only_database_files(data_dir: &Path) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let failed = |e: std::io::Error| AppError::Database {
+            message: format!("failed to make the database private: {e}"),
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(OWNER_ONLY_FILE)
+            .open(data_dir.join("eidola.db"))
+            .map_err(failed)?;
+        for entry in std::fs::read_dir(data_dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let named_for_it = entry.file_name().to_string_lossy().starts_with("eidola.db");
+            let meta = entry.metadata().map_err(failed)?;
+            if named_for_it && meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(
+                    entry.path(),
+                    std::fs::Permissions::from_mode(OWNER_ONLY_FILE),
+                )
+                .map_err(failed)?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = data_dir;
+    Ok(())
+}
+
 /// Opens (or creates) the local database at `data_dir/eidola.db` and runs any
-/// pending migrations.
+/// pending migrations. The data directory and the database's files are made
+/// their owner's alone first ([`owner_only_data_dir`]), and the files once
+/// more after the first write has made the log.
 pub async fn open(data_dir: &Path) -> Result<Database, AppError> {
     let path = data_dir.join("eidola.db");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| AppError::Database {
-            message: format!("failed to create data directory: {e}"),
-        })?;
-    }
+    owner_only_data_dir(data_dir)?;
+    owner_only_database_files(data_dir)?;
 
     let db = Builder::new_local(path.to_string_lossy().as_ref())
         .build()
@@ -314,6 +389,7 @@ pub async fn open(data_dir: &Path) -> Result<Database, AppError> {
 
     let conn = connect(&db).await?;
     initialize(&conn, false).await?;
+    owner_only_database_files(data_dir)?;
 
     Ok(db)
 }
@@ -613,8 +689,8 @@ async fn ensure_default_backends(conn: &Connection) -> Result<(), AppError> {
     let now = crate::now_ms();
     conn.execute(
         "INSERT OR IGNORE INTO backend \
-         (id, kind, display_name, enabled, transport, created_at, updated_at) \
-         VALUES ('eidola', 'eidola', 'Eidola', 1, 'default', ?1, ?1)",
+         (id, kind, display_name, enabled, transport, role, created_at, updated_at) \
+         VALUES ('eidola', 'eidola', 'Eidola', 1, 'default', 'gateway', ?1, ?1)",
         (Value::Integer(now),),
     )
     .await
@@ -666,8 +742,10 @@ pub struct IssuerKeyDeadlines {
     pub accept_until: i64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn upsert_issuer_key(
     conn: &Connection,
+    backend_id: &str,
     id: &str,
     params_hash: &str,
     public_key_data: &[u8],
@@ -677,8 +755,9 @@ pub async fn upsert_issuer_key(
 ) -> Result<(), AppError> {
     conn.execute(
         "INSERT OR IGNORE INTO issuer_key \
-             (id, params_hash, public_key_data, params_data, spend_until, accept_until, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (backend_id, id, params_hash, public_key_data, params_data, spend_until, \
+              accept_until, created_at) \
+         VALUES (?8, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         (
             Value::Text(id.to_string()),
             Value::Text(params_hash.to_string()),
@@ -687,6 +766,7 @@ pub async fn upsert_issuer_key(
             Value::Integer(deadlines.spend_until),
             Value::Integer(deadlines.accept_until),
             Value::Integer(created_at),
+            Value::Text(backend_id.to_string()),
         ),
     )
     .await
@@ -707,7 +787,8 @@ pub struct PinnedIssuerKey {
     pub also_recorded_for: Option<u64>,
 }
 
-/// Record `issuer_key_id` as the key for `epoch` at `scope` unless one is
+/// Record `issuer_key_id` as the key for `epoch` at `scope` (the base URL
+/// `backend_id` resolved to) unless one is
 /// already recorded, and say what the record holds either way: the key
 /// recorded for the epoch (the first key seen for an epoch is the one that
 /// stands; see the `issuer_key_epoch` table), and any other epoch the same
@@ -715,6 +796,7 @@ pub struct PinnedIssuerKey {
 /// transaction.
 pub async fn pin_issuer_key_epoch(
     conn: &Connection,
+    backend_id: &str,
     scope: &str,
     epoch: u64,
     issuer_key_id: &str,
@@ -726,7 +808,9 @@ pub async fn pin_issuer_key_epoch(
     })?;
     let oldest = i64::try_from(oldest_kept).unwrap_or(i64::MAX);
     begin_write(conn).await?;
-    match pin_issuer_key_epoch_body(conn, scope, epoch, issuer_key_id, oldest, now).await {
+    match pin_issuer_key_epoch_body(conn, backend_id, scope, epoch, issuer_key_id, oldest, now)
+        .await
+    {
         Ok(pinned) => {
             conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
             Ok(pinned)
@@ -741,34 +825,47 @@ pub async fn pin_issuer_key_epoch(
 
 async fn pin_issuer_key_epoch_body(
     conn: &Connection,
+    backend_id: &str,
     scope: &str,
     epoch: i64,
     issuer_key_id: &str,
     oldest: i64,
     now: i64,
 ) -> Result<PinnedIssuerKey, AppError> {
+    let backend = || Value::Text(backend_id.to_string());
     conn.execute(
-        "DELETE FROM issuer_key_epoch WHERE scope = ?1 AND epoch < ?2",
-        (Value::Text(scope.to_string()), Value::Integer(oldest)),
+        "DELETE FROM issuer_key_epoch WHERE backend_id = ?3 AND scope = ?1 AND epoch < ?2",
+        (
+            Value::Text(scope.to_string()),
+            Value::Integer(oldest),
+            backend(),
+        ),
     )
     .await
     .map_err(AppError::db)?;
     conn.execute(
-        "INSERT OR IGNORE INTO issuer_key_epoch (scope, epoch, issuer_key_id, first_seen) \
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR IGNORE INTO issuer_key_epoch \
+             (backend_id, scope, epoch, issuer_key_id, first_seen) \
+         VALUES (?5, ?1, ?2, ?3, ?4)",
         (
             Value::Text(scope.to_string()),
             Value::Integer(epoch),
             Value::Text(issuer_key_id.to_string()),
             Value::Integer(now),
+            backend(),
         ),
     )
     .await
     .map_err(AppError::db)?;
     let mut rows = conn
         .query(
-            "SELECT issuer_key_id FROM issuer_key_epoch WHERE scope = ?1 AND epoch = ?2",
-            (Value::Text(scope.to_string()), Value::Integer(epoch)),
+            "SELECT issuer_key_id FROM issuer_key_epoch \
+             WHERE backend_id = ?3 AND scope = ?1 AND epoch = ?2",
+            (
+                Value::Text(scope.to_string()),
+                Value::Integer(epoch),
+                backend(),
+            ),
         )
         .await
         .map_err(AppError::db)?;
@@ -784,11 +881,13 @@ async fn pin_issuer_key_epoch_body(
     let mut rows = conn
         .query(
             "SELECT epoch FROM issuer_key_epoch \
-             WHERE scope = ?1 AND issuer_key_id = ?2 AND epoch != ?3 ORDER BY epoch LIMIT 1",
+             WHERE backend_id = ?4 AND scope = ?1 AND issuer_key_id = ?2 AND epoch != ?3 \
+             ORDER BY epoch LIMIT 1",
             (
                 Value::Text(scope.to_string()),
                 Value::Text(issuer_key_id.to_string()),
                 Value::Integer(epoch),
+                backend(),
             ),
         )
         .await
@@ -811,6 +910,8 @@ async fn pin_issuer_key_epoch_body(
 /// is first sent (see the `pre_credential` table).
 pub struct PreIssuanceRecord<'a> {
     pub id: &'a str,
+    /// The Eidola backend the issuance is asked of.
+    pub backend_id: &'a str,
     pub issuer_key_id: &'a str,
     /// The CBOR `PreIssuance` (the client's secret issuance state).
     pub data: &'a [u8],
@@ -827,9 +928,9 @@ pub async fn insert_pre_credential_issuance(
     record: &PreIssuanceRecord<'_>,
 ) -> Result<(), AppError> {
     conn.execute(
-        "INSERT INTO pre_credential (id, type, credential_nonce, issuer_key_id, data, credits, \
-         spend_amount, idempotency_key, issuance_request, account_id, created_at) \
-         VALUES (?1, 'issuance', NULL, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8)",
+        "INSERT INTO pre_credential (id, backend_id, type, credential_nonce, issuer_key_id, \
+         data, credits, spend_amount, idempotency_key, issuance_request, account_id, created_at) \
+         VALUES (?1, ?9, 'issuance', NULL, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8)",
         (
             Value::Text(record.id.to_string()),
             Value::Text(record.issuer_key_id.to_string()),
@@ -839,6 +940,7 @@ pub async fn insert_pre_credential_issuance(
             Value::Blob(record.issuance_request.to_vec()),
             Value::Text(record.account_id.to_string()),
             Value::Integer(record.created_at),
+            Value::Text(record.backend_id.to_string()),
         ),
     )
     .await
@@ -862,9 +964,10 @@ pub struct PendingIssuance {
     pub public_key_data: Vec<u8>,
 }
 
-/// Every [`PendingIssuance`] at `now`, oldest first.
+/// Every [`PendingIssuance`] of `backend_id`'s at `now`, oldest first.
 pub async fn list_pending_issuances(
     conn: &Connection,
+    backend_id: &str,
     now: i64,
 ) -> Result<Vec<PendingIssuance>, AppError> {
     let mut stmt = conn
@@ -872,8 +975,9 @@ pub async fn list_pending_issuances(
             "SELECT pc.id, pc.issuer_key_id, pc.data, pc.credits, pc.idempotency_key, \
              pc.issuance_request, pc.account_id, pc.created_at, ik.public_key_data \
              FROM pre_credential pc \
-             JOIN issuer_key ik ON ik.id = pc.issuer_key_id \
-             WHERE pc.type = 'issuance' \
+             JOIN issuer_key ik ON ik.backend_id = pc.backend_id AND ik.id = pc.issuer_key_id \
+             WHERE pc.backend_id = ?2 \
+               AND pc.type = 'issuance' \
                AND pc.abandoned_at IS NULL \
                AND ik.spend_until > ?1 \
                AND NOT EXISTS (SELECT 1 FROM credential c WHERE c.pre_credential_id = pc.id) \
@@ -881,7 +985,10 @@ pub async fn list_pending_issuances(
         )
         .await
         .map_err(AppError::db)?;
-    let mut rows = stmt.query([now]).await.map_err(AppError::db)?;
+    let mut rows = stmt
+        .query((Value::Integer(now), Value::Text(backend_id.to_string())))
+        .await
+        .map_err(AppError::db)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         out.push(PendingIssuance {
@@ -955,11 +1062,12 @@ pub async fn abandon_pre_credential_issuance(
     Ok(())
 }
 
-/// The issuer key this client recorded for `epoch` under `scope` (the
-/// server's base URL), if it has seen one: what the server listed first for
-/// that epoch.
+/// The issuer key this client recorded for `epoch` of `backend_id` under
+/// `scope` (the server's base URL), if it has seen one: what the server
+/// listed first for that epoch.
 pub async fn issuer_key_for_epoch(
     conn: &Connection,
+    backend_id: &str,
     scope: &str,
     epoch: u64,
 ) -> Result<Option<String>, AppError> {
@@ -967,11 +1075,18 @@ pub async fn issuer_key_for_epoch(
         return Ok(None);
     };
     let mut stmt = conn
-        .prepare("SELECT issuer_key_id FROM issuer_key_epoch WHERE scope = ?1 AND epoch = ?2")
+        .prepare(
+            "SELECT issuer_key_id FROM issuer_key_epoch \
+             WHERE backend_id = ?3 AND scope = ?1 AND epoch = ?2",
+        )
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
-        .query((Value::Text(scope.to_string()), Value::Integer(epoch)))
+        .query((
+            Value::Text(scope.to_string()),
+            Value::Integer(epoch),
+            Value::Text(backend_id.to_string()),
+        ))
         .await
         .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
@@ -980,10 +1095,12 @@ pub async fn issuer_key_for_epoch(
     }
 }
 
-/// How many issuances `account_id` has made under `issuer_key_id` and not
-/// abandoned: those that landed and those whose response is still pending.
+/// How many issuances `account_id` has made at `backend_id` under
+/// `issuer_key_id` and not abandoned: those that landed and those whose
+/// response is still pending.
 pub async fn issuances_under_key(
     conn: &Connection,
+    backend_id: &str,
     account_id: &str,
     issuer_key_id: &str,
 ) -> Result<i64, AppError> {
@@ -991,7 +1108,7 @@ pub async fn issuances_under_key(
         .prepare(
             "SELECT COUNT(*) FROM pre_credential \
              WHERE type = 'issuance' AND abandoned_at IS NULL \
-               AND account_id = ?1 AND issuer_key_id = ?2",
+               AND backend_id = ?3 AND account_id = ?1 AND issuer_key_id = ?2",
         )
         .await
         .map_err(AppError::db)?;
@@ -999,6 +1116,7 @@ pub async fn issuances_under_key(
         .query((
             Value::Text(account_id.to_string()),
             Value::Text(issuer_key_id.to_string()),
+            Value::Text(backend_id.to_string()),
         ))
         .await
         .map_err(AppError::db)?;
@@ -1008,13 +1126,15 @@ pub async fn issuances_under_key(
     }
 }
 
-/// The credits the wallet can still spend at `now` from credentials whose key
-/// lets a spend begin until at least `horizon_until`: every active
+/// The credits `backend_id`'s wallet can still spend at `now` from
+/// credentials whose key lets a spend begin until at least `horizon_until`:
+/// every active
 /// credential's balance, plus what an in-flight spend's successor is worth at
 /// least (its balance less the charge held). A credential about to lapse is
 /// left out, since it cannot carry the next few days' spending.
 pub async fn spendable_credits_until(
     conn: &Connection,
+    backend_id: &str,
     now: i64,
     horizon_until: i64,
 ) -> Result<i64, AppError> {
@@ -1025,16 +1145,20 @@ pub async fn spendable_credits_until(
                  WHEN c_next.nonce IS NULL THEN MAX(c.credits - pc.spend_amount, 0) \
                  ELSE 0 END), 0) \
              FROM credential c \
-             JOIN issuer_key ik ON ik.id = c.issuer_key_id \
+             JOIN issuer_key ik ON ik.backend_id = c.backend_id AND ik.id = c.issuer_key_id \
              LEFT JOIN pre_credential pc \
                  ON pc.credential_nonce = c.nonce AND pc.type = 'refund' \
              LEFT JOIN credential c_next ON c_next.pre_credential_id = pc.id \
-             WHERE ik.spend_until > ?2 AND ik.accept_until > ?1",
+             WHERE c.backend_id = ?3 AND ik.spend_until > ?2 AND ik.accept_until > ?1",
         )
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
-        .query((Value::Integer(now), Value::Integer(horizon_until)))
+        .query((
+            Value::Integer(now),
+            Value::Integer(horizon_until),
+            Value::Text(backend_id.to_string()),
+        ))
         .await
         .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
@@ -1043,14 +1167,19 @@ pub async fn spendable_credits_until(
     }
 }
 
-/// When this wallet last began a spend (the newest spend pre-credential), if
-/// it ever has.
-pub async fn last_spend_at(conn: &Connection) -> Result<Option<i64>, AppError> {
+/// When `backend_id`'s wallet last began a spend (the newest spend
+/// pre-credential), if it ever has.
+pub async fn last_spend_at(conn: &Connection, backend_id: &str) -> Result<Option<i64>, AppError> {
     let mut stmt = conn
-        .prepare("SELECT MAX(created_at) FROM pre_credential WHERE type = 'refund'")
+        .prepare(
+            "SELECT MAX(created_at) FROM pre_credential WHERE type = 'refund' AND backend_id = ?1",
+        )
         .await
         .map_err(AppError::db)?;
-    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    let mut rows = stmt
+        .query((Value::Text(backend_id.to_string()),))
+        .await
+        .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
         Some(row) => row.get::<Option<i64>>(0).map_err(AppError::db),
         None => Ok(None),
@@ -1070,24 +1199,45 @@ pub struct SpendInputRecord<'a> {
     pub spend_proof_data: &'a [u8],
 }
 
-/// Mark every input of one request `spending`, **together**: one write
-/// transaction inserting each input's pending-refund row under one
-/// `spend_group`, so a crash cannot leave one input marked and another not,
-/// and the request's inputs are taken at one instant. A credential already
-/// spending (`idx_one_spend_per_credential`) refuses the whole write.
+/// Mark every input of one request to `backend_id` `spending`, **together**:
+/// one write transaction inserting the request's `spend_group` and each
+/// input's pending-refund row under it, so a crash cannot leave one input
+/// marked and another not, and the request's inputs are taken at one instant.
+/// A credential already spending (`idx_one_spend_per_credential`) refuses the
+/// whole write, and so does a credential of another backend: the group names
+/// the backend, and every input's foreign keys carry it through the spent
+/// credential and its issuer key.
 pub async fn insert_spend_inputs(
     conn: &Connection,
+    backend_id: &str,
     spend_group: &str,
     inputs: &[SpendInputRecord<'_>],
     created_at: i64,
 ) -> Result<(), AppError> {
     begin_write(conn).await?;
+    let group = conn
+        .execute(
+            "INSERT INTO spend_group (id, backend_id, created_at) VALUES (?1, ?2, ?3)",
+            (
+                Value::Text(spend_group.to_string()),
+                Value::Text(backend_id.to_string()),
+                Value::Integer(created_at),
+            ),
+        )
+        .await;
+    if let Err(e) = group {
+        let _ = conn.execute("ROLLBACK", ()).await;
+        return Err(AppError::Database {
+            message: format!("failed to insert spend group: {e}"),
+        });
+    }
     for input in inputs {
         let inserted = conn
             .execute(
-                "INSERT INTO pre_credential (id, type, credential_nonce, issuer_key_id, data, \
-                     credits, spend_amount, spend_proof_data, spend_group, created_at) \
-                 VALUES (?1, 'refund', ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8)",
+                "INSERT INTO pre_credential (id, backend_id, type, credential_nonce, \
+                     issuer_key_id, data, credits, spend_amount, spend_proof_data, spend_group, \
+                     created_at) \
+                 VALUES (?1, ?9, 'refund', ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8)",
                 (
                     Value::Text(input.id.to_string()),
                     Value::Text(input.credential_nonce.to_string()),
@@ -1097,6 +1247,7 @@ pub async fn insert_spend_inputs(
                     Value::Blob(input.spend_proof_data.to_vec()),
                     Value::Text(spend_group.to_string()),
                     Value::Integer(created_at),
+                    Value::Text(backend_id.to_string()),
                 ),
             )
             .await;
@@ -1115,6 +1266,7 @@ pub async fn insert_spend_inputs(
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_pre_credential_refund(
     conn: &Connection,
+    backend_id: &str,
     id: &str,
     credential_nonce: &str,
     issuer_key_id: &str,
@@ -1125,6 +1277,7 @@ pub async fn insert_pre_credential_refund(
 ) -> Result<(), AppError> {
     insert_spend_inputs(
         conn,
+        backend_id,
         id,
         &[SpendInputRecord {
             id,
@@ -1155,8 +1308,13 @@ pub async fn insert_credential(
     created_at: i64,
 ) -> Result<(), AppError> {
     conn.execute(
-        "INSERT INTO credential (nonce, pre_credential_id, issuer_key_id, data, credits, generation, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        // The backend is the pre-credential's, read in the insert itself, so
+        // a credential is always stored under the backend that issued it.
+        "INSERT INTO credential \
+             (nonce, backend_id, pre_credential_id, issuer_key_id, data, credits, generation, \
+              created_at) \
+         VALUES (?1, (SELECT backend_id FROM pre_credential WHERE id = ?2), ?2, ?3, ?4, ?5, ?6, \
+                 ?7)",
         (
             Value::Text(nonce.to_string()),
             Value::Text(pre_credential_id.to_string()),
@@ -1183,7 +1341,8 @@ pub struct SpendableCredential {
     pub public_key_data: Vec<u8>,
 }
 
-/// Every credential a spend may begin from now, with anything in it, in the
+/// Every credential of `backend_id`'s a spend may begin from now, with
+/// anything in it, in the
 /// order inputs are chosen from (`docs/anonymous-credits.md` → Spending several tokens in one request): its
 /// key's `accept_until` ascending (the soonest-lapsing value first), then
 /// balance ascending, then nonce (the nullifier's bytes, as hex, so text
@@ -1191,19 +1350,23 @@ pub struct SpendableCredential {
 /// the order discloses nothing a request does not already show.
 pub async fn spendable_credentials(
     conn: &Connection,
+    backend_id: &str,
 ) -> Result<Vec<SpendableCredential>, AppError> {
     let mut stmt = conn
         .prepare(
             "SELECT c.nonce, c.issuer_key_id, c.data, c.credits, c.generation, ik.public_key_data \
              FROM credential_lifecycle cl \
              JOIN credential c ON c.nonce = cl.nonce \
-             JOIN issuer_key ik ON ik.id = c.issuer_key_id \
-             WHERE cl.state = 'active' AND c.credits > 0 \
+             JOIN issuer_key ik ON ik.backend_id = c.backend_id AND ik.id = c.issuer_key_id \
+             WHERE c.backend_id = ?1 AND cl.state = 'active' AND c.credits > 0 \
              ORDER BY ik.accept_until ASC, c.credits ASC, c.nonce ASC",
         )
         .await
         .map_err(AppError::db)?;
-    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    let mut rows = stmt
+        .query((Value::Text(backend_id.to_string()),))
+        .await
+        .map_err(AppError::db)?;
     let mut results = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         results.push(SpendableCredential {
@@ -1226,16 +1389,22 @@ pub struct CredentialRow {
     pub state: String,
 }
 
-pub async fn list_active_credentials(conn: &Connection) -> Result<Vec<CredentialRow>, AppError> {
+pub async fn list_active_credentials(
+    conn: &Connection,
+    backend_id: &str,
+) -> Result<Vec<CredentialRow>, AppError> {
     let mut stmt = conn
         .prepare(
             "SELECT nonce, credits, generation, created_at, state \
-             FROM credential_lifecycle WHERE state = 'active' \
+             FROM credential_lifecycle WHERE state = 'active' AND backend_id = ?1 \
              ORDER BY created_at",
         )
         .await
         .map_err(AppError::db)?;
-    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    let mut rows = stmt
+        .query((Value::Text(backend_id.to_string()),))
+        .await
+        .map_err(AppError::db)?;
     let mut results = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         results.push(CredentialRow {
@@ -1265,8 +1434,10 @@ pub struct SpendingCredentialRow {
     pub spend_until: i64,
 }
 
+/// Every credential of `backend_id`'s with a spend in flight.
 pub async fn list_spending_credentials(
     conn: &Connection,
+    backend_id: &str,
 ) -> Result<Vec<SpendingCredentialRow>, AppError> {
     let mut stmt = conn
         .prepare(
@@ -1276,13 +1447,16 @@ pub async fn list_spending_credentials(
              FROM credential_lifecycle cl \
              JOIN credential c ON c.nonce = cl.nonce \
              JOIN pre_credential pc ON pc.credential_nonce = c.nonce AND pc.type = 'refund' \
-             JOIN issuer_key ik ON ik.id = pc.issuer_key_id \
-             WHERE cl.state = 'spending' \
+             JOIN issuer_key ik ON ik.backend_id = pc.backend_id AND ik.id = pc.issuer_key_id \
+             WHERE c.backend_id = ?1 AND cl.state = 'spending' \
              ORDER BY c.created_at",
         )
         .await
         .map_err(AppError::db)?;
-    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    let mut rows = stmt
+        .query((Value::Text(backend_id.to_string()),))
+        .await
+        .map_err(AppError::db)?;
     let mut results = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         results.push(SpendingCredentialRow {
@@ -1357,13 +1531,7 @@ pub struct BackendRow {
     pub enabled: bool,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
-    pub models_dir: Option<String>,
     pub model_overrides: Option<String>,
-    /// `llamacpp` only: explicit `llama-server` path; `None` = discover it.
-    pub engine_path: Option<String>,
-    /// `llamacpp` only: may a request auto-start an engine? The `local`
-    /// backend always auto-starts regardless.
-    pub auto_start: bool,
     /// `eidola` only: JSON array of enclave-measurement overrides; `None`
     /// = the single build measurement pinned in the trust root.
     pub trusted_measurements: Option<String>,
@@ -1375,6 +1543,15 @@ pub struct BackendRow {
     /// (`crate::backends::TransportSetting`): `default`, `direct` or `tor`;
     /// always `direct` for a local engine.
     pub transport: String,
+    /// An Eidola backend's role as the column spells it
+    /// (`crate::backends::EidolaRole`): `gateway` or `engine`; `None` for
+    /// every other kind.
+    pub role: Option<String>,
+    /// A direct engine's token, read **in the same statement as the row**
+    /// (`BACKEND_COLUMNS`), so a request built from this row can only carry
+    /// the token of the configuration it names. `None` for every other row,
+    /// and for an engine with none set. Prints redacted.
+    pub engine_token: Option<crate::backends::EngineToken>,
     pub created_at: i64,
     pub updated_at: i64,
     pub removed_at: Option<i64>,
@@ -1388,32 +1565,36 @@ fn backend_row_from(row: &turso::Row) -> Result<BackendRow, AppError> {
         enabled: row.get::<i64>(3).map_err(AppError::db)? != 0,
         base_url: row.get::<Option<String>>(4).map_err(AppError::db)?,
         api_key: row.get::<Option<String>>(5).map_err(AppError::db)?,
-        models_dir: row.get::<Option<String>>(6).map_err(AppError::db)?,
-        model_overrides: row.get::<Option<String>>(7).map_err(AppError::db)?,
-        engine_path: row.get::<Option<String>>(8).map_err(AppError::db)?,
-        auto_start: row.get::<i64>(9).map_err(AppError::db)? != 0,
-        trusted_measurements: row.get::<Option<String>>(10).map_err(AppError::db)?,
-        hardware_root_ca: row.get::<Option<String>>(11).map_err(AppError::db)?,
-        hardware_intermediate_ca: row.get::<Option<String>>(12).map_err(AppError::db)?,
-        created_at: row.get::<i64>(13).map_err(AppError::db)?,
-        updated_at: row.get::<i64>(14).map_err(AppError::db)?,
-        removed_at: row.get::<Option<i64>>(15).map_err(AppError::db)?,
-        transport: row.get::<String>(16).map_err(AppError::db)?,
+        model_overrides: row.get::<Option<String>>(6).map_err(AppError::db)?,
+        trusted_measurements: row.get::<Option<String>>(7).map_err(AppError::db)?,
+        hardware_root_ca: row.get::<Option<String>>(8).map_err(AppError::db)?,
+        hardware_intermediate_ca: row.get::<Option<String>>(9).map_err(AppError::db)?,
+        created_at: row.get::<i64>(10).map_err(AppError::db)?,
+        updated_at: row.get::<i64>(11).map_err(AppError::db)?,
+        removed_at: row.get::<Option<i64>>(12).map_err(AppError::db)?,
+        transport: row.get::<String>(13).map_err(AppError::db)?,
+        role: row.get::<Option<String>>(14).map_err(AppError::db)?,
+        engine_token: row
+            .get::<Option<String>>(15)
+            .map_err(AppError::db)?
+            .map(crate::backends::EngineToken::stored),
     })
 }
 
 const BACKEND_COLUMNS: &str = "id, kind, display_name, enabled, base_url, api_key, \
-     models_dir, model_overrides, engine_path, auto_start, trusted_measurements, \
-     hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, removed_at, transport";
+     model_overrides, trusted_measurements, hardware_root_ca, hardware_intermediate_ca, \
+     created_at, updated_at, removed_at, transport, role, \
+     (SELECT token FROM backend_engine_token t WHERE t.backend_id = backend.id)";
 
-/// List backends, soft-removed rows excluded. Singletons first (eidola,
-/// then local), then externals in creation order — the stable presentation
+/// List backends, soft-removed rows excluded. The built-ins first (the seeded
+/// `eidola`, then `local`), then every added backend, Eidola gateways and
+/// OpenAI-compatible ones alike, in creation order — the stable presentation
 /// order both UIs use.
 pub async fn list_backends(conn: &Connection) -> Result<Vec<BackendRow>, AppError> {
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {BACKEND_COLUMNS} FROM backend WHERE removed_at IS NULL \
-             ORDER BY CASE kind WHEN 'eidola' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, \
+             ORDER BY CASE id WHEN 'eidola' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, \
              created_at, id"
         ))
         .await
@@ -1446,23 +1627,283 @@ pub async fn get_backend(conn: &Connection, id: &str) -> Result<Option<BackendRo
     }
 }
 
-/// Insert a new external backend, or **revive** a soft-removed row with the
-/// same id (fully overwriting its configuration — forensic `request` rows
+// ---------------------------------------------------------------------------
+// Backend accounts (`backend_account`)
+// ---------------------------------------------------------------------------
+
+/// An Eidola backend's stored account: its credentials, when linked, and its
+/// domain-separator override. The secret prints redacted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountRow {
+    pub backend_id: String,
+    pub credentials: Option<(String, crate::error::AccountSecret)>,
+    pub domain_separator: Option<String>,
+}
+
+fn account_row(row: &turso::Row) -> Result<AccountRow, AppError> {
+    let id = row.get::<Option<String>>(1).map_err(AppError::db)?;
+    let secret = row.get::<Option<String>>(2).map_err(AppError::db)?;
+    Ok(AccountRow {
+        backend_id: row.get::<String>(0).map_err(AppError::db)?,
+        credentials: match (id, secret) {
+            (Some(id), Some(secret)) => Some((id, crate::error::AccountSecret::new(secret))),
+            _ => None,
+        },
+        domain_separator: row.get::<Option<String>>(3).map_err(AppError::db)?,
+    })
+}
+
+/// `backend_id`'s account row, if it has one.
+pub async fn get_account(
+    conn: &Connection,
+    backend_id: &str,
+) -> Result<Option<AccountRow>, AppError> {
+    let mut rows = conn
+        .query(
+            "SELECT backend_id, account_id, account_secret, domain_separator \
+             FROM backend_account WHERE backend_id = ?1",
+            (Value::Text(backend_id.to_string()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+    match rows.next().await.map_err(AppError::db)? {
+        Some(row) => Ok(Some(account_row(&row)?)),
+        None => Ok(None),
+    }
+}
+
+/// Every account row, by backend id.
+pub async fn list_accounts(conn: &Connection) -> Result<Vec<AccountRow>, AppError> {
+    let mut rows = conn
+        .query(
+            "SELECT backend_id, account_id, account_secret, domain_separator \
+             FROM backend_account ORDER BY backend_id",
+            (),
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        out.push(account_row(&row)?);
+    }
+    Ok(out)
+}
+
+/// Link `account_id` / `secret` to `backend_id` **only where it holds no
+/// account**: decided in the write itself, so an account linked by anyone
+/// in between is never overwritten. Returns whether this call linked it. A
+/// backend that is not an Eidola one cannot hold an account (the table's
+/// foreign key refuses it).
+pub async fn link_account(
+    conn: &Connection,
+    backend_id: &str,
+    account_id: &str,
+    secret: &str,
+    now: i64,
+) -> Result<bool, AppError> {
+    begin_write(conn).await?;
+    let linked = async {
+        conn.execute(
+            "INSERT OR IGNORE INTO backend_account (backend_id, updated_at) VALUES (?1, ?2)",
+            (Value::Text(backend_id.to_string()), Value::Integer(now)),
+        )
+        .await
+        .map_err(AppError::db)?;
+        let changed = conn
+            .execute(
+                "UPDATE backend_account SET account_id = ?2, account_secret = ?3, updated_at = ?4 \
+                 WHERE backend_id = ?1 AND account_id IS NULL",
+                (
+                    Value::Text(backend_id.to_string()),
+                    Value::Text(account_id.to_string()),
+                    Value::Text(secret.to_string()),
+                    Value::Integer(now),
+                ),
+            )
+            .await
+            .map_err(AppError::db)?;
+        Ok::<bool, AppError>(changed == 1)
+    }
+    .await;
+    match linked {
+        Ok(linked) => {
+            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            Ok(linked)
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
+}
+
+/// Unlink `backend_id`'s account. Returns whether one was linked.
+pub async fn reset_account(
+    conn: &Connection,
+    backend_id: &str,
+    now: i64,
+) -> Result<bool, AppError> {
+    let changed = conn
+        .execute(
+            "UPDATE backend_account SET account_id = NULL, account_secret = NULL, updated_at = ?2 \
+             WHERE backend_id = ?1 AND account_id IS NOT NULL",
+            (Value::Text(backend_id.to_string()), Value::Integer(now)),
+        )
+        .await
+        .map_err(AppError::db)?;
+    Ok(changed > 0)
+}
+
+/// Set (or, with `None`, clear back to the compiled-in one) the domain
+/// separator `backend_id`'s issuer keys are checked under.
+pub async fn set_domain_separator(
+    conn: &Connection,
+    backend_id: &str,
+    separator: Option<&str>,
+    now: i64,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO backend_account (backend_id, domain_separator, updated_at) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT (backend_id) DO UPDATE SET \
+             domain_separator = excluded.domain_separator, updated_at = excluded.updated_at",
+        (
+            Value::Text(backend_id.to_string()),
+            separator.map_or(Value::Null, |s| Value::Text(s.to_string())),
+            Value::Integer(now),
+        ),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+/// What `backend_id` holds that a removal must not lose without being told:
+/// a linked account, and any wallet row it issued
+/// ([`crate::backends::BackendHoldings`]). Every backend but an Eidola one
+/// holds nothing, by the schema.
+pub async fn backend_holdings(
+    conn: &Connection,
+    backend_id: &str,
+) -> Result<crate::backends::BackendHoldings, AppError> {
+    let mut rows = conn
+        .query(
+            "SELECT \
+               EXISTS (SELECT 1 FROM backend_account \
+                       WHERE backend_id = ?1 AND account_id IS NOT NULL), \
+               (SELECT COALESCE(SUM(credits), 0) FROM credential_lifecycle \
+                 WHERE backend_id = ?1 AND state = 'active'), \
+               (SELECT COUNT(*) FROM credential_lifecycle \
+                 WHERE backend_id = ?1 AND state = 'spending'), \
+               (SELECT COUNT(*) FROM pre_credential pc \
+                 WHERE pc.backend_id = ?1 AND pc.type = 'issuance' \
+                   AND pc.abandoned_at IS NULL \
+                   AND NOT EXISTS (SELECT 1 FROM credential c \
+                                   WHERE c.pre_credential_id = pc.id)), \
+               (SELECT COUNT(*) FROM pre_credential WHERE backend_id = ?1) \
+                 + (SELECT COUNT(*) FROM credential WHERE backend_id = ?1)",
+            (Value::Text(backend_id.to_string()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+    let row = rows
+        .next()
+        .await
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::Database {
+            message: "no holdings row".into(),
+        })?;
+    Ok(crate::backends::BackendHoldings {
+        account: row.get::<i64>(0).map_err(AppError::db)? != 0,
+        active_credits: row.get::<i64>(1).map_err(AppError::db)?,
+        spending: row.get::<i64>(2).map_err(AppError::db)?,
+        pending_issuances: row.get::<i64>(3).map_err(AppError::db)?,
+        wallet_rows: row.get::<i64>(4).map_err(AppError::db)?,
+    })
+}
+
+/// Insert a new backend, or **revive** a soft-removed row with the same id
+/// and kind (fully overwriting its configuration — forensic `request` rows
 /// keep pointing at the same id, which is again a live backend of that
-/// name). Fails if a live row already holds the id.
+/// name). Fails if a live row already holds the id, and for a removed row of
+/// another kind (a backend never changes kind: the schema's
+/// `backend_kind_is_fixed`).
+///
+/// **A removed row that still holds an account or wallet rows is not handed
+/// to a new configuration**: the account may be the only copy of its secret
+/// and the credentials were issued by the gateway it named, so reviving the
+/// row over them would make them the new configuration's without anyone
+/// deciding so. That is [`AppError::BackendRestorable`]: the door back to
+/// them is [`restore_backend`], which keeps the configuration they were made
+/// under. A revival of a row that holds nothing starts afresh: an account row
+/// left with only a domain-separator override goes with the old
+/// configuration. Decided in one `BEGIN IMMEDIATE`.
 pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), AppError> {
+    begin_write(conn).await?;
+    match insert_backend_body(conn, row).await {
+        Ok(()) => {
+            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
+}
+
+async fn insert_backend_body(conn: &Connection, row: &BackendRow) -> Result<(), AppError> {
     if let Some(existing) = get_backend(conn, &row.id).await? {
         if existing.removed_at.is_none() {
             return Err(AppError::Config {
                 message: format!("a backend named `{}` already exists", row.id),
             });
         }
+        if existing.kind != row.kind {
+            return Err(AppError::Config {
+                message: format!(
+                    "the backend named `{}` was a {} backend; an id never names another kind",
+                    row.id, existing.kind
+                ),
+            });
+        }
+        if existing.role != row.role {
+            return Err(AppError::Config {
+                message: format!(
+                    "the backend named `{}` was {}; an id never names another role",
+                    row.id,
+                    match existing.role.as_deref() {
+                        Some("engine") => "a direct engine",
+                        _ => "a gateway",
+                    }
+                ),
+            });
+        }
+        let holdings = backend_holdings(conn, &row.id).await?;
+        if holdings.holds_anything() {
+            return Err(AppError::BackendRestorable {
+                backend: row.id.clone(),
+                holdings,
+            });
+        }
+        conn.execute(
+            "DELETE FROM backend_account WHERE backend_id = ?1 AND account_id IS NULL",
+            (Value::Text(row.id.clone()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+        // A token was issued for the configuration that is being replaced.
+        conn.execute(
+            "DELETE FROM backend_engine_token WHERE backend_id = ?1",
+            (Value::Text(row.id.clone()),),
+        )
+        .await
+        .map_err(AppError::db)?;
         conn.execute(
             "UPDATE backend SET kind = ?2, display_name = ?3, enabled = ?4, base_url = ?5, \
-             api_key = ?6, models_dir = ?7, model_overrides = ?8, engine_path = ?9, \
-             auto_start = ?10, trusted_measurements = ?11, hardware_root_ca = ?12, \
-             hardware_intermediate_ca = ?13, updated_at = ?14, transport = ?15, \
-             removed_at = NULL WHERE id = ?1",
+             api_key = ?6, model_overrides = ?7, trusted_measurements = ?8, \
+             hardware_root_ca = ?9, hardware_intermediate_ca = ?10, updated_at = ?11, \
+             transport = ?12, removed_at = NULL WHERE id = ?1",
             (
                 Value::Text(row.id.clone()),
                 Value::Text(row.kind.clone()),
@@ -1470,10 +1911,7 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
                 Value::Integer(row.enabled as i64),
                 opt_text(&row.base_url),
                 opt_text(&row.api_key),
-                opt_text(&row.models_dir),
                 opt_text(&row.model_overrides),
-                opt_text(&row.engine_path),
-                Value::Integer(row.auto_start as i64),
                 opt_text(&row.trusted_measurements),
                 opt_text(&row.hardware_root_ca),
                 opt_text(&row.hardware_intermediate_ca),
@@ -1487,9 +1925,9 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
     }
     conn.execute(
         "INSERT INTO backend (id, kind, display_name, enabled, base_url, api_key, \
-         models_dir, model_overrides, engine_path, auto_start, trusted_measurements, \
-         hardware_root_ca, hardware_intermediate_ca, created_at, updated_at, transport) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         model_overrides, trusted_measurements, hardware_root_ca, hardware_intermediate_ca, \
+         created_at, updated_at, transport, role) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         (
             Value::Text(row.id.clone()),
             Value::Text(row.kind.clone()),
@@ -1497,20 +1935,56 @@ pub async fn insert_backend(conn: &Connection, row: &BackendRow) -> Result<(), A
             Value::Integer(row.enabled as i64),
             opt_text(&row.base_url),
             opt_text(&row.api_key),
-            opt_text(&row.models_dir),
             opt_text(&row.model_overrides),
-            opt_text(&row.engine_path),
-            Value::Integer(row.auto_start as i64),
             opt_text(&row.trusted_measurements),
             opt_text(&row.hardware_root_ca),
             opt_text(&row.hardware_intermediate_ca),
             Value::Integer(row.created_at),
             Value::Integer(row.updated_at),
             Value::Text(row.transport.clone()),
+            opt_text(&row.role),
         ),
     )
     .await
     .map_err(AppError::db)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Direct engines' tokens (`backend_engine_token`)
+// ---------------------------------------------------------------------------
+
+/// Set (`Some`) or clear (`None`) `backend_id`'s engine token. A backend
+/// that is not a direct engine is refused by the foreign key.
+pub async fn set_engine_token(
+    conn: &Connection,
+    backend_id: &str,
+    token: Option<&crate::backends::EngineToken>,
+    now: i64,
+) -> Result<(), AppError> {
+    match token {
+        Some(token) => conn
+            .execute(
+                "INSERT INTO backend_engine_token (backend_id, token, updated_at) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (backend_id) DO UPDATE SET \
+                     token = excluded.token, updated_at = excluded.updated_at",
+                (
+                    Value::Text(backend_id.to_string()),
+                    Value::Text(token.expose().to_string()),
+                    Value::Integer(now),
+                ),
+            )
+            .await
+            .map_err(AppError::db)?,
+        None => conn
+            .execute(
+                "DELETE FROM backend_engine_token WHERE backend_id = ?1",
+                (Value::Text(backend_id.to_string()),),
+            )
+            .await
+            .map_err(AppError::db)?,
+    };
     Ok(())
 }
 
@@ -1546,10 +2020,7 @@ pub async fn update_backend_config(
     display_name: Option<&str>,
     base_url: Option<Option<&str>>,
     api_key: Option<Option<&str>>,
-    models_dir: Option<Option<&str>>,
     model_overrides: Option<Option<&str>>,
-    engine_path: Option<Option<&str>>,
-    auto_start: Option<bool>,
     trusted_measurements: Option<Option<&str>>,
     hardware_root_ca: Option<Option<&str>>,
     hardware_intermediate_ca: Option<Option<&str>>,
@@ -1593,17 +2064,6 @@ pub async fn update_backend_config(
             &mut sets,
         );
     }
-    if let Some(dir) = models_dir {
-        bind(
-            "models_dir",
-            match dir {
-                Some(d) => Value::Text(d.to_string()),
-                None => Value::Null,
-            },
-            &mut params,
-            &mut sets,
-        );
-    }
     if let Some(overrides) = model_overrides {
         bind(
             "model_overrides",
@@ -1611,25 +2071,6 @@ pub async fn update_backend_config(
                 Some(o) => Value::Text(o.to_string()),
                 None => Value::Null,
             },
-            &mut params,
-            &mut sets,
-        );
-    }
-    if let Some(path) = engine_path {
-        bind(
-            "engine_path",
-            match path {
-                Some(p) => Value::Text(p.to_string()),
-                None => Value::Null,
-            },
-            &mut params,
-            &mut sets,
-        );
-    }
-    if let Some(auto) = auto_start {
-        bind(
-            "auto_start",
-            Value::Integer(auto as i64),
             &mut params,
             &mut sets,
         );
@@ -1702,12 +2143,30 @@ pub async fn update_backend_config(
 /// is exactly the half-state this exists to prevent, and only where a live row
 /// was really removed — a call naming an already-removed backend must not clear
 /// an exposure some concurrent re-add just granted.
-pub async fn remove_backend(conn: &Connection, id: &str, now: i64) -> Result<bool, AppError> {
+///
+/// **What the backend holds is asked in the same transaction.** A backend with
+/// a linked account or wallet rows ([`backend_holdings`]) is removed only when
+/// `held` says the caller knows ([`crate::backends::Removal::KeepingHoldings`]);
+/// otherwise nothing is written and the holdings are returned, so a credential
+/// issued between the caller's look and this write is never removed unasked.
+/// The account and wallet stay, for [`restore_backend`]. Every prefix-cache key
+/// of the backend is forgotten in the same transaction (overwritten first): a
+/// removed backend sends nothing, so none of its lineages can use one again.
+pub async fn remove_backend(
+    conn: &Connection,
+    id: &str,
+    held: crate::backends::Removal,
+    now: i64,
+) -> Result<RemovalOutcome, AppError> {
     begin_write(conn).await?;
-    match remove_backend_tx_body(conn, id, now).await {
-        Ok(removed) => {
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(removed)
+    match remove_backend_tx_body(conn, id, held, now).await {
+        Ok(outcome) => {
+            if matches!(outcome, RemovalOutcome::Removed { .. }) {
+                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            } else {
+                let _ = conn.execute("ROLLBACK", ()).await;
+            }
+            Ok(outcome)
         }
         Err(e) => {
             // Best-effort rollback; propagate the original error regardless.
@@ -1717,25 +2176,71 @@ pub async fn remove_backend(conn: &Connection, id: &str, now: i64) -> Result<boo
     }
 }
 
-async fn remove_backend_tx_body(conn: &Connection, id: &str, now: i64) -> Result<bool, AppError> {
-    let n = conn
-        .execute(
-            "UPDATE backend SET removed_at = ?2, updated_at = ?2 \
-             WHERE id = ?1 AND removed_at IS NULL",
-            (Value::Text(id.to_string()), Value::Integer(now)),
-        )
-        .await
-        .map_err(AppError::db)?;
-    if n == 0 {
-        return Ok(false);
+/// What [`remove_backend`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemovalOutcome {
+    /// Removed, with what it held and how many prefix-cache keys went.
+    Removed {
+        holdings: crate::backends::BackendHoldings,
+        forgotten_keys: u64,
+    },
+    /// No live backend has the id.
+    NotLive,
+    /// It holds these and the caller did not say it knew: nothing written.
+    Held(crate::backends::BackendHoldings),
+}
+
+async fn remove_backend_tx_body(
+    conn: &Connection,
+    id: &str,
+    held: crate::backends::Removal,
+    now: i64,
+) -> Result<RemovalOutcome, AppError> {
+    if !get_backend(conn, id)
+        .await?
+        .is_some_and(|row| row.removed_at.is_none())
+    {
+        return Ok(RemovalOutcome::NotLive);
     }
+    let holdings = backend_holdings(conn, id).await?;
+    if holdings.holds_anything() && held != crate::backends::Removal::KeepingHoldings {
+        return Ok(RemovalOutcome::Held(holdings));
+    }
+    conn.execute(
+        "UPDATE backend SET removed_at = ?2, updated_at = ?2 \
+         WHERE id = ?1 AND removed_at IS NULL",
+        (Value::Text(id.to_string()), Value::Integer(now)),
+    )
+    .await
+    .map_err(AppError::db)?;
     conn.execute(
         "DELETE FROM proxy_backend WHERE backend_id = ?1",
         (Value::Text(id.to_string()),),
     )
     .await
     .map_err(AppError::db)?;
-    Ok(true)
+    let forgotten_keys = forget_cache_keys_of(conn, id).await?;
+    Ok(RemovalOutcome::Removed {
+        holdings,
+        forgotten_keys,
+    })
+}
+
+/// Bring a soft-removed backend back **as it was removed**: its row's
+/// configuration (endpoint, trust bundle, transport, key, models) was never
+/// cleared, and its account and wallet rows name it, so all of them are its
+/// own again. Not exposed to the proxy (the removal ended that). Returns
+/// whether a removed row was restored.
+pub async fn restore_backend(conn: &Connection, id: &str, now: i64) -> Result<bool, AppError> {
+    let n = conn
+        .execute(
+            "UPDATE backend SET removed_at = NULL, updated_at = ?2 \
+             WHERE id = ?1 AND removed_at IS NOT NULL",
+            (Value::Text(id.to_string()), Value::Integer(now)),
+        )
+        .await
+        .map_err(AppError::db)?;
+    Ok(n > 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -2073,6 +2578,25 @@ async fn claim_prefix_cache_key_body(
     if !open {
         return Ok((ClaimOutcome::Unsendable, false));
     }
+    // Nor is a lineage keyed for a backend removed since its turn was
+    // prepared: the removal forgot that backend's keys, and a claim landing
+    // after it must not recreate one.
+    let mut live = conn
+        .query(
+            "SELECT EXISTS (SELECT 1 FROM backend \
+                            WHERE id = ?1 AND kind = 'eidola' AND removed_at IS NULL)",
+            (Value::Text(scope.backend_id.clone()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+    let backend_live = match live.next().await.map_err(AppError::db)? {
+        Some(row) => row.get::<i64>(0).map_err(AppError::db)? != 0,
+        None => false,
+    };
+    drop(live);
+    if !backend_live {
+        return Ok((ClaimOutcome::Unsendable, false));
+    }
     let mut effective = conn
         .query(EFFECTIVE_MODEL_SQL, lineage.clone())
         .await
@@ -2182,9 +2706,10 @@ async fn claim_prefix_cache_key_body(
     conn.execute(
         "INSERT INTO prefix_cache_key \
              (space_id, participant_id, model, trust_domain, generation, key_bytes, \
-              created_at, last_used_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) \
+              created_at, last_used_at, backend_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8) \
          ON CONFLICT (space_id, participant_id) DO UPDATE SET \
+             backend_id = excluded.backend_id, \
              model = excluded.model, trust_domain = excluded.trust_domain, \
              generation = excluded.generation, key_bytes = excluded.key_bytes, \
              created_at = excluded.created_at, last_used_at = excluded.last_used_at, \
@@ -2198,6 +2723,7 @@ async fn claim_prefix_cache_key_body(
             Value::Integer(generation),
             Value::Blob(fresh.to_vec()),
             Value::Integer(now),
+            Value::Text(scope.backend_id.clone()),
         ],
     )
     .await
@@ -2358,10 +2884,12 @@ pub(crate) async fn prefix_cache_lineages(
     Ok(out)
 }
 
-/// Forget every key minted under a trust domain other than `current`,
-/// overwritten before it goes — part of the write that changes the eidola
-/// endpoint or trust bundle, so no key outlives the domain it was minted for
-/// even until its lineage's next claim would have rotated it.
+/// Forget every key of `backend_id`'s minted under a trust domain other than
+/// `current`, overwritten before it goes — part of the write that changes
+/// that backend's endpoint, trust bundle or transport, so no key outlives the
+/// domain it was minted for even until its lineage's next claim would have
+/// rotated it. Another backend's keys are its own trust domain's and are left
+/// alone.
 ///
 /// **Runs inside the caller's transaction** (`backends::update_backend` opens
 /// one around the configuration write and this), so the configuration and its
@@ -2370,20 +2898,51 @@ pub(crate) async fn prefix_cache_lineages(
 /// ([`truncate_log_after_forgetting_keys`]).
 pub(crate) async fn forget_cache_keys_outside(
     conn: &Connection,
+    backend_id: &str,
     current: &str,
 ) -> Result<u64, AppError> {
-    scrub_cache_keys_where(
-        conn,
-        "trust_domain <> ?1",
-        (Value::Text(current.to_string()),),
-    )
-    .await?;
+    let params = || {
+        (
+            Value::Text(backend_id.to_string()),
+            Value::Text(current.to_string()),
+        )
+    };
+    scrub_cache_keys_where(conn, "backend_id = ?1 AND trust_domain <> ?2", params()).await?;
     conn.execute(
-        "DELETE FROM prefix_cache_key WHERE trust_domain <> ?1",
-        (Value::Text(current.to_string()),),
+        "DELETE FROM prefix_cache_key WHERE backend_id = ?1 AND trust_domain <> ?2",
+        params(),
     )
     .await
     .map_err(AppError::db)
+}
+
+/// Forget every key of `backend_id`'s, overwritten before it goes: the
+/// backend is being removed. Runs inside the caller's transaction, like
+/// [`forget_cache_keys_outside`].
+pub(crate) async fn forget_cache_keys_of(
+    conn: &Connection,
+    backend_id: &str,
+) -> Result<u64, AppError> {
+    let params = || (Value::Text(backend_id.to_string()),);
+    scrub_cache_keys_where(conn, "backend_id = ?1", params()).await?;
+    conn.execute(
+        "DELETE FROM prefix_cache_key WHERE backend_id = ?1",
+        params(),
+    )
+    .await
+    .map_err(AppError::db)
+}
+
+/// Forget every key whose backend can no longer send: one that is not a live
+/// (not removed) Eidola backend. Runs inside the caller's transaction, like
+/// [`forget_cache_keys_outside`].
+pub(crate) async fn forget_cache_keys_of_gone_backends(conn: &Connection) -> Result<u64, AppError> {
+    const GONE: &str = "backend_id NOT IN \
+         (SELECT id FROM backend WHERE kind = 'eidola' AND removed_at IS NULL)";
+    scrub_cache_keys_where(conn, GONE, ()).await?;
+    conn.execute(&format!("DELETE FROM prefix_cache_key WHERE {GONE}"), ())
+        .await
+        .map_err(AppError::db)
 }
 
 /// One lineage's row, by `?1` (space) and `?2` (participant).
@@ -10122,16 +10681,20 @@ pub struct CredentialLifecycleRow {
 
 pub async fn list_credential_lifecycle(
     conn: &Connection,
+    backend_id: &str,
 ) -> Result<Vec<CredentialLifecycleRow>, AppError> {
     let mut stmt = conn
         .prepare(
             "SELECT nonce, credits, generation, created_at, state, spend_amount \
-             FROM credential_lifecycle \
+             FROM credential_lifecycle WHERE backend_id = ?1 \
              ORDER BY created_at DESC, nonce",
         )
         .await
         .map_err(AppError::db)?;
-    let mut rows = stmt.query(()).await.map_err(AppError::db)?;
+    let mut rows = stmt
+        .query((Value::Text(backend_id.to_string()),))
+        .await
+        .map_err(AppError::db)?;
     let mut results = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         results.push(CredentialLifecycleRow {
@@ -10763,14 +11326,13 @@ mod tests {
                 enabled: true,
                 base_url: Some("https://first.example".into()),
                 api_key: None,
-                models_dir: None,
                 model_overrides: None,
-                engine_path: None,
-                auto_start: true,
                 trusted_measurements: None,
                 hardware_root_ca: None,
                 hardware_intermediate_ca: None,
                 transport: "direct".into(),
+                role: None,
+                engine_token: None,
                 created_at: 1,
                 updated_at: 1,
                 removed_at: None,
@@ -10786,7 +11348,12 @@ mod tests {
 
             // The state the race leaves behind: the backend is gone (softly),
             // and a write that had already passed its check arrives.
-            assert!(remove_backend(&conn, "acme", 3).await.expect("remove"));
+            assert!(matches!(
+                remove_backend(&conn, "acme", crate::backends::Removal::HoldingNothing, 3)
+                    .await
+                    .expect("remove"),
+                RemovalOutcome::Removed { .. }
+            ));
             assert_eq!(
                 set_proxy_backend(&conn, "acme", true, 4)
                     .await
@@ -10892,6 +11459,7 @@ mod tests {
                 max_age_ms: 7_200_000,
             },
             trust_domain: domain.to_string(),
+            backend_id: "eidola".into(),
         }
     }
 
@@ -11098,6 +11666,72 @@ mod tests {
         assert!(stored_key_bytes(&conn).await.is_empty());
     }
 
+    /// **A claim cannot recreate a key its backend's removal just forgot.** A
+    /// turn prepared at a gateway reaches its claim after the gateway was
+    /// removed: nothing is stored, and a restore finds no key standing.
+    #[tokio::test]
+    async fn a_claim_after_its_backend_was_removed_stores_nothing() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        insert_backend(&conn, &second_gateway("gateway-2"))
+            .await
+            .unwrap();
+        instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "c",
+            None,
+            "unlinked",
+            1,
+        )
+        .await
+        .unwrap();
+        let agent = list_space_owned_participants(&conn, "c").await.unwrap()[0]
+            .id
+            .clone();
+        set_agent_model(&conn, &agent, "m").await;
+        let scope = crate::prefix_cache::CacheScope {
+            backend_id: "gateway-2".into(),
+            ..cache_scope("d")
+        };
+        assert!(
+            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, None, 10)
+                .await
+                .unwrap()
+                .claimed()
+                .is_some(),
+            "a live gateway's lineage is keyed (the premise)"
+        );
+        assert!(matches!(
+            remove_backend(
+                &conn,
+                "gateway-2",
+                crate::backends::Removal::HoldingNothing,
+                20
+            )
+            .await
+            .unwrap(),
+            RemovalOutcome::Removed {
+                forgotten_keys: 1,
+                ..
+            }
+        ));
+        assert!(
+            stored_key_bytes(&conn).await.is_empty(),
+            "the removal forgot it"
+        );
+        assert!(matches!(
+            claim_prefix_cache_key(&conn, "c", &agent, "m", None, &scope, None, 30)
+                .await
+                .unwrap(),
+            ClaimOutcome::Unsendable
+        ));
+        assert!(
+            stored_key_bytes(&conn).await.is_empty(),
+            "the late claim recreated one"
+        );
+    }
+
     /// **A claim cannot recreate a key a model change just forgot.** A turn
     /// still running on model A reaches its next round's claim after the
     /// participant was switched to B: nothing is stored, so a return to A
@@ -11247,7 +11881,12 @@ mod tests {
         .await
         .unwrap();
         begin_write(&conn).await.unwrap();
-        assert_eq!(forget_cache_keys_outside(&conn, "new").await.unwrap(), 1);
+        assert_eq!(
+            forget_cache_keys_outside(&conn, "eidola", "new")
+                .await
+                .unwrap(),
+            1
+        );
         conn.execute("COMMIT", ()).await.unwrap();
         let left = prefix_cache_lineages(&conn).await.unwrap();
         assert_eq!(left.len(), 1);
@@ -12816,6 +13455,7 @@ mod tests {
         let conn = fk_conn(&db).await;
         upsert_issuer_key(
             &conn,
+            "eidola",
             "key",
             "params",
             b"public",
@@ -12834,14 +13474,15 @@ mod tests {
             Value::Blob(vec![0; 33]),
         ] {
             assert!(conn.execute(
-                "INSERT INTO pre_credential(id,type,issuer_key_id,data,credits,idempotency_key,issuance_request,account_id,created_at) \
-                 VALUES ('invalid','issuance','key',x'01',100,?1,x'02','account',0)", [key]
+                "INSERT INTO pre_credential(id,backend_id,type,issuer_key_id,data,credits,idempotency_key,issuance_request,account_id,created_at) \
+                 VALUES ('invalid','eidola','issuance','key',x'01',100,?1,x'02','account',0)", [key]
             ).await.is_err());
         }
         insert_pre_credential_issuance(
             &conn,
             &PreIssuanceRecord {
                 id: "valid",
+                backend_id: "eidola",
                 issuer_key_id: "key",
                 data: b"pre",
                 credits: 100,
@@ -12910,6 +13551,7 @@ mod tests {
         // Wallet: issuer key + issued credential + a pending refund (spending).
         upsert_issuer_key(
             conn,
+            "eidola",
             "ik-1",
             "ph",
             b"pub",
@@ -12926,6 +13568,7 @@ mod tests {
             conn,
             &PreIssuanceRecord {
                 id: "pc-1",
+                backend_id: "eidola",
                 issuer_key_id: "ik-1",
                 data: b"pre",
                 credits: 10_000,
@@ -12941,7 +13584,7 @@ mod tests {
             .await
             .unwrap();
         insert_pre_credential_refund(
-            conn, "pc-2", "nonce-1", "ik-1", b"pre2", 700, b"proof", 2_000,
+            conn, "eidola", "pc-2", "nonce-1", "ik-1", b"pre2", 700, b"proof", 2_000,
         )
         .await
         .unwrap();
@@ -13154,7 +13797,7 @@ mod tests {
         assert_eq!(t.space_title.as_deref(), Some("Tides"));
         assert_eq!(t.linkability.as_deref(), Some("unlinked"));
 
-        let lc = list_credential_lifecycle(&conn).await.unwrap();
+        let lc = list_credential_lifecycle(&conn, "eidola").await.unwrap();
         assert_eq!(lc.len(), 1);
         assert_eq!(lc[0].state, "spending");
         assert_eq!(lc[0].spend_amount, Some(700));
@@ -13165,7 +13808,7 @@ mod tests {
             .unwrap();
         let trail = list_spend_trail(&conn, 10, 0).await.unwrap();
         assert_eq!(trail[0].credential_state, "spent");
-        let lc = list_credential_lifecycle(&conn).await.unwrap();
+        let lc = list_credential_lifecycle(&conn, "eidola").await.unwrap();
         let states: Vec<(&str, &str)> = lc
             .iter()
             .map(|r| (r.nonce.as_str(), r.state.as_str()))
@@ -13175,6 +13818,7 @@ mod tests {
         // An expired issuer key flips its credentials to expired.
         upsert_issuer_key(
             &conn,
+            "eidola",
             "ik-exp",
             "ph",
             b"pub",
@@ -13191,6 +13835,7 @@ mod tests {
             &conn,
             &PreIssuanceRecord {
                 id: "pc-exp",
+                backend_id: "eidola",
                 issuer_key_id: "ik-exp",
                 data: b"pre",
                 credits: 5,
@@ -13205,7 +13850,7 @@ mod tests {
         insert_credential(&conn, "nonce-exp", "pc-exp", "ik-exp", b"c", 5, 0, 4_000)
             .await
             .unwrap();
-        let lc = list_credential_lifecycle(&conn).await.unwrap();
+        let lc = list_credential_lifecycle(&conn, "eidola").await.unwrap();
         let exp = lc.iter().find(|r| r.nonce == "nonce-exp").unwrap();
         assert_eq!(exp.state, "expired");
     }
@@ -13224,7 +13869,7 @@ mod tests {
         let pin = |scope: &'static str, epoch: u64, id: &'static str, oldest: u64| {
             let conn = conn.clone();
             async move {
-                pin_issuer_key_epoch(&conn, scope, epoch, id, oldest, 1)
+                pin_issuer_key_epoch(&conn, "eidola", scope, epoch, id, oldest, 1)
                     .await
                     .unwrap()
             }
@@ -13309,9 +13954,11 @@ mod tests {
                 spend_until: accept_until - hour,
                 accept_until,
             };
-            upsert_issuer_key(&conn, id, "ph", b"pub", b"params", deadlines, 1_000)
-                .await
-                .unwrap();
+            upsert_issuer_key(
+                &conn, "eidola", id, "ph", b"pub", b"params", deadlines, 1_000,
+            )
+            .await
+            .unwrap();
         }
         // Each credential's nonce is random, as a real nullifier is; which of
         // the two equal old-key balances sorts first is decided by them.
@@ -13330,6 +13977,7 @@ mod tests {
                 &conn,
                 &PreIssuanceRecord {
                     id: &pc,
+                    backend_id: "eidola",
                     issuer_key_id: key,
                     data: b"pre",
                     credits,
@@ -13345,7 +13993,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let order: Vec<String> = spendable_credentials(&conn)
+        let order: Vec<String> = spendable_credentials(&conn, "eidola")
             .await
             .unwrap()
             .into_iter()
@@ -13373,11 +14021,14 @@ mod tests {
             }
         }
         // One input of a request is already spending: neither is taken.
-        insert_pre_credential_refund(&conn, "pc-busy", &old_large, "ik-old", b"r", 5, b"p", 2_000)
-            .await
-            .unwrap();
+        insert_pre_credential_refund(
+            &conn, "eidola", "pc-busy", &old_large, "ik-old", b"r", 5, b"p", 2_000,
+        )
+        .await
+        .unwrap();
         insert_spend_inputs(
             &conn,
+            "eidola",
             "group-refused",
             &[
                 input("pc-in-1", first_small, "ik-old"),
@@ -13391,7 +14042,10 @@ mod tests {
             lc.into_iter().find(|r| r.nonce == nonce).unwrap().state
         };
         assert_eq!(
-            states(list_credential_lifecycle(&conn).await.unwrap(), first_small),
+            states(
+                list_credential_lifecycle(&conn, "eidola").await.unwrap(),
+                first_small
+            ),
             "active",
             "the other input is not left marked"
         );
@@ -13399,6 +14053,7 @@ mod tests {
         // Two free inputs, under two keys, are taken together.
         insert_spend_inputs(
             &conn,
+            "eidola",
             "group-taken",
             &[
                 input("pc-in-3", first_small, "ik-old"),
@@ -13410,7 +14065,10 @@ mod tests {
         .unwrap();
         for nonce in [first_small, &new_small] {
             assert_eq!(
-                states(list_credential_lifecycle(&conn).await.unwrap(), nonce),
+                states(
+                    list_credential_lifecycle(&conn, "eidola").await.unwrap(),
+                    nonce
+                ),
                 "spending"
             );
         }
@@ -13421,6 +14079,451 @@ mod tests {
     /// queue cannot pick it), but one whose spend is already in flight stays
     /// `spending` — recoverable — until `accept_until`, when everything under
     /// the key is `expired`.
+    /// A second Eidola backend's row, as the registry does not add one.
+    fn second_gateway(id: &str) -> BackendRow {
+        BackendRow {
+            id: id.into(),
+            kind: "eidola".into(),
+            display_name: "Another gateway".into(),
+            enabled: true,
+            base_url: Some("https://gateway-2.example".into()),
+            api_key: None,
+            model_overrides: None,
+            trusted_measurements: None,
+            hardware_root_ca: None,
+            hardware_intermediate_ca: None,
+            transport: "default".into(),
+            role: Some("gateway".into()),
+            engine_token: None,
+            created_at: 1,
+            updated_at: 1,
+            removed_at: None,
+        }
+    }
+
+    /// One issued, active credential of `backend`'s, under a key of its own.
+    async fn issued_at(conn: &Connection, backend: &str, credits: i64) -> String {
+        let key = format!("ik-{backend}");
+        upsert_issuer_key(
+            conn,
+            backend,
+            &key,
+            "ph",
+            b"pub",
+            b"params",
+            IssuerKeyDeadlines {
+                spend_until: i64::MAX / 2,
+                accept_until: i64::MAX / 2,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        let pc = format!("pc-{backend}");
+        insert_pre_credential_issuance(
+            conn,
+            &PreIssuanceRecord {
+                id: &pc,
+                backend_id: backend,
+                issuer_key_id: &key,
+                data: b"pre",
+                credits,
+                idempotency_key: &[7; 32],
+                issuance_request: b"request",
+                account_id: "account",
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let nonce = format!("nonce-{backend}");
+        insert_credential(conn, &nonce, &pc, &key, b"cred", credits, 0, 2)
+            .await
+            .unwrap();
+        nonce
+    }
+
+    /// Two Eidola backends' wallets in one database never mix: each one's
+    /// listings, spendable credentials and buffer see its own credentials
+    /// alone, and a successor is stored under the backend of the spend it
+    /// settles, read from that spend's own row.
+    #[tokio::test]
+    async fn two_backends_wallets_are_read_apart() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        insert_backend(&conn, &second_gateway("gateway-2"))
+            .await
+            .unwrap();
+        let ours = issued_at(&conn, "eidola", 10_000).await;
+        let theirs = issued_at(&conn, "gateway-2", 20_000).await;
+        let nonces = |rows: Vec<SpendableCredential>| -> Vec<String> {
+            rows.into_iter().map(|c| c.nonce).collect()
+        };
+        assert_eq!(
+            nonces(spendable_credentials(&conn, "eidola").await.unwrap()),
+            vec![ours.clone()]
+        );
+        assert_eq!(
+            nonces(spendable_credentials(&conn, "gateway-2").await.unwrap()),
+            vec![theirs.clone()]
+        );
+        assert_eq!(
+            spendable_credits_until(&conn, "eidola", 10, 20)
+                .await
+                .unwrap(),
+            10_000
+        );
+        assert_eq!(
+            list_credential_lifecycle(&conn, "gateway-2")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        insert_pre_credential_refund(
+            &conn,
+            "gateway-2",
+            "spend-2",
+            &theirs,
+            "ik-gateway-2",
+            b"pre-refund",
+            700,
+            b"proof",
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(
+            list_spending_credentials(&conn, "eidola")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            list_spending_credentials(&conn, "gateway-2")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(last_spend_at(&conn, "eidola").await.unwrap(), None);
+        insert_credential(
+            &conn,
+            "successor-2",
+            "spend-2",
+            "ik-gateway-2",
+            b"succ",
+            19_300,
+            1,
+            4,
+        )
+        .await
+        .unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT backend_id FROM credential WHERE nonce = 'successor-2'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "gateway-2");
+    }
+
+    /// **A spend across backends is unrepresentable.** Inputs of one request
+    /// name one backend (their spend group's); a credential of another backend
+    /// cannot be one of them, nor can its spend, a credential, a key use or a
+    /// request row name the other backend's key or credential. Each refusal
+    /// writes nothing.
+    #[tokio::test]
+    async fn the_schema_refuses_a_spend_that_crosses_backends() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        insert_backend(&conn, &second_gateway("gateway-2"))
+            .await
+            .unwrap();
+        let ours = issued_at(&conn, "eidola", 10_000).await;
+        let theirs = issued_at(&conn, "gateway-2", 20_000).await;
+
+        // A request to gateway-2 presenting eidola's credential, and one
+        // presenting a credential of each.
+        fn input<'a>(id: &'a str, nonce: &'a str, key: &'a str) -> SpendInputRecord<'a> {
+            SpendInputRecord {
+                id,
+                credential_nonce: nonce,
+                issuer_key_id: key,
+                data: b"pre-refund",
+                spend_amount: 100,
+                spend_proof_data: b"proof",
+            }
+        }
+        let crossed = [input("x-1", &ours, "ik-eidola")];
+        assert!(
+            insert_spend_inputs(&conn, "gateway-2", "group-x", &crossed, 5)
+                .await
+                .is_err(),
+            "another backend's credential became an input"
+        );
+        let mixed = [
+            input("m-1", &theirs, "ik-gateway-2"),
+            input("m-2", &ours, "ik-eidola"),
+        ];
+        assert!(
+            insert_spend_inputs(&conn, "gateway-2", "group-m", &mixed, 5)
+                .await
+                .is_err(),
+            "a request mixed two backends' credentials"
+        );
+        // The other's credential under this backend's own key.
+        let borrowed = [input("b-1", &ours, "ik-gateway-2")];
+        assert!(
+            insert_spend_inputs(&conn, "gateway-2", "group-b", &borrowed, 5)
+                .await
+                .is_err(),
+            "another backend's credential became an input under this one's key"
+        );
+        assert!(
+            list_spending_credentials(&conn, "eidola")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            list_spending_credentials(&conn, "gateway-2")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A spend row naming its own backend but the other's key.
+        conn.execute(
+            "INSERT INTO spend_group (id, backend_id, created_at) VALUES ('g', 'gateway-2', 5)",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO pre_credential (id, backend_id, type, credential_nonce, \
+                     issuer_key_id, data, spend_amount, spend_proof_data, spend_group, created_at) \
+                 VALUES ('k', 'gateway-2', 'refund', ?1, 'ik-eidola', x'01', 1, x'02', 'g', 5)",
+                (Value::Text(theirs.clone()),),
+            )
+            .await
+            .is_err(),
+            "a spend named another backend's key"
+        );
+        // A spend wholly of one backend inside the other's request.
+        assert!(
+            conn.execute(
+                "INSERT INTO pre_credential (id, backend_id, type, credential_nonce, \
+                     issuer_key_id, data, spend_amount, spend_proof_data, spend_group, created_at) \
+                 VALUES ('e', 'eidola', 'refund', ?1, 'ik-eidola', x'01', 1, x'02', 'g', 5)",
+                (Value::Text(ours.clone()),),
+            )
+            .await
+            .is_err(),
+            "one backend's spend joined another backend's request"
+        );
+        // A credential under one backend minted from another's issuance (one
+        // no credential has come of yet).
+        insert_pre_credential_issuance(
+            &conn,
+            &PreIssuanceRecord {
+                id: "pc-eidola-2",
+                backend_id: "eidola",
+                issuer_key_id: "ik-eidola",
+                data: b"pre",
+                credits: 1,
+                idempotency_key: &[8; 32],
+                issuance_request: b"request",
+                account_id: "account",
+                created_at: 5,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO credential (nonce, backend_id, pre_credential_id, issuer_key_id, \
+                     data, credits, created_at) \
+                 VALUES ('c', 'gateway-2', 'pc-eidola-2', 'ik-gateway-2', x'01', 1, 5)",
+                (),
+            )
+            .await
+            .is_err(),
+            "a credential was stored under a backend that did not issue it"
+        );
+        // A request routed to one backend naming the other's credential.
+        assert!(
+            conn.execute(
+                "INSERT INTO request (id, method, path, request_at, created_at, backend_id, \
+                     credential_nonce) \
+                 VALUES ('r', 'POST', '/v1/chat/completions', 5, 5, 'gateway-2', ?1)",
+                (Value::Text(ours.clone()),),
+            )
+            .await
+            .is_err(),
+            "a request recorded another backend's credential"
+        );
+    }
+
+    /// **An account belongs to one Eidola backend, beside its row.** No
+    /// other kind can hold one; a linked account is never overwritten by a
+    /// second link, only cleared by a reset; and a backend removed with its
+    /// account linked is not revived under that id, so the old account is
+    /// neither overwritten nor handed to a new configuration. Removing and
+    /// reviving another backend leaves every account as it was.
+    #[tokio::test]
+    async fn accounts_stay_with_their_backend_through_removal_and_revival() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        assert!(link_account(&conn, "eidola", "a", "s1", 1).await.unwrap());
+        assert!(
+            !link_account(&conn, "eidola", "b", "s2", 2).await.unwrap(),
+            "a linked account was overwritten"
+        );
+        assert!(
+            link_account(&conn, "local", "a", "s", 1).await.is_err(),
+            "a local backend held an account"
+        );
+        let secret = |conn: &Connection, id: &'static str| {
+            let conn = conn.clone();
+            async move {
+                get_account(&conn, id)
+                    .await
+                    .unwrap()
+                    .and_then(|a| a.credentials)
+                    .map(|(_, s)| s.expose().to_string())
+            }
+        };
+        assert_eq!(secret(&conn, "eidola").await.as_deref(), Some("s1"));
+
+        // An external backend removed and revived: the account stands.
+        let mut external = second_gateway("my-openai");
+        external.kind = "openai".into();
+        external.transport = "direct".into();
+        external.role = None;
+        insert_backend(&conn, &external).await.unwrap();
+        assert!(matches!(
+            remove_backend(
+                &conn,
+                "my-openai",
+                crate::backends::Removal::HoldingNothing,
+                3
+            )
+            .await
+            .unwrap(),
+            RemovalOutcome::Removed { .. }
+        ));
+        insert_backend(&conn, &external).await.unwrap();
+        assert_eq!(secret(&conn, "eidola").await.as_deref(), Some("s1"));
+
+        // A gateway removed with its account linked is not revived.
+        insert_backend(&conn, &second_gateway("gateway-2"))
+            .await
+            .unwrap();
+        assert!(
+            link_account(&conn, "gateway-2", "g", "gs", 4)
+                .await
+                .unwrap()
+        );
+        conn.execute(
+            "UPDATE backend SET removed_at = 5 WHERE id = 'gateway-2'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(
+            insert_backend(&conn, &second_gateway("gateway-2"))
+                .await
+                .is_err(),
+            "a removed gateway was revived over its account"
+        );
+        assert_eq!(secret(&conn, "gateway-2").await.as_deref(), Some("gs"));
+        // Nor can its kind change under the account.
+        assert!(
+            conn.execute(
+                "UPDATE backend SET kind = 'openai', transport = 'direct' WHERE id = 'gateway-2'",
+                ()
+            )
+            .await
+            .is_err(),
+            "an account's backend stopped being an Eidola one"
+        );
+
+        assert!(reset_account(&conn, "eidola", 6).await.unwrap());
+        assert_eq!(secret(&conn, "eidola").await, None);
+        assert!(link_account(&conn, "eidola", "b", "s2", 7).await.unwrap());
+    }
+
+    /// Prefix-cache keys are forgotten per backend: a write to one backend
+    /// forgets its keys outside its domain and leaves the other's, and the
+    /// keys of a backend that is no longer a live Eidola one go entirely.
+    #[tokio::test]
+    async fn cache_keys_are_forgotten_per_backend() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+        insert_backend(&conn, &second_gateway("gateway-2"))
+            .await
+            .unwrap();
+        for (participant, backend) in [("p-1", "eidola"), ("p-2", "gateway-2")] {
+            let participant = ensure_participant(&conn, "agent", participant, None, 1)
+                .await
+                .unwrap();
+            let participant = participant.as_str();
+            insert_space(&conn, &format!("s-{participant}"), None, "unlinked", 1)
+                .await
+                .unwrap();
+            conn.execute(
+                "INSERT INTO prefix_cache_key (space_id, participant_id, backend_id, model, \
+                     trust_domain, generation, key_bytes, created_at, last_used_at) \
+                 VALUES (?1, ?2, ?3, 'm', 'old', 1, zeroblob(32), 1, 1)",
+                (
+                    Value::Text(format!("s-{participant}")),
+                    Value::Text(participant.into()),
+                    Value::Text(backend.into()),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let lineages = |conn: &Connection| {
+            let conn = conn.clone();
+            async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT backend_id FROM prefix_cache_key ORDER BY backend_id",
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().await.unwrap() {
+                    out.push(row.get::<String>(0).unwrap());
+                }
+                out
+            }
+        };
+        assert_eq!(
+            forget_cache_keys_outside(&conn, "eidola", "new")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(lineages(&conn).await, vec!["gateway-2".to_string()]);
+        assert_eq!(forget_cache_keys_of_gone_backends(&conn).await.unwrap(), 0);
+        conn.execute(
+            "UPDATE backend SET removed_at = 2 WHERE id = 'gateway-2'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(forget_cache_keys_of_gone_backends(&conn).await.unwrap(), 1);
+        assert!(lineages(&conn).await.is_empty());
+    }
+
     #[tokio::test]
     async fn spend_and_accept_deadlines_split_the_lifecycle() {
         let db = open_memory_fresh().await;
@@ -13434,6 +14537,7 @@ mod tests {
                 conn,
                 &PreIssuanceRecord {
                     id: &pc,
+                    backend_id: "eidola",
                     issuer_key_id: key,
                     data: b"pre",
                     credits,
@@ -13459,7 +14563,10 @@ mod tests {
                 spend_until,
                 accept_until,
             };
-            upsert_issuer_key(conn, id, "ph", b"pub", b"params", deadlines, 1_000).await
+            upsert_issuer_key(
+                conn, "eidola", id, "ph", b"pub", b"params", deadlines, 1_000,
+            )
+            .await
         }
 
         // Spend deadline still ahead: spendable.
@@ -13475,6 +14582,7 @@ mod tests {
         credential_under(&conn, "ik-margin", "margin-flying", 10).await;
         insert_pre_credential_refund(
             &conn,
+            "eidola",
             "pc-margin-refund",
             "margin-flying",
             "ik-margin",
@@ -13492,6 +14600,7 @@ mod tests {
         credential_under(&conn, "ik-gone", "gone-flying", 10).await;
         insert_pre_credential_refund(
             &conn,
+            "eidola",
             "pc-gone-refund",
             "gone-flying",
             "ik-gone",
@@ -13503,7 +14612,7 @@ mod tests {
         .await
         .unwrap();
 
-        let lc = list_credential_lifecycle(&conn).await.unwrap();
+        let lc = list_credential_lifecycle(&conn, "eidola").await.unwrap();
         let state = |nonce: &str| {
             lc.iter()
                 .find(|r| r.nonce == nonce)
@@ -13517,7 +14626,7 @@ mod tests {
 
         // The provisioning queue reads the same view: the smaller credential
         // past its spend deadline is never offered, the live one is.
-        let offered: Vec<String> = spendable_credentials(&conn)
+        let offered: Vec<String> = spendable_credentials(&conn, "eidola")
             .await
             .unwrap()
             .into_iter()
@@ -13525,7 +14634,7 @@ mod tests {
             .collect();
         assert_eq!(offered, vec!["live".to_string()]);
         // Recovery still sees the in-flight spend inside the acceptance window.
-        let flying: Vec<String> = list_spending_credentials(&conn)
+        let flying: Vec<String> = list_spending_credentials(&conn, "eidola")
             .await
             .unwrap()
             .into_iter()

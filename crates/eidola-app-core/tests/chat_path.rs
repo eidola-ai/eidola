@@ -244,7 +244,12 @@ fn blocking_chat_persists_and_emits() {
             changes.contains(&Change::Space(result.space_id.clone())),
             "got {changes:?}"
         );
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
 
         // Persistence: space, user + assistant turns, request row.
@@ -470,7 +475,7 @@ fn blocking_chat_recovers_refund_when_no_inline_refund() {
         // A successor credential exists and is active/spendable.
         let creds = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             !creds.is_empty(),
@@ -553,7 +558,7 @@ fn a_provisional_refund_is_settled_on_only_when_the_gateway_calls_it_final() {
         );
         let spending = |core: &AppCore| {
             core.runtime()
-                .block_on(core.wallet_lifecycle())
+                .block_on(core.wallet_lifecycle("eidola"))
                 .expect("lifecycle")
                 .into_iter()
                 .filter(|c| c.state == "spending")
@@ -572,24 +577,30 @@ fn a_provisional_refund_is_settled_on_only_when_the_gateway_calls_it_final() {
         let mut rx = core.subscribe_changes();
         let recovered = core
             .runtime()
-            .block_on(core.recover_spending_credentials())
+            .block_on(core.recover_spending_credentials("eidola"))
             .expect("sweep");
         assert!(recovered.is_empty(), "{recovered:?}");
         assert_eq!(spending(&core).len(), 1);
-        assert!(!drain(&mut rx).contains(&Change::Wallet));
+        assert!(
+            !drain(&mut rx)
+                .iter()
+                .any(|c| matches!(c, Change::Wallet(_)))
+        );
 
         // The gateway now calls it final: the provisional successor is the
         // settlement.
         let recovered = core
             .runtime()
-            .block_on(core.recover_spending_credentials())
+            .block_on(core.recover_spending_credentials("eidola"))
             .expect("sweep");
         assert_eq!(recovered.len(), 1);
         assert!(spending(&core).is_empty());
-        assert!(drain(&mut rx).contains(&Change::Wallet));
+        assert!(drain(&mut rx).contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
         let creds = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             creds.iter().any(|c| c.credits == before - hold),
@@ -615,7 +626,7 @@ fn active_balances(core: &AppCore) -> Vec<i64> {
 /// The credentials still `spending`, as `(balance, share)`.
 fn spending_credentials(core: &AppCore) -> Vec<(i64, i64)> {
     core.runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("lifecycle")
         .into_iter()
         .filter(|c| c.state == "spending")
@@ -642,7 +653,7 @@ fn a_credential_short_of_the_hold_is_drained_and_the_rest_filled() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
 
@@ -704,7 +715,7 @@ fn a_drain_with_change_is_drained_again_on_the_next_request() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         // Each turn charged 400: the drain pays first, the fill only once the
@@ -739,7 +750,7 @@ fn a_new_credential_fills_what_the_wallet_cannot() {
         let (mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("a small allocation");
         core.runtime()
             .block_on(core.chat("hello".into(), MODEL.into(), None))
@@ -771,7 +782,7 @@ fn a_prompt_past_one_denomination() -> String {
 fn wallet_states(core: &AppCore) -> Vec<(String, i64)> {
     let mut states: Vec<(String, i64)> = core
         .runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("lifecycle")
         .into_iter()
         .map(|c| (c.state, c.credits))
@@ -798,7 +809,7 @@ fn a_large_hold_is_issued_one_denomination_and_paid_by_a_drain_and_a_fill() {
         with_account(&core);
         for amount in [100_000, 600_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
 
@@ -892,7 +903,7 @@ fn a_hold_past_a_residual_and_one_denomination_is_refused_before_anything_is_iss
         });
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(100_000))
+            .block_on(core.account_allocate("eidola", 100_000))
             .expect("an allocation");
         let issuance_requests = mock.issuance_requests();
         let before = wallet_states(&core);
@@ -921,7 +932,8 @@ fn a_hold_past_a_residual_and_one_denomination_is_refused_before_anything_is_iss
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
         assert!(
-            !changes.contains(&Change::Wallet) && !changes.contains(&Change::Record),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
+                && !changes.contains(&Change::Record),
             "no Wallet or Record on a refusal before the spend; got {changes:?}"
         );
         let messages = core
@@ -1020,7 +1032,7 @@ fn every_exit_of_a_two_input_round_settles_every_input() {
             with_account(&core);
             for amount in [1_000_000, 1_000] {
                 core.runtime()
-                    .block_on(core.account_allocate(amount))
+                    .block_on(core.account_allocate("eidola", amount))
                     .expect("an allocation");
             }
             if streaming {
@@ -1067,7 +1079,7 @@ fn a_later_pair_pays_when_the_first_credential_has_no_fill() {
         with_account(&core);
         for amount in [1_000, 3_000, 3_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         core.runtime()
@@ -1107,20 +1119,20 @@ fn an_older_keys_residual_is_drained_into_a_newer_keys_fill() {
         let (boundary, _) = deadline.issuing_ends_in(&core, 6, WEEK_SECS as u64, false);
         let old = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the residual, under the epoch's key");
 
         key_swap.swap();
         sleep_past_unix_secs(boundary);
         let new = core
             .runtime()
-            .block_on(core.account_allocate(1_000_000))
+            .block_on(core.account_allocate("eidola", 1_000_000))
             .expect("the next epoch's key issues");
         assert_ne!(old.issuer_key_id, new.issuer_key_id);
         // Smaller than the residual, but under the key that lapses later: by
         // balance alone it would be drained first.
         core.runtime()
-            .block_on(core.account_allocate(500))
+            .block_on(core.account_allocate("eidola", 500))
             .expect("a small credential under the new key");
 
         core.runtime()
@@ -1154,7 +1166,7 @@ fn one_inputs_recovery_waits_while_the_others_is_final() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         core.runtime()
@@ -1169,7 +1181,7 @@ fn one_inputs_recovery_waits_while_the_others_is_final() {
 
         let recovered = core
             .runtime()
-            .block_on(core.recover_spending_credentials())
+            .block_on(core.recover_spending_credentials("eidola"))
             .expect("sweep");
         assert_eq!(recovered.len(), 1);
         assert!(spending_credentials(&core).is_empty());
@@ -1192,7 +1204,7 @@ fn a_settled_input_is_announced_while_the_other_still_waits() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         let mut rx = core.subscribe_changes();
@@ -1205,7 +1217,10 @@ fn a_settled_input_is_announced_while_the_other_still_waits() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
                     changes.extend(drain(&mut rx));
-                    let wallet = changes.iter().filter(|c| **c == Change::Wallet).count();
+                    let wallet = changes
+                        .iter()
+                        .filter(|c| matches!(c, Change::Wallet(_)))
+                        .count();
                     if mock.refund_hits() == 2 && wallet >= 2 {
                         return;
                     }
@@ -1224,7 +1239,10 @@ fn a_settled_input_is_announced_while_the_other_still_waits() {
         assert_eq!(mock.refund_hits(), 2);
         assert_eq!(spending_credentials(&core).len(), 1, "one input settled");
         changes.extend(drain(&mut rx));
-        let wallet = changes.iter().filter(|c| **c == Change::Wallet).count();
+        let wallet = changes
+            .iter()
+            .filter(|c| matches!(c, Change::Wallet(_)))
+            .count();
         assert_eq!(
             wallet, 2,
             "one at the spend's start, one at the settled input's write"
@@ -1246,7 +1264,7 @@ fn concurrent_turns_never_share_an_input() {
         with_account(&core);
         for amount in [1_000_000, 1_000] {
             core.runtime()
-                .block_on(core.account_allocate(amount))
+                .block_on(core.account_allocate("eidola", amount))
                 .expect("an allocation");
         }
         // The second turn chooses its inputs while the first is held at the
@@ -1305,7 +1323,7 @@ fn recovery_presents_the_refund_key_its_spend_carried() {
         );
         let creds = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             !creds.is_empty(),
@@ -1452,7 +1470,9 @@ fn streaming_chat_delivers_deltas_and_persists() {
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
         assert!(changes.contains(&Change::Space(res.space_id.clone())));
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
         assert!(changes.contains(&Change::Record));
 
         // This stream carries no refund event, so recovery answers for its
@@ -1705,7 +1725,7 @@ fn auto_provisioning_empty_wallet_funded_account_succeeds() {
         // Wallet starts empty.
         let before = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(before.is_empty(), "wallet should start empty");
 
@@ -1720,15 +1740,19 @@ fn auto_provisioning_empty_wallet_funded_account_succeeds() {
         // own Space/Wallet/Record. Account is only emitted by the allocate path.
         let changes = drain(&mut rx);
         assert!(
-            changes.contains(&Change::Account),
+            changes.contains(&Change::Account(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
             "auto-allocation should emit Account; got {changes:?}"
         );
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
 
         // After the spend, a successor credential remains.
         let after = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             !after.is_empty(),
@@ -1752,7 +1776,7 @@ fn an_issuance_naming_another_key_is_refused() {
         let mut rx = core.subscribe_changes();
         let err = core
             .runtime()
-            .block_on(core.account_allocate(100_000))
+            .block_on(core.account_allocate("eidola", 100_000))
             .expect_err("an issuance naming another key must be refused");
         assert!(
             matches!(err, AppError::Credential { .. }),
@@ -1760,12 +1784,13 @@ fn an_issuance_naming_another_key_is_refused() {
         );
         let changes = drain(&mut rx);
         assert!(
-            !changes.contains(&Change::Wallet) && !changes.contains(&Change::Account),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
+                && !changes.iter().any(|c| matches!(c, Change::Account(_))),
             "a refused issuance announced a wallet or account change: {changes:?}"
         );
         let wallet = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(wallet.is_empty(), "nothing may be stored: {wallet:?}");
     });
@@ -1796,7 +1821,7 @@ fn a_refund_naming_another_key_is_not_stored() {
         }
         let wallet = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         assert!(
             wallet.is_empty(),
@@ -1804,7 +1829,7 @@ fn a_refund_naming_another_key_is_not_stored() {
         );
         let spending = core
             .runtime()
-            .block_on(core.wallet_spending_credentials())
+            .block_on(core.wallet_spending_credentials("eidola"))
             .expect("spending");
         assert_eq!(spending.len(), 1, "the spent credential stays in flight");
     });
@@ -1838,7 +1863,7 @@ fn an_issuance_that_could_mark_its_credential_is_refused() {
             with_account(&core);
             let err = core
                 .runtime()
-                .block_on(core.account_allocate(100_000))
+                .block_on(core.account_allocate("eidola", 100_000))
                 .expect_err(what);
             assert!(
                 matches!(err, AppError::Credential { .. }),
@@ -1846,7 +1871,7 @@ fn an_issuance_that_could_mark_its_credential_is_refused() {
             );
             let wallet = core
                 .runtime()
-                .block_on(core.wallet_credentials())
+                .block_on(core.wallet_credentials("eidola"))
                 .expect("wallet");
             assert!(wallet.is_empty(), "{what}: stored {wallet:?}");
         });
@@ -1880,7 +1905,7 @@ fn margin_secs() -> i64 {
 
 fn credential_states(core: &AppCore) -> Vec<(String, i64)> {
     core.runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("lifecycle")
         .into_iter()
         .map(|c| (c.state, c.generation))
@@ -2016,7 +2041,8 @@ fn issuance_is_refused_when_the_key_could_not_be_spent_under() {
 
         let changes = drain(&mut rx);
         assert!(
-            !changes.contains(&Change::Wallet) && !changes.contains(&Change::Account),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
+                && !changes.iter().any(|c| matches!(c, Change::Account(_))),
             "a refused issuance announces no wallet or account write; got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "the post survives");
@@ -2064,7 +2090,8 @@ fn a_key_off_the_calendar_is_refused_before_issuance() {
         assert!(credential_states(&core).is_empty(), "nothing was issued");
         let changes = drain(&mut rx);
         assert!(
-            !changes.contains(&Change::Wallet) && !changes.contains(&Change::Account),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
+                && !changes.iter().any(|c| matches!(c, Change::Account(_))),
             "a refused key announces no wallet or account write; got {changes:?}"
         );
     });
@@ -2079,7 +2106,7 @@ fn the_production_calendars_current_epoch_is_accepted() {
         let (_mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the current epoch's key on the production calendar issues");
     });
 }
@@ -2102,7 +2129,7 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
 
         let first = core
             .runtime()
-            .block_on(core.account_allocate(1_000_000))
+            .block_on(core.account_allocate("eidola", 1_000_000))
             .expect("the epoch's first key issues");
         let before = credential_states(&core).len();
         assert_eq!(before, 1);
@@ -2110,7 +2137,7 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
         key_swap.swap();
         let err = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect_err("a second key for the epoch is refused");
         let epoch = calendar
             .epoch_at(u64::try_from(boundary - 1).unwrap())
@@ -2137,7 +2164,9 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
 
         // Asking again is refused the same way: nothing about the refusal
         // wears off within the epoch.
-        let refused_again = core.runtime().block_on(core.account_allocate(1_000));
+        let refused_again = core
+            .runtime()
+            .block_on(core.account_allocate("eidola", 1_000));
         assert!(
             matches!(refused_again, Err(AppError::IssuerKeyRefused { .. })),
             "got {refused_again:?}"
@@ -2146,7 +2175,7 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
         sleep_past_unix_secs(boundary);
         let next = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the next epoch's key issues");
         assert_eq!(next.issuer_key_id, key_swap.second_key_id());
         assert_ne!(next.issuer_key_id, first.issuer_key_id);
@@ -2166,13 +2195,13 @@ fn a_key_kept_across_an_epoch_boundary_is_refused() {
         with_account(&core);
         let (boundary, _) = deadline.issuing_ends_in(&core, 6, WEEK_SECS as u64, false);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the epoch's key issues");
 
         sleep_past_unix_secs(boundary);
         let err = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect_err("the same key for the next epoch is refused");
         assert!(
             matches!(
@@ -2200,14 +2229,14 @@ fn a_key_seen_for_one_epoch_is_refused_for_the_next() {
         with_account(&core);
         let (boundary, _) = deadline.issuing_ends_in(&core, 6, WEEK_SECS as u64, false);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the epoch's key issues");
 
         omit.store(true, std::sync::atomic::Ordering::SeqCst);
         sleep_past_unix_secs(boundary);
         let err = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect_err("a key already seen for the previous epoch is refused");
         assert!(
             matches!(
@@ -2236,11 +2265,11 @@ fn the_key_seen_for_an_epoch_survives_a_restart() {
         let mock = mock_rt.block_on(chat_harness::start(config.clone()));
         let (_unused, core, dir) = setup(config);
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("point at the lasting upstream");
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect("the epoch's first key issues");
         drop(core);
 
@@ -2248,7 +2277,7 @@ fn the_key_seen_for_an_epoch_survives_a_restart() {
         let core = chat_harness::reopen_core(&dir, &mock.base_url);
         let err = core
             .runtime()
-            .block_on(core.account_allocate(1_000))
+            .block_on(core.account_allocate("eidola", 1_000))
             .expect_err("a second key for the epoch is refused after a restart");
         assert!(
             matches!(
@@ -3415,10 +3444,7 @@ fn external_backend(core: &AppCore, base_url: &str) {
             display_name: String::new(),
             base_url: Some(base_url.to_string()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("add backend");
 }
@@ -3884,7 +3910,7 @@ fn a_plain_text_rejection_degrades_on_the_streaming_path_too() {
         // Nothing stranded on the spend path either.
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         assert!(
             lifecycle.iter().all(|c| c.state != "spending"),
@@ -3952,7 +3978,7 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
 
         let credits_before: i64 = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet")
             .iter()
             .map(|c| c.credits)
@@ -3972,7 +3998,12 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
         // wallet change the moment the credential flips to `spending`.
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Record), "got {changes:?}");
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Space(space.clone())));
 
         // --- the wire: one rejected attempt, one toolless retry -------------
@@ -4064,7 +4095,7 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
         // Nothing stranded: no credential is still holding.
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         assert!(
             lifecycle.iter().all(|c| c.state != "spending"),
@@ -4077,7 +4108,7 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
         // here as a larger shortfall.
         let credits_after: i64 = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet")
             .iter()
             .map(|c| c.credits)
@@ -4123,7 +4154,7 @@ fn a_retry_will_not_take_a_hold_while_the_last_one_is_unsettled() {
 
         let holding_before = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle")
             .iter()
             .filter(|c| c.state == "spending")
@@ -4149,7 +4180,7 @@ fn a_retry_will_not_take_a_hold_while_the_last_one_is_unsettled() {
         // a second `acquire_spend` here would have stranded the first.
         let holding_after = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle")
             .iter()
             .filter(|c| c.state == "spending")
@@ -4323,7 +4354,7 @@ fn a_declaration_from_an_override_reached_backend_is_only_a_hint() {
 /// reached the wire and was charged for.
 fn settled_credentials(core: &AppCore) -> usize {
     core.runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("lifecycle")
         .iter()
         .filter(|c| c.state == "spent")
@@ -4954,7 +4985,12 @@ fn network_error_after_send_emits_user_turn_and_keeps_the_post() {
             "got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(
             !changes.contains(&Change::Record),
             "no Record before request row; got {changes:?}"
@@ -5001,7 +5037,9 @@ fn non_2xx_emits_record_and_space_and_persists_request_row() {
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(changes.contains(&Change::Space(space_id.clone())));
         assert!(changes.contains(&Change::SpaceIndex));
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
 
         // Request row persisted with the 500 status.
         let requests = core
@@ -5039,7 +5077,9 @@ fn streaming_non_2xx_emits_record_and_space() {
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(changes.contains(&Change::Space(space_id)));
         assert!(changes.contains(&Change::SpaceIndex));
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
 
         let requests = core
             .runtime()
@@ -5083,7 +5123,12 @@ fn mid_sse_abort_emits_user_turn_and_keeps_the_post() {
             "got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         let rows = completion_rows(&core);
         assert_eq!(rows.len(), 1);
@@ -5159,7 +5204,7 @@ fn a_stream_cut_short_settles_on_what_was_generated() {
         with_account(&core);
         let lifecycle = |core: &AppCore| {
             core.runtime()
-                .block_on(core.wallet_lifecycle())
+                .block_on(core.wallet_lifecycle("eidola"))
                 .expect("lifecycle")
         };
         let mut rx = core.subscribe_changes();
@@ -5170,7 +5215,9 @@ fn a_stream_cut_short_settles_on_what_was_generated() {
             .expect_err("the stream was cut short");
 
         assert!(mock.refund_hits() >= 1, "the hold went to recovery");
-        assert!(drain(&mut rx).contains(&Change::Wallet));
+        assert!(drain(&mut rx).contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
         let spent = lifecycle(&core)
             .into_iter()
             .find(|c| c.state == "spent")
@@ -5235,7 +5282,7 @@ fn a_blocking_turn_cut_short_settles_in_band_and_keeps_what_arrived() {
         assert_settled(&core);
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         let spent = lifecycle
             .iter()
@@ -5251,7 +5298,12 @@ fn a_blocking_turn_cut_short_settles_in_band_and_keeps_what_arrived() {
             "charged what was generated, once"
         );
         let changes = drain(&mut rx);
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
 
         let messages = core
@@ -5417,7 +5469,12 @@ fn respond_stream_requests_response_without_reposting() {
 
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Space(res.space_id.clone())));
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(
             !changes.contains(&Change::SpaceIndex),
@@ -5464,7 +5521,12 @@ fn respond_stream_failure_keeps_single_post() {
             changes.contains(&Change::Space(posted.space_id.clone())),
             "got {changes:?}"
         );
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(
             !changes.contains(&Change::SpaceIndex),
             "no SpaceIndex on a re-request (post's concern); got {changes:?}"
@@ -5527,7 +5589,7 @@ fn streaming_setup_failure_keeps_single_space() {
             "no request row on a models-fetch failure; got {changes:?}"
         );
         assert!(
-            !changes.contains(&Change::Wallet),
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
             "no spend started before the models fetch; got {changes:?}"
         );
     });
@@ -5601,7 +5663,8 @@ fn a_turn_its_transport_cannot_carry_to_an_external_backend_is_refused_unsent() 
         assert!(changes.contains(&Change::Space(space.clone())));
         assert!(changes.contains(&Change::SpaceIndex));
         assert!(
-            !changes.contains(&Change::Record) && !changes.contains(&Change::Wallet),
+            !changes.contains(&Change::Record)
+                && !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
             "no request row, no spend: {changes:?}"
         );
 
@@ -5803,7 +5866,7 @@ fn non_2xx_with_refund_recovery_emits_wallet_for_successor() {
         assert!(mock.refund_hits() >= 1);
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         // At least one credential should now be active (the recovered successor).
         assert!(
@@ -5842,7 +5905,7 @@ fn non_2xx_with_failed_refund_recovery_still_errors_and_emits_record() {
         // The spending credential never recovered → it stays in `spending`.
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         assert!(
             lifecycle.iter().any(|c| c.state == "spending"),
@@ -6033,7 +6096,9 @@ fn two_round_blocking_turn_persists_tool_call_and_result_actions() {
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Space(result.space_id.clone())));
         assert!(changes.contains(&Change::Record));
-        assert!(changes.contains(&Change::Wallet));
+        assert!(changes.contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
     });
 }
 
@@ -6554,7 +6619,7 @@ fn a_settlement_that_lands_before_a_failed_round_still_emits_wallet() {
         // The second is the settlement that landed just before the refusal.
         let wallets = drain(&mut rx)
             .into_iter()
-            .filter(|c| matches!(c, Change::Wallet))
+            .filter(|c| matches!(c, Change::Wallet(_)))
             .count();
         assert_eq!(
             wallets, 2,
@@ -6564,7 +6629,7 @@ fn a_settlement_that_lands_before_a_failed_round_still_emits_wallet() {
         // And the durable half agrees: nothing is left holding.
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("lifecycle");
         assert!(
             lifecycle.iter().all(|c| c.state != "spending"),
@@ -7681,7 +7746,11 @@ fn a_ceiling_exit_before_any_answer_is_written_and_marked_blocking() {
 
         // The ordinary success emissions.
         let changes = drain(&mut rx);
-        for expected in [Change::Space(res.space_id), Change::Wallet, Change::Record] {
+        for expected in [
+            Change::Space(res.space_id),
+            Change::Wallet(eidola_app_core::EIDOLA_BACKEND_ID.to_string()),
+            Change::Record,
+        ] {
             assert!(changes.contains(&expected), "{expected:?} in {changes:?}");
         }
     });
@@ -8083,7 +8152,11 @@ fn a_reasoning_only_answer_continues_from_inside_its_reasoning() {
 
         // A paid turn's emissions, like any other.
         let changes = drain(&mut rx);
-        for expected in [Change::Space(cut.space_id), Change::Wallet, Change::Record] {
+        for expected in [
+            Change::Space(cut.space_id),
+            Change::Wallet(eidola_app_core::EIDOLA_BACKEND_ID.to_string()),
+            Change::Record,
+        ] {
             assert!(changes.contains(&expected), "{expected:?} in {changes:?}");
         }
     });
@@ -8523,7 +8596,10 @@ fn only_an_answer_that_stopped_at_its_ceiling_can_be_continued() {
         assert_eq!(after.len(), 2);
         assert_eq!(after[1].generation_count, 1, "nothing was written");
         let changes = drain(&mut rx);
-        assert!(!changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
+            "got {changes:?}"
+        );
     });
 }
 
@@ -9785,11 +9861,11 @@ fn a_hold_a_live_turn_is_flying_with_is_not_recovered() {
                 // Let the turn take its hold and get its request out.
                 until_upstream_reached(&mock, 0).await;
                 let in_flight = core
-                    .wallet_spending_credentials()
+                    .wallet_spending_credentials("eidola")
                     .await
                     .expect("the wallet reads");
                 let recovered = core
-                    .recover_spending_credentials()
+                    .recover_spending_credentials("eidola")
                     .await
                     .expect("recovery runs");
                 (in_flight, recovered)
@@ -9839,11 +9915,11 @@ fn a_hold_whose_turn_ended_without_settling_it_is_recovered() {
 
         let (in_flight, recovered) = core.runtime().block_on(async {
             let in_flight = core
-                .wallet_spending_credentials()
+                .wallet_spending_credentials("eidola")
                 .await
                 .expect("the wallet reads");
             let recovered = core
-                .recover_spending_credentials()
+                .recover_spending_credentials("eidola")
                 .await
                 .expect("recovery runs");
             (in_flight, recovered)
@@ -9882,7 +9958,7 @@ fn stream_once(core: &AppCore, prompt: &str) -> Result<eidola_app_core::ChatResu
 fn assert_settled(core: &AppCore) {
     let wallet = core
         .runtime()
-        .block_on(core.wallet_lifecycle())
+        .block_on(core.wallet_lifecycle("eidola"))
         .expect("wallet");
     assert!(
         wallet.iter().any(|c| c.state == "spent"),
@@ -9946,7 +10022,12 @@ fn a_streamed_turn_settles_from_the_refund_its_metadata_event_carried() {
                  absence"
             );
             let changes = drain(&mut rx);
-            assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+            assert!(
+                changes.contains(&Change::Wallet(
+                    eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+                )),
+                "got {changes:?}"
+            );
             assert!(changes.contains(&Change::Record), "got {changes:?}");
         });
     }
@@ -10433,7 +10514,12 @@ fn a_stream_past_the_read_ceiling_fails_the_turn() {
             "the refund at the stream's end settled the hold"
         );
         let changes = drain(&mut rx);
-        assert!(changes.contains(&Change::Wallet), "got {changes:?}");
+        assert!(
+            changes.contains(&Change::Wallet(
+                eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+            )),
+            "got {changes:?}"
+        );
         assert!(changes.contains(&Change::Record), "got {changes:?}");
 
         let space_id = only_space(&core);
@@ -10510,7 +10596,7 @@ fn a_blocking_answer_past_the_read_ceiling_is_refused_rather_than_parsed() {
             chat: ChatBehavior::OkBlockingPaddedPastCeiling,
             ..MockConfig::default()
         });
-        core.test_register_loaded_local_model("local", "engine", mock.port());
+        chat_harness::local_engine(&core, "engine", mock.port());
         let mut rx = core.subscribe_changes();
         let err = core
             .runtime()
@@ -10712,7 +10798,7 @@ fn an_enormous_prompt_is_recorded_as_the_truncation_it_is() {
         // The prompt holds more than one denomination, so the wallet starts
         // with one: drained beside a fresh one, the two pay it.
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect("an allocation");
         let prompt = "x".repeat(2 * 1024 * 1024);
         core.runtime()
@@ -10797,7 +10883,7 @@ fn an_engine_turns_destination_is_recorded() {
             chat: ChatBehavior::OkEitherTransport,
             ..MockConfig::default()
         });
-        core.test_register_loaded_local_model("local", "engine", mock.port());
+        chat_harness::local_engine(&core, "engine", mock.port());
         let (tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
         core.runtime()
             .block_on(async {
@@ -10817,6 +10903,78 @@ fn an_engine_turns_destination_is_recorded() {
         );
         assert_eq!(detail.transport.as_deref(), Some("clearnet"));
         assert_eq!(detail.attestation_hash, None);
+    });
+}
+
+/// **A local answer records the weights that answered**: the model's accepted
+/// SHA-256, on its `inference` action, in every build — the engine-less one
+/// reads the same row the desktop's change gate does. And a model this
+/// profile has not added is refused before anything is sent.
+#[test]
+fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        let (_, sha256) = core
+            .runtime()
+            .block_on(core.test_add_local_model("engine"))
+            .expect("add the model");
+        core.test_register_loaded_local_model("local", "engine", mock.port(), &sha256);
+        let result = core
+            .runtime()
+            .block_on(core.chat("hi".into(), "engine@local".into(), None))
+            .expect("the turn completes");
+        let recorded: Vec<Option<String>> = core
+            .runtime()
+            .block_on(core.test_space_actions(result.space_id))
+            .expect("actions")
+            .into_iter()
+            .filter(|a| a.action_type == "inference")
+            .map(|a| a.model_sha256)
+            .collect();
+        assert_eq!(recorded, [Some(sha256)]);
+
+        // The hash recorded is the leased engine's, the weights it was loaded
+        // from, not a second read of the row: an accept can move the row
+        // between the gate and the lease.
+        core.test_register_loaded_local_model(
+            "local",
+            "engine",
+            mock.port(),
+            chat_harness::ANY_WEIGHTS,
+        );
+        let result = core
+            .runtime()
+            .block_on(core.chat("hi".into(), "engine@local".into(), None))
+            .expect("the turn completes");
+        let recorded: Vec<Option<String>> = core
+            .runtime()
+            .block_on(core.test_space_actions(result.space_id))
+            .expect("actions")
+            .into_iter()
+            .filter(|a| a.action_type == "inference")
+            .map(|a| a.model_sha256)
+            .collect();
+        assert_eq!(recorded, [Some(chat_harness::ANY_WEIGHTS.to_string())]);
+
+        core.test_register_loaded_local_model(
+            "local",
+            "unadded",
+            mock.port(),
+            chat_harness::ANY_WEIGHTS,
+        );
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), "unadded@local".into(), None))
+            .expect_err("not added");
+        assert!(
+            matches!(err, AppError::LocalModelNotDownloaded { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            mock.chat_hits(),
+            2,
+            "nothing was sent for the unadded model"
+        );
     });
 }
 
@@ -11430,7 +11588,7 @@ fn a_lineage_keeps_its_key_across_a_restart() {
         let mock = mock_rt.block_on(chat_harness::start(config.clone()));
         let (_unused, core, dir) = setup(config);
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("point at the lasting upstream");
         with_account(&core);
         let first = turn(&core, "How do tides work?", None, None);
@@ -11831,7 +11989,7 @@ fn a_key_never_crosses_from_one_trust_domain_to_another() {
         let space = first.space_id.clone();
 
         core.runtime()
-            .block_on(core.set_base_url(local.base_url.clone()))
+            .block_on(core.set_base_url("eidola", local.base_url.clone()))
             .expect("point at the local stack");
         assert!(
             lineages(&core).is_empty(),
@@ -11840,7 +11998,7 @@ fn a_key_never_crosses_from_one_trust_domain_to_another() {
         turn(&core, "Against the local stack.", Some(space.clone()), None);
 
         core.runtime()
-            .block_on(core.set_base_url(pinned.base_url.clone()))
+            .block_on(core.set_base_url("eidola", pinned.base_url.clone()))
             .expect("point back");
         assert!(lineages(&core).is_empty());
         turn(&core, "Back again.", Some(space.clone()), None);
@@ -11859,7 +12017,7 @@ fn a_key_never_crosses_from_one_trust_domain_to_another() {
 
         // Re-asserting the same configuration is not a change.
         core.runtime()
-            .block_on(core.set_base_url(pinned.base_url.clone()))
+            .block_on(core.set_base_url("eidola", pinned.base_url.clone()))
             .expect("same URL");
         assert_eq!(
             lineages(&core).len(),
@@ -12004,15 +12162,15 @@ fn never_left_releases_its_hold(streaming: bool, socks: bool) {
             .runtime()
             .block_on(chat_harness::start(MockConfig::default()));
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("base url");
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(1_000_000))
+            .block_on(core.account_allocate("eidola", 1_000_000))
             .expect("funded");
         let before = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         let refunds = mock.refund_hits();
 
@@ -12062,14 +12220,14 @@ fn never_left_releases_its_hold(streaming: bool, socks: bool) {
         );
         assert!(
             core.runtime()
-                .block_on(core.wallet_spending_credentials())
+                .block_on(core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .is_empty(),
             "no hold is left in flight"
         );
         let after = core
             .runtime()
-            .block_on(core.wallet_credentials())
+            .block_on(core.wallet_credentials("eidola"))
             .expect("wallet");
         let total =
             |c: &[eidola_app_core::CredentialInfo]| c.iter().map(|c| c.credits).sum::<i64>();
@@ -12280,7 +12438,7 @@ fn a_configuration_write_and_its_key_cleanup_are_one_transaction() {
         core.test_fail_cache_key_cleanup(true);
         let mut rx = core.subscribe_changes();
         core.runtime()
-            .block_on(core.set_base_url(elsewhere.base_url.clone()))
+            .block_on(core.set_base_url("eidola", elsewhere.base_url.clone()))
             .expect_err("the cleanup failed, so the write did too");
         assert!(
             !drain(&mut rx).contains(&Change::Backends),
@@ -12295,7 +12453,7 @@ fn a_configuration_write_and_its_key_cleanup_are_one_transaction() {
         assert_eq!(sent[0], sent[1], "and the lineage kept its key");
 
         core.runtime()
-            .block_on(core.set_base_url(elsewhere.base_url.clone()))
+            .block_on(core.set_base_url("eidola", elsewhere.base_url.clone()))
             .expect("without the fault, the write lands");
         assert!(lineages(&core).is_empty());
     });
@@ -12310,7 +12468,7 @@ fn a_configuration_write_and_its_key_cleanup_are_one_transaction() {
 fn spend_from_a_small_credential(core: &AppCore, credits: i64) {
     with_account(core);
     core.runtime()
-        .block_on(core.account_allocate(credits))
+        .block_on(core.account_allocate("eidola", credits))
         .expect("a small explicit allocation");
     core.runtime()
         .block_on(core.chat("hello".into(), MODEL.into(), None))
@@ -12319,7 +12477,7 @@ fn spend_from_a_small_credential(core: &AppCore, credits: i64) {
 
 fn active_credentials(core: &AppCore) -> Vec<(i64, i64)> {
     core.runtime()
-        .block_on(core.wallet_credentials())
+        .block_on(core.wallet_credentials("eidola"))
         .expect("active credentials")
         .into_iter()
         .map(|c| (c.credits, c.generation))
@@ -12341,7 +12499,7 @@ fn mid_epoch() -> MockConfig {
 
 fn provision(core: &AppCore) -> ProvisionOutcome {
     core.runtime()
-        .block_on(core.test_provision_once())
+        .block_on(core.test_provision_once("eidola"))
         .expect("a provisioner pass")
 }
 
@@ -12427,7 +12585,7 @@ fn a_pair_interrupted_by_a_lost_response_is_finished_later() {
         sleep_past_unix_secs(boundary);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("the first issuance's response was lost");
         assert_eq!(mock.issuance_debits(), 2);
 
@@ -12621,12 +12779,12 @@ fn a_lost_issuance_response_is_recovered_without_a_second_debit() {
         let mock = mock_rt.block_on(chat_harness::start(MockConfig::default()));
         let (_unused, core, dir) = setup(MockConfig::default());
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("point at the lasting upstream");
         with_account(&core);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("the response never arrived");
         assert_eq!(mock.issuance_debits(), 1);
         assert!(credential_states(&core).is_empty());
@@ -12635,7 +12793,7 @@ fn a_lost_issuance_response_is_recovered_without_a_second_debit() {
         // in flight on the server.
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -12649,7 +12807,7 @@ fn a_lost_issuance_response_is_recovered_without_a_second_debit() {
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         let recovered = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery")
             .recovered;
         assert_eq!(recovered.len(), 1, "the lost issuance came back");
@@ -12663,7 +12821,7 @@ fn a_lost_issuance_response_is_recovered_without_a_second_debit() {
         // Recovered once, it is never asked for again.
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -12681,7 +12839,7 @@ fn the_provisioner_recovers_a_lost_issuance_instead_of_issuing_again() {
         spend_from_a_small_credential(&core, 100_000);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("the background issuance's response was lost");
         assert_eq!(mock.issuance_debits(), 2);
 
@@ -12702,13 +12860,13 @@ fn a_refused_issuance_is_not_asked_for_again() {
         with_account(&core);
         knobs.refuse_with(Some(402));
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("refused");
         knobs.refuse_with(None);
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -12725,18 +12883,22 @@ fn a_pending_issuance_is_never_retried_for_another_account() {
         with_account(&core);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("lost");
-        core.reset_account().expect("sign out");
-        core.set_account_credentials(
-            "00000000-0000-0000-0000-000000000002".into(),
-            "other-secret".into(),
-        )
-        .expect("switch account");
+        core.runtime()
+            .block_on(core.reset_account("eidola"))
+            .expect("sign out");
+        core.runtime()
+            .block_on(core.set_account_credentials(
+                "eidola",
+                "00000000-0000-0000-0000-000000000002".into(),
+                "other-secret".into(),
+            ))
+            .expect("switch account");
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -12761,7 +12923,7 @@ fn what_is_held_stays_within_the_threshold_plus_two_allocations() {
 
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("the background issuance's response was lost");
         assert_eq!(mock.issuance_debits(), 2);
 
@@ -12770,7 +12932,7 @@ fn what_is_held_stays_within_the_threshold_plus_two_allocations() {
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         mock.issuance_knobs().fail_retries(true);
         for _ in 0..6 {
-            let _ = core.runtime().block_on(core.test_provision_once());
+            let _ = core.runtime().block_on(core.test_provision_once("eidola"));
             assert!(
                 mock.issuance_debited_credits() <= bound,
                 "{} credits converted, past the bound of {bound}",
@@ -12797,7 +12959,7 @@ fn an_unresolved_issuance_holds_off_a_fresh_one() {
         spend_from_a_small_credential(&core, 50_000);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(50_000))
+            .block_on(core.account_allocate("eidola", 50_000))
             .expect_err("lost");
         assert_eq!(mock.issuance_debits(), 2);
 
@@ -12818,7 +12980,7 @@ fn the_provisioner_leaves_a_disabled_backend_alone() {
         spend_from_a_small_credential(&core, 100_000);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(50_000))
+            .block_on(core.account_allocate("eidola", 50_000))
             .expect_err("lost");
         let requests = mock.issuance_requests();
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
@@ -12846,7 +13008,7 @@ fn a_stalled_issuance_gives_up_at_its_deadline() {
         mock.issuance_knobs().stall(true);
         let started = std::time::Instant::now();
         core.runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("the stalled request is cut off");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
@@ -12883,7 +13045,7 @@ fn a_turn_waiting_on_a_stalled_issuance_times_out() {
             let holder = scope.spawn(|| {
                 let _ = core
                     .runtime()
-                    .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS));
+                    .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS));
             });
             while mock.issuance_requests() == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -12921,7 +13083,7 @@ fn a_retry_refused_at_authentication_is_kept_until_the_secret_is_right() {
         with_account(&core);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("lost");
         assert_eq!(mock.issuance_debits(), 1);
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
@@ -12930,7 +13092,7 @@ fn a_retry_refused_at_authentication_is_kept_until_the_secret_is_right() {
         mock.issuance_knobs().unauthorized(true);
         assert!(
             core.runtime()
-                .block_on(core.recover_pending_issuances())
+                .block_on(core.recover_pending_issuances("eidola"))
                 .expect("recovery")
                 .recovered
                 .is_empty()
@@ -12945,7 +13107,7 @@ fn a_retry_refused_at_authentication_is_kept_until_the_secret_is_right() {
         mock.issuance_knobs().unauthorized(false);
         let recovered = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery")
             .recovered;
         assert_eq!(recovered.len(), 1, "the paid issuance was not abandoned");
@@ -12970,7 +13132,7 @@ fn a_retry_refused_while_its_original_may_still_land_is_kept() {
         with_account(&core);
         mock.issuance_knobs().hold_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("no answer");
         assert_eq!(mock.issuance_debits(), 0, "the original has not landed");
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
@@ -12980,7 +13142,7 @@ fn a_retry_refused_while_its_original_may_still_land_is_kept() {
             let requests = mock.issuance_requests();
             assert!(
                 core.runtime()
-                    .block_on(core.recover_pending_issuances())
+                    .block_on(core.recover_pending_issuances("eidola"))
                     .expect("recovery")
                     .recovered
                     .is_empty()
@@ -12999,7 +13161,7 @@ fn a_retry_refused_while_its_original_may_still_land_is_kept() {
 
         let recovered = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery")
             .recovered;
         assert_eq!(recovered.len(), 1, "the paid issuance was not abandoned");
@@ -13029,7 +13191,7 @@ fn recovering_a_stranded_hold_sends_nothing_to_the_account_surface() {
             .expect("the turn answers though its hold did not settle");
         assert_eq!(
             core.runtime()
-                .block_on(core.wallet_spending_credentials())
+                .block_on(core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .len(),
             1
@@ -13047,26 +13209,28 @@ fn recovering_a_stranded_hold_sends_nothing_to_the_account_surface() {
             let holder = scope.spawn(|| {
                 let _ = core
                     .runtime()
-                    .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS));
+                    .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS));
             });
             while mock.issuance_requests() == requests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let recovered = core
                 .runtime()
-                .block_on(core.recover_spending_credentials())
+                .block_on(core.recover_spending_credentials("eidola"))
                 .expect("the issuance gate is not this recovery's to wait on");
             assert_eq!(recovered.len(), 1, "the hold was settled");
             mock.issuance_knobs().stall(false);
             holder.join().unwrap();
         });
-        assert!(drain(&mut rx).contains(&Change::Wallet));
+        assert!(drain(&mut rx).contains(&Change::Wallet(
+            eidola_app_core::EIDOLA_BACKEND_ID.to_string()
+        )));
 
         // The stalled issuance is now pending and old enough to retry.
         let requests = mock.issuance_requests();
         assert!(
             core.runtime()
-                .block_on(core.recover_spending_credentials())
+                .block_on(core.recover_spending_credentials("eidola"))
                 .expect("recovery")
                 .is_empty()
         );
@@ -13096,7 +13260,7 @@ fn a_stranded_hold_is_asked_for_again_before_anything_is_converted() {
         assert_eq!(mock.issuance_debits(), 1);
         assert_eq!(
             core.runtime()
-                .block_on(core.wallet_spending_credentials())
+                .block_on(core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .len(),
             1,
@@ -13129,7 +13293,7 @@ fn a_waiting_request_asks_again_in_time_for_the_answer() {
         });
         with_account(&core);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect("the wallet's one credential");
         core.runtime()
             .block_on(core.chat("hello".into(), MODEL.into(), None))
@@ -13166,7 +13330,7 @@ fn the_long_lived_process_asks_again_for_a_stranded_hold() {
             .expect("the turn answers though its hold did not settle");
         let spending = |core: &AppCore| {
             core.runtime()
-                .block_on(core.wallet_spending_credentials())
+                .block_on(core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .len()
         };
@@ -13231,7 +13395,7 @@ fn a_turn_retried_after_a_lost_conversion_never_converts_again() {
 
         let recovery = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery");
         assert_eq!(recovery.recovered.len(), 1);
         core.runtime()
@@ -13257,7 +13421,7 @@ fn a_request_never_retries_an_issuance_beside_a_spend_recovery() {
         with_account(&core);
         let allocate = |core: &AppCore| {
             core.runtime()
-                .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+                .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
         };
         allocate(&core).expect("the wallet's one credential");
         core.runtime()
@@ -13305,7 +13469,7 @@ fn a_pending_issuance_does_not_stop_a_request_waiting_for_a_refund() {
         with_account(&core);
         let allocate = |core: &AppCore| {
             core.runtime()
-                .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+                .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
         };
         allocate(&core).expect("the wallet's one credential");
         mock.issuance_knobs().lose_next(1);
@@ -13341,7 +13505,7 @@ fn an_explicit_conversion_repeated_after_a_lost_answer_recovers_it_instead() {
         mock.issuance_knobs().lose_next(1);
         let allocate = |core: &AppCore| {
             core.runtime()
-                .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+                .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
         };
         allocate(&core).expect_err("lost");
         let err = allocate(&core).expect_err("unresolved");
@@ -13375,13 +13539,13 @@ fn a_first_attempt_refused_by_something_else_stays_pending() {
         with_account(&core);
         mock.issuance_knobs().refuse_with(Some(404));
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("refused");
         mock.issuance_knobs().refuse_with(None);
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         let recovery = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery");
         assert_eq!(recovery.recovered.len(), 1, "the issuance was abandoned");
     });
@@ -13401,7 +13565,7 @@ fn the_provisioner_never_issues_under_a_refused_key() {
         swap.swap();
         let err = core
             .runtime()
-            .block_on(core.test_provision_once())
+            .block_on(core.test_provision_once("eidola"))
             .expect_err("a second key for the epoch is refused");
         assert!(
             matches!(
@@ -13433,7 +13597,7 @@ fn a_pending_issuance_is_retried_under_its_own_key_after_the_epoch_moves() {
         let (boundary, _) = deadline.issuing_ends_in(&core, 3, 20 * 60, false);
         mock.issuance_knobs().lose_next(1);
         core.runtime()
-            .block_on(core.account_allocate(DEFAULT_ALLOCATION_CREDITS))
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect_err("lost");
 
         sleep_past_unix_secs(boundary);
@@ -13442,7 +13606,7 @@ fn a_pending_issuance_is_retried_under_its_own_key_after_the_epoch_moves() {
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
         let recovered = core
             .runtime()
-            .block_on(core.recover_pending_issuances())
+            .block_on(core.recover_pending_issuances("eidola"))
             .expect("recovery")
             .recovered;
         assert_eq!(
@@ -13869,6 +14033,155 @@ fn a_pin_whose_tag_moved_can_switch_to_the_newer_weights() {
     });
 }
 
+/// **A second Eidola gateway on the build's own measurements is described by
+/// the catalog as the seeded one is, under its own name; one trusted under
+/// other measurements is not.** Added through the registry with only a URL
+/// of its own, its pins are spelled `tag@sha256:<hex>@<id>`, a pinned
+/// participant there is told of newer weights and switched to the pin *at
+/// that gateway*; once the gateway trusts another measurement, the catalog
+/// says nothing of it (no pins, no identity, no notices, a switch refused as
+/// stale), while its models are still offered from its attested listing and
+/// a turn there is still answered.
+#[test]
+fn a_second_gateway_is_described_by_the_catalog_only_on_the_builds_measurements() {
+    run(|| {
+        const OTHER: &str = "gateway-2";
+        let config = MockConfig::default();
+        *config.published_sha256.lock().unwrap() = Some(HASH_1.to_string());
+        let (mock, core, _dir) = setup(config);
+        with_account(&core);
+        chat_harness::add_gateway(&core, OTHER, &mock.base_url);
+        core.runtime()
+            .block_on(core.set_account_credentials(
+                OTHER,
+                "00000000-0000-0000-0000-000000000002".into(),
+                "mock-secret".into(),
+            ))
+            .expect("its account");
+        core.test_set_model_catalog(MOVED_CATALOG);
+
+        let theirs = core.model_pins(OTHER);
+        let ours = core.model_pins("eidola");
+        assert!(!theirs.is_empty());
+        assert_eq!(
+            theirs,
+            ours.iter()
+                .map(|(tag, pin)| (tag.clone(), pin.replace("@eidola", &format!("@{OTHER}"))))
+                .collect::<Vec<_>>(),
+            "the same pins, named at the other gateway"
+        );
+        assert!(
+            theirs
+                .iter()
+                .all(|(_, pin)| pin.ends_with(&format!("@{OTHER}")))
+        );
+        assert!(core.model_identity(&format!("{MODEL}@{OTHER}")).is_some());
+
+        let old_pin = format!("{MODEL}@sha256:{HASH_1}@{OTHER}");
+        let space = core
+            .runtime()
+            .block_on(core.chat("hello".into(), MODEL.into(), None))
+            .expect("turn")
+            .space_id;
+        let pin_agent = |pin: &str| {
+            let agent = the_agent(&core, &space);
+            if agent.source == "referenced" {
+                core.runtime()
+                    .block_on(core.set_space_participant_override(
+                        space.clone(),
+                        agent.id.clone(),
+                        eidola_app_core::ParticipantOverride {
+                            model_ref: Some(Some(pin.to_string())),
+                            ..Default::default()
+                        },
+                    ))
+                    .expect("pin");
+            } else {
+                core.runtime()
+                    .block_on(core.update_space_participant(
+                        agent.id.clone(),
+                        eidola_app_core::ParticipantUpdate {
+                            label: None,
+                            model_ref: Some(Some(pin.to_string())),
+                            system_prompt: None,
+                            notify_policy: None,
+                        },
+                        eidola_app_core::ExpectedScope::Any,
+                    ))
+                    .expect("pin");
+            }
+        };
+        pin_agent(&old_pin);
+        core.runtime()
+            .block_on(core.chat("there".into(), old_pin.clone(), Some(space.clone())))
+            .expect("a pinned turn at the other gateway");
+        let agent = the_agent(&core, &space);
+        assert_eq!(agent.model_ref.as_deref(), Some(old_pin.as_str()));
+        assert!(
+            agent.model_notices.contains(&ModelNotice::NewerAvailable {
+                tag: MODEL.into(),
+                newer_sha256: HASH_2.into(),
+            }),
+            "{:?}",
+            agent.model_notices
+        );
+        let selection = core
+            .runtime()
+            .block_on(core.switch_to_newer_weights(space.clone(), agent.id.clone()))
+            .expect("switch");
+        assert_eq!(selection, format!("{MODEL}@sha256:{HASH_2}@{OTHER}"));
+
+        // Pinned back to the old weights, then trusted under another
+        // measurement: the catalog no longer speaks for this gateway.
+        pin_agent(&old_pin);
+        let agent = the_agent(&core, &space);
+        assert!(!agent.model_notices.is_empty());
+        core.runtime()
+            .block_on(core.trust_measurement(
+                OTHER,
+                "a".repeat(96),
+                "b".repeat(64),
+                "0x30133".into(),
+            ))
+            .expect("another measurement");
+        assert!(core.model_pins(OTHER).is_empty());
+        assert!(core.model_identity(&format!("{MODEL}@{OTHER}")).is_none());
+        assert_eq!(
+            core.model_pins("eidola"),
+            ours,
+            "the seeded row is untouched"
+        );
+        let agent = the_agent(&core, &space);
+        assert_eq!(agent.model_notices, vec![]);
+        assert!(matches!(
+            core.runtime()
+                .block_on(core.switch_to_newer_weights(space.clone(), agent.id.clone())),
+            Err(AppError::ModelNoticeStale { .. })
+        ));
+        let offered: Vec<String> = core
+            .runtime()
+            .block_on(core.backend_models(OTHER.into()))
+            .expect("its attested listing")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(offered.contains(&format!("{MODEL}@{OTHER}")), "{offered:?}");
+        core.runtime()
+            .block_on(core.chat("still".into(), format!("{MODEL}@{OTHER}"), None))
+            .expect("a turn there is still answered");
+    });
+}
+
+/// The one agent in `space`, whatever model it answers with.
+fn the_agent(core: &AppCore, space: &str) -> eidola_app_core::ParticipantInfo {
+    core.runtime()
+        .block_on(core.list_space_participants(space.to_string()))
+        .expect("participants")
+        .into_iter()
+        .find(|p| p.kind == "agent")
+        .expect("an agent")
+}
+
 /// A model's identity, and the pins a picker offers, come from the catalog:
 /// the hash, its source and manifest, the page to check them against.
 #[test]
@@ -13894,7 +14207,7 @@ fn a_models_identity_and_pins_come_from_the_catalog() {
         assert_eq!(pinned.lifecycle, "deprecated");
         assert!(core.model_identity("gemma-4-e2b@local").is_none());
         assert_eq!(
-            core.model_pins(),
+            core.model_pins("eidola"),
             vec![(MODEL.to_string(), format!("{MODEL}@sha256:{HASH_2}@eidola"))]
         );
     });
@@ -13914,7 +14227,7 @@ fn the_shipped_catalogs_models_have_identities_and_pins() {
             .filter(|r| !matches!(r.lifecycle, Lifecycle::Retired { .. }))
             .collect();
         assert!(!served.is_empty(), "the shipped catalog serves a model");
-        let pins = core.model_pins();
+        let pins = core.model_pins("eidola");
         for row in served {
             for tag in row.tags {
                 let pin = format!("{tag}@sha256:{}@eidola", row.sha256);
@@ -14666,7 +14979,7 @@ fn a_refused_declaration_is_sent_once_more_undeclared() {
                 let space = first.space_id.clone();
                 let before: i64 = core
                     .runtime()
-                    .block_on(core.wallet_credentials())
+                    .block_on(core.wallet_credentials("eidola"))
                     .expect("wallet")
                     .iter()
                     .map(|c| c.credits)
@@ -14708,7 +15021,7 @@ fn a_refused_declaration_is_sent_once_more_undeclared() {
                 assert!(spending_credentials(&core).is_empty(), "{kind}");
                 let after: i64 = core
                     .runtime()
-                    .block_on(core.wallet_credentials())
+                    .block_on(core.wallet_credentials("eidola"))
                     .expect("wallet")
                     .iter()
                     .map(|c| c.credits)
@@ -14721,7 +15034,11 @@ fn a_refused_declaration_is_sent_once_more_undeclared() {
                     .expect("tree");
                 assert_eq!(tree.len(), 4, "{kind}: two exchanges, one answer each");
                 let changes = drain(&mut rx);
-                for expected in [Change::Space(space.clone()), Change::Wallet, Change::Record] {
+                for expected in [
+                    Change::Space(space.clone()),
+                    Change::Wallet(eidola_app_core::EIDOLA_BACKEND_ID.to_string()),
+                    Change::Record,
+                ] {
                     assert!(changes.contains(&expected), "{expected:?} in {changes:?}");
                 }
 
@@ -14770,7 +15087,7 @@ fn the_undeclared_resend_never_converts() {
             };
             let (mock, core, _dir) = declaring_setup(ChatBehavior::StreamingWithMetadataRefund);
             core.runtime()
-                .block_on(core.account_allocate(first_hold as i64))
+                .block_on(core.account_allocate("eidola", first_hold as i64))
                 .expect("exactly the first turn's hold");
             let first = turn(&core, &long_prompt("one"), None, None);
             assert_eq!(mock.chat_charges()[0], Some(first_hold));
@@ -14845,7 +15162,7 @@ fn a_resend_past_what_one_denomination_pays_is_refused_as_the_requests_problem()
         // One credential that pays the first turn alone.
         let held = 2_100_000;
         core.runtime()
-            .block_on(core.account_allocate(held))
+            .block_on(core.account_allocate("eidola", held))
             .expect("an allocation");
         let first = turn(&core, &"x".repeat(3_000_000), None, None);
         let space = first.space_id.clone();
@@ -14969,7 +15286,7 @@ fn add_model_agent(core: &AppCore, space: &str, label: &str, policy: &str) -> St
 fn fund_two_turns_at_once(core: &AppCore) {
     for amount in [1_000_000, 1_000_000] {
         core.runtime()
-            .block_on(core.account_allocate(amount))
+            .block_on(core.account_allocate("eidola", amount))
             .expect("an allocation");
     }
 }
@@ -15253,7 +15570,7 @@ fn a_trust_change_retires_every_pooled_client() {
         // Re-asserting the same base URL changes no trust domain, so every
         // key is kept; the clients are retired anyway.
         core.runtime()
-            .block_on(core.set_base_url(mock.base_url.clone()))
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
             .expect("write the eidola row");
         assert!(
             core.test_pooled_clients().is_empty(),
@@ -15297,12 +15614,12 @@ fn chores_recovery_issuance_and_account_calls_build_their_own_clients() {
 
         let builds = core.test_client_builds();
         core.runtime()
-            .block_on(core.account_balances())
+            .block_on(core.account_balances("eidola"))
             .expect("an account call");
         assert_eq!(core.test_client_builds(), builds + 1, "the account call");
         let recovered = core
             .runtime()
-            .block_on(core.recover_spending_credentials())
+            .block_on(core.recover_spending_credentials("eidola"))
             .expect("recovery");
         assert_eq!(recovered.len(), 1, "the turn's stranded hold");
         assert_eq!(core.test_client_builds(), builds + 2, "the recovery");
@@ -15602,13 +15919,13 @@ fn chores_recovery_issuance_and_account_calls_attest_connections_of_their_own() 
         };
         opens("the account call", &|| {
             core.runtime()
-                .block_on(core.account_balances())
+                .block_on(core.account_balances("eidola"))
                 .expect("an account call");
         });
         opens("the recovery", &|| {
             let recovered = core
                 .runtime()
-                .block_on(core.recover_spending_credentials())
+                .block_on(core.recover_spending_credentials("eidola"))
                 .expect("recovery");
             assert_eq!(recovered.len(), 1, "the turn's stranded hold");
         });
@@ -15659,6 +15976,872 @@ fn chores_recovery_issuance_and_account_calls_attest_connections_of_their_own() 
             named.len(),
             2,
             "the two turns' requests (a chore records none)"
+        );
+    });
+}
+
+// ===========================================================================
+// A direct engine: an Eidola inference node reached with its token
+// ===========================================================================
+
+use chat_harness::engine::{
+    self as fake_engine, ENGINE_ID, FAKE_TOKEN, FAKE_WEIGHTS, NodeConfig, NodeReply,
+};
+
+/// A fake node answering by `script`, behind a core with a direct engine on
+/// its default pins (the fake engine catalog's, binding none here: the plain
+/// test client attests nothing).
+fn engine_setup(script: Vec<NodeReply>) -> (fake_engine::FakeNode, AppCore, tempfile::TempDir) {
+    fake_engine::core_with_engine(
+        NodeConfig {
+            script,
+            ..NodeConfig::default()
+        },
+        fake_engine::engine_catalog(None, None),
+    )
+}
+
+fn inference_hashes(core: &AppCore, space_id: &str) -> Vec<Option<String>> {
+    core.runtime()
+        .block_on(core.test_space_actions(space_id.to_string()))
+        .expect("actions")
+        .into_iter()
+        .filter(|a| a.action_type == "inference")
+        .map(|a| a.model_sha256)
+        .collect()
+}
+
+/// **What a direct engine is sent is what the gateway would send its node**:
+/// the token as a bearer, the weights header, the bare weights hash as the
+/// model, always a stream with its usage, no credentials and no declared
+/// prefix, padded to the node's bucket — and the node's own parser accepts
+/// it. Nothing is billed, and the answer records the weights it came from.
+#[test]
+fn a_direct_engines_turn_is_sent_what_its_node_accepts() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![NodeReply::text("hello from the node")]);
+        let result = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        assert_eq!(result.content, "hello from the node");
+        assert_eq!(result.credits_charged, 0, "a direct engine bills nothing");
+        assert_eq!(
+            node.refused_bodies(),
+            Vec::<String>::new(),
+            "every body is in the node's subset"
+        );
+        let received = node.received();
+        assert_eq!(
+            received.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["/v1/engine/info", "/v1/chat/completions"],
+            "the weights are discovered, then asked of"
+        );
+        let chat = &node.chats()[0];
+        assert_eq!(
+            chat.authorization.as_deref(),
+            Some(format!("Bearer {FAKE_TOKEN}").as_str())
+        );
+        assert_eq!(chat.weights.as_deref(), Some(FAKE_WEIGHTS));
+        let body = chat.json();
+        assert_eq!(body["model"], FAKE_WEIGHTS);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!(body.get("credentials").is_none());
+        assert!(body.get("cached_prefix").is_none());
+        assert!(body.get("cache_key").is_none(), "no prefix cache declared");
+        assert_eq!(
+            chat.body.len(),
+            eidola_common::stream_shape::request_bucket(
+                serde_json::to_vec(&body).unwrap().len(),
+                eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES
+            ),
+            "padded to the node's bucket"
+        );
+        assert_eq!(
+            inference_hashes(&core, &result.space_id),
+            [Some(FAKE_WEIGHTS.to_string())]
+        );
+        let models = core
+            .runtime()
+            .block_on(core.backend_models(ENGINE_ID.into()))
+            .expect("the engine's model");
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            [fake_engine::engine_model().as_str()]
+        );
+        assert_eq!(models[0].sha256.as_deref(), Some(FAKE_WEIGHTS));
+    });
+}
+
+/// The streaming twin: the node's running usage and count-only chunks are
+/// read through, the caller sees exactly the content, and it is written.
+#[test]
+fn a_direct_engines_stream_is_read_through_its_counting_chunks() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![NodeReply::text("streamed from the node")]);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let (result, (content, _)) = core.runtime().block_on(async {
+            let chat = core.chat_stream("hi".into(), fake_engine::engine_model(), None, tx);
+            tokio::join!(chat, collect_deltas(rx))
+        });
+        let result = result.expect("the turn completes");
+        assert_eq!(content, "streamed from the node");
+        assert_eq!(result.content, "streamed from the node");
+        assert_eq!(result.output_tokens, Some(9), "the stream's last usage");
+        assert!(node.refused_bodies().is_empty());
+    });
+}
+
+/// **A stream that never said `[DONE]` is not an answer**, whether or not a
+/// chunk named a finish reason: nothing is written, and the turn fails.
+#[test]
+fn a_direct_engines_stream_cut_before_done_is_never_an_answer() {
+    run(|| {
+        for reply in [NodeReply::CutShort, NodeReply::EndsAfterFinish] {
+            for streaming in [false, true] {
+                let (_node, core, _dir) = engine_setup(vec![reply.clone()]);
+                let result = if streaming {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+                    core.runtime()
+                        .block_on(async {
+                            let chat = core.chat_stream(
+                                "hi".into(),
+                                fake_engine::engine_model(),
+                                None,
+                                tx,
+                            );
+                            tokio::join!(chat, collect_deltas(rx))
+                        })
+                        .0
+                } else {
+                    core.runtime().block_on(core.chat(
+                        "hi".into(),
+                        fake_engine::engine_model(),
+                        None,
+                    ))
+                };
+                let err = result.expect_err("a cut stream is a failure");
+                assert!(
+                    matches!(err, AppError::Network { .. }),
+                    "{reply:?} streaming={streaming}: {err:?}"
+                );
+                let space = only_space(&core);
+                assert!(
+                    inference_hashes(&core, &space).is_empty(),
+                    "{reply:?} streaming={streaming}: nothing written"
+                );
+            }
+        }
+    });
+}
+
+/// The node's `event: error` is surfaced typed, with its error type.
+#[test]
+fn a_direct_engines_error_event_is_a_typed_failure() {
+    run(|| {
+        for streaming in [false, true] {
+            let (_node, core, _dir) = engine_setup(vec![NodeReply::ErrorEvent("internal_error")]);
+            let result = if streaming {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+                core.runtime()
+                    .block_on(async {
+                        let chat =
+                            core.chat_stream("hi".into(), fake_engine::engine_model(), None, tx);
+                        tokio::join!(chat, collect_deltas(rx))
+                    })
+                    .0
+            } else {
+                core.runtime()
+                    .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            };
+            match result {
+                Err(AppError::EngineRefused {
+                    backend,
+                    refusal: eidola_app_core::EngineRefusal::Failed { error_type },
+                }) => {
+                    assert_eq!(backend, ENGINE_ID);
+                    assert_eq!(error_type, "internal_error");
+                }
+                other => panic!("streaming={streaming}: {other:?}"),
+            }
+        }
+    });
+}
+
+/// A refusal before admission is classified by its exact pair: an overloaded
+/// node is worth asking again, a misconfigured one is not.
+#[test]
+fn a_direct_engines_refusals_before_admission_are_classified() {
+    run(|| {
+        let (_node, core, _dir) = engine_setup(vec![NodeReply::Refuse(503, "overloaded")]);
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        match err {
+            AppError::EngineRefused { refusal, .. } => {
+                assert_eq!(refusal, eidola_app_core::EngineRefusal::Overloaded);
+                assert!(refusal.is_retryable());
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // A wrong token is the node's misconfiguration refusal, before any
+        // chat request: the discovery is refused first.
+        let (node, core, _dir) = engine_setup(Vec::new());
+        core.runtime()
+            .block_on(core.set_engine_token(ENGINE_ID, "another-token-0123456789".into()))
+            .expect("set");
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        match err {
+            AppError::EngineRefused {
+                refusal: eidola_app_core::EngineRefusal::Misconfigured { status: 401, .. },
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            node.chats().is_empty(),
+            "no chat request without the right token"
+        );
+        // The token never reaches an error or the Record.
+        assert!(!format!("{err:?}").contains("another-token"));
+    });
+}
+
+/// **Only weights this build's catalog serves are served directly.** A node
+/// reporting other weights is refused before anything of the conversation is
+/// sent, and so is one naming its model other than by its weights; a
+/// selection naming other weights than the node serves is the model being
+/// unavailable.
+#[test]
+fn a_direct_engine_serving_weights_outside_the_catalog_is_refused() {
+    run(|| {
+        let other = "f2".repeat(32);
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig {
+                weights: other.clone(),
+                model_id: other.clone(),
+                ..NodeConfig::default()
+            },
+            fake_engine::engine_catalog(None, None),
+        );
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        match err {
+            AppError::EngineRefused {
+                refusal: eidola_app_core::EngineRefusal::UnknownWeights { sha256 },
+                ..
+            } => assert_eq!(sha256, other),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            node.chats().is_empty(),
+            "nothing of the conversation is sent"
+        );
+
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig {
+                model_id: "mimo-dev".into(),
+                ..NodeConfig::default()
+            },
+            fake_engine::engine_catalog(None, None),
+        );
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        assert!(
+            matches!(
+                err,
+                AppError::EngineRefused {
+                    refusal: eidola_app_core::EngineRefusal::UnpinnedModelName,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(node.chats().is_empty());
+
+        let (node, core, _dir) = engine_setup(Vec::new());
+        let err = core
+            .runtime()
+            .block_on(core.chat(
+                "hi".into(),
+                format!("sha256:{}@{ENGINE_ID}", "a".repeat(64)),
+                None,
+            ))
+            .expect_err("refused");
+        assert!(matches!(err, AppError::ModelUnavailable { .. }), "{err:?}");
+        assert!(node.chats().is_empty());
+    });
+}
+
+/// Without a token nothing is sent at all.
+#[test]
+fn a_direct_engine_without_a_token_is_sent_nothing() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(Vec::new());
+        core.runtime()
+            .block_on(core.clear_engine_token(ENGINE_ID))
+            .expect("clear");
+        let err = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect_err("refused");
+        assert!(
+            matches!(
+                err,
+                AppError::EngineRefused {
+                    refusal: eidola_app_core::EngineRefusal::NoToken,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(node.received().is_empty());
+    });
+}
+
+/// **Account setup is refused at a direct engine and turns nothing on**: an
+/// engine holds no account, so a setup step naming one (a surface, or the
+/// CLI's `--backend`) is refused, and a disabled engine stays disabled.
+#[test]
+fn account_setup_at_a_direct_engine_is_refused_and_enables_nothing() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(Vec::new());
+        core.runtime()
+            .block_on(core.set_backend_enabled(ENGINE_ID.to_string(), false))
+            .expect("disable");
+        let ticket = core.account_setup_ticket();
+        let err = core
+            .runtime()
+            .block_on(core.enter_account_setup(ENGINE_ID, ticket))
+            .expect_err("an engine has no account to set up");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        let enabled = core
+            .runtime()
+            .block_on(core.list_backends())
+            .expect("list")
+            .into_iter()
+            .find(|b| b.id == ENGINE_ID)
+            .expect("the engine")
+            .enabled;
+        assert!(!enabled, "setup turned nothing on");
+        let ticket = core.account_setup_ticket();
+        core.runtime()
+            .block_on(core.leave_account_setup(ENGINE_ID, ticket))
+            .expect("leaving changes nothing");
+        assert_eq!(node.connections(), 0);
+    });
+}
+
+/// **A direct engine's catalog route is its trust domain**: it is read
+/// without error (the registry read that asks every backend's route must not
+/// fail on an engine), it stands across a token write, and it moves with the
+/// engine's address and its transport.
+#[test]
+fn a_direct_engines_catalog_route_moves_with_its_trust_not_its_token() {
+    run(|| {
+        let (_node, core, _dir) = engine_setup(Vec::new());
+        let route = |core: &AppCore| {
+            core.runtime()
+                .block_on(core.catalog_route(ENGINE_ID.to_string()))
+                .expect("an engine has a route")
+        };
+        let first = route(&core);
+        core.runtime()
+            .block_on(core.set_engine_token(ENGINE_ID, "another-token-0123456789".into()))
+            .expect("token");
+        assert_eq!(route(&core), first, "a token moves no route");
+        core.runtime()
+            .block_on(core.clear_engine_token(ENGINE_ID))
+            .expect("clear");
+        assert_eq!(route(&core), first);
+        core.runtime()
+            .block_on(core.set_base_url(ENGINE_ID, "http://127.0.0.1:9/elsewhere".into()))
+            .expect("address");
+        let moved = route(&core);
+        assert_ne!(moved, first, "a new address is a new route");
+        core.runtime()
+            .block_on(core.set_backend_transport(
+                ENGINE_ID.to_string(),
+                eidola_app_core::TransportSetting::TOR,
+            ))
+            .expect("transport");
+        assert_ne!(route(&core), moved, "another transport is another route");
+    });
+}
+
+/// **A disabled direct engine is sent nothing, whoever asks**: asking it
+/// which model it serves, a turn and a chore on it are each refused before a
+/// connection is opened, as a disabled gateway's are; enabled again, it is
+/// reached as before.
+#[test]
+fn a_disabled_direct_engine_is_sent_nothing_whoever_asks() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![NodeReply::text("an answer")]);
+        let model = fake_engine::engine_model();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let first = core
+            .runtime()
+            .block_on(core.chat_stream_reply("hi".into(), model.clone(), None, None, tx))
+            .expect("a turn while enabled");
+        let space = first.space_id.clone();
+        core.runtime()
+            .block_on(core.set_space_router_model(space.clone(), Some(model.clone())))
+            .expect("the engine summarizes the space");
+        core.runtime()
+            .block_on(core.set_backend_enabled(ENGINE_ID.to_string(), false))
+            .expect("disable");
+        let before = node.connections();
+
+        let disabled = |e: &AppError| matches!(e, AppError::BackendDisabled { backend } if backend == ENGINE_ID);
+        let err = core
+            .runtime()
+            .block_on(core.backend_models(ENGINE_ID.to_string()))
+            .expect_err("no check");
+        assert!(disabled(&err), "{err:?}");
+        let err = core
+            .runtime()
+            .block_on(core.chat("again".into(), model.clone(), Some(space.clone())))
+            .expect_err("no turn");
+        // The turn is refused where it is routed, before any client is built.
+        assert!(
+            disabled(&err) || matches!(err, AppError::NotConfigured { .. }),
+            "{err:?}"
+        );
+        let _ = core
+            .runtime()
+            .block_on(core.test_refresh_branch_summaries(space.clone()));
+        assert_eq!(node.connections(), before, "nothing reached the node");
+
+        core.runtime()
+            .block_on(core.set_backend_enabled(ENGINE_ID.to_string(), true))
+            .expect("enable");
+        core.runtime()
+            .block_on(core.backend_models(ENGINE_ID.to_string()))
+            .expect("asked again once enabled");
+        assert!(node.connections() > before);
+    });
+}
+
+/// **A direct engine holds no account and no wallet**: the registry refuses
+/// an account, and the schema refuses one too, as it refuses a token to a
+/// gateway.
+#[test]
+fn a_direct_engine_holds_no_account_or_credential() {
+    run(|| {
+        let (_node, core, _dir) = engine_setup(Vec::new());
+        let err = core
+            .runtime()
+            .block_on(core.set_account_credentials(
+                ENGINE_ID,
+                "00000000-0000-0000-0000-000000000001".into(),
+                "secret".into(),
+            ))
+            .expect_err("no account on an engine");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        let err = core
+            .runtime()
+            .block_on(core.set_engine_token("eidola", FAKE_TOKEN.into()))
+            .expect_err("no token on a gateway");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        assert!(
+            core.runtime()
+                .block_on(core.test_insert_wallet_root(ENGINE_ID))
+                .is_err(),
+            "the schema refuses a wallet row of an engine's"
+        );
+        let info = core
+            .runtime()
+            .block_on(core.list_backends())
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == ENGINE_ID)
+            .unwrap();
+        assert_eq!(info.role, Some(eidola_app_core::EidolaRole::Engine));
+        // What travels over the control socket never holds the token.
+        assert!(!serde_json::to_string(&info).unwrap().contains(FAKE_TOKEN));
+        let trust = core
+            .runtime()
+            .block_on(core.engine_trust(ENGINE_ID))
+            .unwrap();
+        assert!(trust.has_token);
+        assert!(!format!("{trust:?}").contains(FAKE_TOKEN));
+    });
+}
+
+/// **An answer that reaches the model's limit is written continuable, and the
+/// reader's continuation goes to the node as a node continuation**: the
+/// partial assistant message and `continue_final_message`, which the node's
+/// parser accepts, pinned to the weights that wrote it.
+#[test]
+fn a_direct_engines_answer_at_its_limit_is_continued_by_the_reader() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![
+            NodeReply::Answer {
+                reasoning: None,
+                content: "the first half ".into(),
+                finish: "length",
+                continuable: Some(true),
+            },
+            NodeReply::text("and the rest."),
+        ]);
+        let first = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        assert!(first.truncated);
+        assert!(
+            first.continuable,
+            "the node said it can be continued exactly"
+        );
+        assert_eq!(
+            node.chats()[0].json()["max_completion_tokens"],
+            4_096,
+            "the model's whole declared limit at once"
+        );
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let (result, _) = core.runtime().block_on(async {
+            let cont = core.continue_stream(first.response_action_id.clone().unwrap(), tx);
+            tokio::join!(cont, collect_deltas(rx))
+        });
+        let result = result.expect("continued");
+        assert_eq!(result.content, "the first half and the rest.");
+        let chats = node.chats();
+        assert_eq!(chats.len(), 2);
+        let body = chats[1].json();
+        assert_eq!(body["continue_final_message"], true);
+        assert_eq!(body["model"], FAKE_WEIGHTS);
+        let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["role"], "assistant");
+        assert_eq!(last["content"], "the first half ");
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+    });
+}
+
+/// A tool round on a direct engine is a tool round: the call is executed and
+/// its result goes back in a body the node accepts.
+#[test]
+fn a_direct_engines_tool_round_runs_through_the_loop() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![
+            NodeReply::ToolCall {
+                name: "echo".into(),
+                arguments: r#"{"text":"ping"}"#.into(),
+            },
+            NodeReply::text("pong, it said"),
+        ]);
+        core.register_tool(std::sync::Arc::new(EchoTool))
+            .expect("register the tool");
+        let result = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        assert_eq!(result.content, "pong, it said");
+        let chats = node.chats();
+        assert_eq!(chats.len(), 2);
+        let messages = chats[1].json()["messages"].as_array().unwrap().clone();
+        assert!(
+            messages.iter().any(|m| m["role"] == "tool"),
+            "the result went back"
+        );
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+    });
+}
+
+/// **A key is sent where the pin declares a prefix cache**, claimed when the
+/// body is written as a gateway turn's is: one lineage's turns share it, and
+/// nothing is declared (that is pricing).
+#[test]
+fn a_direct_engine_with_a_prefix_cache_is_sent_its_lineages_key() {
+    run(|| {
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig::default(),
+            fake_engine::engine_catalog(
+                Some(eidola_app_core::direct_engine::EnginePromptCache {
+                    idle_ttl_secs: 900,
+                    max_age_secs: 7_200,
+                }),
+                None,
+            ),
+        );
+        let first = core
+            .runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        core.runtime()
+            .block_on(core.chat(
+                "again".into(),
+                fake_engine::engine_model(),
+                Some(first.space_id.clone()),
+            ))
+            .expect("the turn completes");
+        let keys: Vec<String> = node
+            .chats()
+            .iter()
+            .map(|c| c.json()["cache_key"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1], "one lineage, one key");
+        assert!(eidola_common::engine_protocol::is_cache_key_text(&keys[0]));
+        for chat in node.chats() {
+            assert!(chat.json().get("cached_prefix").is_none());
+        }
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+    });
+}
+
+/// **An engine's pins are its one model's**: nothing before a discovery has
+/// passed, then the pins of the weights it serves and of no other catalog row.
+#[test]
+fn a_direct_engines_pins_are_its_one_model() {
+    run(|| {
+        let (_node, core, _dir) = engine_setup(Vec::new());
+        assert_eq!(
+            core.model_pins(ENGINE_ID),
+            Vec::<(String, String)>::new(),
+            "nothing before a discovery"
+        );
+        core.runtime()
+            .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            .expect("the turn completes");
+        assert_eq!(
+            core.model_pins(ENGINE_ID),
+            vec![(
+                fake_engine::FAKE_TAG.to_string(),
+                format!(
+                    "{}@sha256:{FAKE_WEIGHTS}@{ENGINE_ID}",
+                    fake_engine::FAKE_TAG
+                )
+            )],
+            "only the weights it serves, though the catalog lists others"
+        );
+        // A write to the backend forgets it until the next discovery.
+        core.runtime()
+            .block_on(core.set_engine_token(ENGINE_ID, FAKE_TOKEN.into()))
+            .expect("set");
+        assert!(core.model_pins(ENGINE_ID).is_empty());
+    });
+}
+
+/// **A chore on a direct engine** (the branch summarizer, through the chore
+/// runner the may-decline router shares): sent as a node request — token,
+/// weights header, the bare hash, a stream with its usage, a body the node
+/// accepts — and its answer written, with nothing billed.
+#[test]
+fn a_chore_on_a_direct_engine_is_sent_what_its_node_accepts() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(vec![NodeReply::text("a short precis")]);
+        let model = fake_engine::engine_model();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let first = core
+            .runtime()
+            .block_on(core.chat_stream_reply(
+                "How do tides work?".into(),
+                model.clone(),
+                None,
+                None,
+                tx,
+            ))
+            .expect("first turn");
+        let space = first.space_id.clone();
+        let i1 = first.response_action_id.clone().unwrap();
+        core.runtime()
+            .block_on(core.post_reply("And why two?".into(), Some(space.clone()), Some(i1.clone())))
+            .expect("post");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        core.runtime()
+            .block_on(core.chat_stream_reply(
+                "What about spring tides?".into(),
+                model.clone(),
+                Some(space.clone()),
+                Some(i1),
+                tx,
+            ))
+            .expect("branch turn");
+        let before = node.chats().len();
+        core.runtime()
+            .block_on(core.set_space_router_model(space.clone(), Some(model.clone())))
+            .expect("set the utility model");
+        core.runtime()
+            .block_on(core.test_refresh_branch_summaries(space.clone()))
+            .expect("summary pass");
+        let chats = node.chats();
+        assert_eq!(chats.len(), before + 1, "one summary call");
+        let chore = &chats[before];
+        assert!(
+            chore.json()["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|c| c.starts_with(chat_harness::SUMMARY_PROMPT_HEAD)),
+            "the summarizer's prompt"
+        );
+        assert_eq!(
+            chore.authorization.as_deref(),
+            Some(format!("Bearer {FAKE_TOKEN}").as_str())
+        );
+        assert_eq!(chore.weights.as_deref(), Some(FAKE_WEIGHTS));
+        assert_eq!(chore.json()["model"], FAKE_WEIGHTS);
+        assert_eq!(chore.json()["stream_options"]["include_usage"], true);
+        assert!(chore.json().get("credentials").is_none());
+        assert!(
+            node.refused_bodies().is_empty(),
+            "{:?}",
+            node.refused_bodies()
+        );
+        let summaries = core
+            .runtime()
+            .block_on(core.test_space_actions(space))
+            .expect("actions")
+            .into_iter()
+            .filter(|a| a.action_type == "checkpoint")
+            .count();
+        assert_eq!(summaries, 1, "the summary is written");
+    });
+}
+
+/// **Removing an engine keeps its token for a restore, and re-adding its id
+/// drops it**: a token belongs to the configuration it was set for. An engine
+/// holds nothing else, so its removal asks about nothing.
+#[test]
+fn an_engines_token_is_restored_with_it_and_dropped_by_a_new_configuration() {
+    run(|| {
+        let (node, core, _dir) = engine_setup(Vec::new());
+        let has_token = |core: &AppCore| {
+            core.runtime()
+                .block_on(core.engine_trust(ENGINE_ID))
+                .expect("trust")
+                .has_token
+        };
+        assert!(
+            !core
+                .runtime()
+                .block_on(core.backend_holdings(ENGINE_ID.into()))
+                .unwrap()
+                .holds_anything()
+        );
+        core.runtime()
+            .block_on(core.remove_backend(ENGINE_ID.into()))
+            .expect("an engine is removed asking about nothing");
+        core.runtime()
+            .block_on(core.restore_backend(ENGINE_ID.into()))
+            .expect("restored");
+        assert!(has_token(&core), "restored as it was, token included");
+        core.runtime()
+            .block_on(core.remove_backend(ENGINE_ID.into()))
+            .expect("removed again");
+        fake_engine::add_engine(&core, &node.base_url);
+        assert!(
+            !has_token(&core),
+            "a new configuration starts with no token"
+        );
+    });
+}
+
+/// **A node that keeps padding without progress is ended by the whole-exchange
+/// bound**, on a turn (both transports) and a chore: padding proves the node
+/// and the path are alive, so it keeps the idle bound from firing, and the
+/// bound on the whole exchange is what ends it.
+#[test]
+fn a_node_padding_without_progress_is_ended_by_the_request_bound() {
+    run(|| {
+        let bound = std::time::Duration::from_millis(800);
+        for streaming in [false, true] {
+            let (_node, core, _dir) = engine_setup(vec![NodeReply::PadForever]);
+            core.test_set_engine_liveness(fake_engine::short_liveness(bound));
+            let started = std::time::Instant::now();
+            let result = if streaming {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+                core.runtime()
+                    .block_on(async {
+                        let chat =
+                            core.chat_stream("hi".into(), fake_engine::engine_model(), None, tx);
+                        tokio::join!(chat, collect_deltas(rx))
+                    })
+                    .0
+            } else {
+                core.runtime()
+                    .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            };
+            assert!(result.is_err(), "streaming={streaming}: never an answer");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "streaming={streaming}: ended by the bound, after {:?}",
+                started.elapsed()
+            );
+        }
+
+        // A chore: the summarizer's request to the same node.
+        let (_node, core, _dir) = engine_setup(vec![NodeReply::text("an answer")]);
+        let model = fake_engine::engine_model();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let first = core
+            .runtime()
+            .block_on(core.chat_stream_reply("tides?".into(), model.clone(), None, None, tx))
+            .expect("first turn");
+        let space = first.space_id.clone();
+        let i1 = first.response_action_id.clone().unwrap();
+        core.runtime()
+            .block_on(core.post_reply("two?".into(), Some(space.clone()), Some(i1.clone())))
+            .expect("post");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        core.runtime()
+            .block_on(core.chat_stream_reply(
+                "spring?".into(),
+                model.clone(),
+                Some(space.clone()),
+                Some(i1),
+                tx,
+            ))
+            .expect("branch turn");
+        drop(_node);
+        let (padding, core2, _dir2) = engine_setup(vec![NodeReply::PadForever]);
+        drop(core2);
+        // Point the engine at the padding node, under its own token.
+        core.runtime()
+            .block_on(core.set_base_url(ENGINE_ID, padding.base_url.clone()))
+            .expect("point at the padding node");
+        core.test_set_engine_liveness(fake_engine::short_liveness(bound));
+        core.runtime()
+            .block_on(core.set_space_router_model(space.clone(), Some(model)))
+            .expect("set the utility model");
+        let started = std::time::Instant::now();
+        let _ = core
+            .runtime()
+            .block_on(core.test_refresh_branch_summaries(space.clone()));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the chore ended by the bound, after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            core.runtime()
+                .block_on(core.test_space_actions(space))
+                .unwrap()
+                .iter()
+                .filter(|a| a.action_type == "checkpoint")
+                .count(),
+            0,
+            "no summary from a node that never answered"
         );
     });
 }

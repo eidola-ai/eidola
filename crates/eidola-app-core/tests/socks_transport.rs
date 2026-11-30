@@ -273,7 +273,7 @@ fn socks_core(config: MockConfig, proxies: usize, behaviour: Behaviour) -> Socks
     )
     .expect("point the updater at the mock");
     core.runtime()
-        .block_on(core.set_base_url(format!("https://shim:{}", shim.local_addr.port())))
+        .block_on(core.set_base_url("eidola", format!("https://shim:{}", shim.local_addr.port())))
         .expect("the gateway by a name only the proxies resolve");
     let direct = Arc::new(AtomicUsize::new(0));
     core.test_set_direct_dialer(Arc::new(NoDirect(direct.clone())));
@@ -321,6 +321,60 @@ fn credentials_of(asked: &[Asked]) -> BTreeSet<Option<(String, String)>> {
 /// gateway by the name `shim`, sent as a name for the proxy to resolve (no
 /// machine but the proxy could), to the feed by its address — and the direct
 /// dialer is never asked. The Record says `socks5h`.
+/// **A catalog's route moves with the pool exactly when its backend goes
+/// through the pool** (`AppCore::catalog_route`, the identity the backend's
+/// prefix-cache keys are bound to): a backend following the profile's
+/// `socks5h` moves when the pool does; one set to `direct` does not, and
+/// moves when it is set back to follow; and once the profile itself is
+/// direct, the pool moves nothing.
+#[test]
+fn a_catalogs_route_moves_with_the_pool_only_through_it() {
+    run(|| {
+        let mut t = socks_core(MockConfig::default(), 1, Behaviour::default());
+        let route = |t: &SocksCore| {
+            t.block_on(t.core.catalog_route("eidola".into()))
+                .expect("a route")
+        };
+        let before = route(&t);
+        t.add_proxy(Behaviour::default());
+        let pooled = route(&t);
+        assert_ne!(before, pooled, "following socks5h, the pool is its route");
+
+        t.block_on(
+            t.core
+                .set_backend_transport("eidola".into(), eidola_app_core::TransportSetting::DIRECT),
+        )
+        .expect("direct");
+        let direct = route(&t);
+        assert_ne!(direct, pooled);
+        t.add_proxy(Behaviour::default());
+        assert_eq!(
+            route(&t),
+            direct,
+            "set to direct, the pool is not its route"
+        );
+
+        t.block_on(
+            t.core
+                .set_backend_transport("eidola".into(), eidola_app_core::TransportSetting::Default),
+        )
+        .expect("follow the profile");
+        assert_ne!(route(&t), direct, "following the profile again, it moved");
+        t.block_on(
+            t.core
+                .set_transport_default(eidola_app_core::BackendTransport::Direct),
+        )
+        .expect("the profile goes direct");
+        let profile_direct = route(&t);
+        t.add_proxy(Behaviour::default());
+        assert_eq!(
+            route(&t),
+            profile_direct,
+            "the profile direct, the pool moves nothing"
+        );
+    });
+}
+
 #[test]
 fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
     run(|| {
@@ -345,7 +399,7 @@ fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
             }
         };
         let asked = t.asked_during(|| {
-            t.block_on(t.core.account_allocate(100_000))
+            t.block_on(t.core.account_allocate("eidola", 100_000))
                 .expect("an issuance");
         });
         to_the_gateway("an issuance", &asked);
@@ -355,12 +409,13 @@ fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
         });
         to_the_gateway("a turn", &asked);
         let asked = t.asked_during(|| {
-            t.block_on(t.core.account_balances()).expect("balances");
+            t.block_on(t.core.account_balances("eidola"))
+                .expect("balances");
         });
         to_the_gateway("an account call", &asked);
         let asked = t.asked_during(|| {
             let recovered = t
-                .block_on(t.core.recover_spending_credentials())
+                .block_on(t.core.recover_spending_credentials("eidola"))
                 .expect("recovery");
             assert_eq!(recovered.len(), 1, "the turn's stranded hold");
         });
@@ -412,7 +467,7 @@ fn each_group_keeps_one_proxy_and_live_groups_spread_across_the_pool() {
                 ..Behaviour::default()
             },
         );
-        t.block_on(t.core.account_allocate(1_000_000))
+        t.block_on(t.core.account_allocate("eidola", 1_000_000))
             .expect("an allocation");
         assert!(
             t.core.test_socks_live_groups().is_empty(),
@@ -490,7 +545,8 @@ fn each_group_keeps_one_proxy_and_live_groups_spread_across_the_pool() {
         );
 
         let account = t.asked_during(|| {
-            t.block_on(t.core.account_balances()).expect("balances");
+            t.block_on(t.core.account_balances("eidola"))
+                .expect("balances");
         });
         let held: BTreeSet<u16> = lineages.iter().flat_map(|a| proxies_of(a)).collect();
         assert_eq!(proxies_of(&account).len(), 1);
@@ -524,8 +580,10 @@ fn configured_credentials_are_used_as_given() {
         ))
         .expect("its credentials");
         let asked = t.asked_during(|| {
-            t.block_on(t.core.account_balances()).expect("balances");
-            t.block_on(t.core.account_balances()).expect("balances");
+            t.block_on(t.core.account_balances("eidola"))
+                .expect("balances");
+            t.block_on(t.core.account_balances("eidola"))
+                .expect("balances");
         });
         assert!(!asked.is_empty());
         for a in &asked {
@@ -569,7 +627,7 @@ fn a_failed_socks_dial_fails_with_its_reason_and_sends_nothing() {
         assert_eq!(t.mock.chat_hits(), 0);
         assert_eq!(t.mock.issuance_requests(), 0, "nothing converted");
         assert!(
-            t.block_on(t.core.wallet_spending_credentials())
+            t.block_on(t.core.wallet_spending_credentials("eidola"))
                 .expect("wallet")
                 .is_empty(),
             "nothing spent"
@@ -582,7 +640,7 @@ fn a_failed_socks_dial_fails_with_its_reason_and_sends_nothing() {
         for _ in 0..16 {
             let mut result = None;
             let asked = t.asked_during(|| {
-                result = Some(t.block_on(t.core.account_balances()));
+                result = Some(t.block_on(t.core.account_balances("eidola")));
             });
             if result.expect("a result").is_err() {
                 failed += 1;
@@ -598,7 +656,7 @@ fn a_failed_socks_dial_fails_with_its_reason_and_sends_nothing() {
         t.block_on(t.core.remove_socks_proxy(refusing)).unwrap();
 
         let fails_with = |t: &SocksCore| {
-            t.block_on(t.core.account_balances())
+            t.block_on(t.core.account_balances("eidola"))
                 .expect_err("not carried")
         };
         assert!(
@@ -720,10 +778,10 @@ fn a_pool_change_retires_pooled_clients_and_rotates_keys() {
                 .set_backend_transport("eidola".into(), TransportSetting::DIRECT),
         )
         .expect("the eidola backend direct");
-        t.block_on(
-            t.core
-                .set_base_url(format!("https://127.0.0.1:{}", t.shim.local_addr.port())),
-        )
+        t.block_on(t.core.set_base_url(
+            "eidola",
+            format!("https://127.0.0.1:{}", t.shim.local_addr.port()),
+        ))
         .expect("by its address");
         turn(&t, Some(space.clone()));
         assert_eq!(lineages(&t), 1);
@@ -733,8 +791,8 @@ fn a_pool_change_retires_pooled_clients_and_rotates_keys() {
         assert_eq!(lineages(&t), 1, "a direct backend's key stands");
         assert_eq!(
             t.core.test_pooled_clients().len(),
-            0,
-            "pooled clients retire"
+            1,
+            "and so does its client: the pool is not what it was built over"
         );
         assert_eq!(
             completion_transports(&t.core),
@@ -1195,10 +1253,7 @@ fn an_external_backend_on_the_pool_keeps_one_group_and_needs_https() {
             display_name: String::new(),
             base_url: Some(t.mock.base_url.clone()),
             api_key: Some("sk-test".into()),
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("an external backend");
         match t.block_on(
@@ -1257,7 +1312,8 @@ fn an_external_backend_on_the_pool_keeps_one_group_and_needs_https() {
         assert_eq!(proxies_of(&asked).len(), 1, "one proxy: {asked:?}");
         assert_eq!(credentials_of(&asked).len(), 1, "one group");
         let account = t.asked_during(|| {
-            t.block_on(t.core.account_balances()).expect("balances");
+            t.block_on(t.core.account_balances("eidola"))
+                .expect("balances");
         });
         assert!(
             credentials_of(&account).is_disjoint(&credentials_of(&asked)),
@@ -1320,10 +1376,7 @@ fn a_kept_external_dialer_refreshes_a_stale_list() {
             display_name: String::new(),
             base_url: Some(format!("https://ext.example:{}", front.local_addr.port())),
             api_key: Some("sk-test".into()),
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("an external backend");
         t.block_on(
@@ -1451,10 +1504,7 @@ fn add_external(core: &AppCore, id: &str, base_url: &str, transport: TransportSe
             display_name: String::new(),
             base_url: Some(base_url.into()),
             api_key: Some("sk-test".into()),
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .expect("an external backend");
     core.runtime()
@@ -1479,7 +1529,7 @@ fn a_proxied_turn_goes_through_the_pool_by_name() {
                 ..Behaviour::default()
             },
         );
-        t.block_on(t.core.account_allocate(1_000_000))
+        t.block_on(t.core.account_allocate("eidola", 1_000_000))
             .expect("an allocation");
         expose(&t.core, "eidola");
         let shim = t.shim.local_addr.port();
@@ -1565,7 +1615,8 @@ fn a_proxied_turn_to_an_external_backend_on_the_pool_rides_its_one_proxy() {
             "the backend's one proxy and group, for both"
         );
         let account = t.asked_during(|| {
-            t.block_on(t.core.account_balances()).expect("balances");
+            t.block_on(t.core.account_balances("eidola"))
+                .expect("balances");
         });
         assert!(
             credentials_of(&account).is_disjoint(&credentials_of(&asked)),

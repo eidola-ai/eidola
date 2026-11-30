@@ -422,6 +422,28 @@ fn every_message_formats_in_every_shipped_locale(cx: &mut TestAppContext) {
                 args.set("credentials", "set");
                 args.set("username", "reader");
                 args.set("unit", "minutes");
+                // The Backends pane's: counts a selector reads as numbers, and
+                // the sizes, hashes, paths and lists worded into its lines.
+                args.set("loaded", 1);
+                args.set("list", "base URL, trusted measurements");
+                args.set("summary", "112233…667788 · aabbcc…778899");
+                args.set("pin", "https://eidola.example/v1");
+                args.set("chord", "⇧⌘L");
+                args.set("received", "1.80 GB");
+                args.set("hashed", "1.80 GB");
+                args.set("port", "51432");
+                args.set("place", "/Users/reader/models/phi-4-mini-Q4_K_M.gguf");
+                args.set("found", "sha256:9e1d0c3b7a2f…");
+                args.set("accepted", "sha256:4f2b9c0e1d7a…");
+                args.set("models", "qwen3-8b, llama3:latest");
+                args.set("error", "permission denied");
+                args.set("row", "Base URL");
+                args.set("status", "Built-in pin");
+                // An added gateway's holdings, as a clause.
+                args.set("holdings", "an account, 1,250 credits");
+                // A direct engine's: the GPUs a measurement attests, a number
+                // a selector reads.
+                args.set("gpus", 1);
                 let formatted = i18n::format(cx, id, Some(&args));
                 assert!(
                     !formatted.is_empty() && !formatted.contains('{'),

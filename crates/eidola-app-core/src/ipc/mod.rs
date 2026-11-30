@@ -79,7 +79,15 @@ pub use serve::{Shutdown, serve_connection, serve_connection_with_shutdown};
 
 /// The protocol this build speaks. Bumped only for a breaking change to the
 /// frames or to an existing verb's shape; new verbs are additive.
-pub const PROTOCOL_VERSION: u32 = 3;
+///
+/// 4: the account and wallet verbs name the Eidola backend they are about
+/// (`backend`). A peer speaking 3 reads any parameter object for those verbs
+/// and ignores the field, so a request naming one backend would run against
+/// the default one's account or wallet: a destination selector an older peer
+/// would ignore is a breaking change. Those parameters are read strictly
+/// ([`AccountBackendParams`], [`AccountCheckoutParams`]), so a field added to
+/// them later is refused by this build rather than ignored.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The largest **request** line the app will read, in bytes.
 ///
@@ -238,19 +246,28 @@ pub enum Call {
     SpacesArchive { space_id: String },
     /// `AppCore::rename_space`.
     SpacesRename { space_id: String, title: String },
-    /// `AppCore::account_show`.
-    AccountShow,
+    /// `AppCore::account_show`. Every account and wallet verb names the
+    /// Eidola backend it is about (`backend`); `None` is the default one,
+    /// `eidola`.
+    AccountShow { backend: Option<String> },
     /// `AppCore::account_prices`.
-    AccountPrices,
+    AccountPrices { backend: Option<String> },
     /// `AppCore::account_balances`.
-    AccountBalances,
+    AccountBalances { backend: Option<String> },
     /// `AppCore::account_checkout` — the payment link. Opening it is the
     /// caller's business; a browser belongs to whoever the human is looking at.
-    AccountCheckout { price_id: String },
+    AccountCheckout {
+        price_id: String,
+        backend: Option<String>,
+    },
+    /// `AppCore::account_fingerprint` — the name of the credential pair the
+    /// backend holds now ([`crate::config::fingerprint_of`]), never the pair:
+    /// what a caller compares a checkout's `minted_for` against.
+    AccountFingerprint { backend: Option<String> },
     /// `AppCore::wallet_credentials`.
-    WalletCredentials,
+    WalletCredentials { backend: Option<String> },
     /// `AppCore::wallet_spending_credentials`.
-    WalletSpending,
+    WalletSpending { backend: Option<String> },
     /// `AppCore::wallet_lifecycle` — every credential with its lifecycle
     /// state, from **one** read of the `credential_lifecycle` view.
     ///
@@ -260,9 +277,9 @@ pub enum Call {
     /// successor atomically, so two reads either side of it can show a
     /// credential in flight *and* the successor it turned into — a pair that
     /// never existed. One view, one read, one answer.
-    WalletLifecycle,
+    WalletLifecycle { backend: Option<String> },
     /// `AppCore::recover_spending_credentials`.
-    WalletRecover,
+    WalletRecover { backend: Option<String> },
     /// `AppCore::list_backends`.
     BackendList,
     /// `AppCore::set_backend_enabled`.
@@ -287,8 +304,8 @@ pub enum Call {
     /// `AppCore::local_models_state`, beside `AppCore::running_engines`.
     ///
     /// The two travel together because they answer one question between them
-    /// and disagree apart: the state is a directory *scan*, while the registry
-    /// is what is actually running. Reading them over two round trips would
+    /// and disagree apart: the state is the added models' rows, while the
+    /// registry is what is actually running. Reading them over two round trips would
     /// let an engine start or die between the halves, and the caller's whole
     /// job with this pair is to reconcile them.
     ModelList,
@@ -304,6 +321,25 @@ pub enum Call {
     ModelUnload { id: String },
     /// `AppCore::set_local_model_pinned`.
     ModelSetPinned { id: String, pinned: bool },
+    /// `AppCore::detect_local_models` — every GGUF model the answering
+    /// process can see on this machine, with the added model each already is.
+    ModelScan,
+    /// `AppCore::add_local_model`. Answers once the file is hashed and its
+    /// row written; the hash belongs to the answering process and finishes
+    /// even if the connection does not.
+    ModelAdd {
+        spec: crate::local_models::LocalModelSpec,
+    },
+    /// `AppCore::forget_local_model`.
+    ModelForget { id: String },
+    /// `AppCore::accept_local_model_change`.
+    ModelAccept { id: String },
+    /// `AppCore::verify_local_model`.
+    ModelVerify { id: String },
+    /// `AppCore::add_local_model_folder`.
+    ModelAddFolder { path: String },
+    /// `AppCore::remove_local_model_folder`.
+    ModelRemoveFolder { path: String },
     /// `AppCore::update_check`.
     UpdateCheck,
     /// `AppCore::default_model` — which model a turn that names none will use.
@@ -365,6 +401,7 @@ pub const VERBS: &[&str] = &[
     "account.prices",
     "account.balances",
     "account.checkout",
+    "account.fingerprint",
     "wallet.credentials",
     "wallet.spending",
     "wallet.lifecycle",
@@ -381,6 +418,13 @@ pub const VERBS: &[&str] = &[
     "model.load",
     "model.unload",
     "model.set_pinned",
+    "model.scan",
+    "model.add",
+    "model.forget",
+    "model.accept",
+    "model.verify",
+    "model.add_folder",
+    "model.remove_folder",
     "update.check",
     "chat.default_model",
     "chat.stream",
@@ -430,10 +474,31 @@ pub struct SpacesRenameParams {
     pub title: String,
 }
 
-/// Parameters of `account.checkout`.
+/// Parameters of `account.checkout`. Strict: a field this build does not
+/// read may select something it would ignore, so it is refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccountCheckoutParams {
     pub price_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+}
+
+/// Parameters of the account and wallet verbs that name nothing but the
+/// Eidola backend they are about: absent (or `None`) is the default one.
+/// Strict, like [`AccountCheckoutParams`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountBackendParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+}
+
+/// The result of `account.fingerprint`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccountFingerprintResult {
+    /// `None` when the backend holds no account.
+    pub fingerprint: Option<String>,
 }
 
 /// Parameters of `backend.set_enabled`.
@@ -490,21 +555,29 @@ pub struct BackendIdParams {
     pub id: String,
 }
 
-/// Parameters of `model.download`.
-///
-/// A URL, never a catalog id: resolving an id is a lookup in a table compiled
-/// into both builds, and doing it on the caller's side keeps what was asked
-/// for and what will be fetched the same sentence.
+/// Parameters of `model.download`: a URL, which is what will be fetched.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelDownloadParams {
     pub url: String,
 }
 
 /// Parameters of the verbs that name one model (`model.delete`, `model.load`,
-/// `model.unload`).
+/// `model.unload`, `model.forget`, `model.accept`, `model.verify`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelIdParams {
     pub id: String,
+}
+
+/// Parameters of `model.add`: what detection found, or a single file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelAddParams {
+    pub spec: crate::local_models::LocalModelSpec,
+}
+
+/// Parameters of `model.add_folder` and `model.remove_folder`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelFolderParams {
+    pub path: String,
 }
 
 /// Parameters of `model.set_pinned`.
@@ -522,14 +595,15 @@ impl Call {
             Call::SpacesList { .. } => "spaces.list",
             Call::SpacesArchive { .. } => "spaces.archive",
             Call::SpacesRename { .. } => "spaces.rename",
-            Call::AccountShow => "account.show",
-            Call::AccountPrices => "account.prices",
-            Call::AccountBalances => "account.balances",
+            Call::AccountShow { .. } => "account.show",
+            Call::AccountPrices { .. } => "account.prices",
+            Call::AccountBalances { .. } => "account.balances",
             Call::AccountCheckout { .. } => "account.checkout",
-            Call::WalletCredentials => "wallet.credentials",
-            Call::WalletSpending => "wallet.spending",
-            Call::WalletLifecycle => "wallet.lifecycle",
-            Call::WalletRecover => "wallet.recover",
+            Call::AccountFingerprint { .. } => "account.fingerprint",
+            Call::WalletCredentials { .. } => "wallet.credentials",
+            Call::WalletSpending { .. } => "wallet.spending",
+            Call::WalletLifecycle { .. } => "wallet.lifecycle",
+            Call::WalletRecover { .. } => "wallet.recover",
             Call::BackendList => "backend.list",
             Call::BackendSetEnabled { .. } => "backend.set_enabled",
             Call::BackendSetTransport { .. } => "backend.set_transport",
@@ -542,6 +616,13 @@ impl Call {
             Call::ModelLoad { .. } => "model.load",
             Call::ModelUnload { .. } => "model.unload",
             Call::ModelSetPinned { .. } => "model.set_pinned",
+            Call::ModelScan => "model.scan",
+            Call::ModelAdd { .. } => "model.add",
+            Call::ModelForget { .. } => "model.forget",
+            Call::ModelAccept { .. } => "model.accept",
+            Call::ModelVerify { .. } => "model.verify",
+            Call::ModelAddFolder { .. } => "model.add_folder",
+            Call::ModelRemoveFolder { .. } => "model.remove_folder",
             Call::UpdateCheck => "update.check",
             Call::ChatDefaultModel => "chat.default_model",
             Call::ChatStream { .. } => "chat.stream",
@@ -558,16 +639,21 @@ impl Call {
     /// The call's parameters, as the frame carries them.
     pub fn params(&self) -> serde_json::Value {
         match self {
+            Call::AccountShow { backend }
+            | Call::AccountPrices { backend }
+            | Call::AccountBalances { backend }
+            | Call::AccountFingerprint { backend }
+            | Call::WalletCredentials { backend }
+            | Call::WalletSpending { backend }
+            | Call::WalletLifecycle { backend }
+            | Call::WalletRecover { backend } => serde_json::to_value(AccountBackendParams {
+                backend: backend.clone(),
+            })
+            .unwrap_or_else(|_| serde_json::json!({})),
             Call::Hello
-            | Call::AccountShow
-            | Call::AccountPrices
-            | Call::AccountBalances
-            | Call::WalletCredentials
-            | Call::WalletSpending
-            | Call::WalletLifecycle
-            | Call::WalletRecover
             | Call::BackendList
             | Call::ModelList
+            | Call::ModelScan
             | Call::UpdateCheck
             | Call::TorStatus
             | Call::SocksPool
@@ -581,7 +667,13 @@ impl Call {
             Call::SpacesRename { space_id, title } => {
                 serde_json::json!({ "space_id": space_id, "title": title })
             }
-            Call::AccountCheckout { price_id } => serde_json::json!({ "price_id": price_id }),
+            Call::AccountCheckout { price_id, backend } => {
+                serde_json::to_value(AccountCheckoutParams {
+                    price_id: price_id.clone(),
+                    backend: backend.clone(),
+                })
+                .unwrap_or_else(|_| serde_json::json!({ "price_id": price_id }))
+            }
             Call::BackendSetEnabled { id, enabled } => {
                 serde_json::json!({ "id": id, "enabled": enabled })
             }
@@ -600,8 +692,15 @@ impl Call {
             Call::BackendModels { id }
             | Call::ModelDelete { id }
             | Call::ModelLoad { id }
-            | Call::ModelUnload { id } => serde_json::json!({ "id": id }),
+            | Call::ModelUnload { id }
+            | Call::ModelForget { id }
+            | Call::ModelAccept { id }
+            | Call::ModelVerify { id } => serde_json::json!({ "id": id }),
             Call::ModelDownload { url } => serde_json::json!({ "url": url }),
+            Call::ModelAdd { spec } => serde_json::json!({ "spec": spec }),
+            Call::ModelAddFolder { path } | Call::ModelRemoveFolder { path } => {
+                serde_json::json!({ "path": path })
+            }
             Call::ModelSetPinned { id, pinned } => {
                 serde_json::json!({ "id": id, "pinned": pinned })
             }
@@ -697,39 +796,35 @@ impl Call {
                     title: p.title,
                 })
             }
-            "account.show" => {
+            "account.show"
+            | "account.prices"
+            | "account.balances"
+            | "account.fingerprint"
+            | "wallet.credentials"
+            | "wallet.spending"
+            | "wallet.lifecycle"
+            | "wallet.recover" => {
+                // An object or nothing, as for a verb with no parameters;
+                // then the one field these verbs read.
                 none(verb, params)?;
-                Ok(Call::AccountShow)
-            }
-            "account.prices" => {
-                none(verb, params)?;
-                Ok(Call::AccountPrices)
-            }
-            "account.balances" => {
-                none(verb, params)?;
-                Ok(Call::AccountBalances)
+                let backend = of::<AccountBackendParams>(verb, params)?.backend;
+                Ok(match verb {
+                    "account.show" => Call::AccountShow { backend },
+                    "account.prices" => Call::AccountPrices { backend },
+                    "account.balances" => Call::AccountBalances { backend },
+                    "account.fingerprint" => Call::AccountFingerprint { backend },
+                    "wallet.credentials" => Call::WalletCredentials { backend },
+                    "wallet.spending" => Call::WalletSpending { backend },
+                    "wallet.lifecycle" => Call::WalletLifecycle { backend },
+                    _ => Call::WalletRecover { backend },
+                })
             }
             "account.checkout" => {
                 let p: AccountCheckoutParams = of(verb, params)?;
                 Ok(Call::AccountCheckout {
                     price_id: p.price_id,
+                    backend: p.backend,
                 })
-            }
-            "wallet.credentials" => {
-                none(verb, params)?;
-                Ok(Call::WalletCredentials)
-            }
-            "wallet.spending" => {
-                none(verb, params)?;
-                Ok(Call::WalletSpending)
-            }
-            "wallet.lifecycle" => {
-                none(verb, params)?;
-                Ok(Call::WalletLifecycle)
-            }
-            "wallet.recover" => {
-                none(verb, params)?;
-                Ok(Call::WalletRecover)
             }
             "backend.list" => {
                 none(verb, params)?;
@@ -818,6 +913,34 @@ impl Call {
                     id: p.id,
                     pinned: p.pinned,
                 })
+            }
+            "model.scan" => {
+                none(verb, params)?;
+                Ok(Call::ModelScan)
+            }
+            "model.add" => {
+                let p: ModelAddParams = of(verb, params)?;
+                Ok(Call::ModelAdd { spec: p.spec })
+            }
+            "model.forget" => {
+                let p: ModelIdParams = of(verb, params)?;
+                Ok(Call::ModelForget { id: p.id })
+            }
+            "model.accept" => {
+                let p: ModelIdParams = of(verb, params)?;
+                Ok(Call::ModelAccept { id: p.id })
+            }
+            "model.verify" => {
+                let p: ModelIdParams = of(verb, params)?;
+                Ok(Call::ModelVerify { id: p.id })
+            }
+            "model.add_folder" => {
+                let p: ModelFolderParams = of(verb, params)?;
+                Ok(Call::ModelAddFolder { path: p.path })
+            }
+            "model.remove_folder" => {
+                let p: ModelFolderParams = of(verb, params)?;
+                Ok(Call::ModelRemoveFolder { path: p.path })
             }
             "update.check" => {
                 none(verb, params)?;
@@ -1001,8 +1124,8 @@ pub struct BackendModelsResult {
     pub models: Vec<crate::ModelInfo>,
 }
 
-/// The `end` payload of `model.list`: the scan and the registry, from one
-/// moment.
+/// The `end` payload of `model.list`: the added models and the registry,
+/// from one moment.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelListResult {
     pub state: crate::LocalModelsState,
@@ -1016,6 +1139,19 @@ pub struct ModelListResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelDownloadResult {
     /// The `<slug>@local` id the transfer is filling.
+    pub id: String,
+}
+
+/// The `end` payload of `model.scan`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelScanResult {
+    pub models: Vec<crate::local_models::DetectedLocalModel>,
+}
+
+/// The `end` payload of `model.add`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelAddResult {
+    /// The `<slug>@local` id the model was added as.
     pub id: String,
 }
 
@@ -1318,16 +1454,46 @@ impl WireError {
             AppError::LocalModelNotDownloaded { model } => {
                 ("LocalModelNotDownloaded", json!({ "model": model }))
             }
+            AppError::LocalModelMissing { model, path } => {
+                ("LocalModelMissing", json!({ "model": model, "path": path }))
+            }
+            AppError::LocalModelChanged {
+                model,
+                accepted_sha256,
+                found_sha256,
+            } => (
+                "LocalModelChanged",
+                json!({
+                    "model": model,
+                    "accepted_sha256": accepted_sha256,
+                    "found_sha256": found_sha256,
+                }),
+            ),
             AppError::Update { message } => ("Update", json!({ "message": message })),
             AppError::ToolLoop { message } => ("ToolLoop", json!({ "message": message })),
             AppError::RegenerationInFlight { item_id } => {
                 ("RegenerationInFlight", json!({ "item_id": item_id }))
             }
             AppError::ModelUnavailable { model } => ("ModelUnavailable", json!({ "model": model })),
+            AppError::EngineRefused { backend, refusal } => (
+                "EngineRefused",
+                json!({ "backend": backend, "refusal": refusal }),
+            ),
             AppError::ModelNoticeStale { participant_id } => (
                 "ModelNoticeStale",
                 json!({ "participant_id": participant_id }),
             ),
+            AppError::BackendHeld { backend, holdings } => (
+                "BackendHeld",
+                json!({ "backend": backend, "holdings": holdings }),
+            ),
+            AppError::BackendRestorable { backend, holdings } => (
+                "BackendRestorable",
+                json!({ "backend": backend, "holdings": holdings }),
+            ),
+            AppError::BackendDisabled { backend } => {
+                ("BackendDisabled", json!({ "backend": backend }))
+            }
         };
         Self::build(kind, e.to_string(), fields)
     }
@@ -1434,14 +1600,38 @@ impl WireError {
             "Internal" => AppError::Internal { message: msg() },
             "LocalModel" => AppError::LocalModel { message: msg() },
             "LocalModelNotDownloaded" => AppError::LocalModelNotDownloaded { model: s("model")? },
+            "LocalModelMissing" => AppError::LocalModelMissing {
+                model: s("model")?,
+                path: s("path")?,
+            },
+            "LocalModelChanged" => AppError::LocalModelChanged {
+                model: s("model")?,
+                accepted_sha256: s("accepted_sha256")?,
+                found_sha256: s("found_sha256")?,
+            },
             "Update" => AppError::Update { message: msg() },
             "ToolLoop" => AppError::ToolLoop { message: msg() },
             "RegenerationInFlight" => AppError::RegenerationInFlight {
                 item_id: s("item_id")?,
             },
             "ModelUnavailable" => AppError::ModelUnavailable { model: s("model")? },
+            "EngineRefused" => AppError::EngineRefused {
+                backend: s("backend")?,
+                refusal: serde_json::from_value(f.get("refusal")?.clone()).ok()?,
+            },
             "ModelNoticeStale" => AppError::ModelNoticeStale {
                 participant_id: s("participant_id")?,
+            },
+            "BackendHeld" => AppError::BackendHeld {
+                backend: s("backend")?,
+                holdings: serde_json::from_value(f.get("holdings")?.clone()).ok()?,
+            },
+            "BackendRestorable" => AppError::BackendRestorable {
+                backend: s("backend")?,
+                holdings: serde_json::from_value(f.get("holdings")?.clone()).ok()?,
+            },
+            "BackendDisabled" => AppError::BackendDisabled {
+                backend: s("backend")?,
             },
             _ => return None,
         })
@@ -1887,6 +2077,54 @@ impl<R: tokio::io::AsyncBufRead + Unpin> FrameReader<R> {
 mod tests {
     use super::*;
 
+    /// **Every direct-engine refusal survives the control socket** as the
+    /// typed error it was, so a client-mode surface routes on it as an
+    /// in-process one does.
+    #[test]
+    fn every_engine_refusal_round_trips() {
+        use crate::direct_engine::EngineRefusal as R;
+        for refusal in [
+            R::NoToken,
+            R::InfoUnreadable,
+            R::UnknownWeights {
+                sha256: "c".repeat(64),
+            },
+            R::UnpinnedModelName,
+            R::UnverifiedWeights,
+            R::UnboundPin {
+                sha256: "c".repeat(64),
+            },
+            R::Misconfigured {
+                status: 412,
+                error_type: "weights_hash_mismatch".into(),
+            },
+            R::Overloaded,
+            R::Failed {
+                error_type: "internal_error".into(),
+            },
+            R::Unresponsive,
+        ] {
+            let sent = AppError::EngineRefused {
+                backend: "my-node".into(),
+                refusal: refusal.clone(),
+            };
+            let wire: WireError = serde_json::from_str(
+                &serde_json::to_string(&WireError::from_app_error(&sent)).unwrap(),
+            )
+            .unwrap();
+            match wire.to_remote() {
+                RemoteError::App(AppError::EngineRefused {
+                    backend,
+                    refusal: back,
+                }) => {
+                    assert_eq!(backend, "my-node");
+                    assert_eq!(back, refusal);
+                }
+                other => panic!("{refusal:?}: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn the_socket_sits_beside_the_profile_it_speaks_for() {
         assert_eq!(
@@ -1907,7 +2145,7 @@ mod tests {
         );
         let line = String::from_utf8(encode_line(&req)).unwrap();
         let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
-        assert_eq!(value["v"], 3);
+        assert_eq!(value["v"], 4);
         assert_eq!(value["id"], 7);
         assert_eq!(value["verb"], "chat.stream");
         assert_eq!(value["params"]["prompt"], "hi");
@@ -1968,6 +2206,72 @@ mod tests {
         }
     }
 
+    /// **An account or wallet verb that names no backend is about the default
+    /// one**, and says nothing on the wire when none is named, so a caller
+    /// that never names one sends exactly what it always did; one that names
+    /// a backend is about that backend.
+    #[test]
+    fn an_account_verb_names_its_backend_or_none() {
+        let bare = Call::AccountBalances { backend: None };
+        assert_eq!(bare.params(), serde_json::json!({}));
+        assert_eq!(
+            Call::parse("account.balances", &serde_json::Value::Null).unwrap(),
+            bare
+        );
+        assert_eq!(
+            Call::parse(
+                "wallet.lifecycle",
+                &serde_json::json!({ "backend": "gateway-2" })
+            )
+            .unwrap(),
+            Call::WalletLifecycle {
+                backend: Some("gateway-2".into())
+            }
+        );
+        assert_eq!(
+            Call::AccountCheckout {
+                price_id: "p".into(),
+                backend: None
+            }
+            .params(),
+            serde_json::json!({ "price_id": "p" })
+        );
+        for shape in [
+            serde_json::json!("eidola"),
+            serde_json::json!(["eidola"]),
+            serde_json::json!(1),
+        ] {
+            assert!(
+                Call::parse("wallet.credentials", &shape).is_err(),
+                "{shape} read as parameters"
+            );
+        }
+        // A field these verbs do not read is refused, not ignored: it may
+        // select something this build would otherwise act on the default of.
+        for verb in [
+            "account.show",
+            "account.prices",
+            "account.balances",
+            "account.fingerprint",
+            "wallet.credentials",
+            "wallet.spending",
+            "wallet.lifecycle",
+            "wallet.recover",
+        ] {
+            assert!(
+                Call::parse(verb, &serde_json::json!({ "backend": "b", "account": "a" })).is_err(),
+                "{verb} ignored a field it does not read"
+            );
+        }
+        assert!(
+            Call::parse(
+                "account.checkout",
+                &serde_json::json!({ "price_id": "p", "wallet": "w" })
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn every_call_round_trips_through_its_verb_and_params() {
         let calls = [
@@ -1982,16 +2286,22 @@ mod tests {
                 space_id: "sp".into(),
                 title: "a title".into(),
             },
-            Call::AccountShow,
-            Call::AccountPrices,
-            Call::AccountBalances,
+            Call::AccountShow { backend: None },
+            Call::AccountPrices {
+                backend: Some("gateway-2".into()),
+            },
+            Call::AccountBalances { backend: None },
             Call::AccountCheckout {
                 price_id: "price_1".into(),
+                backend: Some("gateway-2".into()),
             },
-            Call::WalletCredentials,
-            Call::WalletSpending,
-            Call::WalletLifecycle,
-            Call::WalletRecover,
+            Call::AccountFingerprint { backend: None },
+            Call::WalletCredentials { backend: None },
+            Call::WalletSpending {
+                backend: Some("gateway-2".into()),
+            },
+            Call::WalletLifecycle { backend: None },
+            Call::WalletRecover { backend: None },
             Call::BackendList,
             Call::BackendSetEnabled {
                 id: "eidola".into(),
@@ -2024,6 +2334,29 @@ mod tests {
             Call::ModelSetPinned {
                 id: "m@local".into(),
                 pinned: true,
+            },
+            Call::ModelScan,
+            Call::ModelAdd {
+                spec: crate::local_models::LocalModelSpec {
+                    source: crate::local_models::LocalModelSource::Ollama,
+                    root: Some("/o".into()),
+                    locator: "llama3:latest".into(),
+                },
+            },
+            Call::ModelForget {
+                id: "m@local".into(),
+            },
+            Call::ModelAccept {
+                id: "m@local".into(),
+            },
+            Call::ModelVerify {
+                id: "m@local".into(),
+            },
+            Call::ModelAddFolder {
+                path: "/models".into(),
+            },
+            Call::ModelRemoveFolder {
+                path: "/models".into(),
             },
             Call::UpdateCheck,
             Call::ChatDefaultModel,
@@ -2225,8 +2558,35 @@ mod tests {
             AppError::LocalModelNotDownloaded {
                 model: "tiny@local".into(),
             },
+            AppError::LocalModelMissing {
+                model: "tiny@local".into(),
+                path: "/models/tiny.gguf".into(),
+            },
+            AppError::LocalModelChanged {
+                model: "tiny@local".into(),
+                accepted_sha256: "a".repeat(64),
+                found_sha256: "b".repeat(64),
+            },
             AppError::ModelNoticeStale {
                 participant_id: "agent".into(),
+            },
+            AppError::BackendHeld {
+                backend: "gateway-2".into(),
+                holdings: crate::backends::BackendHoldings {
+                    account: true,
+                    active_credits: 900,
+                    spending: 1,
+                    pending_issuances: 0,
+                    wallet_rows: 4,
+                },
+            },
+            AppError::BackendRestorable {
+                backend: "gateway-2".into(),
+                holdings: crate::backends::BackendHoldings {
+                    account: false,
+                    wallet_rows: 2,
+                    ..Default::default()
+                },
             },
         ];
         for e in &cases {
@@ -2499,15 +2859,10 @@ mod tests {
         // looking at `params` at all, so anything whatsoever rode through. `hello` is the sharp one: a malformed frame completed
         // the handshake, which is the exchange whose entire job is agreeing on
         // the protocol.
+        // The account and wallet verbs read one field strictly (see
+        // `an_account_verb_names_its_backend_or_none`).
         for verb in [
             "hello",
-            "account.show",
-            "account.prices",
-            "account.balances",
-            "wallet.credentials",
-            "wallet.spending",
-            "wallet.lifecycle",
-            "wallet.recover",
             "backend.list",
             "model.list",
             "update.check",

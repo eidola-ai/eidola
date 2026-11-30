@@ -45,7 +45,7 @@ fn test_core() -> (Arc<AppCore>, tempfile::TempDir) {
     let data_dir = dir.path().join("data");
     let core = AppCore::new(config_dir, data_dir).expect("open core");
     core.runtime()
-        .block_on(core.set_base_url("https://127.0.0.1:1/v1".into()))
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
         .unwrap();
     (Arc::new(core), dir)
 }
@@ -77,11 +77,11 @@ fn backed_stores(cx: &mut TestAppContext) -> (Stores, Backing) {
 fn launch_order_does_not_starve_models(cx: &mut TestAppContext) {
     let (stores, _backing) = backed_stores(cx);
 
-    // Launch sequence, in the order `lib.rs::run()` issues it: startup wallet
-    // recovery first, then the first chat window triggers the models refresh.
+    // A wallet recovery in flight (the Wallet pane's Recover), then the first
+    // chat window triggers the models refresh.
     stores.wallet.update(cx, |s, cx| {
-        s.refresh(cx);
-        s.recover(cx, |_, _, _| {});
+        s.refresh(eidola_app_core::EIDOLA_BACKEND_ID, cx);
+        s.recover(eidola_app_core::EIDOLA_BACKEND_ID, cx, |_, _, _| {});
     });
     stores.models.update(cx, |s, cx| s.refresh(cx));
 
@@ -98,46 +98,54 @@ fn launch_order_does_not_starve_models(cx: &mut TestAppContext) {
         );
     });
     stores.wallet.read_with(cx, |w, _| {
-        assert!(w.is_loading(), "wallet recovery is also live, concurrently")
+        assert!(
+            w.is_loading(eidola_app_core::EIDOLA_BACKEND_ID),
+            "wallet recovery is also live, concurrently"
+        )
     });
 }
 
-/// The bus bridge dispatch: a `Change::Wallet` must drive
-/// `WalletStore::refresh` (and only the wallet store). Exercises the bridge's
-/// routing logic via the `dispatch_change_for_test` seam — deterministic, no
-/// dependence on the tokio→gpui plumbing's timing (which the running app
-/// exercises). A `Lagged` (`None`) refreshes everything.
+/// The bus bridge dispatch: a `Change::Wallet` naming a gateway the wallet
+/// store holds must drive `WalletStore::refresh` for it (and only the wallet
+/// store). Exercises the bridge's routing logic via the
+/// `dispatch_change_for_test` seam — deterministic, no dependence on the
+/// tokio→gpui plumbing's timing (which the running app exercises). A
+/// `Lagged` (`None`) re-reads the local stores and the catalogs, never the
+/// account store, whose reads go to the gateways.
 #[gpui::test]
 fn bus_bridge_dispatches_wallet_change(cx: &mut TestAppContext) {
     let (stores, _backing) = backed_stores(cx);
+    let seeded = eidola_app_core::EIDOLA_BACKEND_ID;
 
-    // Idle to start: nothing refreshed yet.
-    stores.wallet.read_with(cx, |w, _| assert!(!w.is_loading()));
+    // A surface has read the seeded gateway's wallet.
+    stores.wallet.update(cx, |s, cx| s.refresh(seeded, cx));
     stores
         .account
-        .read_with(cx, |a, _| assert!(!a.balances().is_loading()));
+        .read_with(cx, |a, _| assert!(!a.balances(seeded).is_loading()));
 
     // A wallet change routes only to the wallet store.
-    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Wallet), cx));
+    cx.update(|cx| {
+        stores::dispatch_change_for_test(&stores, Some(Change::Wallet(seeded.into())), cx)
+    });
     stores.wallet.read_with(cx, |w, _| {
         assert!(
-            w.is_loading(),
+            w.is_loading(seeded),
             "a Change::Wallet must drive WalletStore::refresh"
         );
     });
     stores.account.read_with(cx, |a, _| {
         assert!(
-            !a.balances().is_loading(),
+            !a.balances(seeded).is_loading(),
             "a Change::Wallet must NOT touch the account store"
         );
     });
 
-    // A `Lagged` signal (None) refreshes everything — every store kicks a
-    // fresh load.
+    // A `Lagged` signal (None) re-reads the catalogs, and asks no gateway
+    // for an account read.
     cx.update(|cx| stores::dispatch_change_for_test(&stores, None, cx));
     stores
         .account
-        .read_with(cx, |a, _| assert!(a.balances().is_loading()));
+        .read_with(cx, |a, _| assert!(!a.balances(seeded).is_loading()));
     stores
         .models
         .read_with(cx, |m, _| assert!(m.models().is_loading()));
@@ -231,7 +239,83 @@ fn backends_op_failure_refreshes_registry(cx: &mut TestAppContext) {
         b.get("eidola").is_some()
     });
     stores.backends.read_with(cx, |b, _| {
-        assert!(b.op_error().is_some(), "the failure surfaces in op_error");
+        // Typed, and under the control that made it.
+        assert!(
+            b.op_error(&eidola_gui::stores::BackendOp::Remove("eidola".into()))
+                .is_some(),
+            "the refusal stands under the row's Remove"
+        );
+    });
+}
+
+/// **A refused removal puts its row back where the registry orders it**, not
+/// where it happened to stand: the inverse stores no position, so a sibling's
+/// removal settling in between cannot seat it out of order. The refusal stands
+/// under that row.
+#[gpui::test]
+fn a_refused_backend_removal_restores_its_row_in_registry_order(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendInfo, BackendKind};
+    use eidola_gui::stores::BackendOp;
+    let row = |id: &str, kind, created_at| BackendInfo {
+        id: id.into(),
+        kind,
+        role: (kind == eidola_app_core::BackendKind::Eidola)
+            .then_some(eidola_app_core::EidolaRole::Gateway),
+        display_name: id.into(),
+        enabled: true,
+        base_url: None,
+        has_api_key: false,
+        model_overrides: None,
+        transport: eidola_app_core::TransportSetting::DIRECT,
+        resolved_transport: eidola_app_core::BackendTransport::Direct,
+        created_at,
+    };
+    let stores = cx.update(|cx| {
+        eidola_gui::stores::Stores::stub_with(
+            eidola_gui::stores::StoresStub {
+                backends: vec![
+                    row("eidola", BackendKind::Eidola, 0),
+                    row("local", BackendKind::Local, 0),
+                    row("a", BackendKind::OpenAi, 1),
+                    row("b", BackendKind::OpenAi, 2),
+                ],
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    let ids = |cx: &mut TestAppContext| {
+        stores.backends.read_with(cx, |b, _| {
+            b.list().iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+        })
+    };
+    // Two removals leave; `a`'s is refused after `b`'s edit has applied.
+    stores.backends.update(cx, |b, cx| b.remove("a".into(), cx));
+    stores.backends.update(cx, |b, cx| b.remove("b".into(), cx));
+    assert_eq!(ids(cx), vec!["eidola", "local"]);
+    stores.backends.update(cx, |b, cx| {
+        b.refuse_remove_for_test(
+            row("a", BackendKind::OpenAi, 1),
+            eidola_app_core::error::AppError::Config {
+                message: "refused".into(),
+            },
+            cx,
+        )
+    });
+    assert_eq!(ids(cx), vec!["eidola", "local", "a"]);
+    stores.backends.update(cx, |b, cx| {
+        b.refuse_remove_for_test(
+            row("b", BackendKind::OpenAi, 2),
+            eidola_app_core::error::AppError::Config {
+                message: "refused".into(),
+            },
+            cx,
+        )
+    });
+    assert_eq!(ids(cx), vec!["eidola", "local", "a", "b"]);
+    stores.backends.read_with(cx, |b, _| {
+        assert!(b.op_error(&BackendOp::Remove("a".into())).is_some());
+        assert!(b.op_error(&BackendOp::Remove("eidola".into())).is_none());
     });
 }
 
@@ -371,22 +455,28 @@ fn refresh_supersede_cancels_predecessor(cx: &mut TestAppContext) {
     let (stores, _backing) = backed_stores(cx);
 
     // First refresh starts a task and enters Loading.
-    stores.account.update(cx, |s, cx| s.refresh_balances(cx));
-    stores
-        .account
-        .read_with(cx, |a, _| assert!(a.balances().is_loading()));
+    stores.account.update(cx, |s, cx| {
+        s.refresh_balances(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
+    stores.account.read_with(cx, |a, _| {
+        assert!(a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading())
+    });
 
     // Second refresh replaces the slot — the predecessor's `Task` is dropped
     // (cancelled). The cell is still `Loading` with exactly one live task, and
     // crucially never carries a value (no stale write could have interleaved).
-    stores.account.update(cx, |s, cx| s.refresh_balances(cx));
+    stores.account.update(cx, |s, cx| {
+        s.refresh_balances(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
     stores.account.read_with(cx, |a, _| {
         assert!(
-            a.balances().is_loading(),
+            a.balances(eidola_app_core::EIDOLA_BACKEND_ID).is_loading(),
             "the surviving (latest) task leaves the cell Loading"
         );
         assert!(
-            a.balances().value().is_none(),
+            a.balances(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none(),
             "supersede is keep-newest — no cancelled predecessor can interleave a value"
         );
     });
@@ -2421,6 +2511,7 @@ fn an_identity_switch_drops_the_previous_accounts_subscription(cx: &mut TestAppC
 
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             Loadable::loaded(SubscriptionInfo {
                 state: SubscriptionState::Active,
                 status: Some("active".into()),
@@ -2430,20 +2521,28 @@ fn an_identity_switch_drops_the_previous_accounts_subscription(cx: &mut TestAppC
         );
     });
     stores.account.read_with(cx, |s, _| {
-        assert!(s.subscription().value().is_some(), "fixture is in place");
+        assert!(
+            s.subscription(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_some(),
+            "fixture is in place"
+        );
     });
 
-    stores
-        .account
-        .update(cx, |s, cx| s.account_identity_changed(cx));
+    stores.account.update(cx, |s, cx| {
+        s.account_identity_changed(eidola_app_core::EIDOLA_BACKEND_ID, cx)
+    });
 
     stores.account.read_with(cx, |s, _| {
         assert!(
-            s.subscription().value().is_none(),
+            s.subscription(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .is_none(),
             "the previous account's standing must be gone, not merely stale"
         );
         assert!(
-            s.subscription().is_loading(),
+            s.subscription(eidola_app_core::EIDOLA_BACKEND_ID)
+                .is_loading(),
             "and the new account's standing must already be on its way"
         );
     });
@@ -2465,6 +2564,7 @@ fn a_refused_account_operation_leaves_the_subscription_alone(cx: &mut TestAppCon
 
     stores.account.update(cx, |s, cx| {
         s.set_subscription_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
             Loadable::loaded(SubscriptionInfo {
                 state: SubscriptionState::Active,
                 status: Some("active".into()),
@@ -2477,20 +2577,29 @@ fn a_refused_account_operation_leaves_the_subscription_alone(cx: &mut TestAppCon
     // Both doors an onboarding reader can take. Neither may touch the cell:
     // whether they succeed is decided in app-core, and only the success path
     // is an identity change.
-    let _create = stores
-        .account
-        .read_with(cx, |s, _| s.request_account_create(Vec::new()));
+    let _create = stores.account.read_with(cx, |s, _| {
+        s.request_account_create(eidola_app_core::EIDOLA_BACKEND_ID, Vec::new())
+    });
     let _verify = stores.account.read_with(cx, |s, _| {
-        s.request_verify_account("acct".into(), "secret".into())
+        s.request_verify_account(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            "acct".into(),
+            "secret".into(),
+        )
     });
 
     stores.account.read_with(cx, |s, _| {
         assert!(
-            matches!(s.subscription(), Loadable::Loaded { .. }),
+            matches!(
+                s.subscription(eidola_app_core::EIDOLA_BACKEND_ID),
+                Loadable::Loaded { .. }
+            ),
             "a request that may be refused must not blank the standing"
         );
         assert_eq!(
-            s.subscription().value().map(|v| v.state),
+            s.subscription(eidola_app_core::EIDOLA_BACKEND_ID)
+                .value()
+                .map(|v| v.state),
             Some(SubscriptionState::Active),
             "and it must be the same standing, untouched"
         );
@@ -4611,10 +4720,7 @@ fn a_backends_transport_refusal_stands_under_its_row_and_a_sibling_lands(cx: &mu
             display_name: String::new(),
             base_url: Some("http://127.0.0.1:9/v1".into()),
             api_key: None,
-            models_dir: None,
             model_overrides: None,
-            engine_path: None,
-            auto_start: true,
         }))
         .unwrap();
     stores.backends.update(cx, |s, cx| s.refresh(cx));

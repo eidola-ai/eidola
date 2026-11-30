@@ -33,7 +33,9 @@
 use eidola_common::architecture::Architecture;
 use tinfoil_verifier::measurement::AllowedMeasurement;
 
-pub(crate) mod file;
+/// The file's typed parse, shared with the client's build
+/// (`tinfoil_verifier::engine_pins`).
+pub(crate) use tinfoil_verifier::engine_pins as file;
 #[cfg(test)]
 pub(crate) mod manifest;
 pub mod protocol;

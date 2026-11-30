@@ -299,6 +299,50 @@ pub enum AppError {
         reason: String,
     },
 
+    /// **A disabled backend is sent nothing.** Refused where a client for it
+    /// would be built (`Inner::build_client` for an Eidola gateway,
+    /// `Inner::external_client` for an OpenAI-compatible server), so it holds
+    /// for every request, whoever asks: an account read, a terms read, a
+    /// catalog, a recovery, an issuance. Nothing was sent and nothing was
+    /// written; its account and wallet are as they were, and enabling it
+    /// again is the way back to them (credentials left in flight are
+    /// recovered then).
+    #[error(
+        "backend `{backend}` is disabled: nothing is sent to it until it is enabled again \
+         (its account and wallet are kept)"
+    )]
+    BackendDisabled { backend: String },
+
+    /// A backend was asked to be removed while it holds a linked account or
+    /// wallet rows, without the caller saying it knew
+    /// ([`crate::AppCore::remove_backend_keeping_holdings`] is the door that
+    /// does). Nothing was written; `holdings` is what it holds, read in the
+    /// removal's own transaction.
+    #[error(
+        "backend `{backend}` holds {}; removing it keeps them in this profile, out of reach \
+         until it is restored",
+        .holdings.describe()
+    )]
+    BackendHeld {
+        backend: String,
+        holdings: crate::backends::BackendHoldings,
+    },
+
+    /// A backend was asked to be added under the id of a removed one that
+    /// still holds a linked account or wallet rows. They are not handed to a
+    /// new configuration: restoring it ([`crate::AppCore::restore_backend`])
+    /// brings them back with the configuration they were made under. Nothing
+    /// was written.
+    #[error(
+        "a removed backend named `{backend}` still holds {}; restore it, or add this one \
+         under another id",
+        .holdings.describe()
+    )]
+    BackendRestorable {
+        backend: String,
+        holdings: crate::backends::BackendHoldings,
+    },
+
     /// A model notice's action (switching to newer weights, dismissing a
     /// "model updated" notice) was asked of a participant that no longer has
     /// that notice: the catalog, its model or its answers moved since the
@@ -317,16 +361,37 @@ pub enum AppError {
     #[error("local model error: {message}")]
     LocalModel { message: String },
 
-    /// A turn or chore named a model of the managed local store whose file is
-    /// not on this machine. Distinct from [`AppError::LocalModel`] so a
-    /// surface can name the model and say how to get it, rather than show a
-    /// sentence with a filesystem path in it. Nothing was sent.
+    /// A turn, chore or load named a local model this profile has not added
+    /// (never downloaded, or forgotten since). Distinct from
+    /// [`AppError::LocalModel`] so a surface can name the model and say how
+    /// to get it, rather than show a sentence with a filesystem path in it.
+    /// Nothing was sent.
     ///
-    /// **Data, not prose.** `model` is the `<slug>@local` selection; a curated
-    /// one maps back to its catalog entry through
-    /// [`crate::local_models::catalog_entry_for_model_ref`].
-    #[error("the local model `{model}` is not downloaded")]
+    /// **Data, not prose.** `model` is the `<slug>@local` selection.
+    #[error("the local model `{model}` is not downloaded or added")]
     LocalModelNotDownloaded { model: String },
+
+    /// An added local model's file is no longer where its locator leads (a
+    /// file deleted or moved, an Ollama tag removed). Not a change: nothing
+    /// is offered or loaded until the file is back or the model is
+    /// forgotten. Nothing was sent. `path` is the file it was added with.
+    #[error("the local model `{model}` is missing: nothing is at `{path}`")]
+    LocalModelMissing { model: String, path: String },
+
+    /// An added local model's file now holds bytes of another hash than the
+    /// one the reader accepted (`accepted_sha256`): a file rewritten, an
+    /// Ollama tag or a Hugging Face ref that moved. Nothing loads or offers
+    /// it until the reader accepts `found_sha256`
+    /// (`AppCore::accept_local_model_change`). Nothing was sent.
+    #[error(
+        "the local model `{model}` changed: its file's SHA-256 is now {found_sha256}, not the \
+         accepted {accepted_sha256} — accept the new file to use it"
+    )]
+    LocalModelChanged {
+        model: String,
+        accepted_sha256: String,
+        found_sha256: String,
+    },
 
     /// A self-update verification step failed.
     ///
@@ -379,6 +444,19 @@ pub enum AppError {
     /// own locale by the presentation layer.
     #[error("the backend no longer offers the model `{model}`")]
     ModelUnavailable { model: String },
+
+    /// A direct engine (an Eidola backend whose role is engine) refused a
+    /// request, or the client refused what the engine answered: no token, a
+    /// model this build's catalog does not serve, an attestation not bound to
+    /// the weights it serves, a refusal before admission (misconfigured, or
+    /// overloaded and worth retrying), a stream that failed or went silent.
+    /// Typed so a surface can say which (`refusal`), and never carrying the
+    /// token or anything the engine wrote about the prompt.
+    #[error("engine `{backend}`: {refusal}")]
+    EngineRefused {
+        backend: String,
+        refusal: crate::direct_engine::EngineRefusal,
+    },
 
     /// A second regeneration of the same post was asked for while one is still
     /// running in this process.

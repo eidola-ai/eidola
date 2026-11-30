@@ -647,7 +647,7 @@ fn concurrent_turns_each_get_their_own_credential() {
         // flip it to `spending` inside the lock, so the second must allocate a
         // fresh one — two distinct credentials.
         core.runtime()
-            .block_on(core.account_allocate(50_000))
+            .block_on(core.account_allocate("eidola", 50_000))
             .expect("seed credential");
 
         // Two concurrent blocking chats (each posts + runs a turn), driven on
@@ -748,7 +748,7 @@ fn provisioning_waits_and_succeeds_when_covering_in_flight() {
         // Seed one large active credential (the explicit allocate path issues
         // the requested amount regardless of the reported balance).
         core.runtime()
-            .block_on(core.account_allocate(1_000_000))
+            .block_on(core.account_allocate("eidola", 1_000_000))
             .expect("seed a large credential");
 
         let (a, b) = core.runtime().block_on(async {
@@ -1062,7 +1062,7 @@ fn submit_with_references_carries_the_quote_to_the_wire() {
 /// Point the space's `router_model` at a "loaded" local engine served by the
 /// mock, so the router call is a real HTTP round-trip on the zero-spend path.
 fn enable_router(core: &AppCore, mock: &chat_harness::MockServer, space: &str) {
-    core.test_register_loaded_local_model("local", chat_harness::ROUTER_SLUG, mock.port());
+    chat_harness::local_engine(core, chat_harness::ROUTER_SLUG, mock.port());
     core.runtime()
         .block_on(
             core.set_space_router_model(space.to_string(), Some(chat_harness::ROUTER_MODEL.into())),
@@ -1160,7 +1160,7 @@ fn router_selection_drops_the_participants_it_did_not_choose() {
         assert!(
             !events
                 .iter()
-                .any(|c| matches!(c, eidola_app_core::changes::Change::Wallet)),
+                .any(|c| matches!(c, eidola_app_core::changes::Change::Wallet(_))),
             "a local router spends nothing; got {events:?}"
         );
         assert_eq!(
@@ -1374,7 +1374,7 @@ fn a_remote_routers_hold_is_settled_when_the_body_read_fails() {
         );
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("wallet lifecycle");
         assert!(
             !lifecycle.iter().any(|c| c.state == "spending"),
@@ -1457,7 +1457,7 @@ fn a_remote_routers_answer_cut_short_degrades_and_settles_in_band() {
         assert_eq!(mock.refund_hits(), 0, "settled from the refund in band");
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("wallet lifecycle");
         assert!(
             !lifecycle.iter().any(|c| c.state == "spending"),
@@ -1511,7 +1511,7 @@ fn a_router_whose_model_left_the_catalog_degrades_without_substituting() {
         );
         let lifecycle = core
             .runtime()
-            .block_on(core.wallet_lifecycle())
+            .block_on(core.wallet_lifecycle("eidola"))
             .expect("wallet lifecycle");
         assert!(
             lifecycle.iter().all(|c| c.state != "spending"),

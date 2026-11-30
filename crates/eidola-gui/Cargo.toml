@@ -64,6 +64,8 @@ unic-langid = "0.9"
 # tree via gpui; the workspace avoids a chrono dependency.
 libc = "0.2"
 serde_json = "1"
+# The launch spread of added gateways' catalog fetches.
+rand_core = { version = "0.6", features = ["getrandom"] }
 # `signal` backs the windowless mode's SIGTERM/SIGINT → `cx.quit()` bridge
 # (`lifecycle::install_signal_quit`); `time` its bounded engine teardown and the
 # control socket's bounded accept retry. `net` + `io-util` + `rt` are the
