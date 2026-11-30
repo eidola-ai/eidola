@@ -160,6 +160,10 @@ pub struct QwenCpuExecutor {
     /// `[slot][group][logical block]`.
     tables: Vec<Vec<Vec<u32>>>,
     tails: Vec<crate::qwen::state::SlotTail>,
+    /// Per slot (buffer `slot`), the DeltaNet layers' states where its last row's host
+    /// tokens ended, so the next row starts from them rather than folding its tail from
+    /// the base. Allocated once at full size, overwritten in place, zeroed by `ResetSlot`.
+    live: StatePool,
     hiddens: Vec<Hiddens>,
     steps: u64,
     zero_log: Vec<(u64, u32, u32)>,
@@ -308,6 +312,7 @@ impl QwenCpuExecutor {
                     )
                 })
                 .collect(),
+            live: StatePool::new(&c.deltanet, deltanet.len(), slots),
             hiddens: (0..slots)
                 .map(|_| Hiddens::new(k as usize + 1, c.hidden_size))
                 .collect(),
@@ -420,6 +425,7 @@ impl QwenCpuExecutor {
         let s = slot as usize;
         self.tables[s].iter().flatten().all(|&b| b == NULL_BLOCK)
             && self.tails[s].is_zero()
+            && self.live.is_zero(slot)
             && self.hiddens[s].is_zero()
     }
 
@@ -455,6 +461,7 @@ impl QwenCpuExecutor {
             g.fill(NULL_BLOCK);
         }
         self.tails[s].reset();
+        self.live.zero(slot);
         self.hiddens[s].reset();
     }
 
@@ -810,14 +817,23 @@ impl QwenCpuExecutor {
             }
         }
 
-        // 1. The states at `c`: the base folded over the tail, storing the boundaries the
-        //    fold passes.
+        // 1. The states at `c`: the slot's live state (where its last row's host tokens
+        //    ended) or else its base, folded over the tail to `c`, storing the boundaries
+        //    the fold passes. The live state serves when it lies between the base and `c`
+        //    and no boundary to store lies at or before it.
         let mut snaps: BTreeMap<u32, Vec<DeltaNetState>> = BTreeMap::new();
-        let mut states = self.load_base(base, base_len);
         let kept: Vec<TailEntry> = (base_len..row.c)
             .map(|pos| self.tails[slot as usize].entry(pos))
             .collect();
-        for (i, entry) in kept.iter().enumerate() {
+        let live = self
+            .live
+            .holds(slot)
+            .filter(|&l| l >= base_len && l <= row.c && write_lens.iter().all(|&w| w > l));
+        let (mut states, from) = match live {
+            Some(l) => (self.live.read(slot, l), l),
+            None => (self.load_base(base, base_len), base_len),
+        };
+        for (i, entry) in kept.iter().enumerate().skip((from - base_len) as usize) {
             self.advance(&mut states, entry);
             let len = base_len + i as u32 + 1;
             if write_lens.contains(&len) {
@@ -829,6 +845,7 @@ impl QwenCpuExecutor {
         let toks = row.toks.clone();
         let (normed_a, inputs_a) =
             self.target(slot, row.c, &toks, &mut states, &write_lens, &mut snaps)?;
+        self.live.write(slot, e_end, &states);
         for w in &row.writes {
             let s = snaps
                 .remove(&w.len)
