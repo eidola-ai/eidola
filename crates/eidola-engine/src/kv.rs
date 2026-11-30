@@ -1608,6 +1608,7 @@ impl KvManager {
         }
         assert_eq!(self.map.len(), self.entries.len());
         self.check_hit_points();
+        self.check_state_victims();
         assert_eq!(
             self.lru.len(),
             self.entries
@@ -1733,6 +1734,36 @@ impl KvManager {
             self.entries.len(),
             "an entry outside every root's tree"
         );
+    }
+
+    /// The snapshots a pressed state pool reclaims, and their order, are those a scan
+    /// of every entry finds.
+    fn check_state_victims(&self) {
+        let Some(p) = self.state else {
+            return;
+        };
+        for host in [false, true] {
+            if host && self.host.is_empty() {
+                continue;
+            }
+            let mut by_entries: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.shield == 0)
+                .filter_map(|(&eid, e)| {
+                    let b = if host { e.host[p] } else { e.blocks[p] };
+                    let pool = &self.pools[p];
+                    let idle = host || (pool.idle(b) && !pool.landing[b as usize]);
+                    (b != NULL_STATE && idle).then_some((e.state_used, e.state_rank, eid, b))
+                })
+                .collect();
+            by_entries.sort_unstable();
+            assert_eq!(
+                self.state_victims(p, host),
+                by_entries,
+                "the state pool's reclaim order disagrees with the entries (host {host})"
+            );
+        }
     }
 
     fn check_host_tier(&self) {
@@ -2105,17 +2136,26 @@ impl KvManager {
 
     /// Idle snapshots on the device (`host` false) or the host tier, in the order they
     /// are reclaimed: least recently used first, then by retention point, as
-    /// `(last use, rank, entry, buffer)`. None an admission is promoting into.
+    /// `(last use, rank, entry, buffer)`. None an admission is promoting into. Found
+    /// through the pool's holders, so the cost is the state pool's size and not the
+    /// cache's: few entries hold a snapshot.
     fn state_victims(&self, p: usize, host: bool) -> Vec<(Millis, u8, EntryId, u32)> {
-        let mut out: Vec<_> = self
-            .entries
+        let pool = &self.pools[p];
+        let holders = if host {
+            &self.host[p].holder
+        } else {
+            &pool.holder
+        };
+        let mut out: Vec<_> = holders
             .iter()
-            .filter(|(_, e)| e.shield == 0)
-            .filter_map(|(&eid, e)| {
-                let b = if host { e.host[p] } else { e.blocks[p] };
-                let pool = &self.pools[p];
-                let idle = host || (pool.idle(b) && !pool.landing[b as usize]);
-                (b != NULL_STATE && idle).then_some((e.state_used, e.state_rank, eid, b))
+            .enumerate()
+            .skip(1)
+            .filter(|&(b, &eid)| {
+                eid != NO_ENTRY && (host || (pool.idle(b as u32) && !pool.landing[b]))
+            })
+            .filter_map(|(b, &eid)| {
+                let e = &self.entries[&eid];
+                (e.shield == 0).then_some((e.state_used, e.state_rank, eid, b as u32))
             })
             .collect();
         out.sort_unstable();
