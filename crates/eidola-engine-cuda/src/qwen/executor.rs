@@ -118,23 +118,41 @@ pub struct QwenCudaExecutorConfig {
     pub graphs: CudaGraphs,
 }
 
-/// A device allocation and what keeps it.
+/// A device allocation, its size and what keeps it.
 struct Alloc {
     addr: u64,
+    bytes: usize,
     _keep: Box<dyn Any>,
 }
 
 impl Alloc {
     fn new<D: QwenDevice>(dev: &D, bytes: usize) -> Result<Alloc> {
-        let (addr, keep) = dev.alloc(bytes.max(8))?;
-        Ok(Alloc { addr, _keep: keep })
+        let bytes = bytes.max(8);
+        let (addr, keep) = dev.alloc(bytes)?;
+        Ok(Alloc {
+            addr,
+            bytes,
+            _keep: keep,
+        })
     }
 }
 
-/// Host-tier memory.
+/// Host-tier memory, and its size.
 struct HostAlloc {
     ptr: *mut u8,
+    bytes: usize,
     _keep: Box<dyn Any>,
+}
+
+impl HostAlloc {
+    fn new<D: QwenDevice>(dev: &D, bytes: usize) -> Result<HostAlloc> {
+        let (ptr, keep) = dev.alloc_host(bytes)?;
+        Ok(HostAlloc {
+            ptr,
+            bytes,
+            _keep: keep,
+        })
+    }
 }
 
 /// The model's dimensions, as the kernels take them.
@@ -361,8 +379,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             for p in &pools {
                 let bytes = cfg.host_blocks as usize
                     * (p.block_bytes + p.tap_bytes * usize::from(p.taps.is_some()));
-                let (ptr, keep) = dev.alloc_host(bytes)?;
-                host_pools.push(HostAlloc { ptr, _keep: keep });
+                host_pools.push(HostAlloc::new(&dev, bytes)?);
             }
         }
         let data_bytes = dn_layers * dims.layer_floats() * 4;
@@ -372,8 +389,10 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         let image_stride = (data_bytes + 4).next_multiple_of(lcm(256, row));
         let states = Alloc::new(&dev, cfg.state_buffers as usize * image_stride)?;
         let host_states = if tiered {
-            let (ptr, keep) = dev.alloc_host(cfg.host_state_buffers as usize * image_stride)?;
-            Some(HostAlloc { ptr, _keep: keep })
+            Some(HostAlloc::new(
+                &dev,
+                cfg.host_state_buffers as usize * image_stride,
+            )?)
         } else {
             None
         };
@@ -1955,6 +1974,59 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         ranges
     }
 
+    /// Zeroes every allocation that can hold request data, whole, and waits for it: what
+    /// the idle scrub covers, the KV pools with their taps (live plaintext KV included),
+    /// the state buffers, every slot's live image, tail and kept states, and the host
+    /// tier. Every block, buffer and slot is left as a new executor's: for teardown
+    /// (dropping the executor runs it) and tests.
+    pub fn scrub_all(&mut self) -> Result<()> {
+        let mut ranges = self.idle_ranges();
+        for p in &self.pools {
+            ranges.push((p.data.addr, p.data.bytes));
+            if let Some(t) = &p.taps {
+                ranges.push((t.addr, t.bytes));
+            }
+        }
+        for a in [
+            &self.states,
+            &self.live,
+            &self.tails_conv,
+            &self.tails_ab,
+            &self.hiddens,
+        ] {
+            ranges.push((a.addr, a.bytes));
+        }
+        for (a, n) in ranges {
+            // SAFETY: ranges of live allocations of this executor.
+            unsafe { self.dev.zero(a, n)? };
+        }
+        self.dev.synchronize()?;
+        for h in self.host_pools.iter().chain(&self.host_states) {
+            // SAFETY: the whole host allocation; the queue has drained, so no copy
+            // reads or writes it.
+            unsafe { std::ptr::write_bytes(h.ptr, 0, h.bytes) };
+        }
+        for slot in &mut self.tables {
+            for g in slot {
+                g.fill(NULL_BLOCK);
+            }
+        }
+        self.slots.fill(SlotRec::default());
+        for flags in self
+            .kv_encrypted
+            .iter_mut()
+            .chain(&mut self.host_kv_encrypted)
+        {
+            flags.fill(false);
+        }
+        self.state_encrypted.fill(false);
+        self.host_state_encrypted.fill(false);
+        self.state_tags.fill(0);
+        self.host_state_tags.fill(0);
+        self.had_rows = false;
+        Ok(())
+    }
+
     /// Idle scrubs run so far.
     pub fn idle_scrubs(&self) -> u64 {
         self.idle_scrubs
@@ -2111,6 +2183,15 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             return Err(CudaError::new(format!("state save status {status:#x}")));
         }
         self.set_tag(buffer, len)
+    }
+}
+
+/// Dropping the executor zeroes everything [`QwenCudaExecutor::scrub_all`] covers before
+/// the memory is freed. Best effort: on a failed device the writes fail too, and the
+/// memory is freed as it is.
+impl<D: QwenDevice> Drop for QwenCudaExecutor<D> {
+    fn drop(&mut self) {
+        let _ = self.scrub_all();
     }
 }
 

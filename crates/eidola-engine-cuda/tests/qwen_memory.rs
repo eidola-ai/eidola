@@ -10,7 +10,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use eidola_engine::executor::{
     Executor, Maintenance, SeqEntry, StateRow, StateWrite, StepAux, StepInput, TableUpdate,
 };
+use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::sampling::SamplingParams;
+use eidola_engine::secret::KvKey;
 use eidola_engine::spec::NULL_STATE;
 use eidola_engine_cuda::qwen::host::HostDevice;
 use eidola_engine_cuda::qwen::{CudaGraphs, QwenCudaExecutor};
@@ -215,4 +217,85 @@ fn a_grown_step_table_is_freed_zeroed() {
     ex.execute(&prefill(&ex, 2, &rng.tokens(64, VOCAB), 6, Some(2)))
         .expect("a larger step still");
     assert_eq!(counters.dirty_frees(), 0);
+}
+
+/// Slot 0 prefilled and its state at 4 saved, then that state and one of its blocks
+/// demoted to the host tier as ciphertext in a step that prefills slot 1: live KV, state
+/// buffers, tails, kept states, scratch and both host tiers all hold data.
+fn used(ex: &mut Ex) {
+    let mut rng = TestRng(13);
+    let state = ex.state_pool_index();
+    ex.execute(&prefill(ex, 0, &rng.tokens(6, VOCAB), 1, None))
+        .expect("the prefill");
+    let save = Maintenance::SaveState {
+        slot: 0,
+        len: 4,
+        buffer: 1,
+    };
+    ex.execute(&rowless(ex, vec![save])).expect("the save");
+    let nonce = KvNonce::from_words([1, 2, 3]);
+    let mut step = prefill(ex, 1, &rng.tokens(5, VOCAB), 3, None);
+    step.kv_keys = vec![KvKey::from_bytes([7; 32])];
+    for (group, block) in [(0, 1), (state, 1)] {
+        step.maintenance.push(Maintenance::Encrypt {
+            group,
+            block,
+            key: 0,
+            nonce,
+        });
+        step.maintenance.push(Maintenance::Demote {
+            group,
+            block,
+            host: 2,
+        });
+    }
+    ex.execute(&step).expect("the demotions");
+    assert!(ex.host_block_is_encrypted(0, 2) && ex.host_block_is_encrypted(state, 2));
+    assert!(!ex.scratch_is_zero() && !ex.block_is_zero(0, 3));
+}
+
+/// `scrub_all` leaves every block, state buffer, slot, scratch buffer and host block
+/// zero and the executor as a new one, which then runs a step.
+#[test]
+fn the_scrub_leaves_a_new_executor() {
+    let Some(lib) = qwen_common::library() else {
+        return;
+    };
+    let mut ex = executor(qwen_common::host_device(lib), 3, 4);
+    used(&mut ex);
+    ex.scrub_all().expect("the scrub");
+    let spec = ex.spec().clone();
+    let state = spec.state.as_ref().expect("state");
+    assert!(ex.scratch_is_zero());
+    for (g, group) in (0..).zip(&spec.kv_groups) {
+        assert!((1..group.num_blocks).all(|b| ex.block_is_zero(g, b)));
+        assert!((1..group.host_blocks).all(|h| ex.host_block_is_zero(g, h)));
+    }
+    let pool = ex.state_pool_index();
+    assert!((1..state.num_buffers).all(|b| ex.block_is_zero(pool, b)));
+    assert!((1..state.host_buffers).all(|h| ex.host_block_is_zero(pool, h)));
+    assert!((0..spec.num_state_slots).all(|s| ex.slot_state_is_zero(s)));
+    used(&mut ex);
+}
+
+/// Dropping the executor frees no allocation holding request data: a used executor
+/// leaves exactly the allocations a new one does holding anything but zeros (the
+/// weights and the scratch's constants).
+#[test]
+fn dropping_the_executor_frees_only_constants_unzeroed() {
+    let Some(lib) = qwen_common::library() else {
+        return;
+    };
+    let dirty = |run: &dyn Fn(&mut Ex)| {
+        let dev = qwen_common::host_device(lib.clone());
+        let counters = dev.counters();
+        let mut ex = executor(dev, 3, 4);
+        run(&mut ex);
+        assert_eq!(counters.dirty_frees(), 0, "freed while it runs");
+        drop(ex);
+        counters.dirty_frees()
+    };
+    let constants = dirty(&|_| {});
+    assert!(constants > 0, "the weights are not zeros");
+    assert_eq!(dirty(&used), constants);
 }
