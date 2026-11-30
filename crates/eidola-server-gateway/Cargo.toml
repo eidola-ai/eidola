@@ -17,6 +17,7 @@ local-dev = []
 
 [[example]]
 name = "local_gateway"
+path = "examples/local_gateway.rs"
 required-features = ["local-dev"]
 
 [[bin]]
