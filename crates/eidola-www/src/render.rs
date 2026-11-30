@@ -376,6 +376,7 @@ mod tests {
             source_raw: None,
             markdown_path: None,
             summary: None,
+            images: Vec::new(),
         }
     }
 

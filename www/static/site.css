@@ -84,6 +84,7 @@ body {
   :root.circadian-ready .site-header,
   :root.circadian-ready a,
   :root.circadian-ready pre,
+  :root.circadian-ready .code-block,
   :root.circadian-ready code,
   :root.circadian-ready blockquote,
   :root.circadian-ready blockquote::before,
@@ -167,24 +168,100 @@ main.prose {
   padding: 24px 24px 96px;
   font-family: "Newsreader", Georgia, serif;
   font-optical-sizing: auto;
-  font-size: 17px;
+  font-size: var(--prose-size);
   line-height: 1.65;
 }
 
-/* Block rhythm: the app's 1.5rem paragraph gap, split half above and
- * half below each block. Headings get extra space above — the one
- * deliberate deviation, for scannable docs. */
+/* The app's vertical rhythm (crates/gpui-markdown-editor, `MarkdownStyle`
+ * and the prose style in crates/eidola-theme/src/prose.rs), in its own
+ * units: every gap is a multiple of the 17px body size, never of the
+ * page's rem.
+ *   --block-gap  between blocks: 1.5 × the body size.
+ *   --item-gap   between a list's items, and between blocks inside an
+ *                item: the block gap × 0.35 (`list_item_gap_factor`).
+ *   --nest-gap   where a list or quote begins or ends inside an item: the
+ *                item gap plus half the body size (`container_boundary_gap`).
+ * Headings get extra space above — the one deliberate deviation, for
+ * scannable docs. */
+.prose {
+  --prose-size: 17px;
+  --block-gap: calc(var(--prose-size) * 1.5);
+  --item-gap: calc(var(--block-gap) * 0.35);
+  --nest-gap: calc(var(--item-gap) + var(--prose-size) * 0.5);
+}
+
 .prose p,
 .prose ul,
 .prose ol,
 .prose pre,
 .prose blockquote,
 .prose table {
-  margin: 1.5rem 0;
+  margin: var(--block-gap) 0;
+}
+
+/* Lists: an item's text starts 8px plus its list's widest marker in, as
+ * the app's marker strip does (`list_indent` + the shaped marker). The
+ * widths are Newsreader's advances at 17px, in em so they scale with it:
+ * "- " is 0.5645em, each tabular digit 0.55em and ". " 0.442em; the
+ * generator classes an ordered list by its widest number's digit count
+ * (a class: the page's content security policy refuses inline styles). The
+ * marker sits in that strip against the text, muted, a bullet at every
+ * depth, as the app paints it. */
+.prose ul {
+  padding-left: calc(8px + 0.5645em);
+  list-style-type: "• ";
+}
+
+.prose ol {
+  --marker-digits: 1;
+  padding-left: calc(8px + var(--marker-digits) * 0.55em + 0.442em);
+}
+
+.prose ol.digits-2 { --marker-digits: 2; }
+.prose ol.digits-3 { --marker-digits: 3; }
+.prose ol.digits-4 { --marker-digits: 4; }
+.prose ol.digits-5 { --marker-digits: 5; }
+
+.prose li::marker {
+  color: var(--muted-foreground);
+}
+
+/* A task's checkbox is its marker, as the app paints it, in a strip as
+ * wide as "- [ ] " (1.6435em) — the app indents a list holding any task
+ * for the marker its source spells. The real checkbox stays in the page
+ * for what reads it aloud, out of sight. */
+.prose ul.tasks {
+  padding-left: calc(8px + 1.6435em);
+}
+
+.prose li.task {
+  list-style-type: "☐ ";
+}
+
+.prose li.task.done {
+  list-style-type: "☑ ";
+}
+
+.prose li.task > input[type="checkbox"],
+.prose li.task > p:first-child > input[type="checkbox"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .prose li {
-    margin: 0.75rem 0;
+  margin: var(--item-gap) 0;
+}
+
+.prose li :where(p, pre, table) {
+  margin: var(--item-gap) 0;
+}
+
+.prose li :where(ul, ol, blockquote) {
+  margin: var(--nest-gap) 0;
 }
 
 .prose h1,
@@ -221,6 +298,15 @@ main.prose {
   font-weight: 500;
 }
 
+/* Emphasized CJK, as the app sets it: upright, a dot under each character
+ * (着重号), while Latin in the same emphasis stays italic. The generator
+ * wraps the CJK runs, by the app's own rule. */
+.prose .cjk-em {
+  font-style: normal;
+  text-emphasis: filled dot;
+  text-emphasis-position: under right;
+}
+
 .prose a {
   color: var(--link);
   text-decoration: underline;
@@ -240,19 +326,43 @@ main.prose {
   font-size: 1em;
 }
 
-/* Fenced blocks keep the data-mono face. */
-.prose pre {
-  font-family: ui-monospace, Menlo, Consolas, monospace;
-  font-size: 13px;
-  line-height: 1.55;
-  padding: 14px 16px;
-  overflow-x: auto;
+/* A code block as the app draws one (the editor's code block in read
+ * mode): Menlo at the app's 14px mono size on the body's leading, on the
+ * muted ground with rounded corners, a label row naming the language
+ * above the code and an empty row below it, and the code itself on a
+ * strip 4% darker (`code_block_content_background`) running the block's
+ * full width. 12px pads the block and the strip (`code_block_padding`,
+ * `code_block_content_padding_y`). The generator writes the markup. */
+.prose .code-block {
+  margin: var(--block-gap) 0;
   background: var(--muted);
-  border: 1px solid var(--border);
   border-radius: var(--radius);
+  font-family: Menlo, ui-monospace, Consolas, monospace;
+  font-size: 14px;
+  line-height: 1.65;
 }
 
-.prose pre code {
+.prose .code-label {
+  box-sizing: border-box;
+  height: calc(12px + 1.65em);
+  padding: 12px 12px 0;
+  white-space: pre;
+  overflow: hidden;
+}
+
+.prose .code-label:last-child {
+  padding: 0 12px 12px;
+}
+
+.prose .code-block pre {
+  margin: 0;
+  padding: 12px;
+  overflow-x: auto;
+  background: hsl(from var(--muted) h s calc(l - 4));
+  font: inherit;
+}
+
+.prose .code-block code {
   font: inherit;
 }
 
@@ -311,6 +421,11 @@ main.prose {
   padding: 6px 16px 6px 0;
 }
 
+/* A column's alignment, as a class: the content security policy refuses
+ * the `style` attribute pulldown-cmark would set. */
+.prose .align-center { text-align: center; }
+.prose .align-right { text-align: right; }
+
 .prose th {
   font-weight: 600;
   border-bottom: 1px solid var(--border);
@@ -332,6 +447,54 @@ main.prose {
 
 .prose img {
   max-width: 100%;
+}
+
+/* --- Math ------------------------------------------------------------------ */
+/* Typeset at build time as the app typesets it (crates/eidola-www/src/
+ * math.rs, RaTeX, the editor's typesetter): inline SVG whose glyphs are
+ * text in the KaTeX faces below (OFL-1.1; licence and notice beside them,
+ * published from the RaTeX crate that ships them). A formula alone in its
+ * paragraph is a block, at the column's left, as the app sets it; LaTeX
+ * that does not typeset shows as its source with muted delimiters. */
+@font-face { font-family: "KaTeX_Main"; src: url(/assets/fonts/katex/KaTeX_Main-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Main"; src: url(/assets/fonts/katex/KaTeX_Main-Bold.ttf) format("truetype"); font-weight: 700; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Main"; src: url(/assets/fonts/katex/KaTeX_Main-Italic.ttf) format("truetype"); font-weight: 400; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_Main"; src: url(/assets/fonts/katex/KaTeX_Main-BoldItalic.ttf) format("truetype"); font-weight: 700; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_Math"; src: url(/assets/fonts/katex/KaTeX_Math-Italic.ttf) format("truetype"); font-weight: 400; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_Math"; src: url(/assets/fonts/katex/KaTeX_Math-BoldItalic.ttf) format("truetype"); font-weight: 700; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_AMS"; src: url(/assets/fonts/katex/KaTeX_AMS-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Caligraphic"; src: url(/assets/fonts/katex/KaTeX_Caligraphic-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Caligraphic"; src: url(/assets/fonts/katex/KaTeX_Caligraphic-Bold.ttf) format("truetype"); font-weight: 700; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Fraktur"; src: url(/assets/fonts/katex/KaTeX_Fraktur-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Fraktur"; src: url(/assets/fonts/katex/KaTeX_Fraktur-Bold.ttf) format("truetype"); font-weight: 700; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_SansSerif"; src: url(/assets/fonts/katex/KaTeX_SansSerif-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_SansSerif"; src: url(/assets/fonts/katex/KaTeX_SansSerif-Bold.ttf) format("truetype"); font-weight: 700; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_SansSerif"; src: url(/assets/fonts/katex/KaTeX_SansSerif-Italic.ttf) format("truetype"); font-weight: 400; font-style: italic; font-display: block; }
+@font-face { font-family: "KaTeX_Script"; src: url(/assets/fonts/katex/KaTeX_Script-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Typewriter"; src: url(/assets/fonts/katex/KaTeX_Typewriter-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Size1"; src: url(/assets/fonts/katex/KaTeX_Size1-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Size2"; src: url(/assets/fonts/katex/KaTeX_Size2-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Size3"; src: url(/assets/fonts/katex/KaTeX_Size3-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "KaTeX_Size4"; src: url(/assets/fonts/katex/KaTeX_Size4-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
+
+/* An inline formula that hangs below the baseline: the formula over an
+ * empty SVG as deep, the column's baseline the formula's bottom edge. */
+.prose .math-inline {
+  display: inline-flex;
+  flex-direction: column;
+}
+
+.prose .math-display {
+  margin: var(--block-gap) 0;
+  overflow-x: auto;
+}
+
+.prose .math-display svg {
+  display: block;
+}
+
+.prose .math-source .math-delim {
+  color: var(--muted-foreground);
 }
 
 /* --- Diagrams ------------------------------------------------------------ */
@@ -669,6 +832,7 @@ main.prose {
 }
 
 .post-list li {
+  margin: 0.75rem 0;
   padding: 1.25rem 0;
 }
 

@@ -2810,6 +2810,7 @@ impl SpaceView {
                         MarkdownEditor::new(&editor)
                             .style(style)
                             .disabled(true)
+                            .hide_frontmatter(true)
                             .fragment(fragment.range.clone()),
                     ),
             )

@@ -10,12 +10,44 @@
 use std::ops::Range;
 
 use pulldown_cmark::{
-    Alignment, CodeBlockKind, Event, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, MetadataBlockKind, Options, Parser, Tag,
+    TagEnd,
 };
 
-use crate::syntax::{ListKind, NodeKind, SyntaxNode, TableAlignment};
+use crate::syntax::{Alert, AlertKind, ListKind, NodeKind, SyntaxNode, TableAlignment};
 
-pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
+/// The `<!-- … -->` comments in an HTML block's source (an unclosed one
+/// runs to the block's end, as HTML reads it). Raw HTML holds no markdown,
+/// so a plain scan is the whole rule.
+fn html_comments(source: &str, range: &Range<usize>) -> Vec<Range<usize>> {
+    let text = &source[range.clone()];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(open) = text[at..].find("<!--") {
+        let start = at + open;
+        let end = text[start + 4..]
+            .find("-->")
+            .map_or(text.len(), |close| start + 4 + close + 3);
+        out.push(range.start + start..range.start + end);
+        at = end;
+    }
+    out
+}
+
+/// What smart punctuation printed for `source`, when it printed something
+/// else: text made only of the characters it produces, over source made
+/// only of the characters it reads. An escape or an entity also prints
+/// text unlike its source, but never one of these characters from these
+/// bytes (`\"` prints a straight `"`), so the two cannot be confused.
+pub(crate) fn typographic_display(source: &str, text: &str) -> Option<String> {
+    let produced = |c: char| matches!(c, '‘' | '’' | '“' | '”' | '–' | '—' | '…');
+    let read = |c: char| matches!(c, '\'' | '"' | '-' | '.');
+    (source != text && !text.is_empty() && text.chars().all(produced) && source.chars().all(read))
+        .then(|| text.to_string())
+}
+
+/// The options every parse of the editor's markdown runs with.
+pub(crate) fn options() -> Options {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     // Recognize GFM task list markers (`- [ ] todo`, `- [x] done`)
@@ -45,7 +77,69 @@ pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     // `BlockKind::Table` and `crate::table` owns the line/cell
     // geometry the editing rules operate on.
     opts.insert(Options::ENABLE_TABLES);
+    // GFM alerts (`> [!NOTE]` …), the same option the website renders
+    // them with, so the two agree on what is one. Pulldown reports the
+    // kind on the blockquote's start tag and consumes the tag line;
+    // the walker records where the tag sits (`NodeKind::BlockQuote`'s
+    // `alert`). Today the option enables nothing else.
+    opts.insert(Options::ENABLE_GFM);
+    // Smart punctuation, as the website renders it: pulldown reports
+    // each curled quote, joined dash run and ellipsis as a text event of
+    // its own over the source bytes it replaces, which the walker keeps
+    // as `NodeKind::Typographic` (`typographic_display`).
+    opts.insert(Options::ENABLE_SMART_PUNCTUATION);
+    // Heading attributes (`# Title {#id .class}`), as the website takes
+    // them: the walker hides the attribute block with the `#`s
+    // (`mark_heading_attributes`).
+    opts.insert(Options::ENABLE_HEADING_ATTRIBUTES);
+    // Footnotes (`[^label]` and `[^label]: note`), as the website renders
+    // them, numbered in the same order (`Walker::footnote_number`).
+    opts.insert(Options::ENABLE_FOOTNOTES);
+    opts
+}
 
+/// Each top-level indented code block in `markdown`, as the source range
+/// it covers and the code it holds (its lines without their indent). The
+/// editor renders indented code as a paragraph; paste rewrites these as
+/// fenced blocks (`update::canonicalize_paste_markdown`), the code the
+/// website would show. Frontmatter is read as [`parse`] reads it, as
+/// metadata kept byte for byte, so an indented line in it is not code.
+pub(crate) fn indented_code_blocks(markdown: &str) -> Vec<(Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut current: Option<(Range<usize>, String)> = None;
+    let body = body_start(markdown);
+    for (event, range) in Parser::new_ext(&markdown[body..], options()).into_offset_iter() {
+        let range = range.start + body..range.end + body;
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) if depth == 0 => {
+                current = Some((range, String::new()));
+            }
+            Event::Text(text) if current.is_some() => {
+                if let Some((_, code)) = current.as_mut() {
+                    code.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) if current.is_some() => {
+                out.extend(current.take());
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where the document's body starts: past its frontmatter, if it opens
+/// with one, or at 0. Everything that reads the body as markdown starts
+/// here, as [`parse`] does.
+pub(crate) fn body_start(markdown: &str) -> usize {
+    frontmatter(markdown, options()).map_or(0, |node| node.range.end)
+}
+
+pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
+    let opts = options();
     let mut walker = Walker::new(markdown);
     let frontmatter = frontmatter(markdown, opts);
     let body_start = frontmatter.as_ref().map_or(0, |node| node.range.end);
@@ -111,6 +205,20 @@ struct Walker<'a> {
     source: &'a str,
     stack: Vec<Frame>,
     output: Vec<SyntaxNode>,
+    /// Footnote labels in the order they first appeared; a label's number
+    /// is its position plus one.
+    footnotes: Vec<String>,
+}
+
+/// A footnote label as pulldown-cmark identifies it: case-insensitive,
+/// whitespace runs collapsed. The website keys its numbers the same way
+/// (`crates/eidola-www/src/markdown.rs`, `number_footnotes`).
+fn footnote_key(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 impl<'a> Walker<'a> {
@@ -119,6 +227,22 @@ impl<'a> Walker<'a> {
             source,
             stack: Vec::new(),
             output: Vec::new(),
+            footnotes: Vec::new(),
+        }
+    }
+
+    /// The number of the footnote `label`, numbering a new label next —
+    /// pulldown's own order, so the website numbers it the same. Labels
+    /// are one label as pulldown matches them: case aside, and any run of
+    /// whitespace one space (`[^A]` is the note `[^a]:`).
+    fn footnote_number(&mut self, label: &str) -> usize {
+        let key = footnote_key(label);
+        match self.footnotes.iter().position(|l| *l == key) {
+            Some(i) => i + 1,
+            None => {
+                self.footnotes.push(key);
+                self.footnotes.len()
+            }
         }
     }
 
@@ -130,7 +254,13 @@ impl<'a> Walker<'a> {
         match event {
             Event::Start(tag) => self.start(tag, range),
             Event::End(end) => self.end(end),
-            Event::Text(_) => self.commit_leaf(SyntaxNode::new(NodeKind::Text, range)),
+            Event::Text(text) => {
+                let kind = match typographic_display(&self.source[range.clone()], &text) {
+                    Some(display) => NodeKind::Typographic { display },
+                    None => NodeKind::Text,
+                };
+                self.commit_leaf(SyntaxNode::new(kind, range));
+            }
             Event::SoftBreak => self.commit_leaf(SyntaxNode::new(NodeKind::SoftBreak, range)),
             Event::HardBreak => self.commit_leaf(SyntaxNode::new(NodeKind::HardBreak, range)),
             Event::Code(_) => {
@@ -147,6 +277,16 @@ impl<'a> Walker<'a> {
             }
             Event::Rule => self.commit_leaf(SyntaxNode::new(NodeKind::ThematicBreak, range)),
             Event::TaskListMarker(checked) => self.set_task_marker(checked, &range),
+            Event::InlineHtml(html) if html.starts_with("<!--") => {
+                self.commit_leaf(SyntaxNode::new(NodeKind::HtmlComment, range));
+            }
+            Event::FootnoteReference(label) => {
+                let number = self.footnote_number(&label);
+                self.commit_leaf(SyntaxNode::new(
+                    NodeKind::FootnoteReference { number },
+                    range,
+                ));
+            }
             // For now, anything we don't model becomes plain text so cursor
             // geometry on the source bytes still works.
             _ => self.commit_leaf(SyntaxNode::new(NodeKind::Text, range)),
@@ -156,8 +296,17 @@ impl<'a> Walker<'a> {
     fn start(&mut self, tag: Tag<'_>, range: Range<usize>) {
         match tag {
             Tag::Paragraph => self.push_frame(SyntaxNode::new(NodeKind::Paragraph, range)),
-            Tag::Heading { level, .. } => {
-                let kind = self.heading_kind(level as u8, &range);
+            Tag::Heading {
+                level,
+                id,
+                classes,
+                attrs,
+            } => {
+                let has_attributes = id.is_some() || !classes.is_empty() || !attrs.is_empty();
+                let mut kind = self.heading_kind(level as u8, &range);
+                if has_attributes {
+                    self.mark_heading_attributes(&mut kind, &range);
+                }
                 self.push_frame(SyntaxNode::new(kind, range));
             }
             Tag::CodeBlock(CodeBlockKind::Fenced(lang)) => {
@@ -170,11 +319,8 @@ impl<'a> Walker<'a> {
                 // works on the source bytes.
                 self.push_frame(SyntaxNode::new(NodeKind::Paragraph, range));
             }
-            Tag::BlockQuote(_) => {
-                // Alerts (Note / Tip / Important / Warning / Caution) are
-                // a GFM extension we don't render specially yet — they
-                // collapse to a plain blockquote.
-                let kind = self.blockquote_kind(&range);
+            Tag::BlockQuote(alert) => {
+                let kind = self.blockquote_kind(&range, alert);
                 self.push_frame(SyntaxNode::new(kind, range));
             }
             Tag::List(start) => {
@@ -281,6 +427,33 @@ impl<'a> Walker<'a> {
                     range,
                 ));
             }
+            Tag::HtmlBlock => {
+                let comments = html_comments(self.source, &range);
+                self.push_frame(SyntaxNode::new(NodeKind::HtmlBlock { comments }, range));
+            }
+            Tag::FootnoteDefinition(label) => {
+                let number = self.footnote_number(&label);
+                // `[^label]:` and the spaces after it, up to the note. The
+                // separator is the colon after the label's closing bracket:
+                // a label may hold a colon of its own (`[^a:b]`) and an
+                // escaped bracket (`[^a\]b]`).
+                let bytes = self.source.as_bytes();
+                let mut end = range.start;
+                while end < range.end && bytes[end] != b']' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                end = (end + 2).min(range.end);
+                while end < range.end && (bytes[end] == b' ' || bytes[end] == b'\t') {
+                    end += 1;
+                }
+                self.push_frame(SyntaxNode::new(
+                    NodeKind::FootnoteDefinition {
+                        number,
+                        marker_range: range.start..end,
+                    },
+                    range,
+                ));
+            }
             // Unhandled containers — treat as a paragraph for now so children
             // still flow through. A future phase will add real handling.
             _ => self.push_frame(SyntaxNode::new(NodeKind::Paragraph, range)),
@@ -337,6 +510,39 @@ impl<'a> Walker<'a> {
         let end = r.end.min(self.source.len());
         let start = r.start.min(end);
         &self.source[start..end]
+    }
+
+    /// A heading's attribute block (`# Title {#id .class}`) is markup, as
+    /// the website treats it (it becomes the heading's id and class): a
+    /// delimiter hidden with the `#`s, its leading whitespace included,
+    /// and taken out of the content.
+    fn mark_heading_attributes(&self, kind: &mut NodeKind, range: &Range<usize>) {
+        let NodeKind::Heading {
+            content_range,
+            delimiter_ranges,
+            ..
+        } = kind
+        else {
+            return;
+        };
+        let line_end = self
+            .slice(range)
+            .find('\n')
+            .map_or(range.end, |i| range.start + i);
+        let line = &self.source[content_range.start.min(line_end)..line_end];
+        // A CRLF line's `\r` is its ending, not its content.
+        let trimmed = line.trim_end_matches([' ', '\t', '\r']);
+        if !trimmed.ends_with('}') {
+            return;
+        }
+        let Some(open) = trimmed.rfind('{') else {
+            return;
+        };
+        let base = content_range.start.min(line_end);
+        let block_end = base + trimmed.len();
+        let ws_start = base + trimmed[..open].trim_end_matches([' ', '\t']).len();
+        delimiter_ranges.push(ws_start..block_end);
+        content_range.end = content_range.end.min(ws_start);
     }
 
     fn heading_kind(&self, level: u8, range: &Range<usize>) -> NodeKind {
@@ -539,15 +745,49 @@ impl<'a> Walker<'a> {
     /// lines (paragraph continuations without a `>` for this depth)
     /// contribute no entry; the renderer treats them as regular content
     /// lines, which is what CommonMark intends.
-    fn blockquote_kind(&self, range: &Range<usize>) -> NodeKind {
+    fn blockquote_kind(&self, range: &Range<usize>, alert: Option<BlockQuoteKind>) -> NodeKind {
         let outer_depth = self
             .stack
             .iter()
             .filter(|f| matches!(f.node.kind, NodeKind::BlockQuote { .. }))
             .count();
+        let prefix_ranges = self.blockquote_prefix_ranges(range, outer_depth);
+        let alert = alert.and_then(|kind| {
+            let tag_range = self.alert_tag_range(range)?;
+            Some(Alert {
+                kind: match kind {
+                    BlockQuoteKind::Note => AlertKind::Note,
+                    BlockQuoteKind::Tip => AlertKind::Tip,
+                    BlockQuoteKind::Important => AlertKind::Important,
+                    BlockQuoteKind::Warning => AlertKind::Warning,
+                    BlockQuoteKind::Caution => AlertKind::Caution,
+                },
+                tag_range,
+            })
+        });
         NodeKind::BlockQuote {
-            prefix_ranges: self.blockquote_prefix_ranges(range, outer_depth),
+            prefix_ranges,
+            alert,
         }
+    }
+
+    /// Where an alert's `[!KIND]` tag sits: the first `[!` on the quote's
+    /// opening line, from where the quote starts, through the `]` that
+    /// closes it. The quote's own range starts at its `>` even mid-line
+    /// (`- > [!NOTE]`, where no prefix range is collected for the opening
+    /// line), so the search never looks at a later line's brackets.
+    /// Pulldown has already decided the line is an alert tag; this only
+    /// locates its bytes.
+    fn alert_tag_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        let bytes = self.source.as_bytes();
+        let from = range.start;
+        let line_end = bytes[from..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |i| from + i);
+        let start = from + bytes[from..line_end].windows(2).position(|w| w == b"[!")?;
+        let end = start + bytes[start..line_end].iter().position(|&b| b == b']')? + 1;
+        Some(start..end)
     }
 
     /// Locate the marker bytes (e.g. `- `, `* `, `1. `) that introduce
@@ -705,10 +945,20 @@ impl<'a> Walker<'a> {
     fn link_delimiters(&self, range: &Range<usize>) -> (Vec<Range<usize>>, Range<usize>) {
         let bytes = self.source.as_bytes();
         let len = range.end.saturating_sub(range.start);
+        // An autolink (`<https://…>`, `<a@b.c>`): its angle brackets
+        // are its delimiters, so they hide as the website drops them.
+        if len >= 2
+            && bytes.get(range.start).copied() == Some(b'<')
+            && bytes.get(range.end - 1).copied() == Some(b'>')
+        {
+            return (
+                vec![range.start..range.start + 1, range.end - 1..range.end],
+                range.start + 1..range.end - 1,
+            );
+        }
         if len < 2 || bytes.get(range.start).copied() != Some(b'[') {
-            // Autolinks (`<https://…>`) and other unusual shapes —
-            // fall back to a no-delimiter span so cursor geometry
-            // still works on the bytes.
+            // Other unusual shapes fall back to a no-delimiter span so
+            // cursor geometry still works on the bytes.
             return (Vec::new(), range.clone());
         }
         // Find the matching `]` — first unescaped `]` after the
@@ -793,7 +1043,15 @@ impl<'a> Walker<'a> {
     /// (immediately after the bullet) and hides them as task-marker
     /// chrome separately from the bullet's own hide pass.
     fn set_task_marker(&mut self, checked: bool, _marker_range: &Range<usize>) {
-        let Some(frame) = self.stack.last_mut() else {
+        // A tight item reports its marker directly; a loose one (items a
+        // blank line apart) reports it as the first thing in the item's
+        // paragraph. Either way the task belongs to the item.
+        let depth = self.stack.len();
+        let item = match self.stack.last().map(|f| &f.node.kind) {
+            Some(NodeKind::Paragraph) if depth >= 2 => depth - 2,
+            _ => depth.wrapping_sub(1),
+        };
+        let Some(frame) = self.stack.get_mut(item) else {
             return;
         };
         let NodeKind::ListItem { task, .. } = &mut frame.node.kind else {
@@ -1111,7 +1369,7 @@ mod tests {
         let nodes = parse(src);
         assert_eq!(nodes.len(), 1);
         match &first(&nodes).kind {
-            NodeKind::BlockQuote { prefix_ranges } => {
+            NodeKind::BlockQuote { prefix_ranges, .. } => {
                 assert_eq!(prefix_ranges.len(), 2);
                 assert_eq!(&src[prefix_ranges[0].clone()], "> ");
                 assert_eq!(&src[prefix_ranges[1].clone()], "> ");
@@ -1130,7 +1388,7 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         let outer = first(&nodes);
         match &outer.kind {
-            NodeKind::BlockQuote { prefix_ranges } => {
+            NodeKind::BlockQuote { prefix_ranges, .. } => {
                 assert_eq!(prefix_ranges.len(), 1);
                 assert_eq!(&src[prefix_ranges[0].clone()], "> ");
                 assert_eq!(prefix_ranges[0], 0..2);
@@ -1143,7 +1401,7 @@ mod tests {
             .find(|c| matches!(c.kind, NodeKind::BlockQuote { .. }))
             .expect("inner blockquote child");
         match &inner.kind {
-            NodeKind::BlockQuote { prefix_ranges } => {
+            NodeKind::BlockQuote { prefix_ranges, .. } => {
                 assert_eq!(prefix_ranges.len(), 1);
                 assert_eq!(&src[prefix_ranges[0].clone()], "> ");
                 assert_eq!(prefix_ranges[0], 2..4);
@@ -1159,7 +1417,7 @@ mod tests {
         let src = "> a\n>\n> b\n";
         let nodes = parse(src);
         match &first(&nodes).kind {
-            NodeKind::BlockQuote { prefix_ranges } => {
+            NodeKind::BlockQuote { prefix_ranges, .. } => {
                 assert_eq!(prefix_ranges.len(), 3);
                 assert_eq!(&src[prefix_ranges[0].clone()], "> ");
                 assert_eq!(&src[prefix_ranges[1].clone()], ">");
@@ -1489,5 +1747,105 @@ mod tests {
                 .any(|c| matches!(c.kind, NodeKind::InlineMath { .. })),
             "no math construct inside inline code"
         );
+    }
+
+    // ---- GFM alerts --------------------------------------------------
+
+    fn alert_of(node: &SyntaxNode) -> Option<&Alert> {
+        match &node.kind {
+            NodeKind::BlockQuote { alert, .. } => alert.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_alert_quote_records_its_kind_and_tag() {
+        let src = "> [!NOTE]\n> Body\n";
+        let nodes = parse(src);
+        let quote = first(&nodes);
+        let alert = alert_of(quote).expect("an alert");
+        assert_eq!(alert.kind, AlertKind::Note);
+        assert_eq!(&src[alert.tag_range.clone()], "[!NOTE]");
+        // Pulldown consumes the tag line: the one child is the body.
+        assert_eq!(quote.children.len(), 1);
+        assert_eq!(&src[quote.children[0].range.clone()], "Body\n");
+    }
+
+    #[test]
+    fn an_alert_tag_is_case_insensitive() {
+        let src = "> [!warning]\n> Careful.\n";
+        let alert = alert_of(first(&parse(src))).cloned().expect("an alert");
+        assert_eq!(alert.kind, AlertKind::Warning);
+        assert_eq!(&src[alert.tag_range], "[!warning]");
+    }
+
+    #[test]
+    fn a_tag_with_text_after_it_is_a_plain_quote() {
+        // Pulldown (and GitHub) need the tag alone on its line.
+        let src = "> [!NOTE] not alone\n> Body\n";
+        assert!(alert_of(first(&parse(src))).is_none());
+        assert!(alert_of(first(&parse("> Plain\n"))).is_none());
+    }
+
+    #[test]
+    fn a_nested_alert_finds_its_tag_past_the_outer_prefix() {
+        let src = "> > [!TIP]\n> > Inner\n";
+        let outer = first(&parse(src)).clone();
+        assert!(alert_of(&outer).is_none());
+        let inner = outer
+            .children
+            .iter()
+            .find(|c| matches!(c.kind, NodeKind::BlockQuote { .. }))
+            .expect("inner quote");
+        let alert = alert_of(inner).expect("an alert");
+        assert_eq!(alert.kind, AlertKind::Tip);
+        assert_eq!(&src[alert.tag_range.clone()], "[!TIP]");
+    }
+
+    #[test]
+    fn an_alert_opening_after_a_list_marker_finds_its_own_tag() {
+        // No prefix range is collected for the opening line (the `>`
+        // follows `- `), and the body's brackets are not the tag.
+        let src = "- > [!WARNING]\n  > Set [mode] to safe\n";
+        fn find_quote(nodes: &[SyntaxNode]) -> Option<&SyntaxNode> {
+            nodes.iter().find_map(|n| {
+                if matches!(n.kind, NodeKind::BlockQuote { .. }) {
+                    Some(n)
+                } else {
+                    find_quote(&n.children)
+                }
+            })
+        }
+        let tree = parse(src);
+        let quote = find_quote(&tree).expect("the quote");
+        let alert = alert_of(quote).expect("an alert");
+        assert_eq!(alert.kind, AlertKind::Warning);
+        assert_eq!(&src[alert.tag_range.clone()], "[!WARNING]");
+    }
+
+    #[test]
+    fn a_footnote_label_is_one_label_whatever_its_case() {
+        let mut walker = Walker::new("");
+        assert_eq!(walker.footnote_number("A"), 1);
+        assert_eq!(walker.footnote_number("a"), 1);
+        assert_eq!(walker.footnote_number("Two  Words"), 2);
+        assert_eq!(walker.footnote_number("two words"), 2);
+    }
+
+    #[test]
+    fn smart_punctuation_is_typographic_and_escapes_are_not() {
+        assert_eq!(typographic_display("'", "’").as_deref(), Some("’"));
+        assert_eq!(typographic_display("----", "––").as_deref(), Some("––"));
+        // An escape prints a straight quote, an entity a character of its
+        // own: neither is smart punctuation.
+        assert_eq!(typographic_display("\\\"", "\""), None);
+        assert_eq!(typographic_display("&quot;", "\""), None);
+        assert_eq!(typographic_display("'", "'"), None);
+        let tree = parse("it's");
+        let para = &tree[0];
+        assert!(para.children.iter().any(|n| matches!(
+            &n.kind,
+            NodeKind::Typographic { display } if display == "’" && n.range == (2..3)
+        )));
     }
 }

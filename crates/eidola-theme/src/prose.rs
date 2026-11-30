@@ -22,7 +22,8 @@ pub const PROSE_PARAGRAPH_GAP: f32 = 1.5;
 /// size/leading with a size-led heading ramp (h1 2.5× … h4 1.125×) at a
 /// uniform Medium (500) weight — size carries the hierarchy — and Courier-New
 /// inline code (its x-height matches Newsreader's, where Menlo reads too
-/// large). Mirrors the website's prose ramp (`www/static/site.css`).
+/// large) set straight into the line with no chip behind it, as the website
+/// sets it. Mirrors the website's prose (`www/static/site.css`).
 /// `from_theme` seeds the system font + theme colors, so we override the
 /// family back to Newsreader for narrative content.
 ///
@@ -47,7 +48,20 @@ pub fn prose_style(cx: &gpui::App, font_scale: f32) -> MarkdownStyle {
         })
         .heading_weight(|_| FontWeight::MEDIUM)
         .highlight_color(quoted_passage_wash(cx))
-        .inline_code_font_family("Courier New");
+        .inline_code_font_family("Courier New")
+        .inline_code_background(gpui::transparent_black())
+        // A quote's 2px rule at the column's edge, its text a 16px pad
+        // further in: the website's `blockquote`.
+        .blockquote_border_width(px(2.))
+        .blockquote_border_inset(px(0.))
+        .blockquote_indent(px(2. + 16.));
+    // Tables at the website's 15px on 1.5 leading.
+    style.table_font_size_factor = 15. / 17.;
+    style.table_line_height = Some(1.5);
+    // A CJK emphasis dot under the descenders, where the website's
+    // `text-emphasis-position: under` sets it: Newsreader descends
+    // 0.265em, and the dot's center sits 0.17em past that.
+    style.emphasis_dot_baseline_offset_factor = 0.435;
     style.font_family = crate::FONT_FAMILY.into();
     style
 }

@@ -497,3 +497,58 @@ fn a_fragment_selects_only_what_it_paints(cx: &mut TestAppContext) {
         "the document's end is the fragment's end"
     );
 }
+
+/// A paragraph wrapped in its source reads as one paragraph, as the website
+/// joins it: one laid-out line, its rows wherever the width breaks them, a
+/// space where the source broke, and a hard break still a break.
+#[gpui::test]
+fn a_soft_wrapped_paragraph_reads_as_one_line(cx: &mut TestAppContext) {
+    let markdown = "first half of a sentence \n   and its second half\n\n\
+        > quoted first half\n> quoted second half\n\n\
+        a hard  \nbreak";
+    let (vcx, editor) = open_readonly_editor(cx, markdown);
+    let lines = editor.read_with(&vcx, |e, _| e.debug_line_source_geometry());
+    let line_of = |needle: &str| {
+        let at = markdown.find(needle).expect("in the source");
+        lines
+            .iter()
+            .position(|(s, en, ..)| *s <= at && at < *en)
+            .expect("laid out")
+    };
+    assert_eq!(line_of("first half"), line_of("its second half"));
+    assert_eq!(line_of("quoted first"), line_of("quoted second"));
+    assert_ne!(
+        line_of("a hard"),
+        line_of("break"),
+        "a hard break still breaks"
+    );
+}
+
+/// A task in a loose list (items a blank line apart) is still a task:
+/// pulldown reports its marker inside the item's paragraph rather than
+/// directly in the item.
+#[test]
+fn a_loose_task_item_is_a_task() {
+    let markdown = "- [ ] one\n\n- [x] two\n";
+    let state = EditorState::with_markdown(markdown);
+    let tree = gpui_markdown_editor::parse(&state.markdown);
+    let tasks: Vec<Option<bool>> = tree[0]
+        .children
+        .iter()
+        .filter_map(|n| match n.kind {
+            gpui_markdown_editor::NodeKind::ListItem { task, .. } => Some(task),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tasks, vec![Some(false), Some(true)]);
+    // …and its `[ ] ` bytes are the checkbox, not text.
+    let spec = gpui_markdown_editor::render::render_readonly(&state, &tree);
+    let one = markdown.find("one").unwrap();
+    let block = spec
+        .blocks
+        .iter()
+        .find(|b| b.source_range.contains(&one))
+        .expect("the item's block");
+    let bracket = markdown.find("[ ]").unwrap();
+    assert!(block.has_hidden_range(bracket..bracket + 4), "{block:?}");
+}

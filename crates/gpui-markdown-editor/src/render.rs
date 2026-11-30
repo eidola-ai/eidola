@@ -54,7 +54,7 @@ use crate::render_spec::{
     RenderSpec, Substitution,
 };
 use crate::state::{EditorState, Selection};
-use crate::syntax::{ListKind, NodeKind, SyntaxNode};
+use crate::syntax::{Alert, ListKind, NodeKind, SyntaxNode};
 
 /// Build a [`RenderSpec`] for the editor's current state.
 ///
@@ -132,6 +132,22 @@ fn render_with_cursor(state: &EditorState, tree: &[SyntaxNode], cursor: CursorRa
     }
     promote_embeds(&mut real_blocks, &state.markdown, &state.embeds);
     let mut blocks = inject_empty_paragraphs(&state.markdown, tree, cursor, real_blocks);
+    // Read-only, a block of nothing but HTML comments takes no room, as
+    // the website prints nothing for it. It is dropped only now, after
+    // the empty-paragraph pass has counted it as a block: dropped earlier,
+    // the newlines around it read as a blank row.
+    if cursor == CursorRange::nowhere() {
+        let mut silent = Vec::new();
+        comment_only_html_blocks(tree, &state.markdown, &mut silent);
+        if !silent.is_empty() {
+            // By containment: the pass above trims a block to its content.
+            blocks.retain(|b| {
+                !silent
+                    .iter()
+                    .any(|r| r.start <= b.source_range.start && b.source_range.end <= r.end)
+            });
+        }
+    }
     let bytes = state.markdown.as_bytes();
     merge_hard_break_continuations(&mut blocks, bytes);
     let verbatim = collect_verbatim_ranges(tree);
@@ -142,6 +158,27 @@ fn render_with_cursor(state: &EditorState, tree: &[SyntaxNode], cursor: CursorRa
         merge_hidden_ranges(&mut block.hidden_ranges);
     }
     RenderSpec { blocks }
+}
+
+/// Drop a document's front matter (the `---`/`+++` block at byte 0 the
+/// parser projects to a code block) from a finished render, as the website
+/// drops a page's: for a host showing the document read-only, where the
+/// metadata is not the reader's to see (`MarkdownEditor::hide_frontmatter`).
+/// The block is removed whole, after the render's own passes, so the blank
+/// line after it reads as nothing rather than as a row.
+pub fn hide_frontmatter(spec: &mut RenderSpec, source: &str) {
+    if !(source.starts_with("---") || source.starts_with("+++")) {
+        return;
+    }
+    let tree = crate::parser::parse(source);
+    let Some(end) = tree
+        .first()
+        .filter(|n| n.range.start == 0 && matches!(n.kind, NodeKind::CodeBlock { .. }))
+        .map(|n| n.range.end)
+    else {
+        return;
+    };
+    spec.blocks.retain(|b| b.source_range.start >= end);
 }
 
 /// Mark the CJK sub-ranges of every emphasized run for 着重号 dots.
@@ -380,6 +417,21 @@ fn collect_verbatim_ranges(tree: &[SyntaxNode]) -> Vec<Range<usize>> {
                     out.push(closer.clone());
                 }
             }
+            // Raw HTML is literal: an HTML block shows its source as
+            // written, as the website prints it (entities in it stay
+            // spelled out), and a comment hides — a substitution inside
+            // one would draw over the hide, putting `&#83;…` back on the
+            // page as letters.
+            NodeKind::HtmlBlock { .. } | NodeKind::HtmlComment => {
+                out.push(node.range.clone());
+            }
+            // A heading's markers and its `{#id .class}` attribute block
+            // hide; an entity in the attributes would draw over the hide.
+            NodeKind::Heading {
+                delimiter_ranges, ..
+            } => {
+                out.extend(delimiter_ranges.iter().cloned());
+            }
             NodeKind::Image {
                 delimiter_ranges, ..
             } => {
@@ -582,7 +634,7 @@ fn merge_hidden_ranges(ranges: &mut Vec<Range<usize>>) {
     *ranges = merged;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CursorRange {
     start: usize,
     end: usize,
@@ -651,9 +703,19 @@ fn render_node(
         NodeKind::Paragraph => render_paragraph(node, source, cursor, containers, out),
         NodeKind::Heading { .. } => render_heading(node, cursor, containers, out),
         NodeKind::CodeBlock { .. } => render_code_block(node, source, cursor, containers, out),
-        NodeKind::BlockQuote { prefix_ranges } => {
-            render_blockquote(node, prefix_ranges, tree, source, cursor, containers, out)
-        }
+        NodeKind::BlockQuote {
+            prefix_ranges,
+            alert,
+        } => render_blockquote(
+            node,
+            prefix_ranges,
+            alert.as_ref(),
+            tree,
+            source,
+            cursor,
+            containers,
+            out,
+        ),
         NodeKind::List { kind } => render_list(node, *kind, tree, source, cursor, containers, out),
         NodeKind::ThematicBreak => render_thematic_break(node, source, cursor, containers, out),
         // Top-level DisplayMath — pulldown emits `$$..$$` constructs
@@ -671,8 +733,138 @@ fn render_node(
         NodeKind::Table { alignments } => {
             render_table(node, alignments, source, cursor, containers, out)
         }
+        NodeKind::HtmlBlock { comments } => {
+            render_html_block(node, comments, cursor, containers, out)
+        }
+        NodeKind::FootnoteDefinition {
+            number,
+            marker_range,
+        } => render_footnote_definition(
+            node,
+            *number,
+            marker_range,
+            tree,
+            source,
+            cursor,
+            containers,
+            out,
+        ),
         // Anything else at top level — nothing to do yet.
         _ => {}
+    }
+}
+
+/// A block of raw HTML: its text as written, as a paragraph — the editor
+/// renders no HTML, and neither does the website — with its comments
+/// hidden while the caret is outside them and dimmed while it is inside.
+/// Read-only, a block of nothing but comments takes no room at all, as the
+/// website prints nothing for it (`comment_only_html_blocks`).
+fn render_html_block(
+    node: &SyntaxNode,
+    comments: &[Range<usize>],
+    cursor: CursorRange,
+    containers: &[Container],
+    out: &mut Vec<RenderBlock>,
+) {
+    let mut block = RenderBlock::new(node.range.clone(), BlockKind::Paragraph);
+    block.containers = containers.to_vec();
+    for comment in comments {
+        hide_html_comment(comment, cursor, &mut block);
+    }
+    out.push(block);
+}
+
+/// The ranges of the HTML blocks in `tree` that hold nothing but comments.
+fn comment_only_html_blocks(tree: &[SyntaxNode], source: &str, out: &mut Vec<Range<usize>>) {
+    for node in tree {
+        if let NodeKind::HtmlBlock { comments } = &node.kind {
+            let mut at = node.range.start;
+            let mut only_comments = true;
+            for c in comments {
+                only_comments &= source[at..c.start].trim().is_empty();
+                at = c.end;
+            }
+            only_comments &= source[at.min(node.range.end)..node.range.end]
+                .trim()
+                .is_empty();
+            if only_comments {
+                out.push(node.range.clone());
+            }
+        }
+        comment_only_html_blocks(&node.children, source, out);
+    }
+}
+
+/// An HTML comment: hidden, or dimmed under the caret.
+fn hide_html_comment(range: &Range<usize>, cursor: CursorRange, block: &mut RenderBlock) {
+    if cursor.overlaps(range) {
+        block.inlines.push(InlineRun {
+            source_range: range.clone(),
+            style: InlineStyle::dimmed(),
+        });
+    } else {
+        block.hidden_ranges.push(range.clone());
+    }
+}
+
+/// The superscript digits a footnote's number is shown in (`¹²³`), in
+/// the app as on the website, which writes the same characters.
+pub fn superscript(number: usize) -> String {
+    number
+        .to_string()
+        .chars()
+        .map(|d| match d {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            _ => '⁹',
+        })
+        .collect()
+}
+
+/// A footnote definition: its blocks as any others, the first taking the
+/// `[^label]:` marker, shown as the note's superscript number while the
+/// caret is outside the note and dimmed while it is inside.
+#[allow(clippy::too_many_arguments)]
+fn render_footnote_definition(
+    node: &SyntaxNode,
+    number: usize,
+    marker_range: &Range<usize>,
+    tree: &[SyntaxNode],
+    source: &str,
+    cursor: CursorRange,
+    containers: &[Container],
+    out: &mut Vec<RenderBlock>,
+) {
+    let first = out.len();
+    for child in &node.children {
+        render_node(child, tree, source, cursor, containers, out);
+    }
+    if out.len() == first {
+        // A note with nothing in it: the marker alone, as a paragraph.
+        let mut block = RenderBlock::new(node.range.clone(), BlockKind::Paragraph);
+        block.containers = containers.to_vec();
+        out.push(block);
+    }
+    let block = &mut out[first];
+    block.source_range.start = block.source_range.start.min(marker_range.start);
+    if cursor.overlaps(&node.range) {
+        block.inlines.push(InlineRun {
+            source_range: marker_range.clone(),
+            style: InlineStyle::dimmed(),
+        });
+    } else {
+        block.hidden_ranges.push(marker_range.clone());
+        block.substitutions.push(crate::render_spec::Substitution {
+            source_range: marker_range.clone(),
+            display: format!("{} ", superscript(number)),
+        });
     }
 }
 
@@ -704,15 +896,19 @@ fn render_table(
     let trimmed_end = block_content_end_excl(bytes, &node.range).max(node.range.start);
     let block_range = node.range.start..trimmed_end;
 
-    if !containers.is_empty() {
-        // Nested fallback: raw source lines, standard chain hiding.
+    // A table inside a quote or a list item is a grid while the caret is
+    // elsewhere, as the website shows it; with the caret inside it is its
+    // raw source lines, since the table editing rules are top-level only
+    // (`crate::table::table_at`) — so what edits as a table is exactly
+    // what renders as one while edited.
+    if !containers.is_empty() && cursor.overlaps(&block_range) {
         let mut block = RenderBlock::new(block_range, BlockKind::Paragraph);
         block.containers = containers.to_vec();
         out.push(block);
         return;
     }
 
-    let geometry = crate::table::geometry_from_range(source, node.range.clone(), alignments);
+    let geometry = crate::table::geometry_in(source, node.range.clone(), alignments, containers);
     // Inclusive overlap on the trimmed range — a cursor touching
     // either end of the construct flips to edit mode (the shared
     // click-to-edit rule; see `emit_display_math_block`).
@@ -730,6 +926,7 @@ fn render_table(
             cursor_row,
         },
     );
+    block.containers = containers.to_vec();
 
     // Chrome visibility: every byte of a row's line that is not cell
     // content is chrome — the leading `| `, each ` | `, the trailing
@@ -1038,6 +1235,8 @@ fn render_paragraph(
     let mut block = RenderBlock::new(node.range.clone(), BlockKind::Paragraph);
     block.containers = containers.to_vec();
     collect_inlines(node, cursor, &mut block);
+    join_soft_breaks(node, &mut block);
+    block.soft_breaks.sort_unstable();
     out.push(block);
 }
 
@@ -1117,9 +1316,11 @@ fn sole_image_child(node: &SyntaxNode) -> Option<&SyntaxNode> {
 /// flips on each unclaimed marker. A claimed marker resets it back
 /// to `true` (a parsed paragraph effectively occupies the same role
 /// the second-of-pair would).
+#[allow(clippy::too_many_arguments)]
 fn render_blockquote(
     node: &SyntaxNode,
     prefix_ranges: &[Range<usize>],
+    alert: Option<&Alert>,
     tree: &[SyntaxNode],
     source: &str,
     cursor: CursorRange,
@@ -1133,14 +1334,23 @@ fn render_blockquote(
     // when painting overlay markers.
     let level = containers.len();
     let mut child_chain = containers.to_vec();
-    child_chain.push(Container::BlockQuote { cursor_inside });
+    child_chain.push(Container::BlockQuote {
+        cursor_inside,
+        alert: alert.map(|a| a.kind),
+        start: node.range.start,
+    });
 
     let start = out.len();
+    let bytes = source.as_bytes();
+    // An alert's tag line belongs to no child (pulldown consumes it),
+    // so it gets a leaf of its own before the prefix loop below, which
+    // then finds it for the line's `>` marker like any other leaf.
+    if let Some(alert) = alert {
+        out.push(render_alert_title(alert, bytes, cursor, &child_chain));
+    }
     for child in &node.children {
         render_node(child, tree, source, cursor, &child_chain, out);
     }
-
-    let bytes = source.as_bytes();
     // **Same-line opening marker.** The parser's
     // `blockquote_prefix_ranges` walks each line from `line_start`
     // looking for `>` past `outer_depth` indent / `>` segments — but
@@ -1268,6 +1478,36 @@ fn render_blockquote(
     // distribution, `inject_empty_paragraphs`, the editor's per-block
     // index) see blocks in source order.
     out[start..].sort_by_key(|b| b.source_range.start);
+}
+
+/// The title row of an alert quote: the `[!KIND]` tag's line, shown as
+/// the kind's title while the cursor is elsewhere and as the dimmed tag
+/// while it is on the tag (boundaries included, so a click on the label
+/// opens it, like display math).
+fn render_alert_title(
+    alert: &Alert,
+    bytes: &[u8],
+    cursor: CursorRange,
+    containers: &[Container],
+) -> RenderBlock {
+    let line_end = source_line_end(bytes, alert.tag_range.end);
+    let mut leaf = RenderBlock::new(
+        alert.tag_range.start..line_end,
+        BlockKind::AlertTitle { kind: alert.kind },
+    );
+    leaf.containers = containers.to_vec();
+    if cursor.overlaps(&alert.tag_range) {
+        leaf.inlines.push(InlineRun {
+            source_range: alert.tag_range.clone(),
+            style: InlineStyle::dimmed(),
+        });
+    } else {
+        leaf.substitutions.push(Substitution {
+            source_range: alert.tag_range.clone(),
+            display: alert.kind.title().to_string(),
+        });
+    }
+    leaf
 }
 
 /// Walk back the synth's `source_range.start` to the start of its
@@ -1750,6 +1990,9 @@ fn is_block_level(kind: &NodeKind) -> bool {
             | NodeKind::BlockQuote { .. }
             | NodeKind::List { .. }
             | NodeKind::DisplayMath { .. }
+            | NodeKind::Table { .. }
+            | NodeKind::HtmlBlock { .. }
+            | NodeKind::FootnoteDefinition { .. }
     )
 }
 
@@ -2235,6 +2478,48 @@ fn walk_inline(node: &SyntaxNode, cursor: CursorRange, base: InlineStyle, block:
                 });
             }
         }
+        NodeKind::HtmlComment => hide_html_comment(&node.range, cursor, block),
+        NodeKind::FootnoteReference { number } => {
+            // The reference reads as its note's number, a link, as the
+            // website shows it; the raw `[^label]` dims under the caret.
+            if cursor.overlaps(&node.range) {
+                block.inlines.push(InlineRun {
+                    source_range: node.range.clone(),
+                    style: InlineStyle::dimmed(),
+                });
+            } else {
+                let mut style = base.clone();
+                style.link = true;
+                block.inlines.push(InlineRun {
+                    source_range: node.range.clone(),
+                    style,
+                });
+                block.hidden_ranges.push(node.range.clone());
+                block.substitutions.push(crate::render_spec::Substitution {
+                    source_range: node.range.clone(),
+                    display: superscript(*number),
+                });
+            }
+        }
+        NodeKind::Typographic { display } => {
+            if !base.is_default() {
+                block.inlines.push(InlineRun {
+                    source_range: node.range.clone(),
+                    style: base,
+                });
+            }
+            // The typographic character the website prints, unless the
+            // caret touches the source: then the bytes being typed show
+            // as typed, so `--` can grow into `---` and a quote can be
+            // retyped. No dimming: these bytes are text, not markup.
+            if !cursor.overlaps(&node.range) {
+                block.hidden_ranges.push(node.range.clone());
+                block.substitutions.push(crate::render_spec::Substitution {
+                    source_range: node.range.clone(),
+                    display: display.clone(),
+                });
+            }
+        }
         NodeKind::SoftBreak | NodeKind::HardBreak => {
             // Nothing to emit.
         }
@@ -2242,6 +2527,36 @@ fn walk_inline(node: &SyntaxNode, cursor: CursorRange, base: InlineStyle, block:
             for child in &node.children {
                 walk_inline(child, cursor, base.clone(), block);
             }
+        }
+    }
+}
+
+/// Shape a paragraph's soft breaks as the spaces the website prints for
+/// them. Each becomes a one-space substitution running from the end of the
+/// inline content before it to the start of the content after it, so a
+/// line's trailing spaces and the next line's indent or `> ` prefix fold
+/// into that one space; its `\n` is recorded in `soft_breaks`, which the
+/// element shapes across.
+fn join_soft_breaks(node: &SyntaxNode, block: &mut RenderBlock) {
+    let children = &node.children;
+    for (i, child) in children.iter().enumerate() {
+        if matches!(child.kind, NodeKind::SoftBreak) {
+            let start = i
+                .checked_sub(1)
+                .map_or(child.range.start, |p| children[p].range.end)
+                .min(child.range.start);
+            let end = children
+                .get(i + 1)
+                .map_or(child.range.end, |n| n.range.start)
+                .max(child.range.end);
+            block.hidden_ranges.push(start..end);
+            block.substitutions.push(crate::render_spec::Substitution {
+                source_range: start..end,
+                display: " ".to_string(),
+            });
+            block.soft_breaks.push(child.range.start);
+        } else {
+            join_soft_breaks(child, block);
         }
     }
 }
@@ -2641,6 +2956,8 @@ fn translate_enclosing_chain(
                 let trimmed_end = crate::analysis::effective_range_end(&range, bytes);
                 Container::BlockQuote {
                     cursor_inside: cursor.overlaps(&(range.start..trimmed_end)),
+                    alert: blockquote_alert_at(tree, range.start),
+                    start: range.start,
                 }
             }
             crate::analysis::EnclosingContainer::ListItem(ctx) => {
@@ -2655,6 +2972,25 @@ fn translate_enclosing_chain(
             }
         })
         .collect()
+}
+
+/// The alert kind of the blockquote node starting at `start`, if it is
+/// an alert.
+fn blockquote_alert_at(tree: &[SyntaxNode], start: usize) -> Option<crate::syntax::AlertKind> {
+    for node in tree {
+        if node.range.start > start || node.range.end < start {
+            continue;
+        }
+        if node.range.start == start
+            && let NodeKind::BlockQuote { alert, .. } = &node.kind
+        {
+            return alert.as_ref().map(|a| a.kind);
+        }
+        if let Some(kind) = blockquote_alert_at(&node.children, start) {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 /// Find the smallest `List` in `tree` that contains a `ListItem` whose
@@ -3274,7 +3610,9 @@ mod tests {
         assert!(matches!(
             block.containers[0],
             Container::BlockQuote {
-                cursor_inside: false
+                cursor_inside: false,
+                alert: None,
+                ..
             }
         ));
     }
@@ -3316,7 +3654,9 @@ mod tests {
         assert!(matches!(
             bq.containers[0],
             Container::BlockQuote {
-                cursor_inside: true
+                cursor_inside: true,
+                alert: None,
+                ..
             }
         ));
     }
@@ -4662,5 +5002,347 @@ mod tests {
                 block.inlines
             );
         }
+    }
+
+    // ---- GFM alerts --------------------------------------------------
+
+    #[test]
+    fn an_alert_shows_its_title_in_place_of_the_tag() {
+        let src = "> [!NOTE]\n> Body\n\npara";
+        let spec = render_with_cursor(src, src.len());
+        let title = find_block(&spec, |b| matches!(b.kind, BlockKind::AlertTitle { .. }));
+        assert_eq!(
+            title.kind,
+            BlockKind::AlertTitle {
+                kind: crate::syntax::AlertKind::Note
+            }
+        );
+        // Like every leaf of a quote, the title's range takes in its
+        // line's `>` prefix.
+        assert_eq!(&src[title.source_range.clone()], "> [!NOTE]");
+        assert!(
+            title
+                .substitutions
+                .iter()
+                .any(|s| &src[s.source_range.clone()] == "[!NOTE]" && s.display == "NOTE"),
+            "{:?}",
+            title.substitutions
+        );
+        // Every leaf of the quote knows it is an alert, so its bar takes
+        // the kind's color.
+        let body = find_block(&spec, |b| {
+            matches!(b.kind, BlockKind::Paragraph) && &src[b.source_range.clone()] == "> Body"
+        });
+        assert_eq!(
+            body.containers,
+            vec![Container::BlockQuote {
+                cursor_inside: false,
+                alert: Some(crate::syntax::AlertKind::Note),
+                start: 0,
+            }]
+        );
+        // The title comes first, in source order.
+        let order: Vec<usize> = spec.blocks.iter().map(|b| b.source_range.start).collect();
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(order, sorted);
+    }
+
+    #[test]
+    fn an_alert_tag_under_the_cursor_shows_raw_and_dimmed() {
+        let src = "> [!TIP]\n> Body\n";
+        let spec = render_with_cursor(src, 4);
+        let title = find_block(&spec, |b| matches!(b.kind, BlockKind::AlertTitle { .. }));
+        assert!(title.substitutions.is_empty());
+        assert!(title.has_dimmed_range(2..8));
+        // The cursor is inside the quote, so the title line's `>` is
+        // revealed on the title leaf like any other line's.
+        assert!(
+            title.has_marker_overlay(0..2, 0),
+            "{:?}",
+            title.marker_overlays
+        );
+    }
+
+    #[test]
+    fn a_plain_quote_has_no_title_and_no_alert() {
+        let src = "> Body\n\npara";
+        let spec = render_with_cursor(src, src.len());
+        assert!(
+            !spec
+                .blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::AlertTitle { .. }))
+        );
+        assert!(
+            spec.blocks
+                .iter()
+                .all(|b| b.containers.iter().all(|c| matches!(
+                    c,
+                    Container::BlockQuote { alert: None, .. } | Container::ListItem { .. }
+                )))
+        );
+    }
+
+    #[test]
+    fn smart_punctuation_shows_typographic_and_stays_ascii_under_the_caret() {
+        let src = "He said \"don't\" -- twice... ok";
+        let sub = |spec: &RenderSpec, text: &str| {
+            let start = src.find(text).unwrap();
+            spec.blocks[0]
+                .substitutions
+                .iter()
+                .find(|s| s.source_range == (start..start + text.len()))
+                .map(|s| s.display.clone())
+        };
+        let spec = render_with_cursor(src, src.len());
+        assert_eq!(sub(&spec, "\"d").as_deref(), None);
+        let open = src.find('"').unwrap();
+        let open_sub = spec.blocks[0]
+            .substitutions
+            .iter()
+            .find(|s| s.source_range == (open..open + 1));
+        assert_eq!(open_sub.map(|s| s.display.as_str()), Some("“"));
+        assert_eq!(sub(&spec, "'").as_deref(), Some("’"));
+        assert_eq!(sub(&spec, "--").as_deref(), Some("–"));
+        assert_eq!(sub(&spec, "...").as_deref(), Some("…"));
+        // The caret beside the dashes shows them as typed, so the run
+        // can be edited; the rest stays typographic.
+        let dashes = src.find("--").unwrap();
+        let spec = render_with_cursor(src, dashes + 2);
+        assert_eq!(sub(&spec, "--"), None);
+        assert_eq!(sub(&spec, "'").as_deref(), Some("’"));
+    }
+
+    #[test]
+    fn code_keeps_its_straight_quotes() {
+        let src = "Run `echo \"hi\" -- x` now";
+        let spec = render_with_cursor(src, src.len());
+        assert!(spec.blocks[0].substitutions.is_empty());
+    }
+
+    #[test]
+    fn a_soft_break_is_one_space_over_the_whitespace_around_it() {
+        let src = "a \n   b\n\n> c \n>   d";
+        let spec = render_with_cursor(src, 0);
+        let para = &spec.blocks[0];
+        assert_eq!(para.soft_breaks, vec![2]);
+        assert!(
+            para.substitutions
+                .iter()
+                .any(|s| s.source_range == (1..6) && s.display == " ")
+        );
+        let quote = find_block(&spec, |b| src[b.source_range.clone()].contains('c'));
+        let nl = src.rfind('\n').unwrap();
+        assert_eq!(quote.soft_breaks, vec![nl]);
+        let c_end = src.find('c').unwrap() + 1;
+        assert!(
+            quote
+                .substitutions
+                .iter()
+                .any(|s| s.source_range == (c_end..src.len() - 1) && s.display == " ")
+        );
+    }
+
+    #[test]
+    fn a_headings_attribute_block_is_markup() {
+        let src = "## Section {#anchor .wide}\n\nbody";
+        let spec = render_with_cursor(src, src.len());
+        let heading = &spec.blocks[0];
+        let block = src.find(" {#").unwrap();
+        assert!(heading.has_hidden_range(block..block + " {#anchor .wide}".len()));
+        // The title itself stays.
+        let title = src.find("Section").unwrap();
+        assert!(!heading.has_hidden_range(title..title + 7));
+        // A CRLF line ends at its `\r`.
+        let src = "## Section {#anchor}\r\n\r\nbody";
+        let spec = render_with_cursor(src, src.len());
+        let block = src.find(" {#").unwrap();
+        assert!(spec.blocks[0].has_hidden_range(block..block + " {#anchor}".len()));
+        // A brace that is just text is text.
+        let src = "## Sets like {a}\n";
+        let spec = render_with_cursor(src, src.len());
+        let brace = src.find('{').unwrap();
+        assert!(!spec.blocks[0].has_hidden_range(brace..brace + 3));
+    }
+
+    #[test]
+    fn an_autolinks_brackets_hide_as_delimiters() {
+        let src = "see <https://example.com> now";
+        let spec = render_with_cursor(src, src.len());
+        let open = src.find('<').unwrap();
+        let close = src.find('>').unwrap();
+        assert!(spec.blocks[0].has_hidden_range(open..open + 1));
+        assert!(spec.blocks[0].has_hidden_range(close..close + 1));
+        assert!(!spec.blocks[0].has_hidden_range(open + 1..close));
+    }
+
+    #[test]
+    fn footnotes_read_as_their_numbers() {
+        let src = "Text[^b] and[^a].\n\n[^a]: Alpha.\n\n[^b]: Beta.\n\nend";
+        let spec = render_with_cursor(src, src.len());
+        let shown = |b: &RenderBlock| {
+            b.substitutions
+                .iter()
+                .map(|s| (src[s.source_range.clone()].to_string(), s.display.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(&spec.blocks[0]),
+            vec![("[^b]".into(), "¹".into()), ("[^a]".into(), "²".into())]
+        );
+        let alpha = find_block(&spec, |b| src[b.source_range.clone()].contains("Alpha"));
+        assert_eq!(shown(alpha), vec![("[^a]: ".into(), "² ".into())]);
+        // Under the caret the reference is its source, dimmed.
+        let at = src.find("[^a]").unwrap() + 1;
+        let spec = render_with_cursor(src, at);
+        assert!(
+            spec.blocks[0]
+                .inlines
+                .iter()
+                .any(|r| r.source_range == (at - 1..at + 3) && r.style.dimmed)
+        );
+    }
+
+    #[test]
+    fn a_footnote_in_a_list_item_opens_with_its_number() {
+        let src = "- x\n\n  [^a]: Note.\n\nClaim[^a]\n";
+        let spec = render_with_cursor(src, src.len());
+        let note = find_block(&spec, |b| src[b.source_range.clone()].contains("Note."));
+        assert!(
+            note.substitutions
+                .iter()
+                .any(|s| &src[s.source_range.clone()] == "[^a]: " && s.display == "¹ "),
+            "{:?}",
+            note.substitutions
+        );
+    }
+
+    #[test]
+    fn a_footnote_label_with_a_colon_hides_whole() {
+        let src = "Claim[^a:b].\n\n[^a:b]: The note.\n\nend";
+        let spec = render_with_cursor(src, src.len());
+        let note = find_block(&spec, |b| src[b.source_range.clone()].contains("The note"));
+        let shown: Vec<_> = note
+            .substitutions
+            .iter()
+            .map(|s| (src[s.source_range.clone()].to_string(), s.display.clone()))
+            .collect();
+        assert_eq!(shown, vec![("[^a:b]: ".into(), "¹ ".into())]);
+    }
+
+    #[test]
+    fn a_heading_attributes_entities_stay_hidden_with_them() {
+        let src = "# Title {#foo&amp;bar}\n";
+        let tree = crate::parser::parse(src);
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let spec = render_readonly(&state, &tree);
+        assert!(
+            spec.blocks[0].substitutions.is_empty(),
+            "{:?}",
+            spec.blocks[0].substitutions
+        );
+    }
+
+    #[test]
+    fn a_comments_entities_stay_hidden_with_it() {
+        let src = "before <!-- &#83;&#69;&#67; --> after\n\n<div>&#83;&amp;</div>\n";
+        let tree = crate::parser::parse(src);
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let spec = render_readonly(&state, &tree);
+        for block in &spec.blocks {
+            assert!(
+                block.substitutions.is_empty(),
+                "raw HTML takes no substitution: {:?}",
+                block.substitutions
+            );
+        }
+    }
+
+    #[test]
+    fn html_shows_as_written_and_its_comments_hide() {
+        let src = "a <!-- note --> b <kbd>K</kbd>\n\n<!-- alone -->\n\n<div>\nx <!-- y -->\n</div>\n\nend";
+        // Read-only: inline and block comments hide; a block of nothing but
+        // a comment takes no room; other HTML is text.
+        let tree = crate::parser::parse(src);
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let spec = render_readonly(&state, &tree);
+        let first = &spec.blocks[0];
+        let note = src.find("<!-- note -->").unwrap();
+        assert!(first.has_hidden_range(note..note + "<!-- note -->".len()));
+        let kbd = src.find("<kbd>").unwrap();
+        assert!(!first.has_hidden_range(kbd..kbd + 5));
+        let alone = src.find("<!-- alone").unwrap();
+        assert!(
+            !spec.blocks.iter().any(|b| b.source_range.contains(&alone)),
+            "{:?}",
+            spec.blocks
+        );
+        let div = find_block(&spec, |b| src[b.source_range.clone()].contains("<div>"));
+        let y = src.find("<!-- y -->").unwrap();
+        assert!(div.has_hidden_range(y..y + "<!-- y -->".len()));
+        // Editable, the caret on a comment shows it, dimmed.
+        let spec = render_with_cursor(src, note + 3);
+        assert!(
+            spec.blocks[0]
+                .inlines
+                .iter()
+                .any(|r| r.source_range.start == note && r.style.dimmed)
+        );
+    }
+
+    #[test]
+    fn hidden_front_matter_leaves_nothing_behind() {
+        let src = "---\ntitle: x\n---\n\n# Heading\n\nbody";
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let tree = crate::parser::parse(src);
+        let mut spec = render_readonly(&state, &tree);
+        assert!(matches!(spec.blocks[0].kind, BlockKind::CodeBlock { .. }));
+        hide_frontmatter(&mut spec, src);
+        assert!(
+            matches!(spec.blocks[0].kind, BlockKind::Heading { .. }),
+            "{:?}",
+            spec.blocks
+        );
+        // A fenced block at the start is not front matter.
+        let src = "```yaml\na: b\n```\n\nbody";
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let tree = crate::parser::parse(src);
+        let mut spec = render_readonly(&state, &tree);
+        hide_frontmatter(&mut spec, src);
+        assert!(matches!(spec.blocks[0].kind, BlockKind::CodeBlock { .. }));
+    }
+
+    #[test]
+    fn two_quotes_side_by_side_are_two_containers() {
+        // A blank line ends a quote, so these are two `<blockquote>`s,
+        // and each block's chain names its own: the element draws two
+        // bars rather than one running through the gap.
+        let src = "> One\n> more\n\n> Two\n\npara";
+        let spec = render_with_cursor(src, src.len());
+        let start_of = |text: &str| {
+            let block = find_block(&spec, |b| src[b.source_range.clone()].contains(text));
+            match block.containers.as_slice() {
+                [Container::BlockQuote { start, .. }] => *start,
+                other => panic!("expected one quote around {text:?}, got {other:?}"),
+            }
+        };
+        assert_eq!(start_of("One"), 0);
+        assert_eq!(start_of("Two"), src.find("> Two").unwrap());
     }
 }

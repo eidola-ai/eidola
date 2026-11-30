@@ -218,3 +218,46 @@ fn down_moves_within_a_wrapped_cell_then_hops_to_the_same_column() {
          (offset {head3}, expected within {refunds_detail_start}..{refunds_detail_end})"
     );
 }
+
+/// A right-aligned column whose cell wraps, with the caret outside the
+/// table (display mode): every visual row of the cell is aligned, not
+/// only a cell that fits on one, as the website aligns a `td`. Each row
+/// is its own laid-out piece, so the caret and hit-test agree with it.
+#[test]
+fn a_wrapped_right_aligned_cell_aligns_every_row() {
+    let doc = "\
+| Topic | Detail |\n\
+| :-- | --: |\n\
+| Attestation | Every new TLS handshake re-verifies the enclave measurement against the pinned trust root |\n\
+\n\
+after\n";
+    let mut cx = TestAppContext::single();
+    let cx = &mut cx;
+    let (vcx, editor) = open_editor(cx, doc, doc.len());
+    let (start, end) = cell_range(
+        doc,
+        "Every new TLS handshake re-verifies the enclave measurement against the pinned trust root",
+    );
+    let rows: Vec<(usize, f32, f32, f32)> = editor.read_with(&vcx, |e, _| {
+        e.debug_line_source_geometry()
+            .into_iter()
+            .filter(|(s, en, ..)| *s >= start && *en <= end + 1)
+            .map(|(s, _, x, y, w, _)| (s, x, y, w))
+            .collect()
+    });
+    assert!(
+        rows.len() >= 2,
+        "the wrapped cell lays out one piece per row: {rows:?}"
+    );
+    let first = rows.first().unwrap();
+    let last = rows.last().unwrap();
+    assert!(last.2 > first.2, "rows stack downward: {rows:?}");
+    // The last row is the shortest, so right alignment moves it right of
+    // the first row's start; its right edge meets the column's.
+    assert!(last.1 > first.1, "the last row is pushed right: {rows:?}");
+    let right = |r: &(usize, f32, f32, f32)| r.1 + r.3;
+    assert!(
+        (right(last) - right(first)).abs() < 12.0,
+        "rows share a right edge (a row may carry the space it broke at): {rows:?}"
+    );
+}

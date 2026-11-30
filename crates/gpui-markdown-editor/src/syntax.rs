@@ -77,6 +77,12 @@ pub enum NodeKind {
     /// blocks, nested blockquotes, …).
     BlockQuote {
         prefix_ranges: Vec<ByteRange>,
+        /// A GFM alert (`> [!NOTE]` …): its kind and the source range
+        /// of the `[!KIND]` tag on the quote's first line. Pulldown is
+        /// the authority on what is one (the tag alone on its line,
+        /// case-insensitive), and consumes the tag line, so no child
+        /// covers those bytes; the renderer gives them a title row.
+        alert: Option<Alert>,
     },
     /// List container. `kind` distinguishes ordered vs unordered.
     /// Children are one `ListItem` per item, in source order. The
@@ -207,6 +213,66 @@ pub enum NodeKind {
     SoftBreak,
     HardBreak,
     Text,
+    /// Text pulldown's smart punctuation sets differently from its
+    /// source: a straight quote curled (`'` → `’`), a dash run joined
+    /// (`--` → `–`, `---` → `—`) or three dots made an ellipsis. The
+    /// source stays ASCII; `display` is what the website prints for it,
+    /// and what the editor shows while the caret is not touching it.
+    Typographic {
+        display: String,
+    },
+    /// A block of raw HTML. Its text shows as written — the editor renders
+    /// no HTML, and neither does the website — except its comments
+    /// (`<!-- … -->`), which are hidden as the website hides them.
+    HtmlBlock {
+        comments: Vec<ByteRange>,
+    },
+    /// An inline HTML comment, hidden as the website hides it.
+    HtmlComment,
+    /// A footnote reference (`[^label]`): `number` is the footnote's
+    /// number, in the order footnotes first appear (a reference or a
+    /// definition), as the website numbers them.
+    FootnoteReference {
+        number: usize,
+    },
+    /// A footnote definition (`[^label]: text`), its children the blocks
+    /// of the note. `marker_range` is the `[^label]:` and the whitespace
+    /// after it, which no child covers.
+    FootnoteDefinition {
+        number: usize,
+        marker_range: ByteRange,
+    },
+}
+
+/// A GFM alert blockquote: which kind, and where its `[!KIND]` tag is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub kind: AlertKind,
+    pub tag_range: ByteRange,
+}
+
+/// The five GFM alert kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AlertKind {
+    /// The title an alert shows in place of its tag, in the uppercase
+    /// label voice the website gives it.
+    pub fn title(self) -> &'static str {
+        match self {
+            AlertKind::Note => "NOTE",
+            AlertKind::Tip => "TIP",
+            AlertKind::Important => "IMPORTANT",
+            AlertKind::Warning => "WARNING",
+            AlertKind::Caution => "CAUTION",
+        }
+    }
 }
 
 /// Per-column alignment of a GFM table, parsed from the delimiter

@@ -278,12 +278,6 @@ fn paint_glyph(
     let ch = ratex_font::math_alpha::katex_ttf_glyph_char(ratex_font_id, char_code);
     let glyph_em = (em * scale).max(1.0);
     let glyph_em_px = px(glyph_em);
-    // Resolve the gpui Font to a FontId so we can read the actual
-    // ascent below — the heuristic-baseline approach (ascent ≈
-    // 0.78em) was close-enough for body text but visibly off for
-    // math fonts whose ascent runs nearer 0.85em (e.g. KaTeX_Size4
-    // for stretched delimiters).
-    let gpui_font_id = window.text_system().resolve_font(&font);
     let mut s = String::new();
     s.push(ch);
     let runs = [TextRun {
@@ -304,14 +298,14 @@ fn paint_glyph(
     };
     // RaTeX's `y` is the glyph baseline. gpui's `WrappedLine::paint`
     // vertically centers the shaped text within the row_height we
-    // pass it (here `glyph_em_px`); the actual baseline lands at
-    // `origin.y + (row_height - ascent - descent)/2 + ascent`.
-    // Solve for `glyph_top` so that gpui's centered baseline lands
-    // exactly at `origin.y + y_em*em`.
-    let ascent = window.text_system().ascent(gpui_font_id, glyph_em_px);
-    let descent = window.text_system().descent(gpui_font_id, glyph_em_px);
-    let half_leading = ((glyph_em_px - ascent - descent) / 2.0).max(px(0.0));
-    let glyph_top = origin.y + px(y_em * em) - half_leading - ascent;
+    // pass it (here `glyph_em_px`); the baseline lands at
+    // `top + (row_height - ascent - descent)/2 + ascent`, in the shaped
+    // line's own metrics, whose descent is positive (the font's, from
+    // `TextSystem::descent`, is negative: below the baseline). Solve for
+    // `glyph_top` so that baseline lands exactly at `origin.y + y_em*em`.
+    let metrics = &line.unwrapped_layout;
+    let padding_top = (glyph_em_px - metrics.ascent - metrics.descent) / 2.0;
+    let glyph_top = origin.y + px(y_em * em) - padding_top - metrics.ascent;
     let glyph_left = origin.x + px(x_em * em);
     let _ = line.paint(
         point(glyph_left, glyph_top),
@@ -354,8 +348,14 @@ fn make_gpui_font(font_name: &str) -> gpui::Font {
     }
 }
 
+/// The width RaTeX's stroke-only paths are drawn at (`\\cancel`,
+/// `\\sout`, `\\angl`), in em: KaTeX's, whose geometry RaTeX follows. The
+/// website draws them at the same width (`crates/eidola-www/src/math.rs`).
+pub const STROKE_EM: f32 = 0.046;
+
 /// Convert a RaTeX SVG-style path (radical signs, large delimiters)
-/// into a gpui `Path<Pixels>` and paint it filled. Cubic Bézier
+/// into a gpui `Path<Pixels>` and paint it filled — or, for a path RaTeX
+/// marks unfilled (a cancel line), stroked at [`STROKE_EM`]. Cubic Bézier
 /// commands are flattened to two quadratics each — gpui's path API
 /// only supports moves, lines, and quadratic curves, and that
 /// approximation is visually indistinguishable for the smooth curves
@@ -368,7 +368,7 @@ fn paint_path_commands(
     x_em: f32,
     y_em: f32,
     commands: &[PathCommand],
-    _fill: bool,
+    fill: bool,
     color: Hsla,
 ) {
     if commands.is_empty() {
@@ -380,6 +380,31 @@ fn paint_path_commands(
             origin.y + px((y_em + y as f32) * em),
         )
     };
+    if !fill {
+        let mut builder = gpui::PathBuilder::stroke(px((STROKE_EM * em).max(1.0)));
+        for cmd in commands {
+            match *cmd {
+                PathCommand::MoveTo { x, y } => builder.move_to(to_px(x, y)),
+                PathCommand::LineTo { x, y } => builder.line_to(to_px(x, y)),
+                PathCommand::QuadTo { x1, y1, x, y } => {
+                    builder.curve_to(to_px(x, y), to_px(x1, y1))
+                }
+                PathCommand::CubicTo {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    x,
+                    y,
+                } => builder.cubic_bezier_to(to_px(x, y), to_px(x1, y1), to_px(x2, y2)),
+                PathCommand::Close => builder.close(),
+            }
+        }
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+        return;
+    }
     let mut path: Option<Path<Pixels>> = None;
     let mut last = point(px(0.0), px(0.0));
     for cmd in commands {

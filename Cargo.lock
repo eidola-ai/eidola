@@ -3585,6 +3585,11 @@ version = "0.1.0"
 dependencies = [
  "merman",
  "pulldown-cmark 0.13.6",
+ "ratex-font",
+ "ratex-katex-fonts",
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-types",
  "serde",
  "serde_json",
  "sha2 0.11.1",

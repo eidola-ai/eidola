@@ -34,6 +34,7 @@ pub fn register(s: &mut Snapshots) {
     register_updates(s);
     register_record(s);
     register_about(s);
+    register_prose_parity(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -2014,5 +2015,139 @@ fn stub_eidola_trust() -> eidola_app_core::EidolaTrust {
         hardware_root_ca_pem: None,
         has_hardware_intermediate_ca: false,
         hardware_intermediate_ca_pem: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prose parity — a read-only post body beside the website's page
+// ---------------------------------------------------------------------------
+
+/// Post bodies over the constructs the website draws too, read-only in the
+/// prose style, in a 648px column with the website's 24px padding: the same
+/// 600px measure `main.prose` sets, so each can be laid beside the same
+/// markdown on a page the site built. Several short cases, because a
+/// snapshot is no taller than the screen it is rendered on.
+const PROSE_PARITY: &[(&str, &str)] = &[
+    (
+        "prose_parity_lists",
+        "\
+A paragraph with `inline code`, a [link](https://example.com) and \"quotes\".
+
+- outer one
+  - inner one
+  - inner two
+    - deepest
+- outer two
+
+8. eight
+9. nine
+10. ten
+
+- a loose item
+
+  with a second paragraph
+
+- and another
+
+Tasks:
+
+- [ ] a task to do
+- [x] a task done
+",
+    ),
+    (
+        "prose_parity_quotes",
+        "\
+> quoted line one
+> quoted line two
+>
+> > nested deeper
+
+> A second quote, a blank line after the first.
+
+> [!NOTE]
+> An alert's body.
+
+After the quotes, *emphasis with 中文强调 inside*.
+
+Inline $x^2 + y^2$ in a sentence, and $\\cancel{x}$ struck through.
+
+$$\\frac{a}{b}$$
+
+After the math, a claim[^n].
+
+[^n]: The note that backs it.
+",
+    ),
+    (
+        "prose_parity_tables",
+        "\
+| Feature | Status |
+| --- | ---: |
+| **Bold** cell | `code` |
+| plain | ~~cut~~ |
+
+| Term | Explanation, long enough to wrap in its column |
+| --- | ---: |
+| short | A right-aligned cell long enough that it has to wrap onto more than one row of the table, so every row aligns. |
+
+```rust
+fn main() {}
+```
+
+> | Quoted | Table |
+> | --- | --- |
+> | one | two |
+
+- A table in an item:
+
+  | Item | Table |
+  | --- | ---: |
+  | three | four |
+
+1. | Opens | With |
+   | --- | --- |
+   | a | table |
+
+After the fence.
+",
+    ),
+];
+
+struct ProseParity {
+    editor: gpui::Entity<gpui_markdown_editor::MarkdownEditorState>,
+}
+
+impl gpui::Render for ProseParity {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        use gpui_component::ActiveTheme as _;
+        gpui::div()
+            .size_full()
+            .bg(cx.theme().background)
+            .px(px(24.))
+            .py(px(24.))
+            .child(
+                gpui_markdown_editor::MarkdownEditor::new(&self.editor)
+                    .style(eidola_gui::space_view::prose_style(cx))
+                    .disabled(true),
+            )
+    }
+}
+
+fn register_prose_parity(s: &mut Snapshots) {
+    for (name, markdown) in PROSE_PARITY {
+        s.add(name, size(px(648.), px(900.)), move |window, cx| {
+            cx.new(|cx| ProseParity {
+                editor: cx.new(|cx| {
+                    gpui_markdown_editor::MarkdownEditorState::new(window, cx)
+                        .default_value(*markdown)
+                }),
+            })
+        });
     }
 }

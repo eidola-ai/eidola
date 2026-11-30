@@ -487,6 +487,18 @@ impl LaidOutLine {
             .unwrap_or(self.source_range.end)
     }
 
+    /// The source offset of the glyph under `local`, if the point is on
+    /// one. Unlike [`Self::source_offset_for_local_point`], which finds the
+    /// nearest caret position, a point beside the text (an indent, a list
+    /// marker's gutter, past the end of a row) is on nothing.
+    pub fn source_offset_on_glyph(&self, local: Point<Pixels>) -> Option<usize> {
+        if local.x < px(0.0) || local.y < px(0.0) || local.y >= self.wrapped_height {
+            return None;
+        }
+        let display = self.line.index_for_position(local, self.row_stride).ok()?;
+        self.display_to_source.get(display).copied()
+    }
+
     pub fn row_count(&self) -> usize {
         1 + self.line.wrap_boundaries().len()
     }
@@ -743,7 +755,10 @@ fn body_metrics_for_block(
     let body_font = base_font_for_block(kind, style);
     let body_font_id = window.text_system().resolve_font(&body_font);
     let ascent = window.text_system().ascent(body_font_id, em_px);
-    let descent = window.text_system().descent(body_font_id, em_px);
+    // The font's descent is negative (below the baseline); every caller
+    // reads it as a distance down, as a shaped line's own descent is,
+    // which is what gpui centres a row's text by.
+    let descent = window.text_system().descent(body_font_id, em_px).abs();
     (ascent, descent)
 }
 
@@ -1033,9 +1048,11 @@ fn end_of_line_position(line: &(impl LinePositions + ?Sized), row_stride: Pixels
 /// The chip fill a merged inline style asks for, if any.
 ///
 /// Dim takes precedence: the delimiter backticks share the run color but
-/// must not carry a chip — only the content does.
+/// must not carry a chip — only the content does. A host that sets inline
+/// code with no chip (a transparent background) gets no quads at all.
 fn run_background_color(style: &InlineStyle, md: &MarkdownStyle) -> Option<gpui::Hsla> {
-    (style.code && !style.dimmed).then_some(md.inline_code_background)
+    (style.code && !style.dimmed && md.inline_code_background.a > 0.0)
+        .then_some(md.inline_code_background)
 }
 
 /// Fill bounds for the inline-code chips on one shaped line — one quad
@@ -1441,8 +1458,13 @@ struct TableLayoutOut {
 /// display mode the chrome is hidden and fragments shape empty
 /// (kept for source coverage). The delimiter row renders only in
 /// edit mode, its dash cells stretched to the column width (raw on
-/// the caret's row for colon editing). Alignment colons shift a
-/// non-wrapped cell inside its box; wrapped cells left-align.
+/// the caret's row for colon editing). Alignment colons shift a cell
+/// inside its box, and in display mode a wrapped cell's every row: such
+/// a cell is laid out as one piece per visual row, each aligned on its
+/// own, because gpui's position queries know nothing of a paint-time
+/// alignment and the caret, hit-test and selection must agree with what
+/// is painted. Each row is padded by `table_cell_padding_y` above and
+/// below, inside the rules, as a `td`'s padding is.
 fn layout_table(
     block: &RenderBlock,
     source: &str,
@@ -1461,7 +1483,8 @@ fn layout_table(
     };
     let edit = *edit_mode;
     let cursor_row = *cursor_row;
-    let line_height = font_size * style.line_height.0;
+    let line_height = font_size * style.table_line_height.unwrap_or(style.line_height.0);
+    let pad_y = style.table_cell_padding_y;
     let index = BlockIndex::new(block);
 
     use crate::syntax::TableAlignment;
@@ -1508,7 +1531,7 @@ fn layout_table(
     let w_sp = text_w(" ", window);
     let w_dash = text_w("-", window);
     let w_colon = text_w(":", window);
-    let gutter = font_size * 1.25;
+    let gutter = style.table_column_gap;
 
     // Shape helper over a source slice of the block (hides +
     // substitutions + inline styles apply).
@@ -1562,7 +1585,8 @@ fn layout_table(
         // `| ` + per-inner-boundary ` | ` + trailing ` |`.
         (w_pipe + w_sp) + (w_sp + w_pipe + w_sp) * ((n_cols - 1) as f32) + (w_sp + w_pipe)
     } else {
-        gutter * (n_cols.saturating_sub(1) as f32)
+        // One gap after every column, the last included (see `total_w`).
+        gutter * (n_cols as f32)
     };
     let w_avail = (avail_w - chrome_total).max(px(0.0));
     let sum_max: Pixels = max_w.iter().fold(px(0.0), |a, w| a + *w);
@@ -1597,13 +1621,16 @@ fn layout_table(
         col_x.push(acc);
         acc += *w + if edit { w_sp + w_pipe + w_sp } else { gutter };
     }
-    // Total content width: last box end + trailing chrome.
+    // Total content width: last box end + trailing chrome, or in display
+    // mode one more column gap, so the rules run past the last column as
+    // far as they run between columns (every `td` carries its gap as
+    // right padding on the website).
     let total_w = if n_cols > 0 {
         let last_end = col_x[n_cols - 1] + col_w[n_cols - 1];
         if edit {
             last_end + w_sp + w_pipe
         } else {
-            last_end
+            last_end + gutter
         }
     } else {
         px(0.0)
@@ -1617,12 +1644,32 @@ fn layout_table(
         let is_delimiter = row.kind == RowKind::Delimiter;
         let stretch = is_delimiter && cursor_row != Some(*row_geo_idx);
         let mut row_h = line_height;
+        let text_y = y + pad_y;
 
         // Cell boxes.
         for (k, cell) in row.cells.iter().enumerate() {
             let bw = col_w.get(k).copied().unwrap_or(px(64.0));
             let bx = col_x.get(k).copied().unwrap_or(px(0.0));
-            let (line, map, ox) = if stretch && cell.start < cell.end {
+            let align = if is_delimiter {
+                TableAlignment::None
+            } else {
+                geometry.alignment(k)
+            };
+            let shift = |free: Pixels| match align {
+                TableAlignment::Right => free,
+                TableAlignment::Center => free * 0.5,
+                TableAlignment::None | TableAlignment::Left => px(0.0),
+            };
+            // The cell claims one byte past its content end, and cell
+            // pieces precede the row's chrome fragments in the vec:
+            // the caret at a cell's content end (the typing position,
+            // shared with the following fragment's start) therefore
+            // resolves to the CELL and paints at its text end — not at
+            // the column box's far edge where the fragment starts.
+            // Offsets strictly inside the padding still resolve to the
+            // fragment (true x in the gutter).
+            let claim_end = (cell.end + 1).min(source.len());
+            if stretch && cell.start < cell.end {
                 // Stretched delimiter cell: dash run sized to the box.
                 let cell_text = &source[cell.clone()];
                 let leading = cell_text.starts_with(':');
@@ -1657,49 +1704,74 @@ fn layout_table(
                     .and_then(|mut v| v.drain(..).next())
                     .map(Arc::new)
                     .or_else(|| empty_shaped_line(font_size, window))?;
-                (line, map, bx)
-            } else {
-                // Measure unwrapped; wrap only when it doesn't fit.
-                let (unwrapped, map) = shape_slice(cell, None, window)?;
-                if unwrapped.width() <= bw + px(0.5) {
-                    // Alignment shift inside the box (single-row
-                    // cells only; wrapped cells left-align).
-                    let free = (bw - unwrapped.width()).max(px(0.0));
-                    let fill = if is_delimiter {
-                        px(0.0)
-                    } else {
-                        match geometry.alignment(k) {
-                            TableAlignment::Right => free,
-                            TableAlignment::Center => free * 0.5,
-                            TableAlignment::None | TableAlignment::Left => px(0.0),
-                        }
-                    };
-                    (unwrapped, map, bx + fill)
-                } else {
-                    let (wrapped, map) = shape_slice(cell, Some(bw), window)?;
-                    (wrapped, map, bx)
-                }
-            };
-            let h = line_height * (line.wrap_boundaries().len() as f32 + 1.0);
-            if h > row_h {
-                row_h = h;
+                pieces.push(TablePiece {
+                    line,
+                    rel_origin: point(bx, text_y),
+                    source_range: cell.start..claim_end,
+                    display_to_source: map,
+                    wrapped_height: line_height,
+                });
+                continue;
             }
-            // The cell claims one byte past its content end, and cell
-            // pieces precede the row's chrome fragments in the vec:
-            // the caret at a cell's content end (the typing position,
-            // shared with the following fragment's start) therefore
-            // resolves to the CELL and paints at its text end — not at
-            // the column box's far edge where the fragment starts.
-            // Offsets strictly inside the padding still resolve to the
-            // fragment (true x in the gutter).
-            let claim_end = (cell.end + 1).min(source.len());
-            pieces.push(TablePiece {
-                line,
-                rel_origin: point(ox, y),
-                source_range: cell.start..claim_end,
-                display_to_source: map,
-                wrapped_height: h,
-            });
+            // Measure unwrapped; wrap only when it doesn't fit.
+            let (unwrapped, map) = shape_slice(cell, None, window)?;
+            if unwrapped.width() <= bw + px(0.5) {
+                let free = (bw - unwrapped.width()).max(px(0.0));
+                pieces.push(TablePiece {
+                    line: unwrapped,
+                    rel_origin: point(bx + shift(free), text_y),
+                    source_range: cell.start..claim_end,
+                    display_to_source: map,
+                    wrapped_height: line_height,
+                });
+                continue;
+            }
+            let (wrapped, map) = shape_slice(cell, Some(bw), window)?;
+            let rows_h = line_height * (wrapped.wrap_boundaries().len() as f32 + 1.0);
+            if rows_h > row_h {
+                row_h = rows_h;
+            }
+            if edit || matches!(align, TableAlignment::None | TableAlignment::Left) {
+                pieces.push(TablePiece {
+                    line: wrapped,
+                    rel_origin: point(bx, text_y),
+                    source_range: cell.start..claim_end,
+                    display_to_source: map,
+                    wrapped_height: rows_h,
+                });
+                continue;
+            }
+            // An aligned cell that wraps: one piece per visual row, each
+            // shaped from its own source bytes and aligned on its own.
+            let runs = wrapped.runs();
+            let mut row_starts: Vec<usize> = vec![cell.start];
+            for b in wrapped.wrap_boundaries() {
+                let display_ix = runs[b.run_ix].glyphs[b.glyph_ix].index;
+                row_starts.push(map.get(display_ix).copied().unwrap_or(cell.end));
+            }
+            for (r, &start) in row_starts.iter().enumerate() {
+                let last = r + 1 == row_starts.len();
+                let end = if last { cell.end } else { row_starts[r + 1] };
+                let (row_line, row_map) = shape_slice(&(start..end), None, window)?;
+                // A row's trailing space is where it broke, not ink.
+                let trailing = source[start..end].len() - source[start..end].trim_end().len();
+                let ink_w = if trailing > 0 && row_line.len() >= trailing {
+                    row_line
+                        .position_for_index(row_line.len() - trailing, line_height)
+                        .map(|p| p.x)
+                        .unwrap_or(row_line.width())
+                } else {
+                    row_line.width()
+                };
+                let free = (bw - ink_w).max(px(0.0));
+                pieces.push(TablePiece {
+                    line: row_line,
+                    rel_origin: point(bx + shift(free), text_y + line_height * r as f32),
+                    source_range: start..if last { claim_end } else { end },
+                    display_to_source: row_map,
+                    wrapped_height: line_height,
+                });
+            }
         }
 
         // Chrome fragments: [line start .. cell0 start], each
@@ -1729,17 +1801,17 @@ fn layout_table(
             let (line, map) = shape_slice(&range, None, window)?;
             pieces.push(TablePiece {
                 line,
-                rel_origin: point(x, y),
+                rel_origin: point(x, text_y),
                 source_range: range,
                 display_to_source: map,
                 wrapped_height: line_height,
             });
         }
 
-        // The row's pieces all share the row top; the row advances by
-        // its tallest piece. (Fragments keep `line_height` — they
-        // never wrap.)
-        y += row_h;
+        // The row's pieces all share the row's text top; the row
+        // advances by its tallest piece plus its padding. (Fragments
+        // keep `line_height` — they never wrap.)
+        y += row_h + pad_y * 2.0;
         if !edit && i < last_row_idx {
             rule_ys.push(y);
         }
@@ -1803,10 +1875,9 @@ struct EmbedMathPiece {
 struct EmbedLayoutOut {
     pieces: Vec<EmbedPiece>,
     math: Vec<EmbedMathPiece>,
-    /// Hairline rules (embedded tables' row boundaries, thematic breaks):
-    /// relative bounds + full-strength flag (header rules paint at full
-    /// `table_rule_color`; the rest lighter, mirroring the table paint).
-    rules: Vec<(Bounds<Pixels>, bool)>,
+    /// Hairline rules (embedded tables' row boundaries, thematic breaks),
+    /// relative bounds, all at `table_rule_color`.
+    rules: Vec<Bounds<Pixels>>,
     /// Blockquote border bars for nested blockquotes *inside* the embedded
     /// content, relative bounds.
     bars: Vec<Bounds<Pixels>>,
@@ -2000,9 +2071,9 @@ fn layout_embed(
     };
     let mut y = px(0.0);
     let mut max_w = px(0.0);
-    for block in &spec.blocks {
+    for (block_ix, block) in spec.blocks.iter().enumerate() {
         let font_size = font_size_for_block(&block.kind, style);
-        let line_height = font_size * style.line_height.0;
+        let line_height = line_height_for_block(&block.kind, style);
         let above = spacing_above_for_block(&block.kind, &block.containers, style);
         let below = spacing_below_for_block(&block.kind, &block.containers, style);
         let indent = containers_left_indent(&block.containers, style, window);
@@ -2059,13 +2130,10 @@ fn layout_embed(
                             row_stride: line_height,
                         });
                     }
-                    for (i, ry) in t.rule_ys.iter().enumerate() {
-                        out.rules.push((
-                            Bounds::new(
-                                point(indent, block_top + *ry - px(0.5)),
-                                size(t.size.width.max(px(1.0)), px(1.0)),
-                            ),
-                            i == 0,
+                    for ry in &t.rule_ys {
+                        out.rules.push(Bounds::new(
+                            point(indent, block_top + *ry - px(0.5)),
+                            size(t.size.width.max(px(1.0)), px(1.0)),
                         ));
                     }
                     if indent + t.size.width > max_w {
@@ -2077,12 +2145,9 @@ fn layout_embed(
             BlockKind::ThematicBreak => {
                 // The source bytes are hidden in readonly render; paint the
                 // rule the editor would paint, centered on the row.
-                out.rules.push((
-                    Bounds::new(
-                        point(indent, block_top + line_height * 0.5 - px(0.5)),
-                        size(inner_w, px(1.0)),
-                    ),
-                    false,
+                out.rules.push(Bounds::new(
+                    point(indent, block_top + line_height * 0.5 - px(0.5)),
+                    size(inner_w, px(1.0)),
                 ));
                 y = block_top + line_height;
             }
@@ -2239,15 +2304,34 @@ fn layout_embed(
 
         y += below;
 
-        // Nested blockquote bars span the block's layout box (half-gaps
-        // included) so consecutive quoted leaves read as one bar.
+        // Nested blockquote bars follow the editor's own rule: flush to
+        // the layout box where the neighbour shares the level, so
+        // consecutive quoted leaves read as one bar, and at the content
+        // where the quote begins or ends.
+        let prev = block_ix
+            .checked_sub(1)
+            .map(|i| spec.blocks[i].containers.as_slice());
+        let next = spec
+            .blocks
+            .get(block_ix + 1)
+            .map(|b| b.containers.as_slice());
         for (level, container) in block.containers.iter().enumerate() {
             if matches!(container, Container::BlockQuote { .. }) {
                 let left = container_x_at_level(&block.containers, level, style, window)
                     + style.blockquote_border_inset;
+                let top = if level_shared_with_neighbor(level, &block.containers, prev) {
+                    bar_top
+                } else {
+                    bar_top + above
+                };
+                let bottom = if level_shared_with_neighbor(level, &block.containers, next) {
+                    y
+                } else {
+                    y - below
+                };
                 out.bars.push(Bounds::new(
-                    point(left, bar_top),
-                    size(style.blockquote_border_width, y - bar_top),
+                    point(left, top),
+                    size(style.blockquote_border_width, (bottom - top).max(px(0.0))),
                 ));
             }
         }
@@ -2262,7 +2346,7 @@ fn layout_embed(
 struct EmbedPaint {
     pieces: Vec<EmbedPiece>,
     math: Vec<EmbedMathPiece>,
-    rules: Vec<(Bounds<Pixels>, bool)>,
+    rules: Vec<Bounds<Pixels>>,
     bars: Vec<Bounds<Pixels>>,
     code_panels: Vec<Bounds<Pixels>>,
     emphasis_dots: Vec<Bounds<Pixels>>,
@@ -2330,7 +2414,7 @@ impl Element for BlockElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         let font_size = font_size_for_block(&self.block.kind, &self.style);
-        let line_height = font_size * self.style.line_height.0;
+        let line_height = line_height_for_block(&self.block.kind, &self.style);
         let spacing_above =
             spacing_above_for_block(&self.block.kind, &self.block.containers, &self.style);
         let spacing_below =
@@ -2679,7 +2763,7 @@ impl Element for BlockElement {
 
         let style = self.style.clone();
         let font_size = font_size_for_block(&self.block.kind, &style);
-        let line_height = font_size * style.line_height.0;
+        let line_height = line_height_for_block(&self.block.kind, &style);
         let spacing_above =
             spacing_above_for_block(&self.block.kind, &self.block.containers, &style);
         let extra_above = container_boundary_extra(
@@ -3065,9 +3149,9 @@ impl Element for BlockElement {
         // Table paint state: scroll geometry plus display mode's
         // hairline rules. Rules sit on the boundary between adjacent
         // rows — the natural half-leading above and below the rule
-        // keeps the text breathing. `rules[0]` is the header rule
-        // (painted at full rule color; later ones lighter). Edit mode
-        // paints no rules — the dimmed delimiter row is the boundary.
+        // keeps the text breathing. Every rule paints at the full rule
+        // color, as the website's are. Edit mode paints no rules — the
+        // dimmed delimiter row is the boundary.
         let table_paint = if is_table {
             let mut rules = Vec::new();
             let rule_x = content_left - scroll_x;
@@ -3165,7 +3249,7 @@ impl Element for BlockElement {
                     m.rel_origin.x += origin.x;
                     m.rel_origin.y += origin.y;
                 }
-                for (rule, _) in &mut layout.rules {
+                for rule in &mut layout.rules {
                     rule.origin.x += origin.x;
                     rule.origin.y += origin.y;
                 }
@@ -3320,33 +3404,24 @@ impl Element for BlockElement {
             // `block_left + block_width`, which starts to the right of
             // every border bar). Each container that's a blockquote
             // contributes one bar at `bounds.origin.x +
-            // blockquote_border_inset + i * blockquote_indent`. The bar
-            // spans this leaf's full vertical bounds, which now include
-            // both `spacing_above` and `spacing_below` (each half a
-            // paragraph_gap) — so the bar reads as symmetric around the
-            // content rows. When two consecutive leaves share the same
-            // blockquote their bars still meet flush at the leaf boundary
-            // (`spacing_below` of leaf 1 ends exactly where `spacing_above`
-            // of leaf 2 begins).
-            // The bar's vertical extent is the layout box minus any
-            // container-boundary extras: extras are pure inter-block
-            // breathing room and shouldn't be covered by the bar (the bar
-            // marks the quoted region, the extras sit outside it). For
-            // consecutive blockquoted leaves with the same chain both
-            // extras are zero, so bars meet flush at the leaf boundary.
-            // Per-level bar extents.
+            // blockquote_border_inset + i * blockquote_indent`.
             //
-            // The block as a whole reserves `extra_above` / `extra_below`
-            // breathing room at any container-boundary transition. But
-            // when nesting changes — e.g. block A `[outer]` → block B
-            // `[outer, inner]` — the *outer* level is shared between A
-            // and B, so the outer bar should stay continuous through the
-            // extras while the *inner* bar stops at them. Each level's
-            // bar therefore computes its own top / bottom against
-            // whether the matching ancestry is present in the immediate
-            // neighbor: shared at level L → bar paints flush to the
-            // layout box on that side; not shared → bar pulls back by
-            // the extra so the boundary breathes.
+            // A bar marks the quoted text, as a `<blockquote>`'s border
+            // does on the website: it runs from the top of the quote's
+            // first block to the bottom of its last, and the gaps around
+            // the quote stay outside it. Within one quote the bar is
+            // continuous: where a level is shared with the neighbour on
+            // a side, it paints flush to the layout box on that side and
+            // meets the neighbour's bar; where it is not (the quote, or
+            // a nested level of it, begins or ends here) it starts or
+            // stops at the content, past the block's half-gap and any
+            // container-boundary extra. So block A `[outer]` → block B
+            // `[outer, inner]` keeps the outer bar running through the
+            // gap while the inner one begins at B's text.
+            let spacing_above =
+                spacing_above_for_block(&self.block.kind, &self.block.containers, &self.style);
+            let spacing_below =
+                spacing_below_for_block(&self.block.kind, &self.block.containers, &self.style);
             let extra_above = container_boundary_extra(
                 &self.block.containers,
                 self.prev_containers.as_deref(),
@@ -3374,13 +3449,13 @@ impl Element for BlockElement {
                             + if above_continues {
                                 px(0.0)
                             } else {
-                                extra_above
+                                extra_above + spacing_above
                             };
                         let bar_bottom = bounds.origin.y + bounds.size.height
                             - if below_continues {
                                 px(0.0)
                             } else {
-                                extra_below
+                                extra_below + spacing_below
                             };
                         let bar_height = (bar_bottom - bar_top).max(px(0.0));
                         let left = bounds.origin.x
@@ -3395,7 +3470,13 @@ impl Element for BlockElement {
                             point(left, bar_top),
                             size(self.style.blockquote_border_width, bar_height),
                         );
-                        window.paint_quad(fill(bar, self.style.blockquote_border_color));
+                        let color = match container {
+                            Container::BlockQuote {
+                                alert: Some(kind), ..
+                            } => self.style.alert_color(*kind),
+                            _ => self.style.blockquote_border_color,
+                        };
+                        window.paint_quad(fill(bar, color));
                     }
                     Container::ListItem { .. } => {
                         // List items have no left-edge chrome of their
@@ -3478,7 +3559,7 @@ impl Element for BlockElement {
                 math_paint.layout.paint(
                     math_paint.origin,
                     math_paint.em_px,
-                    self.style.text_color,
+                    self.style.text_color_in(&self.block.containers),
                     window,
                     cx,
                 );
@@ -3518,12 +3599,8 @@ impl Element for BlockElement {
                     for bar in &ep.bars {
                         window.paint_quad(fill(*bar, self.style.blockquote_border_color));
                     }
-                    for (rule, full) in &ep.rules {
-                        let mut color = self.style.table_rule_color;
-                        if !full {
-                            color.a *= 0.45;
-                        }
-                        window.paint_quad(fill(*rule, color));
+                    for rule in &ep.rules {
+                        window.paint_quad(fill(*rule, self.style.table_rule_color));
                     }
                     // Inline-code chips first, then glyphs — the same two-pass
                     // order as the regular content path.
@@ -3650,25 +3727,15 @@ impl Element for BlockElement {
                 let table_mask = prepaint.table_paint.as_ref().and_then(|tp| {
                     (tp.content_width > tp.visible_width).then_some(ContentMask { bounds: tp.clip })
                 });
-                let table_rules: Vec<(Bounds<Pixels>, bool)> = prepaint
+                let table_rules: Vec<Bounds<Pixels>> = prepaint
                     .table_paint
                     .as_ref()
-                    .map(|tp| {
-                        tp.rules
-                            .iter()
-                            .enumerate()
-                            .map(|(i, r)| (*r, i == 0))
-                            .collect()
-                    })
+                    .map(|tp| tp.rules.clone())
                     .unwrap_or_default();
                 window.with_content_mask(table_mask, |window| {
                     // Table rules paint first — chrome under content.
-                    for (rule, is_header_rule) in &table_rules {
-                        let mut color = self.style.table_rule_color;
-                        if !is_header_rule {
-                            color.a *= 0.45;
-                        }
-                        window.paint_quad(fill(*rule, color));
+                    for rule in &table_rules {
+                        window.paint_quad(fill(*rule, self.style.table_rule_color));
                     }
                     // Inline-code chips paint first so the selection wash and
                     // the glyphs layer on top of them. `WrappedLine::paint`
@@ -3725,6 +3792,7 @@ impl Element for BlockElement {
                         &prepaint.laid_out.lines,
                         &self.style,
                         &self.block.kind,
+                        self.style.text_color_in(&self.block.containers),
                         window,
                         cx,
                     );
@@ -3783,7 +3851,7 @@ impl Element for BlockElement {
                 .collect(),
             code_panels: ep.code_panels,
             math_origins: ep.math.into_iter().map(|m| m.rel_origin).collect(),
-            rules: ep.rules.into_iter().map(|(r, _)| r).collect(),
+            rules: ep.rules,
             bars: ep.bars,
         });
 
@@ -3895,10 +3963,11 @@ fn paint_marker_overlays(
         let Some(level_container) = containers.get(marker.level).cloned() else {
             continue;
         };
-        let Some(line) = lines.iter().find(|l| {
-            l.source_range.start <= marker.source_range.start
-                && marker.source_range.start < l.source_range.end
-        }) else {
+        let Some(line) = marker_line(
+            lines.iter().map(|l| l.source_range.clone()),
+            marker.source_range.start,
+        )
+        .and_then(|i| lines.get(i)) else {
             continue;
         };
         match level_container {
@@ -3933,6 +4002,30 @@ fn paint_marker_overlays(
             }
         }
     }
+}
+
+/// The laid-out line a container marker paints beside: the line whose
+/// source covers the marker's first byte — or, when every line starts
+/// after it, the first line. A paragraph's first line is extended back
+/// over its item's marker, but a table's lines are its rows, which start
+/// past the marker (`- | a | b |`), and the bullet would otherwise have
+/// nowhere to stand.
+fn marker_line(
+    lines: impl Iterator<Item = std::ops::Range<usize>>,
+    marker_start: usize,
+) -> Option<usize> {
+    let mut first: Option<(usize, usize)> = None;
+    for (i, range) in lines.enumerate() {
+        if range.start <= marker_start && marker_start < range.end {
+            return Some(i);
+        }
+        if first.is_none_or(|(_, start)| range.start < start) {
+            first = Some((i, range.start));
+        }
+    }
+    first
+        .filter(|&(_, start)| marker_start < start)
+        .map(|(i, _)| i)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4129,6 +4222,7 @@ fn paint_inline_math_overlays(
     lines: &[LaidOutLine],
     style: &MarkdownStyle,
     block_kind: &BlockKind,
+    color: gpui::Hsla,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -4173,19 +4267,16 @@ fn paint_inline_math_overlays(
         // `origin.y + ascent`) was what the user spotted as math
         // sitting too high in body-text rows.
         let body_ascent = window.text_system().ascent(body_font_id, spec.em_px);
-        let body_descent = window.text_system().descent(body_font_id, spec.em_px);
+        // A distance down, as the shaped line's own descent is (the
+        // font's is negative; see `body_metrics_for_block`).
+        let body_descent = window.text_system().descent(body_font_id, spec.em_px).abs();
         let text_height = body_ascent + body_descent;
         let half_leading = ((line.row_height - text_height) / 2.0).max(px(0.0));
         let text_baseline = line.origin.y + local.y + half_leading + body_ascent;
         let math_baseline = spec.layout.baseline(spec.em_px);
         let math_top = text_baseline - math_baseline;
-        spec.layout.paint(
-            point(math_left, math_top),
-            spec.em_px,
-            style.text_color,
-            window,
-            cx,
-        );
+        spec.layout
+            .paint(point(math_left, math_top), spec.em_px, color, window, cx);
         let _ = spec.display_style; // currently unused; retained for future styling
     }
 }
@@ -4386,8 +4477,8 @@ fn font_size_for_block(kind: &BlockKind, style: &MarkdownStyle) -> Pixels {
         BlockKind::Paragraph
         | BlockKind::ThematicBreak
         | BlockKind::Image { .. }
-        | BlockKind::Embed { .. }
-        | BlockKind::Table { .. } => style.font_size,
+        | BlockKind::Embed { .. } => style.font_size,
+        BlockKind::Table { .. } => style.font_size * style.table_font_size_factor,
         BlockKind::CodeBlock { .. } => style.mono_font_size,
         // Display math: in edit mode shapes mono LaTeX; in display
         // mode the shaped-text path produces a single zero-width
@@ -4395,7 +4486,19 @@ fn font_size_for_block(kind: &BlockKind, style: &MarkdownStyle) -> Pixels {
         // base font size is the mono one, matching how an inline
         // code span renders.
         BlockKind::DisplayMath { .. } => style.mono_font_size,
+        BlockKind::AlertTitle { .. } => style.font_size * style.alert_title_size_factor,
     }
+}
+
+/// The height of one text row of a block: its font size times the
+/// style's line height, or a table's own line height where the style
+/// sets one.
+fn line_height_for_block(kind: &BlockKind, style: &MarkdownStyle) -> Pixels {
+    let factor = match kind {
+        BlockKind::Table { .. } => style.table_line_height.unwrap_or(style.line_height.0),
+        _ => style.line_height.0,
+    };
+    font_size_for_block(kind, style) * factor
 }
 
 /// Half of the block's vertical breathing room. Each block reserves
@@ -4432,7 +4535,8 @@ fn spacing_above_for_block(
         | BlockKind::DisplayMath { .. }
         | BlockKind::Image { .. }
         | BlockKind::Embed { .. }
-        | BlockKind::Table { .. } => {
+        | BlockKind::Table { .. }
+        | BlockKind::AlertTitle { .. } => {
             if in_list_item {
                 style.paragraph_gap.0 * style.list_item_gap_factor
             } else {
@@ -4454,6 +4558,16 @@ fn spacing_below_for_block(
     containers: &[Container],
     style: &MarkdownStyle,
 ) -> Pixels {
+    // An alert's title sits `alert_title_gap` above the quote's first
+    // block, whose own half-gap above it would otherwise open the full
+    // paragraph gap: the title gives that half back. It is a body block's
+    // half-gap, so the gap is exact before a paragraph, a code block or a
+    // table, which is what an alert holds; the title still paints inside
+    // the room the two blocks reserve together.
+    if matches!(kind, BlockKind::AlertTitle { .. }) {
+        return style.alert_title_gap
+            - spacing_above_for_block(&BlockKind::Paragraph, containers, style);
+    }
     spacing_above_for_block(kind, containers, style)
 }
 
@@ -4465,23 +4579,38 @@ fn spacing_below_for_block(
 /// whenever the cursor moved between them, injecting / removing a
 /// `container_boundary_gap` half on the boundary and shifting the
 /// list's vertical spacing every keystroke.
+///
+/// Two list items are in the same list when the list's kind (ordered,
+/// or unordered with one bullet character — CommonMark starts a new list
+/// when either changes) and its widest marker agree. What belongs to the
+/// item alone — its number, its own marker's width, whether its checkbox
+/// is ticked — is not structure: comparing it put a boundary gap between
+/// every pair of ordered items, between `9.` and `10.`, and between a
+/// ticked and an unticked task.
 fn containers_match_structurally(a: &Container, b: &Container) -> bool {
     match (a, b) {
-        (Container::BlockQuote { .. }, Container::BlockQuote { .. }) => true,
+        // Two quotes side by side are different quotes, so each keeps
+        // its own bar; the start is what tells them apart.
+        (Container::BlockQuote { start: a, .. }, Container::BlockQuote { start: b, .. }) => a == b,
         (
             Container::ListItem {
                 kind: ka,
-                marker_byte_len: ma,
                 list_max_marker_text: la,
                 ..
             },
             Container::ListItem {
                 kind: kb,
-                marker_byte_len: mb,
                 list_max_marker_text: lb,
                 ..
             },
-        ) => ka == kb && ma == mb && la == lb,
+        ) => {
+            let same_kind = match (ka, kb) {
+                (ListItemKind::Ordered { .. }, ListItemKind::Ordered { .. }) => true,
+                (ListItemKind::Unordered(x, _), ListItemKind::Unordered(y, _)) => x == y,
+                _ => false,
+            };
+            same_kind && la == lb
+        }
         _ => false,
     }
 }
@@ -4494,12 +4623,13 @@ fn chains_match_structurally(a: &[Container], b: &[Container]) -> bool {
 }
 
 /// Extra breathing room added on the side of `containers` that faces
-/// `neighbor` when the two chains differ (paragraph → blockquote, or
-/// the move into / out of a nested level). Splits
+/// `neighbor` when the two chains differ and either side is in a list
+/// (paragraph → list, or the move into / out of a nested list). Splits
 /// `style.container_boundary_gap` half-and-half between the two
 /// adjacent blocks so the total extra at the boundary is one full
 /// `container_boundary_gap`. Zero when chains match (consecutive
-/// leaves of the same blockquote get no extra) and zero at doc
+/// leaves of the same blockquote get no extra), zero at a quote's edge
+/// that no list touches, and zero at doc
 /// start / end (`neighbor == None`) so the editor's leading and
 /// trailing edges stay flush against the editor frame as before.
 fn container_boundary_extra(
@@ -4513,6 +4643,19 @@ fn container_boundary_extra(
     if chains_match_structurally(neighbor, containers) {
         return px(0.0);
     }
+    // The extra gives back what a list's tightened rhythm takes away, so
+    // the gap between a list and its neighbours stays a paragraph gap. A
+    // quote is not tightened: its blocks already keep the paragraph
+    // rhythm, and a quote sits one paragraph gap from what surrounds it,
+    // as a `<blockquote>`'s margins do on the website.
+    let in_list = |chain: &[Container]| {
+        chain
+            .iter()
+            .any(|c| matches!(c, Container::ListItem { .. }))
+    };
+    if !in_list(containers) && !in_list(neighbor) {
+        return px(0.0);
+    }
     px(f32::from(style.font_size) * style.container_boundary_gap.0 / 2.0)
 }
 
@@ -4521,9 +4664,9 @@ fn container_boundary_extra(
 /// for level L should extend through the block's boundary extras: if
 /// the same ancestry (outermost → level L) is present on the other
 /// side, the bar at level L paints flush to the layout box and joins
-/// the neighbor's bar at the same level; otherwise it pulls back by
-/// the extra so the new (or removed) level reads as starting / ending
-/// inside the breathing room.
+/// the neighbor's bar at the same level; otherwise it pulls back to
+/// the block's content, so the quote's bar starts and ends with its
+/// text.
 fn level_shared_with_neighbor(
     level: usize,
     containers: &[Container],
@@ -5050,7 +5193,27 @@ fn shape_block_lines(
 
     let block_is_code = matches!(block.kind, BlockKind::CodeBlock { .. });
 
-    for raw_line in block_text.split_inclusive('\n') {
+    // One shaped line per source line — except across a soft break,
+    // which the render covers with a one-space substitution: a paragraph
+    // wrapped in its source is one paragraph on the page.
+    let mut raw_lines: Vec<&str> = Vec::new();
+    let mut line_start = 0;
+    for (i, b) in block_text.bytes().enumerate() {
+        if b == b'\n'
+            && block
+                .soft_breaks
+                .binary_search(&(block.source_range.start + i))
+                .is_err()
+        {
+            raw_lines.push(&block_text[line_start..=i]);
+            line_start = i + 1;
+        }
+    }
+    if line_start < block_text.len() {
+        raw_lines.push(&block_text[line_start..]);
+    }
+
+    for raw_line in raw_lines {
         let raw_end = cursor + raw_line.len();
         let trailing_nl = raw_line.ends_with('\n');
         let content_end = if trailing_nl { raw_end - 1 } else { raw_end };
@@ -5264,7 +5427,10 @@ fn build_runs_for_line(
     }
 
     let base_font = base_font_for_block(&block.kind, style);
-    let base_color = style.text_color;
+    let base_color = match block.kind {
+        BlockKind::AlertTitle { kind } => style.alert_color(kind),
+        _ => style.text_color_in(&block.containers),
+    };
     let base_weight = base_weight_for_block(&block.kind, style);
 
     let len = display_text.len();
@@ -5330,10 +5496,14 @@ fn build_runs_for_line(
         // Inline link: single underline beneath the link text. No
         // underline on the bracket / url delimiters (those are
         // hidden when the cursor is outside, dimmed when inside).
+        // The underline is the link's color at 40%, as the website
+        // draws it: the words carry the link, the rule only marks it.
         let underline = if merged.link && !merged.dimmed {
+            let mut rule = color;
+            rule.a *= 0.4;
             Some(gpui::UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(color),
+                color: Some(rule),
                 wavy: false,
             })
         } else {
@@ -5510,6 +5680,7 @@ impl InlineStyleMap {
 fn base_font_for_block(kind: &BlockKind, style: &MarkdownStyle) -> gpui::Font {
     let family = match kind {
         BlockKind::CodeBlock { .. } => style.mono_font_family.clone(),
+        BlockKind::AlertTitle { .. } => style.label_font_family.clone(),
         _ => style.font_family.clone(),
     };
     gpui::Font {
@@ -5522,6 +5693,9 @@ fn base_font_for_block(kind: &BlockKind, style: &MarkdownStyle) -> gpui::Font {
 }
 
 fn base_weight_for_block(kind: &BlockKind, style: &MarkdownStyle) -> FontWeight {
+    if matches!(kind, BlockKind::AlertTitle { .. }) {
+        return FontWeight::SEMIBOLD;
+    }
     let level = match kind {
         BlockKind::Heading { level } => Some(*level),
         _ => None,
@@ -5834,6 +6008,35 @@ fn sanitize_latex<'a>(latex: &'a str, containers: &[Container]) -> std::borrow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_of_one_list_match_whatever_their_own_marker() {
+        let item = |kind, marker_byte_len, max: &str| Container::ListItem {
+            cursor_inside: false,
+            kind,
+            marker_byte_len,
+            list_max_marker_text: max.to_string(),
+        };
+        // `9.` and `10.` in one list: different numbers, different widths.
+        assert!(containers_match_structurally(
+            &item(ListItemKind::Ordered { number: 9 }, 3, "10. "),
+            &item(ListItemKind::Ordered { number: 10 }, 4, "10. "),
+        ));
+        // A ticked and an unticked task in one list.
+        assert!(containers_match_structurally(
+            &item(ListItemKind::Unordered(b'-', Some(true)), 2, "- [ ] "),
+            &item(ListItemKind::Unordered(b'-', Some(false)), 2, "- [ ] "),
+        ));
+        // A new bullet character is a new list.
+        assert!(!containers_match_structurally(
+            &item(ListItemKind::Unordered(b'-', None), 2, "- "),
+            &item(ListItemKind::Unordered(b'*', None), 2, "- "),
+        ));
+        assert!(!containers_match_structurally(
+            &item(ListItemKind::Unordered(b'-', None), 2, "- "),
+            &item(ListItemKind::Ordered { number: 1 }, 3, "1. "),
+        ));
+    }
     use crate::parser::parse;
     use crate::render::render;
     use crate::state::{EditorState, Selection};
@@ -7214,6 +7417,9 @@ mod tests {
     /// block of `src` and return per-line row-extra totals (extra
     /// vertical space the math overlay forces *beyond* the body
     /// line height).
+    /// Inline math taller than a row's leading can absorb.
+    const TALL_MATH: &str = r"see $\dfrac{\dfrac{a}{b}}{\dfrac{c}{d}}$ here";
+
     fn math_row_extra_totals(cx: &mut TestAppContext, src: &str) -> Vec<Pixels> {
         let state = EditorState {
             markdown: src.into(),
@@ -7267,6 +7473,18 @@ mod tests {
         .expect("update window")
     }
 
+    #[test]
+    fn a_marker_stands_beside_the_line_that_holds_it_or_the_first() {
+        // A paragraph's first line covers its marker.
+        assert_eq!(marker_line([0..10, 11..20].into_iter(), 0), Some(0));
+        // A table's rows start past the item's `- `: the first row.
+        assert_eq!(marker_line([2..12, 13..23, 24..34].into_iter(), 0), Some(0));
+        // Laid out out of order, still the row that starts first.
+        assert_eq!(marker_line([13..23, 2..12].into_iter(), 0), Some(1));
+        // A marker past every line has no line.
+        assert_eq!(marker_line(std::iter::once(0..10), 40), None);
+    }
+
     #[gpui::test]
     fn plain_paragraph_has_zero_math_row_extra(cx: &mut TestAppContext) {
         // Math-free lines never extend their row reservation —
@@ -7278,12 +7496,12 @@ mod tests {
 
     #[gpui::test]
     fn tall_inline_math_extends_row_reservation(cx: &mut TestAppContext) {
-        // `$\frac{a}{b}$` typesets a fraction whose total height
-        // (numerator + bar + denominator) is taller than the body
-        // font's ascent + descent + leading at the same em size.
-        // The row extra must be > 0 — that's the layout-level
-        // guarantee the math doesn't clip into adjacent rows.
-        let totals = math_row_extra_totals(cx, r"see $\frac{a}{b}$ here");
+        // A fraction of display-style fractions stands taller than the
+        // body font's ascent + descent + leading at the same em size (a
+        // plain inline `\frac{a}{b}` fits inside the half-leading). The
+        // row extra must be > 0 — that's the layout-level guarantee the
+        // math doesn't clip into adjacent rows.
+        let totals = math_row_extra_totals(cx, TALL_MATH);
         assert_eq!(totals.len(), 1, "single shaped line");
         assert!(
             totals[0] > px(0.0),
@@ -7297,13 +7515,13 @@ mod tests {
         // The extra scales with the math's ink overshoot beyond
         // the body font's half-leading. A single italic letter
         // (`$x$`) typically fits inside the half-leading and adds
-        // zero extra; a fraction (`$\frac{a}{b}$`) overshoots
-        // significantly. We don't pin an exact px value because
+        // zero extra; a fraction of fractions ([`TALL_MATH`])
+        // overshoots significantly. We don't pin an exact px value because
         // the body-vs-math metric delta is font-bound; the
         // layout-level invariant is just that tall math extends
         // strictly more than short math.
         let short = math_row_extra_totals(cx, "see $x$ here");
-        let tall = math_row_extra_totals(cx, r"see $\frac{a}{b}$ here");
+        let tall = math_row_extra_totals(cx, TALL_MATH);
         assert_eq!(short.len(), 1);
         assert_eq!(tall.len(), 1);
         assert!(

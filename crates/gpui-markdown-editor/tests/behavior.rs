@@ -943,7 +943,9 @@ fn blockquote_renders_a_paragraph_with_one_container(cx: &mut TestAppContext) {
     assert!(matches!(
         bq.containers[0],
         Container::BlockQuote {
-            cursor_inside: false
+            cursor_inside: false,
+            alert: None,
+            ..
         }
     ));
 }
@@ -998,7 +1000,9 @@ fn nested_blockquotes_emit_two_containers(cx: &mut TestAppContext) {
     assert!(bq.containers.iter().all(|c| matches!(
         c,
         Container::BlockQuote {
-            cursor_inside: false
+            cursor_inside: false,
+            alert: None,
+            ..
         }
     )));
 }
@@ -1023,7 +1027,9 @@ fn cursor_inside_blockquote_marks_only_overlapping_levels(cx: &mut TestAppContex
     assert!(bq.containers.iter().all(|c| matches!(
         c,
         Container::BlockQuote {
-            cursor_inside: true
+            cursor_inside: true,
+            alert: None,
+            ..
         }
     )));
 }
@@ -1704,7 +1710,9 @@ fn code_block_inside_blockquote_carries_blockquote_container(cx: &mut TestAppCon
     assert!(matches!(
         cb.containers[0],
         Container::BlockQuote {
-            cursor_inside: false
+            cursor_inside: false,
+            alert: None,
+            ..
         }
     ));
 }
@@ -6827,7 +6835,7 @@ fn probe_empty_paragraph_after_bq_outdent(cx: &mut TestAppContext) {
                 .containers
                 .iter()
                 .map(|c| match c {
-                    Container::BlockQuote { cursor_inside } => {
+                    Container::BlockQuote { cursor_inside, .. } => {
                         if *cursor_inside {
                             "BQ*".into()
                         } else {

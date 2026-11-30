@@ -277,11 +277,13 @@ fn is_inline_node(kind: &NodeKind) -> bool {
     matches!(
         kind,
         NodeKind::Text
+            | NodeKind::Typographic { .. }
             | NodeKind::Strong { .. }
             | NodeKind::Emphasis { .. }
             | NodeKind::Strikethrough { .. }
             | NodeKind::InlineCode { .. }
             | NodeKind::InlineMath { .. }
+            | NodeKind::FootnoteReference { .. }
             | NodeKind::Image { .. }
             | NodeKind::Link { .. }
             | NodeKind::SoftBreak
@@ -385,9 +387,10 @@ fn push_inline_groups(
 
 fn collect_text_ranges(node: &SyntaxNode, out: &mut Vec<Range<usize>>) {
     match node.kind {
-        NodeKind::Text => out.push(node.range.clone()),
+        NodeKind::Text | NodeKind::Typographic { .. } => out.push(node.range.clone()),
         NodeKind::InlineCode { .. }
         | NodeKind::InlineMath { .. }
+        | NodeKind::FootnoteReference { .. }
         | NodeKind::DisplayMath { .. }
         | NodeKind::Image { .. } => {}
         _ => {
@@ -434,8 +437,12 @@ fn collect_inline(
     }
 
     match &node.kind {
-        NodeKind::Text => collect_text_atoms(node, resolved, styled, context, atoms),
-        NodeKind::InlineCode { .. } | NodeKind::InlineMath { .. } => atoms.push(Atom {
+        NodeKind::Text | NodeKind::Typographic { .. } => {
+            collect_text_atoms(node, resolved, styled, context, atoms)
+        }
+        NodeKind::InlineCode { .. }
+        | NodeKind::InlineMath { .. }
+        | NodeKind::FootnoteReference { .. } => atoms.push(Atom {
             range: node.range.clone(),
             semantic_range: node.range.clone(),
             styled,
@@ -956,8 +963,10 @@ fn opposite_styles_hold(
             if matches!(
                 node.kind,
                 NodeKind::Text
+                    | NodeKind::Typographic { .. }
                     | NodeKind::InlineCode { .. }
                     | NodeKind::InlineMath { .. }
+                    | NodeKind::FootnoteReference { .. }
                     | NodeKind::Image { .. }
             ) {
                 for (relative, _) in markdown[node.range.clone()].char_indices() {
@@ -1019,8 +1028,10 @@ fn inline_styles_at(
         if matches!(
             node.kind,
             NodeKind::Text
+                | NodeKind::Typographic { .. }
                 | NodeKind::InlineCode { .. }
                 | NodeKind::InlineMath { .. }
+                | NodeKind::FootnoteReference { .. }
                 | NodeKind::Image { .. }
         ) {
             return Some(styles);
@@ -1094,6 +1105,7 @@ fn formatting_verbatim_ranges(tree: &[SyntaxNode]) -> Vec<Range<usize>> {
                 NodeKind::CodeBlock { .. }
                 | NodeKind::InlineCode { .. }
                 | NodeKind::InlineMath { .. }
+                | NodeKind::FootnoteReference { .. }
                 | NodeKind::DisplayMath { .. } => out.push(node.range.clone()),
                 NodeKind::Link {
                     delimiter_ranges, ..

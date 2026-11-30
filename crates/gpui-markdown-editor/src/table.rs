@@ -300,11 +300,30 @@ pub fn geometry_from_range(
     range: Range<usize>,
     parsed_alignments: &[TableAlignment],
 ) -> TableGeometry {
+    geometry_in(source, range, parsed_alignments, &[])
+}
+
+/// [`geometry_from_range`] for a table inside `containers` (a quote, a
+/// list item): every line after the first opens with the containers'
+/// continuation prefix, which is not part of the row and must not read as
+/// a first cell. Each prefix is skipped as written — a quote's `>` with
+/// the space after it, an item's indent — rather than matched against one
+/// canonical spelling. The first line starts past it already (pulldown
+/// ranges the table from its first pipe).
+pub fn geometry_in(
+    source: &str,
+    range: Range<usize>,
+    parsed_alignments: &[TableAlignment],
+    containers: &[crate::render_spec::Container],
+) -> TableGeometry {
     let mut rows = Vec::new();
     let end = range.end.min(source.len());
     let mut pos = range.start.min(end);
     let mut idx = 0usize;
     while pos < end {
+        if idx > 0 {
+            pos = skip_chain_prefix(source, pos, end, containers);
+        }
         let line_end = source[pos..end].find('\n').map(|i| pos + i).unwrap_or(end);
         let line_str = &source[pos..line_end];
         let kind = match idx {
@@ -348,6 +367,72 @@ pub fn geometry_from_range(
         alignments,
         rows,
     }
+}
+
+/// Past the continuation prefix `containers` put at the start of a line.
+/// Indentation is measured in columns, as CommonMark measures it: a tab
+/// advances to the next multiple of four, so a tab can stand for a list
+/// item's indent and a quote's `>` still be found after it.
+fn skip_chain_prefix(
+    source: &str,
+    mut pos: usize,
+    end: usize,
+    containers: &[crate::render_spec::Container],
+) -> usize {
+    let bytes = source.as_bytes();
+    let line_start = source[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let mut col = column(bytes, line_start, pos);
+    // One whitespace byte past `at`, at column `col`: its new column.
+    let advance = |b: u8, col: usize| {
+        if b == b'\t' {
+            col + 4 - col % 4
+        } else {
+            col + 1
+        }
+    };
+    for container in containers {
+        match container {
+            crate::render_spec::Container::BlockQuote { .. } => {
+                let (mut p, mut c) = (pos, col);
+                while p < end && c - col < 4 && bytes[p] == b' ' {
+                    c = advance(bytes[p], c);
+                    p += 1;
+                }
+                if p < end && c - col < 4 && bytes[p] == b'>' {
+                    p += 1;
+                    c += 1;
+                    if p < end && (bytes[p] == b' ' || bytes[p] == b'\t') {
+                        c = advance(bytes[p], c);
+                        p += 1;
+                    }
+                    pos = p;
+                    col = c;
+                }
+            }
+            crate::render_spec::Container::ListItem {
+                marker_byte_len, ..
+            } => {
+                let want = col + *marker_byte_len;
+                while pos < end && col < want && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+                    col = advance(bytes[pos], col);
+                    pos += 1;
+                }
+            }
+        }
+    }
+    pos
+}
+
+/// The column `pos` sits at on the line starting at `line_start`, a tab
+/// advancing to the next multiple of four.
+fn column(bytes: &[u8], line_start: usize, pos: usize) -> usize {
+    bytes[line_start..pos].iter().fold(0, |col, &b| {
+        if b == b'\t' {
+            col + 4 - col % 4
+        } else {
+            col + 1
+        }
+    })
 }
 
 /// Find the **top-level** `Table` node containing `pos` (inclusive of

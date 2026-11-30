@@ -343,7 +343,12 @@ impl ConversationView {
                     .children(post.reasoning.clone().map(|reasoning| {
                         reasoning_disclosure(ix, &key, reasoning_open, false, reasoning, &theme, cx)
                     }))
-                    .child(MarkdownEditor::new(&editor).style(style).disabled(true))
+                    .child(
+                        MarkdownEditor::new(&editor)
+                            .style(style)
+                            .disabled(true)
+                            .hide_frontmatter(true),
+                    )
                     .child(
                         div().flex().child(
                             div()
@@ -401,7 +406,12 @@ impl ConversationView {
                     .gap(px(4.))
                     .opacity(0.7)
                     .child(byline(msg::conversation_you(cx), created_at, &theme))
-                    .child(MarkdownEditor::new(&editor).style(style).disabled(true))
+                    .child(
+                        MarkdownEditor::new(&editor)
+                            .style(style)
+                            .disabled(true)
+                            .hide_frontmatter(true),
+                    )
                     .into_any_element()
             }
             Row::Turn {
@@ -449,7 +459,12 @@ impl ConversationView {
                         )
                     })
                     .when(!content.is_empty(), |d| {
-                        d.child(MarkdownEditor::new(&editor).style(style).disabled(true))
+                        d.child(
+                            MarkdownEditor::new(&editor)
+                                .style(style)
+                                .disabled(true)
+                                .hide_frontmatter(true),
+                        )
                     })
                     .into_any_element()
             }

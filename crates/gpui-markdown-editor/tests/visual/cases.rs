@@ -394,6 +394,30 @@ pub fn register(s: &mut Snapshots) {
         })
     });
 
+    // GFM alerts: the bar takes the kind's color and the tag line shows
+    // the kind's title, as on the website.
+    s.add("alerts_cursor_outside", win, |window, cx| {
+        editor_with_cursor(
+            window,
+            cx,
+            "> [!NOTE]\n> Useful information.\n\n> [!TIP]\n> A helpful hint.\n\n\
+             > [!IMPORTANT]\n> Key information.\n\n> [!WARNING]\n> Urgent info.\n\n\
+             > [!CAUTION]\n> Risky outcomes.\n\nAfter.",
+            "After",
+        )
+    });
+
+    // An alert with the caret on its tag: the raw tag, dimmed, in the
+    // title's own style, so the row does not move.
+    s.add("alert_cursor_on_tag", win, |window, cx| {
+        editor_with_cursor(
+            window,
+            cx,
+            "> [!WARNING]\n> Urgent info that needs attention.\n\nAfter.",
+            "WARN",
+        )
+    });
+
     // Two-deep nested blockquote — borders stack, both markers hide
     // when cursor outside.
     s.add("nested_blockquotes_outside", win, |window, cx| {

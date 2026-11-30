@@ -95,6 +95,7 @@ theme_colors! {
     CodeBlockContentBackground => code_block_content_background,
         |theme: &Theme| shift_lightness(theme.muted, -0.04);
     BlockquoteBorder => blockquote_border_color, |theme: &Theme| theme.border;
+    BlockquoteText => blockquote_text_color, |theme: &Theme| theme.muted_foreground;
     InlineCodeBackground => inline_code_background, |theme: &Theme| theme.accent;
     Link => link_color, |theme: &Theme| theme.link;
     ThematicBreak => thematic_break_color, |theme: &Theme| theme.border;
@@ -104,6 +105,13 @@ theme_colors! {
         c.a *= 0.8;
         c
     };
+    // A GFM alert's bar and title take its kind's status color, as on
+    // the website (`www/static/site.css` `.markdown-alert-*`).
+    AlertNote => alert_note_color, |theme: &Theme| theme.info;
+    AlertTip => alert_tip_color, |theme: &Theme| theme.success;
+    AlertImportant => alert_important_color, |theme: &Theme| theme.accent_foreground;
+    AlertWarning => alert_warning_color, |theme: &Theme| theme.warning;
+    AlertCaution => alert_caution_color, |theme: &Theme| theme.danger;
 }
 
 /// One bit per color in the override mask, so the mask cannot run out of room
@@ -124,14 +132,12 @@ pub struct MarkdownStyle {
     pub line_height: Rems,
     pub paragraph_gap: Rems,
     /// Extra vertical breathing room added at the boundary between
-    /// two blocks whose container chains don't match (e.g. paragraph
-    /// → blockquote, or moving in / out of a nested level). Split
-    /// half-and-half between the two adjacent blocks. Painted
-    /// *outside* the blockquote border bar so the bar doesn't extend
-    /// into the breathing room — the extra reads as visual
-    /// separation from surrounding prose, not as part of the
-    /// quoted region. Set to `rems(0.0)` for the original flush
-    /// behavior.
+    /// two blocks whose container chains don't match when either is in
+    /// a list (paragraph → list, or moving in / out of a nested list):
+    /// it gives back what `list_item_gap_factor` takes from a list's
+    /// edge, so a list sits about a paragraph gap from its neighbours.
+    /// Split half-and-half between the two adjacent blocks. A quote's
+    /// edge gets none: its blocks keep the paragraph rhythm already.
     pub container_boundary_gap: Rems,
 
     /// Base size for headings. The `heading_font_size` callback (if any)
@@ -206,6 +212,10 @@ pub struct MarkdownStyle {
     /// theme's `border` so the bar reads as chrome rather than
     /// content.
     pub blockquote_border_color: Hsla,
+    /// Text inside a plain quote: quieter than the body, as the website
+    /// sets a `<blockquote>`. An alert's body keeps `text_color` (an
+    /// alert is content, not an aside) unless a plain quote encloses it.
+    pub blockquote_text_color: Hsla,
 
     pub text_color: Hsla,
     pub delimiter_color: Hsla,
@@ -262,15 +272,25 @@ pub struct MarkdownStyle {
     pub thematic_break_color: Hsla,
     /// Thickness (in px) of the thematic-break rule line.
     pub thematic_break_thickness: Pixels,
-    /// Font weight for table header cells. Defaults to `MEDIUM` —
-    /// the same flat, quiet emphasis the app's prose headings use
-    /// (weight carries the header, never size), in the book idiom of
-    /// hairline-ruled tables.
+    /// Font weight for table header cells. Defaults to `SEMIBOLD`, the
+    /// website's `th`: weight carries the header, never size, in the
+    /// book idiom of hairline-ruled tables.
     pub table_header_weight: FontWeight,
-    /// Color of the table's hairline rules (under the header row and
-    /// between body rows). Defaults to the theme's `border`, like
-    /// the thematic break — table rules are chrome, not content.
+    /// Color of the table's hairline rules, one under the header row
+    /// and one between every two body rows, all at this strength.
+    /// Defaults to the theme's `border`, like the thematic break —
+    /// table rules are chrome, not content.
     pub table_rule_color: Hsla,
+    /// A table's text size as a fraction of `font_size` (the website
+    /// sets tables a little smaller than the body). Defaults to 1.
+    pub table_font_size_factor: f32,
+    /// A table's line height as a multiple of its own font size; `None`
+    /// takes `line_height`.
+    pub table_line_height: Option<f32>,
+    /// Space above and below each row's text, inside the rules.
+    pub table_cell_padding_y: Pixels,
+    /// Space between two columns' boxes.
+    pub table_column_gap: Pixels,
     /// Color of the 着重号 emphasis dots painted under emphasized CJK
     /// characters (see [`crate::cjk`]). The text color at slightly
     /// reduced alpha in both modes: the dots are emphasis, so they read
@@ -282,6 +302,22 @@ pub struct MarkdownStyle {
     /// the descender space so a dot never reaches the row below.
     pub emphasis_dot_size_factor: f32,
     pub emphasis_dot_baseline_offset_factor: f32,
+
+    /// The face of small chrome labels set in the prose — a GFM alert's
+    /// title. Defaults to the theme's UI font, which a prose host keeps
+    /// when it swaps the body face, so the label reads as chrome.
+    pub label_font_family: SharedString,
+    /// An alert title's size as a fraction of `font_size` (the website's
+    /// 11px label over its 17px body).
+    pub alert_title_size_factor: f32,
+    /// The gap between an alert's title and its first block.
+    pub alert_title_gap: Pixels,
+    /// Per-kind alert colors; see [`Self::alert_color`].
+    pub alert_note_color: Hsla,
+    pub alert_tip_color: Hsla,
+    pub alert_important_color: Hsla,
+    pub alert_warning_color: Hsla,
+    pub alert_caution_color: Hsla,
 
     /// Which theme-derived colors the caller set explicitly, one bit per
     /// [`ThemeColor`]. [`MarkdownStyle::refresh_theme_colors`] re-derives the
@@ -322,6 +358,7 @@ impl MarkdownStyle {
             blockquote_border_width: px(3.0),
             blockquote_border_inset: px(6.0),
             blockquote_border_color: color(ThemeColor::BlockquoteBorder),
+            blockquote_text_color: color(ThemeColor::BlockquoteText),
 
             list_item_gap_factor: 0.35,
             list_indent: px(8.0),
@@ -340,11 +377,24 @@ impl MarkdownStyle {
             link_color: color(ThemeColor::Link),
             thematic_break_color: color(ThemeColor::ThematicBreak),
             thematic_break_thickness: px(1.0),
-            table_header_weight: FontWeight::MEDIUM,
+            table_header_weight: FontWeight::SEMIBOLD,
             table_rule_color: color(ThemeColor::TableRule),
+            table_font_size_factor: 1.0,
+            table_line_height: None,
+            table_cell_padding_y: px(6.0),
+            table_column_gap: px(16.0),
             emphasis_dot_color: color(ThemeColor::EmphasisDot),
             emphasis_dot_size_factor: 0.13,
             emphasis_dot_baseline_offset_factor: 0.17,
+
+            label_font_family: theme.font_family.clone(),
+            alert_title_size_factor: 11.0 / 17.0,
+            alert_title_gap: px(4.0),
+            alert_note_color: color(ThemeColor::AlertNote),
+            alert_tip_color: color(ThemeColor::AlertTip),
+            alert_important_color: color(ThemeColor::AlertImportant),
+            alert_warning_color: color(ThemeColor::AlertWarning),
+            alert_caution_color: color(ThemeColor::AlertCaution),
 
             color_overrides: 0,
         }
@@ -476,8 +526,34 @@ impl MarkdownStyle {
         }
     }
 
-    /// Final font size for `level` (1..=6). Uses the callback if set,
-    /// otherwise a sensible default.
+    /// The body text color of a block inside `containers`: quieter
+    /// inside a plain quote (at any depth), the body color otherwise.
+    pub fn text_color_in(&self, containers: &[crate::render_spec::Container]) -> Hsla {
+        let in_plain_quote = containers.iter().any(|c| {
+            matches!(
+                c,
+                crate::render_spec::Container::BlockQuote { alert: None, .. }
+            )
+        });
+        if in_plain_quote {
+            self.blockquote_text_color
+        } else {
+            self.text_color
+        }
+    }
+
+    /// The color of an alert of `kind`: its bar and its title.
+    pub fn alert_color(&self, kind: crate::syntax::AlertKind) -> Hsla {
+        use crate::syntax::AlertKind;
+        match kind {
+            AlertKind::Note => self.alert_note_color,
+            AlertKind::Tip => self.alert_tip_color,
+            AlertKind::Important => self.alert_important_color,
+            AlertKind::Warning => self.alert_warning_color,
+            AlertKind::Caution => self.alert_caution_color,
+        }
+    }
+
     /// Every field equal except the two heading functions, which cannot be
     /// compared: they matter only through the size and weight they give
     /// a heading, which a caller comparing two styles for one block
@@ -505,6 +581,7 @@ impl MarkdownStyle {
             blockquote_border_width,
             blockquote_border_inset,
             blockquote_border_color,
+            blockquote_text_color,
             text_color,
             delimiter_color,
             background,
@@ -520,9 +597,21 @@ impl MarkdownStyle {
             thematic_break_thickness,
             table_header_weight,
             table_rule_color,
+            table_font_size_factor,
+            table_line_height,
+            table_cell_padding_y,
+            table_column_gap,
             emphasis_dot_color,
             emphasis_dot_size_factor,
             emphasis_dot_baseline_offset_factor,
+            label_font_family,
+            alert_title_size_factor,
+            alert_title_gap,
+            alert_note_color,
+            alert_tip_color,
+            alert_important_color,
+            alert_warning_color,
+            alert_caution_color,
             color_overrides,
             heading_font_size: _,
             heading_weight: _,
@@ -546,6 +635,7 @@ impl MarkdownStyle {
             && *blockquote_border_width == other.blockquote_border_width
             && *blockquote_border_inset == other.blockquote_border_inset
             && *blockquote_border_color == other.blockquote_border_color
+            && *blockquote_text_color == other.blockquote_text_color
             && *text_color == other.text_color
             && *delimiter_color == other.delimiter_color
             && *background == other.background
@@ -561,12 +651,26 @@ impl MarkdownStyle {
             && *thematic_break_thickness == other.thematic_break_thickness
             && *table_header_weight == other.table_header_weight
             && *table_rule_color == other.table_rule_color
+            && *table_font_size_factor == other.table_font_size_factor
+            && *table_line_height == other.table_line_height
+            && *table_cell_padding_y == other.table_cell_padding_y
+            && *table_column_gap == other.table_column_gap
             && *emphasis_dot_color == other.emphasis_dot_color
             && *emphasis_dot_size_factor == other.emphasis_dot_size_factor
             && *emphasis_dot_baseline_offset_factor == other.emphasis_dot_baseline_offset_factor
+            && *label_font_family == other.label_font_family
+            && *alert_title_size_factor == other.alert_title_size_factor
+            && *alert_title_gap == other.alert_title_gap
+            && *alert_note_color == other.alert_note_color
+            && *alert_tip_color == other.alert_tip_color
+            && *alert_important_color == other.alert_important_color
+            && *alert_warning_color == other.alert_warning_color
+            && *alert_caution_color == other.alert_caution_color
             && *color_overrides == other.color_overrides
     }
 
+    /// Final font size for `level` (1..=6). Uses the callback if set,
+    /// otherwise a sensible default.
     pub fn size_for_heading(&self, level: u8) -> Pixels {
         let base = self.heading_base_font_size;
         if let Some(f) = &self.heading_font_size {

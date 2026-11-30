@@ -75,8 +75,16 @@ impl Snapshots {
 
     /// Run every registered case and exit the process with the appropriate
     /// status.
-    pub fn run_or_exit(self) -> ! {
+    pub fn run_or_exit(mut self) -> ! {
         std::fs::create_dir_all(&self.snapshot_dir).expect("create snapshot dir");
+
+        // `VISUAL_FILTER=<substring>` renders only matching cases, as the
+        // editor crate's harness does.
+        if let Ok(filter) = std::env::var("VISUAL_FILTER")
+            && !filter.is_empty()
+        {
+            self.cases.retain(|c| c.name.contains(&filter));
+        }
 
         let platform = gpui_platform::current_platform(false);
         let mut cx = VisualTestAppContext::with_asset_source(platform, Arc::new(Assets));

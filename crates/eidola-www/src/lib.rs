@@ -25,17 +25,26 @@
 //! timestamps are embedded beyond content dates.
 
 pub mod circadian;
+/// Which characters are CJK and which take an emphasis dot: the editor's
+/// own module, compiled here from its one source file rather than copied,
+/// so the website marks exactly the characters the app marks. The editor
+/// crate itself is out of reach (it brings gpui); this file is std alone.
+#[allow(dead_code)]
+#[path = "../../gpui-markdown-editor/src/cjk.rs"]
+mod cjk;
 pub mod content;
 pub mod diagram;
 pub mod markdown;
+pub mod math;
 pub mod render;
 pub mod serve;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use content::{Page, PageKind, post_stem_parts, split_front_matter};
-use markdown::Target;
+use markdown::{Dest, Target};
 use render::{BASE_URL, NavPage, NavSection, escape_html, layout};
 use serde::Deserialize;
 
@@ -131,6 +140,7 @@ fn load_page(path: &Path, kind: PageKind, route: String, source_dir: &str) -> Re
         source_raw,
         markdown_path,
         summary: rendered.first_paragraph,
+        images: rendered.images,
     })
 }
 
@@ -298,6 +308,7 @@ fn blog_index(posts: &[Page]) -> Page {
         source_raw: None,
         markdown_path: None,
         summary: None,
+        images: Vec::new(),
     }
 }
 
@@ -345,11 +356,19 @@ fn atom_feed(posts: &[&Page]) -> String {
 /// A doc's markdown copy, served at its `docs/` path. The copies keep the
 /// tree's layout, so a link from one doc to another resolves on the site
 /// exactly as written; only a link to another repository file changes, to
-/// its GitHub page, as on the rendered page.
+/// its GitHub page, and a relative image to the site's copy of it, as on
+/// the rendered page.
 fn markdown_copy(src: &str, source_dir: &str) -> Result<String, String> {
-    markdown::rewrite_source(src, &|dest| match markdown::resolve(dest, source_dir) {
-        Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
-        _ => None,
+    markdown::rewrite_source(src, &|dest, kind| {
+        if kind == Dest::Image
+            && let Some(path) = markdown::image_path(dest, source_dir)
+        {
+            return Some(markdown::image_url(dest, &path));
+        }
+        match markdown::resolve(dest, source_dir) {
+            Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
+            _ => None,
+        }
     })
 }
 
@@ -357,12 +376,21 @@ fn markdown_copy(src: &str, source_dir: &str) -> Result<String, String> {
 /// URL (`llms-full.txt`): a doc becomes its markdown copy's URL, and a bare
 /// fragment the same section of this doc's copy.
 fn markdown_absolute(src: &str, source_dir: &str, rel: &str) -> Result<String, String> {
-    markdown::rewrite_source(src, &|dest| match markdown::resolve(dest, source_dir) {
-        Target::Doc { rel, fragment } => Some(format!("{BASE_URL}/docs/{rel}{fragment}")),
-        Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
-        Target::AsWritten if dest.starts_with('#') => Some(format!("{BASE_URL}/docs/{rel}{dest}")),
-        Target::AsWritten if dest.starts_with('/') => Some(format!("{BASE_URL}{dest}")),
-        Target::AsWritten => None,
+    markdown::rewrite_source(src, &|dest, kind| {
+        if kind == Dest::Image
+            && let Some(path) = markdown::image_path(dest, source_dir)
+        {
+            return Some(format!("{BASE_URL}{}", markdown::image_url(dest, &path)));
+        }
+        match markdown::resolve(dest, source_dir) {
+            Target::Doc { rel, fragment } => Some(format!("{BASE_URL}/docs/{rel}{fragment}")),
+            Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
+            Target::AsWritten if dest.starts_with('#') => {
+                Some(format!("{BASE_URL}/docs/{rel}{dest}"))
+            }
+            Target::AsWritten if dest.starts_with('/') => Some(format!("{BASE_URL}{dest}")),
+            Target::AsWritten => None,
+        }
     })
 }
 
@@ -561,6 +589,14 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
     }
 
     pages.retain(|p| opts.include_drafts || !p.draft);
+    // Only what a published page shows is published: a draft left out
+    // takes its images with it.
+    let images: BTreeSet<&String> = pages
+        .iter()
+        .chain(&posts)
+        .chain(&doc_pages)
+        .flat_map(|p| &p.images)
+        .collect();
 
     let published_posts: Vec<&Page> = posts.iter().filter(|p| !p.draft).collect();
     let has_blog = !posts.is_empty();
@@ -621,6 +657,37 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
     routes.sort();
     fs::write(opts.out.join("sitemap.xml"), sitemap(&routes))?;
 
+    // The KaTeX faces math is set in, and their licence and notice.
+    let katex = opts.out.join("assets/fonts/katex");
+    fs::create_dir_all(&katex)?;
+    for name in math::FONT_FILES
+        .iter()
+        .chain(&["OFL.txt", "FONT_NOTICE.txt"])
+    {
+        let bytes = math::font_bytes(name).ok_or_else(|| format!("KaTeX font {name} missing"))?;
+        fs::write(katex.join(name), bytes)?;
+    }
+
+    // The images pages show from the repo, published where their pages
+    // point (`markdown::MEDIA_ROUTE`). One that is not there fails the
+    // build, as a missing nav entry does, rather than a broken picture.
+    for image in &images {
+        let from = opts.root.join(image);
+        if image.split('/').any(|seg| seg == "..") || !from.is_file() {
+            return Err(
+                format!("an image points at {image}, which is not a file in the repo").into(),
+            );
+        }
+        let to = opts
+            .out
+            .join(markdown::MEDIA_ROUTE.trim_matches('/'))
+            .join(image);
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::copy(&from, &to)?;
+    }
+
     // Static assets: root files at /, the rest under /assets/.
     let static_dir = www.join("static");
     let assets = opts.out.join("assets");
@@ -644,4 +711,37 @@ pub fn build(opts: &BuildOptions) -> Result<BuildStats, Error> {
     fs::write(assets.join("circadian.css"), circadian::stylesheet())?;
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_markdown_copy_shows_the_sites_image_and_links_the_repo_file() {
+        let src = "![fig](assets/fig.png) and [the file](assets/fig.png)\n";
+        assert_eq!(
+            markdown_copy(src, "docs/guide").unwrap(),
+            "![fig](/media/docs/guide/assets/fig.png) and \
+             [the file](https://github.com/eidola-ai/eidola/blob/main/docs/guide/assets/fig.png)\n"
+        );
+        assert_eq!(
+            markdown_copy("![v](d.svg#svgView(viewBox(0,0,1,1)))\n", "docs").unwrap(),
+            "![v](/media/docs/d.svg#svgView(viewBox(0,0,1,1)))\n",
+            "an image's fragment stays with it"
+        );
+        let src_ref = "![fig][f] and [the file][f]\n\n[f]: assets/fig.png\n";
+        assert_eq!(
+            markdown_copy(src_ref, "docs/guide").unwrap(),
+            "![fig][f] and [the file][f]\n\n[f]: /media/docs/guide/assets/fig.png\n",
+            "a definition an image uses is the image's"
+        );
+        assert!(
+            markdown_absolute(src, "docs/guide", "guide/x.md")
+                .unwrap()
+                .starts_with(&format!(
+                    "![fig]({BASE_URL}/media/docs/guide/assets/fig.png)"
+                ))
+        );
+    }
 }

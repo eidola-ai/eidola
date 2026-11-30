@@ -688,21 +688,96 @@ mod spec {
     }
 
     #[test]
-    fn nested_table_falls_back_to_raw_source() {
-        let src = "> | a | b |\n> | - | - |\n> | c | d |\n";
+    fn a_nested_table_is_a_grid_until_the_caret_enters_it() {
+        let src = "> | a | b |\n> | - | - |\n> | c | d |\n\nafter";
+        let at = |cursor: usize| {
+            let state = EditorState {
+                markdown: src.to_string(),
+                selection: Selection::Cursor(cursor),
+                ..Default::default()
+            };
+            render(&state, &parse(src))
+        };
+        // Caret elsewhere: a grid inside its quote, every row's cells
+        // found past the `> ` prefix.
+        let spec = at(src.len());
+        let table = spec
+            .blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Table { geometry, .. } => Some((b, geometry)),
+                _ => None,
+            })
+            .expect("a nested table renders as a grid");
+        assert_eq!(table.0.containers.len(), 1);
+        let cells: Vec<Vec<&str>> = table
+            .1
+            .rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| &src[c.clone()]).collect())
+            .collect();
+        assert_eq!(cells, vec![vec!["a", "b"], vec!["-", "-"], vec!["c", "d"]]);
+        // Caret inside: its raw source lines, since the table editing
+        // rules are top-level only.
+        let spec = at(src.find('c').unwrap());
+        assert!(
+            spec.blocks
+                .iter()
+                .all(|b| !matches!(b.kind, BlockKind::Table { .. })),
+            "a nested table under the caret is its raw source"
+        );
+        assert!(spec.blocks.iter().any(|b| b.source_range.start <= 2));
+    }
+
+    #[test]
+    fn a_table_in_a_list_item_finds_its_cells_past_the_indent() {
+        let src = "- | a | b |\n  | - | - |\n  | c | d |\n\nafter";
         let state = EditorState {
             markdown: src.to_string(),
             selection: Selection::Cursor(src.len()),
             ..Default::default()
         };
         let spec = render(&state, &parse(src));
-        assert!(
-            spec.blocks
-                .iter()
-                .all(|b| !matches!(b.kind, BlockKind::Table { .. })),
-            "nested tables render as raw source, not a grid"
-        );
-        // …and there is a block covering the table's lines.
-        assert!(spec.blocks.iter().any(|b| b.source_range.start <= 2));
+        let geometry = spec
+            .blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Table { geometry, .. } => Some(geometry),
+                _ => None,
+            })
+            .expect("a grid");
+        let last: Vec<&str> = geometry.rows[2]
+            .cells
+            .iter()
+            .map(|c| &src[c.clone()])
+            .collect();
+        assert_eq!(last, vec!["c", "d"]);
+    }
+
+    #[test]
+    fn a_tab_indented_quote_in_a_list_item_finds_its_cells() {
+        // The tab stands for the item's two columns and more; the quote's
+        // `>` still follows it.
+        let src = "- > | a | b |\n\t> | --- | --- |\n\t> | c | d |\n\nafter";
+        let state = EditorState {
+            markdown: src.to_string(),
+            selection: Selection::Cursor(src.len()),
+            ..Default::default()
+        };
+        let spec = render(&state, &parse(src));
+        let geometry = spec
+            .blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Table { geometry, .. } => Some(geometry),
+                _ => None,
+            })
+            .expect("a grid");
+        let last: Vec<&str> = geometry.rows[2]
+            .cells
+            .iter()
+            .map(|c| &src[c.clone()])
+            .collect();
+        assert_eq!(last, vec!["c", "d"]);
     }
 }

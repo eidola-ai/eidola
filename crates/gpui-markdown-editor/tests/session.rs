@@ -386,7 +386,7 @@ fn fmt_block_chain(chain: &[Container]) -> String {
     chain
         .iter()
         .map(|c| match c {
-            Container::BlockQuote { cursor_inside } => {
+            Container::BlockQuote { cursor_inside, .. } => {
                 if *cursor_inside { "BQ*" } else { "BQ" }.to_string()
             }
             Container::ListItem {
@@ -421,6 +421,7 @@ fn fmt_block_kind(kind: &BlockKind) -> String {
         },
         BlockKind::ThematicBreak => "ThematicBreak".to_string(),
         BlockKind::Embed { ordinal } => format!("Embed({ordinal})"),
+        BlockKind::AlertTitle { kind } => format!("AlertTitle({kind:?})"),
         BlockKind::DisplayMath { edit_mode, .. } => {
             if *edit_mode {
                 "DisplayMath(edit)".to_string()
