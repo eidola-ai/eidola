@@ -21,7 +21,9 @@
 //! formula's SVG is as tall as the math above its baseline, its bottom edge
 //! on the text baseline, with what hangs below drawn past it
 //! (`overflow="visible"`), so math and text share a baseline with no
-//! per-formula CSS.
+//! per-formula CSS. A formula that hangs below is set with an empty SVG of
+//! that depth under it, in a `.math-inline` column whose baseline is the
+//! first's bottom edge, so the line makes room for it.
 
 use std::fmt::Write as _;
 
@@ -211,7 +213,19 @@ fn svg(list: &DisplayList, em: f64, display: bool, label: &str) -> String {
         }
     }
     out.push_str("</svg>");
-    out
+    let depth = list.depth * em;
+    if display || depth <= 0.0 {
+        return out;
+    }
+    // What hangs below the baseline is reserved by an empty SVG as tall
+    // under it, in a column whose baseline is the formula's bottom edge:
+    // the line grows to hold a deep formula, as the app's row does.
+    format!(
+        "<span class=\"math-inline\">{out}<svg class=\"math-depth\" \
+         xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"{}\" \
+         aria-hidden=\"true\"></svg></span>",
+        n(depth)
+    )
 }
 
 /// A RaTeX face name (`Main-Regular`, `Math-Italic`, …) as the family,
@@ -283,6 +297,26 @@ mod tests {
         assert!(svg.contains("overflow=\"visible\""));
         assert!(svg.contains("font-family=\"KaTeX_Math\""), "{svg}");
         assert!(!svg.contains(" style="), "the page refuses inline styles");
+    }
+
+    #[test]
+    fn a_deep_inline_formula_reserves_its_depth() {
+        let svg = render(r"\dfrac{1}{\dfrac{1}{\dfrac{1}{x}}}", false).unwrap();
+        assert!(
+            svg.starts_with("<span class=\"math-inline\"><svg class=\"math\""),
+            "{svg}"
+        );
+        let depth: f64 = svg
+            .split("class=\"math-depth\"")
+            .nth(1)
+            .and_then(|s| s.split("height=\"").nth(1))
+            .and_then(|s| s.split('"').next())
+            .and_then(|h| h.parse().ok())
+            .expect("a depth spacer");
+        assert!(depth > 40.0, "{svg}");
+        // Display math is a block of its whole height; no spacer.
+        let svg = render(r"\dfrac{1}{x}", true).unwrap();
+        assert!(!svg.contains("math-depth"), "{svg}");
     }
 
     #[test]

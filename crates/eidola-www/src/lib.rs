@@ -368,7 +368,7 @@ fn markdown_copy(src: &str, source_dir: &str) -> Result<String, String> {
         if kind == Dest::Image
             && let Some(path) = markdown::image_path(dest, source_dir)
         {
-            return Some(markdown::media_url(&path));
+            return Some(markdown::image_url(dest, &path));
         }
         match markdown::resolve(dest, source_dir) {
             Target::Repo { path, fragment } => Some(markdown::github_blob(&path, &fragment)),
@@ -385,7 +385,7 @@ fn markdown_absolute(src: &str, source_dir: &str, rel: &str) -> Result<String, S
         if kind == Dest::Image
             && let Some(path) = markdown::image_path(dest, source_dir)
         {
-            return Some(format!("{BASE_URL}{}", markdown::media_url(&path)));
+            return Some(format!("{BASE_URL}{}", markdown::image_url(dest, &path)));
         }
         match markdown::resolve(dest, source_dir) {
             Target::Doc { rel, fragment } => Some(format!("{BASE_URL}/docs/{rel}{fragment}")),
@@ -728,6 +728,11 @@ mod tests {
             markdown_copy(src, "docs/guide").unwrap(),
             "![fig](/media/docs/guide/assets/fig.png) and \
              [the file](https://github.com/eidola-ai/eidola/blob/main/docs/guide/assets/fig.png)\n"
+        );
+        assert_eq!(
+            markdown_copy("![v](d.svg#svgView(viewBox(0,0,1,1)))\n", "docs").unwrap(),
+            "![v](/media/docs/d.svg#svgView(viewBox(0,0,1,1)))\n",
+            "an image's fragment stays with it"
         );
         let src_ref = "![fig][f] and [the file][f]\n\n[f]: assets/fig.png\n";
         assert_eq!(

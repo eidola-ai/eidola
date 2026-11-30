@@ -477,6 +477,13 @@ main.prose {
 @font-face { font-family: "KaTeX_Size3"; src: url(/assets/fonts/katex/KaTeX_Size3-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
 @font-face { font-family: "KaTeX_Size4"; src: url(/assets/fonts/katex/KaTeX_Size4-Regular.ttf) format("truetype"); font-weight: 400; font-style: normal; font-display: block; }
 
+/* An inline formula that hangs below the baseline: the formula over an
+ * empty SVG as deep, the column's baseline the formula's bottom edge. */
+.prose .math-inline {
+  display: inline-flex;
+  flex-direction: column;
+}
+
 .prose .math-display {
   margin: var(--block-gap) 0;
   overflow-x: auto;

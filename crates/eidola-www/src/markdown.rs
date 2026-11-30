@@ -260,7 +260,7 @@ pub fn rewrite_source(
 /// The repo path of the image a relative destination names, resolved
 /// against the page's directory and percent-decoded (`my%20figure.png` is
 /// the file `my figure.png`): the file the site publishes under
-/// [`MEDIA_ROUTE`], at [`media_url`]. `None` for anything else, which
+/// [`MEDIA_ROUTE`], at [`image_url`]. `None` for anything else, which
 /// passes through.
 pub fn image_path(dest: &str, source_dir: &str) -> Option<String> {
     if dest.starts_with('/') || dest.contains("://") || dest.starts_with("data:") {
@@ -283,10 +283,19 @@ pub fn image_path(dest: &str, source_dir: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// The site URL of the image a destination names, from the repo path
+/// [`image_path`] gave for it: the path's [`media_url`], and the query and
+/// fragment the destination was written with (an SVG's
+/// `#svgView(viewBox(...))` names the part of it to show).
+pub fn image_url(dest: &str, path: &str) -> String {
+    let tail = dest.find(['?', '#']).map_or("", |at| &dest[at..]);
+    format!("{}{tail}", media_url(path))
+}
+
 /// The site URL of a published image, from its repo path: [`MEDIA_ROUTE`]
 /// and the path, each byte outside a URL path's plain characters
 /// percent-encoded.
-pub fn media_url(path: &str) -> String {
+fn media_url(path: &str) -> String {
     let mut out = String::from(MEDIA_ROUTE);
     for b in path.bytes() {
         if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
@@ -792,7 +801,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
                 if let Some(path) = image_path(dest_url, source_dir) {
-                    *dest_url = CowStr::from(media_url(&path));
+                    *dest_url = CowStr::from(image_url(dest_url, &path));
                     images.push(path);
                 }
             }
@@ -1277,6 +1286,22 @@ mod tests {
         assert!(
             r.html
                 .contains("src=\"/media/docs/assets/my%20figure.png\""),
+            "{}",
+            r.html
+        );
+    }
+
+    #[test]
+    fn an_images_fragment_stays_with_it() {
+        let r = render(
+            "![fig](assets/fig.svg#svgView(viewBox(0,0,10,10)))\n",
+            "docs",
+        )
+        .unwrap();
+        assert_eq!(r.images, vec!["docs/assets/fig.svg".to_string()]);
+        assert!(
+            r.html
+                .contains("src=\"/media/docs/assets/fig.svg#svgView(viewBox(0,0,10,10))\""),
             "{}",
             r.html
         );
