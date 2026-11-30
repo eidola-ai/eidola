@@ -1488,3 +1488,125 @@ fn a_misshapen_output_row_fails_the_step() {
         assert!(failed, "{lie:?} must fail the step");
     }
 }
+
+/// A waiting request the step has no room for leaves no trace in it. Its hit covers all
+/// but its last token, so it is a decode row costing `1 + k` from its first step; a
+/// running decode row leaves fewer query tokens than that. Until the running request
+/// ends, every step carries exactly its row: no slot reset and no table update for the
+/// waiting one (admitting it and backing out would queue both, every step).
+#[test]
+fn a_waiting_decode_row_without_budget_is_not_admitted() {
+    use eidola_engine::engine::Engine;
+    use eidola_engine::executor::{Executor, ExecutorError, Maintenance, StepInput, StepOutput};
+    use eidola_engine::mock::MockExecutor;
+    use eidola_engine::spec::ModelSpec;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Per step: slot resets, slots named by table updates, rows.
+    type Log = Rc<RefCell<Vec<(usize, BTreeSet<u32>, usize)>>>;
+    struct Recording(MockExecutor, Log);
+    impl Executor for Recording {
+        fn spec(&self) -> &ModelSpec {
+            self.0.spec()
+        }
+        fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
+            let resets = step
+                .maintenance
+                .iter()
+                .filter(|m| matches!(m, Maintenance::ResetSlot { .. }))
+                .count();
+            let slots = step.table_updates.iter().map(|u| u.slot).collect();
+            self.1.borrow_mut().push((resets, slots, step.seqs.len()));
+            self.0.execute(step)
+        }
+    }
+
+    let greedy = SamplingParams::greedy();
+    let spec = small_spec(256);
+    let cfg = MockConfig::default();
+    // k = 3: a decode row costs 4 of the step's 6 query tokens and leaves 2.
+    let mut sched = sched(true);
+    sched.max_batched_tokens = 6;
+    let log: Log = Rc::default();
+    let exec = Recording(MockExecutor::new(spec.clone(), cfg), log.clone());
+    let mut eng = Engine::new(exec, sched).unwrap();
+    let mut outputs: HashMap<u64, Vec<u32>> = HashMap::new();
+    let mut cached: HashMap<u64, u32> = HashMap::new();
+    let mut step = |eng: &mut Engine<Recording>, now: u64| {
+        for e in eng.step(now).unwrap() {
+            outputs.entry(e.id).or_default().extend(&e.tokens);
+            if e.finish.is_some() {
+                cached.insert(e.id, e.cached_prompt_tokens);
+            }
+        }
+        eng.kv().check_invariants();
+    };
+
+    // Block size 4: a five-token prompt's regeneration point is its first block.
+    let prompt = vec![1u32, 2, 3, 4, 5];
+    eng.submit(request(
+        0,
+        prompt.clone(),
+        greedy,
+        1,
+        CacheScope::Keyed(salt(1)),
+    ))
+    .unwrap();
+    let mut now = 0;
+    while eng.unfinished() > 0 {
+        step(&mut eng, now);
+        now += 1;
+    }
+    eng.flush().unwrap();
+
+    // A long private request, decoding by the time the waiting one arrives.
+    let other = vec![9u32, 8, 7];
+    eng.submit(request(1, other.clone(), greedy, 30, CacheScope::Private))
+        .unwrap();
+    step(&mut eng, now);
+    now += 1;
+    assert_eq!(eng.running(), 1);
+    eng.submit(request(
+        2,
+        prompt.clone(),
+        greedy,
+        3,
+        CacheScope::Keyed(salt(1)),
+    ))
+    .unwrap();
+    let mark = log.borrow().len();
+    let mut waited = 0;
+    while eng.waiting() == 1 && eng.running() == 1 {
+        step(&mut eng, now);
+        now += 1;
+        waited += 1;
+    }
+    assert!(
+        waited >= 5,
+        "the running request holds the budget: {waited}"
+    );
+    // The last of those steps may be the one that finished the running request.
+    let steps = log.borrow()[mark..mark + waited - 1].to_vec();
+    let own: BTreeSet<u32> = [0].into();
+    for (resets, slots, rows) in steps {
+        assert_eq!(rows, 1);
+        assert_eq!(
+            resets, 0,
+            "a slot was taken for a request that could not run"
+        );
+        assert!(slots.is_subset(&own), "{slots:?}");
+    }
+    while eng.unfinished() > 0 {
+        step(&mut eng, now);
+        now += 1;
+    }
+    let reference =
+        |p: &[u32], n| eidola_engine::mock::reference_generate(&spec, &cfg, p, &greedy, n, &[]);
+    assert_eq!(outputs[&1], reference(&other, 30));
+    assert_eq!(outputs[&2], reference(&prompt, 3));
+    assert_eq!(
+        cached[&2], 4,
+        "it is admitted on its hit once there is room"
+    );
+}

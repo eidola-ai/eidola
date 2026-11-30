@@ -17,7 +17,8 @@
 //! 3. **Waiting sequences**, oldest arrival first, if nothing was preempted this step:
 //!    admitted while a slot, budget, and KV for their first chunk are available. Admission
 //!    is strictly first-come-first-served: the first request that does not fit blocks those
-//!    behind it (no starvation of long prompts).
+//!    behind it (no starvation of long prompts). One that would be a decode row the
+//!    step's remaining budget cannot hold waits without being admitted at all.
 //! 4. The batch is padded to the smallest captured [`Bucket`](crate::spec::Bucket) and
 //!    executed together with all pending maintenance and table updates.
 //! 5. **Commit.** Produced tokens are appended; the sequence finishes on an EOS or stop
@@ -585,9 +586,28 @@ impl<E: Executor> Engine<E> {
                     None => seq.req.required_cached_tokens,
                     Some(_) => 0,
                 };
-                if required > 0 && self.kv.lookup(&seq.lineage, &seq.tokens, now) < required {
-                    events.push(self.refuse_prefix(arrival, id));
-                    continue;
+                let mut hit = None;
+                if required > 0 {
+                    let found = self.kv.lookup(&seq.lineage, &seq.tokens, now);
+                    if found < required {
+                        events.push(self.refuse_prefix(arrival, id));
+                        continue;
+                    }
+                    hit = Some(found);
+                }
+                // A request whose hit leaves only its last token is a decode row from
+                // its first step, which runs whole or not at all. When the step has no
+                // room left for it, it waits untouched: admitting it would take a slot,
+                // promote and decrypt its hit and stamp its entries used, only to give
+                // all of it back. The hit is the one the same pure lookup reports.
+                let len = seq.tokens.len() as u32;
+                if len > 1
+                    && (len - 1).is_multiple_of(self.spec.block_size)
+                    && 1 + self.decode_drafts(len, k) > budget
+                    && hit.unwrap_or_else(|| self.kv.lookup(&seq.lineage, &seq.tokens, now))
+                        == len - 1
+                {
+                    break;
                 }
                 let Some(cached) = self.kv.admit(
                     id,
@@ -760,11 +780,10 @@ impl<E: Executor> Engine<E> {
             // `computed + drafts` and the output may grow by `drafts + 1`. Never draft
             // from position 0 either: there is no earlier state to draft from (seam rule
             // in `executor.rs`).
-            let room = self.spec.max_model_len.saturating_sub(len);
             let d = if computed == 0 {
                 0
             } else {
-                k.min(room.saturating_sub(1))
+                self.decode_drafts(len, k)
             };
             (1, d)
         } else {
@@ -789,6 +808,13 @@ impl<E: Executor> Engine<E> {
             self.entry(id, computed, num_tokens, num_drafts, sample),
             cost,
         ))
+    }
+
+    /// The drafts of a decode row past position 0 for a sequence of `len` known tokens,
+    /// when a step drafts `k`.
+    fn decode_drafts(&self, len: u32, k: u32) -> u32 {
+        let room = self.spec.max_model_len.saturating_sub(len);
+        k.min(room.saturating_sub(1))
     }
 
     fn entry(&self, id: RequestId, computed: u32, n: u32, drafts: u32, sample: bool) -> SeqEntry {
