@@ -182,7 +182,9 @@ pub fn deepseek_options() -> EncodeOptions {
 /// system message, history tool-call arguments as sent), opening a new assistant turn.
 /// The format has no continuation (its answers are never continuable), so one is
 /// refused, and a request whose last message the format does not answer (an assistant
-/// message) is refused rather than encoded without a generation header.
+/// message, or a system message that is the only one) is refused rather than encoded
+/// without a generation header. The header must be the encoder's own text: request data
+/// ending the prompt with the same characters is encoded as text, so it is no header.
 fn render_deepseek(
     messages: Json,
     tools: Option<Json>,
@@ -211,9 +213,16 @@ fn render_deepseek(
         },
     ]
     .concat();
-    if !prompt.text().ends_with(&header) {
+    let text = prompt.text();
+    let opens_a_turn = text.ends_with(&header)
+        && prompt
+            .data_spans()
+            .last()
+            .is_none_or(|data| data.end <= text.len() - header.len());
+    if !opens_a_turn {
         return Err(ApiError::invalid(
-            "this model answers a user, tool or system message: the last message must be one",
+            "this model answers a user, tool or mid-conversation system message: the last \
+             message must be one",
         ));
     }
     Ok((
