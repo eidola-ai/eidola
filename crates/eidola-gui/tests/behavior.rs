@@ -27226,3 +27226,531 @@ fn the_network_panes_registry_retries_read_the_registry(cx: &mut TestAppContext)
         wait_until(cx, "the registry read lands", registry_read);
     }
 }
+
+// ---------------------------------------------------------------------------
+// A direct engine: the reader's own Eidola inference node
+// ---------------------------------------------------------------------------
+
+/// A token of the shape a node is started with, distinctive enough to find
+/// anywhere it leaked.
+const ENGINE_TOKEN: &str = "engine-token-Zq7X-0123456789abcdef";
+
+/// A TCP listener on loopback that counts every connection made to it — the
+/// witness that nothing asked an engine anything. Stops on drop.
+struct CountingListener {
+    port: u16,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CountingListener {
+    fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (a, s) = (accepted.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        a.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+        });
+        Self {
+            port,
+            accepted,
+            stop,
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountingListener {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A real core over a temporary profile whose Eidola service points nowhere,
+/// so nothing a test does reaches a real gateway.
+fn engine_test_core() -> (std::sync::Arc<AppCore>, tempfile::TempDir) {
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core");
+    core.runtime()
+        .block_on(core.set_base_url("eidola", "https://127.0.0.1:1/v1".into()))
+        .unwrap();
+    (std::sync::Arc::new(core), dir)
+}
+
+/// **Nothing asks an engine anything until the reader presses Check.** A
+/// profile with a direct engine (its token set, its address a listener that
+/// counts connections) goes through everything that refreshes the model
+/// catalogs — launch, a registry change, a configuration change, a lagged bus
+/// — and its detail is opened, with the Backends pane selected: the engine is
+/// contacted zero times. Check is what asks, and its answer stands in the
+/// detail.
+#[gpui::test]
+fn an_engine_is_asked_nothing_until_the_reader_presses_check(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir) = engine_test_core();
+    let node = CountingListener::start();
+    core.runtime()
+        .block_on(core.add_engine_backend(eidola_app_core::NewEngineBackend {
+            id: "my-node".into(),
+            display_name: String::new(),
+            base_url: format!("https://127.0.0.1:{}", node.port),
+        }))
+        .unwrap();
+    core.runtime()
+        .block_on(core.set_engine_token("my-node", ENGINE_TOKEN.into()))
+        .unwrap();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let backing = Backing::with_app(core.clone(), dir, cx);
+
+    // Launch, and every signal that re-reads the catalogs.
+    load_the_registry(cx, &stores);
+    stores.models.update(cx, |m, cx| m.refresh(cx));
+    for change in [Some(Change::Backends), Some(Change::Config), None] {
+        cx.update(|cx| stores::dispatch_change_for_test(&stores, change, cx));
+    }
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.open_backend("my-node", cx));
+    })
+    .unwrap();
+    draw_window(cx, window);
+    wait_until(cx, "the catalogs know the engine", |cx| {
+        stores.models.read_with(cx, |m, _| {
+            m.catalogs().iter().any(|c| c.backend.id == "my-node")
+        })
+    });
+    backing.settle();
+    assert_eq!(node.accepted(), 0, "nothing was asked of the engine");
+    stores.models.read_with(cx, |m, _| {
+        assert!(
+            matches!(
+                m.catalog("my-node"),
+                eidola_gui::loadable::Loadable::NotLoaded
+            ),
+            "and nothing was found"
+        )
+    });
+
+    // The reader asks.
+    pane.update(cx, |p, cx| p.check_engine(cx));
+    wait_until(cx, "the check reaches the engine and answers", |cx| {
+        node.accepted() > 0
+            && stores.models.read_with(cx, |m, _| {
+                matches!(
+                    m.catalog("my-node"),
+                    eidola_gui::loadable::Loadable::Failed { .. }
+                )
+            })
+    });
+    backing.settle();
+}
+
+/// Every probe the window painted, as one searchable text: names, labels and
+/// values.
+fn painted_text(cx: &mut TestAppContext, window: AnyWindowHandle) -> String {
+    use eidola_gui::probe;
+    probe::clear_window(window.window_id().as_u64());
+    draw_window(cx, window);
+    probe::window_entries(window.window_id().as_u64())
+        .into_iter()
+        .map(|(n, e)| {
+            format!(
+                "{n}\u{1}{}\u{1}{}",
+                e.label,
+                e.value.map(|v| v.to_string()).unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// **An engine's token is handed over and then stands nowhere**: not in the
+/// field it was typed into (emptied the moment it is submitted, accepted or
+/// refused), not in any probe's name, label or value, not in a refusal's
+/// words, not in what the stores print. A malformed token is refused before
+/// anything is written, and its text goes the same way.
+#[gpui::test]
+fn an_engines_token_appears_nowhere_once_handed_over(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::{AddKind, AddRefusal};
+    use eidola_gui::stores::config::{EngineControl, EngineWriteError};
+
+    cx.executor().allow_parking();
+    let (core, dir) = engine_test_core();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let backing = Backing::with_app(core.clone(), dir, cx);
+    load_the_registry(cx, &stores);
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.begin_add(AddKind::EidolaEngine, window, cx));
+    })
+    .unwrap();
+    let _probes = probes_on();
+    let type_into = |cx: &mut TestAppContext,
+                     field: &gpui::Entity<gpui_component::input::InputState>,
+                     text: &str| {
+        cx.update_window(window, |_, window, cx| {
+            field.update(cx, |s, cx| s.set_value(text, window, cx))
+        })
+        .unwrap();
+    };
+
+    // A malformed token in the add form: refused before any write, and gone.
+    let (id, url, _) = pane.read_with(cx, |p, _| p.add_inputs_for_test()).unwrap();
+    let token = pane
+        .read_with(cx, |p, _| p.add_token_input_for_test())
+        .unwrap();
+    type_into(cx, &id, "other-node");
+    type_into(cx, &url, "https://127.0.0.1:1");
+    type_into(cx, &token, "not a token");
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.submit_add(window, cx))
+    })
+    .unwrap();
+    pane.read_with(cx, |p, _| {
+        assert_eq!(p.add_refusal(), Some(AddRefusal::TokenShape))
+    });
+    token.read_with(cx, |s, _| assert_eq!(s.value(), "", "the field is emptied"));
+    let text = painted_text(cx, window);
+    assert!(
+        text.contains("settings/backends/add/token/error"),
+        "the refusal stands"
+    );
+    assert!(!text.contains("not a token"), "{text}");
+
+    // A well-formed one: the engine is added with it, and the field empties
+    // the moment the form is submitted.
+    type_into(cx, &id, "my-node");
+    type_into(cx, &token, ENGINE_TOKEN);
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.submit_add(window, cx))
+    })
+    .unwrap();
+    token.read_with(cx, |s, _| assert_eq!(s.value(), ""));
+    wait_until(cx, "the engine is added with its token", |cx| {
+        stores.backends.update(cx, |b, cx| b.refresh(cx));
+        stores.config.update(cx, |c, cx| c.refresh(cx));
+        stores.config.read_with(cx, |c, _| {
+            c.engine_trust("my-node").is_some_and(|t| t.has_token)
+        })
+    });
+    assert!(
+        stores
+            .backends
+            .read_with(cx, |b, _| b.get("other-node").is_none()),
+        "the refused add wrote nothing"
+    );
+
+    // Replaced in the detail: the same.
+    pane.update(cx, |p, cx| p.open_backend("my-node", cx));
+    draw_window(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_token(window, cx))
+    })
+    .unwrap();
+    let field = pane.read_with(cx, |p, _| p.token_input_for_test());
+    let second = "engine-token-Second-fedcba9876543210";
+    type_into(cx, &field, second);
+    let closed = cx
+        .update_window(window, |_, window, cx| {
+            pane.update(cx, |p, cx| p.save_engine_token(window, cx))
+        })
+        .unwrap();
+    assert!(closed, "an accepted token closes the field");
+    field.read_with(cx, |s, _| assert_eq!(s.value(), ""));
+
+    // And refused in the detail: the field empties and stays open, the
+    // refusal standing beneath it in its own words.
+    cx.update_window(window, |_, window, cx| {
+        pane.update(cx, |p, cx| p.begin_edit_token(window, cx))
+    })
+    .unwrap();
+    type_into(cx, &field, "still not a token");
+    let closed = cx
+        .update_window(window, |_, window, cx| {
+            pane.update(cx, |p, cx| p.save_engine_token(window, cx))
+        })
+        .unwrap();
+    assert!(!closed);
+    field.read_with(cx, |s, _| assert_eq!(s.value(), ""));
+    stores.config.read_with(cx, |c, _| {
+        assert!(matches!(
+            c.engine_error("my-node", EngineControl::Token),
+            Some(EngineWriteError::TokenShape)
+        ))
+    });
+
+    let text = painted_text(cx, window);
+    assert!(
+        text.contains("settings/backends/engine/token/error"),
+        "{text}"
+    );
+    for secret in [ENGINE_TOKEN, second, "still not a token"] {
+        assert!(!text.contains(secret), "{secret} painted: {text}");
+    }
+    let printed = stores.config.read_with(cx, |c, _| {
+        format!(
+            "{:?} {:?}",
+            c.engine_trust("my-node"),
+            c.engine_error("my-node", EngineControl::Token)
+        )
+    });
+    for secret in [ENGINE_TOKEN, second, "still not a token"] {
+        assert!(!printed.contains(secret), "{secret} printed: {printed}");
+    }
+    assert!(
+        core.runtime()
+            .block_on(core.engine_trust("my-node"))
+            .unwrap()
+            .has_token
+    );
+    backing.settle();
+}
+
+/// **Every engine verb that takes its own control away hands the keyboard
+/// back** — Check (which becomes "Asking the engine…"), the token field's
+/// Save, and the pin field's Save — through the same `press_unmounting` the
+/// gateway rows use.
+#[gpui::test]
+fn engine_verbs_that_unmount_themselves_hand_the_keyboard_back(cx: &mut TestAppContext) {
+    let mut backends = backends_fixture(true);
+    let mut engine = backends[0].clone();
+    engine.id = "my-node".into();
+    engine.display_name = "my-node".into();
+    engine.role = Some(eidola_app_core::EidolaRole::Engine);
+    engine.base_url = Some("https://node.lan:8443".into());
+    engine.created_at = 3;
+    backends.push(engine);
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        s.backends = backends.clone();
+    });
+    stores.config.update(cx, |c, _| {
+        c.set_engine_trust_for_test(
+            "my-node",
+            Some(eidola_app_core::EngineTrust {
+                base_url: "https://node.lan:8443".into(),
+                has_token: true,
+                trusted_pins: Vec::new(),
+                pins_are_override: false,
+                compiled_pins: Vec::new(),
+                has_hardware_root_ca: false,
+                hardware_root_ca_pem: None,
+                has_hardware_intermediate_ca: false,
+                hardware_intermediate_ca_pem: None,
+            }),
+        )
+    });
+    stores
+        .models
+        .update(cx, |m, cx| m.reconcile_for_test(backends, cx));
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, _, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| p.open_backend("my-node", cx));
+    })
+    .unwrap();
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let row = |cx: &mut TestAppContext, name: &str| {
+        pane.read_with(cx, |p, _| p.engine_row_focus_for_test(name))
+            .unwrap_or_else(|| panic!("the {name} row painted"))
+    };
+    let focused = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, _| h.is_focused(window))
+            .unwrap()
+    };
+    let stand_on = |cx: &mut TestAppContext, h: &gpui::FocusHandle| {
+        cx.update_window(window, |_, window, cx| window.focus(h, cx))
+            .unwrap()
+    };
+
+    // Check.
+    let model_row = row(cx, "model");
+    stand_on(cx, &model_row);
+    press_probe(cx, window, "settings/backends/engine/model/check");
+    assert!(focused(cx, &page), "Check took its own verb away");
+
+    // The token field's Save, with nothing typed: nothing moves.
+    press_probe(cx, window, "settings/backends/engine/token/set");
+    assert!(pane.read_with(cx, |p, _| p.editing_token()));
+    let token_row = row(cx, "token");
+    stand_on(cx, &token_row);
+    press_probe(cx, window, "settings/backends/engine/token/save");
+    assert!(
+        pane.read_with(cx, |p, _| p.editing_token()),
+        "nothing to save"
+    );
+    assert!(
+        focused(cx, &token_row),
+        "a press that unmounted nothing moves nothing"
+    );
+    // With a token typed: the field goes, emptied, and the keyboard with it.
+    let field = pane.read_with(cx, |p, _| p.token_input_for_test());
+    cx.update_window(window, |_, window, cx| {
+        field.update(cx, |s, cx| s.set_value(ENGINE_TOKEN, window, cx))
+    })
+    .unwrap();
+    stand_on(cx, &token_row);
+    press_probe(cx, window, "settings/backends/engine/token/save");
+    assert!(!pane.read_with(cx, |p, _| p.editing_token()));
+    field.read_with(cx, |s, _| assert_eq!(s.value(), ""));
+    assert!(
+        focused(cx, &page),
+        "Save ended the field under the keyboard"
+    );
+
+    // The pin field's Save and Cancel.
+    press_probe(cx, window, "settings/backends/engine/pins/trust-new");
+    assert!(pane.read_with(cx, |p, _| p.adding_pin()));
+    let pins_row = row(cx, "pins");
+    stand_on(cx, &pins_row);
+    press_probe(cx, window, "settings/backends/engine/pins/add/cancel");
+    assert!(!pane.read_with(cx, |p, _| p.adding_pin()));
+    assert!(
+        focused(cx, &page),
+        "Cancel ended the field under the keyboard"
+    );
+}
+
+/// **A conversation says what a direct engine refused, in the reader's
+/// language, and where to act on it** — the engine's own detail — and Retry
+/// stays, since what lifts it (a token set, the engine back) happens
+/// elsewhere.
+#[gpui::test]
+async fn a_direct_engines_refusal_says_what_happened_in_the_readers_language(
+    cx: &mut gpui::TestAppContext,
+) {
+    use eidola_app_core::EngineRefusal;
+
+    let stores = stub_stores_with_agents(cx, "s");
+    let (window, view) = open_space(cx, &stores, Some("s".into()));
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update_window(window, |_, _, cx| {
+        space.update(cx, |s, cx| {
+            s.set_post_tree_for_test(vec![fixture_user_post("a1", "the only post")], cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let fail = |cx: &mut gpui::TestAppContext, refusal: EngineRefusal| {
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_failure_for_test(
+                    "agent-b",
+                    "a1",
+                    AppError::EngineRefused {
+                        backend: "my-node".into(),
+                        refusal,
+                    },
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"))
+    };
+
+    let notice = fail(cx, EngineRefusal::NoToken);
+    assert!(notice.contains("my-node has no token set"), "{notice}");
+    assert!(notice.contains("Settings ▸ Backends ▸ my-node"), "{notice}");
+    space.read_with(cx, |s, _| assert!(s.can_retry()));
+
+    let notice = fail(
+        cx,
+        EngineRefusal::Misconfigured {
+            status: 401,
+            error_type: "authentication_error".into(),
+        },
+    );
+    assert!(notice.contains("didn't accept its token"), "{notice}");
+
+    let sha = "c".repeat(64);
+    let notice = fail(
+        cx,
+        EngineRefusal::UnknownWeights {
+            sha256: sha.clone(),
+        },
+    );
+    assert!(
+        notice.contains(&format!("sha256:{}…", &sha[..12])),
+        "{notice}"
+    );
+    assert!(!notice.contains(&sha), "a hash is said short: {notice}");
+
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    cx.run_until_parked();
+    let notice = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("still shown"));
+    assert!(
+        notice.contains("que cette version de l'app ne connaît pas"),
+        "{notice}"
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+    // An engine that is off: its own words, with no account or wallet in
+    // them, where a gateway that is off keeps the gateway's.
+    let mut list = backends_fixture(true);
+    let mut engine = list[0].clone();
+    engine.id = "my-node".into();
+    engine.display_name = "my-node".into();
+    engine.role = Some(eidola_app_core::EidolaRole::Engine);
+    engine.created_at = 3;
+    list.push(engine);
+    stores.backends.update(cx, |b, _| {
+        b.set_state_for_test(eidola_gui::loadable::Loadable::loaded(list))
+    });
+    let off = |cx: &mut gpui::TestAppContext, backend: &str| {
+        cx.update_window(window, |_, _, cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_failure_for_test(
+                    "agent-b",
+                    "a1",
+                    AppError::BackendDisabled {
+                        backend: backend.into(),
+                    },
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"))
+    };
+    let notice = off(cx, "my-node");
+    assert!(notice.contains("my-node is off"), "{notice}");
+    assert!(notice.contains("Settings ▸ Backends ▸ my-node"), "{notice}");
+    assert!(!notice.contains("wallet"), "{notice}");
+    let notice = off(cx, "eidola");
+    assert!(
+        notice.contains("wallet"),
+        "a gateway keeps its own words: {notice}"
+    );
+}

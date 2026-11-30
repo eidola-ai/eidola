@@ -701,12 +701,15 @@ impl BackendsSettingsView {
             };
             value = value.child(
                 h_flex().gap_3().text_xs().child(
-                    quiet_verb("engine-model-check", verb, cx)
+                    quiet_verb("engine-model-check", verb.clone(), cx)
                         .text_xs()
-                        .probe(
+                        // The value is the verb as painted: whether this
+                        // press tries again or checks after a change.
+                        .probe_value(
                             "settings/backends/engine/model/check",
                             gpui::Role::Button,
                             msg::engines_model_check_name(cx, backend.display_name.clone()),
+                            verb,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.press_unmounting(MODEL_ROW_KEY, window, cx, |this, _, cx| {

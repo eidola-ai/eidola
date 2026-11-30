@@ -13316,3 +13316,694 @@ fn each_backend_offers_its_own_transport_and_its_refusal_stands_under_it(cx: &mu
         "a new choice clears the row's standing refusal"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A direct engine: the reader's own Eidola inference node
+// ---------------------------------------------------------------------------
+
+/// A direct engine's registry row.
+fn engine_row(id: &str, url: &str) -> eidola_app_core::BackendInfo {
+    eidola_app_core::BackendInfo {
+        id: id.into(),
+        kind: eidola_app_core::BackendKind::Eidola,
+        role: Some(eidola_app_core::EidolaRole::Engine),
+        display_name: id.into(),
+        enabled: true,
+        base_url: Some(url.into()),
+        has_api_key: false,
+        model_overrides: None,
+        transport: eidola_app_core::TransportSetting::Default,
+        resolved_transport: eidola_app_core::BackendTransport::Direct,
+        created_at: 5,
+    }
+}
+
+/// The weights hash of the compiled catalog row a tag names.
+fn catalog_sha(tag: &str) -> &'static str {
+    eidola_app_core::model_catalog::CATALOG
+        .iter()
+        .find(|r| r.tags.contains(&tag))
+        .map(|r| r.sha256)
+        .expect("the catalog names the tag")
+}
+
+fn engine_pin(m: &str, h: &str, weights: Option<&str>) -> eidola_app_core::EnginePinInfo {
+    eidola_app_core::EnginePinInfo {
+        measurement: eidola_app_core::MeasurementInfo {
+            platform: eidola_app_core::MeasurementPlatform::SevSnp,
+            measurement: m.repeat(96 / m.len()),
+            host_data: h.repeat(64 / h.len()),
+            guest_policy: "0x30133".into(),
+        },
+        expected_gpus: None,
+        pin_json: format!("{{\"pin\":\"{m}\"}}"),
+        weights_sha256: weights.map(str::to_string),
+    }
+}
+
+/// An engine's trust bundle: this build's two pins, or one of the reader's
+/// own (and a custom root CA) in their place.
+fn engine_trust_fixture(has_token: bool, own: bool) -> eidola_app_core::EngineTrust {
+    let compiled = vec![
+        engine_pin("a1b2c3", "d4e5f6", Some(catalog_sha("qwen3.5-2b"))),
+        engine_pin("0f1e2d", "3c4b5a", Some(catalog_sha("qwen3.8-27b"))),
+    ];
+    eidola_app_core::EngineTrust {
+        base_url: "https://node.lan:8443".into(),
+        has_token,
+        trusted_pins: if own {
+            vec![engine_pin("77aa55", "cc33ee", None)]
+        } else {
+            compiled.clone()
+        },
+        pins_are_override: own,
+        compiled_pins: compiled,
+        has_hardware_root_ca: own,
+        hardware_root_ca_pem: own.then(|| "-----BEGIN CERTIFICATE-----".into()),
+        has_hardware_intermediate_ca: false,
+        hardware_intermediate_ca_pem: None,
+    }
+}
+
+fn engine_model(id: &str) -> ModelInfo {
+    ModelInfo {
+        id: format!("qwen3.5-2b@{id}"),
+        sha256: Some(catalog_sha("qwen3.5-2b").into()),
+        tags: vec!["qwen3.5-2b".into()],
+        context_length: 32_768,
+        max_output_tokens: Some(8_192),
+        output_budget_class: None,
+        capabilities: ModelCapabilities::default(),
+        prompt_credits_per_token: 0.0,
+        completion_credits_per_token: 0.0,
+        request_credits: None,
+    }
+}
+
+/// Stub stores with the Backends fixture plus engines at `engines`, each
+/// with the bundle `trust` and nothing checked yet.
+fn engine_stores(
+    cx: &mut TestAppContext,
+    engines: &[(&str, &str)],
+    trust: eidola_app_core::EngineTrust,
+) -> Stores {
+    let mut list = backends_fixture();
+    for (id, url) in engines {
+        list.push(engine_row(id, url));
+    }
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = list.clone();
+        s.templates = probe_templates();
+        s.participants = Some(probe_participants());
+    });
+    stores.config.update(cx, |c, _| {
+        for (id, _) in engines {
+            c.set_engine_trust_for_test(id, Some(trust.clone()));
+        }
+    });
+    stores
+        .models
+        .update(cx, |m, cx| m.reconcile_for_test(list, cx));
+    stores
+}
+
+/// Land a check of `id` as its completion would.
+fn land_check(
+    cx: &mut TestAppContext,
+    stores: &Stores,
+    id: &str,
+    result: Result<Vec<ModelInfo>, AppError>,
+) {
+    stores.models.update(cx, |m, cx| {
+        let generation = m
+            .begin_engine_check_for_test(id, cx)
+            .expect("an engine cell");
+        assert!(m.land_engine_check_for_test(id, generation, result, cx));
+    });
+}
+
+/// **The add flow offers an Eidola engine**: the kind, the line that says
+/// what it is, a required address and a token field that is a secret to
+/// assistive technology too.
+#[gpui::test]
+fn the_add_flow_offers_an_eidola_engine(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::{AddKind, BackendsSettingsView};
+
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| s.backends = backends_fixture());
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores, window, cx))
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.begin_add(AddKind::EidolaEngine, window, cx))
+    })
+    .unwrap();
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/backends/add/kind/engine",
+        gpui::Role::Button,
+        "Add a backend: Eidola engine",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/add/token",
+        gpui::Role::TextInput,
+        "Token",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/add/url",
+        gpui::Role::TextInput,
+        "Base URL",
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n == "settings/backends/add/key"),
+        "an engine takes a token, not an API key"
+    );
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.adding(), Some(AddKind::EidolaEngine))
+    });
+}
+
+/// **An engine's row says its own kind, where it is, and what wants the
+/// reader's attention** — no token, and trust overrides — in what it paints
+/// and what it speaks alike.
+#[gpui::test]
+fn an_engines_row_says_its_kind_address_and_what_wants_attention(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::BackendsSettingsView;
+
+    let _guard = probes_on();
+    let stores = engine_stores(
+        cx,
+        &[("my-node", "https://node.lan:8443")],
+        engine_trust_fixture(false, false),
+    );
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/backends/row/my-node",
+        gpui::Role::Button,
+        "my-node",
+        "Eidola engine · https://node.lan:8443 · No token set",
+    );
+
+    stores.config.update(cx, |c, _| {
+        c.set_engine_trust_for_test("my-node", Some(engine_trust_fixture(false, true)))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/backends/row/my-node",
+        gpui::Role::Button,
+        "my-node",
+        "Eidola engine · https://node.lan:8443 · Trust overrides active · No token set",
+    );
+
+    stores.config.update(cx, |c, _| {
+        c.set_engine_trust_for_test("my-node", Some(engine_trust_fixture(true, false)))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/backends/row/my-node",
+        gpui::Role::Button,
+        "my-node",
+        "Eidola engine · https://node.lan:8443",
+    );
+}
+
+/// **The engine detail says each row's state in a node of its own and offers
+/// what that state allows**: no token and nothing checked; then this build's
+/// pins replaced by one of the reader's own, which raises the danger band and
+/// offers Untrust on it and Trust on each of this build's.
+#[gpui::test]
+fn the_engine_detail_says_each_rows_state_and_offers_its_verbs(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::BackendsSettingsView;
+
+    let _guard = probes_on();
+    let stores = engine_stores(
+        cx,
+        &[("my-node", "https://node.lan:8443")],
+        engine_trust_fixture(false, false),
+    );
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| v.open_backend("my-node", cx));
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/backends/engine/url/status",
+        gpui::Role::Label,
+        "Address: Your node's address. Every connection checks its attestation first.",
+        "https://node.lan:8443",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/engine/token/status",
+        gpui::Role::Label,
+        "Token: Not set: nothing is sent to the engine until it is.",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/engine/token/set",
+        gpui::Role::Button,
+        "Set the engine's token",
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n == "settings/backends/engine/token/clear"),
+        "no token, nothing to clear"
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/engine/model/status",
+        gpui::Role::Label,
+        "Model: Not checked yet. Check asks the engine which model it serves; nothing is asked until you do.",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/backends/engine/model/check",
+        gpui::Role::Button,
+        "Ask my-node which model it serves",
+        "Check",
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/engine/pins/status",
+        gpui::Role::Label,
+        "Trusted measurements: 2 measurements, built into this version of the app.",
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|(n, _)| n == "settings/backends/engine/pins/1/copy")
+    );
+    assert!(
+        !entries.iter().any(|(n, _)| n.ends_with("/untrust")),
+        "this build's own pins are never untrusted one by one"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n == "settings/backends/engine/trust-warning"),
+        "nothing overridden, no band"
+    );
+    // The CA rows are the gateway detail's own, under the engine's names.
+    assert!(
+        entries
+            .iter()
+            .any(|(n, _)| n == "settings/backends/engine/ca/root/status")
+    );
+
+    stores.config.update(cx, |c, _| {
+        c.set_engine_trust_for_test("my-node", Some(engine_trust_fixture(true, true)))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/backends/engine/trust-warning",
+        gpui::Role::Alert,
+        "Overridden: trusted measurements, hardware root CA. This engine is no longer checked against the measurements built into this version of the app.",
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|(n, _)| n == "settings/backends/engine/pins/0/untrust")
+    );
+    for j in 0..2 {
+        assert!(
+            entries
+                .iter()
+                .any(|(n, _)| n == &format!("settings/backends/engine/pins/build/{j}/trust")),
+            "this build's pin {j} can be trusted again"
+        );
+    }
+    assert_probe(
+        &entries,
+        "settings/backends/engine/pins/build/0/status",
+        gpui::Role::Label,
+        "a1b2c3…a1b2c3 · d4e5f6…d4e5f6: this build's — not trusted",
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|(n, _)| n == "settings/backends/engine/pins/revert")
+    );
+    assert_probe(
+        &entries,
+        "settings/backends/engine/token/set",
+        gpui::Role::Button,
+        "Replace the engine's token",
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|(n, _)| n == "settings/backends/engine/token/clear")
+    );
+}
+
+/// **A check's answer is worded by what happened, and Try again is offered
+/// only where trying again can help**: a busy engine is worth asking again; a
+/// token it refused is not, until the reader changes it. The model it found
+/// reads as its name and short weights hash, whole in the value. The words
+/// follow the reader's language.
+#[gpui::test]
+fn an_engines_check_is_worded_and_retry_offered_only_when_it_helps(cx: &mut TestAppContext) {
+    use eidola_app_core::EngineRefusal;
+    use eidola_gui::backends_settings::BackendsSettingsView;
+
+    let _guard = probes_on();
+    let stores = engine_stores(
+        cx,
+        &[("my-node", "https://node.lan:8443")],
+        engine_trust_fixture(true, false),
+    );
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| v.open_backend("my-node", cx));
+    let refused = |refusal| AppError::EngineRefused {
+        backend: "my-node".into(),
+        refusal,
+    };
+
+    land_check(
+        cx,
+        &stores,
+        "my-node",
+        Err(refused(EngineRefusal::Overloaded)),
+    );
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/backends/engine/model/error",
+        gpui::Role::Alert,
+        "Model: The engine is busy with other requests.",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/backends/engine/model/check",
+        gpui::Role::Button,
+        "Ask my-node which model it serves",
+        "Try again",
+    );
+
+    land_check(
+        cx,
+        &stores,
+        "my-node",
+        Err(refused(EngineRefusal::Misconfigured {
+            status: 401,
+            error_type: "authentication_error".into(),
+        })),
+    );
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/backends/engine/model/error",
+        gpui::Role::Alert,
+        "Model: The engine didn't accept the token. Replace it, then check again.",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/backends/engine/model/check",
+        gpui::Role::Button,
+        "Ask my-node which model it serves",
+        "Check again",
+    );
+
+    // Turned off between the press and the answer: nothing was asked, and
+    // the words are the engine's own, not a gateway's about its account.
+    land_check(
+        cx,
+        &stores,
+        "my-node",
+        Err(AppError::BackendDisabled {
+            backend: "my-node".into(),
+        }),
+    );
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/backends/engine/model/error",
+        gpui::Role::Alert,
+        "Model: The engine is off, so nothing was asked. Turn it on, then check again.",
+    );
+    assert_probe_value(
+        &entries,
+        "settings/backends/engine/model/check",
+        gpui::Role::Button,
+        "Ask my-node which model it serves",
+        "Check again",
+    );
+
+    let sha = catalog_sha("qwen3.5-2b");
+    land_check(
+        cx,
+        &stores,
+        "my-node",
+        Err(refused(EngineRefusal::UnboundPin { sha256: sha.into() })),
+    );
+    let entries = fresh_entries(cx, window);
+    let (_, alert) = entries
+        .iter()
+        .find(|(n, _)| n == "settings/backends/engine/model/error")
+        .expect("the refusal stands");
+    assert!(
+        alert.label.contains(&format!("sha256:{}…", &sha[..12])),
+        "{}",
+        alert.label
+    );
+
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    let entries = fresh_entries(cx, window);
+    let (_, alert) = entries
+        .iter()
+        .find(|(n, _)| n == "settings/backends/engine/model/error")
+        .expect("the refusal stands");
+    assert!(
+        alert.label.contains("L'attestation du moteur"),
+        "the refusal follows the locale: {}",
+        alert.label
+    );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+
+    land_check(cx, &stores, "my-node", Ok(vec![engine_model("my-node")]));
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "settings/backends/engine/model/status",
+        gpui::Role::Label,
+        &format!(
+            "Model: Qwen3.5-2B (qwen3.5-2b) · weights sha256:{}…",
+            &sha[..12]
+        ),
+        sha,
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n == "settings/backends/engine/model/error")
+    );
+}
+
+/// **A check lands only on the engine it asked, as that engine stood when it
+/// asked.** A late answer for one engine never lands on another's detail, and
+/// one for an engine whose address has since moved lands nowhere.
+#[gpui::test]
+fn a_late_check_never_lands_on_another_engine_or_a_moved_one(cx: &mut TestAppContext) {
+    use eidola_gui::backends_settings::BackendsSettingsView;
+    use eidola_gui::loadable::Loadable;
+
+    let _guard = probes_on();
+    let stores = engine_stores(
+        cx,
+        &[
+            ("node-a", "https://a.lan:8443"),
+            ("node-b", "https://b.lan:8443"),
+        ],
+        engine_trust_fixture(true, false),
+    );
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| BackendsSettingsView::new(stores.clone(), window, cx))
+    });
+    // A check of A is under way while the reader looks at B.
+    let first = stores
+        .models
+        .update(cx, |m, cx| m.begin_engine_check_for_test("node-a", cx))
+        .unwrap();
+    view.update(cx, |v, cx| v.open_backend("node-b", cx));
+    stores.models.update(cx, |m, cx| {
+        assert!(m.land_engine_check_for_test("node-a", first, Ok(vec![engine_model("node-a")]), cx))
+    });
+    let entries = fresh_entries(cx, window);
+    let (_, status) = entries
+        .iter()
+        .find(|(n, _)| n == "settings/backends/engine/model/status")
+        .unwrap();
+    assert!(
+        status.label.contains("Not checked yet"),
+        "B's detail shows B's cell: {}",
+        status.label
+    );
+    stores.models.read_with(cx, |m, _| {
+        assert!(matches!(m.catalog("node-b"), Loadable::NotLoaded));
+        assert!(m.catalog("node-a").value().is_some());
+    });
+
+    // A check of A, then A moves before it answers: the answer is A's old
+    // address's, and lands nowhere.
+    let second = stores
+        .models
+        .update(cx, |m, cx| m.begin_engine_check_for_test("node-a", cx))
+        .unwrap();
+    let mut moved = stores.backends.read_with(cx, |b, _| b.list().to_vec());
+    moved
+        .iter_mut()
+        .find(|b| b.id == "node-a")
+        .unwrap()
+        .base_url = Some("https://elsewhere.lan:8443".into());
+    stores
+        .models
+        .update(cx, |m, cx| m.reconcile_for_test(moved, cx));
+    stores.models.update(cx, |m, cx| {
+        assert!(
+            !m.land_engine_check_for_test("node-a", second, Ok(vec![engine_model("node-a")]), cx),
+            "an answer about the old address does not land"
+        );
+        assert!(matches!(m.catalog("node-a"), Loadable::NotLoaded));
+    });
+}
+
+/// **An engine's model is offered once a check found it, and not before**:
+/// the picker learns it from the last check the store holds, never by asking
+/// the engine itself. It is grouped "Via <engine>" like a gateway's.
+#[gpui::test]
+fn an_engines_model_is_offered_only_once_a_check_found_it(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = engine_stores(
+        cx,
+        &[("my-node", "https://node.lan:8443")],
+        engine_trust_fixture(true, false),
+    );
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| TemplatesSettingsView::new(stores.clone(), window, cx))
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.begin_edit("tmpl-research", window, cx));
+    })
+    .unwrap();
+    view.update(cx, |v, cx| v.toggle_router_picker(cx));
+    let labels = |cx: &mut TestAppContext| -> Vec<String> {
+        fresh_entries(cx, window)
+            .iter()
+            .filter(|(n, _)| n.starts_with("settings/templates/editor/router/option/"))
+            .map(|(_, e)| e.label.to_string())
+            .collect()
+    };
+    let before = labels(cx);
+    assert!(
+        !before.iter().any(|l| l.contains("my-node")),
+        "nothing checked, nothing offered: {before:?}"
+    );
+    land_check(cx, &stores, "my-node", Ok(vec![engine_model("my-node")]));
+    let after = labels(cx);
+    assert!(
+        after.contains(&"qwen3.5-2b@my-node · Via my-node".to_string()),
+        "{after:?}"
+    );
+}
+
+/// **An engine is never offered as an account or a wallet**: with two
+/// gateways and an engine, the Account and Wallet panes choose between the
+/// gateways alone.
+#[gpui::test]
+fn an_engine_is_never_offered_as_an_account_or_a_wallet(cx: &mut TestAppContext) {
+    use eidola_gui::account::AccountView;
+    use eidola_gui::wallet::WalletView;
+
+    let _guard = probes_on();
+    let mut list = gateways_fixture();
+    list.push(engine_row("my-node", "https://node.lan:8443"));
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = list;
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AccountView::new(stores.clone(), window, cx))
+    });
+    let names = fresh_names(cx, window);
+    assert!(
+        names.contains(&"settings/account/gateway/staging".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("my-node")),
+        "an engine holds no account: {names:?}"
+    );
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| WalletView::new(stores.clone(), window, cx))
+    });
+    let names = fresh_names(cx, window);
+    assert!(
+        names.contains(&"settings/wallet/gateway/staging".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("my-node")),
+        "an engine holds no wallet: {names:?}"
+    );
+}
+
+/// **The Network and Proxy panes name an engine as the reader's own**, so it
+/// is not taken for a gateway beside them.
+#[gpui::test]
+fn the_network_and_proxy_panes_name_an_engine_as_yours(cx: &mut TestAppContext) {
+    use eidola_gui::network_settings::NetworkSettingsView;
+    use eidola_gui::proxy_settings::ProxySettingsView;
+
+    let _guard = probes_on();
+    let mut list = network_backends_fixture();
+    list.push(engine_row("my-node", "https://node.lan:8443"));
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.backends = list;
+        s.transport_default = Some(eidola_app_core::BackendTransport::Direct);
+        s.proxy_settings = Some(proxy_settings_fixture(true, "127.0.0.1"));
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| NetworkSettingsView::new(stores.clone(), window, cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert!(
+        entries
+            .iter()
+            .any(|(n, e)| n.starts_with("settings/network/follows/")
+                && e.label
+                    .starts_with("my-node (your engine) follows the default")),
+        "{:?}",
+        entries
+            .iter()
+            .map(|(_, e)| e.label.to_string())
+            .collect::<Vec<_>>()
+    );
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| ProxySettingsView::new(stores.clone(), window, cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/proxy/backends/my-node",
+        gpui::Role::Switch,
+        "Offer my-node (your engine) through the proxy",
+    );
+}
