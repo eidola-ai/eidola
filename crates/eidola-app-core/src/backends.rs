@@ -1038,6 +1038,7 @@ impl Inner {
             .to_string(),
             role: (new.kind == BackendKind::Eidola)
                 .then(|| EidolaRole::Gateway.as_str().to_string()),
+            engine_token: None,
             created_at: now,
             updated_at: now,
             removed_at: None,
@@ -1087,6 +1088,7 @@ impl Inner {
             hardware_intermediate_ca: None,
             transport: TransportSetting::Default.as_str().to_string(),
             role: Some(EidolaRole::Engine.as_str().to_string()),
+            engine_token: None,
             created_at: now,
             updated_at: now,
             removed_at: None,
@@ -1127,12 +1129,6 @@ impl Inner {
         self.client_pool.retire_backend(id);
         self.announce_backend_write(&conn).await;
         Ok(())
-    }
-
-    /// Whether direct engine `id` has a token set. Never the token.
-    pub(crate) async fn has_engine_token(&self, id: &str) -> Result<bool, AppError> {
-        let conn = self.db_conn().await?;
-        Ok(db::get_engine_token(&conn, id).await?.is_some())
     }
 
     /// Enable/disable any backend, singletons included — disabling `eidola`

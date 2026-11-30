@@ -158,6 +158,88 @@ impl EngineCatalog {
     }
 }
 
+/// The liveness bounds this client holds every request to a direct engine
+/// to, as a gateway holds its request to a node: the wait for the response's
+/// head (plus a route's allowance for opening a connection), silence on its
+/// open stream, and the whole exchange, its body included. One value, carried
+/// by every route ([`EngineRoute::liveness`]) and applied only through
+/// [`EngineLiveness::bound`], [`EngineLiveness::head`] and the strict stream
+/// reader, so no engine request can be sent with one of them missing.
+///
+/// **Idle means silence, as the gateway's relay reads it**
+/// (`engine_router::STREAM_IDLE_LIMIT`: "not even a padding frame"): a node
+/// writes a frame on every tick whatever its engine is doing, so a padding
+/// frame is proof of a live node and a live path, and a node that keeps
+/// padding without progress is bounded by the whole-exchange deadline, which
+/// is the gateway's request deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineLiveness {
+    pub headers: std::time::Duration,
+    pub idle: std::time::Duration,
+    pub request: std::time::Duration,
+}
+
+impl Default for EngineLiveness {
+    fn default() -> Self {
+        EngineLiveness {
+            headers: HEADERS_LIMIT,
+            idle: STREAM_IDLE_LIMIT,
+            request: REQUEST_LIMIT,
+        }
+    }
+}
+
+impl EngineLiveness {
+    /// `request` bounded as a whole. Set before the request is built, the
+    /// bound covers reading its body — a stream's whole life — on either
+    /// transport.
+    pub(crate) fn bound(
+        &self,
+        request: crate::transport::RequestBuilder,
+    ) -> crate::transport::RequestBuilder {
+        request.timeout(self.request)
+    }
+
+    /// `sent` — a request's head on its way — within the headers bound and
+    /// `allowance` (the route's time to open a connection).
+    pub(crate) async fn head<T>(
+        &self,
+        allowance: std::time::Duration,
+        sent: impl std::future::Future<Output = T>,
+    ) -> Result<T, EngineRefusal> {
+        crate::rt::timeout(self.headers + allowance, sent)
+            .await
+            .map_err(|_| EngineRefusal::Unresponsive)
+    }
+}
+
+/// A request to a direct engine that failed before its answer was read.
+pub(crate) enum EngineSendError {
+    /// The transport failed it.
+    Transport(crate::transport::Error),
+    /// This client refused it: no head in time, or an answer over a
+    /// connection not bound to the weights.
+    Refused(EngineRefusal),
+}
+
+impl EngineSendError {
+    /// Whether nothing of the request left this process.
+    pub(crate) fn never_left(&self) -> bool {
+        match self {
+            EngineSendError::Transport(e) => e.never_left(),
+            EngineSendError::Refused(_) => false,
+        }
+    }
+
+    /// The failure as this crate's error, for engine `backend`.
+    pub(crate) fn into_app_error(self, backend: &str) -> AppError {
+        match self {
+            EngineSendError::Transport(e) => AppError::from_request(e),
+            EngineSendError::Refused(r) => refused(backend, r),
+        }
+    }
+}
+
 /// How long a request to a direct engine waits for its response's head: a
 /// new connection's dial and attestation, the body's upload and the node's
 /// parse, render and tokenization of it, as the gateway allows a node. The
@@ -307,6 +389,11 @@ pub(crate) struct EngineRoute {
     /// A core whose clients are a test's plain-HTTP override has no
     /// attestation to ask about.
     unattested_allowed: bool,
+    /// The bounds every request on this route is held to.
+    pub(crate) liveness: EngineLiveness,
+    /// The route's allowance for opening a connection, beside the headers
+    /// bound.
+    allowance: std::time::Duration,
 }
 
 impl std::fmt::Debug for EngineRoute {
@@ -323,6 +410,9 @@ impl std::fmt::Debug for EngineRoute {
 ///
 /// `overridden` says the backend's pins are its own; otherwise the connection
 /// the answer came over must have attested a pin bound to those weights.
+/// `token` is the one read with the configuration the request was resolved
+/// from, never read again by the backend's id.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn route_from_info(
     info: &serde_json::Value,
     connection: Option<&crate::transport::ConnectionInfo>,
@@ -330,6 +420,8 @@ pub(crate) fn route_from_info(
     overridden: bool,
     token: EngineToken,
     unattested_allowed: bool,
+    liveness: EngineLiveness,
+    allowance: std::time::Duration,
 ) -> Result<EngineRoute, EngineRefusal> {
     let member = |name: &str| info.get(name).and_then(serde_json::Value::as_str);
     let sha256 = member("weights_sha256")
@@ -358,6 +450,8 @@ pub(crate) fn route_from_info(
         token,
         bound,
         unattested_allowed,
+        liveness,
+        allowance,
     };
     route.check_connection(connection)?;
     Ok(route)
@@ -406,13 +500,36 @@ impl EngineRoute {
         format!("Bearer {}", self.token.expose())
     }
 
-    /// `request` with the two headers every request to the node carries:
-    /// its bearer token (marked sensitive) and the weights it must serve.
-    pub(crate) fn authorize(
+    /// **Every request to the node, prepared**: the two headers it carries
+    /// (its bearer token, marked sensitive, and the weights it must serve)
+    /// and the whole-exchange bound ([`EngineLiveness::bound`]).
+    pub(crate) fn prepare(
         &self,
         request: crate::transport::RequestBuilder,
     ) -> crate::transport::RequestBuilder {
-        authorize(request, &self.token, Some(&self.sha256))
+        self.liveness
+            .bound(authorize(request, &self.token, Some(&self.sha256)))
+    }
+
+    /// **Every request to the node, sent**: `sent` (its execution) within
+    /// the headers bound, and its answer refused unless the connection that
+    /// carried it attested a pin bound to the weights
+    /// ([`Self::check_response`]).
+    pub(crate) async fn exchange(
+        &self,
+        sent: impl std::future::Future<
+            Output = Result<crate::transport::Response, crate::transport::Error>,
+        >,
+    ) -> Result<crate::transport::Response, EngineSendError> {
+        let response = self
+            .liveness
+            .head(self.allowance, sent)
+            .await
+            .map_err(EngineSendError::Refused)?
+            .map_err(EngineSendError::Transport)?;
+        self.check_response(&response)
+            .map_err(EngineSendError::Refused)?;
+        Ok(response)
     }
 }
 

@@ -1547,6 +1547,11 @@ pub struct BackendRow {
     /// (`crate::backends::EidolaRole`): `gateway` or `engine`; `None` for
     /// every other kind.
     pub role: Option<String>,
+    /// A direct engine's token, read **in the same statement as the row**
+    /// (`BACKEND_COLUMNS`), so a request built from this row can only carry
+    /// the token of the configuration it names. `None` for every other row,
+    /// and for an engine with none set. Prints redacted.
+    pub engine_token: Option<crate::backends::EngineToken>,
     pub created_at: i64,
     pub updated_at: i64,
     pub removed_at: Option<i64>,
@@ -1569,12 +1574,17 @@ fn backend_row_from(row: &turso::Row) -> Result<BackendRow, AppError> {
         removed_at: row.get::<Option<i64>>(12).map_err(AppError::db)?,
         transport: row.get::<String>(13).map_err(AppError::db)?,
         role: row.get::<Option<String>>(14).map_err(AppError::db)?,
+        engine_token: row
+            .get::<Option<String>>(15)
+            .map_err(AppError::db)?
+            .map(crate::backends::EngineToken::stored),
     })
 }
 
 const BACKEND_COLUMNS: &str = "id, kind, display_name, enabled, base_url, api_key, \
      model_overrides, trusted_measurements, hardware_root_ca, hardware_intermediate_ca, \
-     created_at, updated_at, removed_at, transport, role";
+     created_at, updated_at, removed_at, transport, role, \
+     (SELECT token FROM backend_engine_token t WHERE t.backend_id = backend.id)";
 
 /// List backends, soft-removed rows excluded. The built-ins first (the seeded
 /// `eidola`, then `local`), then every added backend, Eidola gateways and
@@ -1943,27 +1953,6 @@ async fn insert_backend_body(conn: &Connection, row: &BackendRow) -> Result<(), 
 // ---------------------------------------------------------------------------
 // Direct engines' tokens (`backend_engine_token`)
 // ---------------------------------------------------------------------------
-
-/// `backend_id`'s engine token, if one is set. Only a direct engine can hold
-/// one (the table's foreign key refuses any other backend).
-pub async fn get_engine_token(
-    conn: &Connection,
-    backend_id: &str,
-) -> Result<Option<crate::backends::EngineToken>, AppError> {
-    let mut rows = conn
-        .query(
-            "SELECT token FROM backend_engine_token WHERE backend_id = ?1",
-            (Value::Text(backend_id.to_string()),),
-        )
-        .await
-        .map_err(AppError::db)?;
-    match rows.next().await.map_err(AppError::db)? {
-        Some(row) => Ok(Some(crate::backends::EngineToken::stored(
-            row.get::<String>(0).map_err(AppError::db)?,
-        ))),
-        None => Ok(None),
-    }
-}
 
 /// Set (`Some`) or clear (`None`) `backend_id`'s engine token. A backend
 /// that is not a direct engine is refused by the foreign key.
@@ -11343,6 +11332,7 @@ mod tests {
                 hardware_intermediate_ca: None,
                 transport: "direct".into(),
                 role: None,
+                engine_token: None,
                 created_at: 1,
                 updated_at: 1,
                 removed_at: None,
@@ -14104,6 +14094,7 @@ mod tests {
             hardware_intermediate_ca: None,
             transport: "default".into(),
             role: Some("gateway".into()),
+            engine_token: None,
             created_at: 1,
             updated_at: 1,
             removed_at: None,

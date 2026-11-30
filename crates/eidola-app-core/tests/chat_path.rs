@@ -16756,3 +16756,92 @@ fn an_engines_token_is_restored_with_it_and_dropped_by_a_new_configuration() {
         );
     });
 }
+
+/// **A node that keeps padding without progress is ended by the whole-exchange
+/// bound**, on a turn (both transports) and a chore: padding proves the node
+/// and the path are alive, so it keeps the idle bound from firing, and the
+/// bound on the whole exchange is what ends it.
+#[test]
+fn a_node_padding_without_progress_is_ended_by_the_request_bound() {
+    run(|| {
+        let bound = std::time::Duration::from_millis(800);
+        for streaming in [false, true] {
+            let (_node, core, _dir) = engine_setup(vec![NodeReply::PadForever]);
+            core.test_set_engine_liveness(fake_engine::short_liveness(bound));
+            let started = std::time::Instant::now();
+            let result = if streaming {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+                core.runtime()
+                    .block_on(async {
+                        let chat =
+                            core.chat_stream("hi".into(), fake_engine::engine_model(), None, tx);
+                        tokio::join!(chat, collect_deltas(rx))
+                    })
+                    .0
+            } else {
+                core.runtime()
+                    .block_on(core.chat("hi".into(), fake_engine::engine_model(), None))
+            };
+            assert!(result.is_err(), "streaming={streaming}: never an answer");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "streaming={streaming}: ended by the bound, after {:?}",
+                started.elapsed()
+            );
+        }
+
+        // A chore: the summarizer's request to the same node.
+        let (_node, core, _dir) = engine_setup(vec![NodeReply::text("an answer")]);
+        let model = fake_engine::engine_model();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let first = core
+            .runtime()
+            .block_on(core.chat_stream_reply("tides?".into(), model.clone(), None, None, tx))
+            .expect("first turn");
+        let space = first.space_id.clone();
+        let i1 = first.response_action_id.clone().unwrap();
+        core.runtime()
+            .block_on(core.post_reply("two?".into(), Some(space.clone()), Some(i1.clone())))
+            .expect("post");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        core.runtime()
+            .block_on(core.chat_stream_reply(
+                "spring?".into(),
+                model.clone(),
+                Some(space.clone()),
+                Some(i1),
+                tx,
+            ))
+            .expect("branch turn");
+        drop(_node);
+        let (padding, core2, _dir2) = engine_setup(vec![NodeReply::PadForever]);
+        drop(core2);
+        // Point the engine at the padding node, under its own token.
+        core.runtime()
+            .block_on(core.set_base_url(ENGINE_ID, padding.base_url.clone()))
+            .expect("point at the padding node");
+        core.test_set_engine_liveness(fake_engine::short_liveness(bound));
+        core.runtime()
+            .block_on(core.set_space_router_model(space.clone(), Some(model)))
+            .expect("set the utility model");
+        let started = std::time::Instant::now();
+        let _ = core
+            .runtime()
+            .block_on(core.test_refresh_branch_summaries(space.clone()));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the chore ended by the bound, after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            core.runtime()
+                .block_on(core.test_space_actions(space))
+                .unwrap()
+                .iter()
+                .filter(|a| a.action_type == "checkpoint")
+                .count(),
+            0,
+            "no summary from a node that never answered"
+        );
+    });
+}

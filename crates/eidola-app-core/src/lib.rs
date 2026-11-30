@@ -2474,6 +2474,10 @@ struct Inner {
     /// every backend write ([`Inner::announce_backend_write`]). What
     /// [`AppCore::model_pins`] offers for an engine, which serves one model.
     engine_served: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The liveness bounds this core holds direct engines to
+    /// ([`direct_engine::EngineLiveness`]): the defaults, shortened only by a
+    /// test (`test_set_engine_liveness`).
+    engine_liveness: std::sync::Mutex<direct_engine::EngineLiveness>,
     /// Runtime local-inference state (downloads in flight, running
     /// llama.cpp engines). `Arc` so core-owned transfer/supervisor tasks
     /// can hold it beyond the initiating call.
@@ -3126,6 +3130,14 @@ impl Inner {
         }
     }
 
+    /// The liveness bounds this core holds direct engines to.
+    fn engine_liveness(&self) -> direct_engine::EngineLiveness {
+        *self
+            .engine_liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Forget what every direct engine was found serving: a backend write may
     /// have pointed one elsewhere.
     pub(crate) fn forget_engines_served(&self) {
@@ -3336,7 +3348,7 @@ impl Inner {
         };
         Ok(EngineTrust {
             base_url: resolved.base_url.clone(),
-            has_token: self.has_engine_token(backend).await?,
+            has_token: resolved.engine_token.is_some(),
             trusted_pins,
             pins_are_override: resolved.measurements_are_override,
             compiled_pins,
@@ -3968,28 +3980,32 @@ impl Inner {
         AppError,
     > {
         let refused = |r| direct_engine::refused(&eidola.backend_id, r);
-        let conn = self.db_conn().await?;
-        let token = db::get_engine_token(&conn, &eidola.backend_id)
-            .await?
+        // The token read with the configuration being resolved, never again by
+        // id: one incarnation's token never travels to another's address.
+        let token = eidola
+            .engine_token
+            .clone()
             .ok_or_else(|| refused(direct_engine::EngineRefusal::NoToken))?;
-        let limit = direct_engine::HEADERS_LIMIT + eidola.connection_allowance();
+        let liveness = self.engine_liveness();
+        let allowance = eidola.connection_allowance();
         let asked = async {
-            let response = direct_engine::authorize(
-                client.get(format!("{}/v1/engine/info", eidola.base_url)),
-                &token,
-                None,
-            )
-            .send()
-            .await
-            .map_err(AppError::from_request)?;
+            let response = liveness
+                .bound(direct_engine::authorize(
+                    client.get(format!("{}/v1/engine/info", eidola.base_url)),
+                    &token,
+                    None,
+                ))
+                .send()
+                .await
+                .map_err(AppError::from_request)?;
             let connection = response.connection();
             let (status, text) =
                 peer_read::read_api_answer(response, "the engine's description").await?;
             Ok::<_, AppError>((status, text, connection))
         };
-        let (status, text, connection) = rt::timeout(limit, asked)
-            .await
-            .map_err(|_| refused(direct_engine::EngineRefusal::Unresponsive))??;
+        // The description is small: its head and body share the head bound.
+        let (status, text, connection) =
+            liveness.head(allowance, asked).await.map_err(refused)??;
         if !status.is_success() {
             return Err(match direct_engine::refusal_of(status.as_u16(), &text) {
                 Some(refusal) => refused(refusal),
@@ -4008,6 +4024,8 @@ impl Inner {
             eidola.measurements_are_override,
             token,
             self.clients_are_unattested(),
+            liveness,
+            allowance,
         );
         let mut served = self
             .engine_served
@@ -4104,6 +4122,11 @@ struct EidolaResolved {
     backend_id: String,
     /// What it is: a gateway, or one engine reached directly.
     role: backends::EidolaRole,
+    /// A direct engine's token, from the same read as this configuration
+    /// (`db::BackendRow::engine_token`): a request built from it carries the
+    /// token of the engine its address and pins name, never one read again by
+    /// id. Prints redacted.
+    engine_token: Option<backends::EngineToken>,
     base_url: String,
     base_url_is_override: bool,
     measurements: Vec<config::TrustedMeasurement>,
@@ -4210,6 +4233,7 @@ impl EidolaResolved {
         Ok(EidolaResolved {
             backend_id: backend_id.to_string(),
             role,
+            engine_token: row.and_then(|r| r.engine_token.clone()),
             base_url,
             base_url_is_override,
             measurements,
@@ -9771,7 +9795,7 @@ impl Inner {
             external_auth: auth_value,
             plain_route: backend_kind != BackendKind::Eidola,
             route_transport,
-            whole: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.is_some()),
+            whole: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref()),
             engine: engine_route,
             bus: self.bus.clone(),
         };
@@ -13287,6 +13311,7 @@ impl AppCore {
                 model_catalog: std::sync::RwLock::new(model_catalog::CATALOG),
                 engine_catalog: std::sync::RwLock::new(direct_engine::EngineCatalog::compiled()),
                 engine_served: std::sync::Mutex::default(),
+                engine_liveness: std::sync::Mutex::default(),
                 subspace_driver_started: std::sync::atomic::AtomicBool::new(false),
                 subspace_drivers: Mutex::new(std::collections::HashMap::new()),
                 subspace_walks: Mutex::new(std::collections::HashMap::new()),
@@ -16493,6 +16518,19 @@ impl AppCore {
         })
     }
 
+    /// **Test-only seam.** Hold this core's direct engines to `liveness` in
+    /// place of the defaults, so a bound can be reached without waiting it
+    /// out. Emits nothing.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_set_engine_liveness(&self, liveness: direct_engine::EngineLiveness) {
+        *self
+            .inner
+            .engine_liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = liveness;
+    }
+
     /// **Test-only seam.** Replace the engines this core may talk to
     /// directly — the models a direct engine may serve and the pins bound to
     /// them, a direct engine's default trust — with `catalog`: a development
@@ -18504,13 +18542,14 @@ impl TurnPrep {
             error,
             never_left: true,
         };
-        // A direct engine's request carries its token and the weights it
-        // must serve, and is bounded by this client, as a gateway bounds its
-        // request to a node: the whole exchange, and the wait for its head.
+        // A direct engine's request is prepared and sent by its route alone
+        // (`EngineRoute::{prepare, exchange}`): its token and weights header,
+        // the liveness bounds this client holds it to, and the binding of the
+        // weights to the pin the carrying connection's handshake satisfied —
+        // on every connection a request of the turn rides, not only the one
+        // the discovery did.
         let request = match &self.engine {
-            Some(route) => route
-                .authorize(request)
-                .timeout(direct_engine::REQUEST_LIMIT),
+            Some(route) => route.prepare(request),
             None => request,
         };
         let request = request
@@ -18523,42 +18562,16 @@ impl TurnPrep {
         #[cfg(feature = "test-support")]
         self.pool.note_send(&self.lineage, &client);
         let sent = client.client().execute(request);
-        let response = match (&self.engine, &self.eidola) {
-            (Some(_), Some(eidola)) => {
-                let limit = direct_engine::HEADERS_LIMIT + eidola.connection_allowance();
-                match rt::timeout(limit, sent).await {
-                    Ok(sent) => sent,
-                    // Dropping the request closes its connection, which ends
-                    // whatever the node had begun.
-                    Err(_) => {
-                        return Err(SendFailure {
-                            never_left: false,
-                            error: direct_engine::refused(
-                                &self.backend_id,
-                                direct_engine::EngineRefusal::Unresponsive,
-                            ),
-                        });
-                    }
-                }
-            }
-            _ => sent.await,
-        }
-        .map_err(|e| SendFailure {
-            never_left: e.never_left(),
-            error: AppError::from_request(e),
-        })?;
-        // **The weights the node serves are bound to the pin its handshake
-        // satisfied**, on every connection a request of the turn rides, not
-        // only the one the discovery did: an answer over any other is not
-        // read.
-        if let Some(route) = &self.engine
-            && let Err(refusal) = route.check_response(&response)
-        {
-            return Err(SendFailure {
-                never_left: false,
-                error: direct_engine::refused(&self.backend_id, refusal),
-            });
-        }
+        let response = match &self.engine {
+            Some(route) => route.exchange(sent).await.map_err(|e| SendFailure {
+                never_left: e.never_left(),
+                error: e.into_app_error(&self.backend_id),
+            })?,
+            None => sent.await.map_err(|e| SendFailure {
+                never_left: e.never_left(),
+                error: AppError::from_request(e),
+            })?,
+        };
         Ok(response)
     }
 

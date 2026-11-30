@@ -5088,3 +5088,153 @@ fn a_tool_naming_a_cache_key_is_keyed_at_a_direct_engine() {
         );
     });
 }
+
+/// **A proxied request to a node that keeps padding without progress is
+/// ended by the whole-exchange bound**, keyed or not, blocking or streamed: the
+/// proxy's engine request is prepared by the route that prepares every other
+/// engine request, its bound included.
+#[test]
+fn a_proxied_request_to_a_padding_node_is_ended_by_the_request_bound() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig, NodeReply};
+    run(|| {
+        for keyed in [false, true] {
+            for stream in [false, true] {
+                let (_node, core, _dir) = fake_engine::core_with_engine(
+                    NodeConfig {
+                        script: vec![NodeReply::PadForever],
+                        ..NodeConfig::default()
+                    },
+                    fake_engine::engine_catalog(
+                        Some(eidola_app_core::direct_engine::EnginePromptCache {
+                            idle_ttl_secs: 900,
+                            max_age_secs: 7_200,
+                        }),
+                        None,
+                    ),
+                );
+                core.test_set_engine_liveness(fake_engine::short_liveness(
+                    std::time::Duration::from_millis(800),
+                ));
+                let key = core.runtime().block_on(async {
+                    core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                        .await
+                        .expect("expose");
+                    core.create_proxy_key("a tool".to_string())
+                        .await
+                        .expect("mint")
+                        .key
+                });
+                let core = Arc::new(core);
+                let model = fake_engine::engine_model();
+                let cache = if keyed {
+                    r#","prompt_cache_key":"s""#
+                } else {
+                    ""
+                };
+                let started = std::time::Instant::now();
+                let (status, body) = core.runtime().block_on(exchange(
+                    &core,
+                    &post(
+                        "/v1/chat/completions",
+                        &key,
+                        &format!(
+                            r#"{{"model":"{model}","stream":{stream}{cache},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                        ),
+                    ),
+                ));
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(10),
+                    "keyed={keyed} stream={stream}: ended by the bound after {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    status >= 400 || !body.contains("[DONE]"),
+                    "keyed={keyed} stream={stream}: never a whole answer: {status} {body}"
+                );
+            }
+        }
+    });
+}
+
+/// **A direct engine's token travels only with the configuration it was read
+/// with.** A listing authorized against one engine, whose id is removed and
+/// re-added at another address with another token before its scan, asks the
+/// engine it authorized with that engine's token: the replacement's token
+/// never reaches the first address, and the replacement is not asked. The
+/// same for a completion authorized against the first engine.
+#[test]
+fn an_engine_id_replaced_mid_request_never_pairs_one_token_with_anothers_address() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig};
+    run(|| {
+        for completion in [false, true] {
+            let (first, core, _dir) = fake_engine::core_with_engine(
+                NodeConfig::default(),
+                fake_engine::engine_catalog(None, None),
+            );
+            let second = core.runtime().block_on(fake_engine::start(NodeConfig {
+                token: "the-replacements-token-0123456789".into(),
+                ..NodeConfig::default()
+            }));
+            let key = core.runtime().block_on(async {
+                core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                    .await
+                    .expect("expose");
+                core.create_proxy_key("a tool".to_string())
+                    .await
+                    .expect("mint")
+                    .key
+            });
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            let mut window = core.test_open_proxy_authorized_window();
+            let model = fake_engine::engine_model();
+            let asking = {
+                let core = Arc::clone(&core);
+                let request = if completion {
+                    post(
+                        "/v1/chat/completions",
+                        &key,
+                        &format!(
+                            r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#
+                        ),
+                    )
+                } else {
+                    get("/v1/models", Some(&key))
+                };
+                runtime.spawn(async move { exchange(&core, &request).await })
+            };
+            runtime.block_on(async {
+                let resume = window.recv().await.expect("the request reaches its window");
+                core.remove_backend(fake_engine::ENGINE_ID.to_string())
+                    .await
+                    .expect("remove");
+                core.add_engine_backend(eidola_app_core::NewEngineBackend {
+                    id: fake_engine::ENGINE_ID.to_string(),
+                    display_name: String::new(),
+                    base_url: second.base_url.clone(),
+                })
+                .await
+                .expect("re-add under the same id");
+                core.set_engine_token(
+                    fake_engine::ENGINE_ID,
+                    "the-replacements-token-0123456789".into(),
+                )
+                .await
+                .expect("set the replacement's token");
+                let _ = resume.send(());
+                asking.await.expect("the request finishes")
+            });
+            for request in first.received() {
+                assert_eq!(
+                    request.authorization.as_deref(),
+                    Some(format!("Bearer {}", fake_engine::FAKE_TOKEN).as_str()),
+                    "completion={completion}: the first address sees only its own token"
+                );
+            }
+            assert!(
+                second.received().is_empty(),
+                "completion={completion}: the replacement was never asked"
+            );
+        }
+    });
+}

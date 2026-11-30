@@ -330,7 +330,7 @@ impl Inner {
 
         // A backend that answers chat only as a stream is asked for one, and
         // its answer assembled into the body read below (`whole_answer`).
-        let whole = WholeAnswer::for_route(target.kind, route.engine.is_some());
+        let whole = WholeAnswer::for_route(target.kind, route.engine.as_ref());
         let mut body = serde_json::json!({
             "model": route.wire_model,
             "messages": messages,
@@ -356,33 +356,15 @@ impl Inner {
             ),
         );
         request = crate::with_authorization(request, auth_value.as_deref());
-        if let Some(engine) = &route.engine {
-            request = engine
-                .authorize(request)
-                .timeout(crate::direct_engine::REQUEST_LIMIT);
-        }
-
-        // A direct engine is billed nothing, so a refusal here has no hold
-        // to settle.
+        // A direct engine's request is prepared and sent by its route alone
+        // (`EngineRoute::{prepare, exchange}`). It is billed nothing, so a
+        // refusal there has no hold to settle.
         let sent = match &route.engine {
-            Some(_) => crate::rt::timeout(crate::direct_engine::HEADERS_LIMIT, request.send())
-                .await
-                .map_err(|_| {
-                    crate::direct_engine::refused(
-                        &target.backend.id,
-                        crate::direct_engine::EngineRefusal::Unresponsive,
-                    )
-                })?,
-            None => request.send().await,
-        };
-        let sent = match (sent, &route.engine) {
-            (Ok(resp), Some(engine)) => match engine.check_response(&resp) {
-                Ok(()) => Ok(resp),
-                Err(refusal) => {
-                    return Err(crate::direct_engine::refused(&target.backend.id, refusal));
-                }
+            Some(engine) => match engine.exchange(engine.prepare(request).send()).await {
+                Ok(response) => Ok(response),
+                Err(e) => return Err(e.into_app_error(&target.backend.id)),
             },
-            (sent, _) => sent,
+            None => request.send().await,
         };
         let response = match sent {
             Ok(resp) => resp,

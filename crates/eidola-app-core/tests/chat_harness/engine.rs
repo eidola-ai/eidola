@@ -55,6 +55,9 @@ pub enum NodeReply {
     ErrorEvent(&'static str),
     /// Refused with this status and `error.type`, before any stream.
     Refuse(u16, &'static str),
+    /// The role chunk, then padding frames on every tick for ever and no
+    /// progress: a node whose engine stopped while its runtime lives.
+    PadForever,
 }
 
 impl NodeReply {
@@ -248,6 +251,9 @@ async fn serve(
     };
     if let NodeReply::Refuse(status, kind) = reply {
         return refuse(&mut stream, status, kind).await;
+    }
+    if let NodeReply::PadForever = reply {
+        return pad_forever(&mut stream, &config.weights).await;
     }
     stream_reply(&mut stream, &config.weights, reply).await
 }
@@ -444,7 +450,9 @@ async fn stream_reply(
             ));
             (None, None)
         }
-        NodeReply::Refuse(..) => unreachable!("answered before any stream"),
+        NodeReply::Refuse(..) | NodeReply::PadForever => {
+            unreachable!("answered before any stream")
+        }
     };
     if let Some(error) = end_after_content {
         framer.push(&error);
@@ -486,6 +494,42 @@ async fn stream_reply(
     }
     stream.write_all(b"0\r\n\r\n").await?;
     stream.shutdown().await
+}
+
+/// The role chunk, then a padding frame every few milliseconds until the
+/// connection goes.
+async fn pad_forever(stream: &mut TcpStream, weights: &str) -> std::io::Result<()> {
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    let mut framer = Framer::new(STREAM_CADENCE);
+    framer.push(&chunk(
+        weights,
+        serde_json::json!([{ "index": 0, "delta": { "role": "assistant" } }]),
+        None,
+    ));
+    loop {
+        let frame = framer.frame();
+        stream
+            .write_all(format!("{:x}\r\n", frame.len()).as_bytes())
+            .await?;
+        stream.write_all(&frame).await?;
+        stream.write_all(b"\r\n").await?;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Liveness bounds short enough for a test to reach the whole-exchange one:
+/// a generous head and idle bound (padding keeps the stream from going
+/// silent) and a whole exchange of `request`.
+pub fn short_liveness(
+    request: std::time::Duration,
+) -> eidola_app_core::direct_engine::EngineLiveness {
+    eidola_app_core::direct_engine::EngineLiveness {
+        headers: std::time::Duration::from_secs(20),
+        idle: std::time::Duration::from_secs(20),
+        request,
+    }
 }
 
 /// An engine catalog serving [`FAKE_WEIGHTS`] (a standard model with a

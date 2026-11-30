@@ -1108,6 +1108,11 @@ impl Inner {
                 })
             }
             backends::BackendKind::Eidola => {
+                // The same gap for an Eidola route: the authorized row is in
+                // hand, and everything below — the address, the pins, a direct
+                // engine's token — is read from it, never from the id again.
+                #[cfg(feature = "test-support")]
+                crate::subspace_driver::pause_in_window(&self.proxy_authorized_window).await;
                 let db_conn = self.db_conn().await?;
                 let eidola = EidolaResolved::from_row(
                     &backend.id,
@@ -1727,7 +1732,7 @@ impl Inner {
         // A non-streamed completion from a backend that answers chat only as
         // a stream asks it for one, assembled into the answer
         // (`whole_answer`).
-        let whole = WholeAnswer::for_route(target.kind, route.engine.is_some());
+        let whole = WholeAnswer::for_route(target.kind, route.engine.as_deref());
         let mut body = Self::proxy_request_body(
             request,
             &route.wire_model,
@@ -2580,20 +2585,16 @@ impl Inner {
                 // bound has stopped.
                 let next = next_chunk(&mut byte_stream, &sender, settling);
                 let next = match &route.engine {
-                    Some(_) => {
-                        match crate::rt::timeout(crate::direct_engine::STREAM_IDLE_LIMIT, next)
-                            .await
-                        {
-                            Ok(next) => next,
-                            Err(_) => {
-                                read_error = Some(crate::direct_engine::refused(
-                                    &route.backend_id,
-                                    crate::direct_engine::EngineRefusal::Unresponsive,
-                                ));
-                                break;
-                            }
+                    Some(engine) => match crate::rt::timeout(engine.liveness.idle, next).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            read_error = Some(crate::direct_engine::refused(
+                                &route.backend_id,
+                                crate::direct_engine::EngineRefusal::Unresponsive,
+                            ));
+                            break;
                         }
-                    }
+                    },
                     None => next.await,
                 };
                 let chunk = match next {
@@ -2949,20 +2950,10 @@ async fn proxy_send(
             .await
             .map_err(|e| (e.never_left(), AppError::from_request(e)));
     };
-    let refused = |r| crate::direct_engine::refused(&route.backend_id, r);
-    let response = crate::rt::timeout(crate::direct_engine::HEADERS_LIMIT, sent)
-        .await
-        .map_err(|_| {
-            (
-                false,
-                refused(crate::direct_engine::EngineRefusal::Unresponsive),
-            )
-        })?
-        .map_err(|e| (e.never_left(), AppError::from_request(e)))?;
     engine
-        .check_response(&response)
-        .map_err(|r| (false, refused(r)))?;
-    Ok(response)
+        .exchange(sent)
+        .await
+        .map_err(|e| (e.never_left(), e.into_app_error(&route.backend_id)))
 }
 
 /// One chunk of a direct engine's stream as the proxy forwards it: the
@@ -3016,6 +3007,13 @@ fn build_upstream_request(
     let builder = route
         .client
         .post(format!("{}/v1/chat/completions", route.base_url));
+    // A direct engine's request is prepared by its route alone, its
+    // whole-exchange bound included. The headers it sets are replaced below
+    // by the allowlist, which carries the same two (`UpstreamHeaders`).
+    let builder = match &route.engine {
+        Some(engine) => engine.prepare(builder),
+        None => builder,
+    };
     let (builder, keyed_length) = match (&route.cache, &route.turn_client) {
         (Some(cache), Some(client)) => {
             let (body, len) = proxy_keyed_body(cache, client, &sent, route.padding);

@@ -41,8 +41,9 @@ pub(crate) enum WholeAnswer {
     /// The backend answers chat only as a stream, which is assembled here.
     Assembled,
     /// An Eidola inference node reached directly: a stream, as the gateway's
-    /// is, read **strictly** ([`Strictness::Node`]).
-    Node,
+    /// is, read **strictly** ([`Strictness::Node`]), silence bounded by its
+    /// route's idle bound.
+    Node(std::time::Duration),
 }
 
 /// How a stream's events are read ([`read_events`]).
@@ -56,9 +57,9 @@ pub(crate) enum Strictness {
     /// read as the gateway reads it: every block through the shared
     /// [`StreamReader`](eidola_common::stream_shape::StreamReader), and
     /// anything it cannot read, an `event: error`, a chunk that is not JSON,
-    /// silence past [`crate::direct_engine::STREAM_IDLE_LIMIT`], or an end
+    /// silence past the route's idle bound (`EngineLiveness::idle`), or an end
     /// before `[DONE]` is a failed stream, never a whole one.
-    Node,
+    Node(std::time::Duration),
 }
 
 /// A whole answer: its body as a blocking backend writes it, and what the
@@ -88,13 +89,15 @@ impl WholeAnswer {
         }
     }
 
-    /// [`Self::for_backend`], for a route that is a direct engine when
-    /// `engine` says so.
-    pub(crate) fn for_route(kind: BackendKind, engine: bool) -> Self {
-        if engine {
-            WholeAnswer::Node
-        } else {
-            Self::for_backend(kind)
+    /// [`Self::for_backend`], for a route that is a direct engine when it
+    /// has one.
+    pub(crate) fn for_route(
+        kind: BackendKind,
+        engine: Option<&crate::direct_engine::EngineRoute>,
+    ) -> Self {
+        match engine {
+            Some(route) => WholeAnswer::Node(route.liveness.idle),
+            None => Self::for_backend(kind),
         }
     }
 
@@ -106,7 +109,7 @@ impl WholeAnswer {
     /// How its stream is read.
     pub(crate) fn strictness(self) -> Strictness {
         match self {
-            WholeAnswer::Node => Strictness::Node,
+            WholeAnswer::Node(idle) => Strictness::Node(idle),
             WholeAnswer::Body | WholeAnswer::Assembled => Strictness::Lenient,
         }
     }
@@ -271,16 +274,18 @@ pub(crate) async fn read_events(
     let mut read_error: Option<AppError> = None;
     let mut finished = false;
     let mut refund: Option<Value> = None;
-    let strict = strictness == Strictness::Node;
+    let idle = match strictness {
+        Strictness::Node(idle) => Some(idle),
+        Strictness::Lenient => None,
+    };
+    let strict = idle.is_some();
 
     loop {
         // A node writes a frame on every tick whatever its engine is doing,
         // so a strict read that hears nothing for its idle bound is a node or
         // a path that stopped.
-        let chunk = if strict {
-            match crate::rt::timeout(crate::direct_engine::STREAM_IDLE_LIMIT, byte_stream.next())
-                .await
-            {
+        let chunk = if let Some(idle) = idle {
+            match crate::rt::timeout(idle, byte_stream.next()).await {
                 Ok(chunk) => chunk,
                 Err(_) => {
                     read_error = Some(crate::direct_engine::refused(
