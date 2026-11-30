@@ -425,6 +425,13 @@ fn collect_verbatim_ranges(tree: &[SyntaxNode]) -> Vec<Range<usize>> {
             NodeKind::HtmlBlock { .. } | NodeKind::HtmlComment => {
                 out.push(node.range.clone());
             }
+            // A heading's markers and its `{#id .class}` attribute block
+            // hide; an entity in the attributes would draw over the hide.
+            NodeKind::Heading {
+                delimiter_ranges, ..
+            } => {
+                out.extend(delimiter_ranges.iter().cloned());
+            }
             NodeKind::Image {
                 delimiter_ranges, ..
             } => {
@@ -5217,6 +5224,22 @@ mod tests {
             .map(|s| (src[s.source_range.clone()].to_string(), s.display.clone()))
             .collect();
         assert_eq!(shown, vec![("[^a:b]: ".into(), "¹ ".into())]);
+    }
+
+    #[test]
+    fn a_heading_attributes_entities_stay_hidden_with_them() {
+        let src = "# Title {#foo&amp;bar}\n";
+        let tree = crate::parser::parse(src);
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let spec = render_readonly(&state, &tree);
+        assert!(
+            spec.blocks[0].substitutions.is_empty(),
+            "{:?}",
+            spec.blocks[0].substitutions
+        );
     }
 
     #[test]
