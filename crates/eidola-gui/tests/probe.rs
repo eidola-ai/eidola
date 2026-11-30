@@ -13476,7 +13476,8 @@ fn the_add_flow_offers_an_eidola_engine(cx: &mut TestAppContext) {
         &entries,
         "settings/backends/add/url",
         gpui::Role::TextInput,
-        "Base URL",
+        // One word for an engine's address, here and in its detail.
+        "Address",
     );
     assert!(
         !entries

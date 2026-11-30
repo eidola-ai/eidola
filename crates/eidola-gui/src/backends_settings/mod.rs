@@ -1554,9 +1554,10 @@ impl BackendsSettingsView {
                     );
             }
             AddKind::EidolaEngine => {
+                // The word the engine's detail uses for the same field.
                 col = col
                     .child(labeled_input(
-                        msg::backends_add_url(cx),
+                        msg::engines_url(cx),
                         "settings/backends/add/url",
                         msg::engines_add_url_hint(cx),
                         &form.url_state,
