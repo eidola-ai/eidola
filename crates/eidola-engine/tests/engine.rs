@@ -1367,3 +1367,28 @@ fn optional_reservations_are_shed_before_kv_runs_out() {
         }
     }
 }
+
+/// `forward_steps` counts the steps that ran a sequence. A step that only carries
+/// maintenance (here the zeros and slot reset a finished request left, run by
+/// `Engine::step` with nothing to schedule) is a step and not a forward one, so rows per
+/// forward step and the time a caller attributes to forward steps stay about steps
+/// that computed something.
+#[test]
+fn a_maintenance_only_step_is_not_a_forward_step() {
+    let greedy = SamplingParams::greedy();
+    let mut h = Harness::new(small_spec(64), sched(false), MockConfig::default());
+    h.submit(request(1, vec![1, 2, 3], greedy, 2, CacheScope::Private));
+    h.run();
+    let before = h.eng.stats();
+    assert!(before.forward_steps > 0 && before.step_rows == before.forward_steps);
+    assert!(h.eng.has_pending_maintenance());
+    h.step();
+    let after = h.eng.stats();
+    assert_eq!(
+        after.steps,
+        before.steps + 1,
+        "the maintenance ran in a step"
+    );
+    assert_eq!(after.forward_steps, before.forward_steps);
+    assert_eq!(after.step_rows, before.step_rows);
+}

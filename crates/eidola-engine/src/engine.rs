@@ -873,8 +873,10 @@ impl<E: Executor> Engine<E> {
         };
         let out = self.exec.execute(&step)?;
         self.stats.steps += 1;
-        self.stats.forward_steps += 1;
-        self.stats.step_rows += u64::from(rows);
+        if rows > 0 {
+            self.stats.forward_steps += 1;
+            self.stats.step_rows += u64::from(rows);
+        }
         // A padded logit row has no token: an executor that returns one has broken the
         // seam contract, and nothing it produced in this step is committed.
         let limit = self.spec.sampleable_vocab_size;
