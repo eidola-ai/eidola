@@ -242,7 +242,8 @@ main.prose {
   list-style-type: "☑ ";
 }
 
-.prose li.task > input[type="checkbox"] {
+.prose li.task > input[type="checkbox"],
+.prose li.task > p:first-child > input[type="checkbox"] {
   position: absolute;
   width: 1px;
   height: 1px;
