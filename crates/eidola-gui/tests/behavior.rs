@@ -18882,6 +18882,84 @@ fn backends_a_trust_row_verb_that_unmounts_itself_hands_the_keyboard_back(cx: &m
     );
 }
 
+/// **Saving a removal's recovery file from the keyboard hands the keyboard
+/// on.** The verb becomes "Saving…" at the press and, once saved, the line
+/// saying where, so it is gone from under the reader either way: the page
+/// takes the keyboard, and keeps it when the save lands.
+#[gpui::test]
+fn backends_the_recovery_file_verb_hands_the_keyboard_back(cx: &mut TestAppContext) {
+    use eidola_app_core::{BackendHoldings, BackendInfo, BackendKind};
+    use eidola_gui::backends_settings::ExportState;
+
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config_state(true));
+        s.eidola_trust = Some(eidola_trust());
+        let mut list = backends_fixture(true);
+        list.push(BackendInfo {
+            id: "staging".into(),
+            kind: BackendKind::Eidola,
+            display_name: "staging".into(),
+            enabled: true,
+            base_url: Some("https://staging.eidola.example/v1".into()),
+            has_api_key: false,
+            model_overrides: None,
+            transport: eidola_app_core::TransportSetting::Default,
+            resolved_transport: eidola_app_core::BackendTransport::Direct,
+            created_at: 1,
+        });
+        s.backends = list;
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+        pane.update(cx, |p, cx| {
+            p.open_backend("staging", cx);
+            p.remove_backend("staging".into(), window, cx);
+            p.land_holdings(
+                "staging",
+                Ok(BackendHoldings {
+                    account: true,
+                    ..BackendHoldings::default()
+                }),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let export = pane
+        .read_with(cx, |p, _| p.export_focus_for_test())
+        .expect("the recovery-file verb painted");
+    cx.update_window(window, |_, window, cx| window.focus(&export, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/staging/removal/export");
+    pane.read_with(cx, |p, _| {
+        assert!(matches!(p.export_state(), Some(ExportState::Saving)))
+    });
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap()
+    };
+    assert!(
+        focused(cx),
+        "the verb became \"Saving…\" under the keyboard, so it owed the keyboard back"
+    );
+    pane.update(cx, |p, cx| {
+        p.land_export("staging", Ok("/tmp/staging-account.json".into()), cx)
+    });
+    draw_window(cx, window);
+    assert!(
+        focused(cx),
+        "the saved line leaves the reader where they were"
+    );
+}
+
 /// **A removed gateway that still holds an account comes back by Restore,
 /// in place.** Adding a gateway under the name of one removed while it held
 /// an account is refused (`BackendRestorable`), and the add form offers to

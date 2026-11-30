@@ -17,10 +17,9 @@
 //! backend's dead server never blanks another's list — the request panel
 //! renders per-backend retry/refresh from exactly this state.
 //!
-//! This store still owns the fix for wave-2 bug 1 *structurally*: every
-//! fetch lives in its own supersede task slot with no shared busy flag, so
-//! nothing else in flight (a wallet recovery, say) can starve
-//! the first window's model list.
+//! No shared busy flag gates a fetch: each lives in its own supersede slot,
+//! so nothing else in flight (a wallet recovery, say) can drop or delay the
+//! first window's model list.
 
 use std::collections::HashMap;
 use std::sync::Arc;

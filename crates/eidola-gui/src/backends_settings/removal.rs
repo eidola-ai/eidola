@@ -204,12 +204,27 @@ impl BackendsSettingsView {
     }
 
     /// Save the gateway's account to a recovery file beside the profile.
-    pub fn export_recovery_file(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// The verb becomes "Saving…" (a state, not a control) and, once saved,
+    /// the line saying where — so a press from it hands the keyboard to the
+    /// page, which the panel stands in.
+    pub fn export_recovery_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.press_unmounting(EXPORT_KEY, window, cx, |this, _, cx| this.start_export(cx));
+    }
+
+    /// Test seam: the handle the recovery-file verb tracks, once painted.
+    #[doc(hidden)]
+    pub fn export_focus_for_test(&self) -> Option<gpui::FocusHandle> {
+        self.row_focus.borrow().get(EXPORT_KEY).cloned()
+    }
+
+    /// Hand the export to the store; whether it was handed.
+    fn start_export(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(removal) = self.removal.as_mut() else {
-            return;
+            return false;
         };
         if matches!(removal.export, ExportState::Saving) {
-            return;
+            return false;
         }
         let id = removal.backend.clone();
         removal.export = ExportState::Saving;
@@ -228,6 +243,7 @@ impl BackendsSettingsView {
             removal.export_task = task;
         }
         cx.notify();
+        true
     }
 
     /// Land a recovery-file export for `id`. Public so tests drive it.
@@ -429,19 +445,24 @@ impl BackendsSettingsView {
                 )
             }
             state => {
-                let row = row.child(
-                    quiet_verb(
-                        SharedString::from(format!("removal-export-{}", removal.backend)),
-                        msg::backends_removal_export(cx),
-                        cx,
-                    )
-                    .probe(
-                        format!("{base}/export"),
-                        gpui::Role::Button,
-                        msg::backends_removal_export_name(cx),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.export_recovery_file(cx))),
-                );
+                let row =
+                    row.child(
+                        div().track_focus(&self.row_focus(EXPORT_KEY, cx)).child(
+                            quiet_verb(
+                                SharedString::from(format!("removal-export-{}", removal.backend)),
+                                msg::backends_removal_export(cx),
+                                cx,
+                            )
+                            .probe(
+                                format!("{base}/export"),
+                                gpui::Role::Button,
+                                msg::backends_removal_export_name(cx),
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.export_recovery_file(window, cx),
+                            )),
+                        ),
+                    );
                 if let ExportState::Failed(e) = state {
                     let message = refusal_text(e, cx);
                     row.child(
@@ -467,6 +488,8 @@ impl BackendsSettingsView {
 
 /// The focus key the removal panel tracks.
 const REMOVAL_KEY: &str = "removal-panel";
+/// The focus key of the panel's recovery-file verb.
+const EXPORT_KEY: &str = "removal-export";
 
 /// What a gateway holds, one phrase per kind of thing, largest concern
 /// first. Only what is there is said.

@@ -3306,11 +3306,22 @@ impl Inner {
     /// arrives through the resolved configuration and reaches every caller
     /// here. Each call builds a new client; none is ever handed out twice
     /// (the pool keeps turn clients, never this).
+    ///
+    /// **A disabled gateway gets no client** ([`AppError::BackendDisabled`]):
+    /// the one place every request to a gateway passes, so "nothing is sent
+    /// to it" holds for every caller, a reader's explicit recovery included
+    /// (enabling it is how its in-flight credentials come back). Disabling
+    /// retires the pool's clients for it, so no kept client outlives it.
     async fn build_client(
         &self,
         eidola: &EidolaResolved,
         attestation_observer: Option<tinfoil_verifier::AttestationObserver>,
     ) -> Result<crate::transport::Client, AppError> {
+        if !eidola.enabled {
+            return Err(AppError::BackendDisabled {
+                backend: eidola.backend_id.clone(),
+            });
+        }
         #[cfg(feature = "test-support")]
         self.client_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3599,6 +3610,12 @@ impl Inner {
         row: &db::BackendRow,
         purpose: ExternalPurpose,
     ) -> Result<ExternalClient, AppError> {
+        // A disabled backend is sent nothing (`AppError::BackendDisabled`).
+        if !row.enabled {
+            return Err(AppError::BackendDisabled {
+                backend: row.id.clone(),
+            });
+        }
         let network = self.network().await?;
         let transport = backends::resolved_transport(row, &network.transport)?;
         if transport.is_direct() {
@@ -3813,6 +3830,10 @@ struct EidolaResolved {
     /// What every request to the backend is carried over: its row's
     /// setting, resolved against the profile's transport.
     transport: backends::BackendTransport,
+    /// Whether the row is enabled. A disabled gateway resolves (its trust is
+    /// still shown and edited) but no client is built for it
+    /// ([`Inner::build_client`]).
+    enabled: bool,
     /// The profile's network as it was read with the row: the SOCKS pool a
     /// `socks5h` resolution draws its dialer from, the pool its trust domain
     /// names.
@@ -3894,6 +3915,7 @@ impl EidolaResolved {
                 Some(row) => backends::resolved_transport(row, default)?,
                 None => backends::TransportSetting::Default.resolve(default),
             },
+            enabled: row.is_none_or(|r| r.enabled),
             network: network.clone(),
         })
     }

@@ -299,6 +299,20 @@ pub enum AppError {
         reason: String,
     },
 
+    /// **A disabled backend is sent nothing.** Refused where a client for it
+    /// would be built (`Inner::build_client` for an Eidola gateway,
+    /// `Inner::external_client` for an OpenAI-compatible server), so it holds
+    /// for every request, whoever asks: an account read, a terms read, a
+    /// catalog, a recovery, an issuance. Nothing was sent and nothing was
+    /// written; its account and wallet are as they were, and enabling it
+    /// again is the way back to them (credentials left in flight are
+    /// recovered then).
+    #[error(
+        "backend `{backend}` is disabled: nothing is sent to it until it is enabled again \
+         (its account and wallet are kept)"
+    )]
+    BackendDisabled { backend: String },
+
     /// A backend was asked to be removed while it holds a linked account or
     /// wallet rows, without the caller saying it knew
     /// ([`crate::AppCore::remove_backend_keeping_holdings`] is the door that

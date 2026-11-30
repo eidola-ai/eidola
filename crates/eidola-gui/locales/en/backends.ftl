@@ -285,7 +285,7 @@ backends-add-restore = Restore { $backend }
 # TRANSLATORS: $backend is the name it was added under; leave it and
 # "<model>@" as is.
 backends-gateway-subtitle = An Eidola gateway, checked against this build's measurements unless set otherwise below. Its models address as <model>@{ $backend }.
-backends-gateway-disabled = This gateway is off: nothing is sent to it, and its account and wallet stay as they are.
+backends-gateway-disabled = This gateway is off: nothing is sent to it, not even a recovery, and its account and wallet stay as they are. Credentials left in flight come back once it is on again.
 # The address row of an added gateway, whose own address is what it was added
 # for. $pin is Eidola's own address.
 backends-eidola-url-gateway = This gateway's address. Eidola's own is { $pin }.
@@ -330,3 +330,6 @@ backends-removal-cancel-name = Keep { $name }
 # above.
 backends-refused-held = { $backend } holds { $holdings } now. Open it and choose Remove again to see what a removal would keep.
 backends-refused-restorable = A removed backend named { $backend } still holds { $holdings }. Restore it to bring them back, or add this one under another name.
+# A request met a gateway that is turned off. "Settings ▸ Backends" is a menu
+# path and stays as written in every locale.
+backends-refused-disabled = { $backend } is off, so nothing was sent to it. Turn it on in Settings ▸ Backends to use it; its account and wallet are kept, and credentials left in flight come back once it is on.

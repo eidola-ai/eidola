@@ -358,6 +358,8 @@ impl DelegationFailure {
             // No credential could be issued under the server's key.
             | AppError::IssuerKeyRefused { .. } => Self::Funding,
             AppError::NotConfigured { .. }
+            // The backend the room's model is on was turned off.
+            | AppError::BackendDisabled { .. }
             | AppError::ModelUnavailable { .. }
             | AppError::LocalModelNotDownloaded { .. }
             // An added model whose file went away or changed: the reader's

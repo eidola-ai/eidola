@@ -1487,6 +1487,9 @@ impl WireError {
                 "BackendRestorable",
                 json!({ "backend": backend, "holdings": holdings }),
             ),
+            AppError::BackendDisabled { backend } => {
+                ("BackendDisabled", json!({ "backend": backend }))
+            }
         };
         Self::build(kind, e.to_string(), fields)
     }
@@ -1618,6 +1621,9 @@ impl WireError {
             "BackendRestorable" => AppError::BackendRestorable {
                 backend: s("backend")?,
                 holdings: serde_json::from_value(f.get("holdings")?.clone()).ok()?,
+            },
+            "BackendDisabled" => AppError::BackendDisabled {
+                backend: s("backend")?,
             },
             _ => return None,
         })

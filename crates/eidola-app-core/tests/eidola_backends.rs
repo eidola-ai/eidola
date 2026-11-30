@@ -411,6 +411,148 @@ fn a_removed_backend_is_sent_nothing() {
     });
 }
 
+/// **A disabled gateway is sent nothing — not even a recovery.** The other
+/// backend holds an account, a credential, a hold left in flight and an
+/// issuance whose answer was lost; once it is disabled, every door that would
+/// reach it (the account reads, the terms, the catalog, a conversion, a
+/// recovery of either kind, a provisioner pass, a turn) is refused before a
+/// client is built, and its server accepts no connection at all. Enabled
+/// again, its in-flight credentials come back.
+#[test]
+fn a_disabled_gateway_is_sent_nothing_until_it_is_enabled() {
+    run(|| {
+        let (_mock_a, mock_b, core, _dir) = two_backends(
+            mid_epoch(),
+            MockConfig {
+                refund: RefundMode::ProvisionalFirst(1),
+                ..mid_epoch()
+            },
+        );
+        with_account(&core);
+        with_other_account(&core);
+        let _ = core
+            .runtime()
+            .block_on(core.chat("hello".into(), on_other(), None));
+        assert_eq!(
+            core.runtime()
+                .block_on(core.wallet_spending_credentials(OTHER))
+                .unwrap()
+                .len(),
+            1,
+            "a hold is left in flight"
+        );
+        mock_b.issuance_knobs().lose_next(1);
+        core.runtime()
+            .block_on(core.account_allocate(OTHER, 100_000))
+            .expect_err("the answer is lost");
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+
+        core.runtime()
+            .block_on(core.set_backend_enabled(OTHER.into(), false))
+            .expect("disabled");
+        let quiet = mock_b.connections();
+        let rt = core.runtime();
+        let disabled = |r: Result<(), AppError>, what: &str| {
+            assert!(
+                matches!(&r, Err(AppError::BackendDisabled { backend }) if backend == OTHER),
+                "{what}: {r:?}"
+            );
+        };
+        disabled(
+            rt.block_on(core.account_balances(OTHER)).map(|_| ()),
+            "balances",
+        );
+        disabled(
+            rt.block_on(core.account_prices(OTHER)).map(|_| ()),
+            "prices",
+        );
+        disabled(
+            rt.block_on(core.account_subscription(OTHER)).map(|_| ()),
+            "subscription",
+        );
+        disabled(rt.block_on(core.current_terms(OTHER)).map(|_| ()), "terms");
+        disabled(
+            rt.block_on(core.backend_models(OTHER.into())).map(|_| ()),
+            "the catalog",
+        );
+        disabled(
+            rt.block_on(core.account_allocate(OTHER, 100_000))
+                .map(|_| ()),
+            "a conversion",
+        );
+        disabled(
+            rt.block_on(core.recover_spending_credentials(OTHER))
+                .map(|_| ()),
+            "a stranded hold's recovery",
+        );
+        disabled(
+            rt.block_on(core.recover_pending_issuances(OTHER))
+                .map(|_| ()),
+            "a lost issuance's retry",
+        );
+        assert_eq!(
+            rt.block_on(core.test_provision_once(OTHER))
+                .expect("a pass"),
+            ProvisionOutcome::BackendDisabled
+        );
+        assert!(
+            rt.block_on(core.chat("hello".into(), on_other(), None))
+                .is_err(),
+            "a turn there is refused"
+        );
+        assert!(
+            rt.block_on(core.eidola_trust(OTHER)).is_ok(),
+            "its trust is still read, locally"
+        );
+        assert_eq!(
+            mock_b.connections(),
+            quiet,
+            "the disabled gateway's server accepted a connection"
+        );
+
+        // An OpenAI-compatible server, disabled, the same.
+        let provider = rt.block_on(start(mid_epoch()));
+        rt.block_on(core.add_backend(NewBackend {
+            id: "provider".into(),
+            kind: BackendKind::OpenAi,
+            display_name: String::new(),
+            base_url: Some(provider.base_url.clone()),
+            api_key: None,
+            model_overrides: None,
+        }))
+        .expect("add a provider");
+        rt.block_on(core.set_backend_enabled("provider".into(), false))
+            .expect("disabled");
+        assert!(
+            matches!(
+                rt.block_on(core.backend_models("provider".into())),
+                Err(AppError::BackendDisabled { .. })
+            ),
+            "a disabled provider's catalog"
+        );
+        assert_eq!(provider.connections(), 0, "the provider was sent nothing");
+
+        rt.block_on(core.set_backend_enabled(OTHER.into(), true))
+            .expect("enabled again");
+        assert_eq!(
+            rt.block_on(core.recover_spending_credentials(OTHER))
+                .expect("recovery")
+                .len(),
+            1,
+            "the hold comes back once it is on"
+        );
+        assert_eq!(
+            rt.block_on(core.recover_pending_issuances(OTHER))
+                .expect("recovery")
+                .recovered
+                .len(),
+            1,
+            "and so does the lost issuance"
+        );
+        assert!(mock_b.connections() > quiet);
+    });
+}
+
 /// **Removing a backend the catalog describes tells the roster's surfaces**,
 /// since the notices of a participant on it stop applying; a backend write
 /// that leaves which backends the catalog describes as it was does not.

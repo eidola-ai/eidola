@@ -196,6 +196,9 @@ impl OnboardingView {
             window.dismiss_virtual_keyboard();
             cx.notify();
         } else {
+            self.stores
+                .account
+                .update(cx, |a, cx| a.leave_account_steps(cx));
             cx.emit(NavEvent::Back);
         }
     }
@@ -209,6 +212,9 @@ impl OnboardingView {
     /// The first run is over: to the Library at launch, back where it was
     /// opened from otherwise.
     fn finish(&mut self, cx: &mut Context<Self>) {
+        self.stores
+            .account
+            .update(cx, |a, cx| a.leave_account_steps(cx));
         cx.emit(match self.start {
             OnboardingStart::Welcome => NavEvent::Home,
             OnboardingStart::Choose | OnboardingStart::AcceptTerms => NavEvent::Back,
