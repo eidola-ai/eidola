@@ -5184,6 +5184,19 @@ mod tests {
     }
 
     #[test]
+    fn a_footnote_label_with_a_colon_hides_whole() {
+        let src = "Claim[^a:b].\n\n[^a:b]: The note.\n\nend";
+        let spec = render_with_cursor(src, src.len());
+        let note = find_block(&spec, |b| src[b.source_range.clone()].contains("The note"));
+        let shown: Vec<_> = note
+            .substitutions
+            .iter()
+            .map(|s| (src[s.source_range.clone()].to_string(), s.display.clone()))
+            .collect();
+        assert_eq!(shown, vec![("[^a:b]: ".into(), "¹ ".into())]);
+    }
+
+    #[test]
     fn html_shows_as_written_and_its_comments_hide() {
         let src = "a <!-- note --> b <kbd>K</kbd>\n\n<!-- alone -->\n\n<div>\nx <!-- y -->\n</div>\n\nend";
         // Read-only: inline and block comments hide; a block of nothing but

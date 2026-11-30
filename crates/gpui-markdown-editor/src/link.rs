@@ -145,8 +145,7 @@ fn collect_headings(
                     .find_map(|attr| attr.strip_prefix('#'))
                     .map(str::to_string)
             });
-            let mut text = String::new();
-            plain_text(source, &node.children, &mut text);
+            let text = heading_text(&source[node.range.clone()]);
             out.push((explicit, text, node.range.start));
             continue;
         }
@@ -154,20 +153,22 @@ fn collect_headings(
     }
 }
 
-/// A heading's words as the website reads them for its slug: text and
-/// code, smart punctuation as printed, markup left out.
-fn plain_text(source: &str, nodes: &[SyntaxNode], out: &mut String) {
-    for node in nodes {
-        match &node.kind {
-            NodeKind::Text => out.push_str(&source[node.range.clone()]),
-            NodeKind::Typographic { display } => out.push_str(display),
-            NodeKind::InlineCode { content_range, .. } => {
-                out.push_str(&source[content_range.clone()])
-            }
-            NodeKind::SoftBreak | NodeKind::HardBreak => out.push(' '),
-            _ => plain_text(source, &node.children, out),
+/// A heading's words as the website reads them for its slug: pulldown-cmark's
+/// text and code events over the heading's own source, read with the
+/// editor's options, so an entity is the character it names (`&amp;` is `&`)
+/// and smart punctuation is as printed, exactly as the site's
+/// `markdown::plain_text` sees them.
+fn heading_text(heading: &str) -> String {
+    use pulldown_cmark::{Event, Parser};
+    let mut out = String::new();
+    for event in Parser::new_ext(heading, crate::parser::options()) {
+        match event {
+            Event::Text(t) | Event::Code(t) => out.push_str(&t),
+            Event::SoftBreak | Event::HardBreak => out.push(' '),
+            _ => {}
         }
     }
+    out
 }
 
 /// The website's slug rule (`crates/eidola-www/src/markdown.rs`), GitHub's:
@@ -211,6 +212,14 @@ mod tests {
         assert_eq!(s[1].target, LinkTarget::Offset(at("## Again\n\n## Named")));
         assert_eq!(s[2].target, LinkTarget::Offset(at("## Named")));
         assert_eq!(s.len(), 3, "a fragment naming no heading goes nowhere");
+    }
+
+    #[test]
+    fn an_entity_in_a_heading_slugs_as_the_character_it_names() {
+        let src = "# A &amp; B\n\n[jump](#a--b)";
+        let s = spans(src);
+        assert_eq!(s.len(), 1, "the link names the heading");
+        assert_eq!(s[0].target, LinkTarget::Offset(0));
     }
 
     #[test]

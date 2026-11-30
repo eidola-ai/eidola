@@ -47,7 +47,7 @@ pub(crate) fn typographic_display(source: &str, text: &str) -> Option<String> {
 }
 
 /// The options every parse of the editor's markdown runs with.
-fn options() -> Options {
+pub(crate) fn options() -> Options {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     // Recognize GFM task list markers (`- [ ] todo`, `- [x] done`)
@@ -409,13 +409,16 @@ impl<'a> Walker<'a> {
             }
             Tag::FootnoteDefinition(label) => {
                 let number = self.footnote_number(&label);
-                // `[^label]:` and the spaces after it, up to the note.
+                // `[^label]:` and the spaces after it, up to the note. The
+                // separator is the colon after the label's closing bracket:
+                // a label may hold a colon of its own (`[^a:b]`) and an
+                // escaped bracket (`[^a\]b]`).
                 let bytes = self.source.as_bytes();
                 let mut end = range.start;
-                while end < range.end && bytes[end] != b':' {
-                    end += 1;
+                while end < range.end && bytes[end] != b']' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
                 }
-                end = (end + 1).min(range.end);
+                end = (end + 2).min(range.end);
                 while end < range.end && (bytes[end] == b' ' || bytes[end] == b'\t') {
                     end += 1;
                 }
