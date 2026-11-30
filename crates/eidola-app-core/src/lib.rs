@@ -11549,15 +11549,19 @@ impl Inner {
                 }
 
                 // OpenAI o1-style ("reasoning_content") and vLLM-style
-                // ("reasoning"). Either form is forwarded as a ReasoningDelta;
-                // we tolerate providers that emit one, both, or neither.
-                for key in ["reasoning_content", "reasoning"] {
-                    if let Some(text) = delta.get(key).and_then(|v| v.as_str())
-                        && !text.is_empty()
-                    {
-                        full_reasoning.push_str(text);
-                        let _ = sender.send(ChatStreamEvent::ReasoningDelta(text.to_string()));
-                    }
+                // ("reasoning"). A provider may emit one, neither, or **both
+                // spellings of the same text** in one delta (some relays mirror
+                // one into the other), so only one is read — the first that
+                // carries text, in the blocking twin's order; reading both would
+                // stream, persist and continue the reasoning twice.
+                if let Some(text) = ["reasoning_content", "reasoning"].iter().find_map(|key| {
+                    delta
+                        .get(*key)
+                        .and_then(|v| v.as_str())
+                        .filter(|text| !text.is_empty())
+                }) {
+                    full_reasoning.push_str(text);
+                    let _ = sender.send(ChatStreamEvent::ReasoningDelta(text.to_string()));
                 }
 
                 // Tool calls stream in pieces; fold each delta into the

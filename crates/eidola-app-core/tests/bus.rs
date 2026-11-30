@@ -200,12 +200,15 @@
 //!
 //! **Reasoning is durable, and adds no exit point.** A turn whose upstream
 //! emitted thinking (`delta.reasoning_content` / `delta.reasoning` on the
-//! stream, `message.reasoning_content` / `.reasoning` on the blocking body)
-//! writes an extra `thinking` content block inside `TurnPrep::persist_turn`,
+//! stream, `message.reasoning_content` / `.reasoning` on the blocking body;
+//! one spelling per delta or body, the first carrying text, so a relay that
+//! sends both says it once) writes an extra `thinking` content block inside
+//! `TurnPrep::persist_turn`,
 //! ordinal 0, ahead of the `text` block. It rides the success arm's existing
 //! `Space` + `Record` emissions — same commit, same exit point, no new row in
 //! this table. Covered by `chat_path.rs`
 //! (`streamed_reasoning_persists_as_a_thinking_block`,
+//! `a_delta_carrying_both_reasoning_spellings_is_read_once`,
 //! `blocking_reasoning_persists_as_a_thinking_block`,
 //! `persisted_thinking_is_not_sent_upstream`).
 //!

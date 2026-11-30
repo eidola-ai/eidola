@@ -119,6 +119,10 @@ pub enum ChatBehavior {
     OkNonJsonBody,
     /// 200 SSE stream: content + reasoning deltas, usage, `[DONE]`.
     OkStreaming,
+    /// [`ChatBehavior::OkStreaming`] with the reasoning delta carrying **both
+    /// spellings of the same text**, `reasoning_content` and `reasoning`, the
+    /// way some relays mirror one into the other. One reasoning, said twice.
+    OkStreamingBothReasoningSpellings,
     /// The same stream with **bare carriage returns** as line endings.
     ///
     /// Valid event-stream — the format takes `\r\n`, `\n` and `\r` — and the
@@ -2778,6 +2782,13 @@ async fn handle_chat(
             .await
         }
         ChatBehavior::OkStreaming => write_sse_stream(stream, true, &[STREAM_CONTENT]).await,
+        ChatBehavior::OkStreamingBothReasoningSpellings => {
+            let reasoning = serde_json::json!({
+                "reasoning_content": "thinking…",
+                "reasoning": "thinking…",
+            });
+            write_sse_stream_reasoning(stream, true, reasoning, &[STREAM_CONTENT]).await
+        }
         ChatBehavior::OkStreamingBareCarriageReturns => {
             write_sse_stream_with_terminator(stream, &[STREAM_CONTENT], "\r").await
         }
@@ -4196,6 +4207,18 @@ async fn write_sse_stream(
     complete: bool,
     content_chunks: &[&str],
 ) -> std::io::Result<()> {
+    let reasoning = serde_json::json!({ "reasoning": "thinking…" });
+    write_sse_stream_reasoning(stream, complete, reasoning, content_chunks).await
+}
+
+/// [`write_sse_stream`] with the first event's `delta` given: the reasoning
+/// delta, in whichever spellings the caller names.
+async fn write_sse_stream_reasoning(
+    stream: &mut TcpStream,
+    complete: bool,
+    reasoning_delta: serde_json::Value,
+    content_chunks: &[&str],
+) -> std::io::Result<()> {
     let head = "HTTP/1.1 200 OK\r\n\
                 Content-Type: text/event-stream\r\n\
                 Transfer-Encoding: chunked\r\n\
@@ -4213,7 +4236,7 @@ async fn write_sse_stream(
 
     // First a reasoning delta, then content.
     let reasoning = serde_json::json!({
-        "choices": [{ "delta": { "reasoning": "thinking…" } }]
+        "choices": [{ "delta": reasoning_delta }]
     });
     stream.write_all(&send_event(reasoning.to_string())).await?;
     stream.flush().await?;

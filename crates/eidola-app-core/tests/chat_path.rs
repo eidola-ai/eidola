@@ -1634,6 +1634,47 @@ fn streamed_reasoning_persists_as_a_thinking_block() {
     });
 }
 
+/// REGRESSION: **a delta carrying both spellings of its reasoning is one
+/// reasoning.** Some relays mirror `reasoning_content` into `reasoning` in the
+/// same delta; reading every spelling streamed each piece twice, persisted it
+/// twice in the `thinking` block, and would have continued an answer from a
+/// doubled thought. The stream reads the first spelling that carries text, as
+/// the blocking body is read.
+#[test]
+fn a_delta_carrying_both_reasoning_spellings_is_read_once() {
+    run(|| {
+        let (_mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreamingBothReasoningSpellings,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+
+        let (tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let (res, (content, reasoning)) = core.runtime().block_on(async {
+            let chat = core.chat_stream("stream me".into(), MODEL.into(), None, tx);
+            tokio::join!(chat, collect_deltas(events_rx))
+        });
+        let res = res.expect("stream should complete");
+        assert_eq!(reasoning, "thinking…", "streamed once");
+        assert_eq!(content, "Hello from the stream.");
+
+        let tree = core
+            .runtime()
+            .block_on(core.get_space_tree(res.space_id))
+            .expect("space tree");
+        let inference = tree
+            .iter()
+            .find(|n| n.action_type == "inference")
+            .expect("the persisted response");
+        assert_eq!(inference.blocks[0].block_type, "thinking");
+        assert_eq!(
+            inference.blocks[0].text.as_deref(),
+            Some("thinking…"),
+            "persisted once"
+        );
+    });
+}
+
 /// The blocking transport recovers reasoning from the aggregated
 /// `message.reasoning_content` and persists it identically — the two
 /// transports must not disagree about what a reopened space shows.
