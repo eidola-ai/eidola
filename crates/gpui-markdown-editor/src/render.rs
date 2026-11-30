@@ -417,6 +417,14 @@ fn collect_verbatim_ranges(tree: &[SyntaxNode]) -> Vec<Range<usize>> {
                     out.push(closer.clone());
                 }
             }
+            // Raw HTML is literal: an HTML block shows its source as
+            // written, as the website prints it (entities in it stay
+            // spelled out), and a comment hides — a substitution inside
+            // one would draw over the hide, putting `&#83;…` back on the
+            // page as letters.
+            NodeKind::HtmlBlock { .. } | NodeKind::HtmlComment => {
+                out.push(node.range.clone());
+            }
             NodeKind::Image {
                 delimiter_ranges, ..
             } => {
@@ -5194,6 +5202,24 @@ mod tests {
             .map(|s| (src[s.source_range.clone()].to_string(), s.display.clone()))
             .collect();
         assert_eq!(shown, vec![("[^a:b]: ".into(), "¹ ".into())]);
+    }
+
+    #[test]
+    fn a_comments_entities_stay_hidden_with_it() {
+        let src = "before <!-- &#83;&#69;&#67; --> after\n\n<div>&#83;&amp;</div>\n";
+        let tree = crate::parser::parse(src);
+        let state = EditorState {
+            markdown: src.into(),
+            ..Default::default()
+        };
+        let spec = render_readonly(&state, &tree);
+        for block in &spec.blocks {
+            assert!(
+                block.substitutions.is_empty(),
+                "raw HTML takes no substitution: {:?}",
+                block.substitutions
+            );
+        }
     }
 
     #[test]

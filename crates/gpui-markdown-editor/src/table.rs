@@ -370,6 +370,9 @@ pub fn geometry_in(
 }
 
 /// Past the continuation prefix `containers` put at the start of a line.
+/// Indentation is measured in columns, as CommonMark measures it: a tab
+/// advances to the next multiple of four, so a tab can stand for a list
+/// item's indent and a quote's `>` still be found after it.
 fn skip_chain_prefix(
     source: &str,
     mut pos: usize,
@@ -377,33 +380,59 @@ fn skip_chain_prefix(
     containers: &[crate::render_spec::Container],
 ) -> usize {
     let bytes = source.as_bytes();
+    let line_start = source[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let mut col = column(bytes, line_start, pos);
+    // One whitespace byte past `at`, at column `col`: its new column.
+    let advance = |b: u8, col: usize| {
+        if b == b'\t' {
+            col + 4 - col % 4
+        } else {
+            col + 1
+        }
+    };
     for container in containers {
         match container {
             crate::render_spec::Container::BlockQuote { .. } => {
-                let mut p = pos;
-                while p < end && p - pos < 3 && bytes[p] == b' ' {
+                let (mut p, mut c) = (pos, col);
+                while p < end && c - col < 4 && bytes[p] == b' ' {
+                    c = advance(bytes[p], c);
                     p += 1;
                 }
-                if p < end && bytes[p] == b'>' {
+                if p < end && c - col < 4 && bytes[p] == b'>' {
                     p += 1;
-                    if p < end && bytes[p] == b' ' {
+                    c += 1;
+                    if p < end && (bytes[p] == b' ' || bytes[p] == b'\t') {
+                        c = advance(bytes[p], c);
                         p += 1;
                     }
                     pos = p;
+                    col = c;
                 }
             }
             crate::render_spec::Container::ListItem {
                 marker_byte_len, ..
             } => {
-                let mut n = 0;
-                while pos < end && n < *marker_byte_len && bytes[pos] == b' ' {
+                let want = col + *marker_byte_len;
+                while pos < end && col < want && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+                    col = advance(bytes[pos], col);
                     pos += 1;
-                    n += 1;
                 }
             }
         }
     }
     pos
+}
+
+/// The column `pos` sits at on the line starting at `line_start`, a tab
+/// advancing to the next multiple of four.
+fn column(bytes: &[u8], line_start: usize, pos: usize) -> usize {
+    bytes[line_start..pos].iter().fold(0, |col, &b| {
+        if b == b'\t' {
+            col + 4 - col % 4
+        } else {
+            col + 1
+        }
+    })
 }
 
 /// Find the **top-level** `Table` node containing `pos` (inclusive of

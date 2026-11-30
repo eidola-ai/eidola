@@ -39,7 +39,7 @@ pub struct LinkSpan {
 
 /// Every clickable span in `tree`, in document order.
 pub fn link_spans(source: &str, tree: &[SyntaxNode]) -> Vec<LinkSpan> {
-    let headings = heading_ids(source, tree);
+    let headings = heading_ids(source);
     let mut notes: Vec<(usize, usize)> = Vec::new();
     collect_notes(tree, &mut notes);
     let mut out = Vec::new();
@@ -72,7 +72,7 @@ fn collect_spans(
                 let target = match dest_url.strip_prefix('#') {
                     Some(fragment) => headings
                         .iter()
-                        .find(|(id, _)| id == fragment)
+                        .find(|(id, _)| *id == decode_fragment(fragment))
                         .map(|(_, at)| LinkTarget::Offset(*at)),
                     None => Some(LinkTarget::Url(dest_url.clone())),
                 };
@@ -107,12 +107,10 @@ fn collect_notes(nodes: &[SyntaxNode], out: &mut Vec<(usize, usize)>) {
 }
 
 /// Each heading's id, as the website assigns it, and where it starts.
-pub fn heading_ids(source: &str, tree: &[SyntaxNode]) -> Vec<(String, usize)> {
-    let mut headings = Vec::new();
-    collect_headings(source, tree, &mut headings);
+pub fn heading_ids(source: &str) -> Vec<(String, usize)> {
     let mut used: Vec<String> = Vec::new();
     let mut out = Vec::new();
-    for (explicit, text, at) in headings {
+    for (explicit, text, at) in headings(source) {
         let base = explicit.unwrap_or_else(|| slugify(&text));
         let mut id = base.clone();
         let mut n = 1;
@@ -126,49 +124,60 @@ pub fn heading_ids(source: &str, tree: &[SyntaxNode]) -> Vec<(String, usize)> {
     out
 }
 
-/// `(explicit id, plain text, start)` for every heading, in order.
-fn collect_headings(
-    source: &str,
-    nodes: &[SyntaxNode],
-    out: &mut Vec<(Option<String>, String, usize)>,
-) {
-    for node in nodes {
-        if let NodeKind::Heading {
-            delimiter_ranges, ..
-        } = &node.kind
-        {
-            let explicit = delimiter_ranges.iter().find_map(|r| {
-                let block = source.get(r.clone())?.trim();
-                let inner = block.strip_prefix('{')?.strip_suffix('}')?;
-                inner
-                    .split_whitespace()
-                    .find_map(|attr| attr.strip_prefix('#'))
-                    .map(str::to_string)
-            });
-            let text = heading_text(&source[node.range.clone()]);
-            out.push((explicit, text, node.range.start));
-            continue;
-        }
-        collect_headings(source, &node.children, out);
-    }
-}
-
-/// A heading's words as the website reads them for its slug: pulldown-cmark's
-/// text and code events over the heading's own source, read with the
-/// editor's options, so an entity is the character it names (`&amp;` is `&`)
-/// and smart punctuation is as printed, exactly as the site's
-/// `markdown::plain_text` sees them.
-fn heading_text(heading: &str) -> String {
-    use pulldown_cmark::{Event, Parser};
-    let mut out = String::new();
-    for event in Parser::new_ext(heading, crate::parser::options()) {
+/// `(explicit id, plain text, start)` for every heading, in order, read
+/// as the website reads them for its slugs: pulldown-cmark over the whole
+/// document with the editor's options, so an entity is the character it
+/// names (`&amp;` is `&`), a reference link its text (its definition can be
+/// anywhere), smart punctuation as printed, and `{#id}` the heading's own
+/// id: text and code events, as the site's `markdown::plain_text` takes.
+fn headings(source: &str) -> Vec<(Option<String>, String, usize)> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut out = Vec::new();
+    let mut open: Option<(Option<String>, String, usize)> = None;
+    for (event, range) in Parser::new_ext(source, crate::parser::options()).into_offset_iter() {
         match event {
-            Event::Text(t) | Event::Code(t) => out.push_str(&t),
-            Event::SoftBreak | Event::HardBreak => out.push(' '),
+            Event::Start(Tag::Heading { id, .. }) => {
+                open = Some((id.map(|id| id.to_string()), String::new(), range.start));
+            }
+            Event::End(TagEnd::Heading(_)) => out.extend(open.take()),
+            Event::Text(t) | Event::Code(t) => {
+                if let Some((_, text, _)) = open.as_mut() {
+                    text.push_str(&t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, text, _)) = open.as_mut() {
+                    text.push(' ');
+                }
+            }
             _ => {}
         }
     }
     out
+}
+
+/// A `#fragment` as the heading id it names: percent-decoded, as a browser
+/// decodes one before matching it (`#%E4%B8%AD` names the heading `中`).
+fn decode_fragment(fragment: &str) -> String {
+    let bytes = fragment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).and_then(|&b| hex(b)),
+                bytes.get(i + 2).and_then(|&b| hex(b)),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| fragment.to_string())
 }
 
 /// The website's slug rule (`crates/eidola-www/src/markdown.rs`), GitHub's:
@@ -220,6 +229,22 @@ mod tests {
         let s = spans(src);
         assert_eq!(s.len(), 1, "the link names the heading");
         assert_eq!(s[0].target, LinkTarget::Offset(0));
+    }
+
+    #[test]
+    fn a_reference_link_in_a_heading_slugs_as_its_text() {
+        let src = "# [Title][r]\n\n[jump](#title)\n\n[r]: https://example.com\n";
+        let s = spans(src);
+        assert!(
+            s.iter().any(|s| s.target == LinkTarget::Offset(0)),
+            "the fragment names the heading: {s:?}"
+        );
+    }
+
+    #[test]
+    fn an_encoded_fragment_names_the_heading_it_encodes() {
+        let src = "# 中文\n\n[jump](#%E4%B8%AD%E6%96%87)";
+        assert_eq!(spans(src)[0].target, LinkTarget::Offset(0));
     }
 
     #[test]

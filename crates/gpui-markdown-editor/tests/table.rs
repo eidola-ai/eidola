@@ -753,4 +753,31 @@ mod spec {
             .collect();
         assert_eq!(last, vec!["c", "d"]);
     }
+
+    #[test]
+    fn a_tab_indented_quote_in_a_list_item_finds_its_cells() {
+        // The tab stands for the item's two columns and more; the quote's
+        // `>` still follows it.
+        let src = "- > | a | b |\n\t> | --- | --- |\n\t> | c | d |\n\nafter";
+        let state = EditorState {
+            markdown: src.to_string(),
+            selection: Selection::Cursor(src.len()),
+            ..Default::default()
+        };
+        let spec = render(&state, &parse(src));
+        let geometry = spec
+            .blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Table { geometry, .. } => Some(geometry),
+                _ => None,
+            })
+            .expect("a grid");
+        let last: Vec<&str> = geometry.rows[2]
+            .cells
+            .iter()
+            .map(|c| &src[c.clone()])
+            .collect();
+        assert_eq!(last, vec!["c", "d"]);
+    }
 }
