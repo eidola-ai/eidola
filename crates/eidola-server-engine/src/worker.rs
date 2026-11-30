@@ -657,7 +657,9 @@ impl<E: Executor> Worker<E> {
                         return self.fail();
                     }
                     self.publish();
-                    next_sweep = now + self.sweep_interval;
+                    // From the sweep's end: one that took longer than the interval is
+                    // not followed by another before the commands waiting are read.
+                    next_sweep = Instant::now() + self.sweep_interval;
                     continue;
                 }
                 match self.inbox.recv_timeout(next_sweep - now) {
