@@ -9,6 +9,6 @@
   "supported_release_schema_versions": [1, 2],
   "supported_attestation_schema_versions": [1, 2, 3],
   "update_releases_url": "https://github.com/eidola-ai/eidola/releases",
-  "server_url_template": "https://gateway-{hash}.eidola.containers.tinfoil.sh",
+  "server_url_template": "https://{hash}.gateway.eidola.ai",
   "server_url_hash_length": 16
 }
