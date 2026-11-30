@@ -18,7 +18,7 @@ use base64::Engine as _;
 use eidola_common::engine_protocol::{
     CACHE_KEY_BYTES, CACHE_KEY_TEXT_LEN, CachedPrefix, ContinueField, FinalContent, FinalMessage,
     SubsetError, ToolChoice, check_cached_prefix, check_continuation, check_max_completion_tokens,
-    check_stop, check_tool_choice,
+    check_stop, check_tool_call_arguments, check_tool_choice,
 };
 use eidola_engine::secret::CacheKey;
 use eidola_engine_chat::json::{self as chat_json, Json};
@@ -36,6 +36,13 @@ use crate::error::ApiError;
 /// hundreds of MiB of matcher state. Both live in `eidola_common::engine_protocol` with
 /// the rest of the subset's rules, which the gateway applies before routing.
 pub use eidola_common::engine_protocol::{MAX_STOP_BYTES, MAX_STOP_SEQUENCES};
+
+// The shared rule refuses string arguments nested deeper than the chat formats decode
+// (`check_tool_call_arguments`), so it must know their decoder's bound.
+const _: () = assert!(
+    chat_json::MAX_DEPTH == eidola_common::engine_protocol::MAX_ENCODED_JSON_DEPTH,
+    "the shared depth bound of decoded arguments is the chat parser's"
+);
 
 /// A chat completion request, as the gateway forwards it.
 #[derive(Debug, Deserialize)]
@@ -225,7 +232,7 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
     // The value count and depth first, with nothing allocated: both parses below
     // allocate per value, and the host-memory budget per request counts at most
     // `MAX_REQUEST_JSON_VALUES` of them.
-    eidola_common::engine_protocol::check_request_json(body)
+    let shape = eidola_common::engine_protocol::check_request_json(body)
         .map_err(|e| ApiError::invalid(e.to_string()))?;
     let mut req: ChatCompletionRequest =
         serde_json::from_slice(body).map_err(ApiError::from_serde)?;
@@ -279,6 +286,15 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
         .map(|v| CachedPrefix::from_value(v).ok_or_else(|| ApiError::invalid(CACHED_PREFIX_SHAPE)))
         .transpose()?;
     check_cached_prefix(cached_prefix, cache_key.is_some()).map_err(invalid)?;
+    // The chat formats decode string tool-call arguments into the tree the prompt is
+    // rendered from, so the values those strings hold count toward the same cap.
+    check_tool_call_arguments(
+        shape.values,
+        req.messages
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().flatten()),
+    )
+    .map_err(invalid)?;
 
     // The same body, parsed order-preserving for the template.
     let text = std::str::from_utf8(body).map_err(|_| ApiError::invalid("body is not UTF-8"))?;

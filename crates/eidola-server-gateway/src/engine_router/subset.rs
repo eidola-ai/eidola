@@ -20,8 +20,8 @@
 //! the error is log-safe as well as client-facing.
 
 use eidola_common::engine_protocol::{
-    SubsetError, check_cached_prefix, check_continuation, check_max_completion_tokens, check_stop,
-    check_tool_choice,
+    SubsetError, check_cached_prefix, check_continuation, check_max_completion_tokens,
+    check_request_json, check_stop, check_tool_call_arguments, check_tool_choice,
 };
 use serde::Deserialize;
 
@@ -59,6 +59,21 @@ pub fn check(request: &ValidatedRequest) -> Result<(), ServerError> {
     check_cached_prefix(
         parsed.cached_prefix.map(|p| p.0),
         parsed.cache_key.is_some(),
+    )
+    .map_err(refuse)?;
+    // The values string tool-call arguments encode count toward the body's cap, as
+    // the node counts them.
+    let values = check_request_json(request.raw())
+        .map_err(|e| ServerError::BadRequest {
+            message: e.to_string(),
+        })?
+        .values;
+    check_tool_call_arguments(
+        values,
+        parsed
+            .messages
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().flatten()),
     )
     .map_err(refuse)?;
     check_sampling(parsed.temperature, parsed.top_p)
@@ -215,6 +230,18 @@ mod tests {
         ))
         .unwrap();
         assert!(refusal(&empty).contains("must not be empty"));
+        // The values a string tool-call `arguments` encodes count toward the
+        // body's cap.
+        let numbers = format!(
+            "{{\\\"a\\\":[{}0]}}",
+            "0,".repeat(eidola_common::engine_protocol::MAX_REQUEST_JSON_VALUES)
+        );
+        let call = format!(
+            r#"[{{"role":"assistant","tool_calls":[{{"id":"c","type":"function","function":{{"name":"f","arguments":"{numbers}"}}}}]}}]"#
+        );
+        let text = format!(r#"{{"model":"m","messages":{call}}}"#);
+        let request = ValidatedRequest::from_bytes(bytes::Bytes::from(text)).unwrap();
+        assert!(refusal(&request).contains("string arguments"));
     }
 
     /// What the node accepts passes: its whole accepted shape, explicit nulls
@@ -247,6 +274,10 @@ mod tests {
                 r#""hi""#,
             ),
         ];
+        let call = r#"{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{\"a\":[1,2]}"}}]}"#;
+        let text = format!(r#"{{"model":"m","messages":[{call}]}}"#);
+        let history = ValidatedRequest::from_bytes(bytes::Bytes::from(text)).unwrap();
+        assert!(check(&history).is_ok());
         for (extra, content) in accepted {
             let request = request(extra, content);
             assert!(check(&request).is_ok(), "{extra} {content}");
