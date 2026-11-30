@@ -12,6 +12,10 @@
 //! need the Unicode name database and are reported as [`PyError::Invalid`]
 //! even when the name is valid; that is the one known divergence.
 
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
+
 use super::{PyError, is_py_space};
 use crate::json::{BigInt, PY_MAX_STR_DIGITS};
 
@@ -696,11 +700,11 @@ impl Parser {
                 PyError::Invalid
             });
         }
-        let mut entries: Vec<(PyLit, PyLit)> = Vec::new();
+        let mut entries = DictBuilder::default();
         let mut key = first;
         loop {
             let value = self.expression(depth + 1)?;
-            insert_python_key(&mut entries, key, value)?;
+            entries.insert(key, value)?;
             if !self.eat_op(",") || self.at_op("}") {
                 break;
             }
@@ -712,7 +716,7 @@ impl Parser {
         if !self.eat_op("}") {
             return Err(PyError::Invalid);
         }
-        Ok(PyLit::Dict(entries))
+        Ok(PyLit::Dict(entries.entries))
     }
 }
 
@@ -724,40 +728,123 @@ fn is_hashable(v: &PyLit) -> bool {
     }
 }
 
-/// Python's `dict` insertion: equal keys (by `==`, so `1 == 1.0 == True`)
-/// keep the first key and take the last value. Unhashable keys raise
-/// `TypeError` (caught by the reference parser).
-fn insert_python_key(
-    entries: &mut Vec<(PyLit, PyLit)>,
-    key: PyLit,
-    value: PyLit,
-) -> Result<(), PyError> {
-    if !is_hashable(&key) {
-        return Err(PyError::Invalid);
-    }
-    for (existing, slot) in entries.iter_mut() {
-        if py_eq(existing, &key) {
-            *slot = value;
-            return Ok(());
-        }
-    }
-    entries.push((key, value));
-    Ok(())
+/// A dict display's entries, built by Python's `dict` insertion: equal keys
+/// (by `==`, so `1 == 1.0 == True`) keep the first key and take the last
+/// value. Unhashable keys raise `TypeError` (caught by the reference parser).
+///
+/// Keys are found by hash: [`hash_key`] hashes alike any two keys [`py_eq`]
+/// holds equal, and only the entries of one hash are compared, so a dict of
+/// many keys is built in linear time.
+#[derive(Default)]
+struct DictBuilder {
+    entries: Vec<(PyLit, PyLit)>,
+    /// The first entry of each key hash, and per entry the next of its hash.
+    first: HashMap<u64, usize>,
+    next: Vec<Option<usize>>,
+    hasher: RandomState,
 }
 
-/// Numeric value used for cross-type equality.
-enum Num {
-    Int(BigInt),
+impl DictBuilder {
+    fn insert(&mut self, key: PyLit, value: PyLit) -> Result<(), PyError> {
+        if !is_hashable(&key) {
+            return Err(PyError::Invalid);
+        }
+        let hash = self.hasher.hash_one(KeyHash(&key));
+        let mut at = self.first.get(&hash).copied();
+        let mut last = None;
+        while let Some(i) = at {
+            if py_eq(&self.entries[i].0, &key) {
+                self.entries[i].1 = value;
+                return Ok(());
+            }
+            last = Some(i);
+            at = self.next[i];
+        }
+        let i = self.entries.len();
+        self.entries.push((key, value));
+        self.next.push(None);
+        match last {
+            Some(last) => self.next[last] = Some(i),
+            None => {
+                self.first.insert(hash, i);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A key as [`hash_key`] hashes it.
+struct KeyHash<'a>(&'a PyLit);
+
+impl Hash for KeyHash<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_key(self.0, state);
+    }
+}
+
+/// Hashes a hashable value so that values [`py_eq`] holds equal hash alike:
+/// a number by its integer value when it has one (`True`, `1` and `1.0`
+/// alike), else by its bits; a tuple by its items.
+fn hash_key<H: Hasher>(v: &PyLit, state: &mut H) {
+    let integer = |state: &mut H, negative: bool, digits: &str| {
+        0u8.hash(state);
+        negative.hash(state);
+        digits.hash(state);
+    };
+    match as_num(v) {
+        Some(Num::Int { negative, digits }) => return integer(state, negative, digits),
+        Some(Num::Float(f)) if f.is_finite() && f.trunc() == f => {
+            let i = BigInt::from_integral_f64(f);
+            return integer(state, i.negative, &i.digits);
+        }
+        Some(Num::Float(f)) => {
+            1u8.hash(state);
+            return f.to_bits().hash(state);
+        }
+        None => {}
+    }
+    match v {
+        PyLit::None => 2u8.hash(state),
+        PyLit::OversizeInt {
+            negative,
+            magnitude,
+        } => {
+            3u8.hash(state);
+            negative.hash(state);
+            magnitude.hash(state);
+        }
+        PyLit::Str(s) => {
+            4u8.hash(state);
+            s.hash(state);
+        }
+        PyLit::Tuple(items) => {
+            5u8.hash(state);
+            items.len().hash(state);
+            for item in items {
+                hash_key(item, state);
+            }
+        }
+        // Unhashable, refused before it is hashed.
+        _ => 6u8.hash(state),
+    }
+}
+
+/// Numeric value used for cross-type equality, borrowed from the value.
+enum Num<'a> {
+    Int { negative: bool, digits: &'a str },
     Float(f64),
 }
 
-fn as_num(v: &PyLit) -> Option<Num> {
+fn as_num(v: &PyLit) -> Option<Num<'_>> {
     match v {
-        PyLit::Bool(b) => Some(Num::Int(BigInt::from_digits(
-            false,
-            if *b { "1" } else { "0" },
-        ))),
-        PyLit::Int(i) => Some(Num::Int(i.clone())),
+        PyLit::Bool(b) => Some(Num::Int {
+            negative: false,
+            digits: if *b { "1" } else { "0" },
+        }),
+        PyLit::Int(i) => Some(Num::Int {
+            negative: i.negative,
+            digits: &i.digits,
+        }),
         PyLit::Float(f) => Some(Num::Float(*f)),
         _ => None,
     }
@@ -766,10 +853,20 @@ fn as_num(v: &PyLit) -> Option<Num> {
 fn py_eq(a: &PyLit, b: &PyLit) -> bool {
     if let (Some(x), Some(y)) = (as_num(a), as_num(b)) {
         return match (x, y) {
-            (Num::Int(x), Num::Int(y)) => x == y,
+            (
+                Num::Int { negative, digits },
+                Num::Int {
+                    negative: n,
+                    digits: d,
+                },
+            ) => negative == n && digits == d,
             (Num::Float(x), Num::Float(y)) => x == y,
-            (Num::Int(i), Num::Float(f)) | (Num::Float(f), Num::Int(i)) => {
-                f.is_finite() && f.trunc() == f && BigInt::from_integral_f64(f) == i
+            (Num::Int { negative, digits }, Num::Float(f))
+            | (Num::Float(f), Num::Int { negative, digits }) => {
+                f.is_finite() && f.trunc() == f && {
+                    let i = BigInt::from_integral_f64(f);
+                    i.negative == negative && i.digits == digits
+                }
             }
         };
     }
@@ -821,6 +918,95 @@ mod tests {
             PyLit::Dict(vec![(ok("1"), ok("'c'")), (ok("'1'"), ok("'d'"))])
         );
         assert_eq!(ok("\n\n00"), PyLit::Int(BigInt::from_digits(false, "0")));
+    }
+
+    /// Every key compared with every key before it, as Python's equality reads
+    /// them: what the hash index must find.
+    fn reference_dict(pairs: &[(PyLit, PyLit)]) -> Vec<(PyLit, PyLit)> {
+        let mut entries: Vec<(PyLit, PyLit)> = Vec::new();
+        'next: for (key, value) in pairs {
+            for (existing, slot) in entries.iter_mut() {
+                if py_eq(existing, key) {
+                    *slot = value.clone();
+                    continue 'next;
+                }
+            }
+            entries.push((key.clone(), value.clone()));
+        }
+        entries
+    }
+
+    #[test]
+    fn dict_keys_are_equal_as_python_compares_them() {
+        for (text, expected) in [
+            ("{0: 'a', -0.0: 'b', False: 'c', 0.0: 'd'}", "{0: 'd'}"),
+            ("{1e20: 'a', 100000000000000000000: 'b'}", "{1e20: 'b'}"),
+            (
+                "{1e20: 'a', 100000000000000000001: 'b'}",
+                "{1e20: 'a', 100000000000000000001: 'b'}",
+            ),
+            (
+                "{(1, 2.0): 'a', (True, 2): 'b', (1,): 'c'}",
+                "{(1, 2.0): 'b', (1,): 'c'}",
+            ),
+            (
+                "{1e400: 'a', 1e999: 'b', -1e400: 'c'}",
+                "{1e400: 'b', -1e400: 'c'}",
+            ),
+            ("{0.5: 'a', '0.5': 'b', 0.5: 'c'}", "{0.5: 'c', '0.5': 'b'}"),
+            ("{'1': 1, 1: 2, True: 3}", "{'1': 1, 1: 3}"),
+            ("{None: 1, (): 2, None: 3, (): 4}", "{None: 3, (): 4}"),
+            ("{0x10: 'a', 16: 'b', 16.0: 'c', 0o20: 'd'}", "{0x10: 'd'}"),
+        ] {
+            assert_eq!(ok(text), ok(expected), "{text}");
+        }
+        let big = format!("0x1{}", "0".repeat(4300));
+        let dict = ok(&format!("{{{big}: 'a', -{big}: 'b', {big}: 'c'}}"));
+        assert_eq!(dict, ok(&format!("{{{big}: 'c', -{big}: 'b'}}")));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_dict_index_finds_the_keys_a_full_comparison_does(
+            keys in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "0", "1", "-1", "True", "False", "None", "1.0", "-0.0", "0.0", "0.5",
+                    "1e400", "-1e400", "1e20", "100000000000000000000", "'1'", "'a'", "''",
+                    "(1, 2)", "(True, 2.0)", "(1,)", "()", "((0,), 'a')", "((False,), 'a')",
+                    "0x10", "16", "-16.0",
+                ]),
+                0..24,
+            ),
+        ) {
+            let text = format!(
+                "{{{}}}",
+                keys.iter().enumerate().map(|(i, k)| format!("{k}: {i}")).collect::<Vec<_>>().join(", ")
+            );
+            let pairs: Vec<(PyLit, PyLit)> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (ok(k), ok(&i.to_string())))
+                .collect();
+            proptest::prop_assert_eq!(ok(&text), PyLit::Dict(reference_dict(&pairs)), "{}", text);
+        }
+    }
+
+    /// A dict of many keys is built in linear time: each key is compared only with
+    /// keys of its hash (comparing it with every key before it takes minutes here).
+    #[test]
+    fn a_large_dict_is_built_in_linear_time() {
+        const KEYS: usize = 20_000;
+        let mut items: Vec<String> = (0..KEYS).map(|i| format!("{i}: {i}")).collect();
+        items.push("0.0: 'last'".to_string());
+        let text = format!("{{{}}}", items.join(", "));
+        let started = std::time::Instant::now();
+        let PyLit::Dict(entries) = ok(&text) else {
+            panic!("a dict");
+        };
+        let elapsed = started.elapsed();
+        assert_eq!(entries.len(), KEYS);
+        assert_eq!(entries[0], (ok("0"), ok("'last'")));
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
     }
 
     /// A power-of-two-base literal is converted to decimal only while it
