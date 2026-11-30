@@ -224,6 +224,9 @@ struct Reserved {
     /// out of the registry — see [`LocalRuntime::reserve_engine`]. The load
     /// signals each one.
     evicted: Vec<(EngineKey, EngineEntry)>,
+    /// The port the engine is registered on, which the load must start it on:
+    /// the one it asked for, unless another engine already holds that.
+    port: u16,
 }
 
 impl std::fmt::Debug for Reserved {
@@ -516,6 +519,22 @@ impl LocalRuntime {
         if engines.contains_key(key) {
             return Ok(None);
         }
+        // **A port is an engine's from its reservation until its entry goes.**
+        // A load picks one by binding port 0 and letting it go, and its own
+        // child binds it only seconds later; another load picking meanwhile can
+        // be handed the same port, and then one engine's `/health` answers
+        // for the other's — marking ready, and routing turns to, a server
+        // holding different weights. Every registered engine's port is here,
+        // so a port one holds is picked again until none does.
+        let mut port = port;
+        let mut picks = 0;
+        while engines.values().any(|e| e.port == port) {
+            picks += 1;
+            if picks > MAX_PORT_PICKS {
+                return Err("no loopback port free of the other engines".into());
+            }
+            port = pick_free_port().map_err(|e| e.to_string())?;
+        }
         let snapshot: Vec<EngineUsage> = engines
             .iter()
             .map(|(key, e)| EngineUsage {
@@ -549,7 +568,7 @@ impl LocalRuntime {
                 sha256: sha256.to_string(),
             },
         );
-        Ok(Some((instance, Reserved { evicted })))
+        Ok(Some((instance, Reserved { evicted, port })))
     }
 
     /// **The gate every instance-scoped effect passes through**: run `f` while
@@ -1295,8 +1314,14 @@ fn macho_cpu_types(bytes: &[u8]) -> Option<Vec<u32>> {
     }
 }
 
+/// How many times a reservation picks again for a port no other engine holds
+/// ([`LocalRuntime::reserve_engine`]).
+const MAX_PORT_PICKS: u32 = 8;
+
 /// Pick a free loopback port by binding port 0 and reading the assignment
-/// back. The tiny bind→spawn race window is acceptable on loopback.
+/// back. The port is free when this returns and not held: two engines of this
+/// process are kept apart by the reservation ([`LocalRuntime::reserve_engine`]),
+/// and another process binding it first fails the engine's start honestly.
 fn pick_free_port() -> Result<u16, AppError> {
     let listener =
         std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| AppError::LocalModel {
@@ -1752,6 +1777,7 @@ impl Inner {
             // that load instead of double-spawning.
             return self.await_engine_ready(&key).await;
         };
+        let port = reserved.port;
         // Until the supervisor takes ownership at spawn, an error return
         // (or this future being dropped) must roll the reservation back —
         // this reservation, named by instance, never whatever holds the key
@@ -2610,6 +2636,45 @@ mod tests {
             "a victim is out of the registry the moment it is chosen"
         );
         assert!(!runtime.engine_present(&("local".to_string(), "old".to_string())));
+    }
+
+    /// **Two engines never share a port.** A load's port is picked before
+    /// its reservation and bound by its child only once that child is up, so
+    /// a second load can be handed the same one; the reservation, which sees
+    /// every registered engine's port, picks again.
+    #[test]
+    fn a_port_another_engine_holds_is_picked_again() {
+        let runtime = LocalRuntime::default();
+        runtime.set_memory_budget_for_test(10 * GIB);
+        runtime.insert_engine_for_test(
+            "local",
+            "first",
+            4300,
+            GIB,
+            false,
+            1,
+            false,
+            UNNAMED_TEST_WEIGHTS,
+        );
+        let key = ("local".to_string(), "second".to_string());
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let (_instance, reserved) = runtime
+            .reserve_engine(
+                &key,
+                4300,
+                GIB,
+                tx,
+                runtime.backend_epoch("local"),
+                UNNAMED_TEST_WEIGHTS,
+            )
+            .unwrap()
+            .expect("reserved");
+        assert_ne!(reserved.port, 4300, "the held port is not handed out twice");
+        let registered = runtime.engines.lock().expect("engines lock")[&key].port;
+        assert_eq!(
+            registered, reserved.port,
+            "the entry names the port the load starts on"
+        );
     }
 
     #[test]
