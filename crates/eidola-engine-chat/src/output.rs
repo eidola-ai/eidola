@@ -251,7 +251,9 @@ pub struct OutputParser {
     tool_calls_emitted: bool,
     /// What [`OutputParser::resumes_exactly`] compares: the text fed in, the
     /// reasoning and content given out, whether the text lost bytes on the
-    /// way, and where the prompt ended.
+    /// way, and where the prompt ended. The three texts are kept only while the
+    /// verdict can still be true ([`Self::tracking`]), and released once it
+    /// cannot.
     raw: String,
     emitted_reasoning: String,
     emitted_content: String,
@@ -348,6 +350,34 @@ impl OutputParser {
             .is_some_and(|(expected, tags)| expected == self.raw && added == tags)
     }
 
+    /// Whether the verdict can still come out true, so the texts it compares
+    /// are worth keeping: only for MiMo-V2.6's format, and never again once a
+    /// tool call, a lossy character or an ending inside a delimiter has been
+    /// seen (each is final, and [`Self::continued_text`] refuses it).
+    fn tracking(&self) -> bool {
+        self.format == ChatFormat::MimoV2_6
+            && !self.tool_calls_emitted
+            && !self.lossy
+            && !self.cut_in_delimiter
+    }
+
+    /// Keeps what was fed in and given out while [`Self::tracking`], and frees
+    /// the texts once not.
+    fn track(&mut self, fed: &str, reasoning: &str, content: &str) {
+        if self.tracking() {
+            self.raw.push_str(fed);
+            self.emitted_reasoning.push_str(reasoning);
+            self.emitted_content.push_str(content);
+        } else if self.raw.capacity() > 0
+            || self.emitted_reasoning.capacity() > 0
+            || self.emitted_content.capacity() > 0
+        {
+            self.raw = String::new();
+            self.emitted_reasoning = String::new();
+            self.emitted_content = String::new();
+        }
+    }
+
     /// What the template renders after the prompt when the reasoning and
     /// content given out come back as a continued final message, and where in it
     /// the template's own `<think>` and `</think>` are. `None` where no
@@ -414,15 +444,13 @@ impl OutputParser {
         if text.is_empty() {
             return ChatDelta::default();
         }
-        self.raw.push_str(text);
         let split = self.reasoning.push(text);
         let mut delta = ChatDelta {
             reasoning_content: split.reasoning,
             ..ChatDelta::default()
         };
         delta.append(self.route_content(&split.content));
-        self.emitted_reasoning.push_str(&delta.reasoning_content);
-        self.emitted_content.push_str(&delta.content);
+        self.track(text, &delta.reasoning_content, &delta.content);
         delta
     }
 
@@ -454,7 +482,7 @@ impl OutputParser {
         // `<tool_`): given out as text here, but a parser resumed from it starts
         // with nothing held and would read the rest of the delimiter as text.
         self.cut_in_delimiter |= !held.is_empty();
-        self.emitted_reasoning.push_str(&held);
+        self.track("", &held, "");
         delta.reasoning_content.push_str(&held);
         if let Some(parser) = &mut self.tools {
             // Past a block, the parser no longer reads text as it does before one,
@@ -463,7 +491,7 @@ impl OutputParser {
             let rest = parser.finish();
             self.tool_calls_emitted |= !rest.calls.is_empty();
             self.cut_in_delimiter |= !rest.content.is_empty();
-            self.emitted_content.push_str(&rest.content);
+            self.track("", "", &rest.content);
             delta.content.push_str(&rest.content);
             delta.tool_calls.extend(rest.calls);
         }
@@ -500,6 +528,56 @@ mod tests {
         let (rest, reason) = p.finish(cause);
         all.append(rest);
         (all, reason)
+    }
+
+    /// Bytes the parser holds for the continuation verdict.
+    fn kept(p: &OutputParser) -> usize {
+        p.raw.capacity() + p.emitted_reasoning.capacity() + p.emitted_content.capacity()
+    }
+
+    /// The texts the continuation verdict compares are kept only while it can still
+    /// be true: never for a format whose responses are never continuable, and not
+    /// past MiMo's first tool call; MiMo's verdict is unchanged.
+    #[test]
+    fn output_is_kept_only_while_a_continuation_could_resume_it() {
+        let long = "word ".repeat(10_000);
+        for config in [
+            OutputConfig::deepseek_v4_1(true, None),
+            OutputConfig::qwen3_8(None, None),
+            OutputConfig::qwen3_5(Some(true), None),
+        ] {
+            let mut p = OutputParser::new(config, PrefixedCallIds("call_".into()));
+            let (d, _) = run(
+                &mut p,
+                &["<think>", &long, "</think>", &long],
+                StopCause::MaxTokens,
+            );
+            assert!(d.reasoning_content.len() + d.content.len() >= 2 * long.len());
+            assert_eq!(kept(&p), 0);
+            assert!(!p.resumes_exactly());
+        }
+
+        let mut p = parser(None, false);
+        let (_, reason) = run(
+            &mut p,
+            &["<think>", &long, "</think>", &long],
+            StopCause::MaxTokens,
+        );
+        assert_eq!(reason, FinishReason::Length);
+        assert!(kept(&p) >= 4 * long.len());
+        assert!(p.resumes_exactly());
+
+        let mut p = parser(None, true);
+        p.push_text(&long);
+        assert!(kept(&p) >= 2 * long.len());
+        p.push_text(
+            "</think><tool_call><function=get_weather><parameter=city>Oslo</parameter></function></tool_call>",
+        );
+        assert_eq!(kept(&p), 0);
+        p.push_text(&long);
+        p.finish(StopCause::MaxTokens);
+        assert_eq!(kept(&p), 0);
+        assert!(!p.resumes_exactly());
     }
 
     #[test]
