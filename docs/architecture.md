@@ -125,7 +125,7 @@ Your VPN provider sees your account, your real address and every connection ([Kn
 
 ### Reaching your own inference engine directly
 
-If you run an Eidola inference engine yourself, for your own use, the desktop app and the command-line tool can talk to it without a gateway (`eidola backend add eidola-engine <id> --base-url <url>`). The engine's own access token authenticates you (`eidola backend token <id>`), so there is no account and no wallet, and nothing is billed.
+If you run an Eidola inference engine yourself, for your own use, the desktop app and the command-line tool can talk to it without a gateway (in the app, Settings ▸ Backends ▸ Add backend… ▸ Eidola engine; on the command line, `eidola backend add eidola-engine <id> --base-url <url>`). The engine's own access token authenticates you (set in the engine's settings, or `eidola backend token <id>`), so there is no account and no wallet, and nothing is billed. The app contacts the engine only when you ask it which model it serves (its settings' Check), address a conversation to it, or offer it to tools through the local proxy and one asks.
 
 - **The engine is verified as the gateway verifies it.** On every new connection the client checks the engine's hardware attestation, by default against the engine deployments pinned in its release (the ones that release's gateway pins), or against pins you set yourself (`eidola configure --backend <id> --trust-pin`).
 - **Only models of the release's catalog.** The client asks the engine which weights it serves and refuses any its release's model catalog does not serve. On the built-in pins it also requires the pin the connection's attestation matched to be one pinned for those weights, on every connection a request rides.

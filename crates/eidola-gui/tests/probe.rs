@@ -13703,6 +13703,14 @@ fn an_engines_check_is_worded_and_retry_offered_only_when_it_helps(cx: &mut Test
         Err(refused(EngineRefusal::Overloaded)),
     );
     let entries = fresh_entries(cx, window);
+    // An engine's failed check is its Model row's, never the failed-catalog
+    // band and Retry a gateway's or server's detail carries.
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n.starts_with("settings/backends/my-node/models/")),
+        "no catalog Retry on an engine"
+    );
     assert_probe(
         &entries,
         "settings/backends/engine/model/error",

@@ -27351,6 +27351,23 @@ fn an_engine_is_asked_nothing_until_the_reader_presses_check(cx: &mut TestAppCon
         )
     });
 
+    // The failed-catalog Retry's door is not one into an engine.
+    stores
+        .models
+        .update(cx, |m, cx| m.refresh_backend("my-node".into(), cx));
+    backing.settle();
+    assert_eq!(
+        node.accepted(),
+        0,
+        "refresh_backend asked the engine nothing"
+    );
+    assert_eq!(
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test("my-node")),
+        0
+    );
+
     // The reader asks.
     pane.update(cx, |p, cx| p.check_engine(cx));
     wait_until(cx, "the check reaches the engine and answers", |cx| {
@@ -27752,5 +27769,94 @@ async fn a_direct_engines_refusal_says_what_happened_in_the_readers_language(
     assert!(
         notice.contains("wallet"),
         "a gateway keeps its own words: {notice}"
+    );
+}
+
+/// **A write to one backend asks no other backend anything.** The catalog
+/// refreshes the bus drives name no backend, so the store re-fetches only the
+/// catalogs that are new or whose source moved: an engine added and given its
+/// token, a configuration change and a lagged bus send nothing to two servers
+/// whose catalogs were read at launch; moving one server's address asks that
+/// server, and only it.
+#[gpui::test]
+fn a_write_to_one_backend_asks_no_other_backend_anything(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir) = engine_test_core();
+    let a = CountingListener::start();
+    let b = CountingListener::start();
+    for (id, node) in [("server-a", &a), ("server-b", &b)] {
+        core.runtime()
+            .block_on(core.add_backend(eidola_app_core::NewBackend {
+                id: id.into(),
+                kind: eidola_app_core::BackendKind::OpenAi,
+                display_name: String::new(),
+                base_url: Some(format!("http://127.0.0.1:{}", node.port)),
+                api_key: None,
+                model_overrides: None,
+            }))
+            .unwrap();
+    }
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let backing = Backing::with_app(core.clone(), dir, cx);
+    let answered = |cx: &mut TestAppContext, id: &str| {
+        stores.models.read_with(cx, |m, _| {
+            matches!(
+                m.catalog(id),
+                eidola_gui::loadable::Loadable::Failed { .. }
+                    | eidola_gui::loadable::Loadable::Loaded { .. }
+            )
+        })
+    };
+
+    // Launch reads both.
+    stores.models.update(cx, |m, cx| m.refresh(cx));
+    wait_until(cx, "both servers' catalogs are read", |cx| {
+        a.accepted() > 0 && b.accepted() > 0 && answered(cx, "server-a") && answered(cx, "server-b")
+    });
+    backing.settle();
+    let (at_launch_a, at_launch_b) = (a.accepted(), b.accepted());
+
+    // A write to another backend, a configuration change and a lagged bus.
+    core.runtime()
+        .block_on(core.add_engine_backend(eidola_app_core::NewEngineBackend {
+            id: "my-node".into(),
+            display_name: String::new(),
+            base_url: "https://127.0.0.1:1".into(),
+        }))
+        .unwrap();
+    core.runtime()
+        .block_on(core.set_engine_token("my-node", ENGINE_TOKEN.into()))
+        .unwrap();
+    for change in [Some(Change::Backends), Some(Change::Config), None] {
+        cx.update(|cx| stores::dispatch_change_for_test(&stores, change, cx));
+    }
+    wait_until(cx, "the registry read lands", |cx| {
+        stores.models.read_with(cx, |m, _| {
+            m.catalogs().iter().any(|c| c.backend.id == "my-node")
+        })
+    });
+    backing.settle();
+    assert_eq!(a.accepted(), at_launch_a, "server-a was asked again");
+    assert_eq!(b.accepted(), at_launch_b, "server-b was asked again");
+
+    // Moving server-a's address asks server-a.
+    core.runtime()
+        .block_on(core.update_backend(
+            "server-a".into(),
+            eidola_app_core::BackendUpdate {
+                base_url: Some(Some(format!("http://127.0.0.1:{}/v2", a.port))),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Backends), cx));
+    wait_until(cx, "server-a is asked at its new address", |_| {
+        a.accepted() > at_launch_a
+    });
+    backing.settle();
+    assert_eq!(
+        b.accepted(),
+        at_launch_b,
+        "server-b was asked for server-a's move"
     );
 }
