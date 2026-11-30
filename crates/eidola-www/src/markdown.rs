@@ -416,7 +416,8 @@ fn strip_comments(text: &str) -> String {
 /// items share one text edge. A class rather than a `style` attribute,
 /// which the page's content security policy refuses. One digit is the
 /// stylesheet's default, so it carries no class.
-fn mark_ordered_list_widths(events: &mut [Event]) {
+fn ordered_list_widths(events: &[Event]) -> Vec<(usize, Event<'static>)> {
+    let mut out = Vec::new();
     for i in 0..events.len() {
         let Event::Start(Tag::List(Some(start))) = events[i] else {
             continue;
@@ -442,10 +443,14 @@ fn mark_ordered_list_widths(events: &mut [Event]) {
         } else {
             format!(" start=\"{start}\"")
         };
-        events[i] = Event::Html(CowStr::from(format!(
-            "<ol{start_attr} class=\"digits-{digits}\">\n"
-        )));
+        out.push((
+            i,
+            Event::Html(CowStr::from(format!(
+                "<ol{start_attr} class=\"digits-{digits}\">\n"
+            ))),
+        ));
     }
+    out
 }
 
 /// Mark task items as the app draws them: the checkbox is the item's
@@ -453,7 +458,8 @@ fn mark_ordered_list_widths(events: &mut [Event]) {
 /// task is indented for the `- [ ] ` its source spells, as the app indents
 /// it. Classes `site.css` styles; the checkbox itself stays, hidden from
 /// sight, for what reads the page aloud.
-fn mark_task_lists(events: &mut [Event]) {
+fn task_lists(events: &[Event]) -> Vec<(usize, Event<'static>)> {
+    let mut out = Vec::new();
     // A tight item's marker follows its start; a loose item's (items a
     // blank line apart) opens the item's paragraph.
     let task_of = |events: &[Event], item: usize| match (events.get(item + 1), events.get(item + 2))
@@ -467,7 +473,10 @@ fn mark_task_lists(events: &mut [Event]) {
             && let Some(done) = task_of(events, i)
         {
             let class = if done { "task done" } else { "task" };
-            events[i] = Event::Html(CowStr::from(format!("<li class=\"{class}\">")));
+            out.push((
+                i,
+                Event::Html(CowStr::from(format!("<li class=\"{class}\">"))),
+            ));
         }
         if !matches!(events[i], Event::Start(Tag::List(None))) {
             continue;
@@ -486,8 +495,24 @@ fn mark_task_lists(events: &mut [Event]) {
             }
         }
         if has_task {
-            events[i] = Event::Html(CowStr::from("<ul class=\"tasks\">\n"));
+            out.push((i, Event::Html(CowStr::from("<ul class=\"tasks\">\n"))));
         }
+    }
+    out
+}
+
+/// Annotate lists for `site.css` ([`ordered_list_widths`], [`task_lists`]),
+/// each read from the events as parsed and applied together: a pass that
+/// replaced a list's opening as it went would hide that list's structure
+/// from the next (a nested ordered list's opening, replaced, left its
+/// closing unpaired and cut short the scan for a task beside it).
+fn mark_lists(events: &mut [Event]) {
+    let marks: Vec<_> = ordered_list_widths(events)
+        .into_iter()
+        .chain(task_lists(events))
+        .collect();
+    for (i, mark) in marks {
+        events[i] = mark;
     }
 }
 
@@ -878,8 +903,7 @@ pub fn render(body: &str, source_dir: &str) -> Result<Rendered, String> {
         i += 1;
     }
 
-    mark_ordered_list_widths(&mut events);
-    mark_task_lists(&mut events);
+    mark_lists(&mut events);
     mark_cjk_emphasis(&mut events);
     typeset_math(&mut events);
     number_footnotes(&mut events);
@@ -1206,6 +1230,13 @@ mod tests {
         let r = render("Claim[^A].\n\n[^a]: Note.\n", "").unwrap();
         assert!(r.html.contains("href=\"#fn-1\">¹</a>"), "{}", r.html);
         assert!(r.html.contains("id=\"fn-1\">\n<p>¹ Note."), "{}", r.html);
+    }
+
+    #[test]
+    fn a_nested_wide_ordered_list_leaves_the_task_beside_it_marked() {
+        let r = render("- parent\n\n  10. sub\n\n- [ ] task\n", "").unwrap();
+        assert!(r.html.contains("<ul class=\"tasks\">"), "{}", r.html);
+        assert!(r.html.contains("class=\"digits-2\""), "{}", r.html);
     }
 
     #[test]
