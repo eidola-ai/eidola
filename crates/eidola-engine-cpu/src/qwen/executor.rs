@@ -5,7 +5,7 @@
 //! (`deltanet::token_core`, and its state's part `deltanet::token_state` where no output
 //! is needed), its projections (`linear::linear_rows`, FP8 or BF16 as the
 //! checkpoint stores them, and `linear::linear_bf16_dense`), the norms and residual adds, the attention
-//! mixer (`QwenModel::attention_mix_many` over the KV gathered from the pages), the MLP, the
+//! mixer (`QwenModel::attention_mix_many` over the KV read in place from the pages), the MLP, the
 //! head and the drafter (`QwenModel::mtp_forward`). The executor only decides what runs
 //! where, and keeps what the seam says it keeps.
 
@@ -532,6 +532,25 @@ impl QwenCpuExecutor {
             .collect()
     }
 
+    /// Layer `layer`'s keys and values of group `group` at positions `0..to`, read in place
+    /// from the slot's pages, checking each row's tag.
+    fn paged(&self, slot: Slot, group: usize, layer: usize, to: u32) -> Vec<(&[f32], &[f32])> {
+        let bs = self.cfg.block_size;
+        (0..to)
+            .map(|pos| {
+                let b = self.block_of(slot, group, pos);
+                let (k, v, tag) = self.pools[group].read(b, layer, (pos % bs) as usize);
+                assert_eq!(
+                    tag.pos_plus_one,
+                    pos + 1,
+                    "slot {slot} group {group} layer {layer} position {pos}: read of KV that \
+                     was never written, zeroed, encrypted or foreign"
+                );
+                (k, v)
+            })
+            .collect()
+    }
+
     /// Layer `layer`'s KV of group `group` at positions `from..to` as a contiguous cache,
     /// checking each row's tag.
     fn gather(&self, slot: Slot, group: usize, layer: usize, from: u32, to: u32) -> KvCache {
@@ -732,24 +751,19 @@ impl QwenCpuExecutor {
                     linear_rows(&o, &dw.out_proj)
                 }
                 (LayerKind::Attention, MixerWeights::Attention(aw)) => {
-                    // The model's attention layer, over the KV gathered from each pass's
-                    // pages.
-                    let mut caches: Vec<KvCache> = passes
+                    // The model's attention layer, reading each pass's KV in place from
+                    // its pages.
+                    let seqs: Vec<AttentionSeq<'_>> = passes
                         .iter()
-                        .map(|p| self.gather(p.slot, TARGET, ai, 0, p.start))
-                        .collect();
-                    let mut seqs: Vec<AttentionSeq<'_>> = caches
-                        .iter_mut()
-                        .zip(passes.iter())
-                        .map(|(cache, p)| AttentionSeq {
-                            cache,
-                            start: p.start as usize,
+                        .map(|p| AttentionSeq {
+                            past: self.paged(p.slot, TARGET, ai, p.start),
                             rows: p.toks.len(),
                         })
                         .collect();
-                    let mix = model.attention_mix_many(aw, &mut seqs, &x).map_err(err)?;
-                    for (cache, p) in caches.iter().zip(passes.iter()) {
-                        self.scatter(p.slot, TARGET, ai, p.start, cache, p.start as usize, p.toks);
+                    let (mix, new) = model.attention_mix_many(aw, &seqs, &x).map_err(err)?;
+                    drop(seqs);
+                    for (cache, p) in new.iter().zip(passes.iter()) {
+                        self.scatter(p.slot, TARGET, ai, p.start, cache, 0, p.toks);
                     }
                     ai += 1;
                     mix
