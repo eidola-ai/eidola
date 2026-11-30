@@ -326,7 +326,18 @@ impl Inner {
         let conn = self.db_conn().await?;
 
         // v1 shares the router's model. Unset (the default) = summaries off.
-        let Some(model_ref) = db::space_router_model(&conn, space_id).await? else {
+        // **An archived space is never summarized**, for the router's reason:
+        // a closed conversation takes no turns, so no map will ever carry
+        // what this pass writes — and the pass was scheduled by a write
+        // before the archival, then waited out its debounce. Both facts come
+        // off the one row, as the router reads them.
+        let Some(space) = db::get_space(&conn, space_id).await? else {
+            return Ok(());
+        };
+        if space.archived_at.is_some() {
+            return Ok(());
+        }
+        let Some(model_ref) = space.router_model else {
             return Ok(());
         };
         let target = match self.resolve_utility_target(&conn, &model_ref, CHORE).await {

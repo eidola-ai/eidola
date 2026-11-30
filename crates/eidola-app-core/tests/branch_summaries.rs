@@ -385,6 +385,31 @@ fn an_unresolvable_utility_model_generates_nothing() {
     });
 }
 
+/// **An archived space is not summarized.** A pass is scheduled by a write and
+/// waits out its debounce, so an archival can land before it runs; a closed
+/// conversation takes no turns, so no map will ever carry what it would write,
+/// and on a remote model it would bill for nothing.
+#[test]
+fn an_archived_space_is_not_summarized() {
+    run(|| {
+        let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            summary: SummaryBehavior::Reply(SUMMARY.into()),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let fx = branched_space(&core);
+        use_utility_model(&core, &mock, &fx.space, chat_harness::ROUTER_MODEL);
+        core.runtime()
+            .block_on(core.archive_space(fx.space.clone()))
+            .expect("archive");
+
+        summarize(&core, &fx.space);
+        assert!(summary_calls(&mock).is_empty());
+        assert!(summary_actions(&core, &fx.space).is_empty());
+    });
+}
+
 /// The summary calls' bodies exactly as the mock received them.
 fn summary_calls_sent(mock: &MockServer) -> Vec<Vec<u8>> {
     mock.chat_sent_bodies()
