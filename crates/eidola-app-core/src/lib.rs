@@ -18265,13 +18265,17 @@ impl TurnPrep {
         };
         let point = point?;
         let model = prefix_cache::key_model(&self.model, self.resolved_sha256.as_deref());
-        if prefix_cache::decide(
-            Some(&age),
-            &model,
-            &scope.trust_domain,
-            &scope.policy,
-            self.cache_clock.now_ms(),
-        ) != prefix_cache::Claim::Reuse
+        // Judged at the client's send margin, as `client_pool::may_carry`
+        // judges the key before the send: a key due to rotate before the
+        // request could be written is claimed afresh at the write, and a
+        // declaration of the old key's prefix would then be refused under the
+        // new one, its request fee charged.
+        let at = self
+            .cache_clock
+            .now_ms()
+            .saturating_add(self.turn_client().send_margin_ms());
+        if prefix_cache::decide(Some(&age), &model, &scope.trust_domain, &scope.policy, at)
+            != prefix_cache::Claim::Reuse
         {
             return None;
         }

@@ -317,7 +317,8 @@ impl ProxyCacheStore {
     }
 
     /// The cached prefix a request of `lineage` over `tools` and `messages`
-    /// may declare now, or `None`: the lineage's key must still hold, and
+    /// may declare, or `None`: the lineage's key must still hold at `now`
+    /// (the caller's clock, advanced by its client's send margin), and
     /// the request must begin with exactly one of its anchors' prompts
     /// ([`crate::prefix_cache::declaration`]). Of several that it begins
     /// with, the one that declares the most.

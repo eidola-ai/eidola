@@ -1832,11 +1832,17 @@ impl Inner {
             return None;
         }
         let (tools, messages, max_completion_tokens) = prompt_of(body);
+        // Judged at the send margin of the client that will carry it, as the
+        // pool judges the key before the send (the turn's rule).
+        let margin = route
+            .turn_client
+            .as_ref()
+            .map_or(0, |client| client.send_margin_ms());
         let prefix = cache.store.declaration(
             &cache.lineage,
             &cache.key_model,
             &cache.scope,
-            cache.clock.now_ms(),
+            cache.clock.now_ms().saturating_add(margin),
             tools,
             messages,
             cache.context_length,

@@ -178,6 +178,14 @@ impl TurnClient {
         &self.client
     }
 
+    /// How far ahead of a send on this client a key must hold
+    /// ([`SEND_SLACK_MS`]): what a declaration of the key's cached prefix is
+    /// judged at too, so a key this pool would not trust to last until the
+    /// request is written is not declared against either.
+    pub(crate) fn send_margin_ms(&self) -> i64 {
+        self.send_margin_ms
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("client state lock poisoned")
     }

@@ -14948,6 +14948,38 @@ fn a_rotated_key_declares_nothing() {
     });
 }
 
+/// REGRESSION: **a key due to rotate before its request can be written
+/// declares nothing.** The pool sends a request on a fresh client when its
+/// key would not hold for the client's send margin, because the request may
+/// not be written before it rotates; the declaration was judged at the bare
+/// clock instead, so the same request declared the old key's prefix, its key
+/// rotated at the write, and the engine refused the declaration under the new
+/// key — a request fee, and a resend that may not be payable. Here the lineage
+/// is a few seconds inside its idle limit and the send takes longer than that
+/// to reach its write.
+#[test]
+fn a_key_due_to_rotate_before_its_send_declares_nothing() {
+    run(|| {
+        let (mock, core, _dir) = declaring_setup(ChatBehavior::OkStreaming);
+        core.test_hold_cache_clock();
+        let first = turn(&core, &long_prompt("one"), None, None);
+        core.test_advance_cache_clock(CACHE_IDLE_TTL_SECS * 1000 - 5_000);
+        core.test_delay_cache_clock_at_each_send(10_000);
+        turn(&core, "And why?", Some(first.space_id), None);
+        let bodies = mock.chat_bodies();
+        assert_eq!(declared_prefix(&bodies[1]), None, "nothing declared");
+        assert_eq!(
+            bodies.len(),
+            2,
+            "and nothing refused and sent again: {}",
+            mock.declared_refusals()
+        );
+        assert_eq!(mock.declared_refusals(), 0);
+        let sent = keys(&mock);
+        assert_ne!(sent[0], sent[1], "the key rotated at the write");
+    });
+}
+
 /// **A replaced key starts with nothing to declare**, even when no request
 /// answered under it yet: the key the first turn left a resume point on
 /// rotates under a request that then fails, and the next request — under the
