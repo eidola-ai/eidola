@@ -19,7 +19,7 @@ CUDA executors for Eidola's inference engine on NVIDIA Blackwell GPUs: `src/mimo
 - Greedy outputs match bit for bit across batching, chunking, cache state, draft widths, and graph replay (`Replay == Direct == Eager`).
 - **Staged seam:** `KvStore::stage` validates maintenance and table updates before `commit`; shared writes, unmapped reads, drafts at pos 0, and multi-token drafts panic before launch.
 - **Idle encryption:** consecutive `Encrypt`/`Decrypt` ops batch into `eidola_kv_chacha20`; `CipherItems` scrubs host buffers on growth and upload, and zeroes the device list behind the launch.
-- **Idle scrub & drop:** first rowless step (`Engine::flush`) zeroes scratch, step tables, and pad blocks in place; `Drop` (`scrub_device`) zeroes live KV and scratch best-effort.
+- **Idle scrub & drop:** first rowless step (`Engine::flush`) zeroes scratch, step tables, and pad blocks in place; every executor's `Drop` zeroes live KV, state and scratch, then the page-locked host tier (no allocator of the process scrubs it), best-effort.
 - **Host tier:** page-locked ciphertext via `cuMemHostAlloc`; `Demote`/`Promote` run async on stream, `ZeroHost` runs on CPU after stream drain (`finish_host`).
 - *MiMo (`src/mimo/`):* single-pass drafted step (non-chained MTP via `eidola_copy_rows`), CUDA decode graphs (`CudaGraphs::On/Off`) with pad blocks, DeepGEMM psum layout.
 - *DeepSeek (`src/deepseek/`):* eager two-half window-chain executor (`Exact`/`Banded`/`Tolerance` via `EIDOLA_DS_GEMM_FORM`); dev-only single-GPU staging behind `--features dev-staged-experts`.
