@@ -1985,6 +1985,7 @@ fn is_block_level(kind: &NodeKind) -> bool {
             | NodeKind::DisplayMath { .. }
             | NodeKind::Table { .. }
             | NodeKind::HtmlBlock { .. }
+            | NodeKind::FootnoteDefinition { .. }
     )
 }
 
@@ -5188,6 +5189,20 @@ mod tests {
                 .inlines
                 .iter()
                 .any(|r| r.source_range == (at - 1..at + 3) && r.style.dimmed)
+        );
+    }
+
+    #[test]
+    fn a_footnote_in_a_list_item_opens_with_its_number() {
+        let src = "- x\n\n  [^a]: Note.\n\nClaim[^a]\n";
+        let spec = render_with_cursor(src, src.len());
+        let note = find_block(&spec, |b| src[b.source_range.clone()].contains("Note."));
+        assert!(
+            note.substitutions
+                .iter()
+                .any(|s| &src[s.source_range.clone()] == "[^a]: " && s.display == "¹ "),
+            "{:?}",
+            note.substitutions
         );
     }
 

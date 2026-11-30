@@ -3951,10 +3951,11 @@ fn paint_marker_overlays(
         let Some(level_container) = containers.get(marker.level).cloned() else {
             continue;
         };
-        let Some(line) = lines.iter().find(|l| {
-            l.source_range.start <= marker.source_range.start
-                && marker.source_range.start < l.source_range.end
-        }) else {
+        let Some(line) = marker_line(
+            lines.iter().map(|l| l.source_range.clone()),
+            marker.source_range.start,
+        )
+        .and_then(|i| lines.get(i)) else {
             continue;
         };
         match level_container {
@@ -3989,6 +3990,30 @@ fn paint_marker_overlays(
             }
         }
     }
+}
+
+/// The laid-out line a container marker paints beside: the line whose
+/// source covers the marker's first byte — or, when every line starts
+/// after it, the first line. A paragraph's first line is extended back
+/// over its item's marker, but a table's lines are its rows, which start
+/// past the marker (`- | a | b |`), and the bullet would otherwise have
+/// nowhere to stand.
+fn marker_line(
+    lines: impl Iterator<Item = std::ops::Range<usize>>,
+    marker_start: usize,
+) -> Option<usize> {
+    let mut first: Option<(usize, usize)> = None;
+    for (i, range) in lines.enumerate() {
+        if range.start <= marker_start && marker_start < range.end {
+            return Some(i);
+        }
+        if first.is_none_or(|(_, start)| range.start < start) {
+            first = Some((i, range.start));
+        }
+    }
+    first
+        .filter(|&(_, start)| marker_start < start)
+        .map(|(i, _)| i)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7434,6 +7459,18 @@ mod tests {
                 .collect()
         })
         .expect("update window")
+    }
+
+    #[test]
+    fn a_marker_stands_beside_the_line_that_holds_it_or_the_first() {
+        // A paragraph's first line covers its marker.
+        assert_eq!(marker_line([0..10, 11..20].into_iter(), 0), Some(0));
+        // A table's rows start past the item's `- `: the first row.
+        assert_eq!(marker_line([2..12, 13..23, 24..34].into_iter(), 0), Some(0));
+        // Laid out out of order, still the row that starts first.
+        assert_eq!(marker_line([13..23, 2..12].into_iter(), 0), Some(1));
+        // A marker past every line has no line.
+        assert_eq!(marker_line(std::iter::once(0..10), 40), None);
     }
 
     #[gpui::test]

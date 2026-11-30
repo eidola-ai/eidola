@@ -2147,6 +2147,10 @@ fn main() {}
   | --- | ---: |
   | three | four |
 
+1. | Opens | With |
+   | --- | --- |
+   | a | table |
+
 After the fence.
 ",
     ),

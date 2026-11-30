@@ -207,6 +207,17 @@ struct Walker<'a> {
     footnotes: Vec<String>,
 }
 
+/// A footnote label as pulldown-cmark identifies it: case-insensitive,
+/// whitespace runs collapsed. The website keys its numbers the same way
+/// (`crates/eidola-www/src/markdown.rs`, `number_footnotes`).
+fn footnote_key(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 impl<'a> Walker<'a> {
     fn new(source: &'a str) -> Self {
         Self {
@@ -218,12 +229,15 @@ impl<'a> Walker<'a> {
     }
 
     /// The number of the footnote `label`, numbering a new label next —
-    /// pulldown's own order, so the website numbers it the same.
+    /// pulldown's own order, so the website numbers it the same. Labels
+    /// are one label as pulldown matches them: case aside, and any run of
+    /// whitespace one space (`[^A]` is the note `[^a]:`).
     fn footnote_number(&mut self, label: &str) -> usize {
-        match self.footnotes.iter().position(|l| l == label) {
+        let key = footnote_key(label);
+        match self.footnotes.iter().position(|l| *l == key) {
             Some(i) => i + 1,
             None => {
-                self.footnotes.push(label.to_string());
+                self.footnotes.push(key);
                 self.footnotes.len()
             }
         }
@@ -1803,6 +1817,15 @@ mod tests {
         let alert = alert_of(quote).expect("an alert");
         assert_eq!(alert.kind, AlertKind::Warning);
         assert_eq!(&src[alert.tag_range.clone()], "[!WARNING]");
+    }
+
+    #[test]
+    fn a_footnote_label_is_one_label_whatever_its_case() {
+        let mut walker = Walker::new("");
+        assert_eq!(walker.footnote_number("A"), 1);
+        assert_eq!(walker.footnote_number("a"), 1);
+        assert_eq!(walker.footnote_number("Two  Words"), 2);
+        assert_eq!(walker.footnote_number("two words"), 2);
     }
 
     #[test]
