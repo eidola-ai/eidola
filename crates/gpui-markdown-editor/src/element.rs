@@ -743,7 +743,10 @@ fn body_metrics_for_block(
     let body_font = base_font_for_block(kind, style);
     let body_font_id = window.text_system().resolve_font(&body_font);
     let ascent = window.text_system().ascent(body_font_id, em_px);
-    let descent = window.text_system().descent(body_font_id, em_px);
+    // The font's descent is negative (below the baseline); every caller
+    // reads it as a distance down, as a shaped line's own descent is,
+    // which is what gpui centres a row's text by.
+    let descent = window.text_system().descent(body_font_id, em_px).abs();
     (ascent, descent)
 }
 
@@ -4227,7 +4230,9 @@ fn paint_inline_math_overlays(
         // `origin.y + ascent`) was what the user spotted as math
         // sitting too high in body-text rows.
         let body_ascent = window.text_system().ascent(body_font_id, spec.em_px);
-        let body_descent = window.text_system().descent(body_font_id, spec.em_px);
+        // A distance down, as the shaped line's own descent is (the
+        // font's is negative; see `body_metrics_for_block`).
+        let body_descent = window.text_system().descent(body_font_id, spec.em_px).abs();
         let text_height = body_ascent + body_descent;
         let half_leading = ((line.row_height - text_height) / 2.0).max(px(0.0));
         let text_baseline = line.origin.y + local.y + half_leading + body_ascent;
@@ -7375,6 +7380,9 @@ mod tests {
     /// block of `src` and return per-line row-extra totals (extra
     /// vertical space the math overlay forces *beyond* the body
     /// line height).
+    /// Inline math taller than a row's leading can absorb.
+    const TALL_MATH: &str = r"see $\dfrac{\dfrac{a}{b}}{\dfrac{c}{d}}$ here";
+
     fn math_row_extra_totals(cx: &mut TestAppContext, src: &str) -> Vec<Pixels> {
         let state = EditorState {
             markdown: src.into(),
@@ -7439,12 +7447,12 @@ mod tests {
 
     #[gpui::test]
     fn tall_inline_math_extends_row_reservation(cx: &mut TestAppContext) {
-        // `$\frac{a}{b}$` typesets a fraction whose total height
-        // (numerator + bar + denominator) is taller than the body
-        // font's ascent + descent + leading at the same em size.
-        // The row extra must be > 0 — that's the layout-level
-        // guarantee the math doesn't clip into adjacent rows.
-        let totals = math_row_extra_totals(cx, r"see $\frac{a}{b}$ here");
+        // A fraction of display-style fractions stands taller than the
+        // body font's ascent + descent + leading at the same em size (a
+        // plain inline `\frac{a}{b}` fits inside the half-leading). The
+        // row extra must be > 0 — that's the layout-level guarantee the
+        // math doesn't clip into adjacent rows.
+        let totals = math_row_extra_totals(cx, TALL_MATH);
         assert_eq!(totals.len(), 1, "single shaped line");
         assert!(
             totals[0] > px(0.0),
@@ -7458,13 +7466,13 @@ mod tests {
         // The extra scales with the math's ink overshoot beyond
         // the body font's half-leading. A single italic letter
         // (`$x$`) typically fits inside the half-leading and adds
-        // zero extra; a fraction (`$\frac{a}{b}$`) overshoots
-        // significantly. We don't pin an exact px value because
+        // zero extra; a fraction of fractions ([`TALL_MATH`])
+        // overshoots significantly. We don't pin an exact px value because
         // the body-vs-math metric delta is font-bound; the
         // layout-level invariant is just that tall math extends
         // strictly more than short math.
         let short = math_row_extra_totals(cx, "see $x$ here");
-        let tall = math_row_extra_totals(cx, r"see $\frac{a}{b}$ here");
+        let tall = math_row_extra_totals(cx, TALL_MATH);
         assert_eq!(short.len(), 1);
         assert_eq!(tall.len(), 1);
         assert!(

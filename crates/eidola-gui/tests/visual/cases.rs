@@ -2112,7 +2112,7 @@ Tasks:
 
 After the quotes, *emphasis with 中文强调 inside*.
 
-Inline $x^2 + y^2$ in a sentence.
+Inline $x^2 + y^2$ in a sentence, and $\\cancel{x}$ struck through.
 
 $$\\frac{a}{b}$$
 

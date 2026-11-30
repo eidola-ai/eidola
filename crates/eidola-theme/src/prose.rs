@@ -58,6 +58,10 @@ pub fn prose_style(cx: &gpui::App, font_scale: f32) -> MarkdownStyle {
     // Tables at the website's 15px on 1.5 leading.
     style.table_font_size_factor = 15. / 17.;
     style.table_line_height = Some(1.5);
+    // A CJK emphasis dot under the descenders, where the website's
+    // `text-emphasis-position: under` sets it: Newsreader descends
+    // 0.265em, and the dot's center sits 0.17em past that.
+    style.emphasis_dot_baseline_offset_factor = 0.435;
     style.font_family = crate::FONT_FAMILY.into();
     style
 }

@@ -167,8 +167,8 @@ fn svg(list: &DisplayList, em: f64, display: bool, label: &str) -> String {
                 x,
                 y,
                 commands,
+                fill: filled,
                 color,
-                ..
             } => {
                 let at = |px: f64, py: f64| format!("{} {}", n((x + px) * em), n((y + py) * em));
                 let mut d = String::new();
@@ -190,7 +190,18 @@ fn svg(list: &DisplayList, em: f64, display: bool, label: &str) -> String {
                         PathCommand::Close => d.push('Z'),
                     }
                 }
-                let _ = write!(out, "<path d=\"{d}\"{}/>", fill(color));
+                if *filled {
+                    let _ = write!(out, "<path d=\"{d}\"{}/>", fill(color));
+                } else {
+                    // A cancel line: stroked, at the app's width
+                    // (`gpui_markdown_editor::math::STROKE_EM`).
+                    let _ = write!(
+                        out,
+                        "<path d=\"{d}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\"/>",
+                        stroke(color),
+                        n((STROKE_EM * em).max(1.0)),
+                    );
+                }
             }
         }
     }
@@ -215,18 +226,35 @@ fn face(font: &str) -> (String, bool, bool) {
 /// A fill attribute for an item's colour: none for RaTeX's default black,
 /// which takes the SVG's `currentColor`.
 fn fill(color: &ratex_types::Color) -> String {
+    match rgba(color) {
+        Some(rgba) => format!(" fill=\"{rgba}\""),
+        None => String::new(),
+    }
+}
+
+/// A stroke colour for an item: `currentColor` for RaTeX's default black.
+fn stroke(color: &ratex_types::Color) -> String {
+    rgba(color).unwrap_or_else(|| "currentColor".to_string())
+}
+
+/// An item's colour as CSS, or `None` for RaTeX's default black.
+fn rgba(color: &ratex_types::Color) -> Option<String> {
     if color.r == 0.0 && color.g == 0.0 && color.b == 0.0 && color.a == 1.0 {
-        return String::new();
+        return None;
     }
     let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!(
-        " fill=\"rgba({},{},{},{})\"",
+    Some(format!(
+        "rgba({},{},{},{})",
         c(color.r),
         c(color.g),
         c(color.b),
         n(f64::from(color.a.clamp(0.0, 1.0)))
-    )
+    ))
 }
+
+/// The width of a stroke-only path, in em: the app's
+/// (`gpui_markdown_editor::math::STROKE_EM`).
+const STROKE_EM: f64 = 0.046;
 
 /// A coordinate, to a hundredth of a pixel, without trailing zeros.
 fn n(v: f64) -> String {
@@ -262,6 +290,17 @@ mod tests {
     fn a_named_colour_stays_and_black_follows_the_page() {
         let svg = render(r"\color{red}{x} y", false).unwrap();
         assert!(svg.contains("fill=\"rgba(255,0,0,1)\""), "{svg}");
+    }
+
+    #[test]
+    fn a_cancel_line_is_stroked_not_filled() {
+        let svg = render(r"\cancel{x}", false).unwrap();
+        assert!(
+            svg.contains("fill=\"none\" stroke=\"currentColor\" stroke-width=\"1\""),
+            "{svg}"
+        );
+        let svg = render(r"\color{red}{\cancel{x}}", false).unwrap();
+        assert!(svg.contains("stroke=\"rgba(255,0,0,1)\""), "{svg}");
     }
 
     #[test]
