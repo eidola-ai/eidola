@@ -564,8 +564,11 @@ impl Inner {
         // scope read above is not liveness. Asked out here it would be another
         // read-then-write window; asked in there, no retirement can commit
         // between the question and the answer, and a refusal leaves nothing at
-        // all (Codex review, PR #279).
-        conn.execute("BEGIN", ()).await.map_err(AppError::db)?;
+        // all (Codex review, PR #279). And the transaction reserves the
+        // writer before that read (`db::begin_write`): a deferred one would
+        // read, lose the race to a retirement committing meanwhile, and fail
+        // its first write on a stale snapshot rather than wait its turn.
+        db::begin_write(&conn).await?;
         let written: Result<Option<usize>, AppError> = async {
             if !db::participant_is_live(&conn, owner_participant_id).await? {
                 return Ok(None);
