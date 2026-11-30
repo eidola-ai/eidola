@@ -120,7 +120,7 @@ pub fn scale_query(q: &mut [f32]) {
 ///
 /// Both sums run over the key dimension `i` in the pinned order
 /// ([`pinned_sum`]). `state` is `[key dim, value dim]`; `out` gets `o`, not
-/// yet rounded.
+/// yet rounded. It is [`recurrent_update`] then [`recurrent_output`].
 pub fn recurrent_step(
     state: &mut [f32],
     q: &[f32],
@@ -130,11 +130,16 @@ pub fn recurrent_step(
     beta: f32,
     out: &mut [f32],
 ) {
+    recurrent_update(state, k, v, alpha, beta);
+    recurrent_output(state, q, out);
+}
+
+/// The state's part of [`recurrent_step`]:
+/// `S ← α·S;  r_j = Σ_i S_ij k_i;  δ_j = (v_j − r_j)·β;  S_ij ← S_ij + k_i δ_j`.
+pub fn recurrent_update(state: &mut [f32], k: &[f32], v: &[f32], alpha: f32, beta: f32) {
     let dk = k.len();
     let dv = v.len();
     assert_eq!(state.len(), dk * dv);
-    assert_eq!(q.len(), dk);
-    assert_eq!(out.len(), dv);
     for s in state.iter_mut() {
         *s *= alpha;
     }
@@ -151,6 +156,15 @@ pub fn recurrent_step(
             state[i * dv + j] += k[i] * delta[j];
         }
     }
+}
+
+/// The output's part of [`recurrent_step`], from the updated state:
+/// `o_j = Σ_i S_ij q_i`.
+pub fn recurrent_output(state: &[f32], q: &[f32], out: &mut [f32]) {
+    let dk = q.len();
+    let dv = out.len();
+    assert_eq!(state.len(), dk * dv);
+    let mut col = vec![0.0f32; dk];
     for j in 0..dv {
         for i in 0..dk {
             col[i] = state[i * dv + j] * q[i];
@@ -186,46 +200,90 @@ pub fn token_core(
     w: &CoreWeights<'_>,
     eps: f32,
 ) -> Vec<f32> {
+    let mut out = vec![0.0f32; spec.value_dim()];
+    token_step(spec, state, mixed, a, b, w, Some((z, eps, &mut out)));
+    out
+}
+
+/// [`token_core`]'s advance of `state` alone, for a position whose output is not
+/// needed (a fold over kept inputs): the same operations on the state, with the
+/// queries, the output and the gated norm left out. `state` ends as
+/// [`token_core`] leaves it, bit for bit.
+pub fn token_state(
+    spec: &DeltaNetSpec,
+    state: &mut DeltaNetState,
+    mixed: &[f32],
+    a: &[f32],
+    b: &[f32],
+    w: &CoreWeights<'_>,
+) {
+    token_step(spec, state, mixed, a, b, w, None);
+}
+
+/// One token through the convolution and the recurrence, and, with `output`
+/// (`z`, the norm's epsilon, the destination), the recurrence's output and the
+/// gated norm.
+fn token_step(
+    spec: &DeltaNetSpec,
+    state: &mut DeltaNetState,
+    mixed: &[f32],
+    a: &[f32],
+    b: &[f32],
+    w: &CoreWeights<'_>,
+    output: Option<(&[f32], f32, &mut [f32])>,
+) {
     let cd = spec.conv_dim();
     assert_eq!(mixed.len(), cd);
     let mut c = vec![0.0f32; cd];
     conv_step(&mut state.conv, mixed, w.conv, &mut c);
     let (kd, vd) = (spec.k_head_dim, spec.v_head_dim);
     let key_dim = spec.key_dim();
-    let mut q = c[..key_dim].to_vec();
     let mut k = c[key_dim..2 * key_dim].to_vec();
-    let v = &c[2 * key_dim..];
-    for (qh, kh) in q.chunks_exact_mut(kd).zip(k.chunks_exact_mut(kd)) {
-        l2_normalise(qh);
+    for kh in k.chunks_exact_mut(kd) {
         l2_normalise(kh);
+    }
+    let v = &c[2 * key_dim..];
+    let group = spec.group();
+    let update = |h: usize, s: &mut [f32]| {
+        let kh = h / group;
+        let (beta, alpha) = gates(a[h], b[h], w.a_log[h], w.dt_bias[h]);
+        recurrent_update(
+            s,
+            &k[kh * kd..(kh + 1) * kd],
+            &v[h * vd..(h + 1) * vd],
+            alpha,
+            beta,
+        );
+    };
+    let Some((z, eps, out)) = output else {
+        state
+            .recurrent
+            .par_chunks_mut(kd * vd)
+            .enumerate()
+            .for_each(|(h, s)| update(h, s));
+        return;
+    };
+    assert_eq!(out.len(), spec.value_dim());
+    let mut q = c[..key_dim].to_vec();
+    for qh in q.chunks_exact_mut(kd) {
+        l2_normalise(qh);
         scale_query(qh);
     }
-    let group = spec.group();
-    let mut out = vec![0.0f32; spec.value_dim()];
     state
         .recurrent
         .par_chunks_mut(kd * vd)
         .zip(out.par_chunks_mut(vd))
         .enumerate()
         .for_each(|(h, (s, o))| {
+            update(h, s);
             let kh = h / group;
-            let (beta, alpha) = gates(a[h], b[h], w.a_log[h], w.dt_bias[h]);
             let mut raw = vec![0.0f32; vd];
-            recurrent_step(
-                s,
-                &q[kh * kd..(kh + 1) * kd],
-                &k[kh * kd..(kh + 1) * kd],
-                &v[h * vd..(h + 1) * vd],
-                alpha,
-                beta,
-                &mut raw,
-            );
+            recurrent_output(s, &q[kh * kd..(kh + 1) * kd], &mut raw);
             for r in raw.iter_mut() {
                 *r = bf16_round(*r);
             }
             gated_norm(&raw, &z[h * vd..(h + 1) * vd], w.norm, eps, o);
         });
-    out
 }
 
 /// The small per-layer tensors [`token_core`] reads.
@@ -254,6 +312,49 @@ mod tests {
         // Channel 0: 4·1 + 8·0.5 = 8.
         assert_eq!(out[0], bf16_round(silu32(8.0)));
         assert_eq!(hist, [0.0, 0.0, 1.0, 3.0, 0.5, -1.0]);
+    }
+
+    /// `token_state` leaves the state `token_core` leaves, bit for bit, over a
+    /// run of tokens from a non-trivial state.
+    #[test]
+    fn token_state_advances_as_token_core_does() {
+        let spec = DeltaNetSpec {
+            num_k_heads: 2,
+            num_v_heads: 4,
+            k_head_dim: 16,
+            v_head_dim: 8,
+            conv_kernel: 4,
+        };
+        let val = |i: usize, m: usize| bf16_round(((i * 37 + m * 11) % 23) as f32 / 23.0 - 0.5);
+        let cd = spec.conv_dim();
+        let conv: Vec<f32> = (0..cd * spec.conv_kernel).map(|i| val(i, 1)).collect();
+        let a_log: Vec<f32> = (0..spec.num_v_heads).map(|i| 0.3 * i as f32).collect();
+        let dt_bias: Vec<f32> = (0..spec.num_v_heads).map(|i| val(i, 2)).collect();
+        let norm: Vec<f32> = (0..spec.v_head_dim)
+            .map(|i| 0.9 + 0.01 * i as f32)
+            .collect();
+        let w = CoreWeights {
+            conv: &conv,
+            a_log: &a_log,
+            dt_bias: &dt_bias,
+            norm: &norm,
+        };
+        let (mut full, mut state_only) = (DeltaNetState::new(&spec), DeltaNetState::new(&spec));
+        for t in 0..12 {
+            let mixed: Vec<f32> = (0..cd).map(|i| val(i, 3 + t)).collect();
+            let z: Vec<f32> = (0..spec.value_dim()).map(|i| val(i, 5 + t)).collect();
+            let a: Vec<f32> = (0..spec.num_v_heads).map(|i| val(i, 7 + t)).collect();
+            let b: Vec<f32> = (0..spec.num_v_heads).map(|i| val(i, 9 + t)).collect();
+            token_core(&spec, &mut full, &mixed, &z, &a, &b, &w, 1e-6);
+            token_state(&spec, &mut state_only, &mixed, &a, &b, &w);
+            let bits = |s: &DeltaNetState| {
+                (s.conv.iter().chain(&s.recurrent))
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&full), bits(&state_only), "after token {t}");
+        }
+        assert!(full.recurrent.iter().any(|v| *v != 0.0));
     }
 
     #[test]

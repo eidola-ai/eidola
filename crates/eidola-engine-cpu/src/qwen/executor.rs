@@ -2,7 +2,8 @@
 //! model crate's reference numerics.
 //!
 //! Every computation is the model crate's: the DeltaNet's per-token core
-//! (`deltanet::token_core`), its projections (`linear::linear_rows`, FP8 or BF16 as the
+//! (`deltanet::token_core`, and its state's part `deltanet::token_state` where no output
+//! is needed), its projections (`linear::linear_rows`, FP8 or BF16 as the
 //! checkpoint stores them, and `linear::linear_bf16_dense`), the norms and residual adds, the attention layer
 //! (`QwenModel::layer_forward` over the KV gathered from the pages), the MLP, the head
 //! and the drafter (`QwenModel::mtp_forward`). The executor only decides what runs where,
@@ -22,7 +23,7 @@ use eidola_engine::spec::{
 };
 use eidola_engine_model::Matrix;
 use eidola_engine_model::qwen::config::LayerKind;
-use eidola_engine_model::qwen::deltanet::{CoreWeights, token_core};
+use eidola_engine_model::qwen::deltanet::{CoreWeights, token_core, token_state};
 use eidola_engine_model::qwen::forward::{residual_add, rms_norm_zc_rows};
 use eidola_engine_model::qwen::linear::{linear_bf16_dense, linear_rows};
 use eidola_engine_model::qwen::weights::{LayerWeights, MixerWeights};
@@ -582,10 +583,9 @@ impl QwenCpuExecutor {
     }
 
     /// One position through every DeltaNet layer's recurrence, from its kept inputs: the
-    /// model's own per-token core, whose output is not needed.
+    /// state's part of the model's per-token core, as no output is needed.
     fn advance(&self, states: &mut [DeltaNetState], entry: &TailEntry) {
         let c = self.model.config();
-        let zeros = vec![0.0f32; c.deltanet.value_dim()];
         for (di, (s, (mixed, a, b))) in states.iter_mut().zip(entry).enumerate() {
             let w = self.deltanet_weights(self.deltanet[di]);
             let core = CoreWeights {
@@ -594,7 +594,7 @@ impl QwenCpuExecutor {
                 dt_bias: &w.dt_bias,
                 norm: &w.norm,
             };
-            token_core(&c.deltanet, s, mixed, &zeros, a, b, &core, c.rms_norm_eps);
+            token_state(&c.deltanet, s, mixed, a, b, &core);
         }
     }
 
