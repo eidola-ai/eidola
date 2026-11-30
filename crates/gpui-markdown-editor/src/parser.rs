@@ -128,6 +128,13 @@ pub(crate) fn indented_code_blocks(markdown: &str) -> Vec<(Range<usize>, String)
     out
 }
 
+/// Where the document's body starts: past its frontmatter, if it opens
+/// with one, or at 0. Everything that reads the body as markdown starts
+/// here, as [`parse`] does.
+pub(crate) fn body_start(markdown: &str) -> usize {
+    frontmatter(markdown, options()).map_or(0, |node| node.range.end)
+}
+
 pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
     let opts = options();
     let mut walker = Walker::new(markdown);
@@ -728,7 +735,7 @@ impl<'a> Walker<'a> {
             .count();
         let prefix_ranges = self.blockquote_prefix_ranges(range, outer_depth);
         let alert = alert.and_then(|kind| {
-            let tag_range = self.alert_tag_range(range, prefix_ranges.first())?;
+            let tag_range = self.alert_tag_range(range)?;
             Some(Alert {
                 kind: match kind {
                     BlockQuoteKind::Note => AlertKind::Note,
@@ -746,22 +753,21 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Where an alert's `[!KIND]` tag sits: the first `[` after this
-    /// quote's opening marker, through the `]` that closes it, on the
-    /// quote's first line. Pulldown has already decided the line is an
-    /// alert tag; this only locates its bytes.
-    fn alert_tag_range(
-        &self,
-        range: &Range<usize>,
-        first_prefix: Option<&Range<usize>>,
-    ) -> Option<Range<usize>> {
+    /// Where an alert's `[!KIND]` tag sits: the first `[!` on the quote's
+    /// opening line, from where the quote starts, through the `]` that
+    /// closes it. The quote's own range starts at its `>` even mid-line
+    /// (`- > [!NOTE]`, where no prefix range is collected for the opening
+    /// line), so the search never looks at a later line's brackets.
+    /// Pulldown has already decided the line is an alert tag; this only
+    /// locates its bytes.
+    fn alert_tag_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
         let bytes = self.source.as_bytes();
-        let from = first_prefix.map_or(range.start, |p| p.end);
+        let from = range.start;
         let line_end = bytes[from..]
             .iter()
             .position(|&b| b == b'\n')
             .map_or(bytes.len(), |i| from + i);
-        let start = from + bytes[from..line_end].iter().position(|&b| b == b'[')?;
+        let start = from + bytes[from..line_end].windows(2).position(|w| w == b"[!")?;
         let end = start + bytes[start..line_end].iter().position(|&b| b == b']')? + 1;
         Some(start..end)
     }
@@ -1776,6 +1782,27 @@ mod tests {
         let alert = alert_of(inner).expect("an alert");
         assert_eq!(alert.kind, AlertKind::Tip);
         assert_eq!(&src[alert.tag_range.clone()], "[!TIP]");
+    }
+
+    #[test]
+    fn an_alert_opening_after_a_list_marker_finds_its_own_tag() {
+        // No prefix range is collected for the opening line (the `>`
+        // follows `- `), and the body's brackets are not the tag.
+        let src = "- > [!WARNING]\n  > Set [mode] to safe\n";
+        fn find_quote(nodes: &[SyntaxNode]) -> Option<&SyntaxNode> {
+            nodes.iter().find_map(|n| {
+                if matches!(n.kind, NodeKind::BlockQuote { .. }) {
+                    Some(n)
+                } else {
+                    find_quote(&n.children)
+                }
+            })
+        }
+        let tree = parse(src);
+        let quote = find_quote(&tree).expect("the quote");
+        let alert = alert_of(quote).expect("an alert");
+        assert_eq!(alert.kind, AlertKind::Warning);
+        assert_eq!(&src[alert.tag_range.clone()], "[!WARNING]");
     }
 
     #[test]

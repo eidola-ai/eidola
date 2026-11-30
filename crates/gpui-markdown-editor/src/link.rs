@@ -135,10 +135,19 @@ fn headings(source: &str) -> Vec<(Option<String>, String, usize)> {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut out = Vec::new();
     let mut open: Option<(Option<String>, String, usize)> = None;
-    for (event, range) in Parser::new_ext(source, crate::parser::options()).into_offset_iter() {
+    // The body only, as `parser::parse` reads it: a heading-shaped line in
+    // the frontmatter is metadata, not a place to go.
+    let body = crate::parser::body_start(source);
+    for (event, range) in
+        Parser::new_ext(&source[body..], crate::parser::options()).into_offset_iter()
+    {
         match event {
             Event::Start(Tag::Heading { id, .. }) => {
-                open = Some((id.map(|id| id.to_string()), String::new(), range.start));
+                open = Some((
+                    id.map(|id| id.to_string()),
+                    String::new(),
+                    body + range.start,
+                ));
             }
             Event::End(TagEnd::Heading(_)) => out.extend(open.take()),
             Event::Text(t) | Event::Code(t) => {
@@ -253,6 +262,15 @@ mod tests {
     fn inline_html_in_a_heading_is_part_of_its_id() {
         let src = "# A <kbd>B</kbd><!-- c -->\n\n[jump](#a-kbdbkbd)";
         assert_eq!(spans(src)[0].target, LinkTarget::Offset(0));
+    }
+
+    #[test]
+    fn a_heading_in_the_frontmatter_is_not_a_place_to_go() {
+        let src = "+++\n# Title\ntitle = \"Page\"\n+++\n\n# Title\n\n[jump](#title)";
+        assert_eq!(
+            spans(src)[0].target,
+            LinkTarget::Offset(src.find("\n# Title\n\n").unwrap() + 1)
+        );
     }
 
     #[test]
