@@ -57,7 +57,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use eidola_app_core::updater::mobile::{self, BundleReport, BundleUpdate, PendingBundleUpdate};
+use eidola_app_core::updater::mobile::{BundleReport, BundleUpdate, PendingBundleUpdate};
 use eidola_app_core::updater::{Fetcher, ReleaseCheckError, ReleasePins};
 
 use crate::boot::{self, BootOptions};
