@@ -5238,3 +5238,120 @@ fn an_engine_id_replaced_mid_request_never_pairs_one_token_with_anothers_address
         }
     });
 }
+
+/// **A direct engine's refusal reaches a tool as what it is**, keyed or not,
+/// blocking or streamed: a refusal only a person can lift is a `428` naming
+/// it, one that passes a `5xx` a client may retry, and a stream that fails
+/// after its head went out ends with an error event, never as a whole
+/// answer. Nothing of the engine (its token, address or weights) is said.
+#[test]
+fn a_direct_engines_refusals_reach_a_tool_as_what_they_are() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig, NodeReply};
+    // (reply, clear the token, blocking status, code)
+    let cases: Vec<(NodeReply, bool, u16, &str)> = vec![
+        (
+            NodeReply::Refuse(401, "authentication_error"),
+            false,
+            428,
+            "engine_misconfigured",
+        ),
+        (
+            NodeReply::Refuse(412, "weights_hash_mismatch"),
+            false,
+            428,
+            "engine_misconfigured",
+        ),
+        (
+            NodeReply::Refuse(503, "overloaded"),
+            false,
+            503,
+            "engine_overloaded",
+        ),
+        (NodeReply::text("unused"), true, 428, "engine_token_missing"),
+        (
+            NodeReply::ErrorEvent("internal_error"),
+            false,
+            502,
+            "engine_failed",
+        ),
+        (NodeReply::PadForever, false, 504, "engine_unresponsive"),
+    ];
+    run(move || {
+        for (reply, clear_token, blocking_status, code) in cases {
+            for keyed in [false, true] {
+                for stream in [false, true] {
+                    let (node, core, _dir) = fake_engine::core_with_engine(
+                        NodeConfig {
+                            script: vec![reply.clone()],
+                            ..NodeConfig::default()
+                        },
+                        fake_engine::engine_catalog(
+                            Some(eidola_app_core::direct_engine::EnginePromptCache {
+                                idle_ttl_secs: 900,
+                                max_age_secs: 7_200,
+                            }),
+                            None,
+                        ),
+                    );
+                    core.test_set_engine_liveness(fake_engine::short_liveness(
+                        std::time::Duration::from_millis(800),
+                    ));
+                    let key = core.runtime().block_on(async {
+                        core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                            .await
+                            .expect("expose");
+                        if clear_token {
+                            core.clear_engine_token(fake_engine::ENGINE_ID)
+                                .await
+                                .expect("clear");
+                        }
+                        core.create_proxy_key("a tool".to_string())
+                            .await
+                            .expect("mint")
+                            .key
+                    });
+                    let core = Arc::new(core);
+                    let model = fake_engine::engine_model();
+                    let cache = if keyed {
+                        r#","prompt_cache_key":"s""#
+                    } else {
+                        ""
+                    };
+                    let (status, body) = core.runtime().block_on(exchange(
+                        &core,
+                        &post(
+                            "/v1/chat/completions",
+                            &key,
+                            &format!(
+                                r#"{{"model":"{model}","stream":{stream}{cache},"messages":[{{"role":"user","content":"hello"}}]}}"#
+                            ),
+                        ),
+                    ));
+                    let at = format!("{reply:?} keyed={keyed} stream={stream}: {status} {body}");
+                    // A refusal before any stream has a status of its own; a
+                    // failure after the head went out is an error event in
+                    // the `200` stream, never a `[DONE]`.
+                    let after_head =
+                        stream && matches!(reply, NodeReply::ErrorEvent(_) | NodeReply::PadForever);
+                    if after_head {
+                        assert_eq!(status, 200, "{at}");
+                        assert!(!body.contains("[DONE]"), "{at}");
+                    } else {
+                        assert_eq!(status, blocking_status, "{at}");
+                    }
+                    assert!(body.contains(&format!("\"code\":\"{code}\"")), "{at}");
+                    for secret in [
+                        fake_engine::FAKE_TOKEN,
+                        fake_engine::FAKE_WEIGHTS,
+                        node.base_url.as_str(),
+                    ] {
+                        assert!(
+                            !body.contains(secret),
+                            "{at}: nothing of the engine is said"
+                        );
+                    }
+                }
+            }
+        }
+    });
+}

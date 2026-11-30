@@ -2077,6 +2077,54 @@ impl<R: tokio::io::AsyncBufRead + Unpin> FrameReader<R> {
 mod tests {
     use super::*;
 
+    /// **Every direct-engine refusal survives the control socket** as the
+    /// typed error it was, so a client-mode surface routes on it as an
+    /// in-process one does.
+    #[test]
+    fn every_engine_refusal_round_trips() {
+        use crate::direct_engine::EngineRefusal as R;
+        for refusal in [
+            R::NoToken,
+            R::InfoUnreadable,
+            R::UnknownWeights {
+                sha256: "c".repeat(64),
+            },
+            R::UnpinnedModelName,
+            R::UnverifiedWeights,
+            R::UnboundPin {
+                sha256: "c".repeat(64),
+            },
+            R::Misconfigured {
+                status: 412,
+                error_type: "weights_hash_mismatch".into(),
+            },
+            R::Overloaded,
+            R::Failed {
+                error_type: "internal_error".into(),
+            },
+            R::Unresponsive,
+        ] {
+            let sent = AppError::EngineRefused {
+                backend: "my-node".into(),
+                refusal: refusal.clone(),
+            };
+            let wire: WireError = serde_json::from_str(
+                &serde_json::to_string(&WireError::from_app_error(&sent)).unwrap(),
+            )
+            .unwrap();
+            match wire.to_remote() {
+                RemoteError::App(AppError::EngineRefused {
+                    backend,
+                    refusal: back,
+                }) => {
+                    assert_eq!(backend, "my-node");
+                    assert_eq!(back, refusal);
+                }
+                other => panic!("{refusal:?}: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn the_socket_sits_beside_the_profile_it_speaks_for() {
         assert_eq!(

@@ -2609,8 +2609,17 @@ impl Inner {
                 let bytes = match chunk {
                     Ok(bytes) => bytes,
                     Err(e) => {
-                        read_error = Some(AppError::Network {
-                            message: format!("stream read failed: {e}"),
+                        read_error = Some(if route.engine.is_some() && e.is_timeout() {
+                            // A node's request ran out its whole-exchange
+                            // bound.
+                            crate::direct_engine::refused(
+                                &route.backend_id,
+                                crate::direct_engine::EngineRefusal::Unresponsive,
+                            )
+                        } else {
+                            AppError::Network {
+                                message: format!("stream read failed: {e}"),
+                            }
                         });
                         break;
                     }
@@ -2734,6 +2743,24 @@ impl Inner {
                 deliver(&sender, ProxyStreamEvent::Chunk(out), &mut downstream_gone).await;
             }
 
+            // **A direct engine's stream that failed after the head went out
+            // ends with the failure said**, as OpenAI's streams fail: an error
+            // event classified as the same failure before the head would be
+            // (`error_answer`), so a tool never takes an answer cut short — by
+            // the engine's `event: error`, a bound, an unreadable block or an
+            // end before `[DONE]` — for a whole one.
+            if route.engine.is_some()
+                && !downstream_gone
+                && let Some(error) = &read_error
+            {
+                let event = crate::proxy::http::error_answer(error).as_event();
+                deliver(
+                    &sender,
+                    ProxyStreamEvent::Chunk(event),
+                    &mut downstream_gone,
+                )
+                .await;
+            }
             // **The in-band token first, recovery only for its absence.** The
             // server closes an Eidola stream with a metadata event carrying the
             // refund, and sends it even when its own persistence of that token

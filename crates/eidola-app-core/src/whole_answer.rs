@@ -302,8 +302,15 @@ pub(crate) async fn read_events(
         let bytes = match chunk {
             Ok(bytes) => bytes,
             Err(e) => {
-                read_error = Some(AppError::Network {
-                    message: format!("stream read failed: {e}"),
+                read_error = Some(match strict {
+                    // A node's request ran out its whole-exchange bound.
+                    true if e.is_timeout() => crate::direct_engine::refused(
+                        backend_id,
+                        crate::direct_engine::EngineRefusal::Unresponsive,
+                    ),
+                    _ => AppError::Network {
+                        message: format!("stream read failed: {e}"),
+                    },
                 });
                 break;
             }

@@ -550,6 +550,40 @@ async fn completions_response(
 /// model is the tool's request to change, and an upstream's own status is
 /// passed through so a client's retry logic sees what really happened.
 pub(crate) fn app_error_response(error: &AppError) -> Response<ProxyBody> {
+    let answer = error_answer(error);
+    error_response(answer.status, answer.kind, &answer.message, answer.code)
+}
+
+/// What a caller is told of a failure: its status, the OpenAI error `type`
+/// and `code`, and the message within the disclosure policy (the detail of a
+/// failure about the caller's own request; a fixed sentence for one about
+/// this machine, its detail logged here).
+pub(crate) struct ErrorAnswer {
+    pub(crate) status: StatusCode,
+    pub(crate) kind: &'static str,
+    pub(crate) code: Option<&'static str>,
+    pub(crate) message: String,
+}
+
+impl ErrorAnswer {
+    /// The answer as a server-sent event, for a stream whose head was already
+    /// sent: `data: {"error": {...}}`, the shape OpenAI's streams fail in.
+    pub(crate) fn as_event(&self) -> Vec<u8> {
+        let body = json!({
+            "error": {
+                "message": self.message,
+                "type": self.kind,
+                "code": self.code,
+            }
+        });
+        format!("data: {body}\n\n").into_bytes()
+    }
+}
+
+/// [`app_error_response`]'s classification. **Exhaustive over [`AppError`] on
+/// purpose**: a new variant does not compile until it has decided what a tool
+/// is told, so no typed refusal can fall through to a generic `500`.
+pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
     let (status, kind, code, disclosure) = match error {
         AppError::ModelUnavailable { .. } => (
             StatusCode::NOT_FOUND,
@@ -650,7 +684,57 @@ pub(crate) fn app_error_response(error: &AppError) -> Response<ProxyBody> {
             None,
             Disclosure::Fixed("This proxy could not start the model."),
         ),
-        _ => (
+        // A direct engine's refusal, or this client's of the engine: what a
+        // tool can act on is whether to back off or to have someone fix the
+        // engine's configuration, so the status says that and the code names
+        // the refusal. Nothing about the engine is disclosed: no token, no
+        // address, no pin, no measurement, no weights hash.
+        AppError::EngineRefused { refusal, .. } => engine_refusal_answer(refusal),
+        // **A precondition a person lifts**, as unaccepted terms are: nothing
+        // is sent to a disabled backend until it is enabled again.
+        AppError::BackendDisabled { .. } => (
+            StatusCode::PRECONDITION_REQUIRED,
+            "invalid_request_error",
+            Some("backend_disabled"),
+            Disclosure::Fixed("This backend is disabled on this machine."),
+        ),
+        // The transport could not carry the request to the backend: a
+        // failure of the way there, never the request's.
+        AppError::Tor { .. }
+        | AppError::Socks { .. }
+        | AppError::TransportTargetRefused { .. } => (
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            Some("transport_failed"),
+            Disclosure::Fixed("This proxy could not reach the backend over its transport."),
+        ),
+        // (`AppError::NoTransport` is the wasm32 build's, which has no
+        // proxy.)
+        AppError::TransportUnsupported { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            Some("transport_unavailable"),
+            Disclosure::Fixed("This proxy cannot carry requests to the backend."),
+        ),
+        // Failures of this machine, or of doors the proxy never takes (the
+        // space, participant, account and registry verbs): a `500` with a
+        // fixed sentence, the detail logged here.
+        AppError::Database { .. }
+        | AppError::DatabaseInUse { .. }
+        | AppError::Internal { .. }
+        | AppError::Update { .. }
+        | AppError::ToolLoop { .. }
+        | AppError::SpaceArchived { .. }
+        | AppError::NotJoined { .. }
+        | AppError::DrivenConversation { .. }
+        | AppError::WrongPostKind { .. }
+        | AppError::SpawnRefused { .. }
+        | AppError::NotAParticipant { .. }
+        | AppError::AccountNotSaved { .. }
+        | AppError::BackendHeld { .. }
+        | AppError::BackendRestorable { .. }
+        | AppError::ModelNoticeStale { .. }
+        | AppError::RegenerationInFlight { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             None,
@@ -667,7 +751,73 @@ pub(crate) fn app_error_response(error: &AppError) -> Response<ProxyBody> {
             public.to_string()
         }
     };
-    error_response(status, kind, &message, code)
+    ErrorAnswer {
+        status,
+        kind,
+        code,
+        message,
+    }
+}
+
+/// How a direct engine's refusal ([`crate::direct_engine::EngineRefusal`])
+/// reaches a tool. Every variant is named: a refusal only a person can lift
+/// (the engine's token, weights, model, or the pins it is trusted under) is
+/// a `428` a client does not retry; a refusal that passes (the engine at
+/// capacity, gone silent, or failing partway) is a `5xx` it may.
+fn engine_refusal_answer(
+    refusal: &crate::direct_engine::EngineRefusal,
+) -> (StatusCode, &'static str, Option<&'static str>, Disclosure) {
+    use crate::direct_engine::EngineRefusal as R;
+    let precondition = |code, text| {
+        (
+            StatusCode::PRECONDITION_REQUIRED,
+            "invalid_request_error",
+            Some(code),
+            Disclosure::Fixed(text),
+        )
+    };
+    match refusal {
+        R::NoToken => precondition(
+            "engine_token_missing",
+            "This proxy's engine has no token set on this machine.",
+        ),
+        R::Misconfigured { .. } => precondition(
+            "engine_misconfigured",
+            "This proxy's engine refused its token, weights or model.",
+        ),
+        R::UnknownWeights { .. } | R::UnpinnedModelName | R::UnverifiedWeights => precondition(
+            "engine_weights_untrusted",
+            "This proxy's engine serves weights this build does not serve.",
+        ),
+        R::UnboundPin { .. } => precondition(
+            "engine_attestation_untrusted",
+            "This proxy's engine did not prove the deployment its weights are pinned to.",
+        ),
+        R::InfoUnreadable => (
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            Some("engine_unreadable"),
+            Disclosure::Fixed("This proxy could not read what its engine serves."),
+        ),
+        R::Overloaded => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            Some("engine_overloaded"),
+            Disclosure::Fixed("This proxy's engine is at capacity; try again shortly."),
+        ),
+        R::Unresponsive => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "server_error",
+            Some("engine_unresponsive"),
+            Disclosure::Fixed("This proxy's engine stopped answering."),
+        ),
+        R::Failed { .. } => (
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            Some("engine_failed"),
+            Disclosure::Fixed("This proxy's engine failed while answering."),
+        ),
+    }
 }
 
 /// What a downstream tool is told about a failure.
@@ -833,6 +983,71 @@ mod tests {
             StatusCode::PRECONDITION_REQUIRED,
             "the status the server chose is the one that travels"
         );
+    }
+
+    /// **Every direct-engine refusal is named**: one only a person can lift is
+    /// a `428`, one that passes a retryable `5xx`, each with its own code, and
+    /// none says anything of the engine.
+    #[test]
+    fn every_engine_refusal_is_answered_as_what_it_is() {
+        use crate::direct_engine::EngineRefusal as R;
+        let sha = "c".repeat(64);
+        let cases = [
+            (R::NoToken, 428, "engine_token_missing"),
+            (
+                R::Misconfigured {
+                    status: 401,
+                    error_type: "authentication_error".into(),
+                },
+                428,
+                "engine_misconfigured",
+            ),
+            (
+                R::UnknownWeights {
+                    sha256: sha.clone(),
+                },
+                428,
+                "engine_weights_untrusted",
+            ),
+            (R::UnpinnedModelName, 428, "engine_weights_untrusted"),
+            (R::UnverifiedWeights, 428, "engine_weights_untrusted"),
+            (
+                R::UnboundPin {
+                    sha256: sha.clone(),
+                },
+                428,
+                "engine_attestation_untrusted",
+            ),
+            (R::InfoUnreadable, 502, "engine_unreadable"),
+            (R::Overloaded, 503, "engine_overloaded"),
+            (R::Unresponsive, 504, "engine_unresponsive"),
+            (
+                R::Failed {
+                    error_type: "internal_error".into(),
+                },
+                502,
+                "engine_failed",
+            ),
+        ];
+        for (refusal, status, code) in cases {
+            let answer = error_answer(&AppError::EngineRefused {
+                backend: "my-node".into(),
+                refusal: refusal.clone(),
+            });
+            assert_eq!(answer.status.as_u16(), status, "{refusal:?}");
+            assert_eq!(answer.code, Some(code), "{refusal:?}");
+            assert!(
+                !answer.message.contains(&sha),
+                "{refusal:?}: {}",
+                answer.message
+            );
+            assert!(!answer.message.contains("my-node"), "{refusal:?}");
+        }
+        let disabled = error_answer(&AppError::BackendDisabled {
+            backend: "my-node".into(),
+        });
+        assert_eq!(disabled.status, StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(disabled.code, Some("backend_disabled"));
     }
 
     /// REGRESSION: **what the caller is told is decided by what the message is

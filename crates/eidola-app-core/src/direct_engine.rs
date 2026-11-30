@@ -234,6 +234,10 @@ impl EngineSendError {
     /// The failure as this crate's error, for engine `backend`.
     pub(crate) fn into_app_error(self, backend: &str) -> AppError {
         match self {
+            // The request's whole-exchange bound ended it.
+            EngineSendError::Transport(e) if e.is_timeout() => {
+                refused(backend, EngineRefusal::Unresponsive)
+            }
             EngineSendError::Transport(e) => AppError::from_request(e),
             EngineSendError::Refused(r) => refused(backend, r),
         }
