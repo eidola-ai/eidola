@@ -640,9 +640,17 @@ impl<E: Executor> Engine<E> {
                     self.kv.release(id, Release::Preempt, now);
                     break;
                 };
+                let drafting = k;
+                let drafts: Vec<u32> = planned.iter().map(|p| p.entry.num_drafts).collect();
                 if !self.allocate_row(id, &mut entry, &mut cost, &mut planned, &mut budget, &mut k)
                 {
                     self.kv.release(id, Release::Preempt, now);
+                    // Drafts shed to make room for a request that is not admitted after
+                    // all bought nothing: the planned rows take theirs back. Planning
+                    // ends here, so `k` has no later reader.
+                    if k < drafting {
+                        self.restore_drafts(&mut planned, &drafts);
+                    }
                     if self.running.is_empty() && planned.is_empty() {
                         // Nothing else holds memory: it can never be admitted.
                         self.waiting.remove(&arrival);
@@ -775,6 +783,26 @@ impl<E: Executor> Engine<E> {
         }
         // 3. This sequence's branch and regeneration retention.
         self.kv.unpin(id) && self.fit(id, entry) == Fit::Yes
+    }
+
+    /// Gives the planned rows back the draft reservations `drafts` records, row for row,
+    /// after a step-wide shed that admitted nothing. The blocks the shed returned are
+    /// still free (the request they were shed for has released everything it mapped),
+    /// so every row maps its own again; were one not to, all stay plain, as a step
+    /// drafts uniformly.
+    fn restore_drafts(&mut self, planned: &mut [Planned], drafts: &[u32]) {
+        let extent = |p: &Planned| p.entry.context_len + p.entry.num_tokens;
+        for (i, (p, &d)) in planned.iter().zip(drafts).enumerate() {
+            if d > 0 && !self.kv.allocate(p.id, extent(p) + d) {
+                for (q, _) in planned[..i].iter().zip(drafts).filter(|(_, d)| **d > 0) {
+                    self.kv.shrink(q.id, extent(q));
+                }
+                return;
+            }
+        }
+        for (p, &d) in planned.iter_mut().zip(drafts) {
+            p.entry.num_drafts = d;
+        }
     }
 
     /// Maps the blocks of row `e` and reserves its state buffers, or holds nothing new

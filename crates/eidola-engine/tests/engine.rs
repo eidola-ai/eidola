@@ -1610,3 +1610,64 @@ fn a_waiting_decode_row_without_budget_is_not_admitted() {
         "it is admitted on its hit once there is room"
     );
 }
+
+/// Drafts shed for a waiting request that is not admitted after all are taken back:
+/// the running rows speculate as if it had not been considered. Block size 4, window 6
+/// and three allocatable sliding blocks: a lone decoding sequence maps all three from
+/// its second sealed block on, and where its row starts a block its drafts fit in the
+/// block its host token needs anyway. A request arriving then finds no sliding block,
+/// with or without the running row's drafts; revoking them for it would leave the
+/// running request decoding plainly for as long as the other waits, and its seeded
+/// tokens changed (a drafted row draws from other streams than a plain one).
+#[test]
+fn drafts_shed_for_a_request_that_stays_waiting_are_restored() {
+    let seeded = SamplingParams::random(1.0, 77).unwrap();
+    let greedy = SamplingParams::greedy();
+    let spec = || {
+        let mut spec = mimo_like_spec(32, 4, 6, 6, 64, 4, 3);
+        for g in &mut spec.kv_groups {
+            if g.attention != AttentionKind::Full {
+                g.num_blocks = 4;
+            }
+        }
+        spec
+    };
+    let running = vec![1u32, 2, 3, 4, 5, 6, 7, 8, 9];
+    let late = vec![3u32, 1, 4, 1, 5];
+    // The running request alone, and with the other waiting behind it from its first
+    // decode step on.
+    let mut drafted = Vec::new();
+    let mut outputs = Vec::new();
+    for crowded in [false, true] {
+        let mut h = Harness::new(spec(), sched(true), MockConfig::default());
+        h.submit(request(1, running.clone(), seeded, 30, CacheScope::Private));
+        h.step();
+        if crowded {
+            h.submit(request(2, late.clone(), greedy, 4, CacheScope::Private));
+        }
+        while !h.finished.contains_key(&1) {
+            h.step();
+            h.now += 1;
+            if crowded && !h.finished.contains_key(&1) {
+                assert_eq!(h.eng.waiting(), 1, "the late request found no block");
+            }
+        }
+        assert_eq!(h.finished[&1], FinishReason::Length);
+        assert_eq!(h.eng.stats().preemptions, 0);
+        drafted.push(h.eng.stats().drafted);
+        outputs.push(h.outputs[&1].clone());
+        h.run();
+        if crowded {
+            assert_eq!(h.outputs[&2], h.expected(&late, &greedy, 4, &[]));
+        }
+    }
+    assert!(
+        drafted[0] > 0,
+        "the lone request drafts where its drafts fit"
+    );
+    assert_eq!(
+        drafted[1], drafted[0],
+        "drafts lost to a request that waited"
+    );
+    assert_eq!(outputs[1], outputs[0]);
+}
