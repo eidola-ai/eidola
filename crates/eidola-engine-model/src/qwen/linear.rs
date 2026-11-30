@@ -353,13 +353,17 @@ const ROW_BLOCK: usize = 64;
 
 /// Every output of `rows_of(n)` for `n` in `0..out_rows`, for every token,
 /// computed by `f(n, row_buffer) -> [token values]` in parallel over blocks of
-/// output rows and assembled token-major.
+/// output rows and assembled token-major. With no token there is nothing to
+/// compute, and no weight row is read.
 fn by_output_row<B: Send>(
     tokens: usize,
     out_rows: usize,
     make: impl Fn() -> B + Sync,
     f: impl Fn(usize, &mut B, &mut [f32]) + Sync,
 ) -> Matrix {
+    if tokens == 0 {
+        return Matrix::zeros(0, out_rows);
+    }
     let blocks: Vec<Vec<f32>> = (0..out_rows.div_ceil(ROW_BLOCK))
         .into_par_iter()
         .map(|b| {
@@ -493,6 +497,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A product over no token reads no weight row: these weights have no bytes
+    /// to read, so a product that decoded one would panic.
+    #[test]
+    fn a_product_over_no_token_reads_no_weight() {
+        let empty = || Stored::Owned(Arc::new(Vec::new()));
+        let bf16 = Bf16Matrix {
+            rows: 300,
+            cols: 256,
+            data: empty(),
+        };
+        let y = linear_bf16_rows(&Matrix::zeros(0, 256), &bf16);
+        assert_eq!((y.rows, y.cols), (0, 300));
+        let fp8 = Fp8Linear {
+            rows: 256,
+            cols: 256,
+            codes: empty(),
+            scales: vec![1.0; 4],
+        };
+        let y = lin8_rows(&Matrix::zeros(0, 256), &fp8);
+        assert_eq!((y.rows, y.cols), (0, 256));
     }
 
     #[test]
