@@ -2091,9 +2091,9 @@ impl MarkdownEditorState {
                 .keys_at(offset)
                 .is_empty())
         .then_some(offset);
-        // A single unmodified press on a link arms it the same way.
+        // A single unmodified press on a link's text arms it the same way.
         self.link_press = if event.click_count == 1 && !event.modifiers.shift {
-            self.link_at(offset)
+            self.link_under(event.position)
         } else {
             None
         };
@@ -2220,6 +2220,26 @@ impl MarkdownEditorState {
         }
     }
 
+    /// Where a click at `position` (window coordinates) would go, if a link
+    /// handler is set and the pointer is on a link's text: the glyph under
+    /// it, not the nearest caret position, so the gutter beside a link that
+    /// opens a list item, or the space past one that ends a line, follows
+    /// nothing.
+    fn link_under(&self, position: Point<Pixels>) -> Option<crate::link::LinkTarget> {
+        self.on_link_click.as_ref()?;
+        let offset = self
+            .last_blocks
+            .values()
+            .flat_map(|block| &block.lines)
+            .find_map(|line| {
+                line.source_offset_on_glyph(Point::new(
+                    position.x - line.origin.x,
+                    position.y - line.origin.y,
+                ))
+            })?;
+        self.link_at(offset)
+    }
+
     /// Where a click at `offset` would go, if a link handler is set and a
     /// link is there.
     fn link_at(&self, offset: usize) -> Option<crate::link::LinkTarget> {
@@ -2238,9 +2258,7 @@ impl MarkdownEditorState {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         // Over a link that follows a click, the pointer says so.
         if self.on_link_click.is_some() && !self.is_selecting {
-            let over = self
-                .link_at(self.offset_for_position(event.position))
-                .is_some();
+            let over = self.link_under(event.position).is_some();
             if over != self.hovering_link {
                 self.hovering_link = over;
                 cx.notify();

@@ -487,6 +487,18 @@ impl LaidOutLine {
             .unwrap_or(self.source_range.end)
     }
 
+    /// The source offset of the glyph under `local`, if the point is on
+    /// one. Unlike [`Self::source_offset_for_local_point`], which finds the
+    /// nearest caret position, a point beside the text (an indent, a list
+    /// marker's gutter, past the end of a row) is on nothing.
+    pub fn source_offset_on_glyph(&self, local: Point<Pixels>) -> Option<usize> {
+        if local.x < px(0.0) || local.y < px(0.0) || local.y >= self.wrapped_height {
+            return None;
+        }
+        let display = self.line.index_for_position(local, self.row_stride).ok()?;
+        self.display_to_source.get(display).copied()
+    }
+
     pub fn row_count(&self) -> usize {
         1 + self.line.wrap_boundaries().len()
     }

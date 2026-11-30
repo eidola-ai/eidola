@@ -102,12 +102,15 @@ pub(crate) fn options() -> Options {
 /// it covers and the code it holds (its lines without their indent). The
 /// editor renders indented code as a paragraph; paste rewrites these as
 /// fenced blocks (`update::canonicalize_paste_markdown`), the code the
-/// website would show.
+/// website would show. Frontmatter is read as [`parse`] reads it, as
+/// metadata kept byte for byte, so an indented line in it is not code.
 pub(crate) fn indented_code_blocks(markdown: &str) -> Vec<(Range<usize>, String)> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut current: Option<(Range<usize>, String)> = None;
-    for (event, range) in Parser::new_ext(markdown, options()).into_offset_iter() {
+    let body = body_start(markdown);
+    for (event, range) in Parser::new_ext(&markdown[body..], options()).into_offset_iter() {
+        let range = range.start + body..range.end + body;
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) if depth == 0 => {
                 current = Some((range, String::new()));

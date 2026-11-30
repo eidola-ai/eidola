@@ -169,3 +169,40 @@ fn a_fragment_link_reports_the_heading_it_names(cx: &mut TestAppContext) {
         vec![LinkTarget::Offset(markdown.find("## The end").unwrap())]
     );
 }
+
+#[gpui::test]
+fn a_click_beside_a_links_text_follows_nothing(cx: &mut TestAppContext) {
+    // The link opens a list item: the bullet's gutter is left of it.
+    let (mut vcx, editor, followed) = open(cx, "- [docs](https://example.com)\n", true);
+    let (x, y) = editor
+        .read_with(&vcx, |e, _| {
+            e.debug_line_source_geometry()
+                .into_iter()
+                .next()
+                .map(|(_, _, x, y, ..)| (x, y))
+        })
+        .expect("a laid-out line");
+    click(
+        &mut vcx,
+        point(px(x - 6.0), px(y + 4.0)),
+        point(px(x - 6.0), px(y + 4.0)),
+    );
+    assert!(followed.borrow().is_empty(), "the gutter is not the link");
+    // Past the end of the line is not the link either.
+    click(
+        &mut vcx,
+        point(px(x + 400.0), px(y + 4.0)),
+        point(px(x + 400.0), px(y + 4.0)),
+    );
+    assert!(
+        followed.borrow().is_empty(),
+        "past the text is not the link"
+    );
+    // The text is.
+    let at = first_glyph(&vcx, &editor);
+    click(&mut vcx, at, at);
+    assert_eq!(
+        *followed.borrow(),
+        vec![LinkTarget::Url("https://example.com".into())]
+    );
+}

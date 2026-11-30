@@ -2009,6 +2009,19 @@ mod fence_indented_code_tests {
         let list = "- item\n\n    continued paragraph\n";
         assert_eq!(fence_indented_code(list), list);
     }
+
+    #[test]
+    fn frontmatter_is_metadata_not_code() {
+        let yaml = "---\n    title: Hello\n---\n\nBody\n";
+        assert_eq!(fence_indented_code(yaml), yaml);
+        let toml = "+++\n# a comment\n\n    title = \"Hello\"\n+++\n\nBody\n";
+        assert_eq!(fence_indented_code(toml), toml);
+        // The body after it is still read.
+        assert_eq!(
+            fence_indented_code("---\na: b\n---\n\n    code\n"),
+            "---\na: b\n---\n\n```\ncode\n```\n"
+        );
+    }
 }
 
 fn markdown_paste(state: EditorState, cursor: usize, text: &str, internal: bool) -> EditorState {
