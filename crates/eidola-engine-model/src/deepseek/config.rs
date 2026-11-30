@@ -776,8 +776,12 @@ impl DsConfig {
         let drafter = if f.dspark_block_size == 0 || f.n_mtp_layers == 0 {
             None
         } else {
+            // The reference concatenates the target layers' states in layer
+            // order, so a list in any other order, or naming a layer twice,
+            // does not say what the drafter reads.
             if f.dspark_target_layer_ids.is_empty()
                 || f.dspark_target_layer_ids.iter().any(|l| *l >= f.n_layers)
+                || !f.dspark_target_layer_ids.is_sorted_by(|a, b| a < b)
             {
                 return invalid(format!(
                     "drafter target layers {:?}",
@@ -788,6 +792,12 @@ impl DsConfig {
                 || f.dspark_markov_rank == 0
             {
                 return invalid("drafter input width or Markov rank".into());
+            }
+            if f.dspark_noise_token_id as usize >= f.vocab_size {
+                return invalid(format!(
+                    "drafter noise token {} outside the vocabulary of {}",
+                    f.dspark_noise_token_id, f.vocab_size
+                ));
             }
             let n_routed = if f.dspark_n_routed_experts > 0 {
                 f.dspark_n_routed_experts

@@ -384,6 +384,7 @@ impl QwenConfig {
             },
         )?;
 
+        require(t.num_hidden_layers > 0, || invalid("no layers"))?;
         require(t.num_hidden_layers == t.layer_types.len(), || {
             invalid(format!(
                 "num_hidden_layers {} with {} layer_types",
@@ -452,6 +453,7 @@ impl QwenConfig {
 
         require(
             t.linear_num_key_heads > 0
+                && t.linear_num_value_heads > 0
                 && t.linear_num_value_heads
                     .is_multiple_of(t.linear_num_key_heads),
             || {
