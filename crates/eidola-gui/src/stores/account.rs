@@ -481,12 +481,12 @@ impl AccountStore {
         });
     }
 
-    /// Verify an *existing* account entered by the user: set its credentials
-    /// on `backend`, then fetch its balance. On success the credentials stay
-    /// configured (the user has now linked their account); on failure they
-    /// are rolled back so a bad ID/secret attempt doesn't strand broken
-    /// credentials. The caller (onboarding "existing account" slide) awaits
-    /// the returned receiver in its own task slot. `None` on a stub.
+    /// Verify an *existing* account entered by the user: its balance is read
+    /// with the candidate credentials, and they are linked to `backend` only
+    /// if that succeeds (`AppCore::link_verified_account`) — a refused pair
+    /// is never written, so a setup left while the check is out sees no
+    /// account. The caller (onboarding "existing account" slide) awaits the
+    /// returned receiver in its own task slot. `None` on a stub.
     pub fn request_verify_account(
         &self,
         backend: &str,
@@ -500,16 +500,9 @@ impl AccountStore {
         core.runtime().handle().clone().spawn(async move {
             let result = async {
                 core.enter_account_setup(&backend, ticket).await?;
-                core.set_account_credentials(&backend, id, secret).await?;
-                match core.account_balances(&backend).await {
-                    Ok(balances) => Ok(balances),
-                    Err(e) => {
-                        // Undo the just-written credentials so the profile is
-                        // unchanged after a failed verification attempt.
-                        let _ = core.reset_account(&backend).await;
-                        Err(e)
-                    }
-                }
+                // Checked before anything is written: a refused pair never
+                // reaches the profile (`AppCore::link_verified_account`).
+                core.link_verified_account(&backend, id, secret).await
             }
             .await;
             let _ = tx.send(result);

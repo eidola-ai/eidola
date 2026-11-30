@@ -343,6 +343,82 @@ fn acceptance_submits_the_presented_snapshot_not_a_fresh_read() {
     );
 }
 
+/// **A creation still on its way when its setup is left**: the leave turns
+/// the disabled gateway off (there is no account yet), and the creation
+/// that then lands links the account, which turns the gateway back on — the
+/// account is for it. One the gateway refuses leaves it off, with no account.
+#[test]
+fn a_creation_landing_after_its_setup_was_left() {
+    for created in [true, false] {
+        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = reqwest::Client::builder().build().expect("plain client");
+        let core = AppCore::with_test_http_client(
+            dir.path().to_path_buf(),
+            dir.path().join("data"),
+            client,
+        )
+        .expect("open core");
+        let server = core.runtime().block_on(async {
+            let server = MockServer::start().await;
+            let answer = if created {
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "account_id": ACCOUNT_ID,
+                    "secret": "mock-secret",
+                    "created_at": "2025-01-01T00:00:00Z",
+                }))
+            } else {
+                ResponseTemplate::new(500)
+            };
+            Mock::given(method("POST"))
+                .and(path("/v1/account"))
+                .respond_with(answer.set_delay(std::time::Duration::from_millis(300)))
+                .mount(&server)
+                .await;
+            server
+        });
+        let rt = core.runtime();
+        rt.block_on(core.set_base_url("eidola", server.uri()))
+            .expect("set base url");
+        rt.block_on(core.set_backend_enabled("eidola".into(), false))
+            .expect("off");
+        let enabled = |core: &AppCore| {
+            core.runtime()
+                .block_on(core.list_backends())
+                .unwrap()
+                .iter()
+                .any(|b| b.id == "eidola" && b.enabled)
+        };
+        let t = core.account_setup_ticket();
+        assert!(rt.block_on(core.enter_account_setup("eidola", t)).unwrap());
+        let left = core.account_setup_ticket();
+        let (result, off_while_creating) = rt.block_on(async {
+            tokio::join!(core.account_create("eidola", Vec::new()), async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                core.leave_account_setup("eidola", left).await.unwrap();
+                !core
+                    .list_backends()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.id == "eidola" && b.enabled)
+            })
+        });
+        assert!(off_while_creating, "left with no account yet: off");
+        assert_eq!(result.is_ok(), created);
+        let has = rt
+            .block_on(core.account_state("eidola"))
+            .unwrap()
+            .has_account();
+        assert_eq!(has, created);
+        assert_eq!(
+            enabled(&core),
+            created,
+            "created={created}: on with the account that came of it, off without"
+        );
+    }
+}
+
 #[test]
 fn account_creation_records_only_what_the_caller_presented() {
     let h = Harness::start(&[(TOS, 1)]);

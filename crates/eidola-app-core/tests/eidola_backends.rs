@@ -659,6 +659,110 @@ fn account_setup_turns_a_disabled_gateway_on_and_off_again() {
     });
 }
 
+/// **A link waiting on its check is not an account.** The credentials are
+/// written only once the gateway answers for them
+/// (`link_verified_account`), so a setup left while the check is out sees no
+/// account and turns the gateway off; a check that passes afterwards links
+/// the account and turns it back on, one that fails leaves it off and the
+/// profile without them. A refused check with no leave yet writes nothing,
+/// and the leave that follows turns the gateway off.
+#[test]
+fn a_link_waiting_on_its_check_is_not_an_account() {
+    for refused in [false, true] {
+        run(move || {
+            let (_mock_a, _mock_b, core, _dir) = two_backends(
+                mid_epoch(),
+                MockConfig {
+                    balances_refused: refused,
+                    // Long enough that the leave lands while the check is out.
+                    balances_delay: std::time::Duration::from_millis(300),
+                    ..mid_epoch()
+                },
+            );
+            let rt = core.runtime();
+            let enabled = |core: &AppCore| {
+                core.runtime()
+                    .block_on(core.list_backends())
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.id == OTHER && b.enabled)
+            };
+            let linked = |core: &AppCore| {
+                core.runtime()
+                    .block_on(core.account_state(OTHER))
+                    .unwrap()
+                    .has_account()
+            };
+            let link = || {
+                core.link_verified_account(
+                    OTHER,
+                    "00000000-0000-0000-0000-000000000001".into(),
+                    "mock-secret".into(),
+                )
+            };
+            rt.block_on(core.set_backend_enabled(OTHER.into(), false))
+                .unwrap();
+
+            // Left while the check is out.
+            let t = core.account_setup_ticket();
+            rt.block_on(core.enter_account_setup(OTHER, t)).unwrap();
+            let left = core.account_setup_ticket();
+            let (checked, gone) = rt.block_on(async {
+                tokio::join!(link(), async {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let gone = core.leave_account_setup(OTHER, left).await;
+                    // The check is still out: no account yet, so it is off.
+                    let off = !core
+                        .list_backends()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|b| b.id == OTHER && b.enabled);
+                    (gone, off)
+                })
+            });
+            let (gone, off_while_checking) = gone;
+            gone.unwrap();
+            assert!(
+                off_while_checking,
+                "a link waiting on its check is not an account"
+            );
+            assert_eq!(
+                checked.is_ok(),
+                linked(&core),
+                "linked exactly when it checked out"
+            );
+            assert_eq!(
+                enabled(&core),
+                linked(&core),
+                "refused={refused}: on with the account, off without one"
+            );
+            if refused {
+                assert!(!linked(&core), "a refused pair is never written");
+            }
+
+            // Refused or not, with no leave yet: then the leave.
+            if linked(&core) {
+                rt.block_on(core.reset_account(OTHER)).unwrap();
+                rt.block_on(core.set_backend_enabled(OTHER.into(), false))
+                    .unwrap();
+            }
+            let t = core.account_setup_ticket();
+            rt.block_on(core.enter_account_setup(OTHER, t)).unwrap();
+            let checked = rt.block_on(link());
+            assert_eq!(checked.is_ok(), !refused);
+            assert_eq!(linked(&core), !refused);
+            rt.block_on(core.leave_account_setup(OTHER, core.account_setup_ticket()))
+                .unwrap();
+            assert_eq!(
+                enabled(&core),
+                !refused,
+                "refused={refused}: left after the check, on only with the account"
+            );
+        });
+    }
+}
+
 /// **Removing a backend the catalog describes tells the roster's surfaces**,
 /// since the notices of a participant on it stop applying; a backend write
 /// that leaves which backends the catalog describes as it was does not.

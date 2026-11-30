@@ -657,6 +657,12 @@ pub struct MockConfig {
     pub refund: RefundMode,
     /// Account available balance returned by `/v1/account/balances`.
     pub balance: i64,
+    /// `/v1/account/balances` refuses every account `401`: credentials that
+    /// do not check out.
+    pub balances_refused: bool,
+    /// `/v1/account/balances` answers this long after it is asked: a check
+    /// that is still out while something else happens.
+    pub balances_delay: std::time::Duration,
     /// When set, `GET /v1/models` responds with this HTTP status instead of the
     /// pricing catalog — simulating a `prepare_turn` setup failure (the fetch
     /// the original PR #218 screenshot failed on) before the turn's own error
@@ -1047,6 +1053,8 @@ impl Default for MockConfig {
             summary: SummaryBehavior::Passthrough,
             refund: RefundMode::Succeed,
             balance: 10_000_000,
+            balances_refused: false,
+            balances_delay: std::time::Duration::ZERO,
             models_status: None,
             catalog_omits: catalog_omissions(),
             tool_script: tool_script(),
@@ -2173,6 +2181,10 @@ async fn handle_conn(
             write_json(&mut stream, 200, &keys_body(&issuer, &config)).await?;
         }
         ("GET", "/v1/account/balances") => {
+            tokio::time::sleep(config.balances_delay).await;
+            if config.balances_refused {
+                return write_json(&mut stream, 401, &error_body("unknown account")).await;
+            }
             let body = serde_json::json!({
                 "available": config.balance,
                 "pools": [{ "amount": config.balance, "source": "mock", "expires_at": null }],

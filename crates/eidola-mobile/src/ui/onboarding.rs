@@ -121,6 +121,20 @@ impl OnboardingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // **Leaving the account steps is this screen's lifetime**, not any
+        // one control's: however it goes — its own back or finish, the
+        // system's back gesture popping it, the stack reset to the Library —
+        // its release leaves them, so a gateway they turned on goes off again
+        // unless an account came of them. (A process that ends with it on
+        // screen, the webview torn down or reloaded for an update, runs
+        // nothing: the gateway stays on with no account, so the first run
+        // opens again, where the reader was.)
+        cx.on_release(|this: &mut Self, cx| {
+            this.stores
+                .account
+                .update(cx, |a, cx| a.leave_account_steps(cx));
+        })
+        .detach();
         // The account operations are the store's (navigation cancels none of
         // them); this screen follows their outcomes.
         cx.observe(&stores.account, |this, account, cx| {
@@ -196,9 +210,6 @@ impl OnboardingView {
             window.dismiss_virtual_keyboard();
             cx.notify();
         } else {
-            self.stores
-                .account
-                .update(cx, |a, cx| a.leave_account_steps(cx));
             cx.emit(NavEvent::Back);
         }
     }
@@ -212,9 +223,6 @@ impl OnboardingView {
     /// The first run is over: to the Library at launch, back where it was
     /// opened from otherwise.
     fn finish(&mut self, cx: &mut Context<Self>) {
-        self.stores
-            .account
-            .update(cx, |a, cx| a.leave_account_steps(cx));
         cx.emit(match self.start {
             OnboardingStart::Welcome => NavEvent::Home,
             OnboardingStart::Choose | OnboardingStart::AcceptTerms => NavEvent::Back,

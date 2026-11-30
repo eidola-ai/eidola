@@ -375,15 +375,12 @@ impl AccountStore {
         self.create_outcome.as_ref()
     }
 
-    /// Link an existing account: set its credentials, then read its balance;
-    /// a refused check rolls the credentials back, so a bad attempt leaves the
-    /// profile as it was.
-    ///
-    /// **The check and its rollback are one operation, owned here**: the
-    /// credentials are written before the balance is read, so a reader who
-    /// leaves the screen while the read is out must not take the rollback
-    /// with them (an unchecked pair would stay configured, and the first run
-    /// would never open again). Refused while one is running.
+    /// Link an existing account: its balance is read with the candidate
+    /// credentials, and they are written only if the check passes
+    /// (`AppCore::link_verified_account`), so a bad attempt leaves the profile
+    /// as it was and a reader who leaves while the check is out leaves no
+    /// account behind. The operation is the store's, not a screen's. Refused
+    /// while one is running.
     pub fn link(&mut self, id: String, secret: String, cx: &mut Context<Self>) -> bool {
         if self.identity_busy() {
             return false;
@@ -394,17 +391,9 @@ impl AccountStore {
         self.link_task = Some(cx.spawn(async move |this, cx| {
             let result = async {
                 core.enter_account_setup(EIDOLA_BACKEND, ticket).await?;
-                core.set_account_credentials(EIDOLA_BACKEND, id, secret)
-                    .await?;
-                match core.account_balances(EIDOLA_BACKEND).await {
-                    Ok(balances) => Ok(balances),
-                    Err(e) => {
-                        if let Err(reset) = core.reset_account(EIDOLA_BACKEND).await {
-                            log::error!("could not roll back a refused link: {reset}");
-                        }
-                        Err(e)
-                    }
-                }
+                // Checked before anything is written: a refused pair never
+                // reaches the profile (`AppCore::link_verified_account`).
+                core.link_verified_account(EIDOLA_BACKEND, id, secret).await
             }
             .await;
             this.update(cx, |this, cx| {

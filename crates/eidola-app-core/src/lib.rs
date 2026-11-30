@@ -4441,14 +4441,50 @@ impl Inner {
     }
 
     async fn account_balances(&self, backend: &str) -> Result<BalancesResult, AppError> {
+        let (id, secret) = self.require_credentials(backend).await?;
+        self.account_balances_as(backend, &id, secret.expose())
+            .await
+    }
+
+    /// See [`AppCore::link_verified_account`].
+    async fn link_verified_account(
+        &self,
+        backend: &str,
+        id: &str,
+        secret: &str,
+    ) -> Result<BalancesResult, AppError> {
+        let already = || AppError::Config {
+            message: "account credentials already configured — reset first".into(),
+        };
+        if id.is_empty() || secret.is_empty() {
+            return Err(AppError::Config {
+                message: "an account id and secret are both required".into(),
+            });
+        }
+        if self.account_state(backend).await?.has_account() {
+            return Err(already());
+        }
+        let balances = self.account_balances_as(backend, id, secret).await?;
+        if !self.link_account(backend, id, secret).await? {
+            return Err(already());
+        }
+        Ok(balances)
+    }
+
+    /// `backend`'s balance as the account `id` / `secret` sees it, whether or
+    /// not those are the credentials it holds.
+    async fn account_balances_as(
+        &self,
+        backend: &str,
+        id: &str,
+        secret: &str,
+    ) -> Result<BalancesResult, AppError> {
         let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
-        let (id, secret) = self.require_credentials(backend).await?;
-
         let client = self.build_client(&eidola, None).await?;
         let resp = client
             .get(format!("{base_url}/v1/account/balances"))
-            .basic_auth(&id, Some(secret.expose()))
+            .basic_auth(id, Some(secret))
             .send()
             .await
             .map_err(AppError::from_request)?;
@@ -13446,9 +13482,6 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Unlink `backend`'s account. The wallet's credentials stay: they are
-    /// spendable without an account. Emits [`Change::Config`] when one was
-    /// linked.
     /// A ticket for one step of a reader's account setup
     /// ([`Self::enter_account_setup`], [`Self::leave_account_setup`]). Taken
     /// synchronously, at the moment the reader acts, so the order of the
@@ -13496,6 +13529,32 @@ impl AppCore {
             .map_err(join_err)?
     }
 
+    /// Link an existing account to `backend` **only once its credentials
+    /// have been checked**: its balance is read with them, and they are
+    /// written to the profile only if the gateway answers for them. A wrong
+    /// secret is never stored, not even for the length of the check, so
+    /// there is no window in which the backend holds an account that is not
+    /// one — and an account setup left while the check is out sees no
+    /// account and turns the backend off, as it should; a check that passes
+    /// afterwards links it, which turns it back on (`link_account`). Answers
+    /// the balance read. Refused where an account is linked already.
+    pub async fn link_verified_account(
+        &self,
+        backend: &str,
+        id: String,
+        secret: String,
+    ) -> Result<BalancesResult, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.link_verified_account(&backend, &id, &secret).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Unlink `backend`'s account. The wallet's credentials stay: they are
+    /// spendable without an account. Emits [`Change::Config`] when one was
+    /// linked.
     pub async fn reset_account(&self, backend: &str) -> Result<(), AppError> {
         let inner = self.inner.clone();
         let backend = backend.to_string();
