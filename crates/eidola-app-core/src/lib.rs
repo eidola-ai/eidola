@@ -2698,6 +2698,10 @@ struct Inner {
     /// debounce that keeps an exchange (the post, then the answer it draws)
     /// from summarizing the same branch twice.
     summary_triggers: Mutex<std::collections::HashMap<String, i64>>,
+    /// `(space id, branch root item id)` → the branch tip a summary was last
+    /// attempted at and not written for. A branch is attempted once per tip,
+    /// whatever the attempt's outcome (see [`summaries`]).
+    summary_attempts: Mutex<std::collections::HashMap<(String, String), String>>,
     /// Serializes memory revisions (see [`memory`]). Two concurrent turns of
     /// one participant revising one block would otherwise both read the same
     /// tip and race the unique-successor index.
@@ -13399,6 +13403,7 @@ impl AppCore {
                 anchor_lookup_faults: std::sync::atomic::AtomicU32::new(0),
                 summary_gate: tokio::sync::Mutex::new(()),
                 summary_triggers: Mutex::new(std::collections::HashMap::new()),
+                summary_attempts: Mutex::new(std::collections::HashMap::new()),
                 memory_gate: tokio::sync::Mutex::new(()),
                 memory_enabled: std::sync::atomic::AtomicBool::new(false),
                 tools: std::sync::RwLock::new(tools::ToolRegistry::new()),

@@ -68,7 +68,9 @@
 //! behavior, not a surprise; what keeps it *bounded* is structural rather than
 //! a policy gate: generation is lazy, keyed on the branch tip (no regeneration
 //! without growth), skips branches too short to be worth a précis, and costs at
-//! most one call per branch that actually grew — and each of those calls
+//! most one call per branch that actually grew — an attempt that wrote nothing
+//! included, since the tip it was made at is remembered and not tried again in
+//! this process (see [`Inner::refresh_branch_summaries`]) — and each of those calls
 //! carries a *different* prompt, because the slice is head + tail rather than
 //! oldest-N (a fixed oldest-N slice would re-bill an identical prompt on every
 //! growth past the cap, and could only ever describe the branch's opening).
@@ -350,20 +352,44 @@ impl Inner {
 
         // Freshness is decided *before* the route is opened, so a pass with
         // nothing to do starts no engine and makes no request.
+        //
+        // **A tip is attempted once, whatever came of it.** A branch whose
+        // summary failed — the model refused, answered with nothing usable,
+        // or ran out of room before it said anything — is still unsummarized
+        // at the same tip, and every write anywhere in the space schedules a
+        // pass. Judged on the stored summary alone, each of those passes would
+        // send the identical prompt again, and on a remote model bill it, for
+        // as long as the branch sat still. So the attempt is the key's other
+        // half: a branch is stale when it has grown past both what is stored
+        // and what was last tried, and only growth — a new tip, a different
+        // prompt — earns another call. Kept in memory: a new process may try
+        // each tip once more.
+        let attempted = self
+            .summary_attempts
+            .lock()
+            .expect("summary attempts lock poisoned")
+            .clone();
         let stale: Vec<usize> = snapshot
             .branch_roots()
             .into_iter()
             .filter(|&idx| {
                 let key = snapshot.branch_key(idx);
+                let tried = (space_id.to_string(), key.root_item_id.clone());
                 key.posts >= MIN_BRANCH_POSTS
                     && !stored
                         .get(&key.root_item_id)
                         .is_some_and(|s| s.summarized_action_id == key.tip_action_id)
+                    && attempted.get(&tried) != Some(&key.tip_action_id)
             })
             .collect();
 
         for idx in stale {
             let key = snapshot.branch_key(idx);
+            let tried = (space_id.to_string(), key.root_item_id.clone());
+            self.summary_attempts
+                .lock()
+                .expect("summary attempts lock poisoned")
+                .insert(tried.clone(), key.tip_action_id.clone());
             let prompt = build_summary_prompt(&snapshot.branch_slice(
                 idx,
                 BRANCH_HEAD_POSTS,
@@ -406,6 +432,11 @@ impl Inner {
                 &summary,
             )
             .await?;
+            // Stored now, which answers freshness on its own.
+            self.summary_attempts
+                .lock()
+                .expect("summary attempts lock poisoned")
+                .remove(&tried);
             self.bus.emit(Change::Space(space_id.to_string()));
         }
         Ok(())

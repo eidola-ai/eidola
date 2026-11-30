@@ -892,6 +892,53 @@ fn a_failed_or_unusable_generation_degrades_silently() {
     }
 }
 
+/// **A failed attempt is not repeated until the branch grows.** The branch is
+/// still unsummarized at the same tip, and every write in the space schedules
+/// a pass; asking again would send the identical prompt — billed, on a remote
+/// model — on every one of them. Growth is a new tip and a different prompt,
+/// and gets one more attempt.
+#[test]
+fn a_failed_attempt_is_not_repeated_until_the_branch_grows() {
+    for behavior in [
+        SummaryBehavior::Fail(500),
+        SummaryBehavior::Reply(String::new()),
+    ] {
+        run(move || {
+            let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+                chat: ChatBehavior::OkStreaming,
+                summary: behavior,
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let fx = branched_space(&core);
+            use_utility_model(&core, &mock, &fx.space, chat_harness::ROUTER_MODEL);
+
+            summarize(&core, &fx.space);
+            summarize(&core, &fx.space);
+            assert_eq!(
+                summary_calls(&mock).len(),
+                1,
+                "an unchanged branch is attempted once"
+            );
+
+            core.runtime()
+                .block_on(core.post_reply(
+                    "And neap tides?".into(),
+                    Some(fx.space.clone()),
+                    Some(fx.branch_tail.clone()),
+                ))
+                .expect("grow the branch");
+            summarize(&core, &fx.space);
+            assert_eq!(
+                summary_calls(&mock).len(),
+                2,
+                "growth earns another attempt"
+            );
+            assert!(summary_actions(&core, &fx.space).is_empty());
+        });
+    }
+}
+
 // ===========================================================================
 // Cache doctrine + emissions
 // ===========================================================================
