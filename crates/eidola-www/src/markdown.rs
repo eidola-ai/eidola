@@ -506,7 +506,9 @@ fn typeset_math(events: &mut Vec<Event>) {
 /// Draw footnotes as the app does: a reference is its note's number in
 /// superscript digits, a link to the note; a note opens with its number
 /// where the `[^label]:` was. Numbers follow first appearance, a reference
-/// or a note — pulldown-cmark's order, and the app's.
+/// or a note — pulldown-cmark's order, and the app's. A note's id is its
+/// number (`fn-1`), which no two notes share; a slug of the label is not,
+/// since `[^a.b]` and `[^ab]` slug alike.
 fn number_footnotes(events: &mut Vec<Event>) {
     let mut labels: Vec<String> = Vec::new();
     let mut number = |label: &str| match labels.iter().position(|l| l == label) {
@@ -516,24 +518,22 @@ fn number_footnotes(events: &mut Vec<Event>) {
             labels.len()
         }
     };
-    let id = |label: &str| format!("fn-{}", slugify(label));
     let mut pending_label: Option<String> = None;
     let mut i = 0;
     while i < events.len() {
         match &events[i] {
             Event::FootnoteReference(label) => {
+                let n = number(label);
                 let html = format!(
-                    "<a class=\"footnote-ref\" href=\"#{}\">{}</a>",
-                    id(label),
-                    superscript(number(label))
+                    "<a class=\"footnote-ref\" href=\"#fn-{n}\">{}</a>",
+                    superscript(n)
                 );
                 events[i] = Event::InlineHtml(CowStr::from(html));
             }
             Event::Start(Tag::FootnoteDefinition(label)) => {
                 let n = number(label);
                 events[i] = Event::Html(CowStr::from(format!(
-                    "<div class=\"footnote-definition\" id=\"{}\">",
-                    id(label)
+                    "<div class=\"footnote-definition\" id=\"fn-{n}\">"
                 )));
                 pending_label = Some(format!("{} ", superscript(n)));
             }
@@ -1048,17 +1048,26 @@ mod tests {
         let r = render("Text[^b] and[^a].\n\n[^a]: Alpha.\n[^b]: Beta.\n", "").unwrap();
         assert!(
             r.html
-                .contains("Text<a class=\"footnote-ref\" href=\"#fn-b\">¹</a> and<a class=\"footnote-ref\" href=\"#fn-a\">²</a>."),
+                .contains("Text<a class=\"footnote-ref\" href=\"#fn-1\">¹</a> and<a class=\"footnote-ref\" href=\"#fn-2\">²</a>."),
             "{}",
             r.html
         );
         assert!(
             r.html
-                .contains("<div class=\"footnote-definition\" id=\"fn-a\">\n<p>² Alpha.</p>"),
+                .contains("<div class=\"footnote-definition\" id=\"fn-2\">\n<p>² Alpha.</p>"),
             "{}",
             r.html
         );
         assert!(r.html.contains("<p>¹ Beta.</p>"), "{}", r.html);
+    }
+
+    #[test]
+    fn two_notes_whose_labels_slug_alike_keep_their_own_ids() {
+        let r = render("A[^a.b] and B[^ab].\n\n[^a.b]: One.\n[^ab]: Two.\n", "").unwrap();
+        assert!(r.html.contains("href=\"#fn-1\">¹</a>"), "{}", r.html);
+        assert!(r.html.contains("href=\"#fn-2\">²</a>"), "{}", r.html);
+        assert!(r.html.contains("id=\"fn-1\">\n<p>¹ One."), "{}", r.html);
+        assert!(r.html.contains("id=\"fn-2\">\n<p>² Two."), "{}", r.html);
     }
 
     #[test]
