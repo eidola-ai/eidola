@@ -209,21 +209,6 @@ pub fn pinned_sum(x: &[f64]) -> f64 {
     total
 }
 
-/// [`pinned_sum`] of the entries `keep` selects (the others count as 0).
-fn pinned_sum_where(x: &[f64], keep: impl Fn(usize) -> bool) -> f64 {
-    let mut total = 0.0;
-    for (c, chunk) in x.chunks(SUM_CHUNK).enumerate() {
-        let mut s = 0.0;
-        for (j, &v) in chunk.iter().enumerate() {
-            if keep(c * SUM_CHUNK + j) {
-                s += v;
-            }
-        }
-        total += s;
-    }
-    total
-}
-
 /// Coefficients `1 / k!` (correctly rounded) of the degree-13 Taylor polynomial of `e^r`.
 const EXP_COEFFS: [u64; 14] = [
     0x3ff0000000000000,
@@ -377,26 +362,40 @@ pub fn processed_probs(logits: Logits<'_>, params: &SamplingParams) -> Vec<f64> 
     if !filtering {
         return p;
     }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+    // The filters keep a prefix of the rank order, and read the order only as far as
+    // the prefix they settle on, so it is ranked only that far (`Ranks`).
+    let mut ranks = Ranks::new(&p);
     let mut keep = n;
     if params.top_k > 0 {
         keep = keep.min(params.top_k as usize);
     }
-    // rank[i]: position of id i in `order`.
-    let mut rank = vec![0usize; n];
-    for (r, &i) in order.iter().enumerate() {
-        rank[i] = r;
-    }
     if params.top_p < 1.0 {
-        let mass = pinned_sum_where(&p, |i| rank[i] < keep);
+        let mass = if keep == n {
+            pinned_sum(&p)
+        } else {
+            ranks.mass(keep)
+        };
         let target = params.top_p as f64 * mass;
         // The mass of the first `r` ranks grows with `r`: binary search for the
         // shortest prefix reaching the target (the whole kept set always does).
         let (mut lo, mut hi) = (1usize, keep);
+        // That shortest prefix is usually far shorter than the kept set, so its end is
+        // first bracketed from below, which ranks only a little past it. Growth is what
+        // makes any search order find the same prefix, and it holds when no
+        // probability is NaN; a row with one is searched by bisection alone.
+        if p.iter().all(|v| *v >= 0.0) {
+            let mut m = hi.min(ranks.step_past(0));
+            while m < hi && ranks.mass(m) < target {
+                lo = m + 1;
+                m = hi.min(ranks.step_past(m));
+            }
+            hi = m;
+        }
+        // Every prefix the bisection weighs is within the first `hi` ranks.
+        ranks.through(hi);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if pinned_sum_where(&p, |i| rank[i] < mid) >= target {
+            if ranks.mass(mid) >= target {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -405,16 +404,138 @@ pub fn processed_probs(logits: Logits<'_>, params: &SamplingParams) -> Vec<f64> 
         keep = lo.max(1);
     }
     if params.min_p > 0.0 {
-        let floor = params.min_p as f64 * p[order[0]];
-        let cut = order[..keep].iter().take_while(|&&i| p[i] >= floor).count();
+        let floor = params.min_p as f64 * p[ranks.at(0)];
+        let mut cut = 0;
+        while cut < keep && p[ranks.at(cut)] >= floor {
+            cut += 1;
+        }
         keep = cut.max(1);
     }
+    if keep == n {
+        let mass = pinned_sum(&p);
+        return p.iter().map(|v| v / mass).collect();
+    }
     let mut out = vec![0.0f64; n];
-    let mass = pinned_sum_where(&p, |i| rank[i] < keep);
-    for &i in &order[..keep] {
+    let mass = ranks.mass(keep);
+    for &i in ranks.first(keep) {
         out[i] = p[i] / mass;
     }
     out
+}
+
+/// Ranks ranked at first, when a filter reads the order.
+const RANK_STEP: usize = 256;
+
+/// How many times further each extension ranks than the last.
+const RANK_GROWTH: usize = 16;
+
+/// An extension past this fraction of the row ranks all of it: selecting a prefix that
+/// long costs about what sorting the row does.
+const RANK_ALL_PAST: usize = 16;
+
+/// The rank order of a probability row, `(p descending, id ascending)`, materialized
+/// only as far as it is read: a prefix of `order` holds the first ranks in order, and
+/// the rest of `order` holds every other id, unranked. What a filter reads of the order
+/// (the id at a rank, the ids of the first `m` ranks, their mass) is the same as from
+/// the whole row sorted, because the order is total: the first `m` ranks are one set,
+/// in one order, however they are found.
+struct Ranks<'a> {
+    p: &'a [f64],
+    order: Vec<usize>,
+    /// `order[..ranked]` are ranks `0..ranked`.
+    ranked: usize,
+    /// `(id, rank)` of the ranked ids, ascending by id: the order sums run in.
+    by_id: Vec<(usize, usize)>,
+}
+
+impl<'a> Ranks<'a> {
+    fn new(p: &'a [f64]) -> Self {
+        Self {
+            p,
+            order: (0..p.len()).collect(),
+            ranked: 0,
+            by_id: Vec::new(),
+        }
+    }
+
+    /// Ranks the first `m` ids, if fewer are ranked.
+    fn through(&mut self, m: usize) {
+        if m <= self.ranked {
+            return;
+        }
+        let p = self.p;
+        let by_rank = |a: &usize, b: &usize| p[*b].total_cmp(&p[*a]).then(a.cmp(b));
+        let rest = &mut self.order[self.ranked..];
+        let more = m - self.ranked;
+        if more < rest.len() {
+            rest.select_nth_unstable_by(more - 1, by_rank);
+        }
+        rest[..more].sort_unstable_by(by_rank);
+        self.ranked = m;
+        if m == p.len() {
+            self.by_id = vec![(0, 0); m];
+            for (r, &i) in self.order.iter().enumerate() {
+                self.by_id[i] = (i, r);
+            }
+        } else {
+            self.by_id.clear();
+            self.by_id
+                .extend(self.order[..m].iter().enumerate().map(|(r, &i)| (i, r)));
+            self.by_id.sort_unstable();
+        }
+    }
+
+    /// How far to rank next, from `m` ranks: [`RANK_GROWTH`] times as far, or the whole
+    /// row once that is a sizeable part of it.
+    fn step_past(&self, m: usize) -> usize {
+        let n = self.p.len();
+        let step = (m * RANK_GROWTH).max(RANK_STEP);
+        if step > n / RANK_ALL_PAST { n } else { step }
+    }
+
+    /// The id at rank `r`, ranking a step further when `r` is past the ranked prefix.
+    fn at(&mut self, r: usize) -> usize {
+        if r >= self.ranked {
+            self.through(self.step_past(self.ranked).max(r + 1));
+        }
+        self.order[r]
+    }
+
+    /// The ids of the first `m` ranks, in rank order.
+    fn first(&mut self, m: usize) -> &[usize] {
+        self.through(m);
+        &self.order[..m]
+    }
+
+    /// The [`pinned_sum`] of the first `m` ranks' probabilities, every other id counting
+    /// as 0: each chunk's kept entries summed left to right, then the chunk sums left
+    /// to right. A chunk with nothing kept is passed over, which changes no bit: its
+    /// sum would be `+0`, and the running total, which starts at `+0` and only ever has
+    /// sums added to it, is never `-0`.
+    fn mass(&mut self, m: usize) -> f64 {
+        self.through(m);
+        let mut total = 0.0;
+        let mut chunk = None;
+        let mut s = 0.0;
+        for &(i, r) in &self.by_id {
+            if r >= m {
+                continue;
+            }
+            let c = i / SUM_CHUNK;
+            if chunk != Some(c) {
+                if chunk.is_some() {
+                    total += s;
+                }
+                chunk = Some(c);
+                s = 0.0;
+            }
+            s += self.p[i];
+        }
+        if chunk.is_some() {
+            total += s;
+        }
+        total
+    }
 }
 
 /// Inverse-CDF draw in vocabulary order (step 7), with the pinned chunked prefix sums.
@@ -534,6 +655,229 @@ fn argmax_f64(p: &[f64]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`pinned_sum`] of the entries `keep` selects (the others count as 0), by its
+    /// definition: every chunk visited, every entry tested.
+    fn pinned_sum_where(x: &[f64], keep: impl Fn(usize) -> bool) -> f64 {
+        let mut total = 0.0;
+        for (c, chunk) in x.chunks(SUM_CHUNK).enumerate() {
+            let mut s = 0.0;
+            for (j, &v) in chunk.iter().enumerate() {
+                if keep(c * SUM_CHUNK + j) {
+                    s += v;
+                }
+            }
+            total += s;
+        }
+        total
+    }
+
+    /// Steps 1 to 6 of the definition, literally: the whole row sorted into rank order,
+    /// every mass a pinned sum over the whole vocabulary, top-p by bisection over the
+    /// kept ranks.
+    fn processed_probs_by_definition(logits: Logits<'_>, params: &SamplingParams) -> Vec<f64> {
+        let n = logits.len();
+        let mut p = vec![0.0f64; n];
+        if params.is_greedy() {
+            p[argmax(logits) as usize] = 1.0;
+            return p;
+        }
+        let logits = logits.as_slice();
+        let t = params.temperature as f64;
+        let max = logits
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &v| m.max(v as f64 / t));
+        for (pi, &l) in p.iter_mut().zip(logits) {
+            *pi = det_exp((l as f64 / t) - max);
+        }
+        let sum = pinned_sum(&p);
+        for pi in &mut p {
+            *pi /= sum;
+        }
+        if !(params.top_k > 0 || params.top_p < 1.0 || params.min_p > 0.0) {
+            return p;
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+        let mut keep = n;
+        if params.top_k > 0 {
+            keep = keep.min(params.top_k as usize);
+        }
+        let mut rank = vec![0usize; n];
+        for (r, &i) in order.iter().enumerate() {
+            rank[i] = r;
+        }
+        if params.top_p < 1.0 {
+            let mass = pinned_sum_where(&p, |i| rank[i] < keep);
+            let target = params.top_p as f64 * mass;
+            let (mut lo, mut hi) = (1usize, keep);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if pinned_sum_where(&p, |i| rank[i] < mid) >= target {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            keep = lo.max(1);
+        }
+        if params.min_p > 0.0 {
+            let floor = params.min_p as f64 * p[order[0]];
+            let cut = order[..keep].iter().take_while(|&&i| p[i] >= floor).count();
+            keep = cut.max(1);
+        }
+        let mut out = vec![0.0f64; n];
+        let mass = pinned_sum_where(&p, |i| rank[i] < keep);
+        for &i in &order[..keep] {
+            out[i] = p[i] / mass;
+        }
+        out
+    }
+
+    /// Ranking a row only as far as the filters read it changes no bit of any
+    /// probability, and so no token: over rows of every shape that matters (flat,
+    /// peaked, tied, masked, shorter and longer than a sum chunk and than each ranking
+    /// step, and rows no model should produce) and every combination of filters, the
+    /// distribution equals the definition's, computed by sorting the whole row, and a
+    /// draw from it is the same id.
+    #[test]
+    fn processed_probs_equal_the_definition_bit_for_bit() {
+        let mut state = 0x5eed_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            mix64(state)
+        };
+        let unit = |w: u64| (w >> 11) as f32 / (1u64 << 53) as f32;
+        let sizes = [
+            1,
+            2,
+            7,
+            255,
+            256,
+            257,
+            SUM_CHUNK - 1,
+            SUM_CHUNK,
+            SUM_CHUNK + 1,
+            3 * SUM_CHUNK + 17,
+            // The first ranking step is short of the whole row from here,
+            RANK_STEP * RANK_ALL_PAST + 1,
+            // and the second from here.
+            RANK_STEP * RANK_GROWTH * RANK_ALL_PAST + 7,
+        ];
+        let temperatures = [0.25f32, 1.0, 1.9];
+        let top_ps = [1.0f32, 0.9999, 0.95, 0.5, 0.02];
+        let min_ps = [0.0f32, 1e-12, 0.02, 0.4, 1.0];
+        let mut compared = 0u64;
+        let mut filtered_rows = 0u64;
+        for &n in &sizes {
+            for kind in 0..9 {
+                let row: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let u = unit(next());
+                        match kind {
+                            // Flat, as a model's tail is.
+                            0 => u * 4.0 - 2.0,
+                            // Peaked: a few ids far above the rest.
+                            1 => {
+                                if next() % 97 == 0 {
+                                    20.0 + u
+                                } else {
+                                    u
+                                }
+                            }
+                            // Tied: three distinct values.
+                            2 => (next() % 3) as f32,
+                            // All equal.
+                            3 => 1.5,
+                            // Masked ids among flat ones.
+                            4 => {
+                                if next() % 4 == 0 {
+                                    f32::NEG_INFINITY
+                                } else {
+                                    u * 10.0
+                                }
+                            }
+                            // One id holds nearly everything.
+                            5 => {
+                                if i == n / 2 {
+                                    60.0
+                                } else {
+                                    u
+                                }
+                            }
+                            // Rows outside the definition: every id masked, a NaN, an
+                            // infinity. The arithmetic is still the definition's.
+                            6 => f32::NEG_INFINITY,
+                            7 => {
+                                if i == n / 3 {
+                                    f32::NAN
+                                } else {
+                                    u
+                                }
+                            }
+                            _ => {
+                                if i == n / 3 {
+                                    f32::INFINITY
+                                } else {
+                                    u
+                                }
+                            }
+                        }
+                    })
+                    .collect();
+                let logits = Logits::new(&row, n as u32);
+                let top_ks = [
+                    0,
+                    1,
+                    2,
+                    40,
+                    255,
+                    256,
+                    257,
+                    n as u32 - 1,
+                    n as u32,
+                    n as u32 + 9,
+                ];
+                // Every combination for the short rows, a sample of them for the long.
+                let one_in = match n {
+                    n if n <= 2 * SUM_CHUNK => 1,
+                    n if n <= 8 * SUM_CHUNK => 6,
+                    _ => 30,
+                };
+                for &temperature in &temperatures {
+                    for &top_k in &top_ks {
+                        for &top_p in &top_ps {
+                            for &min_p in &min_ps {
+                                if next() % one_in != 0 {
+                                    continue;
+                                }
+                                let params =
+                                    SamplingParams::new(temperature, top_k, top_p, min_p, 3)
+                                        .unwrap();
+                                let got = processed_probs(logits, &params);
+                                let want = processed_probs_by_definition(logits, &params);
+                                assert_eq!(got.len(), want.len());
+                                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                                    assert_eq!(
+                                        g.to_bits(),
+                                        w.to_bits(),
+                                        "n {n}, row kind {kind}, id {i}, {params:?}"
+                                    );
+                                }
+                                let u = unit(next()) as f64;
+                                assert_eq!(sample_from(&got, u), sample_from(&want, u));
+                                compared += 1;
+                                let kept = want.iter().filter(|v| **v > 0.0).count();
+                                filtered_rows += u64::from(kept > 1 && kept < n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 20_000, "{compared}");
+        assert!(filtered_rows > 5_000, "{filtered_rows}");
+    }
 
     #[test]
     fn greedy_ties_go_low() {
