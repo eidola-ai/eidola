@@ -28,6 +28,11 @@ const ENGINE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// Poll interval against `/health` while the engine is loading.
 const ENGINE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How long a load waits for the engines it evicted to exit before starting
+/// its own anyway. A stopped engine is killed outright, so this bounds only a
+/// process that will not die; see [`await_exits`].
+const EVICTION_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Minimum interval between download-progress bus emissions.
 const PROGRESS_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -129,6 +134,11 @@ struct EngineEntry {
     /// Consumed by `unload` (map removal hands us ownership); the
     /// supervisor kills the child on receipt or on drop.
     shutdown: tokio::sync::oneshot::Sender<()>,
+    /// Resolves once this engine's supervisor has finished — its child
+    /// killed and reaped, or never started. The supervisor holds the other
+    /// half and lets it go when it returns; a load that evicts this engine
+    /// waits on it before starting its own ([`await_exits`]).
+    exited: tokio::sync::oneshot::Receiver<()>,
     /// Estimated resident footprint (file size + [`ENGINE_OVERHEAD_BYTES`])
     /// — the eviction planner's currency.
     footprint: u64,
@@ -227,6 +237,9 @@ struct Reserved {
     /// The port the engine is registered on, which the load must start it on:
     /// the one it asked for, unless another engine already holds that.
     port: u16,
+    /// The half of the entry's `exited` signal its supervisor holds for as
+    /// long as it runs.
+    exited: tokio::sync::oneshot::Sender<()>,
 }
 
 impl std::fmt::Debug for Reserved {
@@ -552,6 +565,7 @@ impl LocalRuntime {
             .filter_map(|victim| engines.remove_entry(&victim))
             .collect();
         let instance = EngineInstance::next();
+        let (exited_tx, exited) = tokio::sync::oneshot::channel();
         engines.insert(
             key.clone(),
             EngineEntry {
@@ -560,6 +574,7 @@ impl LocalRuntime {
                 context_tokens: LOCAL_CONTEXT_TOKENS,
                 ready: false,
                 shutdown,
+                exited,
                 footprint,
                 pinned: false,
                 last_used_ms: crate::now_ms(),
@@ -568,7 +583,14 @@ impl LocalRuntime {
                 sha256: sha256.to_string(),
             },
         );
-        Ok(Some((instance, Reserved { evicted, port })))
+        Ok(Some((
+            instance,
+            Reserved {
+                evicted,
+                port,
+                exited: exited_tx,
+            },
+        )))
     }
 
     /// **The gate every instance-scoped effect passes through**: run `f` while
@@ -917,6 +939,9 @@ impl LocalRuntime {
         sha256: &str,
     ) {
         let (tx, _rx) = tokio::sync::oneshot::channel();
+        // No supervisor runs for a test registration, so nothing holds its
+        // exit signal: it reads as already exited.
+        let (_, exited) = tokio::sync::oneshot::channel();
         let mut engines = self.engines.lock().expect("engines lock");
         let epoch = self.epoch_locked(backend_id);
         engines.insert(
@@ -927,6 +952,7 @@ impl LocalRuntime {
                 context_tokens: LOCAL_CONTEXT_TOKENS,
                 ready,
                 shutdown: tx,
+                exited,
                 footprint,
                 pinned,
                 last_used_ms,
@@ -1777,7 +1803,11 @@ impl Inner {
             // that load instead of double-spawning.
             return self.await_engine_ready(&key).await;
         };
-        let port = reserved.port;
+        let Reserved {
+            evicted,
+            port,
+            exited,
+        } = reserved;
         // Until the supervisor takes ownership at spawn, an error return
         // (or this future being dropped) must roll the reservation back —
         // this reservation, named by instance, never whatever holds the key
@@ -1796,11 +1826,25 @@ impl Inner {
 
         // The victims are already out of the registry (the reservation took
         // them), so nothing can lease one now; what is left is to stop them.
-        for (_, victim) in reserved.evicted {
+        let mut exits = Vec::with_capacity(evicted.len());
+        for (_, victim) in evicted {
             // The supervisor may already be gone (its child crashed); either
             // way the entry is out of the map, which is the visible state.
             let _ = victim.shutdown.send(());
+            exits.push(victim.exited);
             self.bus.emit(Change::LocalModels);
+        }
+        // **And they are gone before this engine starts.** The plan made room
+        // by subtracting their footprints; a signalled engine still holds its
+        // memory until its process is reaped, and two multi-gigabyte models
+        // resident together is the overcommit the budget exists to prevent —
+        // on a unified-memory Mac, the one that gets processes killed.
+        let outstanding = await_exits(exits, EVICTION_EXIT_WAIT).await;
+        if outstanding > 0 {
+            eprintln!(
+                "warning: {outstanding} evicted engine(s) had not exited after {}s; starting                  `{model_id}` anyway",
+                EVICTION_EXIT_WAIT.as_secs()
+            );
         }
 
         let mut command = tokio::process::Command::new(&engine);
@@ -1833,6 +1877,7 @@ impl Inner {
                 port,
                 http,
                 shutdown_rx,
+                exited,
                 ready_tx,
                 bus,
                 local,
@@ -2212,6 +2257,22 @@ async fn run_download(
 // Engine supervision
 // ============================================================================
 
+/// Wait until every evicted engine has exited — each `exit` resolving as its
+/// supervisor returns — or `budget` has passed, and return how many had not.
+async fn await_exits(
+    exits: Vec<tokio::sync::oneshot::Receiver<()>>,
+    budget: std::time::Duration,
+) -> usize {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut outstanding = 0;
+    for exit in exits {
+        if tokio::time::timeout_at(deadline, exit).await.is_err() {
+            outstanding += 1;
+        }
+    }
+    outstanding
+}
+
 /// Own a `llama-server` child for its whole life: spawn, poll `/health`
 /// until ready, then wait for shutdown or unexpected exit. Every state
 /// transition updates the engines map and emits [`Change::LocalModels`].
@@ -2221,12 +2282,16 @@ async fn supervise_engine(
     port: u16,
     http: crate::transport::Client,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+    exited: tokio::sync::oneshot::Sender<()>,
     ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
     bus: BroadcastSource,
     local: Arc<LocalRuntime>,
     key: EngineKey,
     instance: EngineInstance,
 ) {
+    // Held for this whole function and let go as it returns, on every path:
+    // that is what tells a load evicting this engine it is gone.
+    let _exited = exited;
     // Every map mutation below names `instance`, never the bare key: this
     // task can resume after its own entry was unloaded and a newer load
     // registered its engine under the same `(backend, slug)`, and a stale
@@ -2636,6 +2701,31 @@ mod tests {
             "a victim is out of the registry the moment it is chosen"
         );
         assert!(!runtime.engine_present(&("local".to_string(), "old".to_string())));
+    }
+
+    /// **A load starts its engine only once the engines it evicted are
+    /// gone.** Signalled is not stopped: a victim holds its memory until its
+    /// process is reaped, so the wait is on the supervisor finishing — and is
+    /// bounded, for a process that will not die.
+    #[tokio::test]
+    async fn a_load_waits_for_the_engines_it_evicted_to_exit() {
+        let (supervisor, exit) = tokio::sync::oneshot::channel::<()>();
+        let waiting = tokio::spawn(await_exits(vec![exit], std::time::Duration::from_secs(30)));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "a running victim is waited for");
+        drop(supervisor);
+        assert_eq!(
+            waiting.await.expect("joins"),
+            0,
+            "and released once it has exited"
+        );
+
+        let (_stuck, exit) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            await_exits(vec![exit], std::time::Duration::from_millis(20)).await,
+            1,
+            "one that never exits is waited for only as long as the budget"
+        );
     }
 
     /// **Two engines never share a port.** A load's port is picked before
