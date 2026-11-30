@@ -681,6 +681,9 @@ impl EngineRouter {
     }
 
     async fn probe_and_record(&self, model: &EngineModel, upstream: Arc<Upstream>) {
+        // Noted before the probe is sent: a result that comes back after the
+        // breaker opened again is about an upstream from before that.
+        let begun = upstream.breaker().opened();
         let outcome = match tokio::time::timeout(
             self.inner.config.probe_timeout,
             self.probe(model, &upstream),
@@ -690,10 +693,12 @@ impl EngineRouter {
             Ok(outcome) => outcome,
             Err(_) => Err("the probe timed out".to_string()),
         };
-        let was_routable = upstream.routable();
-        upstream
-            .breaker()
-            .on_probe(outcome.is_ok(), Instant::now(), &self.inner.config.breaker);
+        let takes_traffic = upstream.breaker().on_probe(
+            outcome.is_ok(),
+            begun,
+            Instant::now(),
+            &self.inner.config.breaker,
+        );
         // Each change is said once, with the upstream's labels and its node's
         // instance, which names the series the node exports.
         let labels = &upstream.labels;
@@ -706,7 +711,7 @@ impl EngineRouter {
             std::mem::replace(&mut *failure, outcome.as_ref().err().cloned())
         };
         match outcome {
-            Ok(()) if !was_routable => info!(
+            Ok(()) if takes_traffic => info!(
                 model = %model.pinned.id(),
                 deployment = %labels.deployment,
                 node = %labels.node,

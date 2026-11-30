@@ -2417,7 +2417,8 @@ async fn a_half_open_engine_takes_one_request_however_many_arrive() {
     {
         let up = upstream(&router, MODEL_A, &recovering.base_url);
         up.breaker().trip(Instant::now(), &config);
-        up.breaker().on_probe(true, Instant::now(), &config);
+        let begun = up.breaker().opened();
+        up.breaker().on_probe(true, begun, Instant::now(), &config);
         assert!(up.routable(), "half-open, its slot free");
     }
     recovering.set_mode(Mode::Hold);

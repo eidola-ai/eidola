@@ -77,6 +77,10 @@ pub struct Breaker {
     state: State,
     /// Half-open spells begun so far.
     spells: u64,
+    /// Times it has opened so far: what a probe notes when it begins
+    /// ([`Breaker::opened`]), so its result is not taken for news of an
+    /// opening it began before.
+    opened: u64,
 }
 
 impl Default for Breaker {
@@ -91,7 +95,14 @@ impl Breaker {
         Self {
             state: State::Unverified,
             spells: 0,
+            opened: 0,
         }
+    }
+
+    /// Times it has opened so far. A probe notes this when it begins and
+    /// hands it back with its result ([`Breaker::on_probe`]).
+    pub fn opened(&self) -> u64 {
+        self.opened
     }
 
     /// Whether a request could be admitted now: what ranking filters on. It
@@ -200,24 +211,38 @@ impl Breaker {
         }
     }
 
-    /// A probe's result.
-    pub fn on_probe(&mut self, ok: bool, now: Instant, config: &BreakerConfig) {
+    /// A probe's result, for a probe begun when the breaker had opened
+    /// `begun` times ([`Breaker::opened`]). Returns whether it made the
+    /// upstream take traffic it did not take before: a new upstream verified,
+    /// or an open one half-open.
+    ///
+    /// **A probe begun before the breaker last opened decides nothing.** It
+    /// was sent while the upstream was taking traffic, so its answer may
+    /// predate whatever opened it; taken as news, a pass would make the
+    /// upstream half-open before its backoff had run, and a failure would
+    /// double a backoff only just set.
+    pub fn on_probe(&mut self, ok: bool, begun: u64, now: Instant, config: &BreakerConfig) -> bool {
+        if begun != self.opened {
+            return false;
+        }
         if ok {
-            self.state = match self.state {
-                State::Unverified => State::Healthy { failures: 0 },
+            let (state, takes_traffic) = match self.state {
+                State::Unverified => (State::Healthy { failures: 0 }, true),
                 // A periodic probe does not reset the count of failed
                 // requests, nor the backoff: only a served request does.
-                kept @ (State::Healthy { .. } | State::HalfOpen { .. }) => kept,
+                kept @ (State::Healthy { .. } | State::HalfOpen { .. }) => (kept, false),
                 State::Open { backoff, .. } => {
                     self.spells += 1;
-                    State::HalfOpen {
+                    let half_open = State::HalfOpen {
                         backoff,
                         spell: self.spells,
                         taken: false,
-                    }
+                    };
+                    (half_open, true)
                 }
             };
-            return;
+            self.state = state;
+            return takes_traffic;
         }
         let backoff = match self.state {
             State::Open { backoff, .. } | State::HalfOpen { backoff, .. } => {
@@ -226,9 +251,11 @@ impl Breaker {
             State::Unverified | State::Healthy { .. } => config.initial_backoff,
         };
         self.open(now, backoff);
+        false
     }
 
     fn open(&mut self, now: Instant, backoff: Duration) {
+        self.opened += 1;
         self.state = State::Open {
             until: now + backoff,
             backoff,
@@ -239,6 +266,12 @@ impl Breaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe begun and answered with nothing in between.
+    fn probe(b: &mut Breaker, ok: bool, now: Instant) -> bool {
+        let begun = b.opened();
+        b.on_probe(ok, begun, now, &CONFIG)
+    }
 
     const CONFIG: BreakerConfig = BreakerConfig {
         failure_threshold: 3,
@@ -252,11 +285,11 @@ mod tests {
         let mut b = Breaker::new();
         assert!(!b.routable());
         assert!(b.probe_due(now));
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         assert!(b.routable());
 
         let mut failed = Breaker::new();
-        failed.on_probe(false, now, &CONFIG);
+        probe(&mut failed, false, now);
         assert!(!failed.routable());
         assert!(!failed.probe_due(now));
         assert!(failed.probe_due(now + CONFIG.initial_backoff));
@@ -266,7 +299,7 @@ mod tests {
     fn consecutive_failures_open_and_a_success_resets_the_count() {
         let now = Instant::now();
         let mut b = Breaker::new();
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         b.on_failure(Admitted::Healthy, now, &CONFIG);
         b.on_failure(Admitted::Healthy, now, &CONFIG);
         b.on_success(Admitted::Healthy);
@@ -288,7 +321,7 @@ mod tests {
     fn only_the_transition_to_open_is_reported() {
         let now = Instant::now();
         let mut b = Breaker::new();
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         assert!(b.trip(now, &CONFIG));
         assert!(!b.trip(now, &CONFIG));
         assert!(!b.on_failure(Admitted::Healthy, now, &CONFIG));
@@ -298,10 +331,10 @@ mod tests {
     fn a_passing_periodic_probe_keeps_the_failure_count() {
         let now = Instant::now();
         let mut b = Breaker::new();
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         b.on_failure(Admitted::Healthy, now, &CONFIG);
         b.on_failure(Admitted::Healthy, now, &CONFIG);
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         b.on_failure(Admitted::Healthy, now, &CONFIG);
         assert!(!b.routable());
     }
@@ -310,19 +343,19 @@ mod tests {
     fn failed_probes_double_the_backoff_up_to_the_ceiling() {
         let mut now = Instant::now();
         let mut b = Breaker::new();
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         b.trip(now, &CONFIG);
         let mut expected = CONFIG.initial_backoff;
         for _ in 0..6 {
             assert!(!b.probe_due(now + expected - Duration::from_millis(1)));
             now += expected;
             assert!(b.probe_due(now));
-            b.on_probe(false, now, &CONFIG);
+            probe(&mut b, false, now);
             expected = (expected * 2).min(CONFIG.max_backoff);
         }
         assert_eq!(expected, CONFIG.max_backoff);
         now += expected;
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         assert!(b.routable());
     }
 
@@ -334,18 +367,18 @@ mod tests {
     fn a_passing_probe_does_not_reset_the_backoff_until_a_request_is_served() {
         let mut now = Instant::now();
         let mut b = Breaker::new();
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         b.trip(now, &CONFIG);
         let mut expected = CONFIG.initial_backoff;
         for _ in 0..6 {
             assert!(!b.probe_due(now + expected - Duration::from_millis(1)));
             now += expected;
             assert!(b.probe_due(now));
-            b.on_probe(true, now, &CONFIG);
+            probe(&mut b, true, now);
             let trial = b.admit().expect("half-open takes a request");
             assert_eq!(b.admit(), None, "one at a time");
             // A periodic probe passing again changes nothing.
-            b.on_probe(true, now, &CONFIG);
+            probe(&mut b, true, now);
             assert_eq!(b.admit(), None);
             b.on_failure(trial, now, &CONFIG);
             b.release(trial);
@@ -355,7 +388,7 @@ mod tests {
         }
         assert_eq!(expected, CONFIG.max_backoff);
         now += expected;
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         let trial = b.admit().unwrap();
         b.on_success(trial);
         b.release(trial);
@@ -380,11 +413,11 @@ mod tests {
         let now = Instant::now();
         let later = now + CONFIG.initial_backoff;
         let mut b = Breaker::new();
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         assert_eq!(b.admit(), Some(Admitted::Healthy));
         b.trip(now, &CONFIG);
         assert_eq!(b.admit(), None, "open admits nothing");
-        b.on_probe(true, later, &CONFIG);
+        probe(&mut b, true, later);
         let first = b.admit().unwrap();
         assert!(!b.routable());
         assert_eq!(b.admit(), None);
@@ -395,7 +428,7 @@ mod tests {
         // spell's slot given back now frees nothing in it.
         b.on_failure(second, later, &CONFIG);
         let again = later + CONFIG.initial_backoff * 2;
-        b.on_probe(true, again, &CONFIG);
+        probe(&mut b, true, again);
         let third = b.admit().unwrap();
         b.release(second);
         assert_eq!(b.admit(), None, "the stale release freed nothing");
@@ -410,11 +443,11 @@ mod tests {
     fn only_the_current_trial_decides_a_half_open_upstream() {
         let now = Instant::now();
         let mut b = Breaker::new();
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         let old = b.admit().unwrap();
         b.trip(now, &CONFIG);
         let second = now + CONFIG.initial_backoff;
-        b.on_probe(true, second, &CONFIG);
+        probe(&mut b, true, second);
         let trial = b.admit().unwrap();
 
         b.on_success(old);
@@ -430,7 +463,7 @@ mod tests {
         b.on_failure(trial, second, &CONFIG);
         let third = second + CONFIG.initial_backoff * 2;
         assert!(!b.probe_due(third - Duration::from_millis(1)));
-        b.on_probe(true, third, &CONFIG);
+        probe(&mut b, true, third);
         let next = b.admit().unwrap();
 
         // The earlier spell's trial is as stale as the healthy request.
@@ -443,16 +476,77 @@ mod tests {
         assert_eq!(b.admit(), Some(Admitted::Healthy));
     }
 
+    /// A probe begun while the upstream took traffic, answered after
+    /// requests opened it, decides nothing: a pass does not make it
+    /// half-open before its backoff has run, and a failure does not double
+    /// the backoff its opening set. The next probe, begun once the backoff
+    /// has passed, decides as usual.
+    #[test]
+    fn a_probe_begun_before_the_upstream_opened_decides_nothing() {
+        let now = Instant::now();
+        for ok in [true, false] {
+            let mut b = Breaker::new();
+            probe(&mut b, true, now);
+            let begun = b.opened();
+            for _ in 0..CONFIG.failure_threshold {
+                b.on_failure(Admitted::Healthy, now, &CONFIG);
+            }
+            assert!(!b.routable());
+            assert!(!b.on_probe(ok, begun, now, &CONFIG), "{ok}");
+            assert!(!b.routable(), "{ok}: still open");
+            assert_eq!(b.admit(), None, "{ok}");
+            assert!(!b.probe_due(now + CONFIG.initial_backoff / 2), "{ok}");
+            let later = now + CONFIG.initial_backoff;
+            assert!(b.probe_due(later), "{ok}: the backoff is the opening's");
+            assert!(probe(&mut b, true, later), "{ok}: half-open now");
+            assert!(b.admit().is_some(), "{ok}");
+        }
+
+        // Opened again by a half-open trial's failure while a probe is out.
+        let mut b = Breaker::new();
+        probe(&mut b, true, now);
+        b.trip(now, &CONFIG);
+        let later = now + CONFIG.initial_backoff;
+        probe(&mut b, true, later);
+        let trial = b.admit().unwrap();
+        let begun = b.opened();
+        b.on_failure(trial, later, &CONFIG);
+        assert!(!b.on_probe(true, begun, later, &CONFIG));
+        assert_eq!(b.admit(), None);
+    }
+
+    /// A probe says it made the upstream take traffic only when it did: a
+    /// new upstream verified, or an open one half-open; never a pass that
+    /// changes nothing, a half-open one whose slot is taken among them.
+    #[test]
+    fn a_probe_reports_only_the_change_that_lets_traffic_in() {
+        let now = Instant::now();
+        let mut b = Breaker::new();
+        assert!(probe(&mut b, true, now), "verified");
+        assert!(!probe(&mut b, true, now), "healthy already");
+        b.trip(now, &CONFIG);
+        let later = now + CONFIG.initial_backoff;
+        assert!(probe(&mut b, true, later), "half-open");
+        let trial = b.admit().unwrap();
+        assert!(!b.routable());
+        assert!(!probe(&mut b, true, later), "its slot is taken: no change");
+        assert!(!probe(&mut b, true, later), "still none");
+        b.on_success(trial);
+        b.release(trial);
+        assert!(!probe(&mut b, true, later), "healthy");
+        assert!(!probe(&mut b, false, later), "a failure lets nothing in");
+    }
+
     /// A failing probe of a half-open upstream doubles the backoff too.
     #[test]
     fn a_failing_probe_of_a_half_open_upstream_doubles_the_backoff() {
         let now = Instant::now();
         let mut b = Breaker::new();
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         b.trip(now, &CONFIG);
         let later = now + CONFIG.initial_backoff;
-        b.on_probe(true, later, &CONFIG);
-        b.on_probe(false, later, &CONFIG);
+        probe(&mut b, true, later);
+        probe(&mut b, false, later);
         assert!(!b.probe_due(later + CONFIG.initial_backoff * 2 - Duration::from_millis(1)));
         assert!(b.probe_due(later + CONFIG.initial_backoff * 2));
     }
@@ -461,13 +555,13 @@ mod tests {
     fn a_trip_opens_at_once_and_a_failing_healthy_probe_too() {
         let now = Instant::now();
         let mut b = Breaker::new();
-        b.on_probe(true, now, &CONFIG);
+        probe(&mut b, true, now);
         b.trip(now, &CONFIG);
         assert!(!b.routable());
 
         let mut c = Breaker::new();
-        c.on_probe(true, now, &CONFIG);
-        c.on_probe(false, now, &CONFIG);
+        probe(&mut c, true, now);
+        probe(&mut c, false, now);
         assert!(!c.routable());
     }
 }
