@@ -2464,6 +2464,28 @@ fn a_body_that_stops_arriving_ends_the_request() {
     });
 }
 
+/// REGRESSION: **a body that could not be read is not a body too large.**
+/// Every failure to collect the body answered `413`, so a malformed chunked
+/// transfer sent a client looking for a size limit it never reached. Only the
+/// cap is a `413`; a transfer that fails is a request that could not be read.
+#[test]
+fn a_body_that_cannot_be_read_is_not_called_too_large() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig::default());
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
+             Transfer-Encoding: chunked\r\n\r\nnot-a-chunk-size\r\n{{}}\r\n0\r\n\r\n"
+        );
+        let (status, body) = core.runtime().block_on(exchange(&core, &request));
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("could not be read"), "{body}");
+        assert_eq!(mock.chat_hits(), 0);
+    });
+}
+
 /// REGRESSION: **the frame accumulator has a ceiling of its own.**
 ///
 /// A stream is bounded in what it retains and in what it may queue for the

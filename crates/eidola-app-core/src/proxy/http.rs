@@ -37,7 +37,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::BoxBody};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use hyper::service::service_fn;
@@ -422,13 +422,9 @@ async fn completions_response(
     .await
     {
         Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(_)) => {
-            return error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request_error",
-                "The request body is larger than this proxy will read.",
-                None,
-            );
+        Ok(Err(error)) => {
+            let (status, message) = unread_body_answer(error.as_ref());
+            return error_response(status, "invalid_request_error", message, None);
         }
         Err(_) => {
             return error_response(
@@ -845,6 +841,26 @@ enum Disclosure {
     Fixed(&'static str),
 }
 
+/// What a caller is told when its request body could not be collected.
+/// `Limited` reports its cap as an error of its own type, and only that is a
+/// body too large; every other error is the transfer failing (a malformed
+/// chunk, a peer that went away mid-body), which says nothing about its size.
+fn unread_body_answer(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> (StatusCode, &'static str) {
+    if error.downcast_ref::<LengthLimitError>().is_some() {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The request body is larger than this proxy will read.",
+        )
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            "The request body could not be read.",
+        )
+    }
+}
+
 fn error_response(
     status: StatusCode,
     kind: &str,
@@ -876,6 +892,32 @@ fn json_response(status: StatusCode, body: Value) -> Response<ProxyBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the cap is a body too large: a transfer that fails before the
+    /// body is whole is a request that could not be read.
+    #[test]
+    fn only_the_cap_reads_as_a_body_too_large() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let over = runtime
+            .block_on(Limited::new(Full::new(Bytes::from_static(b"0123456789")), 4).collect())
+            .expect_err("past the cap");
+        assert_eq!(
+            unread_body_answer(over.as_ref()).0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let cut = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the peer went away");
+        let frames = futures_util::stream::iter([Err::<Frame<Bytes>, _>(cut)]);
+        let failed = runtime
+            .block_on(Limited::new(StreamBody::new(frames), 4).collect())
+            .expect_err("the transfer failed");
+        assert_eq!(
+            unread_body_answer(failed.as_ref()).0,
+            StatusCode::BAD_REQUEST
+        );
+    }
 
     fn request_with_auth(value: Option<&str>) -> Request<()> {
         let mut builder = Request::builder().uri("/v1/models");
