@@ -27534,12 +27534,21 @@ fn an_engines_token_appears_nowhere_once_handed_over(cx: &mut TestAppContext) {
     })
     .unwrap();
     token.read_with(cx, |s, _| assert_eq!(s.value(), ""));
-    wait_until(cx, "the engine is added with its token", |cx| {
-        stores.backends.update(cx, |b, cx| b.refresh(cx));
-        stores.config.update(cx, |c, cx| c.refresh(cx));
-        stores.config.read_with(cx, |c, _| {
-            c.engine_trust("my-node").is_some_and(|t| t.has_token)
-        })
+    // Config reads the DB synchronously, but the registry refresh crosses
+    // the tokio bridge. Wait for the add, then for both stores, so opening
+    // the detail cannot race a registry snapshot that still lacks the engine.
+    wait_until(cx, "the engine add finishes", |cx| {
+        !stores.backends.read_with(cx, |b, _| b.add_pending())
+    });
+    stores.backends.update(cx, |b, cx| b.refresh(cx));
+    stores.config.update(cx, |c, cx| c.refresh(cx));
+    wait_until(cx, "the registry lists the engine with its token", |cx| {
+        stores
+            .backends
+            .read_with(cx, |b, _| b.get("my-node").is_some())
+            && stores.config.read_with(cx, |c, _| {
+                c.engine_trust("my-node").is_some_and(|t| t.has_token)
+            })
     });
     assert!(
         stores
