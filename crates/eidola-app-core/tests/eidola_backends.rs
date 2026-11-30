@@ -553,6 +553,112 @@ fn a_disabled_gateway_is_sent_nothing_until_it_is_enabled() {
     });
 }
 
+/// **Account setup turns a disabled gateway on for itself, and off again
+/// when left without an account** — the one rule every surface's setup goes
+/// through (`enter_account_setup` / `leave_account_setup`), with each step
+/// ticketed when the reader takes it, so the reader's order wins over the
+/// order the steps arrive in.
+#[test]
+fn account_setup_turns_a_disabled_gateway_on_and_off_again() {
+    run(|| {
+        let (_mock_a, mock_b, core, _dir) = two_backends(mid_epoch(), mid_epoch());
+        let rt = core.runtime();
+        let enabled = |core: &AppCore| {
+            core.runtime()
+                .block_on(core.list_backends())
+                .unwrap()
+                .iter()
+                .any(|b| b.id == OTHER && b.enabled)
+        };
+        let off = |core: &AppCore| {
+            core.runtime()
+                .block_on(core.set_backend_enabled(OTHER.into(), false))
+                .unwrap()
+        };
+        off(&core);
+
+        // Entered, read, left: on for the read, off again after.
+        let t = core.account_setup_ticket();
+        assert!(rt.block_on(core.enter_account_setup(OTHER, t)).unwrap());
+        assert!(enabled(&core), "setup turned it on");
+        let quiet = mock_b.connections();
+        let _ = rt.block_on(core.current_terms(OTHER));
+        assert!(mock_b.connections() > quiet, "the terms read reached it");
+        rt.block_on(core.leave_account_setup(OTHER, core.account_setup_ticket()))
+            .unwrap();
+        assert!(!enabled(&core), "left with no account: off again");
+        // Leaving twice is leaving once.
+        rt.block_on(core.leave_account_setup(OTHER, core.account_setup_ticket()))
+            .unwrap();
+        assert!(!enabled(&core));
+
+        // The reader left before the enter arrived: the enter is superseded.
+        let entered = core.account_setup_ticket();
+        let left = core.account_setup_ticket();
+        rt.block_on(core.leave_account_setup(OTHER, left)).unwrap();
+        assert!(
+            !rt.block_on(core.enter_account_setup(OTHER, entered))
+                .unwrap()
+        );
+        assert!(!enabled(&core), "a late enter does not turn it on");
+
+        // Left while the enable was being written: the leave follows it.
+        let (entered, left) = (core.account_setup_ticket(), core.account_setup_ticket());
+        let (a, b) = rt.block_on(async {
+            tokio::join!(
+                core.enter_account_setup(OTHER, entered),
+                core.leave_account_setup(OTHER, left)
+            )
+        });
+        a.unwrap();
+        b.unwrap();
+        assert!(!enabled(&core), "the leave wins, whichever ran first");
+
+        // Left while a read was in flight: nothing late turns it back on.
+        let t = core.account_setup_ticket();
+        rt.block_on(core.enter_account_setup(OTHER, t)).unwrap();
+        let left = core.account_setup_ticket();
+        let (_, b) = rt.block_on(async {
+            tokio::join!(
+                core.current_terms(OTHER),
+                core.leave_account_setup(OTHER, left)
+            )
+        });
+        b.unwrap();
+        assert!(!enabled(&core), "left during the read: off");
+
+        // An account linked after a leave turned it off: back on, since the
+        // account is for it.
+        let t = core.account_setup_ticket();
+        rt.block_on(core.enter_account_setup(OTHER, t)).unwrap();
+        rt.block_on(core.leave_account_setup(OTHER, core.account_setup_ticket()))
+            .unwrap();
+        assert!(!enabled(&core));
+        with_other_account(&core);
+        assert!(
+            enabled(&core),
+            "the account that came of the setup turns it on"
+        );
+
+        // With an account, leaving leaves it on.
+        off(&core);
+        let t = core.account_setup_ticket();
+        assert!(rt.block_on(core.enter_account_setup(OTHER, t)).unwrap());
+        rt.block_on(core.leave_account_setup(OTHER, core.account_setup_ticket()))
+            .unwrap();
+        assert!(enabled(&core), "an account leaves it on");
+
+        // A setup entered while it is on turns nothing on, so leaving turns
+        // nothing off.
+        rt.block_on(core.reset_account(OTHER)).unwrap();
+        let t = core.account_setup_ticket();
+        assert!(!rt.block_on(core.enter_account_setup(OTHER, t)).unwrap());
+        rt.block_on(core.leave_account_setup(OTHER, core.account_setup_ticket()))
+            .unwrap();
+        assert!(enabled(&core), "it was on before the setup, and stays on");
+    });
+}
+
 /// **Removing a backend the catalog describes tells the roster's surfaces**,
 /// since the notices of a participant on it stop applying; a backend write
 /// that leaves which backends the catalog describes as it was does not.

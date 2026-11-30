@@ -250,3 +250,5 @@ backends-removal-cancel-name = Garder { $name }
 backends-refused-held = { $backend } détient désormais { $holdings }. Ouvrez-la et choisissez à nouveau Retirer pour voir ce qu'un retrait conserverait.
 backends-refused-restorable = Un backend retiré nommé { $backend } détient encore { $holdings }. Restaurez-le pour les récupérer, ou ajoutez celui-ci sous un autre nom.
 backends-refused-disabled = { $backend } est désactivée, donc rien ne lui a été envoyé. Activez-la dans Settings ▸ Backends pour l'utiliser ; son compte et son portefeuille sont conservés, et les identifiants restés en cours reviennent dès qu'elle est activée.
+backends-models-failed = Les modèles de { $backend } n'ont pas pu être listés : { $reason }
+backends-models-retry-name = Réessayer de lister les modèles de { $backend }

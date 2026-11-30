@@ -258,6 +258,13 @@ impl OnboardingView {
         let secret_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholders.1.clone()));
 
+        // Closing the window, however it closes, leaves the account setup
+        // its steps entered: a gateway they turned on goes off again unless
+        // an account came of them.
+        cx.on_release(|this: &mut Self, cx| {
+            this.stores.account.read(cx).leave_account_setup(GATEWAY);
+        })
+        .detach();
         let _subs = vec![
             cx.observe(&stores.account, |_, _, cx| cx.notify()),
             cx.observe(&stores.config, |_, _, cx| cx.notify()),

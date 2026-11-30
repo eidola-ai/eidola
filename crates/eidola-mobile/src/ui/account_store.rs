@@ -19,10 +19,13 @@
 //! - **State that describes an account does not outlive it**: creating,
 //!   linking and resetting all drop the subscription and the balance
 //!   ([`AccountStore::identity_changed`], [`AccountStore::reset`]).
-//! - **The account steps turn the Eidola backend on** when it is off: a
-//!   disabled backend is sent nothing, and a terms read, a creation and a
-//!   link each need it. Left without an account, they turn it off again
-//!   ([`AccountStore::leave_account_steps`]); with one, it stays on.
+//! - **The account steps are app-core's account setup**
+//!   (`AppCore::enter_account_setup` / `leave_account_setup`, the rule the
+//!   desktop and the CLI share): the terms read, a creation and a link each
+//!   enter it, which turns a disabled Eidola backend on (a disabled backend
+//!   is sent nothing); leaving them ([`AccountStore::leave_account_steps`])
+//!   turns it off again when no account came of them. Every step is ticketed
+//!   when the reader takes it, so a leave wins over a step still on its way.
 //! - **The wallet's lifecycle** ([`WalletStore`]) is read-only here, re-read
 //!   on `Change::Wallet` and `Change::Account` naming the default Eidola
 //!   backend (another gateway's event is not the phone's to answer).
@@ -57,11 +60,6 @@ pub struct AccountStore {
     /// run from opening again.
     eidola_enabled: Loadable<bool>,
     backends_task: Option<Task<()>>,
-    /// The account steps turned the Eidola backend on (a disabled backend is
-    /// sent nothing, so a terms read, a creation or a link needs it on), and
-    /// no account has come of them yet: leaving them turns it off again
-    /// ([`Self::leave_account_steps`]).
-    steps_turned_on: bool,
     /// The last account write that was refused (a reset).
     op_error: Option<AppError>,
     /// A checkout link went to the browser and the balance has not been
@@ -104,7 +102,6 @@ impl AccountStore {
             terms_task: None,
             eidola_enabled: Loadable::NotLoaded,
             backends_task: None,
-            steps_turned_on: false,
             op_error: None,
             checkout_out: false,
             create_task: None,
@@ -257,19 +254,17 @@ impl AccountStore {
 
     /// Re-read the documents the server requires acceptance of. The consent
     /// screen renders this snapshot, and creation submits the same value.
-    /// Part of the account steps: the backend is turned on for it if it is
-    /// off ([`switch_on_for_account_steps`]).
+    /// A step of the account setup (`AppCore::enter_account_setup`).
     pub fn refresh_terms(&mut self, cx: &mut Context<Self>) {
         self.terms = std::mem::replace(&mut self.terms, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
+        let ticket = core.account_setup_ticket();
         self.terms_task = Some(cx.spawn(async move |this, cx| {
-            let switched = switch_on_for_account_steps(&core).await;
-            let result = match &switched {
+            let result = match core.enter_account_setup(EIDOLA_BACKEND, ticket).await {
                 Ok(_) => core.current_terms(EIDOLA_BACKEND).await,
-                Err(e) => Err(e.clone()),
+                Err(e) => Err(e),
             };
             this.update(cx, |this, cx| {
-                this.note_switched(&switched);
                 this.terms_task = None;
                 this.terms =
                     std::mem::replace(&mut this.terms, Loadable::NotLoaded).resolve(result);
@@ -303,33 +298,19 @@ impl AccountStore {
         cx.notify();
     }
 
-    /// The account steps were left without an account: if they turned the
-    /// Eidola backend on, it goes off again, as it was (so the first run
-    /// stays closed).
+    /// The account steps were left (`AppCore::leave_account_setup`): if they
+    /// turned the Eidola backend on and no account came of them, it goes off
+    /// again, as it was (so the first run stays closed). Ticketed now, so it
+    /// wins over a step still on its way.
     pub fn leave_account_steps(&mut self, cx: &mut Context<Self>) {
-        if !self.steps_turned_on || self.has_account() {
-            return;
-        }
-        self.steps_turned_on = false;
-        let off = self.set_eidola_enabled(false);
+        let core = self.core.clone();
+        let ticket = core.account_setup_ticket();
         cx.spawn(async move |_, _| {
-            if let Err(e) = off.await {
-                log::error!("could not turn the Eidola backend off: {e}");
+            if let Err(e) = core.leave_account_setup(EIDOLA_BACKEND, ticket).await {
+                log::error!("could not leave the account setup: {e}");
             }
         })
         .detach();
-    }
-
-    /// Whether the account steps turned the Eidola backend on (test seam).
-    #[doc(hidden)]
-    pub fn steps_turned_on(&self) -> bool {
-        self.steps_turned_on
-    }
-
-    fn note_switched(&mut self, switched: &Result<bool, AppError>) {
-        if matches!(switched, Ok(true)) {
-            self.steps_turned_on = true;
-        }
     }
 
     /// Turn the Eidola backend on or off. Going on without an account turns
@@ -361,18 +342,13 @@ impl AccountStore {
         self.create_outcome = None;
         let core = self.core.clone();
         let agreed = accepted.clone();
+        let ticket = core.account_setup_ticket();
         self.create_task = Some(cx.spawn(async move |this, cx| {
-            let switched = switch_on_for_account_steps(&core).await;
-            let result = match &switched {
+            let result = match core.enter_account_setup(EIDOLA_BACKEND, ticket).await {
                 Ok(_) => core.account_create(EIDOLA_BACKEND, accepted).await,
-                Err(e) => Err(e.clone()),
+                Err(e) => Err(e),
             };
             this.update(cx, |this, cx| {
-                this.note_switched(&switched);
-                if result.is_ok() {
-                    // The backend stays on: it is what the account is for.
-                    this.steps_turned_on = false;
-                }
                 this.create_task = None;
                 this.create_outcome = Some(result.map(|created| CreatedAccount {
                     id: created.id,
@@ -414,10 +390,10 @@ impl AccountStore {
         }
         self.link_outcome = None;
         let core = self.core.clone();
+        let ticket = core.account_setup_ticket();
         self.link_task = Some(cx.spawn(async move |this, cx| {
-            let switched = switch_on_for_account_steps(&core).await;
             let result = async {
-                switched.clone()?;
+                core.enter_account_setup(EIDOLA_BACKEND, ticket).await?;
                 core.set_account_credentials(EIDOLA_BACKEND, id, secret)
                     .await?;
                 match core.account_balances(EIDOLA_BACKEND).await {
@@ -432,10 +408,6 @@ impl AccountStore {
             }
             .await;
             this.update(cx, |this, cx| {
-                this.note_switched(&switched);
-                if result.is_ok() {
-                    this.steps_turned_on = false;
-                }
                 this.link_task = None;
                 match result {
                     Ok(balances) => {
@@ -627,23 +599,4 @@ impl WalletStore {
             self.refresh(cx);
         }
     }
-}
-
-/// Turn the Eidola backend on for the account steps, if it is off, and
-/// answer whether this turned it on. A disabled backend is sent nothing
-/// (`AppError::BackendDisabled`), and a reader setting up an account is
-/// asking for the backend the account is for.
-async fn switch_on_for_account_steps(core: &AppCore) -> Result<bool, AppError> {
-    let on = core
-        .list_backends()
-        .await?
-        .iter()
-        .find(|b| b.id == EIDOLA_BACKEND)
-        .is_some_and(|b| b.enabled);
-    if on {
-        return Ok(false);
-    }
-    core.set_backend_enabled(EIDOLA_BACKEND.into(), true)
-        .await?;
-    Ok(true)
 }

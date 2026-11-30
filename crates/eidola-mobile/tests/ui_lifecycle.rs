@@ -461,14 +461,22 @@ fn the_account_steps_turn_the_gateway_on_and_off_again(cx: &mut TestAppContext) 
         stores.account.read_with(cx, |a, _| !a.terms().is_loading())
     });
     assert!(enabled(&core), "the account steps turned the backend on");
-    assert!(
-        stores.account.read_with(cx, |a, _| a.steps_turned_on()),
-        "and remember that they did"
-    );
     assert!(count() > 0, "the terms read reached the gateway");
 
     stores.account.update(cx, |a, cx| a.leave_account_steps(cx));
     wait_until(cx, "the backend is off again", |_| !enabled(&core));
+
+    // Left while the read is still on its way: it stays off once both land.
+    stores.account.update(cx, |a, cx| {
+        a.refresh_terms(cx);
+        a.leave_account_steps(cx);
+    });
+    wait_until(cx, "the read settles", |cx| {
+        stores.account.read_with(cx, |a, _| !a.terms().is_loading())
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(!enabled(&core), "the late read left it off");
 }
 
 /// A link whose balance check is refused, started with nothing but the store

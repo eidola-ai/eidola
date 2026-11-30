@@ -333,3 +333,6 @@ backends-refused-restorable = A removed backend named { $backend } still holds {
 # A request met a gateway that is turned off. "Settings ▸ Backends" is a menu
 # path and stays as written in every locale.
 backends-refused-disabled = { $backend } is off, so nothing was sent to it. Turn it on in Settings ▸ Backends to use it; its account and wallet are kept, and credentials left in flight come back once it is on.
+# A backend's models could not be listed; $reason is why.
+backends-models-failed = { $backend }'s models couldn't be listed: { $reason }
+backends-models-retry-name = Retry listing { $backend }'s models

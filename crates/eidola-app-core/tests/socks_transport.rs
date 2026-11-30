@@ -321,6 +321,60 @@ fn credentials_of(asked: &[Asked]) -> BTreeSet<Option<(String, String)>> {
 /// gateway by the name `shim`, sent as a name for the proxy to resolve (no
 /// machine but the proxy could), to the feed by its address — and the direct
 /// dialer is never asked. The Record says `socks5h`.
+/// **A catalog's route moves with the pool exactly when its backend goes
+/// through the pool** (`AppCore::catalog_route`, the identity the backend's
+/// prefix-cache keys are bound to): a backend following the profile's
+/// `socks5h` moves when the pool does; one set to `direct` does not, and
+/// moves when it is set back to follow; and once the profile itself is
+/// direct, the pool moves nothing.
+#[test]
+fn a_catalogs_route_moves_with_the_pool_only_through_it() {
+    run(|| {
+        let mut t = socks_core(MockConfig::default(), 1, Behaviour::default());
+        let route = |t: &SocksCore| {
+            t.block_on(t.core.catalog_route("eidola".into()))
+                .expect("a route")
+        };
+        let before = route(&t);
+        t.add_proxy(Behaviour::default());
+        let pooled = route(&t);
+        assert_ne!(before, pooled, "following socks5h, the pool is its route");
+
+        t.block_on(
+            t.core
+                .set_backend_transport("eidola".into(), eidola_app_core::TransportSetting::DIRECT),
+        )
+        .expect("direct");
+        let direct = route(&t);
+        assert_ne!(direct, pooled);
+        t.add_proxy(Behaviour::default());
+        assert_eq!(
+            route(&t),
+            direct,
+            "set to direct, the pool is not its route"
+        );
+
+        t.block_on(
+            t.core
+                .set_backend_transport("eidola".into(), eidola_app_core::TransportSetting::Default),
+        )
+        .expect("follow the profile");
+        assert_ne!(route(&t), direct, "following the profile again, it moved");
+        t.block_on(
+            t.core
+                .set_transport_default(eidola_app_core::BackendTransport::Direct),
+        )
+        .expect("the profile goes direct");
+        let profile_direct = route(&t);
+        t.add_proxy(Behaviour::default());
+        assert_eq!(
+            route(&t),
+            profile_direct,
+            "the profile direct, the pool moves nothing"
+        );
+    });
+}
+
 #[test]
 fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
     run(|| {

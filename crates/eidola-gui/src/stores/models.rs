@@ -1,7 +1,13 @@
 //! `ModelsStore` — the per-backend model catalogs, read at launch, and on
 //! `Change::Config` and `Change::Backends` for **the backends whose route
-//! moved and no other**: a new row, or one whose address, transport,
-//! overrides or trust changed, is fetched again; every other catalog stands.
+//! moved and no other**: a new row, or one whose route changed, is fetched
+//! again; every other catalog stands. The route is app-core's
+//! (`AppCore::catalog_route`): for a gateway, the identity its prefix-cache
+//! keys are bound to — its address, its trust, and what it is carried over,
+//! the SOCKS pool's digest included when that is how — so "the route moved"
+//! means the same here as there. A catalog that failed stands failed until
+//! its route moves or the reader asks again for that one backend (the Retry
+//! in its detail, [`ModelsStore::refresh_backend`]).
 //! A catalog fetch is a request to that backend's server, and a write about
 //! one backend answered at every backend would line them up in time. A key
 //! replaced from this app is the one change no snapshot shows, so
@@ -69,7 +75,7 @@ pub struct ModelsStore {
     /// without touching the other backends' fetches.
     fetch_tasks: HashMap<String, Task<()>>,
     /// The route each standing catalog was fetched under (its row's
-    /// route-bearing columns and its trust, [`route_of`]), by backend id.
+    /// route, `AppCore::catalog_route`), by backend id.
     routes: HashMap<String, String>,
     /// Whether the registry has been reconciled before: the first
     /// reconciliation is the launch's, where the added gateways' fetches are
@@ -210,11 +216,9 @@ impl ModelsStore {
                 let backends = c.list_backends().await?;
                 let mut routes = HashMap::new();
                 for b in &backends {
-                    let trust = match b.kind {
-                        BackendKind::Eidola if b.enabled => Some(c.eidola_trust(&b.id).await?),
-                        _ => None,
-                    };
-                    routes.insert(b.id.clone(), route_of(b, trust.as_ref()));
+                    if b.enabled && matches!(b.kind, BackendKind::Eidola | BackendKind::OpenAi) {
+                        routes.insert(b.id.clone(), c.catalog_route(b.id.clone()).await?);
+                    }
                 }
                 Ok((backends, routes))
             })
@@ -364,22 +368,6 @@ impl ModelsStore {
         });
         self.fetch_tasks.insert(slot_key, task);
     }
-}
-
-/// The route a fetch of `backend`'s catalog is made under: every column of
-/// its row that moves where or how it is reached, and a gateway's whole
-/// trust snapshot. Two equal routes are answered by one fetch.
-fn route_of(backend: &BackendInfo, trust: Option<&eidola_app_core::EidolaTrust>) -> String {
-    format!(
-        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}",
-        backend.kind,
-        backend.base_url,
-        backend.has_api_key,
-        backend.model_overrides,
-        backend.transport,
-        backend.resolved_transport,
-        trust,
-    )
 }
 
 /// Whether `id` names an added Eidola gateway among `catalogs`.

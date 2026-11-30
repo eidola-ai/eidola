@@ -233,3 +233,5 @@ backends-removal-cancel-name = 保留 { $name }
 backends-refused-held = { $backend } 現在持有 { $holdings }。打開它並再次選擇移除，檢視移除後會保留什麼。
 backends-refused-restorable = 一個已移除、名為 { $backend } 的後端仍持有 { $holdings }。還原它即可找回這些內容，或者用其他名稱加入這個後端。
 backends-refused-disabled = { $backend } 已關閉，因此沒有傳送任何內容給它。在 Settings ▸ Backends 中開啟它即可使用；它的帳戶和錢包會保留，開啟後仍在途中的憑證會找回。
+backends-models-failed = 無法列出 { $backend } 的模型：{ $reason }
+backends-models-retry-name = 重試列出 { $backend } 的模型

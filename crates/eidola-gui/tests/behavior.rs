@@ -19433,6 +19433,175 @@ fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) 
     );
 }
 
+/// **Get Started after "Continue without an account" turns the seeded
+/// gateway on for the setup, and closing it turns it off again** — the rule
+/// app-core states once (`enter_account_setup` / `leave_account_setup`). The
+/// consent slide's terms read and the existing-account check each reach the
+/// gateway (counted at it), and the window closing without an account leaves
+/// it as it was: off.
+#[gpui::test]
+fn get_started_after_going_on_without_an_account_turns_the_gateway_on_for_it(
+    cx: &mut TestAppContext,
+) {
+    use eidola_gui::onboarding::{OnboardingView, Slide};
+
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(
+        AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
+    );
+    let gateway = CountingGateway::start();
+    core.runtime()
+        .block_on(core.set_base_url("eidola", gateway.url.clone()))
+        .unwrap();
+    // "Continue without an account".
+    core.runtime()
+        .block_on(core.set_backend_enabled("eidola".into(), false))
+        .unwrap();
+    let enabled = |core: &AppCore| {
+        core.runtime()
+            .block_on(core.list_backends())
+            .unwrap()
+            .iter()
+            .any(|b| b.id == "eidola" && b.enabled)
+    };
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+
+    for branch in ["create", "existing"] {
+        let (window, view) = open_view(cx, |window, cx| {
+            cx.new(|cx| OnboardingView::new(stores.clone(), window, cx))
+        });
+        let before = gateway.hits();
+        view.update(cx, |v, cx| {
+            v.reveal(Slide::Pause, Slide::Control, cx);
+            v.reveal(Slide::Control, Slide::Responsibility, cx);
+            v.reveal(Slide::Responsibility, Slide::GetStarted, cx);
+        });
+        if branch == "create" {
+            view.update(cx, |v, cx| {
+                v.reveal(Slide::GetStarted, Slide::CreateAccount, cx)
+            });
+            wait_until(cx, "the terms read settles", |cx| {
+                stores
+                    .account
+                    .read_with(cx, |s, _| !s.terms("eidola").is_loading())
+            });
+        } else {
+            view.update(cx, |v, cx| {
+                v.reveal(Slide::GetStarted, Slide::ExistingAccount, cx)
+            });
+            let (id, secret) = view.read_with(cx, |v, _| v.existing_inputs_for_test());
+            cx.update_window(window, |_, window, cx| {
+                id.update(cx, |s, cx| s.set_value("acct", window, cx));
+                secret.update(cx, |s, cx| s.set_value("secret", window, cx));
+            })
+            .unwrap();
+            view.update(cx, |v, cx| v.begin_verify(cx));
+            wait_until(cx, "the check settles", |cx| {
+                view.read_with(cx, |v, _| v.verify_result_for_test().is_some())
+            });
+            assert!(
+                !core
+                    .runtime()
+                    .block_on(core.account_state("eidola"))
+                    .unwrap()
+                    .has_account(),
+                "the refused check rolled the credentials back"
+            );
+        }
+        assert!(enabled(&core), "{branch}: setup turned the gateway on");
+        assert!(gateway.hits() > before, "{branch}: and reached it");
+
+        let weak = view.downgrade();
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+        drop(view);
+        // Releases are flushed with the next effects.
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert!(weak.upgrade().is_none(), "the window took the view with it");
+        wait_until(cx, "the setup is left", |_| !enabled(&core));
+    }
+}
+
+/// **A failed catalog's way back is the reader's, for that backend alone.**
+/// Every gateway's catalog fails; the open gateway's detail says so and
+/// offers Retry, which asks that gateway again and no other (counted at each),
+/// and hands the keyboard to the page since the failure goes while it asks.
+#[gpui::test]
+fn a_failed_catalog_is_retried_from_its_backends_detail_alone(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (core, dir, [seeded, gw_a, gw_b]) = three_counted_gateways();
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    stores.models.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry is read", |cx| {
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test("gw-b") > 0)
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    wait_until(cx, "every catalog fails", |cx| {
+        stores.models.read_with(cx, |m, _| {
+            ["eidola", "gw-a", "gw-b"]
+                .iter()
+                .all(|id| m.catalog(id).error().is_some() && !m.catalog(id).is_loading())
+        })
+    });
+    let_requests_land(cx);
+
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+    pane.update(cx, |p, cx| p.open_backend("gw-a", cx));
+    let _probes = probes_on();
+    draw_window(cx, window);
+    let page = pane.read_with(cx, |p, _| p.page_focus_for_test());
+    let retry = pane
+        .read_with(cx, |p, _| p.models_retry_focus_for_test())
+        .expect("the failed catalog's Retry painted");
+    let fetches = |cx: &mut TestAppContext, id: &str| {
+        stores
+            .models
+            .read_with(cx, |m, _| m.fetches_issued_for_test(id))
+    };
+    let (fa, fb, fs) = (
+        fetches(cx, "gw-a"),
+        fetches(cx, "gw-b"),
+        fetches(cx, "eidola"),
+    );
+    let (a0, b0, s0) = (gw_a.hits(), gw_b.hits(), seeded.hits());
+
+    cx.update_window(window, |_, window, cx| window.focus(&retry, cx))
+        .unwrap();
+    press_probe(cx, window, "settings/backends/gw-a/models/retry");
+    assert_eq!(fetches(cx, "gw-a"), fa + 1, "gw-a is asked again");
+    assert!(
+        cx.update_window(window, |_, window, _| page.is_focused(window))
+            .unwrap(),
+        "Retry went with the failure, so the page took the keyboard"
+    );
+    wait_until(cx, "gw-a answers again", |cx| {
+        stores
+            .models
+            .read_with(cx, |m, _| !m.catalog("gw-a").is_loading())
+    });
+    let_requests_land(cx);
+    assert!(gw_a.hits() > a0);
+    assert_eq!((fetches(cx, "gw-b"), fetches(cx, "eidola")), (fb, fs));
+    assert_eq!(
+        (gw_b.hits(), seeded.hits()),
+        (b0, s0),
+        "no other backend was asked"
+    );
+}
+
 /// A Settings window over `three_counted_gateways`, with the registry read
 /// and `disabled` turned off first (before the window opens). The window
 /// shows General.

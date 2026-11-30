@@ -26,6 +26,7 @@ impl BackendsSettingsView {
             msg::backends_openai_subtitle(cx, url, backend.id.clone())
         };
         let mut out = vec![self.backend_header(backend, subtitle, true, cx)];
+        out.extend(self.catalog_failure(backend, cx));
         out.push(self.transport_row(backend, cx));
         if let Some(pinned) = &backend.model_overrides {
             out.push(

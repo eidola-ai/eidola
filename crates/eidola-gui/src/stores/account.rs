@@ -235,16 +235,25 @@ impl AccountStore {
     /// snapshot; the *same* snapshot is what
     /// [`AccountStore::request_account_create`] then submits. Public data —
     /// no account needed, and nothing here is account-scoped.
+    ///
+    /// **A step of the reader's account setup**, like the creation and the
+    /// link: each enters it first (`AppCore::enter_account_setup`, ticketed
+    /// now), which turns a disabled gateway on for it.
     pub fn refresh_terms(&mut self, backend: &str, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
+        let ticket = core.account_setup_ticket();
         let key = backend.to_string();
         let backend = key.clone();
         let cells = self.cells(&key);
         cells.terms = std::mem::take(&mut cells.terms).to_loading();
         cells.terms_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(core, |c| async move { c.current_terms(&backend).await }).await;
+            let result = bridge(core, move |c| async move {
+                c.enter_account_setup(&backend, ticket).await?;
+                c.current_terms(&backend).await
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 let cells = this.cells(&key);
                 cells.terms = std::mem::take(&mut cells.terms).resolve(result);
@@ -443,11 +452,33 @@ impl AccountStore {
     ) -> Option<oneshot::Receiver<Result<AccountCreateResult, AppError>>> {
         let core = self.app_core.clone()?;
         let backend = backend.to_string();
+        let ticket = core.account_setup_ticket();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
-            let _ = tx.send(core.account_create(&backend, accepted_terms).await);
+            let result = match core.enter_account_setup(&backend, ticket).await {
+                Ok(_) => core.account_create(&backend, accepted_terms).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(result);
         });
         Some(rx)
+    }
+
+    /// The reader left account setup at `backend` (the onboarding window
+    /// closed): a gateway setup turned on goes off again unless an account
+    /// came of it (`AppCore::leave_account_setup`, ticketed now, so it wins
+    /// over a setup step still on its way).
+    pub fn leave_account_setup(&self, backend: &str) {
+        let Some(core) = self.app_core.clone() else {
+            return;
+        };
+        let backend = backend.to_string();
+        let ticket = core.account_setup_ticket();
+        core.runtime().handle().clone().spawn(async move {
+            if let Err(e) = core.leave_account_setup(&backend, ticket).await {
+                eprintln!("eidola-gui: could not leave the account setup: {e}");
+            }
+        });
     }
 
     /// Verify an *existing* account entered by the user: set its credentials
@@ -464,9 +495,11 @@ impl AccountStore {
     ) -> Option<oneshot::Receiver<Result<BalancesResult, AppError>>> {
         let core = self.app_core.clone()?;
         let backend = backend.to_string();
+        let ticket = core.account_setup_ticket();
         let (tx, rx) = oneshot::channel();
         core.runtime().handle().clone().spawn(async move {
             let result = async {
+                core.enter_account_setup(&backend, ticket).await?;
                 core.set_account_credentials(&backend, id, secret).await?;
                 match core.account_balances(&backend).await {
                     Ok(balances) => Ok(balances),

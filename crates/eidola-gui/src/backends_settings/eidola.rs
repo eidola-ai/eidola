@@ -337,6 +337,7 @@ impl BackendsSettingsView {
         if let Some(removal) = self.removal_panel(backend, cx) {
             out.push(removal);
         }
+        out.extend(self.catalog_failure(backend, cx));
         if backend.enabled {
             out.push(self.transport_row(backend, cx));
             out.extend(self.eidola_trust_surface(cx));

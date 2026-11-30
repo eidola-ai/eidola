@@ -1394,6 +1394,47 @@ impl Inner {
         self.backend_models_for_row(&row).await
     }
 
+    /// The route `id`'s catalog is fetched over, as one string: equal for two
+    /// reads exactly when a fetch made under the first answers for the
+    /// second. For an Eidola gateway it is its prefix-cache trust domain (its
+    /// address, its whole trust bundle, and what it is carried over —
+    /// [`Network::identity`]: the transport it resolves to, and the SOCKS
+    /// pool's digest when that is `socks5h`), so "the route moved" means the
+    /// same to a catalog as to a cache key. For an OpenAI-compatible server
+    /// it is its address, its pinned models, whether it has a key, and the
+    /// same network identity. A backend following the profile's transport
+    /// moves with it; one set to `direct` does not move with the pool.
+    pub(crate) async fn catalog_route(&self, id: &str) -> Result<String, AppError> {
+        let conn = self.db_conn().await?;
+        let row = db::get_backend(&conn, id)
+            .await?
+            .filter(|r| r.removed_at.is_none())
+            .ok_or_else(|| AppError::NotConfigured {
+                message: format!("no backend named `{id}` is configured"),
+            })?;
+        let network = network(&conn).await?;
+        match BackendKind::parse(&row.kind) {
+            Some(BackendKind::Eidola) => {
+                Ok(
+                    crate::EidolaResolved::from_row(&row.id, Some(&row), &network)?
+                        .cache_trust_domain(),
+                )
+            }
+            Some(BackendKind::OpenAi) => {
+                let transport = resolved_transport(&row, &network.transport)?;
+                Ok(serde_json::json!([
+                    "openai",
+                    row.base_url,
+                    row.model_overrides,
+                    row.api_key.is_some(),
+                    network.identity(&transport),
+                ])
+                .to_string())
+            }
+            _ => Ok(String::from("local")),
+        }
+    }
+
     /// The models **exactly this row** offers — reading no backend row of its
     /// own.
     ///

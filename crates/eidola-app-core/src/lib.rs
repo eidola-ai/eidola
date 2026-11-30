@@ -2374,6 +2374,12 @@ struct Inner {
     /// account write holds it from its database write through the refresh
     /// that follows, so copies are published in the order they were read.
     registry_write: tokio::sync::Mutex<accounts::RegistryLock>,
+    /// Each Eidola backend's account setup, as a reader's setup session left
+    /// it ([`AppCore::enter_account_setup`]); held across the enable or
+    /// disable it decides, so setup steps are taken one at a time.
+    account_setups: tokio::sync::Mutex<std::collections::HashMap<String, accounts::AccountSetup>>,
+    /// Where [`AppCore::account_setup_ticket`] counts from.
+    account_setup_tickets: std::sync::atomic::AtomicU64,
     /// A refresh to stop between its two reads, for a test that stands a
     /// write in that gap ([`AppCore::test_pause_next_registry_refresh`]).
     #[cfg(feature = "test-support")]
@@ -12876,6 +12882,8 @@ impl AppCore {
                 config_path: config_dir.join("config.toml"),
                 config_write: Mutex::new(()),
                 registry_write: tokio::sync::Mutex::new(accounts::RegistryLock),
+                account_setups: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+                account_setup_tickets: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "test-support")]
                 registry_pause: Mutex::new(None),
                 registry: std::sync::RwLock::default(),
@@ -13441,6 +13449,53 @@ impl AppCore {
     /// Unlink `backend`'s account. The wallet's credentials stay: they are
     /// spendable without an account. Emits [`Change::Config`] when one was
     /// linked.
+    /// A ticket for one step of a reader's account setup
+    /// ([`Self::enter_account_setup`], [`Self::leave_account_setup`]). Taken
+    /// synchronously, at the moment the reader acts, so the order of the
+    /// reader's steps is fixed before anything waits: a later ticket always
+    /// supersedes an earlier one, whichever reaches the core first.
+    pub fn account_setup_ticket(&self) -> u64 {
+        self.inner
+            .account_setup_tickets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// **The reader is setting up an account at `backend`.** A disabled
+    /// backend is sent nothing ([`AppError::BackendDisabled`]), and an
+    /// account is for the backend it is made at, so setting one up turns it
+    /// on — recorded as this setup's doing before it is written. Answers
+    /// whether this step turned it on. A step whose ticket an earlier-issued
+    /// [`Self::leave_account_setup`] has superseded does nothing.
+    ///
+    /// The rule is one pair of verbs for every surface: the desktop's
+    /// onboarding, the phone's account steps, the CLI's `account create` and
+    /// `account configure`.
+    pub async fn enter_account_setup(&self, backend: &str, ticket: u64) -> Result<bool, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.enter_account_setup(&backend, ticket).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// **The reader left account setup at `backend`.** If setup turned the
+    /// backend on and no account came of it, it is turned off again, as it
+    /// was; with an account it stays on. Idempotent, and it wins over any
+    /// step ticketed before it: an enter still on its way when the reader
+    /// left does nothing once it arrives. An account linked after a leave
+    /// that turned the backend off turns it back on (`link_account`), since
+    /// the account is for it.
+    pub async fn leave_account_setup(&self, backend: &str, ticket: u64) -> Result<(), AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.leave_account_setup(&backend, ticket).await })
+            .await
+            .map_err(join_err)?
+    }
+
     pub async fn reset_account(&self, backend: &str) -> Result<(), AppError> {
         let inner = self.inner.clone();
         let backend = backend.to_string();
@@ -14399,6 +14454,18 @@ impl AppCore {
         let inner = self.inner.clone();
         self.runtime
             .spawn(async move { inner.backend_models(&id).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// The route a catalog of `id` is fetched over, as one comparable string
+    /// (a local read): a catalog fetched under one route answers for another
+    /// read of the same route, and no other. The same identity a gateway's
+    /// prefix-cache keys are bound to. Not part of the control protocol.
+    pub async fn catalog_route(&self, id: String) -> Result<String, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.catalog_route(&id).await })
             .await
             .map_err(join_err)?
     }

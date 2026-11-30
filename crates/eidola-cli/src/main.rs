@@ -1233,60 +1233,23 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 }
                 Some(AccountCommand::Create { accept_terms }) => {
                     let core = session.local("`eidola account create`")?;
-                    // Consent is captured here, not in app-core: creating an
-                    // account records acceptance of the terms/privacy versions,
-                    // so the documents must be surfaced first. This exact
-                    // snapshot is then what `account_create` submits.
-                    let docs = core.current_terms(backend_or_default(backend)).await?;
-                    let consent = CreateConsent::decide(!docs.is_empty(), accept_terms);
-                    if consent.displays() {
-                        // **Printed on every path that submits.** `--accept-terms`
-                        // skips the second invocation, never the display: the flag
-                        // claims agreement to these documents, and it could not
-                        // claim it about text this run never showed. Fetching once
-                        // and printing what is submitted also closes the rerun
-                        // race — read version 1, rerun with the flag after version
-                        // 2 is published, and version 2 is what gets printed.
-                        eprintln!("creating an account means agreeing to:");
-                        for line in terms_lines(&docs) {
-                            eprintln!("{line}");
-                        }
+                    let backend = backend_or_default(backend);
+                    // One account setup, as every surface's is
+                    // (`AppCore::enter_account_setup`): a disabled backend is
+                    // turned on for it, since a disabled backend is sent
+                    // nothing, and off again unless an account comes of it.
+                    let turned_on = core
+                        .enter_account_setup(backend, core.account_setup_ticket())
+                        .await?;
+                    let steps = create_account_steps(core, backend, accept_terms).await;
+                    core.leave_account_setup(backend, core.account_setup_ticket())
+                        .await?;
+                    if let Some(code) = steps? {
+                        std::process::exit(code);
                     }
-                    if !consent.creates() {
-                        eprintln!("re-run with --accept-terms to agree and create the account");
-                        std::process::exit(2);
+                    if turned_on {
+                        println!("backend `{backend}` was turned on for the new account");
                     }
-                    let result = match core.account_create(backend_or_default(backend), docs).await
-                    {
-                        Ok(result) => result,
-                        // The server kept only the secret's hash: this is the one
-                        // chance to see it. Print it where the person is looking,
-                        // with the command that links it once the profile is fixed.
-                        Err(AppError::AccountNotSaved { account, reason }) => {
-                            eprintln!(
-                                "the account was created, but this profile could not save it: {reason}"
-                            );
-                            eprintln!("this is the only copy of its secret; save both lines now:");
-                            eprintln!("id: {}", account.account_id);
-                            eprintln!("secret: {}", account.secret.expose());
-                            eprintln!(
-                                "once the profile is fixed, link it with: eidola account configure --id <id> --secret <secret>"
-                            );
-                            if let Some(file) = &account.recovery_file {
-                                eprintln!(
-                                    "a copy is also in {} (owner-only); delete it once the account is linked",
-                                    file.display()
-                                );
-                            }
-                            report_terms_standing(&account.terms);
-                            std::process::exit(1);
-                        }
-                        Err(e) => return Err(e.into()),
-                    };
-                    println!("account created");
-                    println!("id: {}", result.id);
-                    println!("created_at: {}", result.created_at);
-                    report_terms_standing(&result.terms);
                     Ok(())
                 }
                 Some(AccountCommand::AcceptTerms { yes }) => {
@@ -1364,11 +1327,21 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     Ok(())
                 }
                 Some(AccountCommand::Configure { id, secret }) => {
-                    session
-                        .local("`eidola account configure`")?
-                        .set_account_credentials(backend_or_default(backend), id, secret)
+                    let core = session.local("`eidola account configure`")?;
+                    let backend = backend_or_default(backend);
+                    // Linking is an account setup too: the backend the account
+                    // is for is turned on for it, and stays on once it is linked.
+                    let turned_on = core
+                        .enter_account_setup(backend, core.account_setup_ticket())
                         .await?;
+                    let linked = core.set_account_credentials(backend, id, secret).await;
+                    core.leave_account_setup(backend, core.account_setup_ticket())
+                        .await?;
+                    linked?;
                     println!("account configured");
+                    if turned_on {
+                        println!("backend `{backend}` was turned on for the account");
+                    }
                     Ok(())
                 }
                 Some(AccountCommand::Prices) => {
@@ -2874,6 +2847,68 @@ fn chat_summary(result: &eidola_app_core::ChatResult) -> String {
         result.credits_charged,
     ));
     out
+}
+
+/// The steps of `eidola account create` inside its account setup: the terms
+/// read, the consent, the creation. `Some(code)` is the exit the command ends
+/// with (after the setup is left).
+async fn create_account_steps(
+    core: &eidola_app_core::AppCore,
+    backend: &str,
+    accept_terms: bool,
+) -> Result<Option<i32>, AppError> {
+    // Consent is captured here, not in app-core: creating an
+    // account records acceptance of the terms/privacy versions,
+    // so the documents must be surfaced first. This exact
+    // snapshot is then what `account_create` submits.
+    let docs = core.current_terms(backend).await?;
+    let consent = CreateConsent::decide(!docs.is_empty(), accept_terms);
+    if consent.displays() {
+        // **Printed on every path that submits.** `--accept-terms`
+        // skips the second invocation, never the display: the flag
+        // claims agreement to these documents, and it could not
+        // claim it about text this run never showed. Fetching once
+        // and printing what is submitted also closes the rerun
+        // race — read version 1, rerun with the flag after version
+        // 2 is published, and version 2 is what gets printed.
+        eprintln!("creating an account means agreeing to:");
+        for line in terms_lines(&docs) {
+            eprintln!("{line}");
+        }
+    }
+    if !consent.creates() {
+        eprintln!("re-run with --accept-terms to agree and create the account");
+        return Ok(Some(2));
+    }
+    let result = match core.account_create(backend, docs).await {
+        Ok(result) => result,
+        // The server kept only the secret's hash: this is the one
+        // chance to see it. Print it where the person is looking,
+        // with the command that links it once the profile is fixed.
+        Err(AppError::AccountNotSaved { account, reason }) => {
+            eprintln!("the account was created, but this profile could not save it: {reason}");
+            eprintln!("this is the only copy of its secret; save both lines now:");
+            eprintln!("id: {}", account.account_id);
+            eprintln!("secret: {}", account.secret.expose());
+            eprintln!(
+                "once the profile is fixed, link it with: eidola account configure --id <id> --secret <secret>"
+            );
+            if let Some(file) = &account.recovery_file {
+                eprintln!(
+                    "a copy is also in {} (owner-only); delete it once the account is linked",
+                    file.display()
+                );
+            }
+            report_terms_standing(&account.terms);
+            return Ok(Some(1));
+        }
+        Err(e) => return Err(e),
+    };
+    println!("account created");
+    println!("id: {}", result.id);
+    println!("created_at: {}", result.created_at);
+    report_terms_standing(&result.terms);
+    Ok(None)
 }
 
 fn report_terms_standing(standing: &TermsAcceptance) {

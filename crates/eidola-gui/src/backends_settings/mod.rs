@@ -139,6 +139,8 @@ struct AddForm {
 pub struct BackendsSettingsView {
     backends: Entity<BackendsStore>,
     local_models: Entity<LocalModelsStore>,
+    /// The catalogs: an open backend's failed one is shown, with its Retry.
+    models: Entity<crate::stores::ModelsStore>,
     /// The config store — the Eidola detail's base-URL + trust rows read the
     /// `EidolaTrust` snapshot from here (it lives on the eidola backend row;
     /// the store keeps a cached copy refreshed on `Change::Backends`) and
@@ -201,6 +203,7 @@ impl BackendsSettingsView {
     pub fn new(stores: Stores, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backends = stores.backends.clone();
         let local_models = stores.local_models.clone();
+        let models = stores.models.clone();
         let config = stores.config.clone();
         let network = stores.network.clone();
         let url_state = cx.new(|cx| {
@@ -233,6 +236,7 @@ impl BackendsSettingsView {
                 cx.notify();
             }),
             cx.observe(&local_models, |_, _, cx| cx.notify()),
+            cx.observe(&models, |_, _, cx| cx.notify()),
             // The base-URL + trust rows read the config store's cached
             // `EidolaTrust`; re-render when it refreshes (bus `Change::Backends`).
             cx.observe(&config, |_, _, cx| cx.notify()),
@@ -271,6 +275,7 @@ impl BackendsSettingsView {
         Self {
             backends,
             local_models,
+            models,
             config,
             network,
             page: Page::List,
@@ -992,6 +997,84 @@ impl BackendsSettingsView {
         }
     }
 
+    /// Why `backend`'s models could not be listed, with a Retry that asks
+    /// that backend again and no other — while its catalog stands failed. A
+    /// failed catalog is otherwise asked again only when its route moves, so
+    /// this is the reader's way back, and it is the reader's to take.
+    fn catalog_failure(
+        &self,
+        backend: &BackendInfo,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !backend.enabled {
+            return None;
+        }
+        let models = self.models.read(cx);
+        let catalog = models.catalog(&backend.id);
+        let error = catalog.error().filter(|_| !catalog.is_loading())?;
+        let theme = cx.theme();
+        let name = backend.display_name.clone();
+        let message =
+            msg::backends_models_failed(cx, name.clone(), refusal_text(error, cx).to_string());
+        let id = backend.id.clone();
+        Some(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("models-failed-{}", backend.id)))
+                        .probe(
+                            format!("settings/backends/{}/models/error", backend.id),
+                            gpui::Role::Alert,
+                            message.clone(),
+                        )
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(message),
+                )
+                .child(
+                    h_flex().child(
+                        div()
+                            .track_focus(&self.row_focus(MODELS_RETRY_KEY, cx))
+                            .child(
+                                quiet_verb(
+                                    SharedString::from(format!("models-retry-{}", backend.id)),
+                                    msg::backends_retry(cx),
+                                    cx,
+                                )
+                                .probe(
+                                    format!("settings/backends/{}/models/retry", backend.id),
+                                    gpui::Role::Button,
+                                    msg::backends_models_retry_name(cx, name),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.retry_catalog(id.clone(), window, cx)
+                                    },
+                                )),
+                            ),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Ask `id`'s catalog again (the failed catalog's Retry). The failure
+    /// goes while the read is out, and Retry with it, so a press from it
+    /// hands the keyboard to the page.
+    pub fn retry_catalog(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.press_unmounting(MODELS_RETRY_KEY, window, cx, |this, _, cx| {
+            this.models.update(cx, |m, cx| m.refresh_backend(id, cx));
+            true
+        });
+    }
+
+    /// Test seam: the handle a failed catalog's Retry tracks, once painted.
+    #[doc(hidden)]
+    pub fn models_retry_focus_for_test(&self) -> Option<FocusHandle> {
+        self.row_focus.borrow().get(MODELS_RETRY_KEY).cloned()
+    }
+
     /// A backend's heading: name + a one-line subtitle on the left, the
     /// enable/disable (and for an added backend, remove) verbs on the right,
     /// and the refusal of either beneath.
@@ -1594,6 +1677,8 @@ fn list_row_key(id: &str) -> String {
 const ADD_VERB_KEY: &str = "list-add";
 /// The focus key of the add form's Add verb.
 const ADD_SUBMIT_KEY: &str = "add-submit";
+/// The focus key of a failed catalog's Retry.
+const MODELS_RETRY_KEY: &str = "models-retry";
 /// The focus key of the add refusal's Restore verb.
 const ADD_RESTORE_KEY: &str = "add-restore";
 

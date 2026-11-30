@@ -243,6 +243,70 @@ impl Inner {
         Ok(self.account_state(backend).await?.domain_separator)
     }
 
+    /// See [`crate::AppCore::enter_account_setup`].
+    pub(crate) async fn enter_account_setup(
+        &self,
+        backend: &str,
+        ticket: u64,
+    ) -> Result<bool, AppError> {
+        let mut setups = self.account_setups.lock().await;
+        let setup = setups.entry(backend.to_string()).or_default();
+        if ticket < setup.latest {
+            return Ok(false);
+        }
+        setup.latest = ticket;
+        setup.disabled_on_leave = false;
+        let conn = self.db_conn().await?;
+        self.require_eidola_backend(&conn, backend).await?;
+        let enabled = db::get_backend(&conn, backend)
+            .await?
+            .is_some_and(|row| row.enabled);
+        if enabled {
+            return Ok(false);
+        }
+        // Recorded before it is written, so a leave that follows finds it.
+        setup.turned_on = true;
+        drop(conn);
+        self.set_backend_enabled(backend, true).await?;
+        Ok(true)
+    }
+
+    /// See [`crate::AppCore::leave_account_setup`].
+    pub(crate) async fn leave_account_setup(
+        &self,
+        backend: &str,
+        ticket: u64,
+    ) -> Result<(), AppError> {
+        let mut setups = self.account_setups.lock().await;
+        let setup = setups.entry(backend.to_string()).or_default();
+        if ticket < setup.latest {
+            return Ok(());
+        }
+        setup.latest = ticket;
+        if !std::mem::take(&mut setup.turned_on) {
+            return Ok(());
+        }
+        if self.account_state(backend).await?.has_account() {
+            return Ok(());
+        }
+        setup.disabled_on_leave = true;
+        self.set_backend_enabled(backend, false).await
+    }
+
+    /// An account was linked at `backend`: one a setup turned the backend on
+    /// for, and then off again because it was left before the account came,
+    /// turns it back on — the account is for it.
+    async fn account_linked_after_setup(&self, backend: &str) -> Result<(), AppError> {
+        let mut setups = self.account_setups.lock().await;
+        let Some(setup) = setups.get_mut(backend) else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut setup.disabled_on_leave) {
+            return Ok(());
+        }
+        self.set_backend_enabled(backend, true).await
+    }
+
     /// Link `id` / `secret` to `backend` where it holds no account. `Ok(false)`
     /// when one is linked already: it is never overwritten. Refused for a
     /// backend that is not an Eidola one. Emits [`Change::Config`] (the
@@ -274,8 +338,10 @@ impl Inner {
         }
         let linked = db::link_account(&conn, backend, id, secret, now_ms()).await?;
         self.refresh_registry_holding(&held, &conn).await;
+        drop(held);
         if linked {
             self.bus.emit(Change::Config);
+            self.account_linked_after_setup(backend).await?;
         }
         Ok(linked)
     }
@@ -340,4 +406,18 @@ impl Inner {
 /// every surface that takes an optional backend reads its argument by.
 pub fn backend_or_default(backend: Option<&str>) -> &str {
     backend.unwrap_or(backends::EIDOLA_BACKEND_ID)
+}
+
+/// One Eidola backend's account setup, as the reader's last setup step left
+/// it ([`crate::AppCore::enter_account_setup`]).
+#[derive(Debug, Default)]
+pub(crate) struct AccountSetup {
+    /// The latest ticket seen: an older one is a step the reader has since
+    /// superseded.
+    latest: u64,
+    /// Setup turned the backend on, and has not been left since.
+    turned_on: bool,
+    /// A leave turned it off again with no account; an account linked
+    /// afterwards (a creation that was still on its way) turns it back on.
+    disabled_on_leave: bool,
 }
