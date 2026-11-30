@@ -240,7 +240,9 @@ pub struct QwenConfig {
     pub mtp_layers: usize,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Option<u32>,
-    /// Token ids of the vision placeholders (refused: vision is not served).
+    /// Token ids of the vision placeholders. They are embedded from their rows
+    /// like any other id: vision is not served, so no image or video features
+    /// ever take their place.
     pub vision_token_ids: Vec<u32>,
     /// The config describes a vision tower (never loaded here).
     pub has_vision: bool,

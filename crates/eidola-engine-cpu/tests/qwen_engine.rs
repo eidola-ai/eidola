@@ -316,7 +316,29 @@ fn a_required_prefix_resumes_at_a_snapshot_or_is_refused() {
     h.check_all(true);
 }
 
+/// The vision placeholders (the fixture's 510 and 511) are tokens like any other when the
+/// sampleable vocabulary holds them, as the node's does: in prompts, in drafts' and
+/// samples' positions alike, every row embeds them and matches the oracle.
+fn vision_placeholders_run_as_any_other_token() {
+    for speculative in [false, true] {
+        let mut cfg = exec_config(512, 128, if speculative { 3 } else { 0 });
+        cfg.sampleable_vocab_size = 512;
+        let mut h = Harness::new(fixture(), cfg, chunked(5, speculative));
+        let mut rng = TestRng(23 + speculative as u64);
+        for id in 0..4u64 {
+            let mut prompt = rng.var_tokens(2, 10, VOCAB);
+            prompt.insert(1, 510);
+            prompt.push(511);
+            h.submit(request(id, prompt, params(id), 12, keyed(id as u8)));
+        }
+        h.run();
+        h.flush();
+        h.check_all(speculative);
+    }
+}
+
 on_each_fixture!(
+    vision_placeholders_run_as_any_other_token,
     requests_match_the_oracle_at_every_chunking,
     interleaved_rows_under_any_budget_match_the_oracle,
     a_request_alone_and_beside_others_computes_the_same_bits,

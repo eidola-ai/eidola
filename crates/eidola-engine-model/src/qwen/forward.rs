@@ -164,16 +164,13 @@ impl QwenModel {
             if t as usize >= c.vocab_size {
                 return Err(Error::Input(format!("token {t} is outside the vocabulary")));
             }
-            if c.vision_token_ids.contains(&t) {
-                return Err(Error::Input(format!(
-                    "token {t} is a vision placeholder; vision is not served"
-                )));
-            }
         }
         Ok(())
     }
 
-    /// The embedding rows of `tokens`.
+    /// The embedding rows of `tokens`. A vision placeholder is embedded from its
+    /// row like any other id: with no image or video given, that is what the
+    /// released model computes for it.
     pub fn embed(&self, tokens: &[u32]) -> Result<Matrix> {
         self.check_tokens(tokens)?;
         let h = self.config().hidden_size;
