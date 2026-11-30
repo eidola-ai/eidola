@@ -152,6 +152,8 @@ Every item is a permanent property of a specific release. Most are inherent attr
 
 **8.10.** Eidola does not promise privacy or attestation guarantees for data that leaves Eidola's attested inference path by user choice — including prompts sent to user-configured external model providers, actions taken by local tools invoked during a conversation, local model downloads from third-party hosts, or third-party storage or sync services a user chooses to enable.
 
+**8.11.** Eidola does not promise unlinkability, or anything about identity and authorization (§1, §2), for requests the user sends to an inference engine reached directly (a *direct engine*: an engine the user runs for their own use, reached with its access token and without a gateway). Every such request carries that token and leaves from the user's address or their transport's, so the engine and its operator can link all of them to one another and to it. What holds for them is the client's own share of §3 and §4: the engine's attestation is verified on every new connection against the engine pins of the release, or pins the user sets (an override, outside these invariants), the engine must serve weights in the release's model catalog and, on the built-in pins, weights pinned for the deployment whose attestation the connection matched, and requests and answers are shaped and read as they are between the gateway and its engines. (See [Architecture](architecture.md#reaching-your-own-inference-engine-directly).)
+
 ---
 
 ## How this document evolves

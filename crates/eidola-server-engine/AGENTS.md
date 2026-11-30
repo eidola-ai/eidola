@@ -20,6 +20,8 @@ The process on each inference node: it serves **exactly one model**, of any arch
 
 The modules are shared by the architectures: where they differ, each module holds one function or match arm per architecture (`prepare`, `prepare_deepseek` and `prepare_qwen` in `cuda.rs`, `render_mimo`, `render_deepseek` and `render_qwen` in `pipeline.rs`), and the per-architecture code they call lives in each engine crate's `mimo`, `deepseek` and `qwen` modules. DeepSeek-V4.1's, Qwen3.8's and Qwen3.5's examples and tests carry their names (`examples/deepseek_generate/`, `tests/deepseek*.rs`, `tests/qwen.rs`, `tests/qwen35.rs`); the other tests are of the shared node (most over the MiMo-V2.6 dev model; `tests/cuda.rs` boots all three).
 
+**Who calls it.** The gateway, for every hosted request, and a client reaching a node of its user's own directly (a *direct engine*, `crates/eidola-app-core/AGENTS.md` → Direct engines), which speaks exactly this API — the token, the weights header, the strict subset, the framed stream — and verifies the node's attestation itself. The node cannot tell the two apart and treats them alike; "the gateway" below is whoever holds the token.
+
 ## What the node trusts, and what it refuses
 
 The node trusts its measured configuration (the environment; see below) and the bytes of its weights directory **only after** they hash to the configured weights hash. It trusts nothing in a request beyond what the strict subset names.

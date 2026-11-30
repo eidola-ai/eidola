@@ -123,6 +123,15 @@ If you already pay for a VPN, the desktop app can send Eidola's traffic through 
 
 Your VPN provider sees your account, your real address and every connection ([Known gaps](gaps.md#socks-proxies)). The mobile app does not offer SOCKS proxies either.
 
+### Reaching your own inference engine directly
+
+If you run an Eidola inference engine yourself, for your own use, the desktop app and the command-line tool can talk to it without a gateway (`eidola backend add eidola-engine <id> --base-url <url>`). The engine's own access token authenticates you (`eidola backend token <id>`), so there is no account and no wallet, and nothing is billed.
+
+- **The engine is verified as the gateway verifies it.** On every new connection the client checks the engine's hardware attestation, by default against the engine deployments pinned in its release (the ones that release's gateway pins), or against pins you set yourself (`eidola configure --backend <id> --trust-pin`).
+- **Only models of the release's catalog.** The client asks the engine which weights it serves and refuses any its release's model catalog does not serve. On the built-in pins it also requires the pin the connection's attestation matched to be one pinned for those weights, on every connection a request rides.
+- **What the gateway would do for you, the client does.** Every request names the weights it expects, so the engine refuses to answer with others; the request is padded to a size bucket; and the engine's answer, a stream of fixed-size frames, is read strictly: a stream that fails, goes silent or ends before it says it is finished is never taken for an answer. Prefix caching works as through a gateway, with keys scoped and rotated by the same rules, and the same transports (direct, Tor, SOCKS) carry the requests.
+- **What it gives up.** The gateway is what stands between your device and the engines and keeps your requests apart from one another. Reached directly, the engine sees where your requests come from (your address, or your transport's), and every request carries the same token, so the engine and whoever runs it can link all of them. The token is kept beside the backend in the local database, never shown and never sent anywhere but that engine.
+
 > [!NOTE]
 > **Configuration overrides.** Developers and self-hosters can override where the client connects (the server URL, accepted enclave measurements, and hardware root CAs) through Settings or `eidola configure`. Overrides never disable attestation — they only change which enclave identity is expected — and release-verification rules cannot be overridden at all. Eidola's [privacy guarantees](privacy-guarantees.md) apply only to official releases running under the built-in trust root with no overrides set.
 

@@ -26,6 +26,50 @@ client-local:
 client-reset:
     ./scripts/local-client.sh disable
 
+# A development inference node reached directly, as a direct engine: the
+# synthetic Qwen3.5 dev model on the CPU executor at 127.0.0.1:8090, named by
+# its weights hash as a pinned node is, behind the attestation shim mock at
+# https://localhost:8453 (its certificates under .dev-certs). Prints the
+# commands that point a client at it. Its weights are in no catalog, so a
+# client refuses them (they are not weights this build serves); the
+# integration test `cargo test -p eidola-app-core --test engine_direct` drives
+# the client against the same node with test weights made servable. Ctrl-C
+# stops both.
+#
+# Run a development inference node behind the shim mock, to reach directly
+engine-direct:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=target/engine-dev-model-qwen35
+    hash=$(cargo run -q -p eidola-server-engine --example dev_model -- --qwen35 "$dir")
+    measurement=$(printf '31%.0s' $(seq 48))
+    host_data=$(printf '42%.0s' $(seq 32))
+    cargo build -q -p eidola-server-engine -p tinfoil-shim-mock
+    MODEL_ID="$hash" WEIGHTS_DIR="$dir" WEIGHTS_SHA256="$hash" WEIGHTS_STORAGE=dev-writable \
+    GATEWAY_TOKEN=dev-gateway-token EXECUTOR=cpu BIND_ADDR=127.0.0.1:8090 KV_BLOCK_SIZE=16 \
+    KV_BLOCKS=1024 MAX_MODEL_LEN=4096 MAX_SEQS=8 MAX_BATCHED_TOKENS=512 MAX_PREFILL_CHUNK=512 \
+    DRAFT_TOKENS=2 MAX_REQUESTS=32 PREFIX_CACHE=true CACHE_IDLE_TTL_SECS=900 \
+    CACHE_MAX_AGE_SECS=7200 KV_HOST_BYTES=0 \
+      target/debug/eidola-server-engine &
+    node=$!
+    UPSTREAM_URL=http://127.0.0.1:8090 LISTEN_ADDR=127.0.0.1:8453 CERT_DIR=.dev-certs \
+    DEV_MEASUREMENT="$measurement" DEV_HOST_DATA="$host_data" \
+      target/debug/tinfoil-shim-mock &
+    shim=$!
+    trap 'kill $node $shim 2>/dev/null' EXIT
+    pin=$(printf '{"platform":{"sev_snp":{"measurement":"%s","host_data":"%s","guest_policy":"0x30133"}}}' "$measurement" "$host_data")
+    cat <<EOT
+    weights hash: $hash
+    point a client at it (quit any running Eidola first; trust .dev-certs/tls-ca.pem
+    as \`just client-local\` prints for the gateway's shim):
+      eidola backend add eidola-engine dev-node --base-url https://localhost:8453
+      printf %s dev-gateway-token | eidola backend token dev-node
+      eidola configure --backend dev-node --trust-pin '$pin' \\
+        --hardware-root-ca .dev-certs/ark.pem --hardware-intermediate-ca .dev-certs/ask.pem
+      eidola backend models dev-node
+    EOT
+    wait
+
 # Drop and recreate the eidola database, then apply schema.sql
 db-reset:
     docker compose exec postgres dropdb -U eidola --if-exists eidola
