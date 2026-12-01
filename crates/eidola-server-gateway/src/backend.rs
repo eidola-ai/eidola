@@ -119,13 +119,15 @@ pub struct PricingOverride {
     request: Option<f64>,
 }
 
-/// Parse `PRICING_OVERRIDES` and hold it to `rows`: every key a served row's
-/// hash, every value a finite non-negative price of that row's shape, and a
-/// cached-input price, the override's or the row's, no higher than the input
-/// price it sits beside, the override's or the row's.
+/// Parse `PRICING_OVERRIDES` and hold it to `rows` and their `pins`: every
+/// key a served row's hash, every value a finite non-negative price of that
+/// row's shape, a cached-input price only for a row whose deployments keep a
+/// prompt cache, and a cached-input price, the override's or the row's, no
+/// higher than the input price it sits beside, the override's or the row's.
 pub fn parse_pricing_overrides(
     json: &str,
     rows: &[CatalogRow],
+    pins: &[PinnedModel],
 ) -> Result<HashMap<String, PricingOverride>, String> {
     let overrides: HashMap<String, PricingOverride> = serde_json::from_str(json)
         .map_err(|e| format!("PRICING_OVERRIDES is not a JSON object of overrides: {e}"))?;
@@ -163,6 +165,21 @@ pub fn parse_pricing_overrides(
                 } else {
                     "`input`, `output` and/or `cached_input`"
                 }
+            ));
+        }
+        // A cached rate prices a declared prefix, which a node refuses
+        // unless its cache holds it: on weights whose deployments keep no
+        // prompt cache it could never apply, and would publish a rate for
+        // something not sold beside `prompt_cache: {supported: false}`.
+        let caches = pins
+            .iter()
+            .find(|p| p.id() == row.sha256)
+            .is_some_and(|p| p.prompt_cache().enabled);
+        if ovr.cached_input.is_some() && !caches {
+            return Err(format!(
+                "PRICING_OVERRIDES[{key:?}]: {} is served with no prompt cache, so it takes no \
+                 `cached_input`",
+                row.sha256
             ));
         }
         for value in [ovr.input, ovr.output, ovr.cached_input, ovr.request]
@@ -255,7 +272,7 @@ impl Catalog {
         pricing_overrides: Option<&str>,
     ) -> Result<Self, String> {
         let overrides = match pricing_overrides {
-            Some(json) => parse_pricing_overrides(json, rows)?,
+            Some(json) => parse_pricing_overrides(json, rows, pins)?,
             None => HashMap::new(),
         };
         let models = rows
@@ -770,10 +787,16 @@ pub(crate) mod tests {
             serde_json::json!({"value": 450_000, "scale_factor": PRICING_SCALE_FACTOR})
         );
 
+        // The standard fixture's deployments keep a cache here, so it can
+        // be sold a cached rate its row does not state.
         let overrides = format!(
             r#"{{"{ENGINE_SHA}": {{"cached_input": 0.30}}, "{STANDARD_SHA}": {{"cached_input": 0.05, "input": 0.10}}}}"#
         );
-        let models = fixture(Some(&overrides)).list().data;
+        let cached_pins = [ENGINE_PIN, pin(STANDARD_SHA, true)];
+        let models = Catalog::from_parts(FIXTURE_CATALOG, &cached_pins, Some(&overrides))
+            .unwrap()
+            .list()
+            .data;
         let engine = models.iter().find(|m| m.sha256 == ENGINE_SHA).unwrap();
         assert_eq!(
             engine
@@ -815,9 +838,10 @@ pub(crate) mod tests {
     }
 
     /// `cached_input` fails loudly like its neighbours: on a per-request row,
-    /// negative, non-finite, or above the input price in force beside it
-    /// (the override's, or the row's when the override sets none), whether
-    /// the cached price is the override's or the row's.
+    /// on weights served with no prompt cache, negative, non-finite, or above
+    /// the input price in force beside it (the override's, or the row's when
+    /// the override sets none), whether the cached price is the override's or
+    /// the row's.
     #[test]
     fn a_cached_input_override_that_cannot_apply_fails_loudly() {
         let refused = |json: &str| {
@@ -833,6 +857,22 @@ pub(crate) mod tests {
         // The row's own cached price ($0.45/M) above an overridden input.
         assert!(refused(&on(r#""input": 0.40"#)).contains("may not exceed"));
         assert!(refused(&on(r#""cached_input": "0.1""#)).contains("PRICING_OVERRIDES"));
+        // The standard fixture's deployments keep no prompt cache: no cached
+        // rate, though its input and output take overrides.
+        let uncached = |member: &str| format!(r#"{{"{STANDARD_SHA}": {{{member}}}}}"#);
+        assert!(refused(&uncached(r#""cached_input": 0.05"#)).contains("no prompt cache"));
+        assert!(
+            refused(&uncached(r#""cached_input": 0.05, "input": 0.10"#))
+                .contains("no prompt cache")
+        );
+        assert!(
+            Catalog::from_parts(
+                FIXTURE_CATALOG,
+                FIXTURE_PINS,
+                Some(&uncached(r#""input": 0.10, "output": 0.30"#))
+            )
+            .is_ok()
+        );
         // At the input price exactly, and with the input raised past it: fine.
         for ok in [
             on(r#""cached_input": 1.80"#),

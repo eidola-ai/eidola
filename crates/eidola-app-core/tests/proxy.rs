@@ -1855,6 +1855,57 @@ fn a_request_that_cannot_be_built_is_still_recorded() {
     });
 }
 
+/// REGRESSION: **a proxied request that fails before it is sent costs
+/// nothing**, on both transports. A failure between the hold and the send —
+/// here a keyed route that cannot be given a client for its send — wrote
+/// nothing to any connection, so its spend proof was never revealed: the hold
+/// is released and the credential is active again with its whole balance.
+/// Settling it through recovery instead had the server record the nullifier as
+/// a request that never arrived, and charge the request fee for it.
+#[test]
+fn a_proxied_request_that_never_left_releases_its_hold() {
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            core.test_fail_next_proxy_client();
+            let body = completion_body(
+                &serde_json::json!([{"role": "user", "content": "hi"}]),
+                serde_json::json!({"prompt_cache_key": "s", "stream": streaming}),
+            );
+            let (status, answer) =
+                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_ne!(status, 200, "the send was refused a client: {answer}");
+            assert_eq!(mock.chat_hits(), 0, "nothing was sent");
+            assert_eq!(
+                mock.refund_hits(),
+                0,
+                "nothing is asked of the server for a spend it never saw (streaming: {streaming})"
+            );
+            let wallet = runtime
+                .block_on(core.wallet_lifecycle("eidola"))
+                .expect("wallet");
+            assert!(
+                !wallet
+                    .iter()
+                    .any(|c| c.state == "spent" || c.state == "spending"),
+                "the hold was released, not spent: {wallet:?}"
+            );
+            let row = runtime
+                .block_on(core.list_requests(20, 0))
+                .expect("record")
+                .into_iter()
+                .find(|r| r.path == "/v1/chat/completions")
+                .expect("the refusal is still recorded");
+            assert_eq!(row.response_status, None);
+            assert!(row.error.is_some());
+        });
+    }
+}
+
 /// REGRESSION: **a pass-through sends the options the caller sent, and no
 /// others.**
 ///
@@ -2410,6 +2461,28 @@ fn a_body_that_stops_arriving_ends_the_request() {
             text.starts_with("HTTP/1.1 408"),
             "the caller is told its body never arrived: {text}"
         );
+    });
+}
+
+/// REGRESSION: **a body that could not be read is not a body too large.**
+/// Every failure to collect the body answered `413`, so a malformed chunked
+/// transfer sent a client looking for a size limit it never reached. Only the
+/// cap is a `413`; a transfer that fails is a request that could not be read.
+#[test]
+fn a_body_that_cannot_be_read_is_not_called_too_large() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig::default());
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
+             Transfer-Encoding: chunked\r\n\r\nnot-a-chunk-size\r\n{{}}\r\n0\r\n\r\n"
+        );
+        let (status, body) = core.runtime().block_on(exchange(&core, &request));
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("could not be read"), "{body}");
+        assert_eq!(mock.chat_hits(), 0);
     });
 }
 
@@ -3933,6 +4006,63 @@ fn a_stream_framed_with_bare_carriage_returns_is_split_into_its_events() {
     });
 }
 
+/// **A stream read one byte at a time is forwarded event by event, in time
+/// that grows with its length.**
+///
+/// Every byte of the upstream's body arrives as its own transport read, so
+/// every line terminator of every pair it ends its events with is split across
+/// reads, and the stream opens with a comment event of half a megabyte. Every
+/// event is still found (each payload's model is rewritten, which only an
+/// event read as one can be), and the comment's bytes are forwarded whole. The
+/// time bound is the work bound: a search of the whole frame buffer after
+/// every read would examine about 2^37 bytes for the comment alone.
+#[test]
+fn a_stream_read_one_byte_at_a_time_is_forwarded_in_linear_time() {
+    run(|| {
+        let comment_bytes = 512 * 1024;
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkStreamingOneBytePerChunk { comment_bytes },
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+
+        // About two seconds unoptimized when each byte is examined a bounded
+        // number of times; a search from the start runs for many minutes.
+        let bound = std::time::Duration::from_secs(120);
+        let request = post(
+            "/v1/chat/completions",
+            &key,
+            &format!(
+                r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+            ),
+        );
+        let (status, body) = runtime
+            .block_on(async { tokio::time::timeout(bound, exchange(&core, &request)).await })
+            .unwrap_or_else(|_| {
+                panic!("half a megabyte read a byte at a time took over {bound:?}")
+            });
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("[DONE]"), "the stream ran to its end");
+        assert!(
+            body.contains(&"x".repeat(comment_bytes - 2)),
+            "the comment event was forwarded whole"
+        );
+        assert!(
+            !body.contains(STREAM_WIRE_MODEL),
+            "every payload's model was rewritten, so every event was read as one"
+        );
+        assert_eq!(
+            body.matches(&format!("\"model\":\"{MODEL}\"")).count(),
+            3,
+            "the reasoning, content and usage events, each rewritten once"
+        );
+        assert!(mock.refund_hits() >= 1, "the streaming hold settled");
+    });
+}
+
 /// REGRESSION: **a proxied completion that names no cache key carries none,
 /// and a caller's own `cache_key` never travels.**
 ///
@@ -4711,6 +4841,57 @@ fn a_keyed_send_that_failed_names_no_catalog_connection() {
             assert_eq!(
                 detail.attestation_hash, None,
                 "the catalog's connection is not evidence of the failed send's (streaming: {streaming})"
+            );
+        });
+    }
+}
+
+/// REGRESSION: **a keyed request writes no plain connection row.** A keyed
+/// Eidola route carries no attestation observer — its responses name the
+/// attested connection they rode — and when it had no connection to name
+/// (here the plain test client, whose responses name none; in production a
+/// connection row that could not be written), the send wrote it a plain
+/// `connection` row: a durable statement that the enclave request went over a
+/// transport nothing verified. The response's own connection replaced it on
+/// the request row, so the row was left naming nothing; it is no longer
+/// written, and the request names no connection, as a turn's does.
+#[test]
+fn a_keyed_request_writes_no_plain_connection() {
+    for streaming in [false, true] {
+        run(move || {
+            let (_mock, core, _dir) = core_for(caching_config(ChatBehavior::OkBlocking));
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let runtime = core.runtime();
+            let body = completion_body(
+                &serde_json::json!([{"role": "user", "content": "hi"}]),
+                serde_json::json!({"prompt_cache_key": "s", "stream": streaming}),
+            );
+            let (status, answer) =
+                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 200, "{answer}");
+            let row = runtime
+                .block_on(core.list_requests(20, 0))
+                .expect("record")
+                .into_iter()
+                .find(|r| r.path == "/v1/chat/completions")
+                .expect("the exchange is recorded");
+            let detail = runtime
+                .block_on(core.request_detail(row.id))
+                .expect("detail")
+                .expect("a recorded row");
+            assert_eq!(
+                (detail.transport, detail.base_url, detail.attestation_hash),
+                (None, None, None),
+                "no unverified connection is claimed for it (streaming: {streaming})"
+            );
+            assert_eq!(
+                runtime
+                    .block_on(core.test_unattested_connections())
+                    .expect("count"),
+                0,
+                "and none was written (streaming: {streaming})"
             );
         });
     }

@@ -14,6 +14,8 @@
 
 use std::any::Any;
 use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use eidola_engine::kv_cipher::{KvKeystream, KvNonce};
 use eidola_engine::sampling::{self, Logits, SamplingParams};
@@ -30,10 +32,41 @@ use crate::{CudaError, Result};
 /// struct, and the grid's x and y.
 pub type HostLaunch = dyn Fn(&'static str, *const c_void, u32, u32) + Send + Sync;
 
+/// What a [`HostDevice`] counts of its own memory, for the tests of what an executor
+/// leaves in it, and a switch that fails the device: shared with the device's
+/// allocations, so it outlives the device.
+#[derive(Debug, Default)]
+pub struct HostCounters {
+    dirty_frees: AtomicU64,
+    synchronizes: AtomicU64,
+    failed: AtomicBool,
+}
+
+impl HostCounters {
+    /// Allocations (device and host tier alike) freed while holding a byte that was not
+    /// zero.
+    pub fn dirty_frees(&self) -> u64 {
+        self.dirty_frees.load(Ordering::Relaxed)
+    }
+
+    /// Calls of [`QwenDevice::synchronize`].
+    pub fn synchronizes(&self) -> u64 {
+        self.synchronizes.load(Ordering::Relaxed)
+    }
+
+    /// While set, every device call (zeroes, uploads, downloads, copies, ciphers, launches
+    /// and waits) fails and does nothing, as on a CUDA context that has failed;
+    /// allocation, and host memory the caller writes itself, are untouched.
+    pub fn set_failed(&self, failed: bool) {
+        self.failed.store(failed, Ordering::Relaxed);
+    }
+}
+
 /// Host memory with a host function per kernel family.
 pub struct HostDevice {
     launch: Box<HostLaunch>,
     profile: QwenProfile,
+    counters: Arc<HostCounters>,
 }
 
 impl HostDevice {
@@ -41,7 +74,13 @@ impl HostDevice {
         HostDevice {
             launch,
             profile: QwenProfile::Exact,
+            counters: Arc::default(),
         }
+    }
+
+    /// The device's counters.
+    pub fn counters(&self) -> Arc<HostCounters> {
+        self.counters.clone()
     }
 
     /// A device that plans as the fast profile does, for the plans' tests: every
@@ -52,10 +91,21 @@ impl HostDevice {
         HostDevice {
             launch,
             profile: QwenProfile::Fast,
+            counters: Arc::default(),
+        }
+    }
+
+    /// Refuses a device call while the device is failed ([`HostCounters::set_failed`]).
+    fn live(&self) -> Result<()> {
+        if self.counters.failed.load(Ordering::Relaxed) {
+            Err(CudaError::new("the host device is failed"))
+        } else {
+            Ok(())
         }
     }
 
     fn run<T>(&self, family: &'static str, p: &T, grid: Result<[u32; 3]>) -> Result<()> {
+        self.live()?;
         let g = grid?;
         (self.launch)(family, (p as *const T).cast(), g[0], g[1]);
         Ok(())
@@ -213,6 +263,7 @@ impl QwenKernels for HostDevice {
         self.run("round", p, round_grid(p))
     }
     unsafe fn copy_rows(&self, p: &CopyParams) -> Result<()> {
+        self.live()?;
         copy_grid(p)?;
         for a in &p.group[..p.groups as usize] {
             let w = a.width as usize;
@@ -241,6 +292,7 @@ impl QwenKernels for HostDevice {
         Ok(())
     }
     unsafe fn sample(&self, a: &SampleArgs) -> Result<()> {
+        self.live()?;
         let n = a.n as usize;
         if a.num_rows == 0 {
             return Ok(());
@@ -276,6 +328,7 @@ impl QwenKernels for HostDevice {
         Ok(())
     }
     unsafe fn accept(&self, a: &AcceptLaunch) -> Result<()> {
+        self.live()?;
         if a.num_rows == 0 {
             return Ok(());
         }
@@ -316,6 +369,7 @@ impl QwenKernels for HostDevice {
         Ok(())
     }
     unsafe fn fa2(&self, a: &Fa2Args) -> Result<()> {
+        self.live()?;
         if self.profile != QwenProfile::Fast {
             return Err(CudaError::new(
                 "FA2 has no host body: the host device runs the exact profile",
@@ -361,10 +415,19 @@ fn params_of(row: &SampleRow) -> Result<SamplingParams> {
 /// Host allocations are aligned to this, as device ones are.
 const ALIGN: usize = 256;
 
-struct HostBuf(Vec<u8>);
+/// An allocation, counted when it is freed holding anything but zeros.
+struct HostBuf(Vec<u8>, Arc<HostCounters>);
 
-fn host_alloc(bytes: usize) -> (u64, Box<dyn Any>) {
-    let buf = HostBuf(vec![0u8; bytes + ALIGN]);
+impl Drop for HostBuf {
+    fn drop(&mut self) {
+        if self.0.iter().any(|b| *b != 0) {
+            self.1.dirty_frees.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn host_alloc(bytes: usize, counters: &Arc<HostCounters>) -> (u64, Box<dyn Any>) {
+    let buf = HostBuf(vec![0u8; bytes + ALIGN], counters.clone());
     let base = buf.0.as_ptr() as usize;
     let addr = base.next_multiple_of(ALIGN);
     (addr as u64, Box::new(buf))
@@ -376,26 +439,30 @@ impl QwenDevice for HostDevice {
     }
 
     fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn Any>)> {
-        Ok(host_alloc(bytes))
+        Ok(host_alloc(bytes, &self.counters))
     }
 
     unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()> {
+        self.live()?;
         // SAFETY: the caller's range, for this and every method below.
         unsafe { wr::<u8>(addr, bytes).fill(0) };
         Ok(())
     }
 
     unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()> {
+        self.live()?;
         unsafe { wr::<u8>(addr, src.len()).copy_from_slice(src) };
         Ok(())
     }
 
     unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
+        self.live()?;
         dst.copy_from_slice(unsafe { wr::<u8>(addr, dst.len()) });
         Ok(())
     }
 
     unsafe fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        self.live()?;
         // SAFETY: non-overlapping ranges of live allocations (the caller's).
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, bytes) };
         Ok(())
@@ -409,28 +476,32 @@ impl QwenDevice for HostDevice {
         key: &KvKey,
         nonce: &KvNonce,
     ) -> Result<()> {
+        self.live()?;
         KvKeystream::with_counter(key, nonce, counter)
             .apply_words(unsafe { wr::<u32>(addr, words as usize) });
         Ok(())
     }
 
     fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn Any>)> {
-        let (addr, keep) = host_alloc(bytes);
+        let (addr, keep) = host_alloc(bytes, &self.counters);
         Ok((addr as *mut u8, keep))
     }
 
     unsafe fn copy_to_host(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
+        self.live()?;
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst, bytes) };
         Ok(())
     }
 
     unsafe fn copy_from_host(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
+        self.live()?;
         unsafe { std::ptr::copy_nonoverlapping(src, dst as *mut u8, bytes) };
         Ok(())
     }
 
     fn synchronize(&self) -> Result<()> {
-        Ok(())
+        self.counters.synchronizes.fetch_add(1, Ordering::Relaxed);
+        self.live()
     }
 
     fn capture(&self, _run: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Any>> {

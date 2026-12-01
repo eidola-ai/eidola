@@ -68,7 +68,9 @@
 //! behavior, not a surprise; what keeps it *bounded* is structural rather than
 //! a policy gate: generation is lazy, keyed on the branch tip (no regeneration
 //! without growth), skips branches too short to be worth a précis, and costs at
-//! most one call per branch that actually grew — and each of those calls
+//! most one call per branch that actually grew — an attempt that wrote nothing
+//! included, since the tip it was made at is remembered and not tried again in
+//! this process (see [`Inner::refresh_branch_summaries`]) — and each of those calls
 //! carries a *different* prompt, because the slice is head + tail rather than
 //! oldest-N (a fixed oldest-N slice would re-bill an identical prompt on every
 //! growth past the cap, and could only ever describe the branch's opening).
@@ -324,7 +326,18 @@ impl Inner {
         let conn = self.db_conn().await?;
 
         // v1 shares the router's model. Unset (the default) = summaries off.
-        let Some(model_ref) = db::space_router_model(&conn, space_id).await? else {
+        // **An archived space is never summarized**, for the router's reason:
+        // a closed conversation takes no turns, so no map will ever carry
+        // what this pass writes — and the pass was scheduled by a write
+        // before the archival, then waited out its debounce. Both facts come
+        // off the one row, as the router reads them.
+        let Some(space) = db::get_space(&conn, space_id).await? else {
+            return Ok(());
+        };
+        if space.archived_at.is_some() {
+            return Ok(());
+        }
+        let Some(model_ref) = space.router_model else {
             return Ok(());
         };
         let target = match self.resolve_utility_target(&conn, &model_ref, CHORE).await {
@@ -350,20 +363,44 @@ impl Inner {
 
         // Freshness is decided *before* the route is opened, so a pass with
         // nothing to do starts no engine and makes no request.
+        //
+        // **A tip is attempted once, whatever came of it.** A branch whose
+        // summary failed — the model refused, answered with nothing usable,
+        // or ran out of room before it said anything — is still unsummarized
+        // at the same tip, and every write anywhere in the space schedules a
+        // pass. Judged on the stored summary alone, each of those passes would
+        // send the identical prompt again, and on a remote model bill it, for
+        // as long as the branch sat still. So the attempt is the key's other
+        // half: a branch is stale when it has grown past both what is stored
+        // and what was last tried, and only growth — a new tip, a different
+        // prompt — earns another call. Kept in memory: a new process may try
+        // each tip once more.
+        let attempted = self
+            .summary_attempts
+            .lock()
+            .expect("summary attempts lock poisoned")
+            .clone();
         let stale: Vec<usize> = snapshot
             .branch_roots()
             .into_iter()
             .filter(|&idx| {
                 let key = snapshot.branch_key(idx);
+                let tried = (space_id.to_string(), key.root_item_id.clone());
                 key.posts >= MIN_BRANCH_POSTS
                     && !stored
                         .get(&key.root_item_id)
                         .is_some_and(|s| s.summarized_action_id == key.tip_action_id)
+                    && attempted.get(&tried) != Some(&key.tip_action_id)
             })
             .collect();
 
         for idx in stale {
             let key = snapshot.branch_key(idx);
+            let tried = (space_id.to_string(), key.root_item_id.clone());
+            self.summary_attempts
+                .lock()
+                .expect("summary attempts lock poisoned")
+                .insert(tried.clone(), key.tip_action_id.clone());
             let prompt = build_summary_prompt(&snapshot.branch_slice(
                 idx,
                 BRANCH_HEAD_POSTS,
@@ -378,10 +415,12 @@ impl Inner {
                     SUMMARY_SYSTEM_PROMPT,
                     &prompt,
                     MAX_COMPLETION_TOKENS,
+                    Some(space_id),
                 )
                 .await
             {
                 Ok(reply) => reply,
+                Err(AppError::SpaceArchived { .. }) => break,
                 Err(e) => {
                     eprintln!(
                         "warning: branch #{} could not be summarized ({e})",
@@ -397,15 +436,24 @@ impl Inner {
                 );
                 continue;
             };
-            self.commit_branch_summary(
-                &conn,
-                space_id,
-                &target.canonical,
-                &key,
-                stored.get(&key.root_item_id),
-                &summary,
-            )
-            .await?;
+            if !self
+                .commit_branch_summary(
+                    &conn,
+                    space_id,
+                    &target.canonical,
+                    &key,
+                    stored.get(&key.root_item_id),
+                    &summary,
+                )
+                .await?
+            {
+                break;
+            }
+            // Stored now, which answers freshness on its own.
+            self.summary_attempts
+                .lock()
+                .expect("summary attempts lock poisoned")
+                .remove(&tried);
             self.bus.emit(Change::Space(space_id.to_string()));
         }
         Ok(())
@@ -413,6 +461,13 @@ impl Inner {
 
     /// Persist one summary — a fresh item, or a new generation superseding the
     /// branch's prior summary.
+    ///
+    /// **One transaction.** A summary is four rows — the action, its two key
+    /// edges and its text — and is only a summary with all of them: an action
+    /// that lost its tip edge is a generation the cache cannot read back, so
+    /// the next pass would see no stored summary and open a second item for
+    /// the same branch beside it. Liveness is checked inside the write
+    /// transaction, so an archival and a summary commit cannot cross.
     async fn commit_branch_summary(
         &self,
         conn: &turso::Connection,
@@ -421,7 +476,37 @@ impl Inner {
         key: &BranchKey,
         prior: Option<&db::BranchSummaryRow>,
         summary: &str,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
+        db::begin_write(conn).await?;
+        let written = Self::write_branch_summary(conn, space_id, model, key, prior, summary).await;
+        match written {
+            Ok(written) => {
+                conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+                Ok(written)
+            }
+            Err(e) => {
+                // Best-effort rollback; the original error is the one to report.
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The writes [`Self::commit_branch_summary`] makes inside its transaction.
+    async fn write_branch_summary(
+        conn: &turso::Connection,
+        space_id: &str,
+        model: &str,
+        key: &BranchKey,
+        prior: Option<&db::BranchSummaryRow>,
+        summary: &str,
+    ) -> Result<bool, AppError> {
+        if !db::get_space(conn, space_id)
+            .await?
+            .is_some_and(|space| space.archived_at.is_none())
+        {
+            return Ok(false);
+        }
         let action_id = Uuid::now_v7().to_string();
         let (item_id, supersedes) = match prior {
             Some(p) => (p.item_id.clone(), Some(p.action_id.clone())),
@@ -473,7 +558,7 @@ impl Inner {
             summary,
         )
         .await?;
-        Ok(())
+        Ok(true)
     }
 }
 

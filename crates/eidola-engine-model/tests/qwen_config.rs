@@ -291,6 +291,13 @@ fn unsupported_and_inconsistent_configs_are_refused() {
         ("layer count against the types", |v| {
             v["text_config"]["num_hidden_layers"] = json!(60)
         }),
+        ("no layers", |v| {
+            v["text_config"]["num_hidden_layers"] = json!(0);
+            v["text_config"]["layer_types"] = json!([]);
+        }),
+        ("no DeltaNet value heads", |v| {
+            v["text_config"]["linear_num_value_heads"] = json!(0)
+        }),
         ("a bf16 recurrent state", |v| {
             v["text_config"]["mamba_ssm_dtype"] = json!("bfloat16")
         }),

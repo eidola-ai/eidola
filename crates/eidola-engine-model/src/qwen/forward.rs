@@ -73,6 +73,20 @@ impl KvCache {
     }
 }
 
+/// One sequence of a [`QwenModel::attention_mix_many`] call: its keys and
+/// values at every position before its rows (`kv_heads · head_dim` each, in
+/// position order), read in place wherever they are held, and the number of
+/// its rows.
+pub struct AttentionSeq<'a> {
+    pub past: Vec<(&'a [f32], &'a [f32])>,
+    pub rows: usize,
+}
+
+/// The elements of KV head `g` within a position's `kv_heads · head_dim` row.
+fn g_range(g: usize, d: usize) -> std::ops::Range<usize> {
+    g * d..(g + 1) * d
+}
+
 /// One layer's state between positions.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayerState {
@@ -164,16 +178,13 @@ impl QwenModel {
             if t as usize >= c.vocab_size {
                 return Err(Error::Input(format!("token {t} is outside the vocabulary")));
             }
-            if c.vision_token_ids.contains(&t) {
-                return Err(Error::Input(format!(
-                    "token {t} is a vision placeholder; vision is not served"
-                )));
-            }
         }
         Ok(())
     }
 
-    /// The embedding rows of `tokens`.
+    /// The embedding rows of `tokens`. A vision placeholder is embedded from its
+    /// row like any other id: with no image or video given, that is what the
+    /// released model computes for it.
     pub fn embed(&self, tokens: &[u32]) -> Result<Matrix> {
         self.check_tokens(tokens)?;
         let h = self.config().hidden_size;
@@ -190,7 +201,8 @@ impl QwenModel {
     }
 
     /// The gated attention mixer over normed rows at positions
-    /// `start..start + rows`. `cache` holds exactly the positions before.
+    /// `start..start + rows`. `cache` holds exactly the positions before, and
+    /// gains the rows' keys and values.
     pub fn attention_mix(
         &self,
         w: &AttentionWeights,
@@ -199,13 +211,57 @@ impl QwenModel {
         start: usize,
     ) -> Result<Matrix> {
         let a = &self.config().attention;
-        let eps = self.config().rms_norm_eps;
-        let (d, nq, nkv) = (a.head_dim, a.num_q_heads, a.num_kv_heads);
-        let width = nkv * d;
+        let width = a.num_kv_heads * a.head_dim;
         if cache.len(width) != start {
             return Err(Error::Input(format!(
                 "attention cache holds {} positions, the call starts at {start}",
                 cache.len(width)
+            )));
+        }
+        let past = (0..start)
+            .map(|p| {
+                (
+                    &cache.keys[p * width..(p + 1) * width],
+                    &cache.values[p * width..(p + 1) * width],
+                )
+            })
+            .collect();
+        let (y, mut new) = self.attention_mix_many(w, &[AttentionSeq { past, rows: x.rows }], x)?;
+        let new = new.pop().expect("one sequence, one cache");
+        cache.keys.extend_from_slice(&new.keys);
+        cache.values.extend_from_slice(&new.values);
+        Ok(y)
+    }
+
+    /// [`Self::attention_mix`] over several sequences at once: `x` holds each
+    /// sequence's normed rows in turn, `rows` of them, at the positions after
+    /// its `past` keys and values. The projections run once over every row and
+    /// each row attends over its own sequence's keys and values, so every row's
+    /// output is the one [`Self::attention_mix`] gives it alone, bit for bit:
+    /// each kernel computes one row at a time. Returns the output rows and, per
+    /// sequence, its rows' keys and values.
+    pub fn attention_mix_many(
+        &self,
+        w: &AttentionWeights,
+        seqs: &[AttentionSeq<'_>],
+        x: &Matrix,
+    ) -> Result<(Matrix, Vec<KvCache>)> {
+        let a = &self.config().attention;
+        let eps = self.config().rms_norm_eps;
+        let (d, nq, nkv) = (a.head_dim, a.num_q_heads, a.num_kv_heads);
+        let width = nkv * d;
+        if seqs.iter().map(|s| s.rows).sum::<usize>() != x.rows {
+            return Err(Error::Input(
+                "attention rows do not match their sequences".into(),
+            ));
+        }
+        if let Some((k, v)) = seqs.iter().flat_map(|s| &s.past).next()
+            && (k.len() != width || v.len() != width)
+        {
+            return Err(Error::Input(format!(
+                "past keys and values of width {} and {}, not {width}",
+                k.len(),
+                v.len()
             )));
         }
         let qg = linear_rows(x, &w.q_proj);
@@ -214,36 +270,54 @@ impl QwenModel {
         let t = x.rows;
         let mut q = Matrix::zeros(t, nq * d);
         let mut gate = Matrix::zeros(t, nq * d);
-        for r in 0..t {
-            let (cos, sin) = self.rope(start + r);
-            for h in 0..nq {
-                let src = &qg.row(r)[2 * h * d..(2 * h + 2) * d];
-                let qh = &mut q.row_mut(r)[h * d..(h + 1) * d];
-                rms_norm_zc(&src[..d], &w.q_norm.0, eps, qh);
-                apply_rope(qh, &cos, &sin);
-                gate.row_mut(r)[h * d..(h + 1) * d].copy_from_slice(&src[d..]);
+        let mut new: Vec<KvCache> = Vec::with_capacity(seqs.len());
+        // Per row: its sequence, its index among the sequence's rows, its position.
+        let mut at: Vec<(usize, usize, usize)> = Vec::with_capacity(t);
+        let mut r = 0;
+        for (i, s) in seqs.iter().enumerate() {
+            let mut cache = KvCache::default();
+            for j in 0..s.rows {
+                let pos = s.past.len() + j;
+                at.push((i, j, pos));
+                let (cos, sin) = self.rope(pos);
+                for h in 0..nq {
+                    let src = &qg.row(r)[2 * h * d..(2 * h + 2) * d];
+                    let qh = &mut q.row_mut(r)[h * d..(h + 1) * d];
+                    rms_norm_zc(&src[..d], &w.q_norm.0, eps, qh);
+                    apply_rope(qh, &cos, &sin);
+                    gate.row_mut(r)[h * d..(h + 1) * d].copy_from_slice(&src[d..]);
+                }
+                let mut kr = vec![0.0f32; width];
+                for g in 0..nkv {
+                    let kh = &mut kr[g * d..(g + 1) * d];
+                    rms_norm_zc(&k.row(r)[g * d..(g + 1) * d], &w.k_norm.0, eps, kh);
+                    apply_rope(kh, &cos, &sin);
+                }
+                cache.keys.extend_from_slice(&kr);
+                cache.values.extend_from_slice(v.row(r));
+                r += 1;
             }
-            let mut kr = vec![0.0f32; width];
-            for g in 0..nkv {
-                let kh = &mut kr[g * d..(g + 1) * d];
-                rms_norm_zc(&k.row(r)[g * d..(g + 1) * d], &w.k_norm.0, eps, kh);
-                apply_rope(kh, &cos, &sin);
-            }
-            cache.keys.extend_from_slice(&kr);
-            cache.values.extend_from_slice(v.row(r));
+            new.push(cache);
         }
         let group = a.group();
         let scale = a.softmax_scale;
         let mut y = Matrix::zeros(t, nq * d);
         y.data.par_chunks_mut(d).enumerate().for_each(|(i, out)| {
             let (r, h) = (i / nq, i % nq);
-            let g = h / group;
-            let visible = start + r + 1;
-            let keys: Vec<&[f32]> = (0..visible)
-                .map(|p| &cache.keys[p * width + g * d..p * width + (g + 1) * d])
+            let (seq, j, _) = at[r];
+            let (past, own) = (&seqs[seq].past, &new[seq]);
+            let head = g_range(h / group, d);
+            // Every key the query sees, in ascending position: the past, then the
+            // sequence's own rows up to this one.
+            let keys: Vec<&[f32]> = past
+                .iter()
+                .map(|(k, _)| &k[head.clone()])
+                .chain((0..=j).map(|p| &own.keys[p * width..][head.clone()]))
                 .collect();
-            let values: Vec<&[f32]> = (0..visible)
-                .map(|p| &cache.values[p * width + g * d..p * width + (g + 1) * d])
+            let values: Vec<&[f32]> = past
+                .iter()
+                .map(|(_, v)| &v[head.clone()])
+                .chain((0..=j).map(|p| &own.values[p * width..][head.clone()]))
                 .collect();
             attend(&q.row(r)[h * d..(h + 1) * d], &keys, &values, scale, out);
             let gr = &gate.row(r)[h * d..(h + 1) * d];
@@ -251,7 +325,7 @@ impl QwenModel {
                 *o = bf16_round(*o * bf16_round(sigmoid32(gv)));
             }
         });
-        Ok(linear_rows(&y, &w.o_proj))
+        Ok((linear_rows(&y, &w.o_proj), new))
     }
 
     /// The Gated DeltaNet mixer over normed rows: the projections for every

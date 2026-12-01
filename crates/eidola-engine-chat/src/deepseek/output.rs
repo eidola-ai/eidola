@@ -221,7 +221,11 @@ fn parse_block(body: &str, schemas: &ToolSchemas) -> Option<Vec<(String, String)
             }
             json::write_string(&mut arguments, key, false);
             arguments.push_str(": ");
-            if !is_string && json::parse_strict(value).is_ok() {
+            // Spliced in, the value is one level down in the arguments object, which
+            // must parse as a whole.
+            let spliceable =
+                || json::parse_strict(value).is_ok_and(|v| v.depth() + 1 < json::MAX_DEPTH);
+            if !is_string && spliceable() {
                 arguments.push_str(value);
             } else {
                 json::write_string(&mut arguments, value, false);

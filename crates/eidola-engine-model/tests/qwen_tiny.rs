@@ -280,16 +280,43 @@ fn a_saved_state_resumes_exactly(f: &str) {
     }
 }
 
-fn vision_placeholders_and_out_of_range_tokens_are_refused(f: &str) {
+fn out_of_range_tokens_are_refused(f: &str) {
     let m = model(f);
     let v = m.config().vocab_size as u32;
-    for bad in [v - 2, v - 1, v] {
+    for bad in [v, v + 1, u32::MAX] {
         assert!(
             m.forward(&mut m.new_state(), &[1, bad], &all(false))
                 .is_err(),
             "token {bad}"
         );
     }
+}
+
+/// The vision placeholders (the fixture's last two ids) are embedded from
+/// their rows like any other id, as the released model computes a text-only
+/// input: no image or video features ever replace them here.
+fn vision_placeholders_embed_their_rows(f: &str) {
+    let m = model(f);
+    let c = m.config();
+    let v = c.vocab_size as u32;
+    assert_eq!(c.vision_token_ids, [v - 2, v - 1]);
+    let e = m.embed(&[v - 2, 7, v - 1]).unwrap();
+    assert_eq!(e.row(0), &m.weights.embed.row(v as usize - 2)[..]);
+    assert_eq!(e.row(2), &m.weights.embed.row(v as usize - 1)[..]);
+    let tokens = [1, v - 2, 5, v - 1, 9];
+    let whole = m.forward(&mut m.new_state(), &tokens, &all(false)).unwrap();
+    let mut state = m.new_state();
+    let mut rows = Vec::new();
+    for &t in &tokens {
+        let out = m.forward(&mut state, &[t], &all(false)).unwrap();
+        rows.extend(out.logits.data);
+    }
+    assert_bits(
+        "one token per call",
+        &rows,
+        &whole.logits.data,
+        c.vocab_size,
+    );
 }
 
 /// Which format each fixture stores, and that a tied head is the embedding's
@@ -331,7 +358,8 @@ on_each_fixture!(qwen_tiny, qwen_tiny_bf16, qwen_tiny_bf16_tied; [
     mtp_matches_the_reference_exactly,
     prefix_rows_are_bit_identical,
     a_saved_state_resumes_exactly,
-    vision_placeholders_and_out_of_range_tokens_are_refused,
+    out_of_range_tokens_are_refused,
+    vision_placeholders_embed_their_rows,
     fixture_is_its_format
 ]);
 

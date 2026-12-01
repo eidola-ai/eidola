@@ -81,7 +81,10 @@ pub fn hits_and_pressure<D: QwenDevice>(make: &dyn Fn() -> D) {
                 strategy,
                 graphs: super::graphs_now(),
             };
-            let mut h = Harness::new(make(), &g, sched(5, true));
+            // The reference executor logs its transfers, read below, only when recording.
+            let mut cpu = cpu_config(&g);
+            cpu.record = tiered;
+            let mut h = Harness::with_configs(make(), cpu, cuda_config(&g), sched(5, true));
             let mut rng = TestRng(7);
             let shared = rng.tokens(14, VOCAB);
             for id in 0..10u64 {

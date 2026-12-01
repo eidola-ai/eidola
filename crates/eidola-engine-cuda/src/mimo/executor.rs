@@ -1507,11 +1507,13 @@ impl CudaExecutor {
 
 /// Device memory is freed unzeroed, so the executor zeroes it first: the KV
 /// pools (live plaintext KV included), taps, state, tables and every buffer
-/// the idle scrub covers. Best effort: on a failed context the memsets fail
-/// and the memory is freed as it is.
+/// the idle scrub covers, and then the host tier's page-locked memory. Best
+/// effort: on a failed context the memsets fail and the memory is freed as it
+/// is.
 impl Drop for CudaExecutor {
     fn drop(&mut self) {
         let _ = self.scrub_device();
+        let _ = self.kv.scrub_host(&self.gpu);
     }
 }
 
@@ -1525,12 +1527,15 @@ impl Executor for CudaExecutor {
         let rows = !step.seqs.is_empty();
         // Set before the step: one that fails part way may have launched.
         self.residue |= rows;
-        let out = self.step(step).map_err(|e| ExecutorError(e.to_string()))?;
+        let out = self.step(step);
         // Host-tier zeros wait for the copies queued before them; they are done
-        // before the step returns.
-        self.kv
-            .finish_host(&self.gpu)
-            .map_err(|e| ExecutorError(e.to_string()))?;
+        // before the step returns, whether or not it failed: a step that fails
+        // after its maintenance was committed has queued them, and they must
+        // neither be left undone nor wait for a later step, which may by then
+        // have demoted another block into the same host block.
+        let zeroed = self.kv.finish_host(&self.gpu);
+        let out = out.map_err(|e| ExecutorError(e.to_string()))?;
+        zeroed.map_err(|e| ExecutorError(e.to_string()))?;
         // A step with no rows is the maintenance-only step the engine runs when
         // it goes idle (and on sweeps): the first one after a step with rows
         // scrubs what those steps left.

@@ -50,7 +50,9 @@ pub struct DsCpuExecutorConfig {
     pub draft_width: u32,
     /// Token ids the model may emit; the head's rows past it take no part in sampling.
     pub sampleable_vocab_size: u32,
-    /// Testing aid: keep a [`DsRowRecord`] of every row.
+    /// Testing aid: keep a [`DsRowRecord`] of every row and log every maintenance
+    /// operation ([`DsCpuExecutor::zero_log`] and its siblings). Nothing drains the logs,
+    /// so a serving executor leaves this off.
     pub record: bool,
 }
 
@@ -332,22 +334,25 @@ impl DsCpuExecutor {
         }
     }
 
-    /// Every executed zero as `(step, group, block)`.
+    /// Every zero executed while recording ([`DsCpuExecutorConfig::record`]), as
+    /// `(step, group, block)`.
     pub fn zero_log(&self) -> &[(u64, u32, u32)] {
         &self.zero_log
     }
 
-    /// Every executed encrypt (`true`) or decrypt as `(step, group, block, encrypt)`.
+    /// Every encrypt (`true`) or decrypt executed while recording, as
+    /// `(step, group, block, encrypt)`.
     pub fn crypt_log(&self) -> &[(u64, u32, u32, bool)] {
         &self.crypt_log
     }
 
-    /// Every executed demote (`true`) or promote as `(step, group, block, host, demote)`.
+    /// Every demote (`true`) or promote executed while recording, as
+    /// `(step, group, block, host, demote)`.
     pub fn transfer_log(&self) -> &[(u64, u32, u32, u32, bool)] {
         &self.transfer_log
     }
 
-    /// Every executed host zero as `(step, group, host)`.
+    /// Every host zero executed while recording, as `(step, group, host)`.
     pub fn host_zero_log(&self) -> &[(u64, u32, u32)] {
         &self.host_zero_log
     }
@@ -420,7 +425,9 @@ impl DsCpuExecutor {
                 Maintenance::Zero { group, block } => {
                     let (mem, g) = self.memory_mut(group);
                     mem.groups[g].pool.zero(block);
-                    self.zero_log.push((self.steps, group, block));
+                    if self.cfg.record {
+                        self.zero_log.push((self.steps, group, block));
+                    }
                 }
                 Maintenance::Copy { group, src, dst } => {
                     let (mem, g) = self.memory_mut(group);
@@ -451,7 +458,9 @@ impl DsCpuExecutor {
                         .unwrap_or_else(|| panic!("maintenance names key {key}, not in the step"));
                     let (mem, g) = self.memory_mut(group);
                     mem.groups[g].pool.crypt(block, key, &nonce, encrypt);
-                    self.crypt_log.push((self.steps, group, block, encrypt));
+                    if self.cfg.record {
+                        self.crypt_log.push((self.steps, group, block, encrypt));
+                    }
                 }
                 Maintenance::Demote { group, block, host } => {
                     let (mem, g) = self.memory_mut(group);
@@ -462,8 +471,10 @@ impl DsCpuExecutor {
                     );
                     let tier = gm.host.as_mut().expect("a host tier");
                     pool::BytePool::transfer(&gm.pool, block, tier, host);
-                    self.transfer_log
-                        .push((self.steps, group, block, host, true));
+                    if self.cfg.record {
+                        self.transfer_log
+                            .push((self.steps, group, block, host, true));
+                    }
                 }
                 Maintenance::Promote { group, host, block } => {
                     let (mem, g) = self.memory_mut(group);
@@ -478,13 +489,17 @@ impl DsCpuExecutor {
                         "group {group} block {block}: promote into a block that is not zero"
                     );
                     pool::BytePool::transfer(tier, host, &mut gm.pool, block);
-                    self.transfer_log
-                        .push((self.steps, group, block, host, false));
+                    if self.cfg.record {
+                        self.transfer_log
+                            .push((self.steps, group, block, host, false));
+                    }
                 }
                 Maintenance::ZeroHost { group, host } => {
                     let (mem, g) = self.memory_mut(group);
                     mem.groups[g].host.as_mut().expect("a host tier").zero(host);
-                    self.host_zero_log.push((self.steps, group, host));
+                    if self.cfg.record {
+                        self.host_zero_log.push((self.steps, group, host));
+                    }
                 }
             }
         }

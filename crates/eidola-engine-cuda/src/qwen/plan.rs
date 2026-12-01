@@ -337,12 +337,15 @@ impl Shape {
             })
         };
         let drafter = |d: &DrafterPass| -> Result<DrafterShape> {
-            let mut attn = attn_shape(&d.attn, geo, &geo.drafter)?;
-            if d.kv_only {
-                // Only the KV write: no attention reads.
-                attn.fa2 = Vec::new();
-                attn.table_width = 0;
-            }
+            let attn = if d.kv_only {
+                AttnShape {
+                    rows: d.attn.rope.len(),
+                    fa2: Vec::new(),
+                    table_width: 0,
+                }
+            } else {
+                attn_shape(&d.attn, geo, &geo.drafter)?
+            };
             Ok(DrafterShape {
                 kv_only: d.kv_only,
                 attn,
@@ -851,6 +854,39 @@ mod tests {
             target: g(4),
             drafter: g(1),
         }
+    }
+
+    #[test]
+    fn kv_only_shapes_do_not_require_attention_scratch() {
+        let mut g = geo(true);
+        let p = StepPlan {
+            trail: Some(DrafterPass {
+                kv_only: true,
+                token_copies: vec![Item::new(buf::T_HOST, 0, buf::T_DST, 0)],
+                hidden_copies: vec![Item::new(buf::H_NORMED, 0, buf::H_DST, 0)],
+                attn: AttnRows {
+                    rope: vec![1023],
+                    query: vec![1024],
+                    targets: vec![7],
+                    requests: vec![request(0, 1, 1023, 1, &mut |j| j + 1)],
+                    ..AttnRows::default()
+                },
+                ..DrafterPass::default()
+            }),
+            ..StepPlan::default()
+        };
+        let mut expected_attn =
+            attn_shape(&p.trail.as_ref().unwrap().attn, &g, &g.drafter).unwrap();
+        expected_attn.fa2.clear();
+        expected_attn.table_width = 0;
+        let expected = Shape::of(&p, &g).unwrap();
+        assert_eq!(expected.trail.as_ref().unwrap().attn, expected_attn);
+        let layout = Layout::new(&expected);
+        let words = pack(&p, &layout, &g).unwrap();
+        g.drafter.partial_rows = 0;
+        assert!(fa2_plan(&p.trail.as_ref().unwrap().attn.requests, &g.drafter).is_err());
+        assert_eq!(Shape::of(&p, &g).unwrap(), expected);
+        assert_eq!(pack(&p, &layout, &g).unwrap(), words);
     }
 
     fn row_pass(rows: u32, staged: u32, fast: bool) -> TargetPass {

@@ -26,6 +26,7 @@ use eidola_engine::spec::{
 use eidola_engine_model::WeightSet;
 use eidola_engine_model::deepseek::DsConfig;
 use eidola_engine_model::deepseek::engram::EngramHasher;
+use zeroize::Zeroizing;
 
 use super::abi::{
     DT_BF16, DT_F32, EmbedParams, EngramGatherParams, KV_FP4_E4M3, KV_FP4_E8M0, LinearParams,
@@ -257,6 +258,18 @@ impl DsCudaExecutor {
             return Err(CudaError::new(
                 "a bucket's routed pairs pass the 65,535 rows of one launch",
             ));
+        }
+        // A draft pass's: every slot of each row that drafts, and their routed pairs.
+        if let Some(d) = c.drafter.as_ref().filter(|_| shape.draft_slots > 0) {
+            let seqs = cfg.buckets.iter().map(|b| b.max_seqs).max().unwrap_or(0);
+            let pairs = u64::from(seqs)
+                .saturating_mul(shape.draft_slots as u64)
+                .saturating_mul(d.moe.n_active as u64);
+            if pairs > 65_535 {
+                return Err(CudaError::new(
+                    "a bucket's draft pass has routed pairs past the 65,535 rows of one launch",
+                ));
+            }
         }
         if cfg.sampleable_vocab_size > 1 << 20 {
             return Err(CudaError::new("the sampler takes at most 2^20 ids"));
@@ -746,7 +759,9 @@ impl DsCudaExecutor {
     }
 
     /// The decoder device's part of the Engram lookups: the rows of the tables it
-    /// holds, read back for the encoder.
+    /// holds, read back for the encoder, and the status its gathers raised. A decoder
+    /// that holds no table launches nothing, and its status word is not read: nothing
+    /// of this step has written it.
     fn gather(&mut self, ids: &[Vec<u32>], rows: u32) -> Result<ToEncoder> {
         let n = &mut self.decoder;
         let dev = n.dev.as_ref();
@@ -778,6 +793,9 @@ impl DsCudaExecutor {
                 codes: codes.read(dev, 0, rows as usize * width)?,
                 scales: scales.read(dev, 0, rows as usize * width / 32)?,
             });
+        }
+        if gathered.iter().any(Option::is_some) {
+            check_status(n.status()?)?;
         }
         Ok(ToEncoder { gathered })
     }
@@ -1064,6 +1082,8 @@ impl DsCudaExecutor {
             let dev = n.dev.as_ref();
             let gs = &n.kv.groups[BANK];
             let (entries, block_bytes) = (gs.geom.entries(), gs.geom.block_bytes());
+            // Each entry's sections, by where they go in the pool.
+            let mut pieces: Vec<(usize, &[u8])> = Vec::with_capacity(crossing.positions.len() * 4);
             for (row, (slot, pos)) in crossing.positions.iter().enumerate() {
                 let target = n.kv.target(BANK, *slot, *pos);
                 written.push((target, *pos));
@@ -1071,9 +1091,13 @@ impl DsCudaExecutor {
                 let cell = &crossing.entries[row * crossing.entry_bytes..][..crossing.entry_bytes];
                 let mut from = 0;
                 for (at, bytes) in gs.geom.runs(0, target % entries) {
-                    gs.pool.write(dev, block + at, &cell[from..from + bytes])?;
+                    pieces.push((block + at, &cell[from..from + bytes]));
                     from += bytes;
                 }
+            }
+            let (staged, ranges) = contiguous(pieces, crossing.entries.len());
+            for (at, from, len) in ranges {
+                gs.pool.write(dev, at, &staged[from..from + len])?;
             }
         }
         for (target, pos) in written {
@@ -1511,7 +1535,6 @@ impl DsCudaExecutor {
 
         let at = Instant::now();
         let to_encoder = self.gather(&ids, plan.rows())?;
-        check_status(self.decoder.status()?)?;
         stats.gather_ms = ms(at);
 
         let at = Instant::now();
@@ -1580,6 +1603,35 @@ impl DsCudaExecutor {
     }
 }
 
+/// One copy of [`contiguous`]: its destination offset, where its bytes start in the staged
+/// bytes, and its length.
+type StagedCopy = (usize, usize, usize);
+
+/// `pieces` (a destination offset and its bytes, none overlapping another) as the fewest
+/// copies: the bytes in ascending offset, and each maximal run of pieces lying back to
+/// back as a [`StagedCopy`]. Consecutive positions of a sequence
+/// are consecutive entries of a block, and a section's entries lie back to back, so a
+/// prefill's entries of one block are one copy a section. The pieces do not overlap, so
+/// the order they are written in changes nothing. The staged bytes are zeroed when
+/// dropped, as the crossing they copy is.
+fn contiguous(
+    mut pieces: Vec<(usize, &[u8])>,
+    bytes: usize,
+) -> (Zeroizing<Vec<u8>>, Vec<StagedCopy>) {
+    pieces.sort_unstable_by_key(|p| p.0);
+    // Sized for every piece up front: a growing buffer would free copies unzeroed.
+    let mut staged = Zeroizing::new(Vec::with_capacity(bytes));
+    let mut ranges: Vec<StagedCopy> = Vec::new();
+    for (at, src) in pieces {
+        match ranges.last_mut() {
+            Some((start, _, len)) if *start + *len == at => *len += src.len(),
+            _ => ranges.push((at, staged.len(), src.len())),
+        }
+        staged.extend_from_slice(src);
+    }
+    (staged, ranges)
+}
+
 fn check_status(status: u32) -> Result<()> {
     if status & STATUS_NON_FINITE != 0 {
         return Err(CudaError::new("non-finite logits"));
@@ -1606,8 +1658,8 @@ impl Executor for DsCudaExecutor {
 
 impl Drop for DsCudaExecutor {
     /// Zeroes every pool, table, state and scratch buffer and the host tier before the
-    /// memory is freed:
-    /// best effort, since on a failed device the writes fail too.
+    /// memory is freed. Best effort: on a failed device the device writes fail too, and
+    /// device memory is freed as it is; the host tier is zeroed all the same.
     fn drop(&mut self) {
         for n in [&mut self.encoder, &mut self.decoder] {
             let _ = n.scrub_all();
@@ -1622,6 +1674,7 @@ mod tests {
     use eidola_engine_model::deepseek::config_of;
 
     use super::super::host::HostDevice;
+    use super::super::kernels::DsKernels;
     use super::super::support::tests::fixture_dir;
     use super::super::weights::{Form, weight_bytes};
     use super::*;
@@ -1652,6 +1705,14 @@ mod tests {
     }
 
     fn executor_with(change: impl FnOnce(&mut DsCudaExecutorConfig)) -> DsCudaExecutor {
+        executor_on(Box::new(HostDevice), Box::new(HostDevice), change)
+    }
+
+    fn executor_on(
+        encoder: Box<dyn Device>,
+        decoder: Box<dyn Device>,
+        change: impl FnOnce(&mut DsCudaExecutorConfig),
+    ) -> DsCudaExecutor {
         let mut cfg = config();
         change(&mut cfg);
         let dir = fixture_dir();
@@ -1661,15 +1722,7 @@ mod tests {
         let map = golden.get(name).unwrap().to_i64(name).unwrap();
         let map = map.into_iter().map(|t| u32::try_from(t).unwrap()).collect();
         let c = config_of(&store).unwrap();
-        DsCudaExecutor::with_devices(
-            Box::new(HostDevice),
-            Box::new(HostDevice),
-            &store,
-            &c,
-            Some(map),
-            &cfg,
-        )
-        .unwrap()
+        DsCudaExecutor::with_devices(encoder, decoder, &store, &c, Some(map), &cfg).unwrap()
     }
 
     fn step(x: &DsCudaExecutor) -> StepInput {
@@ -1758,6 +1811,19 @@ mod tests {
         assert_eq!(block(Half::Encoder, WINDOW), 1056);
         assert_eq!(block(Half::Decoder, BANK), 288);
         assert_eq!(block(Half::Decoder, WINDOW), 1056);
+    }
+
+    /// Pieces lying back to back become one copy, in ascending offset whatever order
+    /// they came in; a gap starts another.
+    #[test]
+    fn back_to_back_pieces_are_one_copy() {
+        let pieces: Vec<(usize, &[u8])> =
+            vec![(10, b"ab"), (0, b"xy"), (2, b"z"), (12, b"c"), (20, b"q")];
+        let (staged, ranges) = contiguous(pieces, 7);
+        assert_eq!(staged.as_slice(), b"xyzabcq");
+        assert_eq!(ranges, vec![(0, 0, 3), (10, 3, 3), (20, 6, 1)]);
+        let (staged, ranges) = contiguous(Vec::new(), 0);
+        assert!(staged.is_empty() && ranges.is_empty());
     }
 
     #[test]
@@ -1989,6 +2055,22 @@ mod tests {
         let mut cfg = config();
         cfg.max_model_len = 4096;
         assert!(DsCudaExecutor::preflight(&x.c, &cfg).is_err());
+        // Rows enough that a draft pass's routed pairs pass one launch's grid, in a
+        // bucket whose own positions do not: refused with drafts, accepted without.
+        let d = x.c.drafter.as_ref().expect("the fixture has a drafter");
+        let seqs = u32::try_from(65_535 / (d.slots * d.moe.n_active) + 1).unwrap();
+        let mut cfg = config();
+        cfg.num_state_slots = seqs;
+        cfg.buckets = vec![Bucket {
+            max_seqs: seqs,
+            max_tokens: 16,
+        }];
+        DsCudaExecutor::preflight(&x.c, &cfg).unwrap();
+        cfg.draft_width = 1;
+        let e = DsCudaExecutor::preflight(&x.c, &cfg).unwrap_err();
+        assert!(e.to_string().contains("draft pass"), "{e}");
+        cfg.buckets[0].max_seqs = seqs - 1;
+        DsCudaExecutor::preflight(&x.c, &cfg).unwrap();
     }
 
     /// A slot's open entry is state the reset scrubs, and only that slot's; the first
@@ -2204,6 +2286,152 @@ mod tests {
                         .iter()
                         .all(|w| *w == 0)
                 );
+            }
+        }
+    }
+
+    /// The host device, every memory call and wait of it failing while `failed` is set,
+    /// as on a CUDA context that has failed; host memory the caller writes itself is
+    /// untouched.
+    struct Failing {
+        inner: HostDevice,
+        failed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Failing {
+        fn live(&self) -> Result<()> {
+            if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
+                Err(CudaError::new("the device is failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    // SAFETY (every unsafe method): the caller's, passed on unchanged.
+    impl Device for Failing {
+        fn select_gemm(&mut self, form: GemmForm) -> Result<()> {
+            self.inner.select_gemm(form)
+        }
+        fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn std::any::Any>)> {
+            self.inner.alloc(bytes)
+        }
+        unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.zero(addr, bytes) }
+        }
+        unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.upload(addr, src) }
+        }
+        unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.download(addr, dst) }
+        }
+        unsafe fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.copy(dst, src, bytes) }
+        }
+        unsafe fn cipher(
+            &self,
+            addr: u64,
+            words: u32,
+            key: &eidola_engine::secret::KvKey,
+            nonce: &eidola_engine::kv_cipher::KvNonce,
+        ) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.cipher(addr, words, key, nonce) }
+        }
+        unsafe fn sample(&self, a: &SampleArgs<'_>) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.sample(a) }
+        }
+        unsafe fn accept(&self, a: &AcceptArgs) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.accept(a) }
+        }
+        fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn std::any::Any>)> {
+            self.inner.alloc_host(bytes)
+        }
+        unsafe fn copy_to_host(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.copy_to_host(dst, src, bytes) }
+        }
+        unsafe fn copy_from_host(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.copy_from_host(dst, src, bytes) }
+        }
+        fn synchronize(&self) -> Result<()> {
+            self.live()?;
+            self.inner.synchronize()
+        }
+        fn kernels(&self) -> &dyn DsKernels {
+            self.inner.kernels()
+        }
+        fn capacity(&self) -> Option<usize> {
+            self.inner.capacity()
+        }
+    }
+
+    /// On a failed device the scrub still zeroes the host tier, whose memory nothing else
+    /// zeroes before it is freed, and reports the device's error. The device's own
+    /// memory is left as it was, which is what shows the device calls failed.
+    #[test]
+    fn a_failed_device_still_has_its_host_tier_zeroed() {
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let device = || -> Box<dyn Device> {
+            Box::new(Failing {
+                inner: HostDevice,
+                failed: failed.clone(),
+            })
+        };
+        let mut x = executor_on(device(), device(), |c| c.host_blocks = 4);
+        let mut s = first_row(&x, 1, 3, &[5, 6, 7]);
+        x.execute(&s).unwrap();
+        s = step(&x);
+        s.kv_keys = vec![eidola_engine::secret::KvKey::from_bytes([7; 32])];
+        let nonce = eidola_engine::kv_cipher::KvNonce::from_words([1, 2, 3]);
+        for group in 0..4 {
+            s.maintenance.push(Maintenance::Encrypt {
+                group,
+                block: 3,
+                key: 0,
+                nonce,
+            });
+            s.maintenance.push(Maintenance::Demote {
+                group,
+                block: 3,
+                host: 2,
+            });
+        }
+        x.execute(&s).unwrap();
+        for group in 0..4 {
+            assert!(
+                x.host_block_bytes(group, 2)
+                    .unwrap()
+                    .iter()
+                    .any(|b| *b != 0)
+            );
+        }
+        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        for n in [&mut x.encoder, &mut x.decoder] {
+            assert!(n.scrub_all().is_err(), "the device's error is reported");
+        }
+        failed.store(false, std::sync::atomic::Ordering::Relaxed);
+        for group in 0..4 {
+            assert!(
+                !x.block_is_zero(group, 3).unwrap(),
+                "group {group}: the device's memory was not reached"
+            );
+            for host in 1..4 {
+                assert!(
+                    x.host_block_bytes(group, host)
+                        .unwrap()
+                        .iter()
+                        .all(|b| *b == 0),
+                    "group {group} host block {host}: the host tier is zero"
+                );
+                assert!(!x.host_block_is_encrypted(group, host));
             }
         }
     }

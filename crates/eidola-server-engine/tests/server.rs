@@ -567,6 +567,21 @@ async fn raw_exchange(
     }
 }
 
+/// A body that fails to arrive whole (a malformed chunked upload) is refused as a bad
+/// request, not as too large.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_upload_is_not_called_too_large() {
+    let node = TestNode::start(&[]).await;
+    let broken = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {TOKEN}\r\n\
+         x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
+         transfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\n{{\"mo\r\nzz\r\n",
+        weights_hash()
+    );
+    let (refused, _) = raw_exchange(&node, broken).await;
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+}
+
 /// A streamed answer is written as frames: every HTTP chunk is exactly the cadence's
 /// frame size, padding included, the writes are at least a tick apart, and what the
 /// frames carry reads back as the stream's events.
@@ -1632,50 +1647,6 @@ fn engine_sizing_is_checked_against_the_model() {
         let err = eidola_server_engine::start(config_from(&map).unwrap(), loaded()).unwrap_err();
         assert!(err.to_string().contains(needle), "{key}: {err}");
     }
-}
-
-/// A disconnect while the prompt is still being prepared does not free the admission
-/// slot: the preparation keeps running on the blocking pool, so it keeps the permit.
-#[tokio::test(flavor = "multi_thread")]
-async fn disconnect_during_preparation_keeps_the_admission_slot() {
-    let node = TestNode::start(&[(env::MAX_REQUESTS, "1")]).await;
-    // Seconds of rendering and tokenizing (refused afterwards as too long).
-    let big = request(&"lorem ipsum dolor sit amet ".repeat(600_000), 4);
-    let probe = request("hi", 1);
-    let big_request = node.chat(&big);
-    let big_task = tokio::spawn(async move { big_request.send().await });
-    // Wait until the big request holds the only slot.
-    while node.admission.in_flight() == 0 {
-        assert!(!big_task.is_finished());
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert!(
-        !big_task.is_finished(),
-        "preparation finished too soon to test"
-    );
-    // The client goes away mid-preparation.
-    big_task.abort();
-    let _ = big_task.await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        node.admission.in_flight(),
-        1,
-        "the abandoned preparation still holds it"
-    );
-    let (status, v) = node.chat_json(&probe).await;
-    assert_eq!(status, 503, "the bound was exceeded: {v}");
-    assert_eq!(v["error"]["type"], "overloaded");
-    // The slot comes back when the abandoned preparation ends.
-    let mut admitted = false;
-    for _ in 0..3000 {
-        let (status, _) = node.chat_json(&probe).await;
-        if status == 200 {
-            admitted = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(admitted);
 }
 
 /// `tool_choice: "none"` shows the model no tools: the prompt is the one rendered

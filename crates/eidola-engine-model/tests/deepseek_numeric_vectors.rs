@@ -140,8 +140,8 @@ const UNARY: [Unary; 8] = [
     ("rsqrt32", rsqrt32),
 ];
 
-/// `softplus32` refuses a NaN (its logarithm's precondition); the vectors
-/// record a NaN there.
+/// `softplus32` of a NaN is a NaN of unspecified sign and payload; the
+/// vectors record the input NaN there.
 fn softplus32_or_nan(x: f32) -> f32 {
     if x.is_nan() { x } else { softplus32(x) }
 }

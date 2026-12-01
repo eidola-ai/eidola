@@ -84,6 +84,13 @@ fn qwen_kernels_on_the_device() {
             failed.push("qwen_sampler");
         }
     }
+    match qwen_sampler_non_finite(&exact, 19) {
+        Ok(report) => eprintln!("ok      qwen_sampler_non_finite: {report}"),
+        Err(e) => {
+            eprintln!("FAILED  qwen_sampler_non_finite: {e}");
+            failed.push("qwen_sampler_non_finite");
+        }
+    }
     match qwen_accept(&exact, 18) {
         Ok(report) => eprintln!("ok      qwen_accept: {report}"),
         Err(e) => {
@@ -1129,6 +1136,146 @@ fn qwen_sampler(dev: &CudaDevice, seed: u64) -> Result<String, String> {
         }
     }
     Ok(format!("{checked} rows bit for bit; {}", report.join("; ")))
+}
+
+/// Qwen's sampler over logit rows that are not finite (a NaN of either sign among finite
+/// logits and at the top, several NaNs of different payloads, a `+inf`, and `-inf`
+/// alone), under every selection path: each launch raises the non-finite status and no
+/// other (a greedy row of `-inf` alone raises none: it has an argmax), writes a token
+/// inside the vocabulary and nothing outside the row's own
+/// distribution (the rows around it keep their bytes, and the device takes no fault), and
+/// leaves a finite row sampled beside it in the same launch exactly the reference's.
+fn qwen_sampler_non_finite(dev: &CudaDevice, seed: u64) -> Result<String, String> {
+    use eidola_engine::sampling::{self, Logits, SamplingParams, Stream};
+    use eidola_engine_cuda::qwen::kernels::{QwenKernels, SampleArgs};
+    use eidola_engine_cuda::qwen::sampler::sample_work_bytes;
+    use eidola_engine_cuda::sampler::{STATUS_NON_FINITE, SampleRow};
+    use qwen_common::{Lcg, buf, read, zeros};
+
+    const KINDS: usize = 6;
+    const GUARD: f64 = 0.123_456_789;
+    let u = |x: usize| u32::try_from(x).expect("small");
+    let p = |t, k, tp, mp, seed| SamplingParams::new(t, k, tp, mp, seed).expect("valid");
+    let params = [
+        p(1.0, 0, 1.0, 0.0, 1),
+        p(1.0, 20, 1.0, 0.0, 2),
+        p(1.0, 2048, 1.0, 0.0, 3),
+        p(1.0, 4000, 1.0, 0.0, 4),
+        p(1.0, 0, 0.9, 0.0, 5),
+        p(1.0, 0, 1.0, 0.1, 6),
+        p(1.0, 0, 1.0, 1.0, 7),
+        p(0.7, 20, 0.95, 0.0, 8),
+        p(1.0, 20, 1.0, 0.05, 9),
+        p(1.3, 0, 0.5, 0.2, 10),
+        p(1.0, 400_000, 1.0, 0.0, 11),
+        SamplingParams::greedy(),
+    ];
+    let mut g = Lcg(seed);
+    let mut launches = 0usize;
+    for &(n, stride) in &[(QWEN_SAMPLEABLE, QWEN_VOCAB), (9000usize, 9216usize)] {
+        // Row 0 is finite; the others are it with what makes them non-finite.
+        let mut logits = vec![0f32; KINDS * stride];
+        for v in &mut logits[..n] {
+            *v = g.f32() * 4.0;
+        }
+        logits[n..stride].fill(100.0);
+        let finite = logits[..stride].to_vec();
+        for kind in 1..KINDS {
+            let row = &mut logits[kind * stride..(kind + 1) * stride];
+            row.copy_from_slice(&finite);
+            match kind {
+                1 => row[7] = f32::NAN,
+                2 => row[0] = f32::from_bits(0xffc0_0000),
+                3 => {
+                    for (j, v) in row[..n].iter_mut().enumerate().step_by(5) {
+                        *v = f32::from_bits(0x7f80_0001 | (u(j) & 0x003f_ffff) | (u(j % 2) << 31));
+                    }
+                }
+                4 => row[n / 2] = f32::INFINITY,
+                _ => row[..n].fill(f32::NEG_INFINITY),
+            }
+        }
+        let lb = buf(dev, &logits);
+        for (pi, sp) in params.iter().enumerate() {
+            let want = sampling::processed_probs(Logits::new(&finite, u(n)), sp);
+            for kind in 1..KINDS {
+                for draw in [Some(Stream::Sample), None] {
+                    let what = format!("{n} ids, {sp:?}, logits {kind}, {draw:?}");
+                    let rows = [
+                        SampleRow::new(sp, u(pi + 1), 0),
+                        SampleRow::new(sp, u(pi + 2), u(kind)),
+                    ];
+                    let rb = buf(dev, &rows);
+                    // A guard row either side of the launch's two.
+                    let probs = buf(dev, &vec![GUARD; 4 * n]);
+                    let tokens = buf(dev, &[u32::MAX; 4]);
+                    let status = zeros(dev, 4);
+                    let work = zeros(dev, sample_work_bytes(rows.len()));
+                    let a = SampleArgs {
+                        logits: lb.addr,
+                        logits_stride: stride as u64,
+                        n: u(n),
+                        rows: rb.addr,
+                        num_rows: 2,
+                        draw,
+                        probs: probs.addr + (n * 8) as u64,
+                        tokens: if draw.is_some() { tokens.addr + 4 } else { 0 },
+                        status: status.addr,
+                        work: work.addr,
+                    };
+                    // SAFETY: the buffers hold what the arguments name.
+                    unsafe { dev.sample(&a) }.map_err(|e| format!("{what}: {e}"))?;
+                    launches += 1;
+                    let st = read::<CudaDevice, u32>(dev, &status, 1)[0];
+                    // A greedy row of `-inf` alone has an argmax: its first id.
+                    let raised = if sp.is_greedy() && kind == KINDS - 1 {
+                        0
+                    } else {
+                        STATUS_NON_FINITE
+                    };
+                    if st != raised {
+                        return Err(format!("{what}: status {st:#x}"));
+                    }
+                    let got = read::<CudaDevice, f64>(dev, &probs, 4 * n);
+                    let mut guards = got[..n].iter().chain(&got[3 * n..]);
+                    if guards.any(|v| v.to_bits() != GUARD.to_bits()) {
+                        return Err(format!("{what}: a row outside the launch written"));
+                    }
+                    if let Some(i) = want
+                        .iter()
+                        .zip(&got[n..2 * n])
+                        .position(|(a, b)| a.to_bits() != b.to_bits())
+                    {
+                        return Err(format!("{what}: the finite row's p[{i}] differs"));
+                    }
+                    let toks = read::<CudaDevice, u32>(dev, &tokens, 4);
+                    if toks[0] != u32::MAX || toks[3] != u32::MAX {
+                        return Err(format!("{what}: a token outside the launch written"));
+                    }
+                    if let Some(stream) = draw {
+                        let l = Logits::new(&finite, u(n));
+                        let want_token = if sp.is_greedy() {
+                            sampling::argmax(l)
+                        } else {
+                            sampling::sample_from(
+                                &want,
+                                sampling::uniform(sp.seed(), u64::from(rows[0].position), stream),
+                            )
+                        };
+                        if toks[1] != want_token {
+                            return Err(format!("{what}: the finite row's token {}", toks[1]));
+                        }
+                        if toks[2] >= u(n) {
+                            return Err(format!("{what}: token {} past the vocabulary", toks[2]));
+                        }
+                    } else if toks[1] != u32::MAX || toks[2] != u32::MAX {
+                        return Err(format!("{what}: a token written without a draw"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(format!("{launches} launches refused cleanly"))
 }
 
 /// Qwen's chain acceptance against `sampling::chain_accept` at the released vocabulary:

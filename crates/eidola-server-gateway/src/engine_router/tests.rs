@@ -20,6 +20,7 @@ use tinfoil_verifier::AllowedMeasurement;
 use super::*;
 use crate::engine_trust::protocol::engine_request_body;
 use crate::engine_trust::{PinnedWeights, PromptCachePolicy};
+use crate::handlers::MAX_REQUEST_DURATION;
 use crate::types::{
     CacheKey, Capability, Model, ModelCapabilities, ModelPricing, OutputBudgetClass,
     PinnedWeightsCapability, PromptCacheCapability, ScaledPrice,
@@ -153,6 +154,11 @@ enum Mode {
     /// Refuse every chat request as the node does a prompt past its
     /// declaration (409 `prompt_budget_exceeded`).
     OverBudget,
+    /// Answer 400 and begin an error body that never ends, the connection
+    /// left open.
+    StallErrorBody,
+    /// Answer 400 with a padded body that is not the node's error shape.
+    GarbledError,
 }
 
 /// The completion tokens a counting mode's engine reports before it fails.
@@ -415,6 +421,21 @@ async fn chat(
         }
         Mode::PrefixMissing => return error(StatusCode::CONFLICT, kind::CACHED_PREFIX_MISSING),
         Mode::OverBudget => return error(StatusCode::CONFLICT, kind::PROMPT_BUDGET_EXCEEDED),
+        Mode::StallErrorBody => {
+            let begun = futures_util::stream::once(async {
+                Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"{\"error\":"))
+            })
+            .chain(futures_util::stream::pending());
+            return (
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                axum::body::Body::from_stream(begun),
+            )
+                .into_response();
+        }
+        Mode::GarbledError => {
+            return padded(StatusCode::BAD_REQUEST, "text/plain", b"refused".to_vec());
+        }
         _ => {}
     }
     let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1819,6 +1840,67 @@ async fn a_silent_engine_is_given_up_on_within_its_bounds() {
     );
 }
 
+/// **An error answer whose body does not come whole is a broken response.**
+/// A body that stalls is given up on within the idle bound, not at the
+/// request's deadline, and one that is not the node's error shape is read as
+/// none: either is returned with the engine's status, never tried elsewhere
+/// (nothing says it was refused before admission), and counts against the
+/// upstream, a 4xx included.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_answer_that_does_not_come_whole_is_a_failure() {
+    for mode in [Mode::StallErrorBody, Mode::GarbledError] {
+        let engines = [
+            engine(Identity::of(MODEL_A)).await,
+            engine(Identity::of(MODEL_A)).await,
+        ];
+        let refs: Vec<&Engine> = engines.iter().collect();
+        let config = RouterConfig {
+            stream_idle_limit: Duration::from_millis(500),
+            ..fast_config()
+        };
+        let router = router_with(&refs, models(), config);
+        let rows: Vec<EnginePlacementRow> = engines
+            .iter()
+            .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
+            .collect();
+        router.apply_placement(&rows).await;
+        router.probe_due().await;
+        let (broken, other) = (&engines[0], &engines[1]);
+        let key = key_text(key_ranking_first(
+            &router,
+            MODEL_A,
+            &broken.base_url,
+            &[&other.base_url],
+        ));
+        broken.set_mode(mode);
+        for _ in 0..2 {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                router.send_stream(&request(MODEL_A, Some(&key), true)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: the error body held the request"));
+            match result {
+                Err(ServerError::Backend {
+                    status: 400,
+                    error_type,
+                    ..
+                }) => assert_eq!(error_type, "unknown", "{mode:?}"),
+                other => panic!(
+                    "{mode:?}: expected the engine's 400, got ok={}",
+                    other.is_ok()
+                ),
+            }
+        }
+        assert_eq!(broken.chats().len(), 2, "{mode:?}");
+        assert!(other.chats().is_empty(), "{mode:?}: tried elsewhere");
+        assert!(
+            !upstream(&router, MODEL_A, &broken.base_url).routable(),
+            "{mode:?}: counted as failures"
+        );
+    }
+}
+
 /// A paid request ended early is settled on what was generated, through the
 /// chat handler's own settlement: an engine that fails partway or falls
 /// silent is charged the prompt and the output it reported by its last chunk,
@@ -1905,14 +1987,21 @@ async fn paid_handler(
     router: &EngineRouter,
     hold: u128,
 ) -> (Handler, Completion, crate::AppState, String, Vec<u8>) {
-    paid_handler_for(router, request(MODEL_A, None, true), hold).await
+    paid_handler_for(
+        router,
+        request(MODEL_A, None, true),
+        hold,
+        MAX_REQUEST_DURATION,
+    )
+    .await
 }
 
-/// [`paid_handler`] for `validated`.
+/// [`paid_handler`] for `validated`, with its deadline `within` of its start.
 async fn paid_handler_for(
     router: &EngineRouter,
     validated: ValidatedRequest,
     hold: u128,
+    within: Duration,
 ) -> (Handler, Completion, crate::AppState, String, Vec<u8>) {
     use crate::credentials::tests::{Cache, DAY, add_key, spend};
 
@@ -1953,7 +2042,7 @@ async fn paid_handler_for(
             vec![hold],
         ))
     };
-    let handler = Box::pin(crate::handlers::run_paid_request(
+    let handler = Box::pin(crate::handlers::run_paid_request_within(
         state.clone(),
         validated,
         Ok(crate::backend::ResolvedModel {
@@ -1961,6 +2050,7 @@ async fn paid_handler_for(
             echo: MODEL_A.to_string(),
         }),
         recording,
+        within,
     ));
     (handler, completion, state, hex::encode(hash), nullifier)
 }
@@ -1970,20 +2060,26 @@ async fn paid_handler_for(
 /// `[DONE]`, and the credits the client holds after completing its refund:
 /// the one the stream's metadata event carried, or a refusal's.
 async fn paid_request(router: &EngineRouter, hold: u128) -> (u16, bool, u128) {
-    let (status, finished, credits, _) =
-        paid_request_for(router, request(MODEL_A, None, true), hold).await;
+    let (status, finished, credits, _) = paid_request_for(
+        router,
+        request(MODEL_A, None, true),
+        hold,
+        MAX_REQUEST_DURATION,
+    )
+    .await;
     (status, finished, credits)
 }
 
-/// [`paid_request`] for `validated`, with the answer's body: a refusal's error
-/// body, or a stream's metadata event.
+/// [`paid_request`] for `validated`, its deadline `within` of its start, with
+/// the answer's body: a refusal's error body, or a stream's metadata event.
 async fn paid_request_for(
     router: &EngineRouter,
     validated: ValidatedRequest,
     hold: u128,
+    within: Duration,
 ) -> (u16, bool, u128, serde_json::Value) {
     use base64::Engine as _;
-    let (handler, c, _, _, _) = paid_handler_for(router, validated, hold).await;
+    let (handler, c, _, _, _) = paid_handler_for(router, validated, hold, within).await;
     let (status, finished, body) = tokio::time::timeout(Duration::from_secs(10), async {
         let response = handler.await.unwrap();
         let status = response.status().as_u16();
@@ -2112,12 +2208,181 @@ async fn a_declared_prefix_refusal_is_returned_not_retried() {
     );
 }
 
+/// A request for `MODEL_A` under `key` that declares a cached prefix.
+fn declared_request(key: &str) -> ValidatedRequest {
+    ValidatedRequest::from_bytes(bytes::Bytes::from(request_text(
+        MODEL_A,
+        Some(key),
+        true,
+        r#","cached_prefix":{"cached_tokens":256,"new_tokens":40}"#,
+    )))
+    .unwrap()
+}
+
+/// **A request that declares a cached prefix waits for its engine's
+/// admission, however long the engine's queue.** Its node opens the response
+/// only once the engine has admitted it, so the headers limit that gives up
+/// on a node that has stopped answering does not apply: requests waiting on
+/// the engine their key ranks first, more of them than the breaker's
+/// threshold, are waited on past that limit, the engine ranked second never
+/// sees them, the wait counts nothing against the first, and once its queue
+/// moves it serves them. The wait ends sooner only when the engine stops
+/// answering: its breaker opening while a request waits (a failed probe)
+/// sends that request to the next engine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_request_waits_for_its_engines_admission() {
+    let engines = [
+        engine(Identity::of(MODEL_A)).await,
+        engine(Identity::of(MODEL_A)).await,
+    ];
+    let refs: Vec<&Engine> = engines.iter().collect();
+    let config = RouterConfig {
+        stream_headers_limit: Duration::from_millis(300),
+        ..fast_config()
+    };
+    let router = router_with(&refs, models(), config);
+    let rows: Vec<EnginePlacementRow> = engines
+        .iter()
+        .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
+        .collect();
+    router.apply_placement(&rows).await;
+    router.probe_due().await;
+    let (home, other) = (&engines[0], &engines[1]);
+    let key = key_text(key_ranking_first(
+        &router,
+        MODEL_A,
+        &home.base_url,
+        &[&other.base_url],
+    ));
+    let send = |router: &EngineRouter| {
+        let router = router.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let mut rx = router.send_stream(&declared_request(&key)).await?;
+            let mut done = false;
+            while let Some(event) = rx.recv().await {
+                done |= matches!(event, Ok(BackendStreamEvent::Done(..)));
+            }
+            Ok::<bool, ServerError>(done)
+        })
+    };
+
+    // A queue that takes several times the headers limit to reach them.
+    home.set_mode(Mode::Stall);
+    let waiting: Vec<_> = (0..config.breaker.failure_threshold)
+        .map(|_| send(&router))
+        .collect();
+    tokio::time::sleep(4 * config.stream_headers_limit).await;
+    assert_eq!(home.chats().len(), waiting.len(), "each reached its engine");
+    assert!(other.chats().is_empty(), "tried elsewhere while waiting");
+    assert!(
+        waiting.iter().all(|w| !w.is_finished()),
+        "given up on while waiting"
+    );
+    home.state.release.notify_waiters();
+    for w in waiting {
+        let served = tokio::time::timeout(Duration::from_secs(5), w)
+            .await
+            .expect("served once admitted")
+            .unwrap();
+        assert!(matches!(served, Ok(true)), "served whole by its engine");
+    }
+    assert!(other.chats().is_empty());
+    let home_upstream = upstream(&router, MODEL_A, &home.base_url);
+    assert!(home_upstream.routable(), "the waits counted against it");
+
+    // Its engine stops answering while a request waits: the breaker opens
+    // (as a failed probe opens it), and the request goes on.
+    let waiting = send(&router);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while home.chats().len() < 3 {
+        assert!(
+            std::time::Instant::now() < until,
+            "never reached its engine"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    home_upstream
+        .breaker()
+        .trip(Instant::now(), &config.breaker);
+    let served = tokio::time::timeout(ADMISSION_WAIT_CHECK + Duration::from_secs(5), waiting)
+        .await
+        .expect("given up on once its engine opened")
+        .unwrap();
+    assert!(matches!(served, Ok(true)), "served by the next engine");
+    assert_eq!(other.chats().len(), 1);
+    home.state.release.notify_waiters();
+}
+
+/// **A request that declares a cached prefix and is never admitted by its
+/// deadline is charged the request fee**, through the chat handler's own
+/// settlement: its engine opened nothing, so nothing of it was computed, and
+/// no other engine is tried after it.
+#[test]
+fn a_declared_request_not_admitted_by_its_deadline_is_charged_the_fee() {
+    // Signing a refund needs more stack than a test thread has.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_declared_request_not_admitted())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_declared_request_not_admitted() {
+    let fee = eidola_common::pricing::REQUEST_FEE_CREDITS as u128;
+    let engines = [
+        engine(Identity::of(MODEL_A)).await,
+        engine(Identity::of(MODEL_A)).await,
+    ];
+    let refs: Vec<&Engine> = engines.iter().collect();
+    let config = RouterConfig {
+        stream_headers_limit: Duration::from_millis(300),
+        ..fast_config()
+    };
+    let router = router_with(&refs, models(), config);
+    let rows: Vec<EnginePlacementRow> = engines
+        .iter()
+        .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
+        .collect();
+    router.apply_placement(&rows).await;
+    router.probe_due().await;
+    let (home, other) = (&engines[0], &engines[1]);
+    let key = key_text(key_ranking_first(
+        &router,
+        MODEL_A,
+        &home.base_url,
+        &[&other.base_url],
+    ));
+    home.set_mode(Mode::Stall);
+    let validated = declared_request(&key);
+    let hold =
+        crate::handlers::tests::worst_case_cost(validated.request(), &catalog_model()).unwrap();
+    let (answered, finished, credits, body) =
+        paid_request_for(&router, validated, hold, Duration::from_secs(2)).await;
+    assert_eq!(answered, 504);
+    assert!(!finished);
+    assert_eq!(body["error"]["type"], "timeout");
+    assert_eq!(credits, CREDITS - fee, "charged the fee alone");
+    assert_eq!(home.chats().len(), 1);
+    assert!(other.chats().is_empty(), "tried elsewhere");
+    home.state.release.notify_waiters();
+}
+
 /// **A paid request refused before an engine produced anything is charged
 /// the request fee and nothing more**, through the chat handler's own
 /// settlement: each of the node's two declared-prefix refusals, relayed with
 /// its status and type; a request outside the node's subset (a declaration
 /// without a `cache_key`), refused before routing; an engine's error before
-/// it answered; and no engine at all. The declared hold is the declaration's.
+/// it answered, and one whose error body never ends (given up on within the
+/// idle bound, not charged the hold at the request's deadline); and no engine
+/// at all. The declared hold is the declaration's.
 #[test]
 fn a_refused_paid_request_is_charged_the_fee() {
     // Signing a refund needs more stack than a test thread has.
@@ -2184,6 +2449,13 @@ async fn a_refused_paid_request() {
             500,
             kind::INTERNAL_ERROR,
         ),
+        (
+            "an error body that never ends",
+            Some(Mode::StallErrorBody),
+            &plain,
+            400,
+            "unknown",
+        ),
         ("no engine", None, &plain, 503, "service_unavailable"),
     ] {
         let a = engine(Identity::of(MODEL_A)).await;
@@ -2197,7 +2469,7 @@ async fn a_refused_paid_request() {
         }
         let validated = ValidatedRequest::from_bytes(bytes::Bytes::from(text.clone())).unwrap();
         let (answered, finished, credits, body) =
-            paid_request_for(&router, validated, hold_of(text)).await;
+            paid_request_for(&router, validated, hold_of(text), MAX_REQUEST_DURATION).await;
         assert_eq!(answered, status, "{case}");
         assert!(!finished, "{case}");
         assert_eq!(body["error"]["type"], error_type, "{case}");
@@ -2289,8 +2561,8 @@ fn key_ranking(router: &EngineRouter, model: &str, order: &[&str]) -> u64 {
 }
 
 /// Three engines a key ranks stalled first, `second` next and `third` last,
-/// with headers given up on quickly.
-async fn ranked_behind_a_stall() -> ([Engine; 3], EngineRouter, String) {
+/// with headers given up on quickly and `attempts` engines tried at most.
+async fn ranked_behind_a_stall(attempts: usize) -> ([Engine; 3], EngineRouter, String) {
     let engines = [
         engine(Identity::of(MODEL_A)).await,
         engine(Identity::of(MODEL_A)).await,
@@ -2299,6 +2571,7 @@ async fn ranked_behind_a_stall() -> ([Engine; 3], EngineRouter, String) {
     let refs: Vec<&Engine> = engines.iter().collect();
     let config = RouterConfig {
         stream_headers_limit: Duration::from_millis(500),
+        request_attempts: attempts,
         ..fast_config()
     };
     let router = router_with(&refs, models(), config);
@@ -2321,12 +2594,13 @@ async fn ranked_behind_a_stall() -> ([Engine; 3], EngineRouter, String) {
 /// took is served, it is healthy and takes every request.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_half_open_engine_takes_one_request_however_many_arrive() {
-    let ([stalled, recovering, next], router, key) = ranked_behind_a_stall().await;
+    let ([stalled, recovering, next], router, key) = ranked_behind_a_stall(3).await;
     let config = fast_config().breaker;
     {
         let up = upstream(&router, MODEL_A, &recovering.base_url);
         up.breaker().trip(Instant::now(), &config);
-        up.breaker().on_probe(true, Instant::now(), &config);
+        let begun = up.breaker().opened();
+        up.breaker().on_probe(true, begun, Instant::now(), &config);
         assert!(up.routable(), "half-open, its slot free");
     }
     recovering.set_mode(Mode::Hold);
@@ -2373,7 +2647,7 @@ async fn a_half_open_engine_takes_one_request_however_many_arrive() {
 /// the answer no engine could take.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fallback_that_opened_while_the_request_waited_is_skipped() {
-    let ([stalled, fallback, last], router, key) = ranked_behind_a_stall().await;
+    let ([stalled, fallback, last], router, key) = ranked_behind_a_stall(3).await;
     last.set_mode(Mode::Stall);
     let pending = {
         let router = router.clone();
@@ -2408,6 +2682,62 @@ async fn a_fallback_that_opened_while_the_request_waited_is_skipped() {
     assert_eq!(last.chats().len(), 1, "the one after it was still tried");
     stalled.state.release.notify_waiters();
     last.state.release.notify_waiters();
+}
+
+/// **An upstream that admits nothing when its turn comes is not one of a
+/// request's attempts.** With two attempts allowed, a request whose plan held
+/// a healthy engine behind one that never answers and one that opened while it
+/// waited still reaches the healthy one: the opened engine is passed over, not
+/// counted. And the cap counts real attempts: two engines that never answer
+/// use both, and the third is never sent the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upstream_that_admits_nothing_is_not_an_attempt() {
+    let ([stalled, opened, healthy], router, key) = ranked_behind_a_stall(2).await;
+    let pending = {
+        let router = router.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            router
+                .send(&request(MODEL_A, Some(&key), true))
+                .await
+                .map(|_| ())
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stalled.chats().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request never reached the first engine"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    upstream(&router, MODEL_A, &opened.base_url)
+        .breaker()
+        .trip(Instant::now(), &fast_config().breaker);
+    assert!(
+        pending.await.unwrap().is_ok(),
+        "served by the engine after the opened one"
+    );
+    assert_eq!(opened.chats().len(), 0, "the opened engine was passed over");
+    assert_eq!(healthy.chats().len(), 1, "the healthy engine served it");
+    stalled.state.release.notify_waiters();
+
+    // Two engines that never answer take both attempts.
+    let ([first, second, third], router, key) = ranked_behind_a_stall(2).await;
+    second.set_mode(Mode::Stall);
+    let outcome = router
+        .send_stream(&request(MODEL_A, Some(&key), true))
+        .await
+        .map(|_| ());
+    assert!(
+        matches!(outcome, Err(ServerError::ServiceUnavailable(_))),
+        "no engine took it"
+    );
+    assert_eq!(first.chats().len(), 1);
+    assert_eq!(second.chats().len(), 1);
+    assert_eq!(third.chats().len(), 0, "past the attempts allowed");
+    first.state.release.notify_waiters();
+    second.state.release.notify_waiters();
 }
 
 /// The probe reads the node's `instance_id` from its info answer and decides

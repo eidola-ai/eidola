@@ -2255,6 +2255,54 @@ fn a_sweep_never_waits_for_an_answer_that_is_not_coming() {
     });
 }
 
+/// **A report against an anchor edited since the spawn attaches to the wording
+/// the parent shows.** The anchor is fixed at the spawn as a generation, and an
+/// edit supersedes it; persist refuses a reply under a superseded generation,
+/// so a report aimed at the spawn-time id is withdrawn on every attempt — each
+/// one a billed request — and the room waits to be woken to bill them again.
+#[test]
+fn a_report_against_an_edited_anchor_is_delivered_beneath_its_visible_wording() {
+    run(|| {
+        let (mock, core, _dir) = setup();
+        let parent = parent_with_a_post(&core);
+        let owner = shared_agent(&core, &parent, "Navigator");
+        let helper = shared_agent(&core, &parent, "Surveyor");
+        let asked = tree(&core, &parent)[0].action_id.clone();
+        let out = spawn_from(&core, &parent, &owner, vec![helper], Some(&asked));
+        let edited = core
+            .runtime()
+            .block_on(core.edit_post(asked.clone(), "And for Saturday?".into()))
+            .expect("edit the post the delegation was opened from")
+            .action_id;
+        assert_ne!(edited, asked, "the edit is a new generation");
+
+        drive_as_sweep(&core, &out.space.id).expect("the room is driven");
+        let delivered = report(&core, &parent).expect("the delegation is reported");
+        let raw_target = core
+            .runtime()
+            .block_on(core.test_space_actions(parent.clone()))
+            .expect("actions")
+            .into_iter()
+            .find(|a| a.id == delivered.action_id)
+            .expect("the report row")
+            .reply_to;
+        assert_eq!(
+            raw_target.as_deref(),
+            Some(edited.as_str()),
+            "the report replies to the anchor's visible generation"
+        );
+
+        let requests = mock.chat_bodies().len();
+        drive_as_sweep(&core, &out.space.id).expect("the room is driven again");
+        assert_eq!(
+            mock.chat_bodies().len(),
+            requests,
+            "a delivered report settles the room, so nothing more is billed"
+        );
+        assert_eq!(reports(&core, &parent).len(), 1);
+    });
+}
+
 /// **A wait's own alarm is not flattened into a wake-up.** An arm carries a
 /// licence, and the licence that matters most arrives exactly when the room is
 /// busy: the grace comes due while a walk is under way. Recorded as "something
@@ -2428,6 +2476,34 @@ fn a_failed_sweep_enumeration_retries_and_keeps_its_provenance() {
                 .as_deref(),
             Some(answer.as_str()),
             "beneath the answer, not against the anchor"
+        );
+    });
+}
+
+/// **An enumeration that keeps failing is retried ever less often, and still
+/// retried.** A blip is ridden out at the short pause; a fault that outlasts
+/// it doubles the pause each time, so a store that stays broken is not asked
+/// several times a second for as long as it is broken. The retry still ends in
+/// an enumeration that answers.
+#[test]
+fn a_failing_enumeration_backs_off_and_still_answers() {
+    run(|| {
+        let (_mock, core, _dir) = setup();
+        let failures = MAX_ATTEMPTS_PER_TAIL + 3;
+        core.test_fail_next_subspace_enumerations(failures);
+        core.runtime().block_on(core.test_recover_from_lag());
+        let pauses = core.test_subspace_enumeration_pauses();
+        assert_eq!(pauses.len(), failures as usize, "one pause per failure");
+        let short = pauses[0];
+        let doubling = MAX_ATTEMPTS_PER_TAIL as usize + 1;
+        assert!(
+            pauses[..doubling].iter().all(|p| *p == short),
+            "a blip is ridden out at the short pause: {pauses:?}"
+        );
+        assert_eq!(
+            pauses[doubling..],
+            [short * 2, short * 4],
+            "past it, each failure doubles the pause"
         );
     });
 }
@@ -4702,4 +4778,100 @@ fn wait_until(core: &AppCore, mut done: impl FnMut() -> bool) {
         });
     }
     panic!("the driver never got there");
+}
+
+/// Each archival door releases the room's meter and pending ending while
+/// retaining the meters of rooms that are still live.
+#[test]
+fn archived_rooms_release_their_walk_ledgers() {
+    run(|| {
+        let (_mock, core, _dir) = setup();
+        let survivor_parent = parent_with_a_post(&core);
+        let survivor_owner = shared_agent(&core, &survivor_parent, "Navigator");
+        let survivor = spawn(&core, &survivor_parent, &survivor_owner, vec![])
+            .space
+            .id;
+        drive(&core, &survivor).expect("drive live room");
+        for door in 0..4 {
+            let parent = parent_with_a_post(&core);
+            let owner = shared_agent(&core, &parent, "Surveyor");
+            let anchor = tree(&core, &parent)[0].action_id.clone();
+            let room = spawn_from(&core, &parent, &owner, vec![], Some(&anchor))
+                .space
+                .id;
+            drive(&core, &room).expect("drive waiting room");
+            assert!(core.test_walk_rooms().contains(&room));
+            assert!(core.test_rooms_awaiting(parent.clone()).contains(&room));
+            core.runtime().block_on(async {
+                match door {
+                    0 => {
+                        core.archive_space(room.clone())
+                            .await
+                            .expect("archive room");
+                    }
+                    1 => {
+                        core.archive_space(parent.clone())
+                            .await
+                            .expect("archive parent");
+                    }
+                    2 => {
+                        core.retire_participant(owner.clone())
+                            .await
+                            .expect("retire owner");
+                    }
+                    _ => {
+                        core.remove_space_participant(parent.clone(), owner.clone())
+                            .await
+                            .expect("owner leaves");
+                    }
+                }
+            });
+            assert_eq!(
+                core.test_walk_rooms(),
+                vec![survivor.clone()],
+                "only the live room retains its meter"
+            );
+            assert!(core.test_rooms_awaiting(parent).is_empty());
+        }
+    });
+}
+
+/// A driver paused during its opening reads must not insert a ledger after
+/// archival has already released that room's process records.
+#[test]
+fn a_walk_paused_before_its_claim_cannot_retain_an_archived_room() {
+    run(|| {
+        let (mock, core, _dir) = setup();
+        let parent = parent_with_a_post(&core);
+        let owner = shared_agent(&core, &parent, "Navigator");
+        let room = spawn(&core, &parent, &owner, vec![]).space.id;
+        let mut window = core.test_open_entry_window();
+        std::thread::scope(|scope| {
+            let walking = scope.spawn(|| drive(&core, &room));
+            let resume = core
+                .runtime()
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), window.recv()).await
+                })
+                .expect("walk reaches window")
+                .expect("pause handle");
+            drop(window);
+            core.runtime()
+                .block_on(core.archive_space(parent))
+                .expect("archive parent");
+            resume.send(()).expect("resume walk");
+            walking
+                .join()
+                .expect("walk finishes")
+                .expect("closed room is settled");
+        });
+        assert!(
+            core.test_walk_rooms().is_empty(),
+            "no closed room remains in the ledger"
+        );
+        assert!(
+            mock.chat_bodies().is_empty(),
+            "no request is made for the closed room"
+        );
+    });
 }

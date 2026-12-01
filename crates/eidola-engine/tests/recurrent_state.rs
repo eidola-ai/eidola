@@ -581,6 +581,29 @@ fn a_pool_of_one_plus_two_per_seat_never_preempts() {
     assert_eq!(h.eng.stats().preemptions, 0);
 }
 
+/// Two sequences on two allocatable buffers, each base also its own regeneration
+/// snapshot (each prompt one token past a boundary): a sequence crossing its next
+/// boundary gives that retention up and stores in place, and neither is preempted.
+#[test]
+fn a_base_held_by_its_own_snapshot_is_taken_back_without_preempting() {
+    let mut h = Harness::new(qspec(256, 3), sched(false), MockConfig::default());
+    let mut rng = TestRng(40);
+    let g = SamplingParams::greedy();
+    let prompts = [
+        rng.tokens(2 * BS as usize + 1, VOCAB),
+        rng.tokens(BS as usize + 1, VOCAB),
+    ];
+    for (id, prompt) in (1..).zip(&prompts) {
+        h.submit(request(id, prompt.clone(), g, 2 * BS, keyed(id as u8)));
+    }
+    h.run();
+    h.flush();
+    for (id, prompt) in (1..).zip(&prompts) {
+        assert_eq!(h.outputs[&id], h.expected(prompt, &g, 2 * BS, &[]), "{id}");
+    }
+    assert_eq!(h.eng.stats().preemptions, 0);
+}
+
 /// A long conversation through a state pool far smaller than its retained snapshots:
 /// each turn resumes from the one before, and the oldest snapshots are taken back.
 #[test]
@@ -801,4 +824,55 @@ fn kv_pressure_demotes_kv_and_leaves_snapshots() {
         !log.iter().any(|t| t.1 == p),
         "a snapshot moved without state pressure"
     );
+}
+
+/// A row the state pool refuses, with KV to spare, gives up only what could make room
+/// for a state. Three buffers (two allocatable): a running private request holds one as
+/// its base and decodes with drafts; a keyed eight-token prompt then needs two in one
+/// row (its regeneration point at 4 and its last boundary at 8) and finds one. Its row
+/// is cut to the first block and runs; the running row keeps its drafts, which hold no
+/// state buffer; and the blocks mapped for the whole prompt before the state pool
+/// refused it are given back rather than held, unwritten, through the step and zeroed
+/// after it.
+#[test]
+fn a_row_the_state_pool_refuses_sheds_no_drafts_and_keeps_no_blocks() {
+    let greedy = SamplingParams::greedy();
+    let cfg = MockConfig {
+        draft_agreement: 1.0,
+        ..MockConfig::default()
+    };
+    let mut h = Harness::new(qspec(64, 3), sched(true), cfg);
+    let running = vec![9u32, 8, 7, 6, 5, 4];
+    let prompt = vec![1u32, 2, 3, 4, 5, 6, 7, 8];
+    h.submit(request(1, running.clone(), greedy, 30, CacheScope::Private));
+    h.step();
+    h.submit(request(2, prompt.clone(), greedy, 6, keyed(1)));
+    h.step();
+    let rows = h.eng.executor().rows_used().last().unwrap().clone();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0].num_tokens, rows[0].num_drafts), (1, 3), "{rows:?}");
+    assert_eq!(
+        (rows[1].num_tokens, rows[1].context_len),
+        (4, 0),
+        "{rows:?}"
+    );
+    assert_eq!(h.eng.stats().preemptions, 0);
+    // Every draft is accepted, so no rollback frees a block: a KV block zeroed by the
+    // next step's maintenance is one the prefill row mapped past its cut and never
+    // wrote.
+    h.step();
+    let kv_zeros: Vec<_> = h
+        .eng
+        .executor()
+        .zero_log()
+        .iter()
+        .filter(|z| z.1 < 2)
+        .collect();
+    assert!(
+        kv_zeros.is_empty(),
+        "an unwritten block was held: {kv_zeros:?}"
+    );
+    h.run();
+    assert_eq!(h.outputs[&1], h.expected(&running, &greedy, 30, &[]));
+    assert_eq!(h.outputs[&2], h.expected(&prompt, &greedy, 6, &[]));
 }

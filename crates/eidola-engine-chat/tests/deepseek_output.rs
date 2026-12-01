@@ -210,6 +210,30 @@ fn reads_what_the_reference_reads() {
 /// A parameter name ending in `" string=` is read as the reference's
 /// non-greedy pattern reads it: the marker the encoder wrote begins at the
 /// name's last quote, overlapping the name's own `" string=`.
+/// A `string="false"` value is spliced into the arguments only where the whole object
+/// still parses: a value nested as deep as a text may be is one level too deep there,
+/// and is a string.
+#[test]
+fn a_value_too_deep_to_splice_is_a_string() {
+    for (levels, spliced) in [(255, true), (256, false)] {
+        let value = format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+        assert!(json::parse_strict(&value).is_ok());
+        let text = format!(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"p\" string=\"false\">{value}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        );
+        let calls = parse_complete(&text, &declare(["f"])).calls;
+        assert_eq!(calls.len(), 1, "{levels}");
+        let arguments = json::parse_strict(&calls[0].1).expect("the arguments parse");
+        let p = arguments.get("p").expect("the parameter");
+        assert_eq!(matches!(p, Json::Array(_)), spliced, "{levels}");
+        assert_eq!(
+            matches!(p, Json::Str(s) if *s == value),
+            !spliced,
+            "{levels}"
+        );
+    }
+}
+
 #[test]
 fn a_name_ending_in_the_marker_is_read() {
     let text = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"\" string=\" string=\"true\"></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";

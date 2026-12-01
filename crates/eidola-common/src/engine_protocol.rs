@@ -19,6 +19,8 @@
 //!   [`check_request_json`] before anything is parsed into memory. The node's
 //!   parse trees cost memory per value, not only per byte, so the value count
 //!   is what bounds them; the gateway refuses the same bodies first.
+//!   [`check_tool_call_arguments`] adds the values a node decodes out of the
+//!   body's strings (a history tool call's `arguments`) to that count.
 //! - **The rules of the node's accepted subset** that are not a matter of the
 //!   request type ([`check_tool_choice`], [`check_stop`],
 //!   [`check_max_completion_tokens`], [`check_continuation`] with its
@@ -132,6 +134,15 @@ pub const MAX_REQUEST_JSON_VALUES: usize = 1 << 18;
 /// parser's recursion short, below `serde_json`'s own limit of 128.
 pub const MAX_REQUEST_JSON_DEPTH: usize = 64;
 
+/// Deepest nesting a node's chat formats decode a string's JSON to (a history
+/// tool call's `arguments`; [`check_tool_call_arguments`]): their parsers
+/// refuse deeper text, so a deeper one is refused here. It is the bound of the
+/// node's own decoder (`eidola-engine-chat`'s `json::MAX_DEPTH`), which the
+/// node holds equal to it, and it is deeper than a body may nest because a
+/// node gives out tool-call arguments nested that deep, which a client sends
+/// back as history.
+pub const MAX_ENCODED_JSON_DEPTH: usize = 256;
+
 /// What [`check_request_json`] found in a body it accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JsonShape {
@@ -180,6 +191,19 @@ impl core::fmt::Display for JsonShapeError {
 /// checked for its shape only; what it decodes to (a lone surrogate, say) is
 /// for the parsers that follow to refuse.
 pub fn check_request_json(body: &[u8]) -> Result<JsonShape, JsonShapeError> {
+    scan_json(body, MAX_REQUEST_JSON_VALUES, MAX_REQUEST_JSON_DEPTH, false)
+}
+
+/// [`check_request_json`]'s scan, refusing past `max_values` values or
+/// `max_depth` (at most [`MAX_ENCODED_JSON_DEPTH`]) levels, and with
+/// `python_constants` also reading Python's `NaN`, `Infinity` and `-Infinity`
+/// as values, as `json.loads` does.
+fn scan_json(
+    body: &[u8],
+    max_values: usize,
+    max_depth: usize,
+    python_constants: bool,
+) -> Result<JsonShape, JsonShapeError> {
     use JsonShapeError::{Malformed, TooDeep, TooManyValues};
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Need {
@@ -191,7 +215,8 @@ pub fn check_request_json(body: &[u8]) -> Result<JsonShape, JsonShapeError> {
     }
     // `true` for an object, per open container; fixed-size, so nothing is
     // allocated however deep the body tries to go.
-    let mut stack = [false; MAX_REQUEST_JSON_DEPTH];
+    let mut stack = [false; MAX_ENCODED_JSON_DEPTH];
+    let max_depth = max_depth.min(MAX_ENCODED_JSON_DEPTH);
     let mut depth = 0usize;
     let mut deepest = 0usize;
     let mut values = 0usize;
@@ -199,7 +224,7 @@ pub fn check_request_json(body: &[u8]) -> Result<JsonShape, JsonShapeError> {
     let mut need = Need::Value;
     let count = |values: &mut usize| -> Result<(), JsonShapeError> {
         *values += 1;
-        if *values > MAX_REQUEST_JSON_VALUES {
+        if *values > max_values {
             Err(TooManyValues)
         } else {
             Ok(())
@@ -231,9 +256,18 @@ pub fn check_request_json(body: &[u8]) -> Result<JsonShape, JsonShapeError> {
                     continue;
                 }
                 count(&mut values)?;
+                if python_constants
+                    && let Some(word) = [&b"NaN"[..], b"Infinity", b"-Infinity"]
+                        .into_iter()
+                        .find(|word| body[i..].starts_with(word))
+                {
+                    i += word.len();
+                    need = Need::AfterValue;
+                    continue;
+                }
                 match b {
                     b'{' | b'[' => {
-                        if depth == MAX_REQUEST_JSON_DEPTH {
+                        if depth == max_depth {
                             return Err(TooDeep);
                         }
                         stack[depth] = b == b'{';
@@ -307,6 +341,73 @@ pub fn check_request_json(body: &[u8]) -> Result<JsonShape, JsonShapeError> {
                 i += 1;
             }
         }
+    }
+}
+
+/// The body's value count, `body_values` ([`check_request_json`]'s), with the
+/// values counted that a node's chat format decodes out of the body's strings:
+/// the request's total, refused past [`MAX_REQUEST_JSON_VALUES`].
+///
+/// A history tool call's `arguments` is usually a string holding JSON (the
+/// OpenAI shape), which [`check_request_json`] counts as one value; every chat
+/// format a node serves decodes it into the tree its prompt is rendered from,
+/// so the values it holds cost the node the memory they would have sent
+/// inline. `tool_calls` are the tool calls of every message, as parsed; each
+/// string member a format reads as a call's arguments (the call's own
+/// `arguments`, its `function`'s and its `custom`'s) is scanned as a JSON text,
+/// Python's `NaN`, `Infinity` and `-Infinity` counting as values as
+/// `json.loads` reads them, and a text that is one JSON string is scanned once
+/// more, as a format that decodes twice reads it. Each text may nest
+/// [`MAX_ENCODED_JSON_DEPTH`] deep, the most the formats decode; a text that is not JSON adds
+/// nothing (no format keeps a tree of it), though a decoder reads up to its
+/// fault, which the scan has counted against what remains.
+///
+/// The node applies this rule to the body it reads and the gateway to the body
+/// it forwards from, so a request the gateway routes is never refused for it.
+pub fn check_tool_call_arguments<'a>(
+    body_values: usize,
+    tool_calls: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> Result<usize, SubsetError> {
+    let mut values = body_values;
+    for call in tool_calls {
+        let texts = [
+            call.get("arguments"),
+            call.get("function").and_then(|f| f.get("arguments")),
+            call.get("custom").and_then(|c| c.get("arguments")),
+        ];
+        for text in texts
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            values = count_encoded_json(text, values, 2)?;
+        }
+    }
+    Ok(values)
+}
+
+/// `values` plus those `text` holds as JSON, decoding a lone string up to
+/// `levels` times in all.
+fn count_encoded_json(text: &str, values: usize, levels: u32) -> Result<usize, SubsetError> {
+    let room = MAX_REQUEST_JSON_VALUES.saturating_sub(values);
+    match scan_json(text.as_bytes(), room, MAX_ENCODED_JSON_DEPTH, true) {
+        Ok(shape) => {
+            let values = values + shape.values;
+            let lone_string = shape.values == 1
+                && text
+                    .trim_start_matches([' ', '\t', '\n', '\r'])
+                    .starts_with('"');
+            if levels > 1
+                && lone_string
+                && let Ok(inner) = serde_json::from_str::<String>(text)
+            {
+                return count_encoded_json(&inner, values, levels - 1);
+            }
+            Ok(values)
+        }
+        Err(JsonShapeError::TooManyValues) => Err(SubsetError::ArgumentsTooManyValues),
+        Err(JsonShapeError::TooDeep) => Err(SubsetError::ArgumentsTooDeep),
+        Err(JsonShapeError::Malformed) => Ok(values),
     }
 }
 
@@ -761,6 +862,12 @@ pub enum SubsetError {
     CachedPrefixWithoutKey,
     /// A `cached_prefix` declaring no cached token.
     EmptyCachedPrefix,
+    /// More than [`MAX_REQUEST_JSON_VALUES`] values, counting those the
+    /// tool calls' string `arguments` encode ([`check_tool_call_arguments`]).
+    ArgumentsTooManyValues,
+    /// A tool call's string `arguments` nesting JSON deeper than
+    /// [`MAX_ENCODED_JSON_DEPTH`].
+    ArgumentsTooDeep,
 }
 
 impl core::fmt::Display for SubsetError {
@@ -800,6 +907,16 @@ impl core::fmt::Display for SubsetError {
             SubsetError::EmptyCachedPrefix => {
                 f.write_str("cached_prefix.cached_tokens must be at least 1")
             }
+            SubsetError::ArgumentsTooManyValues => write!(
+                f,
+                "the body holds more than {MAX_REQUEST_JSON_VALUES} JSON values, counting those \
+                 its tool calls' string arguments encode"
+            ),
+            SubsetError::ArgumentsTooDeep => write!(
+                f,
+                "a tool call's string arguments nest JSON deeper than {MAX_ENCODED_JSON_DEPTH} \
+                 levels"
+            ),
         }
     }
 }
@@ -1276,6 +1393,118 @@ mod tests {
         assert_eq!(
             check_request_json(deeper.as_bytes()),
             Err(JsonShapeError::TooDeep)
+        );
+    }
+
+    /// The values of the tool calls' string `arguments` count with the body's:
+    /// each member a format reads as arguments, Python's constants, a string
+    /// decoded twice, and nothing for a text that is not JSON.
+    #[test]
+    fn string_arguments_count_toward_the_body() {
+        let count = |calls: serde_json::Value| {
+            check_tool_call_arguments(10, calls.as_array().unwrap().iter())
+        };
+        let json = |text: &str| serde_json::Value::String(text.to_string());
+        // `{"a":[0,0,0]}`: the object, its key, the array and three numbers.
+        let args = json(r#"{"a":[0,0,0]}"#);
+        assert_eq!(
+            count(serde_json::json!([{"function": {"name": "f", "arguments": args}}])),
+            Ok(16)
+        );
+        assert_eq!(
+            count(serde_json::json!([{"custom": {"arguments": args}}])),
+            Ok(16)
+        );
+        assert_eq!(count(serde_json::json!([{"arguments": args}])), Ok(16));
+        assert_eq!(
+            count(serde_json::json!([
+                {"arguments": args, "function": {"arguments": args}},
+                {"function": {"arguments": args}}
+            ])),
+            Ok(28)
+        );
+        // An object is already in the body's count; a call that is not an
+        // object, or arguments that are not a string, add nothing.
+        assert_eq!(
+            count(serde_json::json!([{"function": {"arguments": {"a": [0, 0]}}}, 5, "x"])),
+            Ok(10)
+        );
+        assert_eq!(
+            count(serde_json::json!([{"arguments": json("[NaN, -Infinity, Infinity]")}])),
+            Ok(14)
+        );
+        // A lone string is decoded once more: `"{\"a\":1}"` is the string and the
+        // object it holds, with its key and value.
+        assert_eq!(
+            count(serde_json::json!([{"arguments": json(r#""{\"a\":1}""#)}])),
+            Ok(14)
+        );
+        // ...but not twice more.
+        let twice = serde_json::to_string(&serde_json::to_string(r#"{"a":1}"#).unwrap()).unwrap();
+        assert_eq!(
+            count(serde_json::json!([{"arguments": json(&twice)}])),
+            Ok(12)
+        );
+        assert_eq!(
+            count(serde_json::json!([{"arguments": json("{\"a\": [1, 2")}])),
+            Ok(10)
+        );
+        assert_eq!(
+            count(serde_json::json!([{"arguments": json("not json")}])),
+            Ok(10)
+        );
+    }
+
+    #[test]
+    fn string_arguments_are_held_to_the_body_limits() {
+        let call = |text: String| serde_json::json!({"function": {"arguments": text}});
+        // A text of `n` numbers in an array is n + 1 values.
+        let numbers = |n: usize| format!("[{}0]", "0,".repeat(n - 1));
+        let room = MAX_REQUEST_JSON_VALUES - 100;
+        let at_cap = call(numbers(room - 1));
+        assert_eq!(
+            check_tool_call_arguments(100, [&at_cap]),
+            Ok(MAX_REQUEST_JSON_VALUES)
+        );
+        let over = call(numbers(room));
+        assert_eq!(
+            check_tool_call_arguments(100, [&over]),
+            Err(SubsetError::ArgumentsTooManyValues)
+        );
+        // Spread over calls, and past the cap before a fault.
+        let half = call(numbers(room / 2));
+        assert_eq!(
+            check_tool_call_arguments(100, [&half, &half]),
+            Err(SubsetError::ArgumentsTooManyValues)
+        );
+        let broken = call(format!("{}x", numbers(room)));
+        assert_eq!(
+            check_tool_call_arguments(100, [&broken]),
+            Err(SubsetError::ArgumentsTooManyValues)
+        );
+        // Through a second decoding.
+        let wrapped = call(serde_json::to_string(&numbers(room)).unwrap());
+        assert_eq!(
+            check_tool_call_arguments(100, [&wrapped]),
+            Err(SubsetError::ArgumentsTooManyValues)
+        );
+        let deepest = call(format!(
+            "{}{}",
+            "[".repeat(MAX_ENCODED_JSON_DEPTH),
+            "]".repeat(MAX_ENCODED_JSON_DEPTH)
+        ));
+        assert_eq!(
+            check_tool_call_arguments(0, [&deepest]),
+            Ok(MAX_ENCODED_JSON_DEPTH)
+        );
+        let deeper = call(format!(
+            "{}{}",
+            "[".repeat(MAX_ENCODED_JSON_DEPTH + 1),
+            "]".repeat(MAX_ENCODED_JSON_DEPTH + 1)
+        ));
+        assert_eq!(
+            check_tool_call_arguments(0, [&deeper]),
+            Err(SubsetError::ArgumentsTooDeep)
         );
     }
 

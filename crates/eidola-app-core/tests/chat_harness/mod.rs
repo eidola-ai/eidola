@@ -119,6 +119,10 @@ pub enum ChatBehavior {
     OkNonJsonBody,
     /// 200 SSE stream: content + reasoning deltas, usage, `[DONE]`.
     OkStreaming,
+    /// [`ChatBehavior::OkStreaming`] with the reasoning delta carrying **both
+    /// spellings of the same text**, `reasoning_content` and `reasoning`, the
+    /// way some relays mirror one into the other. One reasoning, said twice.
+    OkStreamingBothReasoningSpellings,
     /// The same stream with **bare carriage returns** as line endings.
     ///
     /// Valid event-stream — the format takes `\r\n`, `\n` and `\r` — and the
@@ -131,6 +135,16 @@ pub enum ChatBehavior {
     /// events correctly and then parses their fields with `str::lines()` is
     /// caught too — see [`write_sse_stream_with_terminator`].
     OkStreamingBareCarriageReturns,
+    /// The [`ChatBehavior::OkStreamingBareCarriageReturns`] answer delivered
+    /// **one byte per HTTP chunk**, so every byte reaches the reader as its own
+    /// transport read, and ending its events with **every pair of line
+    /// terminators the format allows**, each split across reads by that.
+    ///
+    /// It opens with a comment event of `comment_bytes` bytes. A reader that
+    /// searches its whole frame buffer for an event's end after every read
+    /// spends time in the square of that event's length here; one that resumes
+    /// where its last search stopped spends time in proportion to it.
+    OkStreamingOneBytePerChunk { comment_bytes: usize },
     /// The **real server's** streaming shape: content, a usage chunk, then a
     /// terminal metadata event (`object == "eidola.chat.completion.metadata"`)
     /// carrying the refund, then `[DONE]`.
@@ -538,6 +552,8 @@ pub enum SummaryBehavior {
     Reply(String),
     /// Non-2xx error body — the summarizer is reachable but refuses.
     Fail(u16),
+    /// Accept the complete request and its spend, but send no response headers.
+    StallHeaders,
     /// A **complete** JSON completion whose assistant content is this string,
     /// followed by megabytes of trailing whitespace — so the first bytes parse
     /// perfectly while the body as a whole is past the ceiling this app reads.
@@ -726,6 +742,9 @@ pub struct MockConfig {
     /// List [`FLAT_MODEL`], the flat-priced entry, in the catalog. Opt-in so
     /// the listings every other test pins are unchanged.
     pub list_flat_model: bool,
+    /// Declare [`ROUTER_REMOTE_MODEL`] a reasoning model (its row's
+    /// `output_budget_class`), as a catalog reasoning model is declared.
+    pub router_reasons: bool,
     /// How long a chat request is held before it is answered.
     ///
     /// A real model request takes time — that is the whole reason a surface
@@ -1068,6 +1087,7 @@ impl Default for MockConfig {
             fail_next_chat: FailNextChat::default(),
             close_switch: CloseSwitch::default(),
             list_flat_model: false,
+            router_reasons: false,
             chat_delay_ms: 0,
             answer_ms: 0,
             issued_key_id: None,
@@ -2377,6 +2397,10 @@ async fn handle_conn(
                 .and_then(|c| c.as_str())
                 .is_some_and(|c| c.starts_with(SUMMARY_PROMPT_HEAD));
             match (is_summary, &config.summary) {
+                (true, SummaryBehavior::StallHeaders) => {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
                 (true, SummaryBehavior::Reply(content)) => {
                     let body = serde_json::json!({
                         "choices": [{ "message": { "role": "assistant", "content": content } }],
@@ -2778,8 +2802,18 @@ async fn handle_chat(
             .await
         }
         ChatBehavior::OkStreaming => write_sse_stream(stream, true, &[STREAM_CONTENT]).await,
+        ChatBehavior::OkStreamingBothReasoningSpellings => {
+            let reasoning = serde_json::json!({
+                "reasoning_content": "thinking…",
+                "reasoning": "thinking…",
+            });
+            write_sse_stream_reasoning(stream, true, reasoning, &[STREAM_CONTENT]).await
+        }
         ChatBehavior::OkStreamingBareCarriageReturns => {
             write_sse_stream_with_terminator(stream, &[STREAM_CONTENT], "\r").await
+        }
+        ChatBehavior::OkStreamingOneBytePerChunk { comment_bytes } => {
+            write_sse_stream_one_byte_per_chunk(stream, comment_bytes).await
         }
         ChatBehavior::StreamingWithMetadataRefund => {
             let refund = completed_refunds();
@@ -4196,6 +4230,18 @@ async fn write_sse_stream(
     complete: bool,
     content_chunks: &[&str],
 ) -> std::io::Result<()> {
+    let reasoning = serde_json::json!({ "reasoning": "thinking…" });
+    write_sse_stream_reasoning(stream, complete, reasoning, content_chunks).await
+}
+
+/// [`write_sse_stream`] with the first event's `delta` given: the reasoning
+/// delta, in whichever spellings the caller names.
+async fn write_sse_stream_reasoning(
+    stream: &mut TcpStream,
+    complete: bool,
+    reasoning_delta: serde_json::Value,
+    content_chunks: &[&str],
+) -> std::io::Result<()> {
     let head = "HTTP/1.1 200 OK\r\n\
                 Content-Type: text/event-stream\r\n\
                 Transfer-Encoding: chunked\r\n\
@@ -4213,7 +4259,7 @@ async fn write_sse_stream(
 
     // First a reasoning delta, then content.
     let reasoning = serde_json::json!({
-        "choices": [{ "delta": { "reasoning": "thinking…" } }]
+        "choices": [{ "delta": reasoning_delta }]
     });
     stream.write_all(&send_event(reasoning.to_string())).await?;
     stream.flush().await?;
@@ -4315,6 +4361,68 @@ async fn write_sse_stream_with_terminator(
     stream.write_all(b"0\r\n\r\n").await?;
     stream.flush().await?;
     Ok(())
+}
+
+/// [`ChatBehavior::OkStreamingOneBytePerChunk`]: a comment event of
+/// `comment_bytes` bytes, then the ordinary answer's events (reasoning,
+/// content, usage, `[DONE]`) behind `id:` lines, with each event ended by a
+/// different pair of the format's line terminators, and every byte of the
+/// body its own HTTP chunk.
+///
+/// The events all name the model in the upstream's spelling, so the proxy's
+/// per-event rewrite shows which of them were read as events.
+async fn write_sse_stream_one_byte_per_chunk(
+    stream: &mut TcpStream,
+    comment_bytes: usize,
+) -> std::io::Result<()> {
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream\r\n\
+                Transfer-Encoding: chunked\r\n\
+                Connection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+
+    let reasoning = serde_json::json!({
+        "model": STREAM_WIRE_MODEL,
+        "choices": [{ "delta": { "reasoning": "thinking…" } }]
+    });
+    let content = serde_json::json!({
+        "model": STREAM_WIRE_MODEL,
+        "choices": [{ "delta": { "content": STREAM_CONTENT } }]
+    });
+    let usage = serde_json::json!({
+        "model": STREAM_WIRE_MODEL,
+        "choices": [],
+        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
+    });
+    let mut body = Vec::new();
+    body.extend_from_slice(b": ");
+    body.resize(comment_bytes.max(2), b'x');
+    body.extend_from_slice(b"\n\n");
+    for end in ["\n\r", "\r\n\r", "\r\r\n"] {
+        body.extend_from_slice(format!(": comment{end}").as_bytes());
+    }
+    for (id, (payload, end)) in [
+        (reasoning.to_string(), "\r\n\r\n"),
+        (content.to_string(), "\r\r"),
+        (usage.to_string(), "\r\n\n"),
+        ("[DONE]".to_string(), "\n\r\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        body.extend_from_slice(format!("id: {id}\r\ndata: {payload}{end}").as_bytes());
+    }
+
+    let mut framed = Vec::with_capacity(body.len() * 6 + 5);
+    for byte in body {
+        framed.extend_from_slice(b"1\r\n");
+        framed.push(byte);
+        framed.extend_from_slice(b"\r\n");
+    }
+    framed.extend_from_slice(b"0\r\n\r\n");
+    stream.write_all(&framed).await?;
+    stream.flush().await
 }
 
 /// The worst-case cost of `request` under the catalog row it names, as the
@@ -4593,7 +4701,7 @@ fn models_body(config: &MockConfig) -> String {
             row["tags"] = serde_json::json!([]);
             row
         });
-    let router = serde_json::json!({
+    let mut router = serde_json::json!({
         "id": ROUTER_REMOTE_MODEL,
         "context_length": 8192u64,
         "pricing": {
@@ -4601,6 +4709,10 @@ fn models_body(config: &MockConfig) -> String {
             "per_completion_token": { "value": 1u64, "scale_factor": 1u64 }
         }
     });
+    if config.router_reasons {
+        router["capabilities"] = serde_json::json!({ "reasoning": { "supported": true } });
+        router["output_budget_class"] = serde_json::json!("reasoning");
+    }
     // **A model priced per request, not per token** — the shape the server's
     // catalog gives a flat-priced model: zero token rates, and the price in
     // `per_request`. A client that drops the flat price holds zero and refuses.

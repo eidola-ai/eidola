@@ -409,9 +409,10 @@ struct SeqState {
     /// [`KvManager::reserve_state`], applied by [`KvManager::commit`]. Each holds one
     /// reference of the sequence's (the base's own, for a write in place).
     plan: Vec<(u32, u32)>,
-    /// Snapshots it attached at branch and regeneration points, `(entry, buffer)`, while
-    /// it runs (so [`KvManager::unpin`] can take them back).
-    attached: Vec<(EntryId, u32)>,
+    /// Snapshots it attached at branch and regeneration points, `(entry, buffer,
+    /// attachment)`, while it runs: [`KvManager::unpin`] takes back those still in their
+    /// device buffer, and a release stamps those the entry still holds, in either tier.
+    attached: Vec<(EntryId, u32, u64)>,
     /// Its regeneration point, in blocks.
     regen: u32,
 }
@@ -453,6 +454,10 @@ pub struct KvManager {
     dev_lru: Vec<BTreeSet<(Millis, EntryId)>>,
     /// Per group: unreferenced entries holding a host block of it, by last use.
     host_lru: Vec<BTreeSet<(Millis, EntryId)>>,
+    /// Per group: the leaves among `dev_lru`'s entries, under the same keys.
+    dev_leaf: Vec<BTreeSet<(Millis, EntryId)>>,
+    /// Per group: the leaves among `host_lru`'s entries, under the same keys.
+    host_leaf: Vec<BTreeSet<(Millis, EntryId)>>,
     pending_demote: Vec<Maintenance>,
     /// Queued promotions: `(group, device block) -> host block`.
     pending_promote: BTreeMap<(u32, u32), u32>,
@@ -515,6 +520,8 @@ impl KvManager {
             },
             dev_lru: vec![BTreeSet::new(); spec.kv_groups.len()],
             host_lru: vec![BTreeSet::new(); spec.kv_groups.len()],
+            dev_leaf: vec![BTreeSet::new(); spec.kv_groups.len()],
+            host_leaf: vec![BTreeSet::new(); spec.kv_groups.len()],
             pending_demote: Vec::new(),
             pending_promote: BTreeMap::new(),
             pending_host_zero: BTreeSet::new(),
@@ -942,10 +949,13 @@ impl KvManager {
     /// sealed and takes back the window blocks it already attached to cache entries at the
     /// others, freeing those no sequence maps any more (the ones already behind its own
     /// window). The sequence itself loses nothing; those points are simply not retained.
-    /// Returns whether any block was freed.
+    /// Returns whether that made room: a block freed, or the sequence's own base, which a
+    /// snapshot it attached also held, left to it alone, so its next state is stored in
+    /// place rather than in a fresh buffer.
     pub fn unpin(&mut self, id: SeqId) -> bool {
         let seq = self.seqs.get_mut(&id).expect("live sequence");
         seq.points.clear();
+        let base = seq.state.as_ref().map(|st| st.base);
         let attached = std::mem::take(&mut seq.attached);
         let snapshots = seq
             .state
@@ -954,7 +964,7 @@ impl KvManager {
             .unwrap_or_default();
         let mut freed = false;
         if let Some(p) = self.state {
-            for (eid, b) in snapshots {
+            for (eid, b, _) in snapshots {
                 let Some(entry) = self.entries.get_mut(&eid) else {
                     continue;
                 };
@@ -964,7 +974,8 @@ impl KvManager {
                 entry.blocks[p] = NULL_STATE;
                 entry.attachment[p] = 0;
                 self.pools[p].holder[b as usize] = NO_ENTRY;
-                freed |= self.pools[p].refs[b as usize] == 1;
+                let refs = self.pools[p].refs[b as usize];
+                freed |= refs == 1 || (base == Some(b) && refs == 2);
                 self.decref(p, b);
                 self.settle(p, b, None);
             }
@@ -1601,6 +1612,8 @@ impl KvManager {
             }
         }
         assert_eq!(self.map.len(), self.entries.len());
+        self.check_hit_points();
+        self.check_state_victims();
         assert_eq!(
             self.lru.len(),
             self.entries
@@ -1653,6 +1666,108 @@ impl KvManager {
         let used_slots: Vec<Slot> = self.seqs.values().map(|s| s.slot).collect();
         for s in &used_slots {
             assert!(!self.free_slots.contains(s), "slot both used and free");
+        }
+    }
+
+    /// Every entry's boundary is a hit point exactly when its whole chain from the root
+    /// says so, by the rule written out here over the chain: what
+    /// [`KvManager::is_hit_point`] concludes from the entries the windows reach.
+    fn check_hit_points(&self) {
+        let bs = self.block_size;
+        let by_chain = |chain: &[EntryId]| {
+            let m = chain.len() as u32;
+            if let Some(p) = self.state
+                && !self.entries[&chain[m as usize - 1]].holds(p)
+            {
+                return false;
+            }
+            for (g, att) in self.attention.iter().enumerate() {
+                if *att == AttentionKind::Full {
+                    continue;
+                }
+                for idx in att.first_visible(m * bs) / bs..m {
+                    let e = &self.entries[&chain[idx as usize]];
+                    if !e.holds(g) || e.valid_from[g] > self.window_floor(m, idx) {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        // Depth first from each root, the chain to the entry in hand kept as the path.
+        let mut roots: Vec<EntryId> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.parent.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        roots.sort_unstable();
+        let mut seen = 0;
+        for root in roots {
+            let mut path = vec![root];
+            let mut next_child = vec![0usize];
+            while let Some(&eid) = path.last() {
+                let i = next_child.last_mut().expect("one cursor per path entry");
+                if *i == 0 {
+                    seen += 1;
+                    assert_eq!(
+                        self.is_hit_point(eid),
+                        by_chain(&path),
+                        "entry at depth {}: hit point disagrees with its chain",
+                        path.len() - 1
+                    );
+                    assert!(
+                        self.window_covered(&path, path.len() as u32) == by_chain(&path),
+                        "a lookup's window rule disagrees with the chain"
+                    );
+                }
+                match self.entries[&eid].children.get(*i) {
+                    Some(&child) => {
+                        *i += 1;
+                        path.push(child);
+                        next_child.push(0);
+                    }
+                    None => {
+                        path.pop();
+                        next_child.pop();
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            self.entries.len(),
+            "an entry outside every root's tree"
+        );
+    }
+
+    /// The snapshots a pressed state pool reclaims, and their order, are those a scan
+    /// of every entry finds.
+    fn check_state_victims(&self) {
+        let Some(p) = self.state else {
+            return;
+        };
+        for host in [false, true] {
+            if host && self.host.is_empty() {
+                continue;
+            }
+            let mut by_entries: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.shield == 0)
+                .filter_map(|(&eid, e)| {
+                    let b = if host { e.host[p] } else { e.blocks[p] };
+                    let pool = &self.pools[p];
+                    let idle = host || (pool.idle(b) && !pool.landing[b as usize]);
+                    (b != NULL_STATE && idle).then_some((e.state_used, e.state_rank, eid, b))
+                })
+                .collect();
+            by_entries.sort_unstable();
+            assert_eq!(
+                self.state_victims(p, host),
+                by_entries,
+                "the state pool's reclaim order disagrees with the entries (host {host})"
+            );
         }
     }
 
@@ -1726,19 +1841,35 @@ impl KvManager {
                 continue;
             }
             let (mut dev, mut host) = (BTreeSet::new(), BTreeSet::new());
+            let (mut dev_leaf, mut host_leaf) = (BTreeSet::new(), BTreeSet::new());
             for (&eid, e) in &self.entries {
                 if e.users == 0 {
                     let k = e.tier_key.expect("an unreferenced entry is indexed");
+                    let leaf = e.children.is_empty();
                     if e.blocks[g] != NULL_BLOCK {
                         dev.insert((k, eid));
+                        if leaf {
+                            dev_leaf.insert((k, eid));
+                        }
                     }
                     if e.host[g] != NULL_BLOCK {
                         host.insert((k, eid));
+                        if leaf {
+                            host_leaf.insert((k, eid));
+                        }
                     }
                 }
             }
             assert_eq!(dev, self.dev_lru[g], "group {g}: device tier index wrong");
             assert_eq!(host, self.host_lru[g], "group {g}: host tier index wrong");
+            assert_eq!(
+                dev_leaf, self.dev_leaf[g],
+                "group {g}: device leaf index wrong"
+            );
+            assert_eq!(
+                host_leaf, self.host_leaf[g],
+                "group {g}: host leaf index wrong"
+            );
         }
     }
 
@@ -1872,7 +2003,7 @@ impl KvManager {
         };
         if self.attach_state(eid, p, b, rank, now) {
             self.pools[p].refs[b as usize] += 1;
-            st.attached.push((eid, b));
+            st.attached.push((eid, b, self.entries[&eid].attachment[p]));
         }
     }
 
@@ -1970,9 +2101,11 @@ impl KvManager {
             }
         }
         if self.policy.enabled && retain {
-            for &(eid, b) in &st.attached {
+            // By attachment, not by buffer: a snapshot demoted while the sequence ran,
+            // or promoted since into another buffer, is still the one it left.
+            for &(eid, _, attachment) in &st.attached {
                 if let Some(e) = self.entries.get_mut(&eid)
-                    && e.blocks[p] == b
+                    && e.attachment[p] == attachment
                 {
                     e.state_used = now;
                 }
@@ -2010,17 +2143,26 @@ impl KvManager {
 
     /// Idle snapshots on the device (`host` false) or the host tier, in the order they
     /// are reclaimed: least recently used first, then by retention point, as
-    /// `(last use, rank, entry, buffer)`. None an admission is promoting into.
+    /// `(last use, rank, entry, buffer)`. None an admission is promoting into. Found
+    /// through the pool's holders, so the cost is the state pool's size and not the
+    /// cache's: few entries hold a snapshot.
     fn state_victims(&self, p: usize, host: bool) -> Vec<(Millis, u8, EntryId, u32)> {
-        let mut out: Vec<_> = self
-            .entries
+        let pool = &self.pools[p];
+        let holders = if host {
+            &self.host[p].holder
+        } else {
+            &pool.holder
+        };
+        let mut out: Vec<_> = holders
             .iter()
-            .filter(|(_, e)| e.shield == 0)
-            .filter_map(|(&eid, e)| {
-                let b = if host { e.host[p] } else { e.blocks[p] };
-                let pool = &self.pools[p];
-                let idle = host || (pool.idle(b) && !pool.landing[b as usize]);
-                (b != NULL_STATE && idle).then_some((e.state_used, e.state_rank, eid, b))
+            .enumerate()
+            .skip(1)
+            .filter(|&(b, &eid)| {
+                eid != NO_ENTRY && (host || (pool.idle(b as u32) && !pool.landing[b]))
+            })
+            .filter_map(|(b, &eid)| {
+                let e = &self.entries[&eid];
+                (e.shield == 0).then_some((e.state_used, e.state_rank, eid, b as u32))
             })
             .collect();
         out.sort_unstable();
@@ -2112,17 +2254,26 @@ impl KvManager {
             for g in 0..self.dev_lru.len() {
                 self.dev_lru[g].remove(&(k, eid));
                 self.host_lru[g].remove(&(k, eid));
+                self.dev_leaf[g].remove(&(k, eid));
+                self.host_leaf[g].remove(&(k, eid));
             }
         }
         if e.users == 0 {
             let k = e.last_used;
             e.tier_key = Some(k);
+            let leaf = e.children.is_empty();
             for g in 0..self.dev_lru.len() {
                 if e.blocks[g] != NULL_BLOCK {
                     self.dev_lru[g].insert((k, eid));
+                    if leaf {
+                        self.dev_leaf[g].insert((k, eid));
+                    }
                 }
                 if e.host[g] != NULL_BLOCK {
                     self.host_lru[g].insert((k, eid));
+                    if leaf {
+                        self.host_leaf[g].insert((k, eid));
+                    }
                 }
             }
         }
@@ -2131,20 +2282,41 @@ impl KvManager {
     /// Whether the window of every sliding group is attached for a hit of `m` blocks along
     /// `chain`.
     fn window_covered(&self, chain: &[EntryId], m: u32) -> bool {
-        if let Some(p) = self.state
-            && m > 0
-            && !self.entries[&chain[m as usize - 1]].holds(p)
-        {
-            return false;
-        }
+        self.hit_covered(m, chain[..m as usize].iter().rev().copied())
+    }
+
+    /// Whether `m` blocks are a hit, given the chain's entries from index `m - 1`
+    /// downward: every sliding group's window before the boundary attached (and valid
+    /// far enough back, where chain-covered), and with a recurrent state the boundary's
+    /// snapshot. Reads no entry below the widest window's first block, so its cost is
+    /// bounded by that window and not by `m`.
+    fn hit_covered(&self, m: u32, mut downward: impl Iterator<Item = EntryId>) -> bool {
         let bs = self.block_size;
-        for (g, att) in self.attention.iter().enumerate() {
-            if *att == AttentionKind::Full {
-                continue;
+        let lo = |att: &AttentionKind| att.first_visible(m * bs) / bs;
+        let snapshot = if self.state.is_some() {
+            m.saturating_sub(1)
+        } else {
+            m
+        };
+        let first = self
+            .attention
+            .iter()
+            .filter(|att| **att != AttentionKind::Full)
+            .map(lo)
+            .fold(snapshot, u32::min);
+        for idx in (first..m).rev() {
+            let eid = downward.next().expect("a chain entry per block of the hit");
+            let e = &self.entries[&eid];
+            if let Some(p) = self.state
+                && idx == m - 1
+                && !e.holds(p)
+            {
+                return false;
             }
-            let lo = att.first_visible(m * bs) / bs;
-            for idx in lo..m {
-                let e = &self.entries[&chain[idx as usize]];
+            for (g, att) in self.attention.iter().enumerate() {
+                if *att == AttentionKind::Full || idx < lo(att) {
+                    continue;
+                }
                 if !e.holds(g) || e.valid_from[g] > self.window_floor(m, idx) {
                     return false;
                 }
@@ -2245,16 +2417,18 @@ impl KvManager {
         }
     }
 
+    /// Whether the boundary ending entry `eid`'s block is a valid hit: the entry and its
+    /// ancestors, as far as the hit's windows reach, judged as a lookup that matched its
+    /// chain would judge them. The eviction cascade asks this of every ancestor of a
+    /// dropped leaf in turn, so it must not walk to the root.
     fn is_hit_point(&self, eid: EntryId) -> bool {
-        let mut chain = Vec::new();
         let mut cur = Some(eid);
-        while let Some(id) = cur {
-            chain.push(id);
+        let ancestors = std::iter::from_fn(|| {
+            let id = cur?;
             cur = self.entries[&id].parent;
-        }
-        chain.reverse();
-        let m = chain.len() as u32;
-        self.window_covered(&chain, m)
+            Some(id)
+        });
+        self.hit_covered(self.entries[&eid].depth + 1, ancestors)
     }
 
     fn evict_one(&mut self) -> bool {
@@ -2287,20 +2461,16 @@ impl KvManager {
     /// otherwise the first one, with its subtree, whose every entry is unreferenced too.
     /// Returns false if there is none.
     fn drop_from(&mut self, g: usize, host: bool) -> bool {
-        let set = if host {
-            &self.host_lru[g]
+        let (set, leaves) = if host {
+            (&self.host_lru[g], &self.host_leaf[g])
         } else {
-            &self.dev_lru[g]
+            (&self.dev_lru[g], &self.dev_leaf[g])
         };
         let Some(&(_, first)) = set.iter().next() else {
             return false;
         };
-        let leaf = set
-            .iter()
-            .map(|&(_, e)| e)
-            .find(|e| self.entries[e].children.is_empty());
-        match leaf {
-            Some(eid) => self.drop_leaf(eid),
+        match leaves.iter().next() {
+            Some(&(_, eid)) => self.drop_leaf(eid),
             None => self.remove_subtree(first),
         }
         true
@@ -2536,6 +2706,8 @@ impl KvManager {
             for g in 0..self.dev_lru.len() {
                 self.dev_lru[g].remove(&(k, eid));
                 self.host_lru[g].remove(&(k, eid));
+                self.dev_leaf[g].remove(&(k, eid));
+                self.host_leaf[g].remove(&(k, eid));
             }
         }
         if self.map.get(&e.hash) == Some(&eid) {
@@ -2715,6 +2887,38 @@ mod tests {
         kv.release(2, Release::Preempt, 0);
         kv.check_invariants();
         assert_eq!(kv.lookup(&lineage(3), &tokens, 0), 0);
+    }
+
+    /// Evicting the leaf of a long conversation cascades through every ancestor that is
+    /// no hit point: all of them here, the one retained point being the leaf's own
+    /// boundary. Each ancestor is judged by the entries its windows reach (65 at these
+    /// proportions, block 16 under windows of 1,024), so the cascade over a chain of
+    /// 8,192 blocks, a prompt of 131,072 tokens, is one allocation's work and not a walk
+    /// to the root from every one of them.
+    #[test]
+    fn evicting_a_long_chain_cascades_to_the_root() {
+        const BLOCKS: u32 = 8192;
+        let mut spec = mimo_like_spec(32, 16, 1024, 1024, BLOCKS + 2, 4, 0);
+        spec.max_model_len = BLOCKS * 16 + 64;
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let tokens: Vec<u32> = (0..BLOCKS * 16 + 1).map(|i| i % 31).collect();
+        let len = tokens.len() as u32;
+        kv.admit(1, salt(), true, &tokens, len, 0);
+        assert!(kv.allocate(1, len));
+        kv.commit(1, len - 1, &tokens, 0);
+        kv.release(1, Release::Finish, 0);
+        kv.take_pending();
+        assert_eq!(kv.cache_entries(), BLOCKS as usize);
+        assert_eq!(kv.lookup(&salt(), &tokens, 0), BLOCKS * 16);
+        kv.check_invariants();
+
+        // The full-attention pool has one free block: a second needs an eviction.
+        let other: Vec<u32> = (0..33).collect();
+        kv.admit(2, lineage(3), true, &other, 33, 1);
+        assert!(kv.allocate(2, 32));
+        assert_eq!(kv.cache_entries(), 0, "the whole chain went with its leaf");
+        assert_eq!(kv.evictions(), 1);
+        kv.check_invariants();
     }
 
     /// `spec` with its sliding groups' pools set to `blocks`, the null block among them.
@@ -2902,6 +3106,85 @@ mod tests {
         assert!(kv.state_snapshots().is_empty());
         assert!(kv.pending_zeros().contains(&(p, regen)));
         assert_eq!(kv.lookup(&salt(), &tokens[..12], 0), 0);
+    }
+
+    /// A sequence whose base is also its own regeneration snapshot cannot store its next
+    /// boundary in place while the entry holds that buffer; giving up its retention makes
+    /// the base its own again, so the row fits though no buffer was freed, and `unpin`
+    /// says so.
+    #[test]
+    fn unpin_reports_a_base_it_made_exclusive() {
+        // Two allocatable state buffers, one base for each of two sequences.
+        let spec = crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0);
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let first: Vec<u32> = (0..9).collect();
+        let other: Vec<u32> = (20..25).collect();
+        for (id, tokens) in [(1, &first), (2, &other)] {
+            let n = tokens.len() as u32;
+            assert_eq!(kv.admit(id, salt(), true, tokens, n, 0), Some(0));
+            assert!(kv.allocate(id, n));
+            assert!(kv.reserve_state(id, n));
+            kv.commit(id, n, tokens, 0);
+        }
+        kv.take_pending();
+        kv.check_invariants();
+        // Prompt 9: the row's last boundary (8) is its regeneration point, so its base
+        // is the snapshot the entry at 8 holds.
+        let (base, len) = kv.state_bases()[&1];
+        assert_eq!(len, 8);
+        assert!(kv.state_snapshots().iter().any(|s| s.0 == 8 && s.1 == base));
+        // The row reaching 12 needs a fresh buffer while the entry holds the base, and
+        // the other buffer is sequence 2's base.
+        assert!(kv.allocate(1, 12));
+        assert!(!kv.reserve_state(1, 12));
+        assert!(kv.unpin(1), "the base is the sequence's own again");
+        kv.check_invariants();
+        assert!(kv.state_snapshots().iter().all(|s| s.1 != base));
+        assert!(kv.reserve_state(1, 12));
+        assert_eq!(
+            kv.state_row(1).unwrap().1,
+            vec![(12, base)],
+            "stored in place"
+        );
+        kv.check_invariants();
+    }
+
+    /// A snapshot is ordered for reclaim by when the sequence that left it was
+    /// released, wherever the snapshot is by then. Two allocatable buffers: a sequence
+    /// leaves its regeneration snapshot at 8 and moves its base on to 12; another
+    /// lineage's first boundary then needs a buffer, and the idle snapshot is demoted to
+    /// the host tier while the first sequence still runs. Its release stamps the
+    /// snapshot all the same (it would otherwise keep the time it was attached, and be
+    /// the first the host tier takes back, before snapshots of conversations idle far
+    /// longer).
+    #[test]
+    fn a_release_stamps_a_snapshot_demoted_while_its_sequence_ran() {
+        let spec = crate::mock::with_host_tier(crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0), 8);
+        let p = spec.state_pool().unwrap() as usize;
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let tokens: Vec<u32> = (0..13).collect();
+        kv.admit(1, salt(), true, &tokens[..12], 12, 0);
+        assert!(kv.allocate(1, 12));
+        assert!(kv.reserve_state(1, 12));
+        kv.commit(1, 12, &tokens, 0);
+        let regen = kv.seqs[&1].entries[1];
+        assert_eq!(kv.entries[&regen].state_used, 0);
+        // The step that encrypts the idle snapshot runs.
+        kv.take_pending();
+
+        let other: Vec<u32> = (100..106).collect();
+        kv.admit(2, lineage(3), true, &other, 6, 10);
+        assert!(kv.allocate(2, 5));
+        assert!(kv.reserve_state(2, 5));
+        kv.check_invariants();
+        let e = &kv.entries[&regen];
+        assert!(e.blocks[p] == NULL_STATE && e.host[p] != NULL_STATE);
+        assert_eq!(kv.tier_stats().demoted_blocks, 1);
+
+        kv.release(1, Release::Finish, 50);
+        kv.check_invariants();
+        assert_eq!(kv.entries[&regen].state_used, 50);
+        assert_eq!(kv.entries[&regen].state_rank, RANK_REGENERATION);
     }
 
     /// A state model rejects shapes the state cannot sit beside.

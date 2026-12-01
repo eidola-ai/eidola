@@ -2,11 +2,12 @@
 //! model crate's reference numerics.
 //!
 //! Every computation is the model crate's: the DeltaNet's per-token core
-//! (`deltanet::token_core`), its projections (`linear::linear_rows`, FP8 or BF16 as the
-//! checkpoint stores them, and `linear::linear_bf16_dense`), the norms and residual adds, the attention layer
-//! (`QwenModel::layer_forward` over the KV gathered from the pages), the MLP, the head
-//! and the drafter (`QwenModel::mtp_forward`). The executor only decides what runs where,
-//! and keeps what the seam says it keeps.
+//! (`deltanet::token_core`, and its state's part `deltanet::token_state` where no output
+//! is needed), its projections (`linear::linear_rows`, FP8 or BF16 as the
+//! checkpoint stores them, and `linear::linear_bf16_dense`), the norms and residual adds, the attention
+//! mixer (`QwenModel::attention_mix_many` over the KV read in place from the pages), the MLP, the
+//! head and the drafter (`QwenModel::mtp_forward`). The executor only decides what runs
+//! where, and keeps what the seam says it keeps.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -22,11 +23,12 @@ use eidola_engine::spec::{
 };
 use eidola_engine_model::Matrix;
 use eidola_engine_model::qwen::config::LayerKind;
-use eidola_engine_model::qwen::deltanet::{CoreWeights, token_core};
+use eidola_engine_model::qwen::deltanet::{CoreWeights, token_core, token_state};
+use eidola_engine_model::qwen::forward::AttentionSeq;
 use eidola_engine_model::qwen::forward::{residual_add, rms_norm_zc_rows};
 use eidola_engine_model::qwen::linear::{linear_bf16_dense, linear_rows};
 use eidola_engine_model::qwen::weights::{LayerWeights, MixerWeights};
-use eidola_engine_model::qwen::{DeltaNetState, KvCache, LayerState, LogitRows, QwenModel};
+use eidola_engine_model::qwen::{DeltaNetState, KvCache, LogitRows, QwenModel};
 
 use crate::page::{PageBuf, Tag};
 use crate::pool::{GroupLayout, Pool};
@@ -64,8 +66,10 @@ pub struct QwenCpuExecutorConfig {
     /// Token ids the model may emit (the tokenizer's vocabulary); the head's rows past it
     /// take no part in sampling, drafting or acceptance.
     pub sampleable_vocab_size: u32,
-    /// Testing aid: compute logits at every computed position and keep a
-    /// [`QwenRowRecord`] of every row and every stored state.
+    /// Testing aid: compute logits at every computed position, keep a
+    /// [`QwenRowRecord`] of every row and every stored state, and log every maintenance
+    /// operation ([`QwenCpuExecutor::zero_log`] and its siblings). Nothing drains the
+    /// logs, so a serving executor leaves this off.
     pub record: bool,
 }
 
@@ -159,6 +163,10 @@ pub struct QwenCpuExecutor {
     /// `[slot][group][logical block]`.
     tables: Vec<Vec<Vec<u32>>>,
     tails: Vec<crate::qwen::state::SlotTail>,
+    /// Per slot (buffer `slot`), the DeltaNet layers' states where its last row's host
+    /// tokens ended, so the next row starts from them rather than folding its tail from
+    /// the base. Allocated once at full size, overwritten in place, zeroed by `ResetSlot`.
+    live: StatePool,
     hiddens: Vec<Hiddens>,
     steps: u64,
     zero_log: Vec<(u64, u32, u32)>,
@@ -176,6 +184,29 @@ impl std::fmt::Debug for QwenCpuExecutor {
             .field("steps", &self.steps)
             .finish_non_exhaustive()
     }
+}
+
+/// One sequence of the target's pass ([`QwenCpuExecutor::target`]): its tokens at
+/// positions `start..`, the DeltaNet layers' states at `start` (advanced in place), the
+/// boundaries whose states it stores, and where those states go.
+struct Pass<'a> {
+    slot: Slot,
+    start: u32,
+    toks: &'a [u32],
+    states: &'a mut [DeltaNetState],
+    writes: &'a [u32],
+    snaps: &'a mut BTreeMap<u32, Vec<DeltaNetState>>,
+}
+
+/// A row between its fold and the target's pass ([`QwenCpuExecutor::prepare`]): the
+/// boundaries whose states it stores, its kept inputs from the base on, the DeltaNet
+/// layers' states at its `context_len`, and the states its fold stored.
+struct Prepared {
+    row: Row,
+    write_lens: Vec<u32>,
+    kept: Vec<TailEntry>,
+    states: Vec<DeltaNetState>,
+    snaps: BTreeMap<u32, Vec<DeltaNetState>>,
 }
 
 /// What one row carries through a step.
@@ -204,6 +235,11 @@ impl QwenCpuExecutor {
         let c = model.config().clone();
         let deltanet: Vec<usize> = c.layers_of(LayerKind::DeltaNet).collect();
         let attention: Vec<usize> = c.layers_of(LayerKind::Attention).collect();
+        assert!(
+            !deltanet.is_empty() && !attention.is_empty(),
+            "the executor runs a model with both layer kinds: its recurrent state is the \
+             DeltaNet layers' and its tokens are read back from the attention layers' row tags"
+        );
         let a = &c.attention;
         let k = cfg.draft_tokens;
         assert!(
@@ -307,6 +343,7 @@ impl QwenCpuExecutor {
                     )
                 })
                 .collect(),
+            live: StatePool::new(&c.deltanet, deltanet.len(), slots),
             hiddens: (0..slots)
                 .map(|_| Hiddens::new(k as usize + 1, c.hidden_size))
                 .collect(),
@@ -345,23 +382,25 @@ impl QwenCpuExecutor {
         self.pools.len() as u32
     }
 
-    /// Every executed zero as `(step, group, block)` (the state pool's index for a state
-    /// buffer).
+    /// Every zero executed while recording ([`QwenCpuExecutorConfig::record`]), as
+    /// `(step, group, block)` (the state pool's index for a state buffer).
     pub fn zero_log(&self) -> &[(u64, u32, u32)] {
         &self.zero_log
     }
 
-    /// Every executed encrypt (`true`) or decrypt as `(step, group, block, encrypt)`.
+    /// Every encrypt (`true`) or decrypt executed while recording, as
+    /// `(step, group, block, encrypt)`.
     pub fn crypt_log(&self) -> &[(u64, u32, u32, bool)] {
         &self.crypt_log
     }
 
-    /// Every executed demote (`true`) or promote as `(step, group, block, host, demote)`.
+    /// Every demote (`true`) or promote executed while recording, as
+    /// `(step, group, block, host, demote)`.
     pub fn transfer_log(&self) -> &[(u64, u32, u32, u32, bool)] {
         &self.transfer_log
     }
 
-    /// Every executed host zero as `(step, group, host)`.
+    /// Every host zero executed while recording, as `(step, group, host)`.
     pub fn host_zero_log(&self) -> &[(u64, u32, u32)] {
         &self.host_zero_log
     }
@@ -419,6 +458,7 @@ impl QwenCpuExecutor {
         let s = slot as usize;
         self.tables[s].iter().flatten().all(|&b| b == NULL_BLOCK)
             && self.tails[s].is_zero()
+            && self.live.is_zero(slot)
             && self.hiddens[s].is_zero()
     }
 
@@ -454,6 +494,7 @@ impl QwenCpuExecutor {
             g.fill(NULL_BLOCK);
         }
         self.tails[s].reset();
+        self.live.zero(slot);
         self.hiddens[s].reset();
     }
 
@@ -491,6 +532,25 @@ impl QwenCpuExecutor {
                 let tag = self.pools[TARGET].tag(b, 0, (pos % bs) as usize);
                 assert_eq!(tag.pos_plus_one, pos + 1, "slot {slot}: tag at {pos}");
                 tag.token
+            })
+            .collect()
+    }
+
+    /// Layer `layer`'s keys and values of group `group` at positions `0..to`, read in place
+    /// from the slot's pages, checking each row's tag.
+    fn paged(&self, slot: Slot, group: usize, layer: usize, to: u32) -> Vec<(&[f32], &[f32])> {
+        let bs = self.cfg.block_size;
+        (0..to)
+            .map(|pos| {
+                let b = self.block_of(slot, group, pos);
+                let (k, v, tag) = self.pools[group].read(b, layer, (pos % bs) as usize);
+                assert_eq!(
+                    tag.pos_plus_one,
+                    pos + 1,
+                    "slot {slot} group {group} layer {layer} position {pos}: read of KV that \
+                     was never written, zeroed, encrypted or foreign"
+                );
+                (k, v)
             })
             .collect()
     }
@@ -582,10 +642,9 @@ impl QwenCpuExecutor {
     }
 
     /// One position through every DeltaNet layer's recurrence, from its kept inputs: the
-    /// model's own per-token core, whose output is not needed.
+    /// state's part of the model's per-token core, as no output is needed.
     fn advance(&self, states: &mut [DeltaNetState], entry: &TailEntry) {
         let c = self.model.config();
-        let zeros = vec![0.0f32; c.deltanet.value_dim()];
         for (di, (s, (mixed, a, b))) in states.iter_mut().zip(entry).enumerate() {
             let w = self.deltanet_weights(self.deltanet[di]);
             let core = CoreWeights {
@@ -594,7 +653,7 @@ impl QwenCpuExecutor {
                 dt_bias: &w.dt_bias,
                 norm: &w.norm,
             };
-            token_core(&c.deltanet, s, mixed, &zeros, a, b, &core, c.rms_norm_eps);
+            token_state(&c.deltanet, s, mixed, a, b, &core);
         }
     }
 
@@ -623,33 +682,34 @@ impl QwenCpuExecutor {
         }
     }
 
-    /// The target over `toks` at positions `start..`: every layer, from `states` (the
-    /// DeltaNet layers' states at `start`), writing the attention layers' KV into the
-    /// slot's pages. Returns the normed final rows and, per position, its recurrence
-    /// inputs; `snaps` gets the states at each boundary in `writes` the rows pass.
+    /// The target over each pass's tokens at its positions `start..`: every layer, from
+    /// the pass's `states` (the DeltaNet layers' states at `start`), writing the attention
+    /// layers' KV into its slot's pages. Every projection runs once over all the passes'
+    /// rows; each pass's recurrence and attention run over its own state and KV, so its
+    /// rows are the bits it gets alone. Returns, per pass, the normed final rows and, per
+    /// position, its recurrence inputs; its `snaps` gets the states at each boundary in
+    /// its `writes` the rows pass.
     fn target(
         &mut self,
-        slot: Slot,
-        start: u32,
-        toks: &[u32],
-        states: &mut [DeltaNetState],
-        writes: &[u32],
-        snaps: &mut BTreeMap<u32, Vec<DeltaNetState>>,
-    ) -> Result<(Matrix, Vec<TailEntry>), ExecutorError> {
+        passes: &mut [Pass<'_>],
+    ) -> Result<Vec<(Matrix, Vec<TailEntry>)>, ExecutorError> {
         let model = self.model.clone();
         let c = model.config();
         let eps = c.rms_norm_eps;
-        let n = toks.len();
-        let mut h = model.embed(toks).map_err(err)?;
-        let mut inputs: Vec<TailEntry> = vec![Vec::new(); n];
+        let toks: Vec<u32> = passes.iter().flat_map(|p| p.toks.iter().copied()).collect();
+        let mut h = model.embed(&toks).map_err(err)?;
+        let mut inputs: Vec<Vec<TailEntry>> = passes
+            .iter()
+            .map(|p| vec![Vec::new(); p.toks.len()])
+            .collect();
         let mut di = 0;
         let mut ai = 0;
         for (l, spec) in c.layers.iter().enumerate() {
             let lw = &model.weights.layers[l];
-            match (spec.kind, &lw.mixer) {
+            let x = rms_norm_zc_rows(&h, &lw.input_norm, eps);
+            let mix = match (spec.kind, &lw.mixer) {
                 (LayerKind::DeltaNet, MixerWeights::DeltaNet(dw)) => {
                     // The model's DeltaNet layer, its projections kept for the tail.
-                    let x = rms_norm_zc_rows(&h, &lw.input_norm, eps);
                     let mixed = linear_rows(&x, &dw.in_proj_qkv);
                     let z = linear_rows(&x, &dw.in_proj_z);
                     let b = linear_bf16_dense(&x, &dw.in_proj_b);
@@ -660,53 +720,77 @@ impl QwenCpuExecutor {
                         dt_bias: &dw.dt_bias,
                         norm: &dw.norm,
                     };
-                    let mut o = Matrix::zeros(n, c.deltanet.value_dim());
-                    for (r, kept) in inputs.iter_mut().enumerate() {
-                        let out = token_core(
-                            &c.deltanet,
-                            &mut states[di],
-                            mixed.row(r),
-                            z.row(r),
-                            a.row(r),
-                            b.row(r),
-                            &core,
-                            eps,
-                        );
-                        o.row_mut(r).copy_from_slice(&out);
-                        kept.push((mixed.row(r).to_vec(), a.row(r).to_vec(), b.row(r).to_vec()));
-                        let len = start + r as u32 + 1;
-                        if writes.contains(&len) {
-                            snaps
-                                .entry(len)
-                                .or_insert_with(|| Vec::with_capacity(states.len()))
-                                .push(states[di].clone());
+                    let mut o = Matrix::zeros(toks.len(), c.deltanet.value_dim());
+                    let mut r = 0;
+                    for (pass, kept) in passes.iter_mut().zip(&mut inputs) {
+                        for (j, kept) in kept.iter_mut().enumerate() {
+                            let out = token_core(
+                                &c.deltanet,
+                                &mut pass.states[di],
+                                mixed.row(r),
+                                z.row(r),
+                                a.row(r),
+                                b.row(r),
+                                &core,
+                                eps,
+                            );
+                            o.row_mut(r).copy_from_slice(&out);
+                            kept.push((
+                                mixed.row(r).to_vec(),
+                                a.row(r).to_vec(),
+                                b.row(r).to_vec(),
+                            ));
+                            let len = pass.start + j as u32 + 1;
+                            if pass.writes.contains(&len) {
+                                let layers = pass.states.len();
+                                pass.snaps
+                                    .entry(len)
+                                    .or_insert_with(|| Vec::with_capacity(layers))
+                                    .push(pass.states[di].clone());
+                            }
+                            r += 1;
                         }
                     }
-                    let mix = linear_rows(&o, &dw.out_proj);
-                    let mut h2 = h.clone();
-                    residual_add(&mut h2, &mix);
-                    let x2 = rms_norm_zc_rows(&h2, &lw.post_norm, eps);
-                    let m = model.mlp(&lw.mlp, &x2);
-                    residual_add(&mut h2, &m);
-                    h = h2;
                     di += 1;
+                    linear_rows(&o, &dw.out_proj)
                 }
-                (LayerKind::Attention, MixerWeights::Attention(_)) => {
-                    let cache = self.gather(slot, TARGET, ai, 0, start);
-                    let mut st = LayerState::Attention(cache);
-                    h = model
-                        .layer_forward(l, &mut st, &h, start as usize)
-                        .map_err(err)?;
-                    let LayerState::Attention(cache) = st else {
-                        unreachable!("an attention layer's state")
-                    };
-                    self.scatter(slot, TARGET, ai, start, &cache, start as usize, toks);
+                (LayerKind::Attention, MixerWeights::Attention(aw)) => {
+                    // The model's attention layer, reading each pass's KV in place from
+                    // its pages.
+                    let seqs: Vec<AttentionSeq<'_>> = passes
+                        .iter()
+                        .map(|p| AttentionSeq {
+                            past: self.paged(p.slot, TARGET, ai, p.start),
+                            rows: p.toks.len(),
+                        })
+                        .collect();
+                    let (mix, new) = model.attention_mix_many(aw, &seqs, &x).map_err(err)?;
+                    drop(seqs);
+                    for (cache, p) in new.iter().zip(passes.iter()) {
+                        self.scatter(p.slot, TARGET, ai, p.start, cache, 0, p.toks);
+                    }
                     ai += 1;
+                    mix
                 }
                 _ => return Err(ExecutorError(format!("layer {l}: weights of another kind"))),
-            }
+            };
+            let mut h2 = h.clone();
+            residual_add(&mut h2, &mix);
+            let x2 = rms_norm_zc_rows(&h2, &lw.post_norm, eps);
+            let m = model.mlp(&lw.mlp, &x2);
+            residual_add(&mut h2, &m);
+            h = h2;
         }
-        Ok((model.final_norm(&h), inputs))
+        let normed = model.final_norm(&h);
+        let mut r = 0;
+        Ok(inputs
+            .into_iter()
+            .map(|kept| {
+                let rows: Vec<usize> = (r..r + kept.len()).collect();
+                r += kept.len();
+                (normed.select_rows(&rows), kept)
+            })
+            .collect())
     }
 
     /// The drafter's rows at positions `from..from + toks.len()` (`from >= 1`): row `s`
@@ -752,7 +836,8 @@ impl QwenCpuExecutor {
             .to_vec()
     }
 
-    fn run_row(&mut self, mut row: Row) -> Result<Row, ExecutorError> {
+    /// A row's checks and its fold (step 1): the states at its `context_len`.
+    fn prepare(&mut self, row: Row) -> Prepared {
         let slot = row.slot;
         let bs = self.cfg.block_size;
         let StateRow { base, base_len } = row.base;
@@ -810,39 +895,81 @@ impl QwenCpuExecutor {
             }
         }
 
-        // 1. The states at `c`: the base folded over the tail, storing the boundaries the
-        //    fold passes.
+        // 1. The states at `c`: the slot's live state (where its last row's host tokens
+        //    ended) or else its base, folded over the tail to `c`, storing the boundaries
+        //    the fold passes. The live state serves when it lies between the base and `c`
+        //    and no boundary to store lies at or before it.
         let mut snaps: BTreeMap<u32, Vec<DeltaNetState>> = BTreeMap::new();
-        let mut states = self.load_base(base, base_len);
         let kept: Vec<TailEntry> = (base_len..row.c)
             .map(|pos| self.tails[slot as usize].entry(pos))
             .collect();
-        for (i, entry) in kept.iter().enumerate() {
+        let live = self
+            .live
+            .holds(slot)
+            .filter(|&l| l >= base_len && l <= row.c && write_lens.iter().all(|&w| w > l));
+        let (mut states, from) = match live {
+            Some(l) => (self.live.read(slot, l), l),
+            None => (self.load_base(base, base_len), base_len),
+        };
+        for (i, entry) in kept.iter().enumerate().skip((from - base_len) as usize) {
             self.advance(&mut states, entry);
             let len = base_len + i as u32 + 1;
             if write_lens.contains(&len) {
                 snaps.insert(len, states.clone());
             }
         }
+        Prepared {
+            row,
+            write_lens,
+            kept,
+            states,
+            snaps,
+        }
+    }
 
-        // 2. The target over the host tokens.
+    /// The host rows whose target logits a row needs: its last for sampling, every one
+    /// when recording.
+    fn host_logit_rows(&self, row: &Row) -> Vec<usize> {
+        if self.cfg.record {
+            (0..row.toks.len()).collect()
+        } else if row.sample {
+            vec![row.toks.len() - 1]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// A row after the target's pass over its host tokens (step 2), which left `states`
+    /// at its last host position, its normed rows `normed_a`, its recurrence inputs
+    /// `inputs_a` and the head's logits `logits_a` at [`Self::host_logit_rows`]: the
+    /// states it stores, then steps 3 to 9.
+    fn finish(
+        &mut self,
+        prep: Prepared,
+        normed_a: Matrix,
+        inputs_a: Vec<TailEntry>,
+        logits_a: Matrix,
+    ) -> Result<Row, ExecutorError> {
+        let Prepared {
+            mut row,
+            kept,
+            mut states,
+            mut snaps,
+            ..
+        } = prep;
+        let slot = row.slot;
+        let bs = self.cfg.block_size;
+        let StateRow { base, base_len } = row.base;
+        let e_end = row.p + 1;
         let toks = row.toks.clone();
-        let (normed_a, inputs_a) =
-            self.target(slot, row.c, &toks, &mut states, &write_lens, &mut snaps)?;
+        self.live.write(slot, e_end, &states);
         for w in &row.writes {
             let s = snaps
                 .remove(&w.len)
                 .unwrap_or_else(|| panic!("slot {slot}: no state at {}", w.len));
             self.store(slot, w.buffer, w.len, &s);
         }
-        let host_logit_rows: Vec<usize> = if self.cfg.record {
-            (0..toks.len()).collect()
-        } else if row.sample {
-            vec![toks.len() - 1]
-        } else {
-            Vec::new()
-        };
-        let logits_a = self.model.head(&normed_a.select_rows(&host_logit_rows));
+        let host_logit_rows = self.host_logit_rows(&row);
         for (i, &r) in host_logit_rows.iter().enumerate() {
             row.target_logits
                 .insert(row.c + r as u32, logits_a.row(i).to_vec());
@@ -931,7 +1058,17 @@ impl QwenCpuExecutor {
             (Matrix::zeros(0, normed_a.cols), Vec::new())
         } else {
             let mut none = BTreeMap::new();
-            self.target(slot, e_end, &drafts, &mut states, &[], &mut none)?
+            let pass = Pass {
+                slot,
+                start: e_end,
+                toks: &drafts,
+                states: &mut states,
+                writes: &[],
+                snaps: &mut none,
+            };
+            self.target(&mut [pass])?
+                .pop()
+                .expect("one pass, one result")
         };
         if !drafts.is_empty() {
             let rows: Vec<usize> = (0..drafts.len()).collect();
@@ -1067,7 +1204,9 @@ impl QwenCpuExecutor {
                     } else {
                         self.pools[group as usize].zero(block);
                     }
-                    self.zero_log.push((self.steps, group, block));
+                    if self.cfg.record {
+                        self.zero_log.push((self.steps, group, block));
+                    }
                 }
                 Maintenance::Encrypt {
                     group,
@@ -1091,7 +1230,9 @@ impl QwenCpuExecutor {
                     } else {
                         self.pools[group as usize].crypt(block, key, &nonce, encrypt);
                     }
-                    self.crypt_log.push((self.steps, group, block, encrypt));
+                    if self.cfg.record {
+                        self.crypt_log.push((self.steps, group, block, encrypt));
+                    }
                 }
                 Maintenance::Demote { group, block, host } => {
                     if group == state {
@@ -1109,8 +1250,10 @@ impl QwenCpuExecutor {
                         );
                         Pool::transfer(&self.pools[g], block, &mut self.host_pools[g], host);
                     }
-                    self.transfer_log
-                        .push((self.steps, group, block, host, true));
+                    if self.cfg.record {
+                        self.transfer_log
+                            .push((self.steps, group, block, host, true));
+                    }
                 }
                 Maintenance::Promote { group, host, block } => {
                     if group == state {
@@ -1137,8 +1280,10 @@ impl QwenCpuExecutor {
                         );
                         Pool::transfer(&self.host_pools[g], host, &mut self.pools[g], block);
                     }
-                    self.transfer_log
-                        .push((self.steps, group, block, host, false));
+                    if self.cfg.record {
+                        self.transfer_log
+                            .push((self.steps, group, block, host, false));
+                    }
                 }
                 Maintenance::ZeroHost { group, host } => {
                     if group == state {
@@ -1146,7 +1291,9 @@ impl QwenCpuExecutor {
                     } else {
                         self.host_pools[group as usize].zero(host);
                     }
-                    self.host_zero_log.push((self.steps, group, host));
+                    if self.cfg.record {
+                        self.host_zero_log.push((self.steps, group, host));
+                    }
                 }
             }
         }
@@ -1214,9 +1361,39 @@ impl Executor for QwenCpuExecutor {
         for (i, e) in step.seqs.iter().enumerate() {
             rows.push(self.row_of(step, i, e, by_row.remove(&(i as u32)).unwrap_or_default()));
         }
-        let mut done = Vec::with_capacity(rows.len());
-        for row in rows {
-            done.push(self.run_row(row)?);
+        // Step 1 for every row, then the target's pass over every row's host tokens at
+        // once (step 2), and the head over the rows that need logits, then the rest of
+        // each row in turn.
+        let mut preps: Vec<Prepared> = rows.into_iter().map(|row| self.prepare(row)).collect();
+        let passes = {
+            let mut passes: Vec<Pass<'_>> = preps
+                .iter_mut()
+                .map(|p| Pass {
+                    slot: p.row.slot,
+                    start: p.row.c,
+                    toks: &p.row.toks,
+                    states: &mut p.states,
+                    writes: &p.write_lens,
+                    snaps: &mut p.snaps,
+                })
+                .collect();
+            self.target(&mut passes)?
+        };
+        let wanted: Vec<Vec<usize>> = preps.iter().map(|p| self.host_logit_rows(&p.row)).collect();
+        let mut picked = Vec::new();
+        for ((normed, _), rows) in passes.iter().zip(&wanted) {
+            picked.extend(rows.iter().map(|&r| normed.row(r).to_vec()));
+        }
+        let width = self.model.config().hidden_size;
+        let logits = self
+            .model
+            .head(&Matrix::from_vec(picked.len(), width, picked.concat()));
+        let mut done = Vec::with_capacity(preps.len());
+        let mut at = 0;
+        for ((prep, (normed_a, inputs_a)), rows) in preps.into_iter().zip(passes).zip(&wanted) {
+            let mine: Vec<usize> = (at..at + rows.len()).collect();
+            at += rows.len();
+            done.push(self.finish(prep, normed_a, inputs_a, logits.select_rows(&mine))?);
         }
 
         let stride = self.spec.max_draft_tokens + 1;

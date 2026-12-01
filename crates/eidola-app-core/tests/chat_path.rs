@@ -1387,6 +1387,90 @@ fn a_stream_framed_with_bare_carriage_returns_still_delivers_its_deltas() {
     });
 }
 
+/// **A stream read one byte at a time reads as the same answer, in time that
+/// grows with its length.**
+///
+/// Every byte arrives as its own transport read, so every line terminator of
+/// every pair the stream ends its events with is split across reads, and the
+/// stream opens with a comment event of half a megabyte. The answer is the
+/// ordinary one, delivered as its own deltas. The time bound is the work
+/// bound: a reader that searched its whole frame buffer for an event's end
+/// after every read would examine about 2^37 bytes for that comment alone,
+/// where one that resumes its search where the last one stopped examines
+/// each byte a bounded number of times.
+#[test]
+fn a_stream_read_one_byte_at_a_time_reads_the_same_in_linear_time() {
+    run(|| {
+        let comment_bytes = 512 * 1024;
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreamingOneBytePerChunk { comment_bytes },
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let mut changes_rx = core.subscribe_changes();
+
+        let (tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        // About two seconds unoptimized when each byte is examined a bounded
+        // number of times; a search from the start runs for many minutes.
+        let bound = std::time::Duration::from_secs(120);
+        let (res, content, reasoning, deltas) = core.runtime().block_on(async {
+            let collector = async {
+                let mut content = String::new();
+                let mut reasoning = String::new();
+                let mut deltas = 0usize;
+                while let Some(ev) = events_rx.recv().await {
+                    deltas += 1;
+                    match ev {
+                        ChatStreamEvent::ContentDelta(t) => content.push_str(&t),
+                        ChatStreamEvent::ReasoningDelta(t) => reasoning.push_str(&t),
+                    }
+                }
+                (content, reasoning, deltas)
+            };
+            let chat = core.chat_stream("stream me".into(), MODEL.into(), None, tx);
+            let (res, (content, reasoning, deltas)) =
+                tokio::time::timeout(bound, async { tokio::join!(chat, collector) })
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("half a megabyte read a byte at a time took over {bound:?}")
+                    });
+            (res, content, reasoning, deltas)
+        });
+
+        let res = res.expect("a stream read a byte at a time completes like any other");
+        assert_eq!(content, chat_harness::STREAM_CONTENT);
+        assert_eq!(reasoning, "thinking…");
+        assert_eq!(res.input_tokens, Some(11));
+        assert_eq!(res.output_tokens, Some(5));
+        assert_eq!(deltas, 2, "each delta arrived as its own event");
+        assert!(mock.refund_hits() >= 1);
+
+        let changes = drain(&mut changes_rx);
+        assert!(changes.contains(&Change::Space(res.space_id.clone())));
+        assert!(changes.contains(&Change::SpaceIndex));
+        assert!(changes.contains(&Change::Record));
+        assert!(changes.contains(&Change::Wallet("eidola".into())));
+        let messages = core
+            .runtime()
+            .block_on(core.get_space_messages(res.space_id))
+            .expect("persisted messages");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, chat_harness::STREAM_CONTENT);
+
+        let assembled = core
+            .runtime()
+            .block_on(async {
+                tokio::time::timeout(bound, core.chat("assemble me".into(), MODEL.into(), None))
+                    .await
+            })
+            .expect("assembling one-byte reads finishes within the deadline")
+            .expect("assembled answer");
+        assert_eq!(assembled.content, content);
+        assert_eq!(assembled.input_tokens, Some(11));
+        assert_eq!(assembled.output_tokens, Some(5));
+    });
+}
+
 /// REGRESSION: **an event's data is its `data:` fields joined, then parsed
 /// once.**
 ///
@@ -1631,6 +1715,47 @@ fn streamed_reasoning_persists_as_a_thinking_block() {
             .expect("messages");
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].content, "Hello from the stream.");
+    });
+}
+
+/// REGRESSION: **a delta carrying both spellings of its reasoning is one
+/// reasoning.** Some relays mirror `reasoning_content` into `reasoning` in the
+/// same delta; reading every spelling streamed each piece twice, persisted it
+/// twice in the `thinking` block, and would have continued an answer from a
+/// doubled thought. The stream reads the first spelling that carries text, as
+/// the blocking body is read.
+#[test]
+fn a_delta_carrying_both_reasoning_spellings_is_read_once() {
+    run(|| {
+        let (_mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreamingBothReasoningSpellings,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+
+        let (tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let (res, (content, reasoning)) = core.runtime().block_on(async {
+            let chat = core.chat_stream("stream me".into(), MODEL.into(), None, tx);
+            tokio::join!(chat, collect_deltas(events_rx))
+        });
+        let res = res.expect("stream should complete");
+        assert_eq!(reasoning, "thinking…", "streamed once");
+        assert_eq!(content, "Hello from the stream.");
+
+        let tree = core
+            .runtime()
+            .block_on(core.get_space_tree(res.space_id))
+            .expect("space tree");
+        let inference = tree
+            .iter()
+            .find(|n| n.action_type == "inference")
+            .expect("the persisted response");
+        assert_eq!(inference.blocks[0].block_type, "thinking");
+        assert_eq!(
+            inference.blocks[0].text.as_deref(),
+            Some("thinking…"),
+            "persisted once"
+        );
     });
 }
 
@@ -8994,6 +9119,109 @@ fn a_continuation_that_fails_leaves_the_answer_written_and_continuable() {
     }
 }
 
+/// REGRESSION: **a continuation that fails is not a tool-capability probe.**
+/// A continuation offers the tools its target's request offered, which this
+/// endpoint already answered; the toolless retry a first round gets on a
+/// failure withdrew this turn's registry instead, sending a request that was
+/// no longer its target's, and on its success filed the model as one that
+/// rejects tools, so every later turn lost them. The failure is reported as
+/// it is, and the answer stays continuable.
+#[test]
+fn a_failed_continuation_does_not_withdraw_tools() {
+    run(|| {
+        let config = ladder_config(
+            ChatBehavior::LongAnswer {
+                requests: 3,
+                fail_at: Some(2),
+            },
+            131_072,
+        );
+        let fail = config.fail_next_chat.clone();
+        let (mock, core, _dir) = setup(config);
+        with_account(&core);
+        // `remember` is a tool the turn adds itself, so a learned endpoint's
+        // failure could be taken for a refusal of it.
+        core.set_memory_enabled(true);
+        let (result, _, _) = ladder_turn(&core, "Tell me everything.", true);
+        let result = result.expect("the answer is written as it stood");
+        assert!(result.truncated && result.continuable);
+        let target = result.response_action_id.clone().expect("an answer");
+        assert!(
+            mock.chat_bodies()[0].get("tools").is_some(),
+            "tools offered"
+        );
+
+        *fail.lock().unwrap() = Some(500);
+        let (continued, _, _) = continue_streaming(&core, &target);
+        continued.expect_err("the continuation's failure is the turn's");
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 3, "no toolless retry: {:?}", bodies.last());
+        assert_eq!(
+            bodies[2]["tools"], bodies[0]["tools"],
+            "the continuation offered its target's tools"
+        );
+        assert!(
+            inferences(&core, &result.space_id)
+                .iter()
+                .any(|n| n.continuable),
+            "the answer is still continuable"
+        );
+
+        // The model keeps its tools.
+        turn(&core, "And then?", Some(result.space_id.clone()), None);
+        assert!(
+            mock.chat_bodies()
+                .last()
+                .is_some_and(|b| b.get("tools").is_some()),
+            "a later turn still offers its tools"
+        );
+    });
+}
+
+/// REGRESSION: **a continuation that never left changes nothing about what the
+/// answer cost**, on both transports. Its hold is released at no cost, which
+/// took the turn's spend with it — and the answer written as it stood then
+/// recorded no charge at all (a paid Eidola answer filed like a local one),
+/// while the turn reported the released hold among what it was charged. The
+/// answer records, and the turn reports, exactly the request that answered.
+#[test]
+fn a_continuation_that_never_left_keeps_the_answers_charge() {
+    for streaming in [false, true] {
+        run(move || {
+            let config = ladder_config(
+                ChatBehavior::LongAnswer {
+                    requests: 3,
+                    fail_at: None,
+                },
+                131_072,
+            );
+            let (mock, core, _dir) = setup(config);
+            with_account(&core);
+            // The first request is answered, at its rung; its continuation
+            // fails before a byte of it is written.
+            core.test_fail_send_unsent_after(1);
+            let (result, _, _) = ladder_turn(&core, "Tell me everything.", streaming);
+            let result = result.expect("the turn ends as a ceiling ending does");
+            assert_eq!(result.content, long_answer(1));
+            assert!(result.truncated && result.continuable);
+            assert_eq!(mock.chat_bodies().len(), 1, "the continuation never left");
+            let paid = mock.chat_charges()[0].expect("a hold") as i64;
+            assert_eq!(
+                result.credits_charged, paid,
+                "the released hold is no part of the charge (streaming: {streaming})"
+            );
+            let written = inferences(&core, &result.space_id);
+            assert_eq!(written.len(), 1);
+            assert_eq!(
+                written[0].credits_consumed,
+                Some(paid),
+                "the answer records what its request was held for (streaming: {streaming})"
+            );
+            assert!(spending_credentials(&core).is_empty(), "nothing held");
+        });
+    }
+}
+
 /// **A continuation that cannot be paid loses nothing**: a per-turn budget
 /// the first request fits and its continuation (a longer prompt at the same
 /// rung) does not ends the turn with the answer written as it stood.
@@ -14863,6 +15091,38 @@ fn a_rotated_key_declares_nothing() {
     });
 }
 
+/// REGRESSION: **a key due to rotate before its request can be written
+/// declares nothing.** The pool sends a request on a fresh client when its
+/// key would not hold for the client's send margin, because the request may
+/// not be written before it rotates; the declaration was judged at the bare
+/// clock instead, so the same request declared the old key's prefix, its key
+/// rotated at the write, and the engine refused the declaration under the new
+/// key — a request fee, and a resend that may not be payable. Here the lineage
+/// is a few seconds inside its idle limit and the send takes longer than that
+/// to reach its write.
+#[test]
+fn a_key_due_to_rotate_before_its_send_declares_nothing() {
+    run(|| {
+        let (mock, core, _dir) = declaring_setup(ChatBehavior::OkStreaming);
+        core.test_hold_cache_clock();
+        let first = turn(&core, &long_prompt("one"), None, None);
+        core.test_advance_cache_clock(CACHE_IDLE_TTL_SECS * 1000 - 5_000);
+        core.test_delay_cache_clock_at_each_send(10_000);
+        turn(&core, "And why?", Some(first.space_id), None);
+        let bodies = mock.chat_bodies();
+        assert_eq!(declared_prefix(&bodies[1]), None, "nothing declared");
+        assert_eq!(
+            bodies.len(),
+            2,
+            "and nothing refused and sent again: {}",
+            mock.declared_refusals()
+        );
+        assert_eq!(mock.declared_refusals(), 0);
+        let sent = keys(&mock);
+        assert_ne!(sent[0], sent[1], "the key rotated at the write");
+    });
+}
+
 /// **A replaced key starts with nothing to declare**, even when no request
 /// answered under it yet: the key the first turn left a resume point on
 /// rotates under a request that then fails, and the next request — under the
@@ -16855,4 +17115,123 @@ mod local_stack;
 #[ignore = "requires just dev, Docker and the released Qwen3.5-2B checkpoint"]
 fn local_cpu_stack_completes_a_paid_turn() {
     run(local_stack::paid_turn);
+}
+
+/// A summary response in flight can settle after archival even when reading
+/// fails, without writing a checkpoint or stranding the paid request's hold.
+#[test]
+fn an_archived_turns_failed_summary_still_settles() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            summary: chat_harness::SummaryBehavior::ReplyPaddedPastCeiling("Tides.".into()),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let space = branched_eidola_space(&core);
+        core.runtime()
+            .block_on(core.post("How high do spring tides get?".into(), Some(space.clone())))
+            .expect("second eligible branch");
+        core.runtime()
+            .block_on(core.set_space_router_model(
+                space.clone(),
+                Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+            ))
+            .expect("remote utility");
+        core.test_take_summary_triggers();
+        let mut window = core.test_open_summary_window(true);
+        std::thread::scope(|scope| {
+            let pass = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.test_refresh_branch_summaries(space.clone()))
+            });
+            let resume = core
+                .runtime()
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), window.recv()).await
+                })
+                .expect("summary reaches response")
+                .expect("pause handle");
+            drop(window);
+            core.runtime()
+                .block_on(core.archive_space(space.clone()))
+                .expect("archive");
+            resume.send(()).expect("resume response read");
+            pass.join()
+                .expect("pass finishes")
+                .expect("summary degrades");
+        });
+        assert_eq!(
+            mock.chat_bodies()
+                .iter()
+                .filter(|body| body["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(chat_harness::SUMMARY_PROMPT_HEAD)))
+                .count(),
+            1,
+            "the failed response cannot start a second summary after archival"
+        );
+        assert_settled(&core);
+        let actions = core
+            .runtime()
+            .block_on(core.test_space_actions(space))
+            .unwrap();
+        assert!(actions.iter().all(|a| a.action_type != "checkpoint"));
+    });
+}
+
+/// A summary header timeout keeps its spend proof when immediate recovery
+/// fails, so the wallet's next recovery can settle the same credential.
+#[test]
+fn a_summary_header_timeout_keeps_a_recoverable_spend() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            summary: chat_harness::SummaryBehavior::StallHeaders,
+            refund: RefundMode::FailFirst(1),
+            ..MockConfig::default()
+        });
+        external_backend(&core, &mock.base_url);
+        let space = branched_external_space(&core);
+        with_account(&core);
+        core.test_set_summary_headers_timeout(std::time::Duration::from_secs(1));
+        core.runtime().block_on(async {
+            core.set_space_router_model(
+                space.clone(),
+                Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+            )
+            .await
+            .unwrap();
+            core.test_take_summary_triggers();
+            let mut changes = core.subscribe_changes();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                core.test_refresh_branch_summaries(space.clone()),
+            )
+            .await
+            .expect("summary times out and attempts recovery")
+            .unwrap();
+            assert_eq!(mock.refund_hits(), 1);
+            assert!(mock.chat_spends().last().unwrap().is_some());
+            let wallet = core.wallet_lifecycle("eidola").await.unwrap();
+            let held = wallet
+                .iter()
+                .find(|c| c.state == "spending")
+                .expect("a timeout must not release an accepted spend as unsent");
+            assert!(drain(&mut changes).contains(&Change::Wallet("eidola".into())));
+            assert_eq!(
+                core.recover_spending_credentials("eidola").await.unwrap(),
+                vec![held.nonce.clone()],
+                "the persisted spend proof recovers the same credential"
+            );
+            assert_eq!(mock.refund_hits(), 2);
+            assert!(drain(&mut changes).contains(&Change::Wallet("eidola".into())));
+            assert!(
+                core.test_space_actions(space)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|a| a.action_type != "checkpoint")
+            );
+        });
+        assert_settled(&core);
+    });
 }

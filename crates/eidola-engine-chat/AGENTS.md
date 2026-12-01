@@ -10,7 +10,7 @@ Prompt rendering, tokenization, and streaming output parsing (`reasoning_content
 ## Request data is never a control token
 
 - Only template/encoder text may encode to an added token (`<|im_start|>`, `<|im_end|>`, `<think>`, `<tool_call>`, `｜DSML｜`).
-- Never call bare `Tokenizer::encode` on a prompt in serving; always use `render_prompt` / `deepseek::encode` + `Tokenizer::encode_prompt`.
+- Never call bare `Tokenizer::encode` on a prompt in serving; always use `render_prompt` / `deepseek::encode` + `Tokenizer::encode_prompt_with_limit`.
 - Jinja templates find data spans via double render (plain, then private-use sentinels around data strings) and refuse if stripping sentinels differs.
 - `encode_prompt` suppresses added-token matches overlapping any data span without splitting segments, keeping Python `tokenizers` IDs exact when data spells no added token.
 - Mark any new request field rendered by a template (`tests/*_prompt_data.rs` enforces this).

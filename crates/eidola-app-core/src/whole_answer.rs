@@ -256,7 +256,9 @@ const END_OF_STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(1
 /// what it takes out of the events to its own ceiling, [`AnswerHold`]).
 ///
 /// Bytes accumulate in a frame buffer split at every event boundary the
-/// format allows ([`crate::find_event_boundary`]); each event's data is
+/// format allows ([`crate::find_event_boundary`]), each byte searched a
+/// bounded number of times however the stream is chunked
+/// ([`crate::EventScan`]); each event's data is
 /// assembled once from all of its `data:` fields ([`crate::sse_event_data`])
 /// and parsed once. An event that is not UTF-8 or not JSON is skipped.
 pub(crate) async fn read_events(
@@ -270,6 +272,7 @@ pub(crate) async fn read_events(
 
     let mut byte_stream = response.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
+    let mut scan = crate::EventScan::default();
     let mut raw = RecordedBody::default();
     let mut read_error: Option<AppError> = None;
     let mut finished = false;
@@ -319,7 +322,7 @@ pub(crate) async fn read_events(
 
         let mut oversized = false;
         let mut stopped = false;
-        while let Some((pos, boundary_len)) = crate::find_event_boundary(&buf) {
+        while let Some((pos, boundary_len)) = scan.next_boundary(&buf) {
             // The frame ceiling is asked of a complete event **before** it is
             // drained (`peer_read::event_past_ceiling`).
             if peer_read::event_past_ceiling(Some(pos), 0) {

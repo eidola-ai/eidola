@@ -693,18 +693,19 @@ impl HalfNet {
     }
 
     /// Zeroes everything that is not a weight: pools, tables, state, scratch and the
-    /// host tier.
+    /// host tier. On a device error the host tier is still zeroed, and the first error
+    /// is returned.
     pub fn scrub_all(&mut self) -> Result<()> {
         let dev = self.dev.as_ref();
+        let mut device = Ok(());
         for g in &self.kv.groups {
-            g.pool.clear(dev)?;
-            g.tables.clear(dev)?;
+            device = device.and(g.pool.clear(dev)).and(g.tables.clear(dev));
         }
         for b in self.buffers() {
-            b.clear(dev)?;
+            device = device.and(b.clear(dev));
         }
-        self.kv.scrub_host(dev)?;
-        dev.synchronize()
+        let host = self.kv.scrub_host(dev);
+        device.and(host).and(dev.synchronize())
     }
 
     /// With position tags: `layer` of group `g` now holds the positions of the step's

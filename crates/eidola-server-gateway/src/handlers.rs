@@ -242,12 +242,13 @@ impl RequestPrice {
 ///
 /// **Generated, not delivered.** The count is the engine's running one, which
 /// rides on every delta chunk the gateway receives; it covers output still in
-/// the gateway's buffers toward a client that has gone. A client cannot make
-/// output it caused free by leaving: the engine is released at once, and what
-/// it produced up to then is charged. What the engine produced after its last
-/// chunk reached the gateway (at most the steps in flight before the cancel
-/// reaches it) is not counted: the gateway's count is the one it can vouch
-/// for.
+/// the gateway's buffers toward a client that has gone, the chunks queued
+/// between the relay and the handler included (`read_queued_counts`). A
+/// client cannot make output it caused free by leaving: the engine is
+/// released at once, and what it produced up to then is charged. What the
+/// engine produced after the last chunk the relay handed over (at most the
+/// steps in flight before the cancel reaches it) is not counted: the
+/// gateway's count is the one it can vouch for.
 pub(crate) fn early_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u128) -> u128 {
     let (prompt_tokens, completion_tokens) = match usage {
         Some(u) => (u64::from(u.prompt_tokens), u64::from(u.completion_tokens)),
@@ -891,8 +892,28 @@ pub(crate) async fn run_paid_request(
     resolution: Result<ResolvedModel, crate::models::ModelRefError>,
     recording: impl Future<Output = Result<PaidInputs, ServerError>> + Send + 'static,
 ) -> Result<axum::response::Response, ServerError> {
+    run_paid_request_within(
+        state,
+        validated,
+        resolution,
+        recording,
+        MAX_REQUEST_DURATION,
+    )
+    .await
+}
+
+/// [`run_paid_request`] with the request's deadline `duration` from its
+/// start rather than [`MAX_REQUEST_DURATION`]: what tests of the deadline
+/// run.
+pub(crate) async fn run_paid_request_within(
+    state: AppState,
+    validated: ValidatedRequest,
+    resolution: Result<ResolvedModel, crate::models::ModelRefError>,
+    recording: impl Future<Output = Result<PaidInputs, ServerError>> + Send + 'static,
+    duration: Duration,
+) -> Result<axum::response::Response, ServerError> {
     let answer = tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + MAX_REQUEST_DURATION;
+        let deadline = tokio::time::Instant::now() + duration;
         let inputs = recording.await?;
 
         // --- POINT OF NO RETURN: every nullifier is recorded ---
@@ -939,9 +960,17 @@ async fn refuse_paid(
 }
 
 /// Open the engine's stream for a paid request. A refusal, or no engine
-/// answering, is settled here as a refusal ([`refuse_paid`]); not opened by
-/// the deadline, the engine may have begun, and the whole hold is charged.
-/// Either way the error is the request's answer, its refunds in it.
+/// answering, is settled here as a refusal ([`refuse_paid`]). Not opened by
+/// the deadline, a request that declares a cached prefix is refused for the
+/// request fee too: its engine opens its stream only once it has admitted
+/// the request, and the router waits for that as long as the deadline allows
+/// (`engine_router::STREAM_HEADERS_LIMIT`), so it was not admitted, and
+/// nothing of it was computed but, should admission and the deadline meet,
+/// the step that admitted it. Any other request's stream opens at acceptance
+/// and the router gives up on its headers far inside the deadline, so one not
+/// opened by then is past what the router bounds: the engine may have begun,
+/// and the whole hold is charged. Either way the error is the request's
+/// answer, its refunds in it.
 async fn open_upstream(
     state: &AppState,
     validated: &ValidatedRequest,
@@ -952,6 +981,9 @@ async fn open_upstream(
         Ok(Ok(rx)) => Opened::Stream(rx),
         // Nothing was generated: the engine refused it or never took it.
         Ok(Err(e)) => Opened::Answered(refuse_paid(state, inputs, &e).await),
+        Err(_) if validated.request().cached_prefix.is_some() => {
+            Opened::Answered(refuse_paid(state, inputs, &request_deadline_error()).await)
+        }
         Err(_) => {
             let refunds = settle_inputs(state, inputs, inputs.hold()).await;
             Opened::Answered(error_response_with_refunds(
@@ -1290,9 +1322,11 @@ async fn handle_streaming_request(
 /// the metadata and no `[DONE]`, so a client reads it as the interrupted
 /// answer it is and still finds its refund in band.
 ///
-/// Abandoned at `until`, whatever ending it closes: a client that holds its
-/// connection open without reading does not hold the task past the request's
-/// deadline (and its grace), and the refund is stored before this runs.
+/// Abandoned at `until`, whatever ending it closes, and as soon as the client
+/// has stopped reading ([`CLIENT_STALL_LIMIT`]): a client that holds its
+/// connection open without reading holds the task no longer than it could
+/// while the engine was still answering, and the refund is stored before
+/// this runs.
 #[allow(clippy::too_many_arguments)]
 async fn send_metadata_event(
     tx: &padding::EventSender,
@@ -1305,13 +1339,17 @@ async fn send_metadata_event(
 ) {
     let stream_meta = EidolaStreamMetadata::new(chat_id, privacy, verification, refunds);
     let json_str = serde_json::to_string(&stream_meta).unwrap();
-    let _ = tokio::time::timeout_at(until, async {
+    let delivered = async {
         let _ = tx.send(StreamEvent::Json(json_str)).await;
         if finished {
             let _ = tx.send(StreamEvent::Done).await;
         }
-    })
-    .await;
+    };
+    tokio::select! {
+        () = delivered => {}
+        () = tokio::time::sleep_until(until) => {}
+        () = tx.stalled(CLIENT_STALL_LIMIT) => {}
+    }
 }
 
 /// Why a request ended before the engine said it was done.
@@ -1386,7 +1424,10 @@ async fn forward_stream(
         let event = match next {
             Ok(Some(event)) => event,
             Ok(None) => return (StreamEnding::Early(EarlyEnding::ChannelClosed), final_usage),
-            Err(early) => return (StreamEnding::Early(early), final_usage),
+            Err(early) => {
+                read_queued_counts(&mut upstream_rx, &mut final_usage);
+                return (StreamEnding::Early(early), final_usage);
+            }
         };
         match event {
             Ok(BackendStreamEvent::Chunk(mut chunk, at)) => {
@@ -1415,6 +1456,7 @@ async fn forward_stream(
                     () = tx.stalled(CLIENT_STALL_LIMIT) => Err(EarlyEnding::ClientStalled),
                 };
                 if let Err(early) = sent {
+                    read_queued_counts(&mut upstream_rx, &mut final_usage);
                     return (StreamEnding::Early(early), final_usage);
                 }
             }
@@ -1428,6 +1470,28 @@ async fn forward_stream(
             // The relay counted the failure by its reason
             // (`engine.stream.failures`).
             Err(_) => return (StreamEnding::Early(EarlyEnding::UpstreamError), final_usage),
+        }
+    }
+}
+
+/// For a stream its client or its deadline ended: keep the latest running
+/// count among the chunks the relay had already handed over, queued toward
+/// [`forward_stream`] and not yet taken. Each carries a count the engine
+/// reported to the gateway, so the early charge covers them like the ones
+/// taken. The receiver is closed first, which ends the relay at once (its
+/// `closed()` resolves, as on a drop) and queues nothing more while this
+/// reads; the one chunk a relay may hold in a send that the close refuses is
+/// not counted, like the steps after it.
+fn read_queued_counts(
+    upstream_rx: &mut mpsc::Receiver<Result<BackendStreamEvent, ServerError>>,
+    final_usage: &mut Option<Usage>,
+) {
+    upstream_rx.close();
+    while let Ok(event) = upstream_rx.try_recv() {
+        if let Ok(BackendStreamEvent::Chunk(chunk, _)) = event
+            && chunk.usage.is_some()
+        {
+            final_usage.clone_from(&chunk.usage);
         }
     }
 }
@@ -1866,7 +1930,7 @@ pub(crate) mod tests {
         // With every permit taken, a large body is refused and a small one
         // is still read.
         let permits = crate::large_body_permits();
-        assert_eq!(permits, 10);
+        assert_eq!(permits, 9);
         let held = LARGE_BODIES.acquire_many(permits as u32).await.unwrap();
         let (status, text) = post(UNGATED + 1, true).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -2452,6 +2516,63 @@ pub(crate) mod tests {
             assert!(reader.await.unwrap() > 8 * CADENCE.max_backlog_bytes);
         }
 
+        /// **An early ending reads the counts already handed over**: chunks
+        /// the relay has queued toward the loop when the client leaves or
+        /// the deadline passes carry later counts than the last one taken,
+        /// and the early charge is computed from the latest of them, the
+        /// engine's receiver closed all the same.
+        #[tokio::test]
+        async fn an_early_ending_reads_the_counts_already_queued() {
+            for client_leaves in [true, false] {
+                let (up_tx, up_rx) = mpsc::channel(8);
+                let (tx, padded) = padding::channel(CADENCE);
+                up_tx.send(Ok(delta("a", Some((30, 3))))).await.unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+                let mut timing = timing();
+                let forward = forward_stream(up_rx, &tx, deadline, "m", &mut timing);
+                tokio::pin!(forward);
+                // The first chunk is taken and forwarded.
+                let early = tokio::select! {
+                    ended = &mut forward => Some(ended),
+                    () = tokio::time::sleep(Duration::from_millis(100)) => None,
+                };
+                assert!(early.is_none(), "nothing ended yet");
+                // Three more reach the queue as the stream ends early, before
+                // the loop runs again.
+                for count in [5, 7, 9] {
+                    up_tx.send(Ok(delta("b", Some((30, count))))).await.unwrap();
+                }
+                let _padded = if client_leaves {
+                    drop(padded);
+                    None
+                } else {
+                    tokio::time::sleep_until(deadline).await;
+                    Some(padded)
+                };
+                let (ending, usage) = tokio::time::timeout(Duration::from_secs(5), forward)
+                    .await
+                    .expect("the early ending is noticed");
+                let expected = if client_leaves {
+                    EarlyEnding::ClientGone
+                } else {
+                    EarlyEnding::Deadline
+                };
+                assert!(
+                    matches!(ending, StreamEnding::Early(e) if e == expected),
+                    "{expected:?}"
+                );
+                assert_eq!(
+                    usage.map(|u| u.completion_tokens),
+                    Some(9),
+                    "{expected:?}: the latest count that reached the gateway"
+                );
+                assert!(
+                    up_tx.is_closed(),
+                    "{expected:?}: the engine's receiver closed"
+                );
+            }
+        }
+
         /// The deadline ends the loop the same way, engine quiet or not.
         #[tokio::test]
         async fn the_deadline_releases_the_engine_and_keeps_the_count() {
@@ -2502,6 +2623,46 @@ pub(crate) mod tests {
                 assert!(text.contains("\"refunds\""), "{text}");
                 assert_eq!(text.contains("[DONE]"), finished, "{text}");
             }
+        }
+
+        /// **The terminal metadata write is abandoned once its client has
+        /// stopped reading**, not at the request's deadline: with the stream
+        /// full and nothing taking its frames, the write gives up within the
+        /// stall limit though its own bound is the deadline thirty minutes on,
+        /// so a client that stops reading after the engine has finished holds
+        /// the task no longer than one that stops while it is answering.
+        #[tokio::test(start_paused = true)]
+        async fn a_metadata_write_to_a_client_that_stopped_reading_is_abandoned() {
+            // Held, never read.
+            let (tx, _padded) = padding::channel(CADENCE);
+            // The stream full: the metadata event must wait for room.
+            tx.send(StreamEvent::Json("x".repeat(CADENCE.max_backlog_bytes)))
+                .await
+                .unwrap();
+            let auth = AuthContext {
+                method: AuthMethod::AnonymousCredential,
+            };
+            let refund = RefundInfo {
+                refund: "r".to_string(),
+                issuer_key_id: "k".to_string(),
+            };
+            let started = tokio::time::Instant::now();
+            send_metadata_event(
+                &tx,
+                vec![refund],
+                build_privacy_metadata(&auth, true, "p"),
+                build_verification_metadata(None),
+                String::new(),
+                true,
+                started + MAX_REQUEST_DURATION + DEADLINE_DELIVERY_GRACE,
+            )
+            .await;
+            let waited = started.elapsed();
+            assert!(
+                waited >= CLIENT_STALL_LIMIT
+                    && waited < CLIENT_STALL_LIMIT + Duration::from_secs(1),
+                "{waited:?}"
+            );
         }
 
         /// A chunk carrying the running count alone (a step that generated

@@ -573,8 +573,13 @@ fn attention_spec(
             "rotary dim {rope_dim} from head_dim {head_dim_qk} × {partial_rotary_factor}"
         )));
     }
-    if head_dim_qk == 0 {
-        return Err(Error::InvalidConfig("head_dim 0".into()));
+    if head_dim_qk == 0 || head_dim_v == 0 {
+        return Err(Error::InvalidConfig(format!(
+            "head dims {head_dim_qk} (queries and keys) and {head_dim_v} (values)"
+        )));
+    }
+    if num_q_heads == 0 {
+        return Err(Error::InvalidConfig("no query heads".into()));
     }
     let rope_theta = positive_f32("rope theta", theta)?;
     let softmax_scale = positive_f32("softmax scale", (head_dim_qk as f64).powf(-0.5))?;

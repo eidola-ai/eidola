@@ -44,7 +44,7 @@ Serving core of Eidola's inference engine: executor seam, paged KV, salted prefi
 
 - Strict FCFS; admit waiting requests only in preemption-free steps; head-of-line blocks peers (prefix refusals do not).
 - Shedding order before preempting newest peer or ending `KvExhausted`:
-  1. Drop drafts across the whole step (`k` → `0`, never partial).
+  1. Drop drafts across the whole step (`k` → `0`, never partial) when a KV pool refused; a row only the state pool refuses returns its blocks and sheds no drafts.
   2. Shrink prefill chunk to the next block boundary.
   3. `unpin` the sequence's branch and regeneration retention.
 - Draft width stays at configured `k`; `ModelSpec::validate` enforces a nondecreasing bucket ladder.

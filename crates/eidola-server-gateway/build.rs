@@ -102,6 +102,7 @@ fn model_catalog(workspace_root: &Path, pinned: &[engine_manifest::CheckedModel]
             architecture: m.architecture,
             repo: &m.weights.repo,
             revision: &m.weights.revision,
+            prompt_cache: m.prompt_cache.enabled,
         })
         .collect();
     models::check_binding(&rows, &pins)

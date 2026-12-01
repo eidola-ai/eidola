@@ -33,7 +33,8 @@ pub(crate) fn tail_floats_per_layer(spec: &DeltaNetSpec) -> usize {
     spec.conv_dim() + 2 * spec.num_v_heads
 }
 
-/// State buffers: a device pool or its host tier.
+/// State buffers: a device pool, its host tier, or the slots' live states (one buffer a
+/// slot, holding the state at the end of the slot's last row's host tokens).
 #[derive(Debug)]
 pub(crate) struct StatePool {
     spec: DeltaNetSpec,
@@ -119,6 +120,12 @@ impl StatePool {
             d[s.conv.len()..].copy_from_slice(&s.recurrent);
         }
         self.tags[b as usize] = len + 1;
+    }
+
+    /// The position whose state buffer `b` holds in plaintext, if it holds one.
+    pub fn holds(&self, b: u32) -> Option<u32> {
+        let tag = self.tags[b as usize];
+        (tag != 0 && !self.encrypted[b as usize]).then(|| tag - 1)
     }
 
     /// Whether buffer `b` holds nothing: zero bytes, and not encrypted.

@@ -132,6 +132,10 @@ fn unsupported_features_are_rejected() {
         serde_json::json!({"rope_type": "yarn", "factor": 4.0}),
     );
     rejects("partial_rotary_factor", 0.5.into());
+    rejects("num_attention_heads", 0.into());
+    rejects("v_head_dim", 0.into());
+    rejects("swa_num_attention_heads", 0.into());
+    rejects("swa_v_head_dim", 0.into());
     rejects("sliding_window_size", 256.into());
     rejects("moe_router_dtype", "float16".into());
     rejects("swa_rope_theta", 0.into());

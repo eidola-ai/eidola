@@ -880,6 +880,26 @@ impl KvStore {
         Ok(())
     }
 
+    /// Zero the whole host tier, once the stream has drained, and forget the
+    /// host zeros still queued (they are done): what the executor does before
+    /// the tier's page-locked memory is freed. The tier holds ciphertext and
+    /// zeros only; it is zeroed all the same, as every pool is.
+    pub fn scrub_host(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.host.is_empty() {
+            return Ok(());
+        }
+        // Even when the wait fails (a failed context runs no copy): nothing
+        // else can zero this memory before it is freed.
+        let drained = gpu.stream().synchronize();
+        self.host_zeros.clear();
+        for tier in &self.host {
+            // SAFETY: the whole of the group's live pinned allocation; no copy
+            // is running against it.
+            unsafe { std::ptr::write_bytes(tier.base as *mut u8, 0, tier.mem.len()) };
+        }
+        Ok(drained?)
+    }
+
     /// One host block's image (tests and diagnostics), after the stream has
     /// drained: its pieces in [`GroupGeometry::block_ranges`] order, as bytes.
     pub fn read_host_block(&self, gpu: &Gpu, group: usize, host: u32) -> Result<Vec<u8>> {
@@ -969,7 +989,7 @@ impl KvStore {
     /// Every device allocation of the store, whole: the pools (live KV
     /// included), the taps, the per-slot state and the device tables. What
     /// the executor zeroes before it frees them on drop. The host tier is not
-    /// listed: it only ever holds ciphertext.
+    /// listed: it is host memory ([`KvStore::scrub_host`]).
     pub(crate) fn device_ranges(&self, s: &CudaStream) -> Vec<crate::launch::DeviceRange> {
         use crate::launch::DeviceRange;
         let mut out: Vec<DeviceRange> = self

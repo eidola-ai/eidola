@@ -247,6 +247,52 @@ fn the_host_tier_round_trips_every_group() {
     eprintln!("{sum:?} {stats:?}");
 }
 
+/// The executor logs the maintenance it runs only when recording: a serving node, which
+/// does not record, would otherwise keep an entry for every operation it ever ran. The
+/// recording run is the baseline showing the workload runs every logged kind (zeroes,
+/// crypts, transfers both ways, host zeroes); both runs give the same output.
+#[test]
+fn maintenance_is_logged_only_when_recording() {
+    let _guard = memlock_guard();
+    let g = SamplingParams::greedy();
+    let mut outputs = Vec::new();
+    for record in [true, false] {
+        let mut cfg = exec_config(48, 4);
+        cfg.host_blocks = 256;
+        cfg.record = record;
+        let mut h = Harness::new(fixture(), cfg, sched(true));
+        let mut rng = TestRng(44);
+        let prompt = rng.tokens(120);
+        h.run_one(1, &prompt, g, 6, keyed(1));
+        for i in 0..4u64 {
+            let other = rng.tokens(120);
+            h.run_one(10 + i, &other, g, 5, keyed(100 + i as u8));
+        }
+        h.run_one(2, &prompt, g, 6, keyed(1));
+        h.now += CachePolicy::default().max_age_ms + 1;
+        h.eng.sweep(h.now).unwrap();
+        h.flush();
+        let x = h.eng.executor();
+        let logged = [
+            x.zero_log().len(),
+            x.crypt_log().len(),
+            x.transfer_log().iter().filter(|t| t.4).count(),
+            x.transfer_log().iter().filter(|t| !t.4).count(),
+            x.host_zero_log().len(),
+        ];
+        if record {
+            assert!(
+                logged.iter().all(|&n| n > 0),
+                "a kind never ran: {logged:?}"
+            );
+        } else {
+            assert_eq!(logged, [0; 5], "maintenance logged without recording");
+        }
+        outputs.push(h.outputs.clone());
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
 /// Randomized workload: multi-turn keyed conversations (continuations, regenerations,
 /// branches), private requests, seeded sampling, four-slot drafting on or off,
 /// cancellations, clock jumps past the idle TTL, pools small enough to force eviction,

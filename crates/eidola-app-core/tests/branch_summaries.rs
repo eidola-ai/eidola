@@ -385,6 +385,264 @@ fn an_unresolvable_utility_model_generates_nothing() {
     });
 }
 
+/// **An archived space is not summarized.** A pass is scheduled by a write and
+/// waits out its debounce, so an archival can land before it runs; a closed
+/// conversation takes no turns, so no map will ever carry what it would write,
+/// and on a remote model it would bill for nothing.
+#[test]
+fn an_archived_space_is_not_summarized() {
+    run(|| {
+        let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            summary: SummaryBehavior::Reply(SUMMARY.into()),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let fx = branched_space(&core);
+        use_utility_model(&core, &mock, &fx.space, chat_harness::ROUTER_MODEL);
+        core.runtime()
+            .block_on(core.archive_space(fx.space.clone()))
+            .expect("archive");
+
+        summarize(&core, &fx.space);
+        assert!(summary_calls(&mock).is_empty());
+        assert!(summary_actions(&core, &fx.space).is_empty());
+    });
+}
+
+/// Archival during response reading settles the admitted spend, drops its
+/// summary, and refuses every remaining branch, including after an empty reply.
+#[test]
+fn archival_during_a_summary_stops_further_requests_and_writes() {
+    for reply in [SUMMARY, ""] {
+        run(move || archive_during_summary(true, reply));
+    }
+}
+
+/// Route setup can await before request admission, so its initial space
+/// snapshot cannot authorize a spend after archival.
+#[test]
+fn archival_before_summary_admission_starts_no_paid_request() {
+    run(|| archive_during_summary(false, SUMMARY));
+}
+
+/// A peer withholding headers cannot keep an unrelated archival and a walk
+/// behind it waiting forever. The paid request recovers after releasing them.
+#[test]
+fn stalled_summary_headers_release_archival_and_a_queued_walk() {
+    run(|| {
+        let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            summary: SummaryBehavior::StallHeaders,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let fx = branched_space(&core);
+        core.test_set_summary_headers_timeout(Duration::from_secs(5));
+        core.runtime().block_on(async {
+            let unrelated = core.create_space(None).await.unwrap().id;
+            let parent = core.create_space(None).await.unwrap().id;
+            core.post("Check the tides.".into(), Some(parent.clone()))
+                .await
+                .unwrap();
+            let owner = core
+                .add_space_participant(
+                    parent.clone(),
+                    eidola_app_core::NewParticipant {
+                        label: "Navigator".into(),
+                        model_ref: Some(MODEL.into()),
+                        system_prompt: None,
+                        notify_policy: "human".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .id;
+            core.promote_participant(owner.clone(), None, None)
+                .await
+                .unwrap();
+            let room = core
+                .spawn_subspace(
+                    parent,
+                    owner,
+                    "Check the tide tables.".into(),
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .space
+                .id;
+            core.set_space_router_model(
+                fx.space.clone(),
+                Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+            )
+            .await
+            .unwrap();
+            core.test_take_summary_triggers();
+            let mut responses = core.test_open_summary_window(true);
+            let mut pass = std::pin::pin!(core.test_refresh_branch_summaries(fx.space.clone()));
+            assert!(futures_util::poll!(&mut pass).is_pending());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while summary_calls(&mock).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("peer accepts the complete summary request");
+            assert!(mock.chat_spends().last().unwrap().is_some());
+            let held = core.wallet_lifecycle("eidola").await.unwrap();
+            let nonce = held
+                .iter()
+                .find(|c| c.state == "spending")
+                .unwrap()
+                .nonce
+                .clone();
+            let started = Instant::now();
+            let mut archive = std::pin::pin!(core.archive_space(unrelated));
+            assert!(futures_util::poll!(&mut archive).is_pending());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !core.test_space_lifecycle_read_blocked() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("archival queues behind the summary reader");
+            let mut entries = core.test_open_entry_window();
+            let mut walk = std::pin::pin!(core.test_drive_subspace(room.clone()));
+            assert!(futures_util::poll!(&mut walk).is_pending());
+            let enter = tokio::time::timeout(Duration::from_secs(2), entries.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(entries);
+            enter.send(()).unwrap();
+            assert!(core.test_walk_rooms().is_empty());
+            assert!(futures_util::poll!(&mut archive).is_pending());
+            assert!(futures_util::poll!(&mut walk).is_pending());
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                archive.await.expect("unrelated archival completes");
+                walk.await.expect("queued walk completes");
+            })
+            .await
+            .expect("the header deadline releases the lifecycle queue");
+            eprintln!(
+                "summary lifecycle queue released after {:?}",
+                started.elapsed()
+            );
+            assert!(
+                core.test_walk_rooms().contains(&room),
+                "the walk claimed its room"
+            );
+            let resume = responses.recv().await.unwrap();
+            drop(responses);
+            let held = core.wallet_lifecycle("eidola").await.unwrap();
+            assert!(
+                held.iter()
+                    .any(|c| c.nonce == nonce && c.state == "spending"),
+                "the summary's settlement is still paused"
+            );
+            let refunds_before = mock.refund_hits();
+            resume.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), pass)
+                .await
+                .expect("summary recovers")
+                .unwrap();
+            assert!(
+                mock.refund_hits() > refunds_before,
+                "timeout requires recovery"
+            );
+            let settled = core.wallet_lifecycle("eidola").await.unwrap();
+            assert!(
+                settled
+                    .iter()
+                    .any(|c| c.nonce == nonce && c.state == "spent")
+            );
+            assert!(!settled.iter().any(|c| c.state == "spending"));
+        });
+        assert_eq!(summary_calls(&mock).len(), 1);
+        assert!(summary_actions(&core, &fx.space).is_empty());
+    });
+}
+
+fn archive_during_summary(response: bool, reply: &str) {
+    let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+        chat: ChatBehavior::OkStreaming,
+        summary: SummaryBehavior::Reply(reply.into()),
+        ..MockConfig::default()
+    });
+    with_account(&core);
+    let fx = branched_space(&core);
+    core.runtime()
+        .block_on(core.post_reply(
+            "Is the interval always the same?".into(),
+            Some(fx.space.clone()),
+            Some(fx.spine_post.clone()),
+        ))
+        .expect("second eligible branch");
+    core.runtime()
+        .block_on(core.set_space_router_model(
+            fx.space.clone(),
+            Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+        ))
+        .expect("remote utility");
+    core.test_take_summary_triggers();
+    let mut window = core.test_open_summary_window(response);
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| summarize(&core, &fx.space));
+        let resume = core
+            .runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), window.recv()).await })
+            .expect("summary reaches window")
+            .expect("pause handle");
+        drop(window);
+        assert_eq!(summary_calls(&mock).len(), usize::from(response));
+        if response {
+            let lifecycle = core
+                .runtime()
+                .block_on(core.wallet_lifecycle("eidola"))
+                .unwrap();
+            assert!(
+                lifecycle.iter().any(|c| c.state == "spending"),
+                "response is unsettled"
+            );
+        }
+        core.runtime()
+            .block_on(core.archive_space(fx.space.clone()))
+            .expect("archive");
+        let mut changes = core.subscribe_changes();
+        resume.send(()).expect("resume summary");
+        pass.join().expect("summary finishes");
+        assert!(
+            summary_actions(&core, &fx.space).is_empty(),
+            "archived spaces receive no summaries"
+        );
+        assert_eq!(
+            summary_calls(&mock).len(),
+            usize::from(response),
+            "no request starts after archival"
+        );
+        assert!(
+            !drain(&mut changes)
+                .iter()
+                .any(|change| matches!(change, Change::Space(_))),
+            "no summary commit is announced"
+        );
+    });
+    let lifecycle = core
+        .runtime()
+        .block_on(core.wallet_lifecycle("eidola"))
+        .unwrap();
+    assert!(
+        !lifecycle.iter().any(|c| c.state == "spending"),
+        "every admitted spend settles"
+    );
+}
+
 /// The summary calls' bodies exactly as the mock received them.
 fn summary_calls_sent(mock: &MockServer) -> Vec<Vec<u8>> {
     mock.chat_sent_bodies()
@@ -850,6 +1108,45 @@ fn a_remote_utility_model_summarizes_and_spends() {
     });
 }
 
+/// **A reasoning model is given room to think before it answers.** A chore's
+/// own ceiling is sized for its answer — one or two sentences — and a model
+/// that thinks first spends that on thinking and answers nothing, so the call
+/// is paid for and the chore always degrades. A model whose catalog row
+/// declares the reasoning budget class is asked for the first rung of the
+/// turn ladder, within its declared output limit (this row declares none, so
+/// the limit is the fallback ceiling); any other keeps the chore's own.
+#[test]
+fn a_reasoning_utility_model_is_given_room_to_think() {
+    // The summarizer's own ceiling, and the ceiling the mock's reasoning row
+    // allows (the fallback limit, under its 8192-token window).
+    for (reasons, ceiling) in [(false, 160u64), (true, 4096)] {
+        run(move || {
+            let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+                chat: ChatBehavior::OkStreaming,
+                summary: SummaryBehavior::Reply(SUMMARY.into()),
+                router_reasons: reasons,
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let fx = branched_space(&core);
+            core.runtime()
+                .block_on(core.set_space_router_model(
+                    fx.space.clone(),
+                    Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+                ))
+                .expect("set remote utility model");
+
+            summarize(&core, &fx.space);
+            let calls = summary_calls(&mock);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0]["max_completion_tokens"], ceiling,
+                "reasoning declared: {reasons}"
+            );
+        });
+    }
+}
+
 // ===========================================================================
 // Degradation
 // ===========================================================================
@@ -888,6 +1185,53 @@ fn a_failed_or_unusable_generation_degrades_silently() {
                 Some("1 post"),
                 "What about spring tides?",
             )));
+        });
+    }
+}
+
+/// **A failed attempt is not repeated until the branch grows.** The branch is
+/// still unsummarized at the same tip, and every write in the space schedules
+/// a pass; asking again would send the identical prompt — billed, on a remote
+/// model — on every one of them. Growth is a new tip and a different prompt,
+/// and gets one more attempt.
+#[test]
+fn a_failed_attempt_is_not_repeated_until_the_branch_grows() {
+    for behavior in [
+        SummaryBehavior::Fail(500),
+        SummaryBehavior::Reply(String::new()),
+    ] {
+        run(move || {
+            let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+                chat: ChatBehavior::OkStreaming,
+                summary: behavior,
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let fx = branched_space(&core);
+            use_utility_model(&core, &mock, &fx.space, chat_harness::ROUTER_MODEL);
+
+            summarize(&core, &fx.space);
+            summarize(&core, &fx.space);
+            assert_eq!(
+                summary_calls(&mock).len(),
+                1,
+                "an unchanged branch is attempted once"
+            );
+
+            core.runtime()
+                .block_on(core.post_reply(
+                    "And neap tides?".into(),
+                    Some(fx.space.clone()),
+                    Some(fx.branch_tail.clone()),
+                ))
+                .expect("grow the branch");
+            summarize(&core, &fx.space);
+            assert_eq!(
+                summary_calls(&mock).len(),
+                2,
+                "growth earns another attempt"
+            );
+            assert!(summary_actions(&core, &fx.space).is_empty());
         });
     }
 }

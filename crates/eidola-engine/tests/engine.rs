@@ -1367,3 +1367,307 @@ fn optional_reservations_are_shed_before_kv_runs_out() {
         }
     }
 }
+
+/// `forward_steps` counts the steps that ran a sequence. A step that only carries
+/// maintenance (here the zeros and slot reset a finished request left, run by
+/// `Engine::step` with nothing to schedule) is a step and not a forward one, so rows per
+/// forward step and the time a caller attributes to forward steps stay about steps
+/// that computed something.
+#[test]
+fn a_maintenance_only_step_is_not_a_forward_step() {
+    let greedy = SamplingParams::greedy();
+    let mut h = Harness::new(small_spec(64), sched(false), MockConfig::default());
+    h.submit(request(1, vec![1, 2, 3], greedy, 2, CacheScope::Private));
+    h.run();
+    let before = h.eng.stats();
+    assert!(before.forward_steps > 0 && before.step_rows == before.forward_steps);
+    assert!(h.eng.has_pending_maintenance());
+    h.step();
+    let after = h.eng.stats();
+    assert_eq!(
+        after.steps,
+        before.steps + 1,
+        "the maintenance ran in a step"
+    );
+    assert_eq!(after.forward_steps, before.forward_steps);
+    assert_eq!(after.step_rows, before.step_rows);
+}
+
+/// An executor whose rows are not the shape the step asked for fails the step: a row
+/// that samples returns one token to `1 + num_drafts`, any other row none, and a step
+/// returns a row per sequence. Nothing of such a step is committed. (Uncaught, an empty
+/// sampling row underflows the acceptance count, a long one commits KV past the row's
+/// allocation, and a missing one indexes past the output.)
+#[test]
+fn a_misshapen_output_row_fails_the_step() {
+    use eidola_engine::engine::Engine;
+    use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
+    use eidola_engine::mock::MockExecutor;
+    use eidola_engine::spec::ModelSpec;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Lie {
+        /// A sampling row with no token.
+        Empty,
+        /// A sampling row one token longer than `1 + num_drafts`.
+        Long,
+        /// A token from a row that does not sample.
+        Unasked,
+        /// One row fewer than the step has.
+        Missing,
+        /// A count the token buffer does not hold.
+        Truncated,
+    }
+    struct Lying(MockExecutor, Lie);
+    impl Executor for Lying {
+        fn spec(&self) -> &ModelSpec {
+            self.0.spec()
+        }
+        fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
+            let mut out = self.0.execute(step)?;
+            let stride = out.stride as usize;
+            for (row, e) in step.seqs.iter().enumerate() {
+                match self.1 {
+                    Lie::Empty if e.sample && e.num_drafts > 0 => out.num_tokens[row] = 0,
+                    Lie::Long if e.sample && e.num_drafts + 1 < out.stride => {
+                        out.num_tokens[row] = e.num_drafts + 2;
+                        for t in &mut out.tokens[row * stride..(row + 1) * stride] {
+                            *t = 1;
+                        }
+                    }
+                    Lie::Unasked if !e.sample => {
+                        out.num_tokens[row] = 1;
+                        out.tokens[row * stride] = 1;
+                    }
+                    Lie::Missing if e.sample => {
+                        out.num_tokens.pop();
+                    }
+                    Lie::Truncated if e.sample => out.tokens.truncate(row * stride),
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    for lie in [
+        Lie::Empty,
+        Lie::Long,
+        Lie::Unasked,
+        Lie::Missing,
+        Lie::Truncated,
+    ] {
+        // k = 3 and a prefill chunk of 2: the four-token prompt has a row that does not
+        // sample, then one that samples with no drafts, then decode rows drafting 3.
+        let mut cfg = sched(true);
+        cfg.max_prefill_chunk = 2;
+        let exec = MockExecutor::new(small_spec(256), MockConfig::default());
+        let mut eng = Engine::new(Lying(exec, lie), cfg).unwrap();
+        eng.submit(request(
+            1,
+            vec![1, 2, 3, 4],
+            SamplingParams::greedy(),
+            8,
+            CacheScope::Private,
+        ))
+        .unwrap();
+        let mut failed = false;
+        for now in 0..32 {
+            match eng.step(now) {
+                Ok(_) => {}
+                Err(e) => {
+                    assert!(e.0.contains("returned"), "{lie:?}: {e}");
+                    failed = true;
+                    break;
+                }
+            }
+            if eng.unfinished() == 0 {
+                break;
+            }
+        }
+        assert!(failed, "{lie:?} must fail the step");
+    }
+}
+
+/// A waiting request the step has no room for leaves no trace in it. Its hit covers all
+/// but its last token, so it is a decode row costing `1 + k` from its first step; a
+/// running decode row leaves fewer query tokens than that. Until the running request
+/// ends, every step carries exactly its row: no slot reset and no table update for the
+/// waiting one (admitting it and backing out would queue both, every step).
+#[test]
+fn a_waiting_decode_row_without_budget_is_not_admitted() {
+    use eidola_engine::engine::Engine;
+    use eidola_engine::executor::{Executor, ExecutorError, Maintenance, StepInput, StepOutput};
+    use eidola_engine::mock::MockExecutor;
+    use eidola_engine::spec::ModelSpec;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Per step: slot resets, slots named by table updates, rows.
+    type Log = Rc<RefCell<Vec<(usize, BTreeSet<u32>, usize)>>>;
+    struct Recording(MockExecutor, Log);
+    impl Executor for Recording {
+        fn spec(&self) -> &ModelSpec {
+            self.0.spec()
+        }
+        fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
+            let resets = step
+                .maintenance
+                .iter()
+                .filter(|m| matches!(m, Maintenance::ResetSlot { .. }))
+                .count();
+            let slots = step.table_updates.iter().map(|u| u.slot).collect();
+            self.1.borrow_mut().push((resets, slots, step.seqs.len()));
+            self.0.execute(step)
+        }
+    }
+
+    let greedy = SamplingParams::greedy();
+    let spec = small_spec(256);
+    let cfg = MockConfig::default();
+    // k = 3: a decode row costs 4 of the step's 6 query tokens and leaves 2.
+    let mut sched = sched(true);
+    sched.max_batched_tokens = 6;
+    let log: Log = Rc::default();
+    let exec = Recording(MockExecutor::new(spec.clone(), cfg), log.clone());
+    let mut eng = Engine::new(exec, sched).unwrap();
+    let mut outputs: HashMap<u64, Vec<u32>> = HashMap::new();
+    let mut cached: HashMap<u64, u32> = HashMap::new();
+    let mut step = |eng: &mut Engine<Recording>, now: u64| {
+        for e in eng.step(now).unwrap() {
+            outputs.entry(e.id).or_default().extend(&e.tokens);
+            if e.finish.is_some() {
+                cached.insert(e.id, e.cached_prompt_tokens);
+            }
+        }
+        eng.kv().check_invariants();
+    };
+
+    // Block size 4: a five-token prompt's regeneration point is its first block.
+    let prompt = vec![1u32, 2, 3, 4, 5];
+    eng.submit(request(
+        0,
+        prompt.clone(),
+        greedy,
+        1,
+        CacheScope::Keyed(salt(1)),
+    ))
+    .unwrap();
+    let mut now = 0;
+    while eng.unfinished() > 0 {
+        step(&mut eng, now);
+        now += 1;
+    }
+    eng.flush().unwrap();
+
+    // A long private request, decoding by the time the waiting one arrives.
+    let other = vec![9u32, 8, 7];
+    eng.submit(request(1, other.clone(), greedy, 30, CacheScope::Private))
+        .unwrap();
+    step(&mut eng, now);
+    now += 1;
+    assert_eq!(eng.running(), 1);
+    eng.submit(request(
+        2,
+        prompt.clone(),
+        greedy,
+        3,
+        CacheScope::Keyed(salt(1)),
+    ))
+    .unwrap();
+    let mark = log.borrow().len();
+    let mut waited = 0;
+    while eng.waiting() == 1 && eng.running() == 1 {
+        step(&mut eng, now);
+        now += 1;
+        waited += 1;
+    }
+    assert!(
+        waited >= 5,
+        "the running request holds the budget: {waited}"
+    );
+    // The last of those steps may be the one that finished the running request.
+    let steps = log.borrow()[mark..mark + waited - 1].to_vec();
+    let own: BTreeSet<u32> = [0].into();
+    for (resets, slots, rows) in steps {
+        assert_eq!(rows, 1);
+        assert_eq!(
+            resets, 0,
+            "a slot was taken for a request that could not run"
+        );
+        assert!(slots.is_subset(&own), "{slots:?}");
+    }
+    while eng.unfinished() > 0 {
+        step(&mut eng, now);
+        now += 1;
+    }
+    let reference =
+        |p: &[u32], n| eidola_engine::mock::reference_generate(&spec, &cfg, p, &greedy, n, &[]);
+    assert_eq!(outputs[&1], reference(&other, 30));
+    assert_eq!(outputs[&2], reference(&prompt, 3));
+    assert_eq!(
+        cached[&2], 4,
+        "it is admitted on its hit once there is room"
+    );
+}
+
+/// Drafts shed for a waiting request that is not admitted after all are taken back:
+/// the running rows speculate as if it had not been considered. Block size 4, window 6
+/// and three allocatable sliding blocks: a lone decoding sequence maps all three from
+/// its second sealed block on, and where its row starts a block its drafts fit in the
+/// block its host token needs anyway. A request arriving then finds no sliding block,
+/// with or without the running row's drafts; revoking them for it would leave the
+/// running request decoding plainly for as long as the other waits, and its seeded
+/// tokens changed (a drafted row draws from other streams than a plain one).
+#[test]
+fn drafts_shed_for_a_request_that_stays_waiting_are_restored() {
+    let seeded = SamplingParams::random(1.0, 77).unwrap();
+    let greedy = SamplingParams::greedy();
+    let spec = || {
+        let mut spec = mimo_like_spec(32, 4, 6, 6, 64, 4, 3);
+        for g in &mut spec.kv_groups {
+            if g.attention != AttentionKind::Full {
+                g.num_blocks = 4;
+            }
+        }
+        spec
+    };
+    let running = vec![1u32, 2, 3, 4, 5, 6, 7, 8, 9];
+    let late = vec![3u32, 1, 4, 1, 5];
+    // The running request alone, and with the other waiting behind it from its first
+    // decode step on.
+    let mut drafted = Vec::new();
+    let mut outputs = Vec::new();
+    for crowded in [false, true] {
+        let mut h = Harness::new(spec(), sched(true), MockConfig::default());
+        h.submit(request(1, running.clone(), seeded, 30, CacheScope::Private));
+        h.step();
+        if crowded {
+            h.submit(request(2, late.clone(), greedy, 4, CacheScope::Private));
+        }
+        while !h.finished.contains_key(&1) {
+            h.step();
+            h.now += 1;
+            if crowded && !h.finished.contains_key(&1) {
+                assert_eq!(h.eng.waiting(), 1, "the late request found no block");
+            }
+        }
+        assert_eq!(h.finished[&1], FinishReason::Length);
+        assert_eq!(h.eng.stats().preemptions, 0);
+        drafted.push(h.eng.stats().drafted);
+        outputs.push(h.outputs[&1].clone());
+        h.run();
+        if crowded {
+            assert_eq!(h.outputs[&2], h.expected(&late, &greedy, 4, &[]));
+        }
+    }
+    assert!(
+        drafted[0] > 0,
+        "the lone request drafts where its drafts fit"
+    );
+    assert_eq!(
+        drafted[1], drafted[0],
+        "drafts lost to a request that waited"
+    );
+    assert_eq!(outputs[1], outputs[0]);
+}

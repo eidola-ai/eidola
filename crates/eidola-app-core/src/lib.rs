@@ -2660,6 +2660,17 @@ struct Inner {
     /// occur in a test at all.
     #[cfg(feature = "test-support")]
     proxy_planted_handshake: Mutex<Option<String>>,
+    /// Test-only fault: the next keyed proxied send cannot be given a client,
+    /// as when its pooled one may not carry it and a fresh one cannot be
+    /// built. Taken by `ready_keyed_client`, so the failure lands after the
+    /// hold and before anything is sent.
+    #[cfg(feature = "test-support")]
+    proxy_client_fault: std::sync::atomic::AtomicBool,
+    /// Test-only fault: how many more of a turn's sends go out before one
+    /// fails as a request that never left; negative when disarmed. Taken by
+    /// `TurnPrep::send`, after the request is built and its client chosen.
+    #[cfg(feature = "test-support")]
+    unsent_send_fault: std::sync::atomic::AtomicI64,
     /// Space ids established not to be live delegated rooms — the driver's
     /// negative cache. Sound because neither `parent_space_id` nor archival can
     /// turn back (see `Inner::is_ordinary_space`).
@@ -2676,6 +2687,10 @@ struct Inner {
     /// [`AppCore::test_fail_next_subspace_enumerations`].
     #[cfg(feature = "test-support")]
     enumeration_faults: std::sync::atomic::AtomicU32,
+    /// The pauses failed live-room enumerations have waited, in order. Read
+    /// only by [`AppCore::test_subspace_enumeration_pauses`].
+    #[cfg(feature = "test-support")]
+    enumeration_pauses: Mutex<Vec<std::time::Duration>>,
     /// How many upcoming anchor lookups should fail after the wait has been
     /// registered — the seam behind a spent meter that has nothing to
     /// deliver (see `Inner::drive_subspace`). Set only by
@@ -2683,10 +2698,28 @@ struct Inner {
     #[cfg(feature = "test-support")]
     anchor_lookup_faults: std::sync::atomic::AtomicU32,
     summary_gate: tokio::sync::Mutex<()>,
+    /// Orders archival against summary request startup and walk claims. Readers
+    /// recheck the row under this gate; archival holds the writer through commit
+    /// and process-record cleanup. No database transaction spans network I/O.
+    space_lifecycle: tokio::sync::RwLock<()>,
+    #[cfg(feature = "test-support")]
+    summary_headers_timeout_ms: std::sync::atomic::AtomicU64,
+    /// Test-only pauses around summary request admission and after headers,
+    /// while the response still needs to be read and its spend settled.
+    #[cfg(feature = "test-support")]
+    summary_request_window:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
+    #[cfg(feature = "test-support")]
+    summary_response_window:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
     /// Space id → the most recent summary trigger's timestamp: the trailing
     /// debounce that keeps an exchange (the post, then the answer it draws)
     /// from summarizing the same branch twice.
     summary_triggers: Mutex<std::collections::HashMap<String, i64>>,
+    /// `(space id, branch root item id)` → the branch tip a summary was last
+    /// attempted at and not written for. A branch is attempted once per tip,
+    /// whatever the attempt's outcome (see [`summaries`]).
+    summary_attempts: Mutex<std::collections::HashMap<(String, String), String>>,
     /// Serializes memory revisions (see [`memory`]). Two concurrent turns of
     /// one participant revising one block would otherwise both read the same
     /// tip and race the unique-successor index.
@@ -3694,6 +3727,20 @@ impl Inner {
     /// dialer its connections are opened by
     /// ([`transport::Transport::eidola_dialer_identity`]) — so a change to any
     /// of them never leaves a client built under the old one in use.
+    /// Whether the send asking is the one `unsent_send_fault` fails, counting
+    /// it down otherwise (see [`AppCore::test_fail_send_unsent_after`]).
+    #[cfg(feature = "test-support")]
+    fn take_unsent_send_fault(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.unsent_send_fault
+            .fetch_update(SeqCst, SeqCst, |left| match left {
+                ..0 => None,
+                0 => Some(-1),
+                left => Some(left - 1),
+            })
+            == Ok(0)
+    }
+
     fn client_identity(&self, eidola: &EidolaResolved) -> String {
         format!(
             "{}/{}",
@@ -7422,6 +7469,7 @@ impl Inner {
             });
         }
 
+        let _lifecycle = self.space_lifecycle.write().await;
         let retirement = db::retire_participant_tx(&conn, participant_id, now_ms()).await?;
         if !retirement.retired {
             // The pre-check read a live row, so a `false` here means another
@@ -7478,6 +7526,7 @@ impl Inner {
         // be overtaken by another window's promotion, and a soft-remove aimed at
         // a row that has since become global retires a shared agent outright.
         // See `db::remove_space_participant_tx`.
+        let _lifecycle = self.space_lifecycle.write().await;
         let departure =
             db::remove_space_participant_tx(&conn, space_id, participant_id, now_ms()).await?;
         let removed = match departure.outcome {
@@ -7931,6 +7980,7 @@ impl Inner {
     /// because an archived room is never armed.
     async fn archive_space(&self, space_id: &str) -> Result<bool, AppError> {
         let db_conn = self.db_conn().await?;
+        let _lifecycle = self.space_lifecycle.write().await;
         let archived = db::archive_space_tx(&db_conn, space_id, now_ms()).await?;
         self.close_rooms(&archived);
         if !archived.is_empty() {
@@ -10168,8 +10218,15 @@ impl Inner {
     /// rejects `tools`", and if the toolless retry then succeeds the model
     /// silently loses its tools for the rest of the process — having been
     /// charged for both attempts. See [`ToolPolicy`].
+    ///
+    /// **Never a continuation** ([`ResponseMode::Continue`]): it offers the
+    /// tools its target's request offered, as that request spelled them, not
+    /// this turn's registry — an endpoint that already answered them, or none
+    /// at all — so its failure is no evidence about tools, and withdrawing the
+    /// registry's would send a request that is no longer its target's.
     fn should_degrade_tools(&self, prep: &TurnPrep, round: usize, err: &AppError) -> bool {
         round == 1
+            && !prep.continues
             && prep.auto_tools
             && prep.tool_policy.probes_on_failure()
             && matches!(err, AppError::Server { .. })
@@ -11531,15 +11588,19 @@ impl Inner {
                 }
 
                 // OpenAI o1-style ("reasoning_content") and vLLM-style
-                // ("reasoning"). Either form is forwarded as a ReasoningDelta;
-                // we tolerate providers that emit one, both, or neither.
-                for key in ["reasoning_content", "reasoning"] {
-                    if let Some(text) = delta.get(key).and_then(|v| v.as_str())
-                        && !text.is_empty()
-                    {
-                        full_reasoning.push_str(text);
-                        let _ = sender.send(ChatStreamEvent::ReasoningDelta(text.to_string()));
-                    }
+                // ("reasoning"). A provider may emit one, neither, or **both
+                // spellings of the same text** in one delta (some relays mirror
+                // one into the other), so only one is read — the first that
+                // carries text, in the blocking twin's order; reading both would
+                // stream, persist and continue the reasoning twice.
+                if let Some(text) = ["reasoning_content", "reasoning"].iter().find_map(|key| {
+                    delta
+                        .get(*key)
+                        .and_then(|v| v.as_str())
+                        .filter(|text| !text.is_empty())
+                }) {
+                    full_reasoning.push_str(text);
+                    let _ = sender.send(ChatStreamEvent::ReasoningDelta(text.to_string()));
                 }
 
                 // Tool calls stream in pieces; fold each delta into the
@@ -12192,8 +12253,11 @@ fn terminator_len(buf: &[u8], i: usize) -> Option<usize> {
 /// rewriting happened. The boundary's length is returned rather than
 /// re-derived, since it is now 2, 3 or 4 bytes depending on which pair of
 /// terminators was found.
-fn find_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
-    for i in 0..buf.len() {
+///
+/// The search begins at offset `from`, which a caller may pass only when no
+/// boundary begins before it ([`EventScan`]).
+fn find_event_boundary(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    for i in from..buf.len() {
         let Some(first) = terminator_len(buf, i) else {
             continue;
         };
@@ -12203,6 +12267,48 @@ fn find_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
         return Some((i, first + second));
     }
     None
+}
+
+/// The search for the next event boundary in a frame buffer that grows one
+/// transport read at a time, resumed where the last search stopped.
+///
+/// **Each byte is examined a bounded number of times, however small the reads
+/// it arrives in.** A reader appends every read to its frame buffer and asks
+/// for the next boundary; a search from the buffer's start each time would
+/// cost the square of an event's length when the event arrives in small reads,
+/// and a backend chooses its reads (one byte per HTTP chunk is enough).
+///
+/// **It finds exactly the boundary a search from the start would**, for every
+/// chunking: whether a boundary begins at offset `i` depends on bytes `i` to
+/// `i + 3`, and a search that found none there reads differently once bytes
+/// are appended only where it ran off the buffer's end. That happens at the
+/// last two offsets alone — a `\r` in the last byte is read as a whole
+/// terminator with no room for a second, and a `\r\n` ending the buffer leaves
+/// no room for a second either. Further back, the first terminator (at most
+/// two bytes) ends before the last byte, and the byte after it is in hand:
+/// either it is no terminator, which no appended byte changes, or it starts
+/// one, which is a boundary found already. So a search that finds nothing
+/// resumes two bytes before the end.
+#[derive(Debug, Default)]
+struct EventScan {
+    /// No boundary in the buffer begins before this offset.
+    resume: usize,
+}
+
+impl EventScan {
+    /// The next boundary in `buf`, as [`find_event_boundary`] from its start
+    /// finds it. Between calls the buffer may only grow at its end or lose a
+    /// found event and its boundary from its front.
+    fn next_boundary(&mut self, buf: &[u8]) -> Option<(usize, usize)> {
+        let found = find_event_boundary(buf, self.resume.min(buf.len()));
+        self.resume = match found {
+            // The caller drains through the boundary, and what is left is
+            // searched from its own start.
+            Some(_) => 0,
+            None => buf.len().saturating_sub(2),
+        };
+        found
+    }
 }
 
 /// Split one SSE event's text into its fields: each line with the terminator
@@ -13206,6 +13312,17 @@ impl AppCore {
             .unwrap_or_else(|e| e.into_inner()) = calendar;
     }
 
+    /// **Test-only seam.** Let a turn's next `sends` requests go out, then
+    /// fail the one after as a request that never left — nothing of it
+    /// written to any connection — once.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_fail_send_unsent_after(&self, sends: u32) {
+        self.inner
+            .unsent_send_fault
+            .store(i64::from(sends), std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// **Test-only seam.** Advance the prefix-cache clock by `delta_ms` each
     /// time a turn hands a request to the transport — after the request is
     /// built, before the connection is set up — modelling a slow connection,
@@ -13321,15 +13438,32 @@ impl AppCore {
                 proxy_authorized_window: Mutex::new(None),
                 #[cfg(feature = "test-support")]
                 proxy_planted_handshake: Mutex::new(None),
+                #[cfg(feature = "test-support")]
+                proxy_client_fault: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-support")]
+                unsent_send_fault: std::sync::atomic::AtomicI64::new(-1),
                 ordinary_spaces: Mutex::new(std::collections::HashSet::new()),
                 #[cfg(feature = "test-support")]
                 plan_faults: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "test-support")]
                 enumeration_faults: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "test-support")]
+                enumeration_pauses: Mutex::new(Vec::new()),
+                #[cfg(feature = "test-support")]
                 anchor_lookup_faults: std::sync::atomic::AtomicU32::new(0),
                 summary_gate: tokio::sync::Mutex::new(()),
+                space_lifecycle: tokio::sync::RwLock::new(()),
+                #[cfg(feature = "test-support")]
+                summary_headers_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(
+                    utility::SUMMARY_HEADERS_LIMIT,
+                )
+                    as u64),
+                #[cfg(feature = "test-support")]
+                summary_request_window: Mutex::new(None),
+                #[cfg(feature = "test-support")]
+                summary_response_window: Mutex::new(None),
                 summary_triggers: Mutex::new(std::collections::HashMap::new()),
+                summary_attempts: Mutex::new(std::collections::HashMap::new()),
                 memory_gate: tokio::sync::Mutex::new(()),
                 memory_enabled: std::sync::atomic::AtomicBool::new(false),
                 tools: std::sync::RwLock::new(tools::ToolRegistry::new()),
@@ -15383,6 +15517,36 @@ impl AppCore {
             .map_err(join_err)?
     }
 
+    /// Test-only seam: how many `connection` rows name no attestation — the
+    /// plain routes' destinations, each a statement that an unverified
+    /// transport was used.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_unattested_connections(&self) -> Result<i64, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move {
+                let conn = inner.db_conn().await?;
+                let mut rows = conn
+                    .query(
+                        "SELECT COUNT(*) FROM connection WHERE attestation_hash IS NULL",
+                        (),
+                    )
+                    .await
+                    .map_err(AppError::db)?;
+                let row =
+                    rows.next()
+                        .await
+                        .map_err(AppError::db)?
+                        .ok_or_else(|| AppError::Internal {
+                            message: "a count answers one row".into(),
+                        })?;
+                row.get::<i64>(0).map_err(AppError::db)
+            })
+            .await
+            .map_err(join_err)?
+    }
+
     /// Test-only seam: whether a space still reads as pristine — the same
     /// predicate [`Self::discard_if_pristine`] decides by, asked without
     /// deleting anything, so the door sweep can name what it is asserting.
@@ -15511,6 +15675,57 @@ impl AppCore {
             .contains_key(space_id)
     }
 
+    /// Test-only seam: pause a summary before and after admission (`false`) or
+    /// after response headers (`true`). Dropping the receiver disables pauses.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_open_summary_window(
+        &self,
+        response: bool,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let window = if response {
+            &self.inner.summary_response_window
+        } else {
+            &self.inner.summary_request_window
+        };
+        *window.lock().expect("summary window lock poisoned") = Some(tx);
+        rx
+    }
+
+    /// Test-only seam: shorten the summary request's response-header deadline.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_set_summary_headers_timeout(&self, timeout: std::time::Duration) {
+        self.inner.summary_headers_timeout_ms.store(
+            duration_ms(timeout) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Test-only observer: a lifecycle writer is queued or holding the gate.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_space_lifecycle_read_blocked(&self) -> bool {
+        self.inner.space_lifecycle.try_read().is_err()
+    }
+
+    /// Test-only observer: rooms whose walk meter or ending is held in memory.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_walk_rooms(&self) -> Vec<String> {
+        let mut rooms: Vec<_> = self
+            .inner
+            .subspace_walks
+            .lock()
+            .expect("walk map poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        rooms.sort();
+        rooms
+    }
+
     /// Test-only seam: run one branch-summary pass to completion.
     ///
     /// Production triggers this in the background after a post or a turn
@@ -15608,6 +15823,17 @@ impl AppCore {
             .expect("planted handshake lock poisoned") = Some(attestation_hash.to_string());
     }
 
+    /// Test-only seam: the next keyed proxied send cannot be given a client
+    /// (see `Inner::proxy_client_fault`) — a failure after its hold is taken
+    /// and before a byte of it is sent.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_fail_next_proxy_client(&self) {
+        self.inner
+            .proxy_client_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Test-only seam: shorten how long an anchor wait holds out before its own
     /// alarm comes due (see `subspace_driver::ANCHOR_WAIT_GRACE`). What is
     /// worth exercising is what happens when it does, not the waiting.
@@ -15664,6 +15890,18 @@ impl AppCore {
         self.inner
             .enumeration_faults
             .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only seam: the pauses failed live-room enumerations have waited
+    /// before retrying, in order.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_subspace_enumeration_pauses(&self) -> Vec<std::time::Duration> {
+        self.inner
+            .enumeration_pauses
+            .lock()
+            .expect("enumeration pauses lock")
+            .clone()
     }
 
     /// Test-only seam: make the next `n` anchor lookups fail after the wait
@@ -17638,7 +17876,8 @@ struct TurnPrep {
     charge_credits: u128,
     /// Sum of every round's hold — what `ChatResult::credits_charged` reports.
     /// Equal to `charge_credits` for a single-round turn, so nothing changes
-    /// for the common case.
+    /// for the common case. A hold released because its request never left
+    /// is taken back out ([`Self::settle_failed_send`]).
     total_credits: u128,
     /// The in-flight credential spend — `None` for local turns, which have
     /// no billing. Its absence disables the spend in the body, the refund
@@ -18157,13 +18396,17 @@ impl TurnPrep {
         };
         let point = point?;
         let model = prefix_cache::key_model(&self.model, self.resolved_sha256.as_deref());
-        if prefix_cache::decide(
-            Some(&age),
-            &model,
-            &scope.trust_domain,
-            &scope.policy,
-            self.cache_clock.now_ms(),
-        ) != prefix_cache::Claim::Reuse
+        // Judged at the client's send margin, as `client_pool::may_carry`
+        // judges the key before the send: a key due to rotate before the
+        // request could be written is claimed afresh at the write, and a
+        // declaration of the old key's prefix would then be refused under the
+        // new one, its request fee charged.
+        let at = self
+            .cache_clock
+            .now_ms()
+            .saturating_add(self.turn_client().send_margin_ms());
+        if prefix_cache::decide(Some(&age), &model, &scope.trust_domain, &scope.policy, at)
+            != prefix_cache::Claim::Reuse
         {
             return None;
         }
@@ -18462,7 +18705,13 @@ impl TurnPrep {
     async fn settle_failed_send(&mut self, never_left: bool) {
         if never_left && let Some(spend) = self.spend.take() {
             match spend.release_unsent(&self.db_conn, &self.bus).await {
-                Ok(()) => return,
+                Ok(()) => {
+                    // A released hold charged nothing, so it is no part of
+                    // what the turn reports it was charged.
+                    self.total_credits = self.total_credits.saturating_sub(self.charge_credits);
+                    self.charge_credits = 0;
+                    return;
+                }
                 Err((spend, e)) => {
                     eprintln!("warning: an unsent request's hold was not released: {e}");
                     self.spend = Some(spend);
@@ -18534,6 +18783,16 @@ impl TurnPrep {
             .build()
             .map_err(|e| unsent(AppError::from_request(e)))?;
         self.ready_client().await.map_err(unsent)?;
+        #[cfg(feature = "test-support")]
+        if self
+            .inner
+            .upgrade()
+            .is_some_and(|inner| inner.take_unsent_send_fault())
+        {
+            return Err(unsent(AppError::Network {
+                message: "the test seam refused this send before it left".into(),
+            }));
+        }
         self.attach_plain_connection().await;
         self.cache_clock.at_send();
         let client = self.turn_client();
@@ -19318,10 +19577,13 @@ impl TurnPrep {
                 model: Some(self.model.clone()),
                 input_tokens,
                 output_tokens,
-                // Local turns record no charge (`None`), not a fake zero.
+                // A turn that bills nothing records no charge (`None`), not a
+                // fake zero. Asked of the pricing rather than of the spend in
+                // hand: an answer written as it stood after its continuation
+                // never left holds no spend (the unsent hold was released),
+                // and its earlier requests were still paid.
                 credits_consumed: self
-                    .spend
-                    .as_ref()
+                    .remote_pricing
                     .map(|_| (answer.credits + this_credits) as i64),
                 truncated,
                 resumable: truncated && resumable,
@@ -24217,15 +24479,15 @@ mod tests {
         ] {
             let buf = format!("data: one{sep}data: two\n\n");
             assert_eq!(
-                find_event_boundary(buf.as_bytes()),
+                find_event_boundary(buf.as_bytes(), 0),
                 Some((9, len)),
                 "separator {sep:?} ends the first event"
             );
         }
 
         // Nothing that is not a blank line ends one.
-        assert_eq!(find_event_boundary(b"data: one\ndata: two\n"), None);
-        assert_eq!(find_event_boundary(b""), None);
+        assert_eq!(find_event_boundary(b"data: one\ndata: two\n", 0), None);
+        assert_eq!(find_event_boundary(b"", 0), None);
     }
 
     /// **A `\r` at a chunk edge is split eagerly, and the residual is what
@@ -24240,19 +24502,23 @@ mod tests {
     #[test]
     fn a_carriage_return_at_a_chunk_edge_still_ends_its_event() {
         // The end of the buffer is the end of the evidence.
-        assert_eq!(find_event_boundary(b"data: one\r\r"), Some((9, 2)));
-        assert_eq!(find_event_boundary(b"data: one\r"), None, "one is not two");
+        assert_eq!(find_event_boundary(b"data: one\r\r", 0), Some((9, 2)));
+        assert_eq!(
+            find_event_boundary(b"data: one\r", 0),
+            None,
+            "one is not two"
+        );
 
         // With the next byte in hand the length follows what really arrived.
-        assert_eq!(find_event_boundary(b"data: one\r\rd"), Some((9, 2)));
-        assert_eq!(find_event_boundary(b"data: one\r\r\nd"), Some((9, 3)));
-        assert_eq!(find_event_boundary(b"data: one\r\n\r\nd"), Some((9, 4)));
+        assert_eq!(find_event_boundary(b"data: one\r\rd", 0), Some((9, 2)));
+        assert_eq!(find_event_boundary(b"data: one\r\r\nd", 0), Some((9, 3)));
+        assert_eq!(find_event_boundary(b"data: one\r\n\r\nd", 0), Some((9, 4)));
 
         // The residual, named: the `\r\r\n` split across a chunk edge leaves a
         // `\n` heading the next event. It carries no `data:` prefix, so the
         // turn path's line walk skips it, and the proxy forwards every byte it
         // consumed either way — so the split is invisible downstream.
-        let (pos, len) = find_event_boundary(b"data: one\r\r").expect("a boundary");
+        let (pos, len) = find_event_boundary(b"data: one\r\r", 0).expect("a boundary");
         assert_eq!(&b"data: one\r\r"[pos..pos + len], b"\r\r");
         assert!(
             !"\ndata: two"
@@ -24262,6 +24528,160 @@ mod tests {
                 .starts_with("data:"),
             "the stray newline heads a line no reader acts on"
         );
+    }
+
+    /// An event's bytes and the boundary that ended it.
+    type FramedEvent = (Vec<u8>, Vec<u8>);
+
+    /// The events (each with the boundary that ended it) a reader takes out of
+    /// `stream` delivered in reads that end at `cuts`, and what is left
+    /// unterminated: searching through [`EventScan`] when `resumed`, or from
+    /// the buffer's start after every read.
+    fn read_in_chunks(stream: &[u8], cuts: &[usize], resumed: bool) -> (Vec<FramedEvent>, Vec<u8>) {
+        let mut scan = EventScan::default();
+        let mut buf = Vec::new();
+        let mut events = Vec::new();
+        let mut start = 0;
+        for &end in cuts.iter().chain([stream.len()].iter()) {
+            buf.extend_from_slice(&stream[start..end]);
+            start = end;
+            loop {
+                let found = if resumed {
+                    scan.next_boundary(&buf)
+                } else {
+                    find_event_boundary(&buf, 0)
+                };
+                let Some((pos, len)) = found else { break };
+                let event = buf.drain(..pos).collect();
+                let boundary = buf.drain(..len).collect();
+                events.push((event, boundary));
+            }
+        }
+        (events, buf)
+    }
+
+    /// **A resumed search reads every stream exactly as a search from the
+    /// start does, however it is chunked** — every string of up to eight
+    /// bytes over an event byte, `\r` and `\n`, cut into reads every way it
+    /// can be, which splits every terminator pair the format allows at every
+    /// byte inside it.
+    ///
+    /// The reference is the search from the start **at the same chunking**,
+    /// not the whole buffer: a `\r` ending a read is read as a whole terminator
+    /// ([`terminator_len`]), so a stream with carriage returns can split
+    /// differently when cut differently, and that rule belongs to the format's
+    /// reading, not to where the search resumes.
+    #[test]
+    fn a_resumed_boundary_search_reads_every_chunking_as_a_search_from_the_start() {
+        let alphabet = b"d\r\n";
+        let mut compared = 0usize;
+        for len in 0..=8u32 {
+            for index in 0..alphabet.len().pow(len) {
+                let mut rest = index;
+                let stream: Vec<u8> = (0..len)
+                    .map(|_| {
+                        let byte = alphabet[rest % alphabet.len()];
+                        rest /= alphabet.len();
+                        byte
+                    })
+                    .collect();
+                // Every subset of the offsets between bytes is one chunking.
+                for mask in 0..1usize << len.saturating_sub(1) {
+                    let cuts: Vec<usize> = (1..len as usize)
+                        .filter(|&at| mask & (1 << (at - 1)) != 0)
+                        .collect();
+                    assert_eq!(
+                        read_in_chunks(&stream, &cuts, true),
+                        read_in_chunks(&stream, &cuts, false),
+                        "{stream:?} cut at {cuts:?}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 800_000, "{compared} chunkings compared");
+    }
+
+    /// **A whole stream, with every terminator pair and multi-field events,
+    /// reads the same at every chunking a resumed search is given**: one byte
+    /// at a time, every fixed read size up to its length, and every single
+    /// cut. Data payloads match the whole-buffer result for every terminator
+    /// pair; the `\n`-only twin also has identical raw event boundaries.
+    #[test]
+    fn a_resumed_boundary_search_reads_a_whole_stream_the_same_at_every_chunking() {
+        let pairs = [
+            "\n\n", "\n\r", "\n\r\n", "\r\n\n", "\r\n\r", "\r\n\r\n", "\r\r", "\r\r\n",
+        ];
+        let mut text = String::from(": a comment\n\n");
+        for (id, end) in pairs.iter().enumerate() {
+            text.push_str(&format!(
+                "id: {id}\r\ndata: {{\"n\":{id}}}\rdata: {{}}{end}"
+            ));
+        }
+        text.push_str("data: [DONE]");
+        let newline_only = text.replace("\r\n", "\n").replace('\r', "\n");
+
+        for stream in [text.as_bytes(), newline_only.as_bytes()] {
+            let whole = read_in_chunks(stream, &[], false);
+            assert!(whole.0.len() >= pairs.len(), "{whole:?}");
+            let payloads = |events: &[FramedEvent]| {
+                events
+                    .iter()
+                    .filter_map(|(event, _)| sse_event_data(std::str::from_utf8(event).unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            let expected_payloads = payloads(&whole.0);
+            assert_eq!(expected_payloads.len(), pairs.len());
+            let mut chunkings: Vec<Vec<usize>> = (1..=stream.len())
+                .map(|size| (size..stream.len()).step_by(size).collect())
+                .collect();
+            chunkings.extend((1..stream.len()).map(|at| vec![at]));
+            for cuts in chunkings {
+                let resumed = read_in_chunks(stream, &cuts, true);
+                assert_eq!(
+                    resumed,
+                    read_in_chunks(stream, &cuts, false),
+                    "cut at {cuts:?}"
+                );
+                assert_eq!(payloads(&resumed.0), expected_payloads, "cut at {cuts:?}");
+                assert_eq!(
+                    sse_event_data(std::str::from_utf8(&resumed.1).unwrap()),
+                    sse_event_data(std::str::from_utf8(&whole.1).unwrap()),
+                    "unterminated tail at {cuts:?}"
+                );
+                if stream == newline_only.as_bytes() {
+                    assert_eq!(resumed, whole, "cut at {cuts:?}");
+                }
+            }
+        }
+    }
+
+    /// A mebibyte event delivered one byte at a time completes within a
+    /// deadline checked after every read. Searching from the buffer's start
+    /// each time would examine about 2^39 offsets, exceeding the deadline.
+    #[test]
+    fn a_resumed_boundary_search_finishes_within_a_deadline() {
+        let event_bytes = peer_read::MAX_SSE_EVENT_BYTES;
+        let mut stream = vec![b'x'; event_bytes];
+        stream.extend_from_slice(b"\n\n");
+        let mut scan = EventScan::default();
+        let mut buf = Vec::with_capacity(stream.len());
+        let bound = std::time::Duration::from_secs(120);
+        let started = std::time::Instant::now();
+        let mut found = None;
+        for &byte in &stream {
+            buf.push(byte);
+            found = scan.next_boundary(&buf);
+            assert!(
+                started.elapsed() < bound,
+                "one mebibyte read a byte at a time took over {bound:?} at byte {}",
+                buf.len()
+            );
+            if found.is_some() {
+                break;
+            }
+        }
+        assert_eq!(found, Some((event_bytes, 2)));
     }
 
     /// **An event's fields are split the same way its edges are.**

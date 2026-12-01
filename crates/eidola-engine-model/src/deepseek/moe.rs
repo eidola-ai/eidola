@@ -102,3 +102,27 @@ pub fn routed_expert(e: &Fp4Expert, x: &[f32], limit: f32, weight: f32) -> Vec<f
     );
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A router logit that is a NaN scores a NaN, which ranks below every other
+    /// expert: it is never chosen over an expert with a real score.
+    #[test]
+    fn a_nan_router_logit_is_never_selected() {
+        let spec = DsMoeSpec {
+            n_routed: 4,
+            source_n_routed: 4,
+            n_active: 2,
+            inter_dim: 32,
+            norm_topk_prob: true,
+            route_scale: 1.0,
+            swiglu_limit: 0.0,
+        };
+        let router = Matrix::from_vec(4, 2, vec![f32::NAN, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0]);
+        let r = route(&spec, &router, &[0.0; 4], &[1.0, 0.0]);
+        assert_eq!(r.experts, [3, 2]);
+        assert!(r.weights.iter().all(|w| w.is_finite()), "{:?}", r.weights);
+    }
+}

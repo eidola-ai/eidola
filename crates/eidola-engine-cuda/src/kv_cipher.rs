@@ -238,19 +238,27 @@ impl KvCipher {
         }
         let s = gpu.stream();
         let n = items.len();
+        // Whatever can refuse the launch is checked before a key leaves the host list:
+        // past the upload, nothing returns before the device copy is zeroed.
+        let count = u32::try_from(n).map_err(|_| CudaError::new("kv_chacha20: too many items"))?;
+        let grid = grid(items)?;
         if self.items.as_ref().is_none_or(|b| b.len() < n) {
             // The old list is zero (each launch's memset leaves it so) when it is freed.
             self.items = Some(s.alloc_zeros::<CipherItem>(n.next_power_of_two())?);
         }
         let buf = self.items.as_mut().expect("allocated");
-        let mut view = buf.slice_mut(..n);
-        s.memcpy_htod(items, &mut view)?;
+        let uploaded = {
+            let mut view = buf.slice_mut(..n);
+            s.memcpy_htod(items, &mut view)
+        };
         let base = dptr(buf, s);
-        let count = u32::try_from(n).map_err(|_| CudaError::new("kv_chacha20: too many items"))?;
-        // SAFETY: `eidola_kv_chacha20(const EidolaKvCipherItem*, uint32_t)`; the list holds
-        // `count` items, each naming a range the caller vouches for.
-        let launched = unsafe { launch!(gpu, self.kernel, grid(items)?, base, count) };
-        // Zero the device copy of the keys whatever the launch did.
+        let launched = match uploaded {
+            // SAFETY: `eidola_kv_chacha20(const EidolaKvCipherItem*, uint32_t)`; the list
+            // holds `count` items, each naming a range the caller vouches for.
+            Ok(()) => unsafe { launch!(gpu, self.kernel, grid, base, count) },
+            Err(e) => Err(e.into()),
+        };
+        // Zero the device copy of the keys whatever the upload and the launch did.
         gpu.context().bind_to_thread()?;
         // SAFETY: the first `n` items of the list.
         unsafe { sys::cuMemsetD8Async(base, 0, n * 64, s.cu_stream()) }.result()?;

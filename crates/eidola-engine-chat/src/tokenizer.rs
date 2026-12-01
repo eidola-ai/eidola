@@ -1,9 +1,11 @@
 //! Tokenizer and incremental detokenizer.
 //!
-//! Encoding is the Hugging Face `tokenizers` crate built with its pure-Rust
-//! regex backend (`fancy-regex`); the Python reference build uses Oniguruma,
-//! so equivalence is a tested property of the pinned `tokenizer.json`, not an
-//! assumption (see the crate's AGENTS.md).
+//! Pinned encoding uses an IDs-only BPE pipeline with the Hugging Face
+//! `tokenizers` crate's regex backend and Unicode normalization tables.
+//! Unpinned test tokenizers use that crate's full encoding pipeline, which also
+//! serves as the differential reference. The Rust build uses `fancy-regex` and
+//! the Python reference uses Oniguruma; equivalence is tested against the pinned
+//! `tokenizer.json` (see the crate's AGENTS.md).
 //!
 //! Decoding does not go through `tokenizers`: every token id is mapped once to
 //! the exact bytes the byte-level decoder would contribute for it, and the
@@ -11,6 +13,8 @@
 //! lossy UTF-8 rule `tokenizers` applies to a whole sequence. Streaming output
 //! concatenated therefore equals `tokenizer.decode(ids)` exactly, while never
 //! emitting half a character.
+
+mod ids;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -68,6 +72,7 @@ pub type MimoTokenizer = Tokenizer;
 /// A model's tokenizer plus the per-token byte table used for decoding.
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
+    ids: Option<ids::IdsEncoder>,
     /// Bytes each id contributes to decoded text; every id below its length is a
     /// token.
     token_bytes: Vec<Box<[u8]>>,
@@ -147,7 +152,7 @@ impl Tokenizer {
                 // ends every turn with `<|im_end|>`, which the tokenizer's own config
                 // names as its end of sequence and serving stacks stop on.
                 let config = parse_eos_at(eos_config_json, CONFIG_FILE, &["text_config"])?;
-                let mut t = Tokenizer::build(tokenizer_json, config, CONFIG_FILE, sha256)?;
+                let mut t = Tokenizer::build(tokenizer_json, config, CONFIG_FILE, sha256, true)?;
                 let turn_end = t
                     .inner
                     .token_to_id(QWEN_TURN_END)
@@ -165,7 +170,7 @@ impl Tokenizer {
             _ => {
                 let file = format.eos_config_file();
                 let eos = parse_eos_at(eos_config_json, file, &[])?;
-                Tokenizer::build(tokenizer_json, eos, file, sha256)
+                Tokenizer::build(tokenizer_json, eos, file, sha256, true)
             }
         }
     }
@@ -179,7 +184,7 @@ impl Tokenizer {
     ) -> Result<MimoTokenizer, ChatError> {
         let sha256 = sha256_hex(tokenizer_json);
         let eos = parse_eos_at(generation_config_json, GENERATION_CONFIG_FILE, &[])?;
-        Tokenizer::build(tokenizer_json, eos, GENERATION_CONFIG_FILE, sha256)
+        Tokenizer::build(tokenizer_json, eos, GENERATION_CONFIG_FILE, sha256, false)
     }
 
     /// The tokenizer of `tokenizer_json` with end-of-sequence ids `eos`, read from
@@ -189,7 +194,11 @@ impl Tokenizer {
         eos: Vec<u32>,
         eos_file: &str,
         sha256: String,
+        pinned: bool,
     ) -> Result<Tokenizer, ChatError> {
+        let ids = pinned
+            .then(|| ids::IdsEncoder::new(tokenizer_json))
+            .transpose()?;
         let mut inner = tokenizers::Tokenizer::from_bytes(tokenizer_json)
             .map_err(|e| ChatError::InvalidArtifact(format!("tokenizer.json: {e}")))?;
         without_word_cache(&mut inner);
@@ -260,6 +269,7 @@ impl Tokenizer {
         }
         Ok(Tokenizer {
             inner,
+            ids,
             token_bytes,
             special,
             added,
@@ -285,6 +295,11 @@ impl Tokenizer {
     /// encoded with [`Self::encode_prompt`], which keeps request data from
     /// spelling them.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, ChatError> {
+        if let Some(encoder) = &self.ids {
+            return encoder
+                .encode(self, text, &[], usize::MAX)
+                .map(|ids| ids.expect("unlimited encoding"));
+        }
         self.inner
             .encode(text, false)
             .map(|encoding| encoding.get_ids().to_vec())
@@ -301,9 +316,37 @@ impl Tokenizer {
         self.encode_with_data(prompt.text(), prompt.data_spans())
     }
 
+    /// Encodes exactly as [`Self::encode_prompt`], returning `None` as soon as
+    /// the prompt is known to require at least `limit` IDs. The caller reserves
+    /// one context position for generation by passing the model's window.
+    pub fn encode_prompt_with_limit(
+        &self,
+        prompt: &Prompt,
+        limit: usize,
+    ) -> Result<Option<Vec<u32>>, ChatError> {
+        if let Some(encoder) = &self.ids {
+            return encoder.encode(self, prompt.text(), prompt.data_spans(), limit);
+        }
+        self.encode_prompt(prompt)
+            .map(|ids| (ids.len() < limit).then_some(ids))
+    }
+
     /// [`Self::encode_prompt`] over text and its data spans (ascending and
     /// disjoint).
     pub(crate) fn encode_with_data(
+        &self,
+        text: &str,
+        data: &[Range<usize>],
+    ) -> Result<Vec<u32>, ChatError> {
+        if let Some(encoder) = &self.ids {
+            return encoder
+                .encode(self, text, data, usize::MAX)
+                .map(|ids| ids.expect("unlimited encoding"));
+        }
+        self.encode_with_data_reference(text, data)
+    }
+
+    fn encode_with_data_reference(
         &self,
         text: &str,
         data: &[Range<usize>],

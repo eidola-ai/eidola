@@ -31,9 +31,12 @@
 //!   before anything is sent.
 //!
 //! A request is tried on at most [`RouterConfig::request_attempts`] engines,
-//! in rank order, moving on only when the engine gave no response (no
+//! in rank order (an engine that admits nothing when its turn comes is
+//! passed over, and is not one of them), moving on only when the engine gave no response (no
 //! attested connection, a connection that closed under the request, or
-//! response headers not within [`STREAM_HEADERS_LIMIT`]) or
+//! response headers not within [`STREAM_HEADERS_LIMIT`]; for a request that
+//! declares a cached prefix, which waits for its engine's admission, its
+//! engine's breaker opening while it waits) or
 //! refused it before admission, by the node's exact status and error type
 //! (`eidola_common::engine_protocol::refused_before_admission`: a
 //! misconfiguration, or `overloaded`). Any other answer, an error included,
@@ -227,20 +230,42 @@ pub fn attesting_client_factory(roots: AttestationRoots) -> ClientFactory {
     })
 }
 
-/// How long a request waits for an engine's response headers before it
-/// counts as no response (the next engine is tried, and the breaker counts a
-/// failure).
+/// How long a request that declares no cached prefix waits for an engine's
+/// response headers before it counts as no response (the next engine is
+/// tried, and the breaker counts a failure).
 ///
-/// A node answers a stream once its engine has accepted the request, before
-/// prefill: what comes first is a new connection (its connect timeout and
-/// attestation deadline, 10 s each), the body (up to 32 MiB over the network
-/// between the enclaves), and the node's parse, render and tokenization of it.
-/// Sixty seconds is several times that for the largest request, so only a
-/// node that has stopped answering reaches it; the cost of a lower value is a
-/// large prompt refused by every engine in turn. Nothing reached the client,
-/// so the request is charged only the request fee if no engine answers, as
-/// for any request no engine took.
+/// A node answers such a stream once its engine has accepted the request,
+/// before it queues for admission and before prefill: what comes first is a
+/// new connection (its connect timeout and attestation deadline, 10 s each),
+/// the body (up to 32 MiB over the network between the enclaves), and the
+/// node's parse, render and tokenization of it. Sixty seconds is several
+/// times that for the largest request, so only a node that has stopped
+/// answering reaches it; the cost of a lower value is a large prompt refused
+/// by every engine in turn. Nothing reached the client, so the request is
+/// charged only the request fee if no engine answers, as for any request no
+/// engine took.
+///
+/// **A request that declares a cached prefix is not held to it.** Its node
+/// opens the response only once the engine has admitted the request, so that
+/// a refusal of the declaration is a plain `409`, and admission waits for
+/// every request ahead of it in the engine's queue, which no fixed bound
+/// covers: a busy node is not a dead one, and no other engine holds the
+/// prefix. Such a request waits for its headers as long as the gateway's
+/// deadline allows (reached unadmitted, it is charged the request fee), and
+/// is given up on sooner only when its engine stops answering at all: its
+/// connection fails (TCP keepalive notices a peer that vanished within a
+/// minute), or its breaker opens while it waits (a failed probe, or failed
+/// requests), checked every [`ADMISSION_WAIT_CHECK`]. Then the next engine
+/// is tried, as for any engine that gave no response.
 pub const STREAM_HEADERS_LIMIT: Duration = Duration::from_secs(60);
+
+/// How often a request that declares a cached prefix, waiting for its
+/// engine's admission, checks whether that engine's breaker has opened since
+/// the request was sent ([`STREAM_HEADERS_LIMIT`]). A probe that finds the
+/// engine dead runs every [`RouterConfig::probe_interval`] (ten seconds by
+/// default), so a second adds little to how long a dead engine holds the
+/// request.
+pub const ADMISSION_WAIT_CHECK: Duration = Duration::from_secs(1);
 
 /// How long an open stream from an engine may deliver nothing at all before
 /// the relay ends it as a failure of that engine.
@@ -680,6 +705,9 @@ impl EngineRouter {
     }
 
     async fn probe_and_record(&self, model: &EngineModel, upstream: Arc<Upstream>) {
+        // Noted before the probe is sent: a result that comes back after the
+        // breaker opened again is about an upstream from before that.
+        let begun = upstream.breaker().opened();
         let outcome = match tokio::time::timeout(
             self.inner.config.probe_timeout,
             self.probe(model, &upstream),
@@ -689,10 +717,12 @@ impl EngineRouter {
             Ok(outcome) => outcome,
             Err(_) => Err("the probe timed out".to_string()),
         };
-        let was_routable = upstream.routable();
-        upstream
-            .breaker()
-            .on_probe(outcome.is_ok(), Instant::now(), &self.inner.config.breaker);
+        let takes_traffic = upstream.breaker().on_probe(
+            outcome.is_ok(),
+            begun,
+            Instant::now(),
+            &self.inner.config.breaker,
+        );
         // Each change is said once, with the upstream's labels and its node's
         // instance, which names the series the node exports.
         let labels = &upstream.labels;
@@ -705,7 +735,7 @@ impl EngineRouter {
             std::mem::replace(&mut *failure, outcome.as_ref().err().cloned())
         };
         match outcome {
-            Ok(()) if !was_routable => info!(
+            Ok(()) if takes_traffic => info!(
                 model = %model.pinned.id(),
                 deployment = %labels.deployment,
                 node = %labels.node,
@@ -832,14 +862,16 @@ impl EngineRouter {
             .filter(|u| u.routable())
             .cloned()
             .collect();
-        let mut ranked = match &parsed.cache_key {
+        // Every routable upstream, in rank order: how many are tried is
+        // counted at admission (`dispatch`), since one routable now may admit
+        // nothing when its turn comes.
+        let ranked = match &parsed.cache_key {
             Some(key) => rendezvous::rank_by_key(key, routable),
             None => rendezvous::rank_by_load(
                 routable,
                 self.inner.rotation.fetch_add(1, Ordering::Relaxed),
             ),
         };
-        ranked.truncate(self.inner.config.request_attempts.max(1));
         if ranked.is_empty() {
             count_dispatch(model.pinned.id(), "none_available");
             return Err(no_engine());
@@ -857,15 +889,17 @@ impl EngineRouter {
     }
 
     /// Send `request` to one upstream and classify the outcome, recording it
-    /// on the upstream's breaker. Response headers that take longer than
-    /// `headers_limit` are no response.
+    /// on the upstream's breaker. Response headers that take longer than the
+    /// headers limit are no response, unless the request `declared` a cached
+    /// prefix: then they are waited for until the upstream's breaker opens
+    /// ([`STREAM_HEADERS_LIMIT`]).
     async fn attempt(
         &self,
         upstream: &Upstream,
         in_flight: &InFlight,
         headers: &HeaderMap,
         body: &bytes::Bytes,
-        headers_limit: Duration,
+        declared: bool,
     ) -> Attempt {
         let config = &self.inner.config.breaker;
         let sent = upstream
@@ -875,13 +909,24 @@ impl EngineRouter {
             .header(CONTENT_TYPE, "application/json")
             .body(body.clone())
             .send();
-        let sent = match tokio::time::timeout(headers_limit, sent).await {
-            Ok(sent) => sent,
-            // Dropping the request closes its connection, which ends
-            // whatever the node had begun; nothing reached the client.
-            Err(_) => {
-                in_flight.failed(config);
-                return Attempt::Next("no_headers");
+        let sent = if declared {
+            // Waiting for admission in a queue is no sign of ill health and
+            // counts nothing against the upstream; one that opened in the
+            // meantime has already been counted.
+            let opened = upstream.breaker().opened();
+            tokio::select! {
+                sent = sent => sent,
+                () = opened_since(upstream, opened) => return Attempt::Next("opened_while_waiting"),
+            }
+        } else {
+            match tokio::time::timeout(self.inner.config.stream_headers_limit, sent).await {
+                Ok(sent) => sent,
+                // Dropping the request closes its connection, which ends
+                // whatever the node had begun; nothing reached the client.
+                Err(_) => {
+                    in_flight.failed(config);
+                    return Attempt::Next("no_headers");
+                }
             }
         };
         let response = match sent {
@@ -900,14 +945,22 @@ impl EngineRouter {
         if status.is_success() {
             return Attempt::Response(response);
         }
-        let body = response.bytes().await.unwrap_or_default();
-        let (error_type, message) = match serde_json::from_slice::<ErrorResponse>(&body) {
-            Ok(e) => (e.error.error_type, e.error.message),
-            Err(_) => (
-                "unknown".to_string(),
-                "the engine refused the request".to_string(),
-            ),
+        // An answer whose error body does not arrive whole, within bounds,
+        // and as the node's error shape is a broken response: a failure of
+        // the upstream, and returned rather than retried, since nothing says
+        // the engine refused it before admission.
+        let Some(e) = read_error_body(response, self.inner.config.stream_idle_limit)
+            .await
+            .and_then(|body| serde_json::from_slice::<ErrorResponse>(&body).ok())
+        else {
+            in_flight.failed(config);
+            return Attempt::Fail(ServerError::Backend {
+                status: status.as_u16(),
+                error_type: "unknown".to_string(),
+                message: "the engine refused the request".to_string(),
+            });
         };
+        let (error_type, message) = (e.error.error_type, e.error.message);
         // A refusal of the request's declared cached prefix is returned to
         // the client as the node made it, never tried elsewhere: the cache a
         // declaration names is on the engine its key routes to, and another
@@ -987,15 +1040,21 @@ impl EngineRouter {
             body,
         } = self.plan(request)?;
         let model_id = model.pinned.id();
+        let declared = request.request().cached_prefix.is_some();
+        let mut attempts = 0;
         for upstream in upstreams {
+            if attempts == self.inner.config.request_attempts.max(1) {
+                break;
+            }
             // The plan's ranking is from before any attempt; whether this
-            // upstream takes the request is decided now.
+            // upstream takes the request is decided now. One that admits
+            // nothing is passed over, and is not an attempt.
             let Some(in_flight) = upstream.admit() else {
                 continue;
             };
-            let limit = self.inner.config.stream_headers_limit;
+            attempts += 1;
             let attempt = self
-                .attempt(&upstream, &in_flight, &headers, &body, limit)
+                .attempt(&upstream, &in_flight, &headers, &body, declared)
                 .await;
             count_dispatch(model_id, attempt.outcome());
             let response = match attempt {
@@ -1016,6 +1075,46 @@ impl EngineRouter {
         }
         count_dispatch(model_id, "none_available");
         Err(no_engine())
+    }
+}
+
+/// The most of an engine's error body the router reads. A node's error body
+/// is a short JSON error padded to its size bucket, the smallest of which is
+/// `stream_shape::MIN_BODY_BUCKET` (4 KiB); a body past this is not one.
+const MAX_ERROR_BODY_BYTES: usize = 64 << 10;
+
+/// The body of an engine's non-2xx answer, read whole within `limit` and at
+/// most [`MAX_ERROR_BODY_BYTES`]; `None` when it is not (it stalled, its
+/// connection broke, or it ran past the cap). The node writes its error body
+/// at once, so `limit` (the idle bound of a stream) is only reached by a
+/// node or a path that has stopped; without it a stalled body would hold the
+/// request, and its upstream's admission, to the request's deadline.
+async fn read_error_body(mut response: reqwest::Response, limit: Duration) -> Option<Vec<u8>> {
+    tokio::time::timeout(limit, async move {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > MAX_ERROR_BODY_BYTES {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Some(body)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Completes once `upstream`'s breaker has opened since it had opened
+/// `opened` times, checked every [`ADMISSION_WAIT_CHECK`].
+async fn opened_since(upstream: &Upstream, opened: u64) {
+    let mut checks = tokio::time::interval(ADMISSION_WAIT_CHECK);
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        checks.tick().await;
+        if upstream.breaker().opened() != opened {
+            return;
+        }
     }
 }
 

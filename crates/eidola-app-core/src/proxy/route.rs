@@ -55,9 +55,9 @@ use crate::proxy_cache::{ProxyCacheStore, ProxyClaim, ProxyLineage};
 use crate::recorded::{RecordedBody, recorded_answer, recorded_cut_answer, recorded_request};
 use crate::whole_answer::WholeAnswer;
 use crate::{
-    ChargePricing, EidolaResolved, Inner, ModelInfo, backends, client_pool, db, fetch_models,
-    fetch_models_on, find_event_boundary, flush_attestations, is_event_stream, local_models,
-    now_ms, parse_server_error_message,
+    ChargePricing, EidolaResolved, EventScan, Inner, ModelInfo, backends, client_pool, db,
+    fetch_models, fetch_models_on, flush_attestations, is_event_stream, local_models, now_ms,
+    parse_server_error_message,
 };
 use eidola_common::engine_protocol::{CACHED_PREFIX_MEMBER, CachedPrefix};
 
@@ -1471,6 +1471,15 @@ impl Inner {
         let (Some(current), Some(keyed)) = (&route.turn_client, &route.keyed_eidola) else {
             return Ok(());
         };
+        #[cfg(feature = "test-support")]
+        if self
+            .proxy_client_fault
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppError::Network {
+                message: "the test seam refused this send a client".into(),
+            });
+        }
         let carries = match &route.cache {
             Some(cache) => {
                 self.client_pool
@@ -1508,10 +1517,16 @@ impl Inner {
     /// is true; a pre-send failure keeps its destination in its own error text
     /// instead ([`unsent_error`]). An attested route needs none of this — its
     /// rows come from handshakes, which are evidence of a transport by
-    /// construction. Best-effort like every other Record write here: a failed
-    /// insert costs the row, never the request.
+    /// construction — and that includes a keyed Eidola route, which carries no
+    /// observer but names the attested connection each response rode
+    /// ([`ProxyRoute::record_carrier`]), and names none rather than a plain
+    /// one when it has none to name. Best-effort like every other Record
+    /// write here: a failed insert costs the row, never the request.
     async fn attach_plain_connection(&self, route: &mut ProxyRoute) {
-        if route.attestations.is_some() || route.connection_id.is_some() {
+        if route.attestations.is_some()
+            || route.turn_client.is_some()
+            || route.connection_id.is_some()
+        {
             return;
         }
         match self
@@ -1817,11 +1832,17 @@ impl Inner {
             return None;
         }
         let (tools, messages, max_completion_tokens) = prompt_of(body);
+        // Judged at the send margin of the client that will carry it, as the
+        // pool judges the key before the send (the turn's rule).
+        let margin = route
+            .turn_client
+            .as_ref()
+            .map_or(0, |client| client.send_margin_ms());
         let prefix = cache.store.declaration(
             &cache.lineage,
             &cache.key_model,
             &cache.scope,
-            cache.clock.now_ms(),
+            cache.clock.now_ms().saturating_add(margin),
             tools,
             messages,
             cache.context_length,
@@ -1984,11 +2005,11 @@ impl Inner {
 
             let request_at = now_ms();
             // **A failure here is past the hold, so it settles like every other
-            // one.** The build can refuse — an external backend's key is user-typed
-            // and may not be a header value — and a `?` would have returned with a
-            // credential left `spending` and nothing in the Record to say why. So
-            // can giving a keyed route a fresh client when its pooled one may not
-            // carry the request.
+            // one** — released, since nothing was sent. The build can refuse — an
+            // external backend's key is user-typed and may not be a header value —
+            // and a `?` would have returned with a credential left `spending` and
+            // nothing in the Record to say why. So can giving a keyed route a
+            // fresh client when its pooled one may not carry the request.
             let built = match self.ready_keyed_client(&mut route, &db_conn).await {
                 Ok(()) => build_upstream_request(&route, &body, spend.as_ref(), &headers),
                 Err(error) => Err(error),
@@ -1996,6 +2017,10 @@ impl Inner {
             let outbound = match built {
                 Ok(outbound) => outbound,
                 Err(error) => {
+                    // Nothing of it reached any connection, so its spend proof
+                    // was never revealed: the hold is released at no cost, and
+                    // only a release that fails to commit is recovered.
+                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
                         .await;
                     self.record_proxy_request(
@@ -2294,6 +2319,10 @@ impl Inner {
             let outbound = match built {
                 Ok(outbound) => outbound,
                 Err(error) => {
+                    // Nothing of it reached any connection, so its spend proof
+                    // was never revealed: the hold is released at no cost, and
+                    // only a release that fails to commit is recovered.
+                    spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
                         .await;
                     self.record_proxy_request(
@@ -2553,6 +2582,7 @@ impl Inner {
 
             let mut byte_stream = response.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
+            let mut scan = EventScan::default();
             // What the Record will keep, and how much really arrived — the two are
             // not the same number, and the row says so when they differ.
             let mut raw = RecordedBody::default();
@@ -2626,7 +2656,7 @@ impl Inner {
                 };
                 buf.extend_from_slice(&bytes);
                 let mut oversized = false;
-                while let Some((pos, boundary_len)) = find_event_boundary(&buf) {
+                while let Some((pos, boundary_len)) = scan.next_boundary(&buf) {
                     // The frame ceiling is asked of a complete event **before** it
                     // is drained and forwarded (`peer_read::event_past_ceiling`).
                     if crate::peer_read::event_past_ceiling(Some(pos), 0) {

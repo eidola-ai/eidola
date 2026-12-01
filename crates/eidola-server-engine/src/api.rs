@@ -18,7 +18,7 @@ use base64::Engine as _;
 use eidola_common::engine_protocol::{
     CACHE_KEY_BYTES, CACHE_KEY_TEXT_LEN, CachedPrefix, ContinueField, FinalContent, FinalMessage,
     SubsetError, ToolChoice, check_cached_prefix, check_continuation, check_max_completion_tokens,
-    check_stop, check_tool_choice,
+    check_stop, check_tool_call_arguments, check_tool_choice,
 };
 use eidola_engine::secret::CacheKey;
 use eidola_engine_chat::json::{self as chat_json, Json};
@@ -26,6 +26,8 @@ use serde::Deserialize;
 use zeroize::Zeroize;
 
 use crate::error::ApiError;
+
+mod untagged;
 
 /// Most stop sequences a request may carry, and the longest one in UTF-8 bytes. Stop
 /// sequences are delimiters (`"\n\n"`, `"Observation:"`, an end marker); Eidola's own
@@ -36,6 +38,13 @@ use crate::error::ApiError;
 /// hundreds of MiB of matcher state. Both live in `eidola_common::engine_protocol` with
 /// the rest of the subset's rules, which the gateway applies before routing.
 pub use eidola_common::engine_protocol::{MAX_STOP_BYTES, MAX_STOP_SEQUENCES};
+
+// The shared rule refuses string arguments nested deeper than the chat formats decode
+// (`check_tool_call_arguments`), so it must know their decoder's bound.
+const _: () = assert!(
+    chat_json::MAX_DEPTH == eidola_common::engine_protocol::MAX_ENCODED_JSON_DEPTH,
+    "the shared depth bound of decoded arguments is the chat parser's"
+);
 
 /// A chat completion request, as the gateway forwards it.
 #[derive(Debug, Deserialize)]
@@ -118,8 +127,9 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+/// `stop`: one sequence or a list. Deserialized as `#[serde(untagged)]` would be
+/// (`untagged`).
+#[derive(Debug)]
 pub enum StopSequence {
     Single(String),
     Multiple(Vec<String>),
@@ -167,28 +177,30 @@ pub enum Role {
     Tool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+/// A message's `content`: text, or a list of parts. Deserialized as `#[serde(untagged)]`
+/// would be (`untagged`).
+#[derive(Debug)]
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
 }
 
-/// A content part. Every variant denies unknown fields: the template renders the parts
-/// from the raw body, and it treats an `image_url`, `image`, `audio` or `video` key on a
-/// part as multimodal content, so a key this type does not name must never get through.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+/// A content part, tagged by its `type` member. Every variant denies unknown fields: the
+/// template renders the parts from the raw body, and it treats an `image_url`, `image`,
+/// `audio` or `video` key on a part as multimodal content, so a key this type does not
+/// name must never get through. Deserialized as
+/// `#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]` would be,
+/// within [`MessageContent`] (`untagged`).
+#[derive(Debug)]
 pub enum ContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrl },
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// An image part's `image_url`, denying unknown fields (`untagged`).
+#[derive(Debug)]
 pub struct ImageUrl {
     pub url: String,
-    #[serde(default)]
     pub detail: Option<String>,
 }
 
@@ -225,7 +237,7 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
     // The value count and depth first, with nothing allocated: both parses below
     // allocate per value, and the host-memory budget per request counts at most
     // `MAX_REQUEST_JSON_VALUES` of them.
-    eidola_common::engine_protocol::check_request_json(body)
+    let shape = eidola_common::engine_protocol::check_request_json(body)
         .map_err(|e| ApiError::invalid(e.to_string()))?;
     let mut req: ChatCompletionRequest =
         serde_json::from_slice(body).map_err(ApiError::from_serde)?;
@@ -279,6 +291,20 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
         .map(|v| CachedPrefix::from_value(v).ok_or_else(|| ApiError::invalid(CACHED_PREFIX_SHAPE)))
         .transpose()?;
     check_cached_prefix(cached_prefix, cache_key.is_some()).map_err(invalid)?;
+    // The chat formats decode string tool-call arguments into the tree the prompt is
+    // rendered from, so the values those strings hold count toward the same cap.
+    check_tool_call_arguments(
+        shape.values,
+        req.messages
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().flatten()),
+    )
+    .map_err(invalid)?;
+    // The strict tree has said all it can: it is dropped before the second parse, so the
+    // two trees are never held at once.
+    let (max_completion_tokens, temperature, top_p) =
+        (req.max_completion_tokens, req.temperature, req.top_p);
+    drop(req);
 
     // The same body, parsed order-preserving for the template.
     let text = std::str::from_utf8(body).map_err(|_| ApiError::invalid("body is not UTF-8"))?;
@@ -309,9 +335,9 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
         messages,
         tools,
         parse_tools,
-        max_completion_tokens: req.max_completion_tokens,
-        temperature: req.temperature,
-        top_p: req.top_p,
+        max_completion_tokens,
+        temperature,
+        top_p,
         stop,
         cache_key,
         continuation,

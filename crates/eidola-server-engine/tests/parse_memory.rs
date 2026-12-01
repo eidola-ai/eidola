@@ -1,20 +1,29 @@
 //! The host memory a request's parse takes, measured.
 //!
-//! `api::parse_request` holds the body, its strict parse and its order-preserving parse
-//! at once; `eidola_common::engine_deployment::read_slot_bytes` is what a deployment's
+//! `api::parse_request` holds the body with its strict parse, then with its
+//! order-preserving parse (the strict tree dropped first); its peak is held to the larger
+//! of the two parses alone. `eidola_common::engine_deployment::read_slot_bytes` is what a deployment's
 //! host-memory check budgets for that per read slot, and `ordered_tree_bytes` what an
 //! admitted request keeps. A counting global allocator measures the peak over the
 //! densest shapes a body within the JSON value cap
-//! (`eidola_common::engine_protocol::MAX_REQUEST_JSON_VALUES`) can take, and each must
-//! stay within the budget. This binary holds one test, so nothing else allocates while
-//! it measures.
+//! (`eidola_common::engine_protocol::MAX_REQUEST_JSON_VALUES`) can take, and over the
+//! costliest text, a long run ending in one escape (a decoder that grows its buffer as it
+//! goes doubles it for that escape), in each member that holds text, and each must stay
+//! within the budget. This binary holds one test, so nothing else allocates while it
+//! measures.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use eidola_common::engine_deployment::{ordered_tree_bytes, read_slot_bytes};
-use eidola_common::engine_protocol::{MAX_REQUEST_JSON_VALUES, check_request_json};
-use eidola_server_engine::api::parse_request;
+use eidola_common::engine_deployment::{
+    PREPARED_PER_BODY_BYTE, ordered_tree_bytes, read_slot_bytes,
+};
+use eidola_common::engine_protocol::{
+    GATEWAY_MAX_REQUEST_BODY_BYTES, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_JSON_VALUES,
+    check_request_json, check_tool_call_arguments,
+};
+use eidola_engine_chat::{ChatInput, json};
+use eidola_server_engine::api::{ChatCompletionRequest, parse_request};
 use eidola_server_engine::error::ApiError;
 
 struct Counting;
@@ -55,8 +64,38 @@ static ALLOC: Counting = Counting;
 
 /// A request whose one tool's `parameters` is `payload` (opaque to the strict types).
 fn in_tool_schema(payload: &str) -> String {
+    in_tool_schema_after("hi", payload)
+}
+
+/// [`in_tool_schema`], with the user's message `text` (escaped here).
+fn in_tool_schema_after(text: &str, payload: &str) -> String {
+    let text = serde_json::to_string(text).expect("a string serializes");
     format!(
-        r#"{{"model":"m","stream":true,"stream_options":{{"include_usage":true}},"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"f","parameters":{payload}}}}}]}}"#
+        r#"{{"model":"m","stream":true,"stream_options":{{"include_usage":true}},"messages":[{{"role":"user","content":{text}}}],"tools":[{{"type":"function","function":{{"name":"f","parameters":{payload}}}}}]}}"#
+    )
+}
+
+/// Text of `len` bytes as one long run with a newline at its end: escaped in a body
+/// (`\n`), it is the run a decoder copies before it meets the escape.
+fn run_then_escape(len: usize) -> String {
+    let mut text = "a".repeat(len - 1);
+    text.push('\n');
+    text
+}
+
+/// `wrap(text)` with `text` [`run_then_escape`] filling the body to `size` bytes.
+fn filled(size: usize, wrap: &dyn Fn(&str) -> String) -> String {
+    // However many bytes the newline is escaped to in the body.
+    let len = size + 1 - wrap("\n").len();
+    let body = wrap(&run_then_escape(len));
+    assert_eq!(body.len(), size);
+    body
+}
+
+/// A request with `member` after its other members.
+fn with_member(member: &str) -> String {
+    format!(
+        r#"{{"model":"m","stream":true,"stream_options":{{"include_usage":true}},"messages":[{{"role":"user","content":"hi"}}],{member}}}"#
     )
 }
 
@@ -67,50 +106,132 @@ fn as_messages(items: &str) -> String {
     )
 }
 
+/// A request whose history holds one tool call with `arguments` as the JSON string
+/// `text` (escaped here).
+fn in_string_arguments(text: &str) -> String {
+    let text = serde_json::to_string(text).expect("a string serializes");
+    as_messages(&format!(
+        r#"{{"role":"user","content":"hi"}},{{"role":"assistant","tool_calls":[{{"id":"c","type":"function","function":{{"name":"f","arguments":{text}}}}}]}},{{"role":"tool","tool_call_id":"c","content":"x"}}"#
+    ))
+}
+
+/// The body's values with those its string tool-call arguments encode
+/// (`check_tool_call_arguments`), or `None` past the cap.
+fn total_values(body: &str) -> Option<usize> {
+    let values = check_request_json(body.as_bytes()).ok()?.values;
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let calls = parsed["messages"]
+        .as_array()?
+        .iter()
+        .filter_map(|m| m.get("tool_calls")?.as_array())
+        .flatten();
+    check_tool_call_arguments(values, calls).ok()
+}
+
 /// `n` copies of `item`, comma-separated.
 fn repeated(item: &str, n: usize) -> String {
     vec![item; n].join(",")
 }
 
-/// The largest `n` for which `wrap(n)` stays within the value cap.
-fn at_cap(wrap: &dyn Fn(usize) -> String) -> String {
+/// The largest `n` for which `wrap(n)` stays within the value cap, the values its
+/// string tool-call arguments encode counted.
+fn most_within_cap(wrap: &dyn Fn(usize) -> String) -> usize {
     let (mut lo, mut hi) = (1usize, MAX_REQUEST_JSON_VALUES);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if check_request_json(wrap(mid).as_bytes()).is_ok() {
+        if total_values(&wrap(mid)).is_some() {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    wrap(lo)
+    lo
+}
+
+/// `wrap` at [`most_within_cap`].
+fn at_cap(wrap: &dyn Fn(usize) -> String) -> String {
+    wrap(most_within_cap(wrap))
+}
+
+/// `text` as a JSON string.
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).expect("a string serializes")
 }
 
 struct Measured {
     body: usize,
+    /// The body's values, and with those its string arguments encode.
     values: usize,
+    total: usize,
     /// Peak bytes while parsing, the body included.
     peak: usize,
+    /// Peak bytes of each parse alone (the strict types, the order-preserving tree),
+    /// the body not included.
+    strict_peak: usize,
+    ordered_peak: usize,
     /// Bytes the accepted request keeps.
     kept: usize,
+    /// Bytes it keeps once its string tool-call arguments are decoded, as every
+    /// format decodes them before rendering (`normalize_tool_call_arguments`, MiMo's),
+    /// and the peak while they are.
+    decoded: usize,
+    decode_peak: usize,
 }
 
 fn measure(body: &str) -> Measured {
     let values = check_request_json(body.as_bytes())
         .expect("within the cap")
         .values;
+    let total = total_values(body).expect("within the cap");
+    let alone = |parse: &dyn Fn()| {
+        let before = CURRENT.load(Ordering::SeqCst);
+        PEAK.store(before, Ordering::SeqCst);
+        parse();
+        PEAK.load(Ordering::SeqCst) - before
+    };
+    let strict_peak = alone(&|| {
+        drop(serde_json::from_str::<ChatCompletionRequest>(body).expect("a valid request"))
+    });
+    let ordered_peak = alone(&|| drop(json::parse(body).expect("valid JSON")));
     let before = CURRENT.load(Ordering::SeqCst);
     PEAK.store(before, Ordering::SeqCst);
     let request = parse_request(body.as_bytes(), "m").expect("a valid request");
     let kept = CURRENT.load(Ordering::SeqCst) - before;
     let peak = PEAK.load(Ordering::SeqCst) - before;
-    drop(request);
+    PEAK.store(CURRENT.load(Ordering::SeqCst), Ordering::SeqCst);
+    let mut input = ChatInput {
+        messages: request.messages,
+        tools: request.tools,
+    };
+    input
+        .normalize_tool_call_arguments()
+        .expect("arguments decode");
+    let decoded = CURRENT.load(Ordering::SeqCst) - before;
+    let decode_peak = PEAK.load(Ordering::SeqCst) - before;
+    drop(input);
     Measured {
         body: body.len(),
         values,
+        total,
         peak: peak + body.len(),
+        strict_peak,
+        ordered_peak,
         kept,
+        decoded,
+        decode_peak,
     }
+}
+
+/// Single-member objects nested 30 deep in a tool schema, as many as the value cap
+/// leaves room for, and the user's message a long run of text with one trailing
+/// escape filling the body to `size` bytes.
+fn nested_then_text(size: usize) -> String {
+    let one = format!("{}0{}", r#"{"":"#.repeat(30), "}".repeat(30));
+    let payload = |n| format!("[{}]", repeated(&one, n));
+    // The message's text is one value whatever its length.
+    let n = most_within_cap(&|n| in_tool_schema(&payload(n)));
+    let payload = payload(n);
+    filled(size, &|t| in_tool_schema_after(t, &payload))
 }
 
 #[test]
@@ -184,6 +305,17 @@ fn the_densest_bodies_stay_within_the_read_and_admission_budgets() {
             }),
         ),
         (
+            "numbers in a tool call's string arguments",
+            at_cap(&|n| in_string_arguments(&format!(r#"{{"a":[{}]}}"#, repeated("0", n)))),
+        ),
+        (
+            "single-element arrays nested 59 deep in a tool call's string arguments",
+            at_cap(&|n| {
+                let one = format!("{}0{}", "[".repeat(59), "]".repeat(59));
+                in_string_arguments(&format!(r#"{{"a":[{}]}}"#, repeated(&one, n)))
+            }),
+        ),
+        (
             "long text",
             as_messages(&format!(
                 r#"{{"role":"user","content":"{}"}}"#,
@@ -197,28 +329,159 @@ fn the_densest_bodies_stay_within_the_read_and_admission_budgets() {
                 "\\n".repeat((eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES - 64) / 2)
             )),
         ),
+        (
+            "long text, one trailing escape",
+            filled(MAX_REQUEST_BODY_BYTES, &|t| {
+                as_messages(&format!(r#"{{"role":"user","content":{}}}"#, quoted(t)))
+            }),
+        ),
+        (
+            "a long text part, one trailing escape",
+            filled(MAX_REQUEST_BODY_BYTES, &|t| {
+                as_messages(&format!(
+                    r#"{{"role":"user","content":[{{"type":"text","text":{}}}]}}"#,
+                    quoted(t)
+                ))
+            }),
+        ),
+        (
+            "long reasoning, one trailing escape",
+            filled(MAX_REQUEST_BODY_BYTES, &|t| {
+                as_messages(&format!(
+                    r#"{{"role":"user","content":"hi"}},{{"role":"assistant","content":"","reasoning_content":{}}},{{"role":"user","content":"go"}}"#,
+                    quoted(t)
+                ))
+            }),
+        ),
+        (
+            "a long string in a tool schema, one trailing escape",
+            filled(MAX_REQUEST_BODY_BYTES, &|t| in_tool_schema(&quoted(t))),
+        ),
+        (
+            "a long string in a tool call's string arguments",
+            filled(MAX_REQUEST_BODY_BYTES, &|t| {
+                in_string_arguments(&format!(r#"{{"a":{}}}"#, quoted(t)))
+            }),
+        ),
+        (
+            "nested objects at the value cap, then text with one trailing escape",
+            nested_then_text(MAX_REQUEST_BODY_BYTES),
+        ),
+        (
+            "nested objects at the value cap, then text with one trailing escape, at the \
+             gateway's body cap",
+            nested_then_text(GATEWAY_MAX_REQUEST_BODY_BYTES),
+        ),
     ];
     // A per-byte budget cannot bound these: the read slot's budget before the value
-    // cap was 129 times the body (1 + 96 for the strict tree + 32 for the ordered one),
-    // and nested one-member objects exceed it.
+    // cap was 96 times the body for the strict tree and 32 for the ordered one, and
+    // nested one-member objects exceed it.
     let mut beyond_per_byte = false;
+    // Every shape is measured before any bound is enforced, so one run reports them all.
+    let mut over = Vec::new();
+    macro_rules! check {
+        ($ok:expr, $($why:tt)+) => {
+            if !$ok {
+                over.push(format!($($why)+));
+            }
+        };
+    }
     for (name, body) in &shapes {
         let m = measure(body);
-        beyond_per_byte |= m.peak > 129 * m.body;
+        beyond_per_byte |= m.strict_peak > 96 * m.body || m.ordered_peak > 32 * m.body;
         let read = read_slot_bytes(m.body as u64, m.values as u64);
-        let kept = ordered_tree_bytes(m.body as u64, m.values as u64);
+        let kept = ordered_tree_bytes(m.body as u64, m.total as u64);
+        let prepared = kept + m.body as u64 * PREPARED_PER_BODY_BYTE;
         println!(
-            "{name}: {} bytes, {} values; peak {} ({:.1} per value), budget {read}; kept {}, budget {kept}",
+            "{name}: {} bytes, {} values ({} decoded); peak {} ({:.1} per value), budget {read}; \
+             strict {} ({:.2}x body), ordered {} ({:.2}x body); \
+             kept {}, decoded {} (peak {}), budget {kept}",
             m.body,
             m.values,
+            m.total,
             m.peak,
             m.peak as f64 / m.values as f64,
+            m.strict_peak,
+            m.strict_peak as f64 / m.body as f64,
+            m.ordered_peak,
+            m.ordered_peak as f64 / m.body as f64,
             m.kept,
+            m.decoded,
+            m.decode_peak,
         );
-        assert!(m.peak as u64 <= read, "{name}: peak {} > {read}", m.peak);
-        assert!(m.kept as u64 <= kept, "{name}: kept {} > {kept}", m.kept);
+        check!(m.peak as u64 <= read, "{name}: peak {} > {read}", m.peak);
+        // The strict tree is dropped before the order-preserving parse: the peak is
+        // the larger parse's, not their sum.
+        let one_tree = m.body + m.strict_peak.max(m.ordered_peak) + (64 << 10);
+        check!(
+            m.peak <= one_tree,
+            "{name}: peak {} holds both trees (strict {}, ordered {})",
+            m.peak,
+            m.strict_peak,
+            m.ordered_peak
+        );
+        check!(m.kept as u64 <= kept, "{name}: kept {} > {kept}", m.kept);
+        check!(
+            m.decoded as u64 <= kept,
+            "{name}: decoded {} > {kept}",
+            m.decoded
+        );
+        check!(
+            m.decode_peak as u64 <= prepared,
+            "{name}: decoding peaks at {} > {prepared}",
+            m.decode_peak
+        );
     }
     assert!(beyond_per_byte, "no shape exceeds the per-byte budget");
+
+    // A refused body holds its read slot until the refusal is made: its parse, and the
+    // refusal's message, stay within the same budget.
+    let refused: Vec<(&str, String)> = vec![
+        (
+            "a long stop sequence, one trailing escape",
+            filled(MAX_REQUEST_BODY_BYTES, &|t| {
+                with_member(&format!(r#""stop":{}"#, quoted(t)))
+            }),
+        ),
+        (
+            "a long model, one trailing escape",
+            filled(MAX_REQUEST_BODY_BYTES, &|t| {
+                with_member(&format!(r#""model":{}"#, quoted(t))).replacen(r#""model":"m","#, "", 1)
+            }),
+        ),
+    ];
+    for (name, body) in &refused {
+        let values = check_request_json(body.as_bytes())
+            .expect("within the cap")
+            .values;
+        let before = CURRENT.load(Ordering::SeqCst);
+        PEAK.store(before, Ordering::SeqCst);
+        let err = parse_request(body.as_bytes(), "m").expect_err("refused");
+        let peak = PEAK.load(Ordering::SeqCst) - before + body.len();
+        drop(err);
+        let read = read_slot_bytes(body.len() as u64, values as u64);
+        println!(
+            "{name}: {} bytes, refused; peak {peak} ({:.2}x body), budget {read}",
+            body.len(),
+            peak as f64 / body.len() as f64
+        );
+        check!(peak as u64 <= read, "{name}: peak {peak} > {read}");
+    }
+
+    assert!(over.is_empty(), "over budget:\n{}", over.join("\n"));
+
+    // Values a string argument encodes count toward the cap: one past it is refused
+    // before admission, however few the body's own.
+    let over = in_string_arguments(&format!(
+        r#"{{"a":[{}]}}"#,
+        repeated("0", MAX_REQUEST_JSON_VALUES)
+    ));
+    assert!(check_request_json(over.as_bytes()).unwrap().values < 64);
+    let err = parse_request(over.as_bytes(), "m").unwrap_err();
+    assert!(
+        matches!(&err, ApiError::InvalidRequest(m) if m.contains("string arguments")),
+        "{err:?}"
+    );
 
     // One value past the cap is refused before either parse allocates.
     let over = in_tool_schema(&format!("[{}]", repeated("0", MAX_REQUEST_JSON_VALUES)));

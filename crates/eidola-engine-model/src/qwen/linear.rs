@@ -95,9 +95,15 @@ impl Bf16Matrix {
 
     /// Row `r`, decoded exactly to f32.
     pub fn row_into(&self, r: usize, out: &mut [f32]) {
+        self.row_of(self.data.bytes(), r, out);
+    }
+
+    /// Row `r` of `bytes`, this matrix's stored bytes ([`Stored::bytes`], which a
+    /// product resolves once rather than per row), decoded exactly to f32.
+    fn row_of(&self, bytes: &[u8], r: usize, out: &mut [f32]) {
         assert!(r < self.rows, "row {r} of {}", self.rows);
         assert_eq!(out.len(), self.cols);
-        let bytes = &self.data.bytes()[r * self.cols * 2..(r + 1) * self.cols * 2];
+        let bytes = &bytes[r * self.cols * 2..(r + 1) * self.cols * 2];
         for (o, b) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
             *o = bf16_to_f32(u16::from_le_bytes(*b));
         }
@@ -182,9 +188,10 @@ impl Fp8Linear {
         }
     }
 
-    /// Row `r`'s E4M3 values (not multiplied by their scales), widened to f64.
-    fn row_codes(&self, r: usize, out: &mut [f64]) {
-        let bytes = &self.codes.bytes()[r * self.cols..(r + 1) * self.cols];
+    /// Row `r`'s E4M3 values (not multiplied by their scales), widened to f64, from
+    /// `codes`, this weight's stored codes ([`Stored::bytes`]).
+    fn row_codes(&self, codes: &[u8], r: usize, out: &mut [f64]) {
+        let bytes = &codes[r * self.cols..(r + 1) * self.cols];
         for (o, &b) in out.iter_mut().zip(bytes) {
             *o = E4M3_F64[b as usize];
         }
@@ -352,40 +359,47 @@ pub fn fp8_row_dot(a: &[f64], sa: &[f32], w: &[f64], sw: &[f32]) -> f32 {
 const ROW_BLOCK: usize = 64;
 
 /// Every output of `rows_of(n)` for `n` in `0..out_rows`, for every token,
-/// computed by `f(n, row_buffer) -> [token values]` in parallel over blocks of
-/// output rows and assembled token-major.
+/// computed by `f(n, row_buffer, [token values])` in parallel over blocks of
+/// output rows and assembled token-major. With no token there is nothing to
+/// compute, and no weight row is read.
 fn by_output_row<B: Send>(
     tokens: usize,
     out_rows: usize,
     make: impl Fn() -> B + Sync,
     f: impl Fn(usize, &mut B, &mut [f32]) + Sync,
 ) -> Matrix {
+    if tokens == 0 {
+        return Matrix::zeros(0, out_rows);
+    }
+    // Each block's outputs, token-major: `part[t · width + (n - n0)]`.
     let blocks: Vec<Vec<f32>> = (0..out_rows.div_ceil(ROW_BLOCK))
         .into_par_iter()
         .map(|b| {
             let n0 = b * ROW_BLOCK;
-            let n1 = (n0 + ROW_BLOCK).min(out_rows);
+            let width = (n0 + ROW_BLOCK).min(out_rows) - n0;
             let mut buf = make();
-            let mut part = vec![0.0f32; (n1 - n0) * tokens];
-            for n in n0..n1 {
-                f(
-                    n,
-                    &mut buf,
-                    &mut part[(n - n0) * tokens..(n - n0 + 1) * tokens],
-                );
+            let mut values = vec![0.0f32; tokens];
+            let mut part = vec![0.0f32; tokens * width];
+            for i in 0..width {
+                f(n0 + i, &mut buf, &mut values);
+                for (t, &v) in values.iter().enumerate() {
+                    part[t * width + i] = v;
+                }
             }
             part
         })
         .collect();
     let mut y = Matrix::zeros(tokens, out_rows);
-    for (b, part) in blocks.iter().enumerate() {
-        let n0 = b * ROW_BLOCK;
-        for i in 0..part.len() / tokens.max(1) {
-            for t in 0..tokens {
-                y.data[t * out_rows + n0 + i] = part[i * tokens + t];
+    y.data
+        .par_chunks_mut(out_rows)
+        .enumerate()
+        .for_each(|(t, row)| {
+            for (b, part) in blocks.iter().enumerate() {
+                let n0 = b * ROW_BLOCK;
+                let width = part.len() / tokens;
+                row[n0..n0 + width].copy_from_slice(&part[t * width..(t + 1) * width]);
             }
-        }
-    }
+        });
     y
 }
 
@@ -394,12 +408,13 @@ pub fn lin8_rows(x: &Matrix, w: &Fp8Linear) -> Matrix {
     assert_eq!(x.cols, w.cols, "FP8 linear input width");
     let q = quantise_rows(x);
     let kb = w.cols / QUANT_BLOCK;
+    let codes = w.codes.bytes();
     by_output_row(
         x.rows,
         w.rows,
         || vec![0.0f64; w.cols],
         |n, row, out| {
-            w.row_codes(n, row);
+            w.row_codes(codes, n, row);
             let sw = &w.scales[(n / QUANT_BLOCK) * kb..(n / QUANT_BLOCK + 1) * kb];
             for (t, o) in out.iter_mut().enumerate() {
                 let a = &q.codes[t * w.cols..(t + 1) * w.cols];
@@ -423,12 +438,13 @@ pub fn linear_rows(x: &Matrix, w: &Linear) -> Matrix {
 /// ([`crate::tensor::dot`]), each rounded once to BF16.
 pub fn linear_bf16_rows(x: &Matrix, w: &Bf16Matrix) -> Matrix {
     assert_eq!(x.cols, w.cols, "BF16 linear input width");
+    let bytes = w.data.bytes();
     by_output_row(
         x.rows,
         w.rows,
         || vec![0.0f32; w.cols],
         |n, row, out| {
-            w.row_into(n, row);
+            w.row_of(bytes, n, row);
             for (t, o) in out.iter_mut().enumerate() {
                 *o = bf16_round(dot(x.row(t), row));
             }
@@ -493,6 +509,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A product over no token reads no weight row: these weights have no bytes
+    /// to read, so a product that decoded one would panic.
+    #[test]
+    fn a_product_over_no_token_reads_no_weight() {
+        let empty = || Stored::Owned(Arc::new(Vec::new()));
+        let bf16 = Bf16Matrix {
+            rows: 300,
+            cols: 256,
+            data: empty(),
+        };
+        let y = linear_bf16_rows(&Matrix::zeros(0, 256), &bf16);
+        assert_eq!((y.rows, y.cols), (0, 300));
+        let fp8 = Fp8Linear {
+            rows: 256,
+            cols: 256,
+            codes: empty(),
+            scales: vec![1.0; 4],
+        };
+        let y = lin8_rows(&Matrix::zeros(0, 256), &fp8);
+        assert_eq!((y.rows, y.cols), (0, 256));
     }
 
     #[test]

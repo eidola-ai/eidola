@@ -240,7 +240,9 @@ pub struct QwenConfig {
     pub mtp_layers: usize,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Option<u32>,
-    /// Token ids of the vision placeholders (refused: vision is not served).
+    /// Token ids of the vision placeholders. They are embedded from their rows
+    /// like any other id: vision is not served, so no image or video features
+    /// ever take their place.
     pub vision_token_ids: Vec<u32>,
     /// The config describes a vision tower (never loaded here).
     pub has_vision: bool,
@@ -382,6 +384,7 @@ impl QwenConfig {
             },
         )?;
 
+        require(t.num_hidden_layers > 0, || invalid("no layers"))?;
         require(t.num_hidden_layers == t.layer_types.len(), || {
             invalid(format!(
                 "num_hidden_layers {} with {} layer_types",
@@ -450,6 +453,7 @@ impl QwenConfig {
 
         require(
             t.linear_num_key_heads > 0
+                && t.linear_num_value_heads > 0
                 && t.linear_num_value_heads
                     .is_multiple_of(t.linear_num_key_heads),
             || {

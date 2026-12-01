@@ -36,9 +36,13 @@
 #[path = "program.rs"]
 mod program;
 
+#[cfg(test)]
+#[path = "executor_tests.rs"]
+mod tests;
+
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use eidola_engine::executor::{
     Executor, ExecutorError, Maintenance, SeqEntry, Slot, StateRow, StateWrite, StepInput,
@@ -71,6 +75,13 @@ use program::{Caps, Scratch};
 const TARGET: usize = 0;
 /// KV group of the drafter's layer, when drafting.
 const DRAFTER: usize = 1;
+
+/// A physical block's identity across KV and state pools.
+#[derive(Clone, Copy, Debug, Eq)]
+#[cfg_attr(not(test), derive(PartialEq, Hash))]
+struct CryptBlock(u32, u32);
+
+type CryptBlocks = HashSet<CryptBlock>;
 
 /// How the executor reaches a row's DeltaNet states at its `context_len`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -118,23 +129,41 @@ pub struct QwenCudaExecutorConfig {
     pub graphs: CudaGraphs,
 }
 
-/// A device allocation and what keeps it.
+/// A device allocation, its size and what keeps it.
 struct Alloc {
     addr: u64,
+    bytes: usize,
     _keep: Box<dyn Any>,
 }
 
 impl Alloc {
     fn new<D: QwenDevice>(dev: &D, bytes: usize) -> Result<Alloc> {
-        let (addr, keep) = dev.alloc(bytes.max(8))?;
-        Ok(Alloc { addr, _keep: keep })
+        let bytes = bytes.max(8);
+        let (addr, keep) = dev.alloc(bytes)?;
+        Ok(Alloc {
+            addr,
+            bytes,
+            _keep: keep,
+        })
     }
 }
 
-/// Host-tier memory.
+/// Host-tier memory, and its size.
 struct HostAlloc {
     ptr: *mut u8,
+    bytes: usize,
     _keep: Box<dyn Any>,
+}
+
+impl HostAlloc {
+    fn new<D: QwenDevice>(dev: &D, bytes: usize) -> Result<HostAlloc> {
+        let (ptr, keep) = dev.alloc_host(bytes)?;
+        Ok(HostAlloc {
+            ptr,
+            bytes,
+            _keep: keep,
+        })
+    }
 }
 
 /// The model's dimensions, as the kernels take them.
@@ -361,8 +390,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             for p in &pools {
                 let bytes = cfg.host_blocks as usize
                     * (p.block_bytes + p.tap_bytes * usize::from(p.taps.is_some()));
-                let (ptr, keep) = dev.alloc_host(bytes)?;
-                host_pools.push(HostAlloc { ptr, _keep: keep });
+                host_pools.push(HostAlloc::new(&dev, bytes)?);
             }
         }
         let data_bytes = dn_layers * dims.layer_floats() * 4;
@@ -372,8 +400,10 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         let image_stride = (data_bytes + 4).next_multiple_of(lcm(256, row));
         let states = Alloc::new(&dev, cfg.state_buffers as usize * image_stride)?;
         let host_states = if tiered {
-            let (ptr, keep) = dev.alloc_host(cfg.host_state_buffers as usize * image_stride)?;
-            Some(HostAlloc { ptr, _keep: keep })
+            Some(HostAlloc::new(
+                &dev,
+                cfg.host_state_buffers as usize * image_stride,
+            )?)
         } else {
             None
         };
@@ -581,13 +611,28 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         p.block_bytes + if p.taps.is_some() { p.tap_bytes } else { 0 }
     }
 
+    /// Host block `host` of `group`'s host tier (the state pool's index for a state
+    /// buffer); panics on a group without a host tier, the null block or a block outside
+    /// the tier, before any address is formed.
     fn host_block_ptr(&self, group: u32, host: u32) -> *mut u8 {
-        let base = if group == self.state_pool() {
-            self.host_states.as_ref().expect("a host tier").ptr
+        let (base, blocks) = if group == self.state_pool() {
+            (
+                self.host_states.as_ref().map(|h| h.ptr),
+                self.cfg.host_state_buffers,
+            )
         } else {
-            self.host_pools[group as usize].ptr
+            (
+                self.host_pools.get(group as usize).map(|h| h.ptr),
+                self.cfg.host_blocks,
+            )
         };
-        // SAFETY: inside the host pool (host < host_blocks, checked by the caller).
+        let base = base.unwrap_or_else(|| panic!("group {group} has no host tier"));
+        assert!(
+            host != NULL_BLOCK && host < blocks,
+            "host block {host} outside group {group}'s host tier"
+        );
+        // SAFETY: the tier holds `blocks` blocks of `host_block_bytes`, and `host` is
+        // one of them.
         unsafe { base.add(host as usize * self.host_block_bytes(group)) }
     }
 
@@ -643,8 +688,10 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     fn flush_crypts(
         &self,
         batch: &mut Vec<CipherRange<'_>>,
-        blocks: &mut Vec<(u32, u32)>,
+        blocks: &mut CryptBlocks,
     ) -> Result<()> {
+        #[cfg(test)]
+        tests::record_crypts(batch);
         // SAFETY: each range is a piece of one block of a pool; the blocks are distinct
         // (`blocks`), so the ranges do not overlap.
         let r = unsafe { self.dev.cipher_ranges(batch) };
@@ -685,12 +732,18 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     fn maintain(&mut self, step: &StepInput) -> Result<()> {
         let state = self.state_pool();
         let mut batch: Vec<CipherRange<'_>> = Vec::new();
-        let mut blocks: Vec<(u32, u32)> = Vec::new();
+        let mut blocks = CryptBlocks::default();
+        // Whether the device's queue has drained since anything was queued on it: a run
+        // of host zeros waits for it once.
+        let mut drained = false;
         for m in &step.maintenance {
+            if !matches!(m, Maintenance::ZeroHost { .. }) || !batch.is_empty() {
+                drained = false;
+            }
             match *m {
                 Maintenance::Encrypt { group, block, .. }
                 | Maintenance::Decrypt { group, block, .. } => {
-                    if blocks.contains(&(group, block)) {
+                    if blocks.contains(&CryptBlock(group, block)) {
                         self.flush_crypts(&mut batch, &mut blocks)?;
                     }
                 }
@@ -730,7 +783,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                         .get(key as usize)
                         .unwrap_or_else(|| panic!("maintenance names key {key}, not in the step"));
                     self.crypt(group, block, key, &nonce, encrypt, &mut batch)?;
-                    blocks.push((group, block));
+                    blocks.insert(CryptBlock(group, block));
                 }
                 Maintenance::Demote { group, block, host } => {
                     let enc = if group == state {
@@ -780,7 +833,10 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                     }
                 }
                 Maintenance::ZeroHost { group, host } => {
-                    self.dev.synchronize()?;
+                    if !drained {
+                        self.dev.synchronize()?;
+                        drained = true;
+                    }
                     let ptr = self.host_block_ptr(group, host);
                     // SAFETY: the host block; the queue has drained.
                     unsafe { std::ptr::write_bytes(ptr, 0, self.host_block_bytes(group)) };
@@ -1179,7 +1235,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
 
     /// The drafter's attention rows for rows at positions `s` of `slot`s, consecutive
     /// positions of one slot sharing a request.
-    fn drafter_attn(&self, rows: &[(Slot, u32)]) -> AttnRows {
+    fn drafter_attn(&self, rows: &[(Slot, u32)], kv_only: bool) -> AttnRows {
         let bs = self.cfg.block_size;
         let fast = self.dev.profile() == QwenProfile::Fast;
         let mut a = AttnRows::default();
@@ -1194,11 +1250,11 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 a.rope.push(s - 1);
                 a.query.push(s);
                 a.targets.push(self.wblk(slot, DRAFTER, s) * bs + s % bs);
-                if !fast {
+                if !fast && !kv_only {
                     a.tables.extend(self.table_row(slot, DRAFTER));
                 }
             }
-            if fast {
+            if fast && !kv_only {
                 let last = rows[j - 1].1;
                 // Keys from position 1: relative key `x` is position `x + 1`.
                 a.requests
@@ -1270,7 +1326,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 pass.draws.push(SampleRow::new(&r.params, r.p() + 1, m));
                 at.push((r.slot, r.p()));
             }
-            pass.attn = self.drafter_attn(&at);
+            pass.attn = self.drafter_attn(&at, pass.kv_only);
             p.lead.push(pass);
             // The chain: depth `j` drafts from the previous depth's normed rows.
             let mut prev: Vec<u32> = (0..dn).collect();
@@ -1295,7 +1351,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                         at.push((r.slot, r.p() + j));
                     }
                 }
-                pass.attn = self.drafter_attn(&at);
+                pass.attn = self.drafter_attn(&at, pass.kv_only);
                 for (d, &i) in draft_rows.iter().enumerate() {
                     let r = &rows[i];
                     let row = if r.k > j { now[d] } else { 0 };
@@ -1360,7 +1416,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 }
             }
             if !at.is_empty() {
-                pass.attn = self.drafter_attn(&at);
+                pass.attn = self.drafter_attn(&at, pass.kv_only);
                 p.trail = Some(pass);
             }
         }
@@ -1417,7 +1473,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                         at.push((r.slot, r.e() + j));
                     }
                 }
-                pass.attn = self.drafter_attn(&at);
+                pass.attn = self.drafter_attn(&at, pass.kv_only);
                 p.rewrite = Some(pass);
             }
             // Taps at every block's last position, and the kept normed states (none for
@@ -1676,14 +1732,20 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     }
 
     /// Uploads `words` as the table the program reads: the rung's fixed table, or the
-    /// eager table (grown as needed).
+    /// eager table (grown as needed, to a power of two).
     fn upload_table(&mut self, words: &[u32], fixed: bool) -> Result<()> {
         let addr = if fixed {
             self.scratch.table.addr
         } else {
             if self.eager_words < words.len() {
                 let n = words.len().next_power_of_two();
-                self.eager_table = Alloc::new(&self.dev, n * 4)?;
+                let grown = Alloc::new(&self.dev, n * 4)?;
+                // The table it replaces holds an earlier step's words (token ids,
+                // positions, sampling rows with their seeds): zeroed before it is freed.
+                // SAFETY: the whole of the old table.
+                unsafe { self.dev.zero(self.eager_table.addr, self.eager_words * 4)? };
+                self.dev.synchronize()?;
+                self.eager_table = grown;
                 self.eager_words = n;
             }
             self.eager_table.addr
@@ -1901,6 +1963,16 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     /// block and the padding slot's state. Nothing a real row computes reads their
     /// earlier contents. Run by the first rowless step after a step with rows.
     fn idle_scrub(&mut self) -> Result<()> {
+        for (a, n) in self.idle_ranges() {
+            // SAFETY: ranges of live allocations of this executor.
+            unsafe { self.dev.zero(a, n)? };
+        }
+        self.idle_scrubs += 1;
+        self.dev.synchronize()
+    }
+
+    /// What the idle scrub zeroes.
+    fn idle_ranges(&self) -> Vec<(u64, usize)> {
         let mut ranges = self.scratch_ranges();
         ranges.push((self.eager_table.addr, self.eager_words * 4));
         let pad = self.pad_block();
@@ -1912,12 +1984,64 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         ranges.extend(self.tail_ranges(ps));
         let k1 = self.cfg.draft_tokens as usize + 1;
         ranges.push((self.hidden_row(ps, 0), k1 * self.dims.hidden as usize * 2));
+        ranges
+    }
+
+    /// Zeroes every allocation that can hold request data, whole, and waits for it: what
+    /// the idle scrub covers, the KV pools with their taps (live plaintext KV included),
+    /// the state buffers, every slot's live image, tail and kept states, and the host
+    /// tier. Every block, buffer and slot is left as a new executor's: for teardown
+    /// (dropping the executor runs it) and tests. On a device error the host tier is
+    /// still zeroed, and the first error is returned.
+    pub fn scrub_all(&mut self) -> Result<()> {
+        let mut ranges = self.idle_ranges();
+        for p in &self.pools {
+            ranges.push((p.data.addr, p.data.bytes));
+            if let Some(t) = &p.taps {
+                ranges.push((t.addr, t.bytes));
+            }
+        }
+        for a in [
+            &self.states,
+            &self.live,
+            &self.tails_conv,
+            &self.tails_ab,
+            &self.hiddens,
+        ] {
+            ranges.push((a.addr, a.bytes));
+        }
+        let mut device = Ok(());
         for (a, n) in ranges {
             // SAFETY: ranges of live allocations of this executor.
-            unsafe { self.dev.zero(a, n)? };
+            device = device.and(unsafe { self.dev.zero(a, n) });
         }
-        self.idle_scrubs += 1;
-        self.dev.synchronize()
+        // The host tier is zeroed even when the device failed (a failed device runs no
+        // copy): nothing else can zero this memory before it is freed.
+        let drained = self.dev.synchronize();
+        for h in self.host_pools.iter().chain(&self.host_states) {
+            // SAFETY: the whole host allocation; the queue has drained, or the device
+            // failed and runs nothing, so no copy reads or writes it.
+            unsafe { std::ptr::write_bytes(h.ptr, 0, h.bytes) };
+        }
+        for flags in &mut self.host_kv_encrypted {
+            flags.fill(false);
+        }
+        self.host_state_encrypted.fill(false);
+        self.host_state_tags.fill(0);
+        device.and(drained)?;
+        for slot in &mut self.tables {
+            for g in slot {
+                g.fill(NULL_BLOCK);
+            }
+        }
+        self.slots.fill(SlotRec::default());
+        for flags in &mut self.kv_encrypted {
+            flags.fill(false);
+        }
+        self.state_encrypted.fill(false);
+        self.state_tags.fill(0);
+        self.had_rows = false;
+        Ok(())
     }
 
     /// Idle scrubs run so far.
@@ -2064,10 +2188,27 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         let geo = self.geo();
         let layout = Layout::new(&Shape::of(&p, &geo)?);
         let words = plan::pack(&p, &layout, &geo)?;
+        // The fold leaves its table and the recurrence's staged rows in the scratch, as a
+        // step's rows do: the next rowless step (this one, if it has no rows) scrubs.
+        self.had_rows = true;
         self.upload_table(&words, false)?;
+        // SAFETY: the read-back's status word.
+        unsafe { self.dev.zero(self.status_addr(), 4)? };
         self.fold_program(&layout.target)?;
-        self.dev.synchronize()?;
+        let status = self.readback(1)?[0];
+        if status != 0 {
+            return Err(CudaError::new(format!("state save status {status:#x}")));
+        }
         self.set_tag(buffer, len)
+    }
+}
+
+/// Dropping the executor zeroes everything [`QwenCudaExecutor::scrub_all`] covers before
+/// the memory is freed. Best effort: on a failed device the device writes fail too, and
+/// device memory is freed as it is; the host tier is zeroed all the same.
+impl<D: QwenDevice> Drop for QwenCudaExecutor<D> {
+    fn drop(&mut self) {
+        let _ = self.scrub_all();
     }
 }
 
@@ -2090,11 +2231,16 @@ impl<D: QwenDevice> Executor for QwenCudaExecutor<D> {
 // ---- what the tests read back ----
 
 impl<D: QwenDevice> QwenCudaExecutor<D> {
-    fn read_words(&self, addr: u64, bytes: usize) -> Vec<u32> {
+    fn read_bytes(&self, addr: u64, bytes: usize) -> Vec<u8> {
         let mut out = vec![0u8; bytes];
         // SAFETY: a range the caller took from a live allocation.
         unsafe { self.dev.download(addr, &mut out) }.expect("download");
-        out.chunks_exact(4)
+        out
+    }
+
+    fn read_words(&self, addr: u64, bytes: usize) -> Vec<u32> {
+        self.read_bytes(addr, bytes)
+            .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     }
@@ -2143,6 +2289,13 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         } else {
             self.host_kv_encrypted[group as usize][host as usize]
         }
+    }
+
+    /// Whether every buffer the idle scrub covers reads back zero.
+    pub fn scratch_is_zero(&self) -> bool {
+        self.idle_ranges()
+            .into_iter()
+            .all(|(a, n)| self.read_bytes(a, n).iter().all(|&b| b == 0))
     }
 
     /// Whether a slot holds no per-sequence state: no block mapped, no base, and its live
@@ -2227,6 +2380,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             };
             let layout = Layout::new(&Shape::of(&p, &geo)?);
             let words = plan::pack(&p, &layout, &geo)?;
+            self.had_rows = true;
             self.upload_table(&words, false)?;
             self.program(&layout)?;
             let mut host = vec![0f32; chunk.len() * vocab];

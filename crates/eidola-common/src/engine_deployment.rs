@@ -658,34 +658,44 @@ pub fn device_weights_bytes(shape: &Shape, sizing: &Sizing) -> Option<u64> {
 /// Bytes a request's parses take per JSON value it holds (object keys
 /// included; `engine_protocol::check_request_json` counts them, and refuses
 /// a body of more than `MAX_REQUEST_JSON_VALUES` before either parse runs),
-/// both parses together: the strict `serde_json` tree and the chat crate's
-/// order-preserving tree, live at once in `api::parse_request`.
+/// for the strict `serde_json` tree and the chat crate's order-preserving
+/// tree, which `api::parse_request` builds one after the other, dropping the
+/// first before the second.
 ///
 /// Measured by `eidola-server-engine`'s `tests/parse_memory.rs` with a
 /// counting allocator, over the densest bodies at the value cap: the worst
-/// is 425.5 bytes a value (one-member objects nested 30 deep, `serde_json`'s
-/// default B-tree maps), and 414.3 with its `preserve_order` feature, which a
-/// whole-workspace build unifies in (single-element arrays nested 59 deep).
-/// Rounded up to 512.
+/// peak is 314.3 bytes a value (one-member objects nested 30 deep,
+/// `serde_json`'s default B-tree maps), and 287.4 with its `preserve_order`
+/// feature, which a whole-workspace build unifies in (single-element arrays
+/// nested 59 deep). 512 holds both trees at once with room.
 pub const PARSE_PER_VALUE_BYTES: u64 = 512;
 
 /// Bytes a request's parses take per byte of its body, beside the body
-/// itself: every string's text is copied once into each tree (an escape only
-/// shortens it). Measured as above: 32 MiB of text peaks at three times the
-/// body, the body and its two copies.
-pub const PARSE_PER_TEXT_BYTE: u64 = 2;
+/// itself. The strict parse holds the most: `serde_json` decodes a string
+/// with an escape into a buffer it grows by doubling and keeps for the whole
+/// parse, so up to twice the longest string's text (a long run of text and
+/// then one escape: the run, and the doubling the escape makes), and the
+/// strict tree copies every string's text once more. Nothing else copies it:
+/// the members a derived untagged enum would buffer and copy again
+/// (`content`, `stop`) are read by hand (`api::untagged`). The
+/// order-preserving tree, built once the strict one is dropped, holds the
+/// text once (its strings sized to their escaped length, which an escape
+/// only shortens). Measured as above: 32 MiB of text ending in one escape
+/// peaks at four times the body, the body and three times its text.
+pub const PARSE_PER_TEXT_BYTE: u64 = 3;
 
 /// Bytes the order-preserving tree an admitted request keeps takes per JSON
 /// value: measured as above, at most 126.9 (single-element arrays nested 59
 /// deep), rounded up to 160.
 pub const ORDERED_PER_VALUE_BYTES: u64 = 160;
 
-/// Bytes that tree takes per byte of the body: its strings' text, once.
+/// Bytes that tree takes per byte of the body: its strings' text, once, each
+/// string allocated at its escaped length in the body.
 pub const ORDERED_PER_TEXT_BYTE: u64 = 1;
 
 /// The most a read slot holds while `api::parse_request` runs, for a body of
-/// `body` bytes and `values` JSON values: the body, its text copied into both
-/// trees ([`PARSE_PER_TEXT_BYTE`]) and both trees' nodes
+/// `body` bytes and `values` JSON values: the body, the parses' copies of its
+/// text ([`PARSE_PER_TEXT_BYTE`]) and both trees' nodes
 /// ([`PARSE_PER_VALUE_BYTES`] a value).
 pub fn read_slot_bytes(body: u64, values: u64) -> u64 {
     body.saturating_mul(1 + PARSE_PER_TEXT_BYTE)
@@ -699,11 +709,26 @@ pub fn ordered_tree_bytes(body: u64, values: u64) -> u64 {
         .saturating_add(values.saturating_mul(ORDERED_PER_VALUE_BYTES))
 }
 
-/// Worst-case bytes a prepared request adds per byte of its body
-/// (`pipeline::prepare`): the rendered prompt (at most twice the message
-/// text, the template's per-message markup counted) and its tokens (a `u32`
-/// per prompt byte at worst, so four bytes each), 2 + 8.
-pub const PREPARED_PER_BODY_BYTE: u64 = 10;
+/// Bytes reserved per body byte for prompt preparation, at the body cap.
+/// IDs-only tokenization retains the rendered prompt, NFC text (up to three
+/// UTF-8 bytes per source byte), a four-byte symbol per pre-token byte, and
+/// a block-minimum tournament. Normalization scratch and BPE scratch are not
+/// live together; the ID vector stops at `caps::MAX_MODEL_LEN`.
+///
+/// `eidola-server-engine/tests/prepare_memory.rs` measures retained parse,
+/// rendering, normalization and merging with allocate-before-free growth.
+/// At the body caps and tournament boundaries above 16 MiB, its largest peak
+/// beyond the separate tree allowance is below 20 times the body; 22 leaves
+/// over 10% margin. Small requests use the same capped-body slot reservation: their
+/// fixed window-sized ID vector can dominate their per-byte allocation ratio.
+/// The high-water shapes are a space followed by U+0344
+/// (twofold NFC expansion, just above a tournament allocation boundary), and
+/// U+1D160 (threefold expansion). Combining 120,000 parameters with an expanding
+/// value takes 671 MB at a 32 MiB body; U+1D160 alone takes 604 MB. Both peaks
+/// include the retained tree; schema, argument and many-value rendering is tested.
+/// The tree's separate reservation covers retained text and per-value costs.
+/// The BPE model retains no word cache.
+pub const PREPARED_PER_BODY_BYTE: u64 = 22;
 
 /// KV groups an executor keeps block tables for, host mirror and device
 /// copy alike: MiMo's global and sliding target groups, and with
@@ -722,9 +747,10 @@ pub const PROCESS_HEADROOM_BYTES: u64 = 4 << 30;
 /// own code paths (`http::chat`, `api::parse_request`, `pipeline::prepare`),
 /// for bodies of up to `MAX_REQUEST_BODY_BYTES` and `MAX_REQUEST_JSON_VALUES`:
 ///
-/// - the **read pool**: `MAX_REQUESTS` slots, each a body live at once with
-///   its strict parse and its order-preserving parse (`parse_request` builds
-///   both from the body before the body is dropped): [`read_slot_bytes`];
+/// - the **read pool**: `MAX_REQUESTS` slots, each a body with its strict
+///   parse and its order-preserving parse (`parse_request` builds both from
+///   the body before the body is dropped, the second once the first is
+///   dropped; their nodes counted as if live at once): [`read_slot_bytes`];
 /// - the **admission pool**: `MAX_REQUESTS` admitted requests, each keeping
 ///   its order-preserving tree while the prompt is rendered and tokenized:
 ///   [`ordered_tree_bytes`] plus body × [`PREPARED_PER_BODY_BYTE`]. Both
@@ -734,8 +760,8 @@ pub const PROCESS_HEADROOM_BYTES: u64 = 4 << 30;
 ///   with drafting);
 /// - [`PROCESS_HEADROOM_BYTES`].
 ///
-/// At the caps a request slot is 645,922,816 bytes (about 616 MiB): 234.9 MB
-/// read, 411.0 MB admitted.
+/// At the caps a request slot is 1,082,130,432 bytes (1,032 MiB): 268.4 MB
+/// read, 813.7 MB admitted.
 pub fn host_memory_bytes(sizing: &Sizing) -> u64 {
     let body = crate::engine_protocol::MAX_REQUEST_BODY_BYTES as u64;
     let values = crate::engine_protocol::MAX_REQUEST_JSON_VALUES as u64;
@@ -2817,10 +2843,10 @@ mod tests {
             )
             .is_ok()
         );
-        // A request slot is 645,922,816 bytes at the caps: a 32 MiB body read
-        // with both parses (3 × 32 MiB of text, 512 bytes for each of 2^18
-        // values) and admitted with its tree (32 MiB of text, 160 bytes a
-        // value) and its prompt and tokens (10 × 32 MiB).
+        // A request slot is 1,082,130,432 bytes at the caps: a 32 MiB body read
+        // with both parses (the body and 3 × 32 MiB of text, 512 bytes for
+        // each of 2^18 values) and admitted with its tree (32 MiB of text, 160
+        // bytes a value) and preparation scratch (22 × 32 MiB).
         let one = Sizing {
             max_requests: 1,
             ..sizing
@@ -2828,7 +2854,7 @@ mod tests {
         let tables = 64 * 8192 * 8;
         assert_eq!(
             host_memory_bytes(&one) - tables - PROCESS_HEADROOM_BYTES,
-            645_922_816
+            1_082_130_432
         );
         // Drafting adds the drafter group's block tables to the host mirror
         // (and to the device's): a third 64 × 8,192 × 4 bytes.
@@ -2848,11 +2874,11 @@ mod tests {
             max_requests: n,
             ..sizing
         };
-        // Six slots, the headroom and the tables fit 8 GiB; eight do not.
+        // Three slots, the headroom and the tables fit 8 GiB; four do not.
         assert!(
             check_resources(
                 FLASH,
-                &near(6),
+                &near(3),
                 &cache,
                 &kv,
                 0,
@@ -2866,7 +2892,7 @@ mod tests {
         assert!(
             check_resources(
                 FLASH,
-                &near(8),
+                &near(4),
                 &cache,
                 &kv,
                 0,
@@ -2877,11 +2903,11 @@ mod tests {
             )
             .is_err()
         );
-        // Near the limit: 99 slots fit 64 GiB; 100 do not.
+        // Near the limit: 59 slots fit 64 GiB; 60 do not.
         assert!(
             check_resources(
                 FLASH,
-                &near(99),
+                &near(59),
                 &cache,
                 &kv,
                 0,
@@ -2895,7 +2921,7 @@ mod tests {
         assert!(
             check_resources(
                 FLASH,
-                &near(100),
+                &near(60),
                 &cache,
                 &kv,
                 0,

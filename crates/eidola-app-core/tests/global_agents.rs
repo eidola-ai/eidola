@@ -479,6 +479,133 @@ fn a_global_agents_new_core_block_resides_in_its_notebook() {
     });
 }
 
+/// The `tool`-role contents of the last request the mock saw — what the model
+/// was told about its own call.
+fn last_tool_result(mock: &MockServer) -> String {
+    flat_messages(mock.chat_bodies().last().expect("a follow-up round"))
+        .into_iter()
+        .find(|(role, _)| role == "tool")
+        .expect("a tool result")
+        .1
+}
+
+/// A shared agent in a second space, after writing a `space` block named
+/// "plan" in the first: `(core, mock, space a, space b, agent, profile dir)`.
+fn a_shared_agent_with_a_plan_in_its_first_space(
+    script: &ToolScript,
+) -> (
+    AppCore,
+    MockServer,
+    String,
+    String,
+    String,
+    tempfile::TempDir,
+) {
+    let (mock, core, dir) = setup(script.clone());
+    core.set_memory_enabled(true);
+    script_remember(
+        script,
+        serde_json::json!({ "block": "plan", "text": "Ship the parser first." }),
+    );
+    let space_a = turn(&core, "What should we build?", None).space_id;
+    let agent = agent_id(&core, &space_a);
+    promote(&core, &agent);
+    let space_b = core
+        .runtime()
+        .block_on(core.create_space(Some("Elsewhere".into())))
+        .expect("a second space")
+        .id;
+    core.runtime()
+        .block_on(core.add_global_participant(space_b.clone(), agent.clone(), None))
+        .expect("the shared agent joins");
+    (core, mock, space_a, space_b, agent, dir)
+}
+
+/// **A name already used for notes about another space is not written
+/// through.** Names are unique per owner, and a shared agent's `space` blocks
+/// are about different spaces: the one about space A is not loaded in space B,
+/// so reusing its name there is not a revision the model can see it making.
+/// Written through, it would replace A's notes with B's, in a block that still
+/// lives in A and never loads in B, under a receipt saying "this space".
+#[test]
+fn a_space_block_is_not_overwritten_from_another_space() {
+    run(|| {
+        let script = tool_script();
+        let (core, mock, space_a, space_b, agent, _dir) =
+            a_shared_agent_with_a_plan_in_its_first_space(&script);
+
+        script_remember(
+            &script,
+            serde_json::json!({ "block": "plan", "text": "Migrate the billing tables." }),
+        );
+        turn(&core, "What is the plan here?", Some(space_b));
+
+        let result = last_tool_result(&mock);
+        assert!(
+            result.starts_with("error: you already use the name `plan` for notes about another"),
+            "the model is told, and can choose another name: {result}"
+        );
+        let held = blocks(&core, &agent);
+        assert_eq!(held.len(), 1, "nothing was added: {held:#?}");
+        assert_eq!(held[0].space_id, space_a);
+        assert_eq!(
+            held[0].text, "Ship the parser first.",
+            "space A's notes are untouched"
+        );
+        assert_eq!(held[0].revisions.len(), 1, "and gained no revision");
+    });
+}
+
+/// **A shared agent's core block revised from another space stays core.** The
+/// scope argument defaults to `space`, so a revision that does not repeat
+/// `core` is the ordinary one — and a `core` block living in the notebook,
+/// relabelled `space`, would stop loading everywhere but the notebook.
+#[test]
+fn a_core_block_revised_without_a_scope_stays_core() {
+    run(|| {
+        let script = tool_script();
+        let (core, mock, space_a, space_b, agent, _dir) =
+            a_shared_agent_with_a_plan_in_its_first_space(&script);
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "You prefer terse answers.",
+                "scope": "core",
+            }),
+        );
+        turn(&core, "Keep it short.", Some(space_a.clone()));
+
+        script_remember(
+            &script,
+            serde_json::json!({ "block": "about you", "text": "You prefer bullet points." }),
+        );
+        turn(&core, "Lists, please.", Some(space_b));
+        let result = last_tool_result(&mock);
+        assert!(
+            result.starts_with("Revised `about you` (core, revision 2).")
+                && result.contains("It stays a core note"),
+            "the receipt says what the block is: {result}"
+        );
+
+        let about = blocks(&core, &agent)
+            .into_iter()
+            .find(|b| b.name == "about you")
+            .expect("the core block");
+        assert_eq!(about.scope, "core");
+        assert_eq!(about.text, "You prefer bullet points.");
+
+        turn(&core, "Still here?", Some(space_a));
+        let body = mock.chat_bodies().pop().expect("space A's request");
+        assert!(
+            flat_messages(&body)[0]
+                .1
+                .contains("--- about you (core) ---\nYou prefer bullet points."),
+            "and it still loads in the first space"
+        );
+    });
+}
+
 /// The discovery tool: attached only for a global agent, bounded by
 /// membership, and it round-trips through the real turn loop.
 #[test]

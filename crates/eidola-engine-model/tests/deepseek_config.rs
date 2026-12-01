@@ -243,6 +243,23 @@ fn unknown_keys_and_unsupported_values_are_refused() {
         )
         .is_err()
     );
+    // The drafter's noise token must be a token, and its target layers a
+    // list in layer order without repeats (the order its input is laid out in).
+    assert!(set(&["text_config", "dspark_noise_token_id"], json!(129280)).is_err());
+    assert!(
+        set(
+            &["text_config", "dspark_target_layer_ids"],
+            json!([38, 37, 39])
+        )
+        .is_err()
+    );
+    assert!(
+        set(
+            &["text_config", "dspark_target_layer_ids"],
+            json!([37, 37, 39])
+        )
+        .is_err()
+    );
     // Fewer candidates than the top-k would leave the selection short.
     assert!(set(&["text_config", "candidate_topk_blocks"], json!(64)).is_err());
     let mut flat = inference();

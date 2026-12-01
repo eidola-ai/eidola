@@ -42,7 +42,7 @@ Config parsing, mmapped safetensors loader with SHA-256 manifest, exact dequanti
 - Text M-RoPE: partial NeoX on first 64/256 dims, BF16 per op; contiguous GQA (`h / 3` DeltaNet, `h / 6` attention).
 - Conv history starts zero holding raw projections (tap 3 = current); `β` is BF16, `α` is f32.
 - State `S[h][i][j]` (key-major) decays **before** read; queries scale by `128^-0.5` after L2 norm (eps inside root).
-- FP8 activation scale is `amax / 448`; MTP input is `[normed embed || normed hidden]`; vision tokens refused.
+- FP8 activation scale is `amax / 448`; MTP input is `[normed embed || normed hidden]`; vision placeholders embed their own rows (no vision path); ids past the vocabulary are refused.
 - **Qwen3.5:** BF16 weights, tied `lm_head`, F32 `A_log`/gated-norm weights round to BF16 at load.
 
 ## Verification and goldens

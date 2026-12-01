@@ -192,6 +192,13 @@ pub(crate) enum MemoryRefusal {
     /// the source it names, written into the same column a delegation's ending
     /// rides, and readers tell the two apart by prefix alone.
     ReservedAnnotation,
+    /// The owner already holds a block of this name about **another** space —
+    /// one this turn does not load. Names are unique per owner, so writing it
+    /// here could only overwrite notes about somewhere else, which the model
+    /// cannot see and did not mean to replace.
+    NameHeldElsewhere {
+        name: String,
+    },
 }
 
 impl std::fmt::Display for MemoryRefusal {
@@ -229,6 +236,11 @@ impl std::fmt::Display for MemoryRefusal {
                  record of how a delegated conversation ended. Say it in your own words instead",
                 crate::subspace_driver::DELEGATION_END_PREFIX
             ),
+            Self::NameHeldElsewhere { name } => write!(
+                f,
+                "you already use the name `{name}` for notes about another conversation, which \
+                 are not shown here — nothing was written. Choose a different name for this one"
+            ),
             Self::TooManyBlocks { existing } => write!(
                 f,
                 "you already hold the maximum of {MAX_MEMORY_BLOCKS} memory blocks ({}). Revise \
@@ -243,7 +255,12 @@ impl std::fmt::Display for MemoryRefusal {
 #[derive(Clone, Debug)]
 pub(crate) struct MemoryWrite {
     pub name: String,
+    /// The block's scope after this revision — which is not always the one
+    /// asked for (see `scope_kept`).
     pub scope: String,
+    /// The call asked for another scope and the block kept its own: a `core`
+    /// block revised from a space it does not live in stays `core`.
+    pub scope_kept: bool,
     /// 1-based generation number of the revision just written.
     pub revision: usize,
     /// How many blocks the owner holds now.
@@ -467,6 +484,23 @@ impl Inner {
 
         let owned = db::memory_blocks_owned(&conn, owner_participant_id).await?;
         let existing = owned.iter().find(|b| b.name == name).cloned();
+        // **A block is revised only from where it is shown** — the loading
+        // rule's own predicate (`db::participant_memory`): a `core` block, or
+        // one about this space. Names are unique per owner, but a global
+        // agent's `space` blocks are about different spaces, and one about
+        // somewhere else is not loaded here: the model cannot see it, so
+        // reusing its name is not a revision of it. Written through, it would
+        // replace notes about another conversation with notes about this one,
+        // in a block that will not load here, under a receipt saying "this
+        // space". Refused before anything is written, like every refusal.
+        if let Some(b) = &existing
+            && b.scope != SCOPE_CORE
+            && b.space_id != space_id
+        {
+            return Ok(MemoryOutcome::Refused(MemoryRefusal::NameHeldElsewhere {
+                name,
+            }));
+        }
         if existing.is_none() && owned.len() >= MAX_MEMORY_BLOCKS {
             return Ok(MemoryOutcome::Refused(MemoryRefusal::TooManyBlocks {
                 existing: owned.into_iter().map(|b| b.name).collect(),
@@ -491,6 +525,18 @@ impl Inner {
                 .unwrap_or_else(|| space_id.to_string())
         } else {
             space_id.to_string()
+        };
+
+        // **And a revision keeps it shown here.** A `core` block that lives
+        // elsewhere — a global's, in its notebook — cannot be relabelled
+        // `space` from this space: the label means "about where it lives", so
+        // the block would stop loading here and everywhere but its notebook.
+        // The scope argument defaults to `space`, so a revision that simply
+        // did not repeat it is the ordinary way to get here; it stays `core`,
+        // and the receipt says so.
+        let scope = match &existing {
+            Some(b) if b.space_id != space_id => b.scope.clone(),
+            _ => req.scope.clone(),
         };
 
         let now = now_ms();
@@ -518,8 +564,11 @@ impl Inner {
         // scope read above is not liveness. Asked out here it would be another
         // read-then-write window; asked in there, no retirement can commit
         // between the question and the answer, and a refusal leaves nothing at
-        // all (Codex review, PR #279).
-        conn.execute("BEGIN", ()).await.map_err(AppError::db)?;
+        // all (Codex review, PR #279). And the transaction reserves the
+        // writer before that read (`db::begin_write`): a deferred one would
+        // read, lose the race to a retirement committing meanwhile, and fail
+        // its first write on a stale snapshot rather than wait its turn.
+        db::begin_write(&conn).await?;
         let written: Result<Option<usize>, AppError> = async {
             if !db::participant_is_live(&conn, owner_participant_id).await? {
                 return Ok(None);
@@ -578,7 +627,7 @@ impl Inner {
 
             let blocks = match &existing {
                 Some(b) => {
-                    db::touch_memory_block(&conn, &b.item_id, &req.scope, now).await?;
+                    db::touch_memory_block(&conn, &b.item_id, &scope, now).await?;
                     owned.len()
                 }
                 None => {
@@ -624,7 +673,8 @@ impl Inner {
 
         Ok(MemoryOutcome::Written(Box::new(MemoryWrite {
             name,
-            scope: req.scope,
+            scope_kept: scope != req.scope,
+            scope,
             revision,
             blocks,
             unknown_handles: req.unknown_handles,
@@ -811,6 +861,12 @@ pub(crate) fn write_receipt(w: &MemoryWrite) -> String {
             w.name, w.revision, w.blocks
         )
     };
+    if w.scope_kept {
+        out.push_str(
+            " It stays a core note: it does not live in this space, so it cannot become a note \
+             about it.",
+        );
+    }
     if !w.unknown_handles.is_empty() {
         out.push_str(&format!(
             " These handles are not in this space, so they were not recorded as sources: {}.",
@@ -903,6 +959,7 @@ mod tests {
         let receipt = write_receipt(&MemoryWrite {
             name: "plan".into(),
             scope: SCOPE_SPACE.into(),
+            scope_kept: false,
             revision: 2,
             blocks: 3,
             unknown_handles: vec!["#zzzzzzz".into()],

@@ -314,7 +314,14 @@ impl DsModel {
     /// The table rows Engram layer `slot` (index in the config's Engram
     /// layers) reads for the position whose token is the last of `history`:
     /// the sequence from its start, or at least its last `max_ngram` tokens.
+    /// A token past the vocabulary is refused.
     pub fn engram_rows(&self, slot: usize, history: &[u32], position: usize) -> Result<Vec<u64>> {
+        let vocab = self.config().vocab_size;
+        if let Some(&t) = history.iter().find(|&&t| t as usize >= vocab) {
+            return Err(Error::Input(format!(
+                "token {t} is outside the vocabulary of {vocab}"
+            )));
+        }
         match (&self.config().engram, &self.hasher) {
             (Some(spec), Some(hasher)) => Ok(hasher.rows(&spec.layers[slot], history, position)),
             _ => Err(Error::Input(

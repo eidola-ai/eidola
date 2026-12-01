@@ -203,12 +203,46 @@ pub const MAX_ATTEMPTS_PER_TAIL: u32 = 3;
 /// a blip and hammering an upstream that is away, not a backoff schedule.
 const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// The longest a room's task waits between two failed passes, and the
+/// live-room enumeration between two failed attempts.
+const MAX_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long a room's task waits after its `failures`-th consecutive failed
+/// pass (counting from 1), and how long the live-room enumeration waits after
+/// its `failures`-th consecutive failure (see `Inner::rearm_live_subspaces`).
+///
+/// **The meter's own path keeps the short pause; only what the meter cannot
+/// see backs off.** A walk that fails after claiming is bounded by
+/// [`MAX_ATTEMPTS_PER_TAIL`]: at most that many failed walks and one failed
+/// delivery of the ending they decided, after which the next pass is refused
+/// and the task retires. A task still failing past that is failing *before* it
+/// reaches the meter — the room's own rows could not be read — and nothing
+/// about that circuit counts its passes, so it would otherwise retry at
+/// [`RETRY_PAUSE`] for as long as the fault lasted. It costs no money (nothing
+/// is sent before those reads), but it spins, so each further failure doubles
+/// the pause, up to [`MAX_RETRY_PAUSE`]; it still retries, because this task
+/// may be the only thing that will ever pick the room up.
+fn retry_pause(failures: u32) -> std::time::Duration {
+    let excess = failures.saturating_sub(MAX_ATTEMPTS_PER_TAIL + 1);
+    RETRY_PAUSE
+        .saturating_mul(1u32.checked_shl(excess).unwrap_or(u32::MAX))
+        .min(MAX_RETRY_PAUSE)
+}
+
 /// How many times the owner may retry a report whose generation was
 /// withdrawn at persist because a finding or the attach target moved while
 /// the model request was in flight. The cascade has already finished; these
 /// are extra report turns, not extra walks. Past this the ending is kept and
 /// the room waits to be armed again, so a reader who keeps regenerating
 /// cannot bill an unbounded number of reports and cannot force a re-cascade.
+///
+/// **A withdrawal needs a write, so a retry needs one too.** Every attempt
+/// resolves its attach target and its findings to the generations the
+/// transcript shows immediately before the request, and persist withdraws a
+/// report only when one of those is no longer what it shows — which nothing
+/// but a write landing during the request can bring about. A room nobody is
+/// editing is therefore delivered by its first attempt, on this wake or the
+/// next, and never pays for a refusal it could have predicted.
 const MAX_REPORT_ATTEMPTS: u32 = 3;
 
 /// How long a delegation holds out for the post it was opened from to be
@@ -728,6 +762,7 @@ impl Inner {
         let space_id = space_id.to_string();
         crate::rt::spawn(async move {
             let mut arm = arm;
+            let mut failures: u32 = 0;
             loop {
                 // **The queue is here, behind the registry claim and in front
                 // of the walk** ([`MAX_CONCURRENT_WALKS`]). Claiming the room
@@ -800,9 +835,13 @@ impl Inner {
                 }
                 if failed {
                     // A pause between attempts, so a room whose upstream is
-                    // briefly away is retried rather than hammered. Short,
-                    // because the meter is only three deep.
-                    crate::rt::sleep(RETRY_PAUSE).await;
+                    // briefly away is retried rather than hammered. Short
+                    // while the meter is counting, longer once it cannot be
+                    // ([`retry_pause`]).
+                    failures = failures.saturating_add(1);
+                    crate::rt::sleep(retry_pause(failures)).await;
+                } else {
+                    failures = 0;
                 }
             }
         });
@@ -844,11 +883,14 @@ impl Inner {
     /// brief for the life of the process. The spawn record is consumed only by
     /// an enumeration that succeeded, so a retry finds it intact and still
     /// growing, and the ordering above holds of the attempt that finally
-    /// answers. The caller sits out each pause, which is safe where blocking
-    /// usually is not: the supervisor's bus traffic surfaces as lag if it
-    /// overflows the wait, and lag recovery re-asks this very question of
-    /// every live room.
+    /// answers. The pause is [`retry_pause`]'s: a blip is ridden out at the
+    /// short pause, and a fault that persists is retried ever less often, up
+    /// to the ceiling, rather than warned about several times a second. The
+    /// caller sits out each pause, which is safe where blocking usually is
+    /// not: the supervisor's bus traffic surfaces as lag if it overflows the
+    /// wait, and lag recovery re-asks this very question of every live room.
     pub(crate) async fn rearm_live_subspaces(self: &Arc<Self>, arm: Arm) {
+        let mut failures = 0u32;
         loop {
             let rooms = async {
                 let conn = self.db_conn().await?;
@@ -894,7 +936,14 @@ impl Inner {
                         "warning: delegated conversations could not be enumerated \
                          (will retry): {e}"
                     );
-                    crate::rt::sleep(RETRY_PAUSE).await;
+                    failures = failures.saturating_add(1);
+                    let pause = retry_pause(failures);
+                    #[cfg(feature = "test-support")]
+                    self.enumeration_pauses
+                        .lock()
+                        .expect("enumeration pauses lock")
+                        .push(pause);
+                    crate::rt::sleep(pause).await;
                 }
             }
         }
@@ -1095,11 +1144,24 @@ impl Inner {
         // The claim is asked *after* the outstanding check, so a settled room
         // costs no attempt and a room that is genuinely stuck cannot spend
         // forever.
+        // Admission and insertion share archival's gate, so a walk paused
+        // during its opening reads cannot recreate a closed room's ledger.
+        let admission = self.space_lifecycle.read().await;
+        let conn = self.db_conn().await?;
+        if !db::get_space(&conn, &space_id)
+            .await?
+            .is_some_and(|space| space.archived_at.is_none())
+        {
+            self.end_anchor_wait(&space_id);
+            return Ok(Report::Settled);
+        }
+        drop(conn);
         let remembered = self.remembered_ending(&space_id, &tail);
         let decided_and_final = remembered
             .as_ref()
             .is_some_and(|(end, _)| !matches!(end, DelegationEnd::TurnFailed { .. }));
         let claimed = !decided_and_final && self.claim_walk(&space_id, &tail);
+        drop(admission);
         let walked = if decided_and_final {
             remembered.expect("checked just above")
         } else if claimed {
@@ -1787,9 +1849,19 @@ impl Inner {
                         // anchor is then the right attachment because there is
                         // nothing for the report to sit beneath.
                         None if arm == Arm::Signal => return Ok(Report::Waiting),
+                        // **The anchor is a generation, and the reply goes to
+                        // the one the parent shows.** It was fixed at the
+                        // spawn, and an edit or regeneration since supersedes
+                        // it; persist refuses a reply under a superseded
+                        // generation, so attaching to the spawn-time id would
+                        // be refused on every attempt — each one a billed
+                        // request — and the room would wait to be woken to
+                        // bill them again. The anchor's visible tip is what a
+                        // reader sees there; with none, the parent's tail, as
+                        // a finding with none falls back.
                         None => {
                             self.end_anchor_wait(&sub.id);
-                            Some(anchor.to_string())
+                            Self::visible_fallback(&conn, &sub.parent_space_id, anchor).await?
                         }
                     }
                 }
@@ -2044,8 +2116,9 @@ impl Inner {
     /// always had. Ending it here is what removes the standing one.
     ///
     /// **Every per-room record this process holds is released here, for that
-    /// one reason** — the anchor wait being the one there is. Anything added
-    /// later belongs here too: an archived room no longer takes
+    /// one reason** — both the anchor wait and the walk ledger. Walk claims
+    /// share the archival gate, and ending updates only touch existing entries,
+    /// so a running walk cannot recreate the ledger. An archived room never takes
     /// `drive_subspace`'s terminal exits, so a record cleared only there leaks
     /// for the life of a long-lived GUI that opens and archives delegations.
     /// Which turn opened a room is *not* among them, because it is not held in
@@ -2058,6 +2131,10 @@ impl Inner {
     /// here, so none of them has to know what a room keeps.
     pub(crate) fn close_rooms(&self, space_ids: &[String]) {
         for id in space_ids {
+            self.subspace_walks
+                .lock()
+                .expect("walk map poisoned")
+                .remove(id);
             self.end_anchor_wait(id);
             self.bus.emit(Change::Space(id.clone()));
         }
@@ -2250,6 +2327,22 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The meter's path keeps the short pause; a task failing past it backs
+    /// off.** A claimed walk fails at most [`MAX_ATTEMPTS_PER_TAIL`] times
+    /// and its decided ending's delivery once more; anything still failing
+    /// failed before it could claim, and nothing else bounds it.
+    #[test]
+    fn a_room_failing_before_its_meter_backs_off_to_a_ceiling() {
+        let meter_path = MAX_ATTEMPTS_PER_TAIL + 1;
+        for failures in 1..=meter_path {
+            assert_eq!(retry_pause(failures), RETRY_PAUSE, "failure {failures}");
+        }
+        assert_eq!(retry_pause(meter_path + 1), RETRY_PAUSE * 2);
+        assert_eq!(retry_pause(meter_path + 2), RETRY_PAUSE * 4);
+        assert_eq!(retry_pause(meter_path + 20), MAX_RETRY_PAUSE);
+        assert_eq!(retry_pause(u32::MAX), MAX_RETRY_PAUSE);
+    }
 
     /// **A turn refused for a hold past what one denomination pays could not
     /// be paid for**, and the report says so as funding: the kind, not the

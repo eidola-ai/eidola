@@ -17,7 +17,8 @@
 //! 3. **Waiting sequences**, oldest arrival first, if nothing was preempted this step:
 //!    admitted while a slot, budget, and KV for their first chunk are available. Admission
 //!    is strictly first-come-first-served: the first request that does not fit blocks those
-//!    behind it (no starvation of long prompts).
+//!    behind it (no starvation of long prompts). One that would be a decode row the
+//!    step's remaining budget cannot hold waits without being admitted at all.
 //! 4. The batch is padded to the smallest captured [`Bucket`](crate::spec::Bucket) and
 //!    executed together with all pending maintenance and table updates.
 //! 5. **Commit.** Produced tokens are appended; the sequence finishes on an EOS or stop
@@ -205,6 +206,16 @@ struct Sequence {
     arrival: u64,
     cached_prompt_tokens: Option<u32>,
     preemptions: u32,
+}
+
+/// Whether a row's reservations fit, or the kind of pool that refused them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    Yes,
+    /// A KV pool has no block for it.
+    Kv,
+    /// Its blocks fit; the state pool has no buffer for a state it must store.
+    State,
 }
 
 #[derive(Debug)]
@@ -401,7 +412,7 @@ impl<E: Executor> Engine<E> {
         if req.max_tokens == 0 {
             return Err(SubmitError::ZeroMaxTokens);
         }
-        if req.prompt.len() as u32 >= self.spec.max_model_len {
+        if req.prompt.len() >= self.spec.max_model_len as usize {
             return Err(SubmitError::TooLong);
         }
         if self.seqs.contains_key(&req.id) {
@@ -585,9 +596,28 @@ impl<E: Executor> Engine<E> {
                     None => seq.req.required_cached_tokens,
                     Some(_) => 0,
                 };
-                if required > 0 && self.kv.lookup(&seq.lineage, &seq.tokens, now) < required {
-                    events.push(self.refuse_prefix(arrival, id));
-                    continue;
+                let mut hit = None;
+                if required > 0 {
+                    let found = self.kv.lookup(&seq.lineage, &seq.tokens, now);
+                    if found < required {
+                        events.push(self.refuse_prefix(arrival, id));
+                        continue;
+                    }
+                    hit = Some(found);
+                }
+                // A request whose hit leaves only its last token is a decode row from
+                // its first step, which runs whole or not at all. When the step has no
+                // room left for it, it waits untouched: admitting it would take a slot,
+                // promote and decrypt its hit and stamp its entries used, only to give
+                // all of it back. The hit is the one the same pure lookup reports.
+                let len = seq.tokens.len() as u32;
+                if len > 1
+                    && (len - 1).is_multiple_of(self.spec.block_size)
+                    && 1 + self.decode_drafts(len, k) > budget
+                    && hit.unwrap_or_else(|| self.kv.lookup(&seq.lineage, &seq.tokens, now))
+                        == len - 1
+                {
+                    break;
                 }
                 let Some(cached) = self.kv.admit(
                     id,
@@ -610,9 +640,17 @@ impl<E: Executor> Engine<E> {
                     self.kv.release(id, Release::Preempt, now);
                     break;
                 };
+                let drafting = k;
+                let drafts: Vec<u32> = planned.iter().map(|p| p.entry.num_drafts).collect();
                 if !self.allocate_row(id, &mut entry, &mut cost, &mut planned, &mut budget, &mut k)
                 {
                     self.kv.release(id, Release::Preempt, now);
+                    // Drafts shed to make room for a request that is not admitted after
+                    // all bought nothing: the planned rows take theirs back. Planning
+                    // ends here, so `k` has no later reader.
+                    if k < drafting {
+                        self.restore_drafts(&mut planned, &drafts);
+                    }
                     if self.running.is_empty() && planned.is_empty() {
                         // Nothing else holds memory: it can never be admitted.
                         self.waiting.remove(&arrival);
@@ -686,12 +724,14 @@ impl<E: Executor> Engine<E> {
     /// Anything beyond that is optional and is given up, in this order, each step
     /// followed by a retry:
     ///
-    /// 1. **Drafts, across the whole step.** The first time a row does not fit, the step
-    ///    stops speculating: every row already planned gives back its draft reservation
-    ///    ([`KvManager::shrink`], its budget returned), this row drops its own, and later
-    ///    rows plan with none (`k` becomes 0). Revoking all at once keeps the
-    ///    all-or-nothing rule (a row drafts `k` or nothing) and makes a step under
-    ///    pressure a uniform plain decode.
+    /// 1. **Drafts, across the whole step**, when a KV pool is what refused the row. The
+    ///    first time a row's blocks do not fit, the step stops speculating: every row
+    ///    already planned gives back its draft reservation ([`KvManager::shrink`], its
+    ///    budget returned), this row drops its own, and later rows plan with none (`k`
+    ///    becomes 0). Revoking all at once keeps the all-or-nothing rule (a row drafts
+    ///    `k` or nothing) and makes a step under pressure a uniform plain decode. A row
+    ///    only the state pool refused sheds no drafts: a draft holds no state buffer, so
+    ///    giving drafts up could not make room for it.
     /// 2. **The prefill chunk**, cut to the minimum progress unit.
     /// 3. **This sequence's retention** ([`KvManager::unpin`]): the windows it keeps at its
     ///    branch and regeneration points for later requests' hits, which the sequence
@@ -711,15 +751,12 @@ impl<E: Executor> Engine<E> {
         budget: &mut u32,
         k: &mut u32,
     ) -> bool {
-        let fits = |kv: &mut KvManager, e: &SeqEntry| {
-            kv.allocate(id, e.context_len + e.num_tokens + e.num_drafts)
-                && kv.reserve_state(id, e.context_len + e.num_tokens)
+        let refused = match self.fit(id, entry) {
+            Fit::Yes => return true,
+            refused => refused,
         };
-        if fits(&mut self.kv, entry) {
-            return true;
-        }
         // 1. Drafts, step-wide.
-        if *k > 0 || entry.num_drafts > 0 {
+        if refused == Fit::Kv && (*k > 0 || entry.num_drafts > 0) {
             *k = 0;
             for p in planned.iter_mut().filter(|p| p.entry.num_drafts > 0) {
                 self.kv
@@ -729,7 +766,7 @@ impl<E: Executor> Engine<E> {
             }
             *cost -= entry.num_drafts;
             entry.num_drafts = 0;
-            if fits(&mut self.kv, entry) {
+            if self.fit(id, entry) == Fit::Yes {
                 return true;
             }
         }
@@ -740,12 +777,49 @@ impl<E: Executor> Engine<E> {
             *cost -= entry.num_tokens - unit;
             entry.num_tokens = unit;
             entry.sample = entry.context_len + unit == len;
-            if fits(&mut self.kv, entry) {
+            if self.fit(id, entry) == Fit::Yes {
                 return true;
             }
         }
         // 3. This sequence's branch and regeneration retention.
-        self.kv.unpin(id) && fits(&mut self.kv, entry)
+        self.kv.unpin(id) && self.fit(id, entry) == Fit::Yes
+    }
+
+    /// Gives the planned rows back the draft reservations `drafts` records, row for row,
+    /// after a step-wide shed that admitted nothing. The blocks the shed returned are
+    /// still free (the request they were shed for has released everything it mapped),
+    /// so every row maps its own again; were one not to, all stay plain, as a step
+    /// drafts uniformly.
+    fn restore_drafts(&mut self, planned: &mut [Planned], drafts: &[u32]) {
+        let extent = |p: &Planned| p.entry.context_len + p.entry.num_tokens;
+        for (i, (p, &d)) in planned.iter().zip(drafts).enumerate() {
+            if d > 0 && !self.kv.allocate(p.id, extent(p) + d) {
+                for (q, _) in planned[..i].iter().zip(drafts).filter(|(_, d)| **d > 0) {
+                    self.kv.shrink(q.id, extent(q));
+                }
+                return;
+            }
+        }
+        for (p, &d) in planned.iter_mut().zip(drafts) {
+            p.entry.num_drafts = d;
+        }
+    }
+
+    /// Maps the blocks of row `e` and reserves its state buffers, or holds nothing new
+    /// and says which pool refused. A row whose blocks fit and whose state buffers do
+    /// not gives the blocks back, so a smaller retry maps only what it needs.
+    fn fit(&mut self, id: RequestId, e: &SeqEntry) -> Fit {
+        if !self
+            .kv
+            .allocate(id, e.context_len + e.num_tokens + e.num_drafts)
+        {
+            return Fit::Kv;
+        }
+        if self.kv.reserve_state(id, e.context_len + e.num_tokens) {
+            return Fit::Yes;
+        }
+        self.kv.shrink(id, e.context_len);
+        Fit::State
     }
 
     /// Plans the row for a running (or just admitted) sequence within `budget` query tokens.
@@ -760,11 +834,10 @@ impl<E: Executor> Engine<E> {
             // `computed + drafts` and the output may grow by `drafts + 1`. Never draft
             // from position 0 either: there is no earlier state to draft from (seam rule
             // in `executor.rs`).
-            let room = self.spec.max_model_len.saturating_sub(len);
             let d = if computed == 0 {
                 0
             } else {
-                k.min(room.saturating_sub(1))
+                self.decode_drafts(len, k)
             };
             (1, d)
         } else {
@@ -789,6 +862,13 @@ impl<E: Executor> Engine<E> {
             self.entry(id, computed, num_tokens, num_drafts, sample),
             cost,
         ))
+    }
+
+    /// The drafts of a decode row past position 0 for a sequence of `len` known tokens,
+    /// when a step drafts `k`.
+    fn decode_drafts(&self, len: u32, k: u32) -> u32 {
+        let room = self.spec.max_model_len.saturating_sub(len);
+        k.min(room.saturating_sub(1))
     }
 
     fn entry(&self, id: RequestId, computed: u32, n: u32, drafts: u32, sample: bool) -> SeqEntry {
@@ -873,10 +953,35 @@ impl<E: Executor> Engine<E> {
         };
         let out = self.exec.execute(&step)?;
         self.stats.steps += 1;
-        self.stats.forward_steps += 1;
-        self.stats.step_rows += u64::from(rows);
-        // A padded logit row has no token: an executor that returns one has broken the
-        // seam contract, and nothing it produced in this step is committed.
+        if rows > 0 {
+            self.stats.forward_steps += 1;
+            self.stats.step_rows += u64::from(rows);
+        }
+        // An executor that returns rows of another shape than the step asked for (one
+        // token to `1 + num_drafts` for a row that samples, none for any other), or a
+        // padded logit row, which has no token, has broken the seam contract: nothing it
+        // produced in this step is committed.
+        if out.num_tokens.len() != planned.len() {
+            return Err(ExecutorError(format!(
+                "returned {} rows for a step of {}",
+                out.num_tokens.len(),
+                planned.len()
+            )));
+        }
+        for (row, p) in planned.iter().enumerate() {
+            let n = out.num_tokens[row];
+            let (least, most) = if p.entry.sample {
+                (1, 1 + p.entry.num_drafts)
+            } else {
+                (0, 0)
+            };
+            let end = row * out.stride as usize + n as usize;
+            if n < least || n > most || (n > 0 && (n > out.stride || end > out.tokens.len())) {
+                return Err(ExecutorError(format!(
+                    "returned {n} tokens for a row that produces {least} to {most}"
+                )));
+            }
+        }
         let limit = self.spec.sampleable_vocab_size;
         for row in 0..planned.len() {
             if let Some(&t) = out.row(row).iter().find(|&&t| t >= limit) {
