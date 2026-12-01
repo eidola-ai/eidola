@@ -299,3 +299,37 @@ fn dropping_the_executor_frees_only_constants_unzeroed() {
     assert!(constants > 0, "the weights are not zeros");
     assert_eq!(dirty(&used), constants);
 }
+
+/// On a failed device the scrub still zeroes the host tier, whose memory nothing else
+/// zeroes before it is freed, and reports the device's error. The device's own memory is
+/// left as it was, which is what shows the device calls failed.
+#[test]
+fn a_failed_device_still_has_its_host_tier_zeroed() {
+    let Some(lib) = qwen_common::library() else {
+        return;
+    };
+    let dev = qwen_common::host_device(lib);
+    let counters = dev.counters();
+    let mut ex = executor(dev, 3, 4);
+    used(&mut ex);
+    counters.set_failed(true);
+    assert!(ex.scrub_all().is_err(), "the device's error is reported");
+    counters.set_failed(false);
+    assert!(
+        !ex.block_is_zero(0, 3),
+        "the device's memory was not reached"
+    );
+    let spec = ex.spec().clone();
+    let state = spec.state.as_ref().expect("state");
+    for (g, group) in (0..).zip(&spec.kv_groups) {
+        assert!(
+            (1..group.host_blocks).all(|h| ex.host_block_is_zero(g, h)),
+            "group {g}: the host tier is zero"
+        );
+    }
+    let pool = ex.state_pool_index();
+    assert!(
+        (1..state.host_buffers).all(|h| ex.host_block_is_zero(pool, h)),
+        "the state's host tier is zero"
+    );
+}

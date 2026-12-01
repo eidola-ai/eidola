@@ -1978,7 +1978,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     /// the idle scrub covers, the KV pools with their taps (live plaintext KV included),
     /// the state buffers, every slot's live image, tail and kept states, and the host
     /// tier. Every block, buffer and slot is left as a new executor's: for teardown
-    /// (dropping the executor runs it) and tests.
+    /// (dropping the executor runs it) and tests. On a device error the host tier is
+    /// still zeroed, and the first error is returned.
     pub fn scrub_all(&mut self) -> Result<()> {
         let mut ranges = self.idle_ranges();
         for p in &self.pools {
@@ -1996,33 +1997,36 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         ] {
             ranges.push((a.addr, a.bytes));
         }
+        let mut device = Ok(());
         for (a, n) in ranges {
             // SAFETY: ranges of live allocations of this executor.
-            unsafe { self.dev.zero(a, n)? };
+            device = device.and(unsafe { self.dev.zero(a, n) });
         }
-        self.dev.synchronize()?;
+        // The host tier is zeroed even when the device failed (a failed device runs no
+        // copy): nothing else can zero this memory before it is freed.
+        let drained = self.dev.synchronize();
         for h in self.host_pools.iter().chain(&self.host_states) {
-            // SAFETY: the whole host allocation; the queue has drained, so no copy
-            // reads or writes it.
+            // SAFETY: the whole host allocation; the queue has drained, or the device
+            // failed and runs nothing, so no copy reads or writes it.
             unsafe { std::ptr::write_bytes(h.ptr, 0, h.bytes) };
         }
+        for flags in &mut self.host_kv_encrypted {
+            flags.fill(false);
+        }
+        self.host_state_encrypted.fill(false);
+        self.host_state_tags.fill(0);
+        device.and(drained)?;
         for slot in &mut self.tables {
             for g in slot {
                 g.fill(NULL_BLOCK);
             }
         }
         self.slots.fill(SlotRec::default());
-        for flags in self
-            .kv_encrypted
-            .iter_mut()
-            .chain(&mut self.host_kv_encrypted)
-        {
+        for flags in &mut self.kv_encrypted {
             flags.fill(false);
         }
         self.state_encrypted.fill(false);
-        self.host_state_encrypted.fill(false);
         self.state_tags.fill(0);
-        self.host_state_tags.fill(0);
         self.had_rows = false;
         Ok(())
     }
@@ -2187,8 +2191,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
 }
 
 /// Dropping the executor zeroes everything [`QwenCudaExecutor::scrub_all`] covers before
-/// the memory is freed. Best effort: on a failed device the writes fail too, and the
-/// memory is freed as it is.
+/// the memory is freed. Best effort: on a failed device the device writes fail too, and
+/// device memory is freed as it is; the host tier is zeroed all the same.
 impl<D: QwenDevice> Drop for QwenCudaExecutor<D> {
     fn drop(&mut self) {
         let _ = self.scrub_all();

@@ -1658,8 +1658,8 @@ impl Executor for DsCudaExecutor {
 
 impl Drop for DsCudaExecutor {
     /// Zeroes every pool, table, state and scratch buffer and the host tier before the
-    /// memory is freed:
-    /// best effort, since on a failed device the writes fail too.
+    /// memory is freed. Best effort: on a failed device the device writes fail too, and
+    /// device memory is freed as it is; the host tier is zeroed all the same.
     fn drop(&mut self) {
         for n in [&mut self.encoder, &mut self.decoder] {
             let _ = n.scrub_all();
@@ -1674,6 +1674,7 @@ mod tests {
     use eidola_engine_model::deepseek::config_of;
 
     use super::super::host::HostDevice;
+    use super::super::kernels::DsKernels;
     use super::super::support::tests::fixture_dir;
     use super::super::weights::{Form, weight_bytes};
     use super::*;
@@ -1704,6 +1705,14 @@ mod tests {
     }
 
     fn executor_with(change: impl FnOnce(&mut DsCudaExecutorConfig)) -> DsCudaExecutor {
+        executor_on(Box::new(HostDevice), Box::new(HostDevice), change)
+    }
+
+    fn executor_on(
+        encoder: Box<dyn Device>,
+        decoder: Box<dyn Device>,
+        change: impl FnOnce(&mut DsCudaExecutorConfig),
+    ) -> DsCudaExecutor {
         let mut cfg = config();
         change(&mut cfg);
         let dir = fixture_dir();
@@ -1713,15 +1722,7 @@ mod tests {
         let map = golden.get(name).unwrap().to_i64(name).unwrap();
         let map = map.into_iter().map(|t| u32::try_from(t).unwrap()).collect();
         let c = config_of(&store).unwrap();
-        DsCudaExecutor::with_devices(
-            Box::new(HostDevice),
-            Box::new(HostDevice),
-            &store,
-            &c,
-            Some(map),
-            &cfg,
-        )
-        .unwrap()
+        DsCudaExecutor::with_devices(encoder, decoder, &store, &c, Some(map), &cfg).unwrap()
     }
 
     fn step(x: &DsCudaExecutor) -> StepInput {
@@ -2285,6 +2286,152 @@ mod tests {
                         .iter()
                         .all(|w| *w == 0)
                 );
+            }
+        }
+    }
+
+    /// The host device, every memory call and wait of it failing while `failed` is set,
+    /// as on a CUDA context that has failed; host memory the caller writes itself is
+    /// untouched.
+    struct Failing {
+        inner: HostDevice,
+        failed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Failing {
+        fn live(&self) -> Result<()> {
+            if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
+                Err(CudaError::new("the device is failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    // SAFETY (every unsafe method): the caller's, passed on unchanged.
+    impl Device for Failing {
+        fn select_gemm(&mut self, form: GemmForm) -> Result<()> {
+            self.inner.select_gemm(form)
+        }
+        fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn std::any::Any>)> {
+            self.inner.alloc(bytes)
+        }
+        unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.zero(addr, bytes) }
+        }
+        unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.upload(addr, src) }
+        }
+        unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.download(addr, dst) }
+        }
+        unsafe fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.copy(dst, src, bytes) }
+        }
+        unsafe fn cipher(
+            &self,
+            addr: u64,
+            words: u32,
+            key: &eidola_engine::secret::KvKey,
+            nonce: &eidola_engine::kv_cipher::KvNonce,
+        ) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.cipher(addr, words, key, nonce) }
+        }
+        unsafe fn sample(&self, a: &SampleArgs<'_>) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.sample(a) }
+        }
+        unsafe fn accept(&self, a: &AcceptArgs) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.accept(a) }
+        }
+        fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn std::any::Any>)> {
+            self.inner.alloc_host(bytes)
+        }
+        unsafe fn copy_to_host(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.copy_to_host(dst, src, bytes) }
+        }
+        unsafe fn copy_from_host(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
+            self.live()?;
+            unsafe { self.inner.copy_from_host(dst, src, bytes) }
+        }
+        fn synchronize(&self) -> Result<()> {
+            self.live()?;
+            self.inner.synchronize()
+        }
+        fn kernels(&self) -> &dyn DsKernels {
+            self.inner.kernels()
+        }
+        fn capacity(&self) -> Option<usize> {
+            self.inner.capacity()
+        }
+    }
+
+    /// On a failed device the scrub still zeroes the host tier, whose memory nothing else
+    /// zeroes before it is freed, and reports the device's error. The device's own
+    /// memory is left as it was, which is what shows the device calls failed.
+    #[test]
+    fn a_failed_device_still_has_its_host_tier_zeroed() {
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let device = || -> Box<dyn Device> {
+            Box::new(Failing {
+                inner: HostDevice,
+                failed: failed.clone(),
+            })
+        };
+        let mut x = executor_on(device(), device(), |c| c.host_blocks = 4);
+        let mut s = first_row(&x, 1, 3, &[5, 6, 7]);
+        x.execute(&s).unwrap();
+        s = step(&x);
+        s.kv_keys = vec![eidola_engine::secret::KvKey::from_bytes([7; 32])];
+        let nonce = eidola_engine::kv_cipher::KvNonce::from_words([1, 2, 3]);
+        for group in 0..4 {
+            s.maintenance.push(Maintenance::Encrypt {
+                group,
+                block: 3,
+                key: 0,
+                nonce,
+            });
+            s.maintenance.push(Maintenance::Demote {
+                group,
+                block: 3,
+                host: 2,
+            });
+        }
+        x.execute(&s).unwrap();
+        for group in 0..4 {
+            assert!(
+                x.host_block_bytes(group, 2)
+                    .unwrap()
+                    .iter()
+                    .any(|b| *b != 0)
+            );
+        }
+        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        for n in [&mut x.encoder, &mut x.decoder] {
+            assert!(n.scrub_all().is_err(), "the device's error is reported");
+        }
+        failed.store(false, std::sync::atomic::Ordering::Relaxed);
+        for group in 0..4 {
+            assert!(
+                !x.block_is_zero(group, 3).unwrap(),
+                "group {group}: the device's memory was not reached"
+            );
+            for host in 1..4 {
+                assert!(
+                    x.host_block_bytes(group, host)
+                        .unwrap()
+                        .iter()
+                        .all(|b| *b == 0),
+                    "group {group} host block {host}: the host tier is zero"
+                );
+                assert!(!x.host_block_is_encrypted(group, host));
             }
         }
     }

@@ -433,19 +433,22 @@ impl KvStore {
         Ok(())
     }
 
-    /// Zeroes the whole host tier.
+    /// Zeroes the whole host tier, and forgets the host zeros still queued (they are
+    /// done). The tier is zeroed even when the wait fails (a failed device runs no copy):
+    /// nothing else can zero this memory before it is freed. Returns the wait's error.
     pub fn scrub_host(&mut self, dev: &dyn Device) -> Result<()> {
         self.host_zeros.clear();
-        dev.synchronize()?;
+        let drained = dev.synchronize();
         for gs in &mut self.groups {
             if let Some(tier) = &mut gs.host {
                 let bytes = tier.blocks as usize * gs.geom.block_bytes();
-                // SAFETY: the whole allocation; the queue has drained.
+                // SAFETY: the whole allocation; the queue has drained, or the device
+                // failed and runs nothing.
                 unsafe { dev.zero_host(tier.base as *mut u8, bytes) };
                 tier.encrypted.fill(false);
             }
         }
-        Ok(())
+        drained
     }
 
     /// A host block's bytes (tests).
