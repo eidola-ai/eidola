@@ -1144,11 +1144,24 @@ impl Inner {
         // The claim is asked *after* the outstanding check, so a settled room
         // costs no attempt and a room that is genuinely stuck cannot spend
         // forever.
+        // Admission and insertion share archival's gate, so a walk paused
+        // during its opening reads cannot recreate a closed room's ledger.
+        let admission = self.space_lifecycle.read().await;
+        let conn = self.db_conn().await?;
+        if !db::get_space(&conn, &space_id)
+            .await?
+            .is_some_and(|space| space.archived_at.is_none())
+        {
+            self.end_anchor_wait(&space_id);
+            return Ok(Report::Settled);
+        }
+        drop(conn);
         let remembered = self.remembered_ending(&space_id, &tail);
         let decided_and_final = remembered
             .as_ref()
             .is_some_and(|(end, _)| !matches!(end, DelegationEnd::TurnFailed { .. }));
         let claimed = !decided_and_final && self.claim_walk(&space_id, &tail);
+        drop(admission);
         let walked = if decided_and_final {
             remembered.expect("checked just above")
         } else if claimed {
@@ -2103,8 +2116,9 @@ impl Inner {
     /// always had. Ending it here is what removes the standing one.
     ///
     /// **Every per-room record this process holds is released here, for that
-    /// one reason** — the anchor wait being the one there is. Anything added
-    /// later belongs here too: an archived room no longer takes
+    /// one reason** — both the anchor wait and the walk ledger. Walk claims
+    /// share the archival gate, and ending updates only touch existing entries,
+    /// so a running walk cannot recreate the ledger. An archived room never takes
     /// `drive_subspace`'s terminal exits, so a record cleared only there leaks
     /// for the life of a long-lived GUI that opens and archives delegations.
     /// Which turn opened a room is *not* among them, because it is not held in
@@ -2117,6 +2131,10 @@ impl Inner {
     /// here, so none of them has to know what a room keeps.
     pub(crate) fn close_rooms(&self, space_ids: &[String]) {
         for id in space_ids {
+            self.subspace_walks
+                .lock()
+                .expect("walk map poisoned")
+                .remove(id);
             self.end_anchor_wait(id);
             self.bus.emit(Change::Space(id.clone()));
         }

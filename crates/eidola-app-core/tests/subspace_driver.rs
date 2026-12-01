@@ -4779,3 +4779,99 @@ fn wait_until(core: &AppCore, mut done: impl FnMut() -> bool) {
     }
     panic!("the driver never got there");
 }
+
+/// Each archival door releases the room's meter and pending ending while
+/// retaining the meters of rooms that are still live.
+#[test]
+fn archived_rooms_release_their_walk_ledgers() {
+    run(|| {
+        let (_mock, core, _dir) = setup();
+        let survivor_parent = parent_with_a_post(&core);
+        let survivor_owner = shared_agent(&core, &survivor_parent, "Navigator");
+        let survivor = spawn(&core, &survivor_parent, &survivor_owner, vec![])
+            .space
+            .id;
+        drive(&core, &survivor).expect("drive live room");
+        for door in 0..4 {
+            let parent = parent_with_a_post(&core);
+            let owner = shared_agent(&core, &parent, "Surveyor");
+            let anchor = tree(&core, &parent)[0].action_id.clone();
+            let room = spawn_from(&core, &parent, &owner, vec![], Some(&anchor))
+                .space
+                .id;
+            drive(&core, &room).expect("drive waiting room");
+            assert!(core.test_walk_rooms().contains(&room));
+            assert!(core.test_rooms_awaiting(parent.clone()).contains(&room));
+            core.runtime().block_on(async {
+                match door {
+                    0 => {
+                        core.archive_space(room.clone())
+                            .await
+                            .expect("archive room");
+                    }
+                    1 => {
+                        core.archive_space(parent.clone())
+                            .await
+                            .expect("archive parent");
+                    }
+                    2 => {
+                        core.retire_participant(owner.clone())
+                            .await
+                            .expect("retire owner");
+                    }
+                    _ => {
+                        core.remove_space_participant(parent.clone(), owner.clone())
+                            .await
+                            .expect("owner leaves");
+                    }
+                }
+            });
+            assert_eq!(
+                core.test_walk_rooms(),
+                vec![survivor.clone()],
+                "only the live room retains its meter"
+            );
+            assert!(core.test_rooms_awaiting(parent).is_empty());
+        }
+    });
+}
+
+/// A driver paused during its opening reads must not insert a ledger after
+/// archival has already released that room's process records.
+#[test]
+fn a_walk_paused_before_its_claim_cannot_retain_an_archived_room() {
+    run(|| {
+        let (mock, core, _dir) = setup();
+        let parent = parent_with_a_post(&core);
+        let owner = shared_agent(&core, &parent, "Navigator");
+        let room = spawn(&core, &parent, &owner, vec![]).space.id;
+        let mut window = core.test_open_entry_window();
+        std::thread::scope(|scope| {
+            let walking = scope.spawn(|| drive(&core, &room));
+            let resume = core
+                .runtime()
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), window.recv()).await
+                })
+                .expect("walk reaches window")
+                .expect("pause handle");
+            drop(window);
+            core.runtime()
+                .block_on(core.archive_space(parent))
+                .expect("archive parent");
+            resume.send(()).expect("resume walk");
+            walking
+                .join()
+                .expect("walk finishes")
+                .expect("closed room is settled");
+        });
+        assert!(
+            core.test_walk_rooms().is_empty(),
+            "no closed room remains in the ledger"
+        );
+        assert!(
+            mock.chat_bodies().is_empty(),
+            "no request is made for the closed room"
+        );
+    });
+}
