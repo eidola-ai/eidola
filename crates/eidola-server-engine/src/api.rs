@@ -27,6 +27,8 @@ use zeroize::Zeroize;
 
 use crate::error::ApiError;
 
+mod untagged;
+
 /// Most stop sequences a request may carry, and the longest one in UTF-8 bytes. Stop
 /// sequences are delimiters (`"\n\n"`, `"Observation:"`, an end marker); Eidola's own
 /// chat path sends none, and its local proxy relays only what a local caller sets. The
@@ -125,8 +127,9 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+/// `stop`: one sequence or a list. Deserialized as `#[serde(untagged)]` would be
+/// (`untagged`).
+#[derive(Debug)]
 pub enum StopSequence {
     Single(String),
     Multiple(Vec<String>),
@@ -174,28 +177,30 @@ pub enum Role {
     Tool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+/// A message's `content`: text, or a list of parts. Deserialized as `#[serde(untagged)]`
+/// would be (`untagged`).
+#[derive(Debug)]
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
 }
 
-/// A content part. Every variant denies unknown fields: the template renders the parts
-/// from the raw body, and it treats an `image_url`, `image`, `audio` or `video` key on a
-/// part as multimodal content, so a key this type does not name must never get through.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+/// A content part, tagged by its `type` member. Every variant denies unknown fields: the
+/// template renders the parts from the raw body, and it treats an `image_url`, `image`,
+/// `audio` or `video` key on a part as multimodal content, so a key this type does not
+/// name must never get through. Deserialized as
+/// `#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]` would be,
+/// within [`MessageContent`] (`untagged`).
+#[derive(Debug)]
 pub enum ContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrl },
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// An image part's `image_url`, denying unknown fields (`untagged`).
+#[derive(Debug)]
 pub struct ImageUrl {
     pub url: String,
-    #[serde(default)]
     pub detail: Option<String>,
 }
 

@@ -671,22 +671,31 @@ pub fn device_weights_bytes(shape: &Shape, sizing: &Sizing) -> Option<u64> {
 pub const PARSE_PER_VALUE_BYTES: u64 = 512;
 
 /// Bytes a request's parses take per byte of its body, beside the body
-/// itself: every string's text is copied once into each tree (an escape only
-/// shortens it). Measured as above: 32 MiB of text peaks at three times the
-/// body, the body and its two copies.
-pub const PARSE_PER_TEXT_BYTE: u64 = 2;
+/// itself. The strict parse holds the most: `serde_json` decodes a string
+/// with an escape into a buffer it grows by doubling and keeps for the whole
+/// parse, so up to twice the longest string's text (a long run of text and
+/// then one escape: the run, and the doubling the escape makes), and the
+/// strict tree copies every string's text once more. Nothing else copies it:
+/// the members a derived untagged enum would buffer and copy again
+/// (`content`, `stop`) are read by hand (`api::untagged`). The
+/// order-preserving tree, built once the strict one is dropped, holds the
+/// text once (its strings sized to their escaped length, which an escape
+/// only shortens). Measured as above: 32 MiB of text ending in one escape
+/// peaks at four times the body, the body and three times its text.
+pub const PARSE_PER_TEXT_BYTE: u64 = 3;
 
 /// Bytes the order-preserving tree an admitted request keeps takes per JSON
 /// value: measured as above, at most 126.9 (single-element arrays nested 59
 /// deep), rounded up to 160.
 pub const ORDERED_PER_VALUE_BYTES: u64 = 160;
 
-/// Bytes that tree takes per byte of the body: its strings' text, once.
+/// Bytes that tree takes per byte of the body: its strings' text, once, each
+/// string allocated at its escaped length in the body.
 pub const ORDERED_PER_TEXT_BYTE: u64 = 1;
 
 /// The most a read slot holds while `api::parse_request` runs, for a body of
-/// `body` bytes and `values` JSON values: the body, its text copied into both
-/// trees ([`PARSE_PER_TEXT_BYTE`]) and both trees' nodes
+/// `body` bytes and `values` JSON values: the body, the parses' copies of its
+/// text ([`PARSE_PER_TEXT_BYTE`]) and both trees' nodes
 /// ([`PARSE_PER_VALUE_BYTES`] a value).
 pub fn read_slot_bytes(body: u64, values: u64) -> u64 {
     body.saturating_mul(1 + PARSE_PER_TEXT_BYTE)
@@ -726,7 +735,7 @@ pub const PROCESS_HEADROOM_BYTES: u64 = 4 << 30;
 /// - the **read pool**: `MAX_REQUESTS` slots, each a body with its strict
 ///   parse and its order-preserving parse (`parse_request` builds both from
 ///   the body before the body is dropped, the second once the first is
-///   dropped; counted as if live at once): [`read_slot_bytes`];
+///   dropped; their nodes counted as if live at once): [`read_slot_bytes`];
 /// - the **admission pool**: `MAX_REQUESTS` admitted requests, each keeping
 ///   its order-preserving tree while the prompt is rendered and tokenized:
 ///   [`ordered_tree_bytes`] plus body × [`PREPARED_PER_BODY_BYTE`]. Both
@@ -736,7 +745,7 @@ pub const PROCESS_HEADROOM_BYTES: u64 = 4 << 30;
 ///   with drafting);
 /// - [`PROCESS_HEADROOM_BYTES`].
 ///
-/// At the caps a request slot is 645,922,816 bytes (about 616 MiB): 234.9 MB
+/// At the caps a request slot is 679,477,248 bytes (648 MiB): 268.4 MB
 /// read, 411.0 MB admitted.
 pub fn host_memory_bytes(sizing: &Sizing) -> u64 {
     let body = crate::engine_protocol::MAX_REQUEST_BODY_BYTES as u64;
@@ -2819,10 +2828,10 @@ mod tests {
             )
             .is_ok()
         );
-        // A request slot is 645,922,816 bytes at the caps: a 32 MiB body read
-        // with both parses (3 × 32 MiB of text, 512 bytes for each of 2^18
-        // values) and admitted with its tree (32 MiB of text, 160 bytes a
-        // value) and its prompt and tokens (10 × 32 MiB).
+        // A request slot is 679,477,248 bytes at the caps: a 32 MiB body read
+        // with both parses (the body and 3 × 32 MiB of text, 512 bytes for
+        // each of 2^18 values) and admitted with its tree (32 MiB of text, 160
+        // bytes a value) and its prompt and tokens (10 × 32 MiB).
         let one = Sizing {
             max_requests: 1,
             ..sizing
@@ -2830,7 +2839,7 @@ mod tests {
         let tables = 64 * 8192 * 8;
         assert_eq!(
             host_memory_bytes(&one) - tables - PROCESS_HEADROOM_BYTES,
-            645_922_816
+            679_477_248
         );
         // Drafting adds the drafter group's block tables to the host mirror
         // (and to the device's): a third 64 × 8,192 × 4 bytes.
@@ -2879,11 +2888,11 @@ mod tests {
             )
             .is_err()
         );
-        // Near the limit: 99 slots fit 64 GiB; 100 do not.
+        // Near the limit: 94 slots fit 64 GiB; 95 do not.
         assert!(
             check_resources(
                 FLASH,
-                &near(99),
+                &near(94),
                 &cache,
                 &kv,
                 0,
@@ -2897,7 +2906,7 @@ mod tests {
         assert!(
             check_resources(
                 FLASH,
-                &near(100),
+                &near(95),
                 &cache,
                 &kv,
                 0,

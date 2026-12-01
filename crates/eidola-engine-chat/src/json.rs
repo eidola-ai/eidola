@@ -486,9 +486,26 @@ impl<'a> Parser<'a> {
         Ok(u32::from_str_radix(hex, 16).expect("validated hex"))
     }
 
+    /// The bytes from here to the string's closing quote (or to the end of the text, for
+    /// an unterminated one), each escape counted whole.
+    fn escaped_len(&self) -> usize {
+        let mut i = self.pos;
+        while let Some(&b) = self.bytes.get(i) {
+            match b {
+                b'"' => break,
+                b'\\' => i += 2,
+                _ => i += 1,
+            }
+        }
+        i.min(self.bytes.len()) - self.pos
+    }
+
     fn parse_string(&mut self) -> Result<String, ParseError> {
         self.pos += 1;
-        let mut out = String::new();
+        // Sized once, to the string's escaped length, which its decoded text never
+        // exceeds: grown as it is decoded, a long run followed by one escape would hold
+        // twice the text for as long as the tree keeps it.
+        let mut out = String::with_capacity(self.escaped_len());
         loop {
             let start = self.pos;
             while let Some(&b) = self.bytes.get(self.pos) {

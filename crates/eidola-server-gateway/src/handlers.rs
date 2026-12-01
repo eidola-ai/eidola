@@ -1930,7 +1930,7 @@ pub(crate) mod tests {
         // With every permit taken, a large body is refused and a small one
         // is still read.
         let permits = crate::large_body_permits();
-        assert_eq!(permits, 10);
+        assert_eq!(permits, 9);
         let held = LARGE_BODIES.acquire_many(permits as u32).await.unwrap();
         let (status, text) = post(UNGATED + 1, true).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
