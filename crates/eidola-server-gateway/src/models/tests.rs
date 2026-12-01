@@ -360,6 +360,7 @@ fn rows_and_pins_bind_one_to_one() {
         architecture: Architecture::MimoV26Flash,
         repo: "example/fixture-flash",
         revision: "4444444444444444444444444444444444444444",
+        prompt_cache: true,
     };
     assert!(file::check_binding(&[], &[]).is_ok());
     assert!(file::check_binding(std::slice::from_ref(&row), &[pin]).is_ok());
@@ -403,6 +404,21 @@ fn rows_and_pins_bind_one_to_one() {
             .unwrap_err()
             .contains("source")
     );
+    // A cached-input price on weights whose deployments keep no prompt
+    // cache; without the price, such weights bind.
+    let uncached = PinView {
+        prompt_cache: false,
+        ..pin
+    };
+    assert!(row.cached_input_per_m.is_some());
+    assert!(
+        file::check_binding(std::slice::from_ref(&row), &[uncached])
+            .unwrap_err()
+            .contains("no prompt cache")
+    );
+    let mut unpriced = row.clone();
+    unpriced.cached_input_per_m = None;
+    assert!(file::check_binding(std::slice::from_ref(&unpriced), &[uncached]).is_ok());
 }
 
 /// The committed catalog is what `build.rs` checked: every row's hash is

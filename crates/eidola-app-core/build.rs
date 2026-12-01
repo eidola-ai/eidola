@@ -347,6 +347,7 @@ fn engine_pins(workspace_root: &Path, rows: &[eidola_common::model_catalog::Row]
                 ),
                 repo: &deployments[0].weights.repo,
                 revision: &deployments[0].weights.revision,
+                prompt_cache: deployments[0].prompt_cache.enabled,
             }
         })
         .collect();

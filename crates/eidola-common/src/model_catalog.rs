@@ -40,7 +40,9 @@
 //!
 //! Against the engine pins ([`check_binding`], the gateway's): every row
 //! that is not retired has a pin for its hash, with the same architecture
-//! and source, every pin has such a row, and no retired row is pinned.
+//! and source, every pin has such a row, and no retired row is pinned; a row
+//! that sells a cached-input price is pinned to deployments that keep a
+//! prompt cache.
 
 use crate::architecture::Architecture;
 use crate::weights_manifest;
@@ -429,12 +431,21 @@ pub struct PinView<'a> {
     pub architecture: Architecture,
     pub repo: &'a str,
     pub revision: &'a str,
+    /// Whether its deployments keep a prompt cache, which a declared cached
+    /// prefix is checked against.
+    pub prompt_cache: bool,
 }
 
 /// The rows and the engine pins bind one to one: every row that is served
 /// (current or deprecated) has the pin for its hash, agreeing on the
 /// architecture and the source; every pin has a served row; no retired row
 /// is pinned.
+///
+/// **A cached-input price needs a prompt cache.** It prices a declared
+/// cached prefix, which a node refuses unless its cache holds the prefix: on
+/// weights whose deployments keep none, every declaration would be refused
+/// for the request fee, and the rate would be published beside a model that
+/// sells no cached prompt.
 pub fn check_binding(rows: &[Row], pins: &[PinView<'_>]) -> Result<(), String> {
     for row in rows {
         let pin = pins.iter().find(|p| p.sha256 == row.sha256);
@@ -464,6 +475,12 @@ pub fn check_binding(rows: &[Row], pins: &[PinView<'_>]) -> Result<(), String> {
                     return Err(format!(
                         "{}'s source ({}@{}) differs from its deployments' ({}@{})",
                         row.path, row.repo, row.revision, pin.repo, pin.revision
+                    ));
+                }
+                if row.cached_input_per_m.is_some() && !pin.prompt_cache {
+                    return Err(format!(
+                        "{} sells a cached-input price, but its deployments keep no prompt cache",
+                        row.path
                     ));
                 }
             }
