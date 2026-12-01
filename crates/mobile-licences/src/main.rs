@@ -58,8 +58,8 @@ struct Fork {
     changes: Option<&'static str>,
 }
 
-const GPUI_COMPONENT: &str = "61580c6ed8771a862faaef40a29ac3987884b6c0";
-const GPUI_PRE: &str = "3bf5254801e0ed2b8d97228a7775f9dba3e9ec72";
+const GPUI_COMPONENT: &str = "acaf650dcd2ac3c78c31f994ec126856a4af2264";
+const GPUI_PRE: &str = "5937b3b17d8bd6abca01f87882fe42705165acf1";
 const PULLDOWN_CMARK: &str = "fe50ea3ae3e4f1b3b5ab29f6a615814e0a6305c7";
 const TURSO: &str = "eeda62d8d665a8e591635ea49091555af66662ae";
 
@@ -71,7 +71,7 @@ const FORKS: &[Fork] = &[
         commit: GPUI_COMPONENT,
         changes: Some(
             "Eidola, Inc. changed src/lib.rs, src/root.rs and src/window_border.rs of \
-             gpui-component 0.10.0 as published: an application-wide switch turns the \
+             gpui-component 0.12.0 as published: an application-wide switch turns the \
              window border off (set_window_border_enabled, window_border_enabled).",
         ),
     },
@@ -86,10 +86,19 @@ const FORKS: &[Fork] = &[
         changes: None,
     },
     Fork {
+        name: "gpui-pre",
+        commit: GPUI_PRE,
+        changes: Some(
+            "Eidola, Inc. changed Cargo.toml and src/app.rs of gpui-pre 0.3.15 as \
+             published: entity borrows use scopeguard in place of std::mem::DropGuard \
+             to preserve cleanup on Rust 1.97, including during panic unwinding.",
+        ),
+    },
+    Fork {
         name: "gpui-pre-web",
         commit: GPUI_PRE,
         changes: Some(
-            "Eidola, Inc. changed src/events.rs of gpui-pre-web 0.3.12 as published: a \
+            "Eidola, Inc. changed src/events.rs and src/window.rs of gpui-pre-web 0.3.15 as published: a \
              tap that opens the software keyboard leaves its touchend uncancelled, so \
              WebKit on iOS shows the keyboard, and the compatibility mousedown iOS then \
              emits is cancelled.",

@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Corners, Edges, Element, ElementId, ElementInputHandler,
-    Entity, FontStyle, FontWeight, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Size, StrikethroughStyle, Style,
-    TextRun, Window, WrappedLine, fill, point, px, quad, relative, size,
+    Entity, FontStyle, FontWeight, GlobalElementId, InspectorElementId, LayoutId, Pixels, Point,
+    ScrollDelta, ScrollEvent, SharedString, Size, StrikethroughStyle, Style, TextRun, Window,
+    WrappedLine, fill, point, px, quad, relative, size,
 };
 use smallvec::SmallVec;
 
@@ -82,13 +82,6 @@ impl BlockElement {
             source,
             style,
         }
-    }
-}
-
-impl IntoElement for BlockElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -6044,7 +6037,7 @@ mod tests {
 
     struct EmptyRoot;
     impl Render for EmptyRoot {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
             gpui::div()
         }
     }

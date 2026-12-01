@@ -49,9 +49,9 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 
 ## `gpui` / `gpui-component` pinning
 
-- Exact `=` pins in lockstep with `gpui-markdown-editor` (`gpui-component`, `gpui-kit-assets`, `gpui-pre*`). `[patch.crates-io]` carries `eidola-ai/gpui-component` (border opt-out) and `eidola-ai/gpui-pre` (Rust 1.97 macOS + iOS `touchend`); `pulldown-cmark` tracks `eidola-ai/pulldown-cmark` (`eidola`).
+- Exact `=` pins in lockstep with `gpui-markdown-editor` (`gpui-component`, `gpui-kit-assets`, `gpui-pre*`). `[patch.crates-io]` carries `eidola-ai/gpui-component` (border opt-out) and `eidola-ai/zed` (gpui-pre export: Rust 1.97 + iOS `touchend`); `pulldown-cmark` tracks `eidola-ai/pulldown-cmark` (`eidola`).
 - On `gpui-pre*` bumps, hash-verify `.crate` files against Zed and run the editor suite in parallel.
-- **Fork tag rule:** Tag the locked SHA `pin-<shortsha>` before force-pushing any rebased `eidola-ai` fork branch (`gpui-component`, `gpui-pre`, `pulldown-cmark`, `turso`).
+- **Fork tag rule:** Tag the locked SHA `pin-<shortsha>` before force-pushing any rebased `eidola-ai` fork branch (`gpui-component`, `zed`, `pulldown-cmark`, `turso`).
 
 ## Testing & accessibility probes
 
