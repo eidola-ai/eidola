@@ -17178,3 +17178,60 @@ fn an_archived_turns_failed_summary_still_settles() {
         assert!(actions.iter().all(|a| a.action_type != "checkpoint"));
     });
 }
+
+/// A summary header timeout keeps its spend proof when immediate recovery
+/// fails, so the wallet's next recovery can settle the same credential.
+#[test]
+fn a_summary_header_timeout_keeps_a_recoverable_spend() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            summary: chat_harness::SummaryBehavior::StallHeaders,
+            refund: RefundMode::FailFirst(1),
+            ..MockConfig::default()
+        });
+        external_backend(&core, &mock.base_url);
+        let space = branched_external_space(&core);
+        with_account(&core);
+        core.test_set_summary_headers_timeout(std::time::Duration::from_secs(1));
+        core.runtime().block_on(async {
+            core.set_space_router_model(
+                space.clone(),
+                Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+            )
+            .await
+            .unwrap();
+            core.test_take_summary_triggers();
+            let mut changes = core.subscribe_changes();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                core.test_refresh_branch_summaries(space.clone()),
+            )
+            .await
+            .expect("summary times out and attempts recovery")
+            .unwrap();
+            assert_eq!(mock.refund_hits(), 1);
+            assert!(mock.chat_spends().last().unwrap().is_some());
+            let wallet = core.wallet_lifecycle("eidola").await.unwrap();
+            let held = wallet
+                .iter()
+                .find(|c| c.state == "spending")
+                .expect("a timeout must not release an accepted spend as unsent");
+            assert!(drain(&mut changes).contains(&Change::Wallet("eidola".into())));
+            assert_eq!(
+                core.recover_spending_credentials("eidola").await.unwrap(),
+                vec![held.nonce.clone()],
+                "the persisted spend proof recovers the same credential"
+            );
+            assert_eq!(mock.refund_hits(), 2);
+            assert!(drain(&mut changes).contains(&Change::Wallet("eidola".into())));
+            assert!(
+                core.test_space_actions(space)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|a| a.action_type != "checkpoint")
+            );
+        });
+        assert_settled(&core);
+    });
+}

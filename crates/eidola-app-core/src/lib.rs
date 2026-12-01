@@ -2702,6 +2702,8 @@ struct Inner {
     /// recheck the row under this gate; archival holds the writer through commit
     /// and process-record cleanup. No database transaction spans network I/O.
     space_lifecycle: tokio::sync::RwLock<()>,
+    #[cfg(feature = "test-support")]
+    summary_headers_timeout_ms: std::sync::atomic::AtomicU64,
     /// Test-only pauses around summary request admission and after headers,
     /// while the response still needs to be read and its spend settled.
     #[cfg(feature = "test-support")]
@@ -13470,6 +13472,11 @@ impl AppCore {
                 summary_gate: tokio::sync::Mutex::new(()),
                 space_lifecycle: tokio::sync::RwLock::new(()),
                 #[cfg(feature = "test-support")]
+                summary_headers_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(
+                    utility::SUMMARY_HEADERS_LIMIT,
+                )
+                    as u64),
+                #[cfg(feature = "test-support")]
                 summary_request_window: Mutex::new(None),
                 #[cfg(feature = "test-support")]
                 summary_response_window: Mutex::new(None),
@@ -15706,6 +15713,23 @@ impl AppCore {
         };
         *window.lock().expect("summary window lock poisoned") = Some(tx);
         rx
+    }
+
+    /// Test-only seam: shorten the summary request's response-header deadline.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_set_summary_headers_timeout(&self, timeout: std::time::Duration) {
+        self.inner.summary_headers_timeout_ms.store(
+            duration_ms(timeout) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Test-only observer: a lifecycle writer is queued or holding the gate.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_space_lifecycle_read_blocked(&self) -> bool {
+        self.inner.space_lifecycle.try_read().is_err()
     }
 
     /// Test-only observer: rooms whose walk meter or ending is held in memory.

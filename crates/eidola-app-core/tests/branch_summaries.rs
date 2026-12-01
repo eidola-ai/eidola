@@ -426,6 +426,149 @@ fn archival_before_summary_admission_starts_no_paid_request() {
     run(|| archive_during_summary(false, SUMMARY));
 }
 
+/// A peer withholding headers cannot keep an unrelated archival and a walk
+/// behind it waiting forever. The paid request recovers after releasing them.
+#[test]
+fn stalled_summary_headers_release_archival_and_a_queued_walk() {
+    run(|| {
+        let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            summary: SummaryBehavior::StallHeaders,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let fx = branched_space(&core);
+        core.test_set_summary_headers_timeout(Duration::from_secs(5));
+        core.runtime().block_on(async {
+            let unrelated = core.create_space(None).await.unwrap().id;
+            let parent = core.create_space(None).await.unwrap().id;
+            core.post("Check the tides.".into(), Some(parent.clone()))
+                .await
+                .unwrap();
+            let owner = core
+                .add_space_participant(
+                    parent.clone(),
+                    eidola_app_core::NewParticipant {
+                        label: "Navigator".into(),
+                        model_ref: Some(MODEL.into()),
+                        system_prompt: None,
+                        notify_policy: "human".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .id;
+            core.promote_participant(owner.clone(), None, None)
+                .await
+                .unwrap();
+            let room = core
+                .spawn_subspace(
+                    parent,
+                    owner,
+                    "Check the tide tables.".into(),
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .space
+                .id;
+            core.set_space_router_model(
+                fx.space.clone(),
+                Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+            )
+            .await
+            .unwrap();
+            core.test_take_summary_triggers();
+            let mut responses = core.test_open_summary_window(true);
+            let mut pass = std::pin::pin!(core.test_refresh_branch_summaries(fx.space.clone()));
+            assert!(futures_util::poll!(&mut pass).is_pending());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while summary_calls(&mock).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("peer accepts the complete summary request");
+            assert!(mock.chat_spends().last().unwrap().is_some());
+            let held = core.wallet_lifecycle("eidola").await.unwrap();
+            let nonce = held
+                .iter()
+                .find(|c| c.state == "spending")
+                .unwrap()
+                .nonce
+                .clone();
+            let started = Instant::now();
+            let mut archive = std::pin::pin!(core.archive_space(unrelated));
+            assert!(futures_util::poll!(&mut archive).is_pending());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !core.test_space_lifecycle_read_blocked() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("archival queues behind the summary reader");
+            let mut entries = core.test_open_entry_window();
+            let mut walk = std::pin::pin!(core.test_drive_subspace(room.clone()));
+            assert!(futures_util::poll!(&mut walk).is_pending());
+            let enter = tokio::time::timeout(Duration::from_secs(2), entries.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(entries);
+            enter.send(()).unwrap();
+            assert!(core.test_walk_rooms().is_empty());
+            assert!(futures_util::poll!(&mut archive).is_pending());
+            assert!(futures_util::poll!(&mut walk).is_pending());
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                archive.await.expect("unrelated archival completes");
+                walk.await.expect("queued walk completes");
+            })
+            .await
+            .expect("the header deadline releases the lifecycle queue");
+            eprintln!(
+                "summary lifecycle queue released after {:?}",
+                started.elapsed()
+            );
+            assert!(
+                core.test_walk_rooms().contains(&room),
+                "the walk claimed its room"
+            );
+            let resume = responses.recv().await.unwrap();
+            drop(responses);
+            let held = core.wallet_lifecycle("eidola").await.unwrap();
+            assert!(
+                held.iter()
+                    .any(|c| c.nonce == nonce && c.state == "spending"),
+                "the summary's settlement is still paused"
+            );
+            let refunds_before = mock.refund_hits();
+            resume.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), pass)
+                .await
+                .expect("summary recovers")
+                .unwrap();
+            assert!(
+                mock.refund_hits() > refunds_before,
+                "timeout requires recovery"
+            );
+            let settled = core.wallet_lifecycle("eidola").await.unwrap();
+            assert!(
+                settled
+                    .iter()
+                    .any(|c| c.nonce == nonce && c.state == "spent")
+            );
+            assert!(!settled.iter().any(|c| c.state == "spending"));
+        });
+        assert_eq!(summary_calls(&mock).len(), 1);
+        assert!(summary_actions(&core, &fx.space).is_empty());
+    });
+}
+
 fn archive_during_summary(response: bool, reply: &str) {
     let (mock, core, _dir) = chat_harness::core_for(MockConfig {
         chat: ChatBehavior::OkStreaming,

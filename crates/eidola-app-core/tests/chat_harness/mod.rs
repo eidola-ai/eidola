@@ -552,6 +552,8 @@ pub enum SummaryBehavior {
     Reply(String),
     /// Non-2xx error body — the summarizer is reachable but refuses.
     Fail(u16),
+    /// Accept the complete request and its spend, but send no response headers.
+    StallHeaders,
     /// A **complete** JSON completion whose assistant content is this string,
     /// followed by megabytes of trailing whitespace — so the first bytes parse
     /// perfectly while the body as a whole is past the ceiling this app reads.
@@ -2395,6 +2397,10 @@ async fn handle_conn(
                 .and_then(|c| c.as_str())
                 .is_some_and(|c| c.starts_with(SUMMARY_PROMPT_HEAD));
             match (is_summary, &config.summary) {
+                (true, SummaryBehavior::StallHeaders) => {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
                 (true, SummaryBehavior::Reply(content)) => {
                     let body = serde_json::json!({
                         "choices": [{ "message": { "role": "assistant", "content": content } }],

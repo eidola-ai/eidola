@@ -30,6 +30,11 @@ use crate::{
     local_models, now_ms,
 };
 
+/// A summary's lifecycle reader must not wait indefinitely for its peer.
+/// Sized like the direct engine's header bound, with the route's connection
+/// allowance added at send time; response bodies and refunds run outside it.
+pub(crate) const SUMMARY_HEADERS_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Where a chore call would go, and what it would cost — resolved without
 /// starting an engine or opening a connection.
 pub(crate) struct UtilityTarget {
@@ -325,7 +330,10 @@ impl Inner {
     /// spend is acquired and holds its reader through response headers. Thus
     /// archival cannot overtake an admitted request before it is sent, even
     /// across provisioning, connection setup, or durability waits. Archival
-    /// may wait for headers, but never for the response body or settlement.
+    /// may wait for headers only up to a finite deadline, and never for the
+    /// response body or settlement. The deadline uses `rt::timeout` on both
+    /// native and wasm32, including connection setup and durability waits.
+    /// Expiry cannot prove that nothing was sent, so it requires recovery.
     pub(crate) async fn utility_completion(
         &self,
         db_conn: &turso::Connection,
@@ -433,6 +441,18 @@ impl Inner {
                 Ok(response) => Ok(response),
                 Err(e) => return Err(e.into_app_error(&target.backend.id)),
             },
+            None if space_id.is_some() => {
+                #[cfg(not(feature = "test-support"))]
+                let limit = SUMMARY_HEADERS_LIMIT;
+                #[cfg(feature = "test-support")]
+                let limit = std::time::Duration::from_millis(
+                    self.summary_headers_timeout_ms
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                );
+                crate::rt::timeout(limit + route.client.connection_allowance(), request.send())
+                    .await
+                    .unwrap_or_else(|_| Err(crate::transport::Error::timed_out()))
+            }
             None => request.send().await,
         };
         drop(admission);
