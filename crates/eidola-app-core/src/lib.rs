@@ -2687,6 +2687,10 @@ struct Inner {
     /// [`AppCore::test_fail_next_subspace_enumerations`].
     #[cfg(feature = "test-support")]
     enumeration_faults: std::sync::atomic::AtomicU32,
+    /// The pauses failed live-room enumerations have waited, in order. Read
+    /// only by [`AppCore::test_subspace_enumeration_pauses`].
+    #[cfg(feature = "test-support")]
+    enumeration_pauses: Mutex<Vec<std::time::Duration>>,
     /// How many upcoming anchor lookups should fail after the wait has been
     /// registered — the seam behind a spent meter that has nothing to
     /// deliver (see `Inner::drive_subspace`). Set only by
@@ -13400,6 +13404,8 @@ impl AppCore {
                 #[cfg(feature = "test-support")]
                 enumeration_faults: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "test-support")]
+                enumeration_pauses: Mutex::new(Vec::new()),
+                #[cfg(feature = "test-support")]
                 anchor_lookup_faults: std::sync::atomic::AtomicU32::new(0),
                 summary_gate: tokio::sync::Mutex::new(()),
                 summary_triggers: Mutex::new(std::collections::HashMap::new()),
@@ -15783,6 +15789,18 @@ impl AppCore {
         self.inner
             .enumeration_faults
             .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only seam: the pauses failed live-room enumerations have waited
+    /// before retrying, in order.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_subspace_enumeration_pauses(&self) -> Vec<std::time::Duration> {
+        self.inner
+            .enumeration_pauses
+            .lock()
+            .expect("enumeration pauses lock")
+            .clone()
     }
 
     /// Test-only seam: make the next `n` anchor lookups fail after the wait

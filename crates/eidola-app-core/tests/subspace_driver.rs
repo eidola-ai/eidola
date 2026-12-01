@@ -2480,6 +2480,34 @@ fn a_failed_sweep_enumeration_retries_and_keeps_its_provenance() {
     });
 }
 
+/// **An enumeration that keeps failing is retried ever less often, and still
+/// retried.** A blip is ridden out at the short pause; a fault that outlasts
+/// it doubles the pause each time, so a store that stays broken is not asked
+/// several times a second for as long as it is broken. The retry still ends in
+/// an enumeration that answers.
+#[test]
+fn a_failing_enumeration_backs_off_and_still_answers() {
+    run(|| {
+        let (_mock, core, _dir) = setup();
+        let failures = MAX_ATTEMPTS_PER_TAIL + 3;
+        core.test_fail_next_subspace_enumerations(failures);
+        core.runtime().block_on(core.test_recover_from_lag());
+        let pauses = core.test_subspace_enumeration_pauses();
+        assert_eq!(pauses.len(), failures as usize, "one pause per failure");
+        let short = pauses[0];
+        let doubling = MAX_ATTEMPTS_PER_TAIL as usize + 1;
+        assert!(
+            pauses[..doubling].iter().all(|p| *p == short),
+            "a blip is ridden out at the short pause: {pauses:?}"
+        );
+        assert_eq!(
+            pauses[doubling..],
+            [short * 2, short * 4],
+            "past it, each failure doubles the pause"
+        );
+    });
+}
+
 /// **A backlog arrives as a trickle, not a stampede.** Arming is per room and
 /// the registry only stops one room being walked twice — so a start that finds
 /// a previous run's rooms outstanding put every walk on the runtime at once,

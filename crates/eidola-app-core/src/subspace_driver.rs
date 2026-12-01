@@ -203,11 +203,13 @@ pub const MAX_ATTEMPTS_PER_TAIL: u32 = 3;
 /// a blip and hammering an upstream that is away, not a backoff schedule.
 const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The longest a room's task waits between two failed passes.
+/// The longest a room's task waits between two failed passes, and the
+/// live-room enumeration between two failed attempts.
 const MAX_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// How long a room's task waits after its `failures`-th consecutive failed
-/// pass (counting from 1).
+/// pass (counting from 1), and how long the live-room enumeration waits after
+/// its `failures`-th consecutive failure (see `Inner::rearm_live_subspaces`).
 ///
 /// **The meter's own path keeps the short pause; only what the meter cannot
 /// see backs off.** A walk that fails after claiming is bounded by
@@ -881,11 +883,14 @@ impl Inner {
     /// brief for the life of the process. The spawn record is consumed only by
     /// an enumeration that succeeded, so a retry finds it intact and still
     /// growing, and the ordering above holds of the attempt that finally
-    /// answers. The caller sits out each pause, which is safe where blocking
-    /// usually is not: the supervisor's bus traffic surfaces as lag if it
-    /// overflows the wait, and lag recovery re-asks this very question of
-    /// every live room.
+    /// answers. The pause is [`retry_pause`]'s: a blip is ridden out at the
+    /// short pause, and a fault that persists is retried ever less often, up
+    /// to the ceiling, rather than warned about several times a second. The
+    /// caller sits out each pause, which is safe where blocking usually is
+    /// not: the supervisor's bus traffic surfaces as lag if it overflows the
+    /// wait, and lag recovery re-asks this very question of every live room.
     pub(crate) async fn rearm_live_subspaces(self: &Arc<Self>, arm: Arm) {
+        let mut failures = 0u32;
         loop {
             let rooms = async {
                 let conn = self.db_conn().await?;
@@ -931,7 +936,14 @@ impl Inner {
                         "warning: delegated conversations could not be enumerated \
                          (will retry): {e}"
                     );
-                    crate::rt::sleep(RETRY_PAUSE).await;
+                    failures = failures.saturating_add(1);
+                    let pause = retry_pause(failures);
+                    #[cfg(feature = "test-support")]
+                    self.enumeration_pauses
+                        .lock()
+                        .expect("enumeration pauses lock")
+                        .push(pause);
+                    crate::rt::sleep(pause).await;
                 }
             }
         }
