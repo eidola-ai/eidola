@@ -570,7 +570,11 @@ pub(crate) fn plan(rows: &[Row], ctx: &PlanCtx, kv: &dyn KvMap) -> Plan {
     }
 
     // 3. Verify: the target over host tokens and drafts.
+    #[cfg(not(test))]
     let mut target_items: Vec<(usize, u32, u32)> = Vec::new();
+    #[cfg(test)]
+    let mut target_items = tests::TargetItems::default();
+    let mut target_starts = Vec::with_capacity(rows.len());
     let mut tokens = Vec::new();
     let mut positions = Vec::new();
     let mut kv_targets = vec![Vec::new(); ctx.targets.len()];
@@ -583,6 +587,7 @@ pub(crate) fn plan(rows: &[Row], ctx: &PlanCtx, kv: &dyn KvMap) -> Plan {
         let (c, p) = (row.c, row.p());
         let last = p + row.k;
         let q_start = u32::try_from(target_items.len()).expect("items fit u32");
+        target_starts.push(q_start);
         for x in c..=last {
             let n = u32::try_from(target_items.len()).expect("items fit u32");
             target_items.push((r, x, n));
@@ -769,11 +774,16 @@ pub(crate) fn plan(rows: &[Row], ctx: &PlanCtx, kv: &dyn KvMap) -> Plan {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let op_index = ops.len() + 2;
         let target_n = |r: usize, x: u32| -> u32 {
-            target_items
-                .iter()
-                .find(|&&(rr, xx, _)| rr == r && xx == x)
-                .map(|&(_, _, n)| n)
-                .expect("the target computed this position")
+            #[cfg(test)]
+            if tests::LINEAR_LOOKUP.get() {
+                return target_items
+                    .iter()
+                    .find(|&&(rr, xx, _)| rr == r && xx == x)
+                    .map(|&(_, _, n)| n)
+                    .expect("the target computed this position");
+            }
+            // Each request's target rows are contiguous, in position order.
+            target_starts[r] + (x - rows[r].c)
         };
         for (r, row) in rows.iter().enumerate() {
             let r32 = u32::try_from(r).expect("rows fit u32");
@@ -2237,7 +2247,90 @@ mod tests {
     //! module docs.
 
     use super::*;
+    use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
+
+    thread_local! {
+        pub(super) static LINEAR_LOOKUP: Cell<bool> = const { Cell::new(false) };
+        static TARGET_PROBES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts candidate tuples visited by hidden-state searches.
+    #[derive(Default)]
+    pub(super) struct TargetItems(Vec<(usize, u32, u32)>);
+
+    impl std::ops::Deref for TargetItems {
+        type Target = Vec<(usize, u32, u32)>;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for TargetItems {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    impl TargetItems {
+        pub(super) fn iter(&self) -> impl Iterator<Item = &(usize, u32, u32)> {
+            self.0
+                .iter()
+                .inspect(|_| TARGET_PROBES.set(TARGET_PROBES.get() + 1))
+        }
+    }
+
+    impl<'a> IntoIterator for &'a TargetItems {
+        type Item = &'a (usize, u32, u32);
+        type IntoIter = std::slice::Iter<'a, (usize, u32, u32)>;
+        fn into_iter(self) -> Self::IntoIter {
+            self.0.iter()
+        }
+    }
+
+    #[test]
+    fn target_offsets_match_linear_search_without_scanning_tokens() {
+        let kv = FakeKv { bs: 16 };
+        let cases = [
+            vec![prefill(0, 0, 4096, false, Load::None)],
+            vec![
+                prefill(0, 0, 4096, false, Load::None),
+                prefill(1, 0, 4096, false, Load::None),
+            ],
+            vec![
+                decode(0, 31, 3, Load::State { entry: 1 }),
+                prefill(1, 4096, 256, true, Load::Tap { block: 123 }),
+                prefill(2, 7, 1, false, Load::State { entry: 0 }),
+                decode(3, 1, 1, Load::State { entry: 0 }),
+                pad(3),
+            ],
+        ];
+        for (i, rows) in cases.iter().enumerate() {
+            let mut c = ctx(3, kv.bs, u32::try_from(rows.len()).unwrap(), false);
+            c.max_model_len = 8192;
+            c.max_blocks = c.max_model_len / kv.bs;
+            LINEAR_LOOKUP.set(true);
+            TARGET_PROBES.set(0);
+            let reference = plan(rows, &c, &kv);
+            let linear_probes = TARGET_PROBES.get();
+            LINEAR_LOOKUP.set(false);
+            TARGET_PROBES.set(0);
+            let indexed = plan(rows, &c, &kv);
+            let indexed_probes = TARGET_PROBES.get();
+            assert_eq!(indexed, reference);
+            assert_eq!(indexed_probes, 0, "target lookups must not scan tuples");
+            if i < 2 {
+                assert_eq!(linear_probes, [25_147_396, 100_601_864][i]);
+            }
+            eprintln!(
+                "target rows {}: {linear_probes} candidate probes -> {indexed_probes}",
+                rows.len()
+            );
+            let (emulated, world) = emulate(rows, &c, &kv);
+            assert_eq!(emulated, reference);
+            check_world(rows, &c, &kv, &world);
+        }
+    }
 
     /// A hidden row's contents.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
