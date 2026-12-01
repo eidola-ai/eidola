@@ -242,12 +242,13 @@ impl RequestPrice {
 ///
 /// **Generated, not delivered.** The count is the engine's running one, which
 /// rides on every delta chunk the gateway receives; it covers output still in
-/// the gateway's buffers toward a client that has gone. A client cannot make
-/// output it caused free by leaving: the engine is released at once, and what
-/// it produced up to then is charged. What the engine produced after its last
-/// chunk reached the gateway (at most the steps in flight before the cancel
-/// reaches it) is not counted: the gateway's count is the one it can vouch
-/// for.
+/// the gateway's buffers toward a client that has gone, the chunks queued
+/// between the relay and the handler included (`read_queued_counts`). A
+/// client cannot make output it caused free by leaving: the engine is
+/// released at once, and what it produced up to then is charged. What the
+/// engine produced after the last chunk the relay handed over (at most the
+/// steps in flight before the cancel reaches it) is not counted: the
+/// gateway's count is the one it can vouch for.
 pub(crate) fn early_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u128) -> u128 {
     let (prompt_tokens, completion_tokens) = match usage {
         Some(u) => (u64::from(u.prompt_tokens), u64::from(u.completion_tokens)),
@@ -1392,7 +1393,10 @@ async fn forward_stream(
         let event = match next {
             Ok(Some(event)) => event,
             Ok(None) => return (StreamEnding::Early(EarlyEnding::ChannelClosed), final_usage),
-            Err(early) => return (StreamEnding::Early(early), final_usage),
+            Err(early) => {
+                read_queued_counts(&mut upstream_rx, &mut final_usage);
+                return (StreamEnding::Early(early), final_usage);
+            }
         };
         match event {
             Ok(BackendStreamEvent::Chunk(mut chunk, at)) => {
@@ -1421,6 +1425,7 @@ async fn forward_stream(
                     () = tx.stalled(CLIENT_STALL_LIMIT) => Err(EarlyEnding::ClientStalled),
                 };
                 if let Err(early) = sent {
+                    read_queued_counts(&mut upstream_rx, &mut final_usage);
                     return (StreamEnding::Early(early), final_usage);
                 }
             }
@@ -1434,6 +1439,28 @@ async fn forward_stream(
             // The relay counted the failure by its reason
             // (`engine.stream.failures`).
             Err(_) => return (StreamEnding::Early(EarlyEnding::UpstreamError), final_usage),
+        }
+    }
+}
+
+/// For a stream its client or its deadline ended: keep the latest running
+/// count among the chunks the relay had already handed over, queued toward
+/// [`forward_stream`] and not yet taken. Each carries a count the engine
+/// reported to the gateway, so the early charge covers them like the ones
+/// taken. The receiver is closed first, which ends the relay at once (its
+/// `closed()` resolves, as on a drop) and queues nothing more while this
+/// reads; the one chunk a relay may hold in a send that the close refuses is
+/// not counted, like the steps after it.
+fn read_queued_counts(
+    upstream_rx: &mut mpsc::Receiver<Result<BackendStreamEvent, ServerError>>,
+    final_usage: &mut Option<Usage>,
+) {
+    upstream_rx.close();
+    while let Ok(event) = upstream_rx.try_recv() {
+        if let Ok(BackendStreamEvent::Chunk(chunk, _)) = event
+            && chunk.usage.is_some()
+        {
+            final_usage.clone_from(&chunk.usage);
         }
     }
 }
@@ -2456,6 +2483,63 @@ pub(crate) mod tests {
             engine.await.unwrap();
             drop(tx);
             assert!(reader.await.unwrap() > 8 * CADENCE.max_backlog_bytes);
+        }
+
+        /// **An early ending reads the counts already handed over**: chunks
+        /// the relay has queued toward the loop when the client leaves or
+        /// the deadline passes carry later counts than the last one taken,
+        /// and the early charge is computed from the latest of them, the
+        /// engine's receiver closed all the same.
+        #[tokio::test]
+        async fn an_early_ending_reads_the_counts_already_queued() {
+            for client_leaves in [true, false] {
+                let (up_tx, up_rx) = mpsc::channel(8);
+                let (tx, padded) = padding::channel(CADENCE);
+                up_tx.send(Ok(delta("a", Some((30, 3))))).await.unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+                let mut timing = timing();
+                let forward = forward_stream(up_rx, &tx, deadline, "m", &mut timing);
+                tokio::pin!(forward);
+                // The first chunk is taken and forwarded.
+                let early = tokio::select! {
+                    ended = &mut forward => Some(ended),
+                    () = tokio::time::sleep(Duration::from_millis(100)) => None,
+                };
+                assert!(early.is_none(), "nothing ended yet");
+                // Three more reach the queue as the stream ends early, before
+                // the loop runs again.
+                for count in [5, 7, 9] {
+                    up_tx.send(Ok(delta("b", Some((30, count))))).await.unwrap();
+                }
+                let _padded = if client_leaves {
+                    drop(padded);
+                    None
+                } else {
+                    tokio::time::sleep_until(deadline).await;
+                    Some(padded)
+                };
+                let (ending, usage) = tokio::time::timeout(Duration::from_secs(5), forward)
+                    .await
+                    .expect("the early ending is noticed");
+                let expected = if client_leaves {
+                    EarlyEnding::ClientGone
+                } else {
+                    EarlyEnding::Deadline
+                };
+                assert!(
+                    matches!(ending, StreamEnding::Early(e) if e == expected),
+                    "{expected:?}"
+                );
+                assert_eq!(
+                    usage.map(|u| u.completion_tokens),
+                    Some(9),
+                    "{expected:?}: the latest count that reached the gateway"
+                );
+                assert!(
+                    up_tx.is_closed(),
+                    "{expected:?}: the engine's receiver closed"
+                );
+            }
         }
 
         /// The deadline ends the loop the same way, engine quiet or not.
