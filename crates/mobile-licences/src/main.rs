@@ -59,7 +59,7 @@ struct Fork {
 }
 
 const GPUI_COMPONENT: &str = "acaf650dcd2ac3c78c31f994ec126856a4af2264";
-const GPUI_PRE: &str = "5937b3b17d8bd6abca01f87882fe42705165acf1";
+const GPUI_PRE: &str = "b6ca071170da00ad488a74e9c67dbd331e882646";
 const PULLDOWN_CMARK: &str = "fe50ea3ae3e4f1b3b5ab29f6a615814e0a6305c7";
 const TURSO: &str = "eeda62d8d665a8e591635ea49091555af66662ae";
 

@@ -131,6 +131,7 @@ gpui-kit-assets = { git = "https://github.com/eidola-ai/gpui-component", branch 
 # rejects in Git sources during Crane vendoring. Source fixes and archive
 # checksums are recorded on this branch in provenance.json.
 gpui-pre = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
+gpui-pre-linux = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
 gpui-pre-macos = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
 gpui-pre-macros = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
 gpui-pre-web = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
