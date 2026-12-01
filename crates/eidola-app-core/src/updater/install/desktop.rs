@@ -409,6 +409,7 @@ pub struct Installed {
 /// staged one. The copy lands beside the installed bundle first, so the
 /// swap itself is two renames in one directory, and a failed second rename
 /// puts the original back.
+#[cfg(target_os = "macos")]
 const MAC_SWAP_SCRIPT: &str = r#"set -eu
 installed=$1
 staged=$2
@@ -435,6 +436,7 @@ fi
 /// Runs [`MAC_SWAP_SCRIPT`] as an administrator. Nothing is spliced into
 /// code: the script and both paths arrive as `argv` and are quoted by
 /// AppleScript's own `quoted form of`.
+#[cfg(target_os = "macos")]
 const MAC_ADMIN_APPLESCRIPT: &str = r#"on run argv
   do shell script "/bin/sh -c " & quoted form of (item 1 of argv) & " sh " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) with prompt "Eidola wants to install an update." with administrator privileges
 end run"#;
@@ -656,6 +658,7 @@ pub fn relaunch_after_exit(target: &Path, args: &[String]) -> std::io::Result<()
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     fn mac_swap(installed: &Path, staged: &Path) -> std::process::Output {
         Command::new("/bin/sh")
             .args(["-c", MAC_SWAP_SCRIPT, "sh"])
@@ -665,6 +668,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(target_os = "macos")]
     fn bundle(dir: &Path, name: &str, marker: &str) -> PathBuf {
         let b = dir.join(name);
         std::fs::create_dir_all(b.join("Contents/MacOS")).unwrap();
