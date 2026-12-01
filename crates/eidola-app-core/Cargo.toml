@@ -86,6 +86,7 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2
 # What a browser does not have: the multi-threaded runtime, subprocesses and
 # tokio's filesystem, the OS trust store, and flock.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+libc = "0.2"
 # Advisory (flock) file locking for the local-database lockfile. Pure Rust
 # (rustix), sync backend only — no async runtime pulled in.
 fs4 = { version = "1", default-features = false, features = ["sync"] }
@@ -165,9 +166,6 @@ anonymous-credit-tokens = "0.4"
 hex = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.1.0-pre.0"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
 
 # Suites of the desktop-only subsystems: a build without `desktop` skips them.
 # Each names its path, so the image builds' stub workspace (manifests without

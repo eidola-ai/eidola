@@ -71,6 +71,7 @@ To use your GUI or CLI with the stack, follow **CLI** below (`just client-local`
 ```bash
 just run cli account create --accept-terms
 just dev-credit <account-uuid>              # adds 1,000,000 development credits
+# Start the desktop app or `just run cli serve` in another terminal first.
 just run cli chat --model qwen3.5-2b@eidola "Say hello briefly."
 ```
 
@@ -86,7 +87,11 @@ Every desktop install carries the `eidola` command-line client from the same bui
 ln -s /Applications/Eidola.app/Contents/MacOS/eidola-cli /usr/local/bin/eidola
 ```
 
-With the app running, the CLI asks it to do the work over a local socket. Without it, each command opens the local profile itself, one at a time: a command started while another holds the profile waits for it (up to ten minutes; `--lock-wait` changes that).
+Profile-backed commands require a running owner: the desktop app, or `eidola serve` on a headless machine. `serve` stays in the foreground; on Linux `eidola service install --headless` and `eidola service start` run it under user systemd. Trust and account setup still require a stopped owner. A missing owner never turns a chat into a one-shot wallet process.
+
+`eidola proxy start`, `stop`, and `status` manage only the inference listener. Settings survive restarts. Use `proxy expose <backend>` to offer its models and `proxy key create <label>` to print a new bearer key once; `proxy key list` shows IDs, not secrets, and `proxy key revoke <id>` withdraws access. These controls require the profile owner's Unix user and are not HTTP endpoints.
+
+**Container deployment:** Mount a profile directory writable by the image user (UID 65534) at `/profile`. Start the owner with `docker run --name eidola -v "$PWD/profile:/profile" -p 127.0.0.1:11437:11437 <verified-image> serve`. Then run `docker exec eidola /eidola proxy configure --bind 0.0.0.0 --port 11437` and `docker exec eidola /eidola proxy start`. This opts into plaintext HTTP inside the bridge network: publish only on host loopback and keep untrusted containers off that network. Do not publish the control socket. Use `serve --proxy` to require successful binding at startup. Replace the container with a verified release image to update; keep the volume. For initial offline administration use the same volume and image with the owner stopped.
 
 To run the CLI against a local development stack:
 

@@ -38,7 +38,7 @@ Prerequisites: `rustup`, `direnv`, `docker`. Run `just` (`just --list`) for all 
 
 ## Workspace invariants
 
-- **Shared core & single-writer DB:** Desktop GUI, CLI, and mobile link `eidola-app-core` directly (no FFI). `AppCore::new` holds an exclusive `flock` on the local DB; the GUI serves IPC + local proxy while the CLI dials it (falling back to opening directly).
+- **Shared core & single-writer DB:** Desktop GUI, CLI, and mobile link `eidola-app-core` directly (no FFI). `AppCore::new` holds an exclusive `flock` on the local DB; the GUI or foreground headless host serves IPC + local proxy; ordinary CLI commands never fall back to owning the profile.
 - **Fresh-start local DB (no migrations):** Edit `crates/eidola-app-core/schema/schema.sql` and bump `LATEST_VERSION` in `db.rs`; other versions are refused. Turso defaults `foreign_keys` OFF — `db::connect()` enables it per connection.
 - **Shared contracts (`eidola-common`):** Pricing, outer chat request schema, issuer calendar, engine protocol, traffic shaping, `models/` catalog parsing, spend credentials, and `EIDOLA_ENV_PREFIX` env reading live in `eidola-common` for bit-identical cross-boundary behavior. Only add deps already in every consumer's graph.
 - **Anonymous-credit doctrine:** Every change to credentials, billing, wallet, or charging code MUST satisfy the review checklist in `crates/eidola-server-gateway/AGENTS.md` and keep `docs/anonymous-credits.md` accurate.

@@ -6,17 +6,9 @@ CLI over `eidola-app-core`. Bundled in GUI payloads and shipped as static musl L
 
 - `main.rs` parses argv first (`--help`/`--version`/usage work while locked); `service` and `model show` also run pre-session.
 - Startup and command errors route through one `report(&err)` renderer with actionable hints.
-- `Session` (`session.rs`) unifies embedded and client modes behind one typed `Failure` enum.
-
-## Client mode (`client.rs`, `session.rs`)
-
-Single-writer DB: dial the GUI's Unix control socket (`eidola_app_core::ipc`) first, falling back to `AppCore::new_for_command`.
-
-- **Profile match (`Session::open`)**: `hello` must return `config_dir` (raw bytes, canonicalized via longest existing ancestor) matching ours; missing (`Incomplete`) or mismatch (`OtherProfile`) refuses before dispatch.
-- **Fallback**: Absent/stale sockets and `sun_path` overflow (`InvalidInput`, no OS errno) fall back; other dial errors fail.
-- **Locks**: On `DatabaseInUse` with no socket, retry handshakes up to `STARTUP_GRACE` (2s) before refusing with PID. Another command (`new_for_command`) is waited on up to `--lock-wait` (600s; `0` refuses), announced once on stderr, re-dialing each tick. `--embedded` skips client mode (still waits on commands, refuses GUI immediately).
-- **Refused in client mode (`Session::local`)**: Never mutates identity/trust/consent/secrets over IPC. Embedded-only: `configure` trust bundle/readback, `account {create,accept-terms,reset,configure,allocate,export}`, `backend {add,remove,restore,token}`. Transport/SOCKS use IPC.
-- **Mode differences**: `model load` persists in GUI; `chat` without `--model` defers default to GUI; Ctrl-C detaches delivery in client mode (GUI settles turn) vs. kills embedded; sub-spaces run only with GUI.
+- `serve` owns the profile in the foreground. The desktop GUI runs the same workers, proxy and same-user IPC server.
+- Ordinary profile operations require a connected owner: never silently take the DB lock when the socket is absent. Check both profile roots in `hello` before dispatch.
+- Account identity, trust and consent administration remain offline (`Cli::offline_admin`); proxy administration, including key grants and revocation, is live over same-user IPC only. Never expose it through inference HTTP.
 
 ## Command invariants
 
@@ -28,7 +20,7 @@ Single-writer DB: dial the GUI's Unix control socket (`eidola_app_core::ipc`) fi
 
 ## Linux systemd user service (`service.rs`)
 
-Runs pre-session (`service stop` works while locked). Writes `$XDG_CONFIG_HOME/systemd/user/eidola.service` from a Rust `const` template (crane strips `.service`) running `eidola-gui --windowless`. Verified on systemd 257:
+Runs pre-session (`service stop` works while locked). Writes `$XDG_CONFIG_HOME/systemd/user/eidola.service` from a Rust `const` template (crane strips `.service`) running `eidola-gui --windowless` (standalone: `service install --headless` runs `eidola serve`). Verified on systemd 257:
 
 - Ignore relative/empty `XDG_CONFIG_HOME` (`$HOME/.config`); refuse relative/empty `HOME`.
 - Resolve exec via `std::path::absolute` (not `canonicalize`), check `faccessat(X_OK, AT_EACCESS)`, walk past unusable `PATH` entries, reject control chars.

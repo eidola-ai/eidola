@@ -16,11 +16,8 @@
 //! invalidation bus and the single-writer local database already live in one
 //! `AppCore`.
 //!
-//! **The honest caveat, printed at install time:** while the service holds
-//! the local database's exclusive lock, an `eidola …` invocation refuses to
-//! start (`AppError::DatabaseInUse`). The CLI becoming a client of the
-//! running app is the IPC wave; until then, `eidola service stop` is the way
-//! to hand the database back.
+//! A standalone install uses `service install --headless` for the same unit
+//! with the CLI foreground host as its main process.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,13 +40,6 @@ const UNIT_TEMPLATE: &str = "\
 # Written by `eidola service install` into
 # $XDG_CONFIG_HOME/systemd/user/eidola.service (default ~/.config/systemd/user).
 #
-# The unit runs the GUI binary in `--windowless` mode: the process hosts the
-# app — loaded local inference engines, background polling, and (later) the
-# OpenAI-compatible proxy — with no window. Windows are opened by launching
-# the app normally; until the IPC socket lands, a second launch cannot ask
-# this process for one, and will refuse to start because this one holds the
-# local database's exclusive lock.
-
 [Unit]
 Description=Eidola
 Documentation=https://www.eidola.ai/docs/
@@ -61,7 +51,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=@EXEC@ --windowless
+ExecStart=@EXEC@ @MODE@
 Restart=on-failure
 RestartSec=5
 # The process owns loaded inference engines; SIGTERM is translated into an
@@ -74,8 +64,10 @@ WantedBy=default.target
 ";
 
 /// Render the unit for a concrete executable path.
-pub fn render_unit(exec: &str) -> String {
-    UNIT_TEMPLATE.replace("@EXEC@", &systemd_quote_exec(exec))
+pub fn render_unit(exec: &str, headless: bool) -> String {
+    UNIT_TEMPLATE
+        .replace("@MODE@", if headless { "serve" } else { "--windowless" })
+        .replace("@EXEC@", &systemd_quote_exec(exec))
 }
 
 /// Quote the **executable word** of a systemd command line.
@@ -194,12 +186,12 @@ fn resolve_config_home(
 
 /// Write the rendered unit under `config_home`, creating the directory.
 /// Returns the path written.
-pub fn write_unit(config_home: &Path, exec: &str) -> std::io::Result<PathBuf> {
+pub fn write_unit(config_home: &Path, exec: &str, headless: bool) -> std::io::Result<PathBuf> {
     let path = unit_path(config_home);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, render_unit(exec))?;
+    std::fs::write(&path, render_unit(exec, headless))?;
     Ok(path)
 }
 
@@ -441,26 +433,26 @@ fn require_systemd() -> Result<(), AppError> {
 }
 
 /// Write the unit, reload systemd, and enable it for login.
-pub fn install(exec: Option<String>) -> Result<(), AppError> {
+pub fn install(exec: Option<String>, headless: bool) -> Result<(), AppError> {
     require_systemd()?;
-    let exec = resolve_exec(exec)?;
+    let exec = if headless {
+        absolute_existing_exec(&std::env::current_exe().map_err(|e| AppError::Config {
+            message: e.to_string(),
+        })?)?
+    } else {
+        resolve_exec(exec)?
+    };
     let home = config_home()?;
-    let path = write_unit(&home, &exec).map_err(|e| AppError::Config {
+    let path = write_unit(&home, &exec, headless).map_err(|e| AppError::Config {
         message: format!("could not write {}: {e}", unit_path(&home).display()),
     })?;
     println!("Wrote {}", path.display());
-    println!("  ExecStart={exec} --windowless");
+    println!("  owner: {exec}");
 
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", UNIT_NAME])?;
     println!("Enabled {UNIT_NAME} (starts at login). Start it now with:");
     println!("  eidola service start");
-    println!();
-    println!(
-        "Note: while the service runs it holds the local database's exclusive \
-         lock, so other `eidola` commands will refuse to start until the CLI \
-         can talk to the running app. `eidola service stop` hands it back."
-    );
     Ok(())
 }
 
@@ -496,7 +488,7 @@ mod tests {
 
     #[test]
     fn the_rendered_unit_starts_the_gui_windowless() {
-        let unit = render_unit("/opt/eidola/bin/eidola-gui");
+        let unit = render_unit("/opt/eidola/bin/eidola-gui", false);
         assert!(
             unit.contains(r#"ExecStart="/opt/eidola/bin/eidola-gui" --windowless"#),
             "unit must launch the resolved binary in windowless mode:\n{unit}"
@@ -511,18 +503,18 @@ mod tests {
     #[test]
     fn install_writes_into_the_xdg_user_unit_directory() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let path = write_unit(tmp.path(), "/usr/bin/eidola-gui").expect("write unit");
+        let path = write_unit(tmp.path(), "/usr/bin/eidola-gui", false).expect("write unit");
 
         assert_eq!(path, tmp.path().join("systemd/user/eidola.service"));
         let written = std::fs::read_to_string(&path).expect("read back");
-        assert_eq!(written, render_unit("/usr/bin/eidola-gui"));
+        assert_eq!(written, render_unit("/usr/bin/eidola-gui", false));
     }
 
     #[test]
     fn writing_the_unit_twice_replaces_it() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        write_unit(tmp.path(), "/old/eidola-gui").expect("first write");
-        let path = write_unit(tmp.path(), "/new/eidola-gui").expect("second write");
+        write_unit(tmp.path(), "/old/eidola-gui", false).expect("first write");
+        let path = write_unit(tmp.path(), "/new/eidola-gui", false).expect("second write");
         let written = std::fs::read_to_string(&path).expect("read back");
         assert!(written.contains("/new/eidola-gui"));
         assert!(!written.contains("/old/eidola-gui"));
@@ -532,7 +524,7 @@ mod tests {
     fn a_path_with_whitespace_stays_one_argument() {
         // Unquoted, systemd would split this into the executable
         // `/home/me/Eidola` with `Builds/eidola-gui` as its first argument.
-        let unit = render_unit("/home/me/Eidola Builds/eidola-gui");
+        let unit = render_unit("/home/me/Eidola Builds/eidola-gui", false);
         assert!(
             unit.contains(r#"ExecStart="/home/me/Eidola Builds/eidola-gui" --windowless"#),
             "the whole path must be one quoted argument:\n{unit}"
@@ -571,7 +563,11 @@ mod tests {
         // The template's own *directives* must stay specifier-free, or a
         // path's `%%` would be the only escaped one. Comment lines are exempt
         // — systemd expands nothing in them.
-        for line in UNIT_TEMPLATE.replace("@EXEC@", "").lines() {
+        for line in UNIT_TEMPLATE
+            .replace("@MODE@", "serve")
+            .replace("@EXEC@", "")
+            .lines()
+        {
             if line.starts_with('#') {
                 continue;
             }
@@ -617,7 +613,8 @@ mod tests {
         let resolved = resolve_exec(Some(exe.to_string_lossy().into_owned())).expect("resolve");
         assert!(Path::new(&resolved).is_absolute(), "got {resolved}");
         assert!(
-            render_unit(&resolved).contains(&format!(r#"ExecStart="{resolved}" --windowless"#))
+            render_unit(&resolved, false)
+                .contains(&format!(r#"ExecStart="{resolved}" --windowless"#))
         );
     }
 
@@ -647,7 +644,7 @@ mod tests {
         // earlier revision did) made systemd look for a path that contains
         // two literal dollars — confirmed rejected by `systemd-analyze
         // verify`, while this form is accepted.
-        let unit = render_unit("/srv/$app/eidola-gui");
+        let unit = render_unit("/srv/$app/eidola-gui", false);
         assert!(
             unit.contains(r#"ExecStart="/srv/$app/eidola-gui" --windowless"#),
             "the path must survive verbatim:\n{unit}"
@@ -836,7 +833,8 @@ mod tests {
 
         let resolved = resolve_exec(Some(exe.to_string_lossy().into_owned())).expect("accepted");
         assert!(
-            render_unit(&resolved).contains(&format!(r#"ExecStart="{resolved}" --windowless"#))
+            render_unit(&resolved, false)
+                .contains(&format!(r#"ExecStart="{resolved}" --windowless"#))
         );
     }
 

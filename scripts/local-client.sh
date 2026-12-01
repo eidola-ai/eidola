@@ -411,24 +411,17 @@ require_certs() {
 # pre-flight works with no stack running — verified by running them against an
 # unreachable base URL.
 
-# Prints "<in-flight> <active>" — the two sections of `wallet credentials
-# list`, counted.
+# The offline profile readout includes both counts from one wallet snapshot.
 credential_counts() {
-    cli wallet credentials list 2>/dev/null | awk '
-        /^in-flight credentials:/ { s = "f"; next }
-        /^active credentials:/    { s = "a"; next }
-        /^[[:space:]]*$/          { s = "";  next }
-        s == "f" { f++ }
-        s == "a" { a++ }
-        END { printf "%d %d", f + 0, a + 0 }'
+    awk '/^wallet_credentials:/ { print $2, $3 }'
 }
 
 # Pre-flight for `enable`: what this profile is about to carry into a stack
 # that did not issue it. Silent on a clean profile.
 warn_server_bound_state() {
     local in_flight active status
-    read -r in_flight active <<<"$(credential_counts)"
     status="$(cli)"
+    read -r in_flight active <<<"$(credential_counts <<<"$status")"
 
     if printf '%s\n' "$status" | grep -q '^account_id: <set>'; then
         # A quoted heredoc: the literal backticks are prose, not commands.
@@ -468,7 +461,7 @@ EOF
 # settled now that the pinned service is back.
 note_in_flight_credentials() {
     local in_flight active
-    read -r in_flight active <<<"$(credential_counts)"
+    read -r in_flight active <<<"$(cli | credential_counts)"
     [ "${in_flight:-0}" -gt 0 ] || return 0
     cat <<EOF
 ==> $in_flight credential(s) are still in flight. You are back on the pinned

@@ -271,4 +271,6 @@ FROM scratch AS package
 
 COPY --from=assemble /rootfs/ /
 USER 65534:65534
+ENV HOME=/profile XDG_CONFIG_HOME=/profile/config XDG_DATA_HOME=/profile/data EIDOLA_IMAGE_MANAGED=1
 ENTRYPOINT ["/eidola"]
+CMD ["serve"]

@@ -140,7 +140,11 @@ pub fn running_program() -> Program {
 /// [`InstallKind::Unmanaged`]: an update the process cannot locate is not
 /// one it can perform.
 pub fn detect(program: Program) -> InstallKind {
-    if cfg!(debug_assertions) {
+    // A CLI extracted from the OCI image is a static install. Only the
+    // container environment marks its executable as managed by image replacement.
+    if cfg!(debug_assertions)
+        || std::env::var_os("EIDOLA_IMAGE_MANAGED").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
         return InstallKind::Unmanaged;
     }
     if Platform::current() == Platform::Webview {
