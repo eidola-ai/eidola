@@ -1387,6 +1387,90 @@ fn a_stream_framed_with_bare_carriage_returns_still_delivers_its_deltas() {
     });
 }
 
+/// **A stream read one byte at a time reads as the same answer, in time that
+/// grows with its length.**
+///
+/// Every byte arrives as its own transport read, so every line terminator of
+/// every pair the stream ends its events with is split across reads, and the
+/// stream opens with a comment event of half a megabyte. The answer is the
+/// ordinary one, delivered as its own deltas. The time bound is the work
+/// bound: a reader that searched its whole frame buffer for an event's end
+/// after every read would examine about 2^37 bytes for that comment alone,
+/// where one that resumes its search where the last one stopped examines
+/// each byte a bounded number of times.
+#[test]
+fn a_stream_read_one_byte_at_a_time_reads_the_same_in_linear_time() {
+    run(|| {
+        let comment_bytes = 512 * 1024;
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreamingOneBytePerChunk { comment_bytes },
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let mut changes_rx = core.subscribe_changes();
+
+        let (tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        // About two seconds unoptimized when each byte is examined a bounded
+        // number of times; a search from the start runs for many minutes.
+        let bound = std::time::Duration::from_secs(120);
+        let (res, content, reasoning, deltas) = core.runtime().block_on(async {
+            let collector = async {
+                let mut content = String::new();
+                let mut reasoning = String::new();
+                let mut deltas = 0usize;
+                while let Some(ev) = events_rx.recv().await {
+                    deltas += 1;
+                    match ev {
+                        ChatStreamEvent::ContentDelta(t) => content.push_str(&t),
+                        ChatStreamEvent::ReasoningDelta(t) => reasoning.push_str(&t),
+                    }
+                }
+                (content, reasoning, deltas)
+            };
+            let chat = core.chat_stream("stream me".into(), MODEL.into(), None, tx);
+            let (res, (content, reasoning, deltas)) =
+                tokio::time::timeout(bound, async { tokio::join!(chat, collector) })
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("half a megabyte read a byte at a time took over {bound:?}")
+                    });
+            (res, content, reasoning, deltas)
+        });
+
+        let res = res.expect("a stream read a byte at a time completes like any other");
+        assert_eq!(content, chat_harness::STREAM_CONTENT);
+        assert_eq!(reasoning, "thinking…");
+        assert_eq!(res.input_tokens, Some(11));
+        assert_eq!(res.output_tokens, Some(5));
+        assert_eq!(deltas, 2, "each delta arrived as its own event");
+        assert!(mock.refund_hits() >= 1);
+
+        let changes = drain(&mut changes_rx);
+        assert!(changes.contains(&Change::Space(res.space_id.clone())));
+        assert!(changes.contains(&Change::SpaceIndex));
+        assert!(changes.contains(&Change::Record));
+        assert!(changes.contains(&Change::Wallet("eidola".into())));
+        let messages = core
+            .runtime()
+            .block_on(core.get_space_messages(res.space_id))
+            .expect("persisted messages");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, chat_harness::STREAM_CONTENT);
+
+        let assembled = core
+            .runtime()
+            .block_on(async {
+                tokio::time::timeout(bound, core.chat("assemble me".into(), MODEL.into(), None))
+                    .await
+            })
+            .expect("assembling one-byte reads finishes within the deadline")
+            .expect("assembled answer");
+        assert_eq!(assembled.content, content);
+        assert_eq!(assembled.input_tokens, Some(11));
+        assert_eq!(assembled.output_tokens, Some(5));
+    });
+}
+
 /// REGRESSION: **an event's data is its `data:` fields joined, then parsed
 /// once.**
 ///

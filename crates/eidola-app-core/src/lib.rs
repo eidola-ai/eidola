@@ -12254,8 +12254,11 @@ fn terminator_len(buf: &[u8], i: usize) -> Option<usize> {
 /// rewriting happened. The boundary's length is returned rather than
 /// re-derived, since it is now 2, 3 or 4 bytes depending on which pair of
 /// terminators was found.
-fn find_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
-    for i in 0..buf.len() {
+///
+/// The search begins at offset `from`, which a caller may pass only when no
+/// boundary begins before it ([`EventScan`]).
+fn find_event_boundary(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    for i in from..buf.len() {
         let Some(first) = terminator_len(buf, i) else {
             continue;
         };
@@ -12265,6 +12268,48 @@ fn find_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
         return Some((i, first + second));
     }
     None
+}
+
+/// The search for the next event boundary in a frame buffer that grows one
+/// transport read at a time, resumed where the last search stopped.
+///
+/// **Each byte is examined a bounded number of times, however small the reads
+/// it arrives in.** A reader appends every read to its frame buffer and asks
+/// for the next boundary; a search from the buffer's start each time would
+/// cost the square of an event's length when the event arrives in small reads,
+/// and a backend chooses its reads (one byte per HTTP chunk is enough).
+///
+/// **It finds exactly the boundary a search from the start would**, for every
+/// chunking: whether a boundary begins at offset `i` depends on bytes `i` to
+/// `i + 3`, and a search that found none there reads differently once bytes
+/// are appended only where it ran off the buffer's end. That happens at the
+/// last two offsets alone — a `\r` in the last byte is read as a whole
+/// terminator with no room for a second, and a `\r\n` ending the buffer leaves
+/// no room for a second either. Further back, the first terminator (at most
+/// two bytes) ends before the last byte, and the byte after it is in hand:
+/// either it is no terminator, which no appended byte changes, or it starts
+/// one, which is a boundary found already. So a search that finds nothing
+/// resumes two bytes before the end.
+#[derive(Debug, Default)]
+struct EventScan {
+    /// No boundary in the buffer begins before this offset.
+    resume: usize,
+}
+
+impl EventScan {
+    /// The next boundary in `buf`, as [`find_event_boundary`] from its start
+    /// finds it. Between calls the buffer may only grow at its end or lose a
+    /// found event and its boundary from its front.
+    fn next_boundary(&mut self, buf: &[u8]) -> Option<(usize, usize)> {
+        let found = find_event_boundary(buf, self.resume.min(buf.len()));
+        self.resume = match found {
+            // The caller drains through the boundary, and what is left is
+            // searched from its own start.
+            Some(_) => 0,
+            None => buf.len().saturating_sub(2),
+        };
+        found
+    }
 }
 
 /// Split one SSE event's text into its fields: each line with the terminator
@@ -24378,15 +24423,15 @@ mod tests {
         ] {
             let buf = format!("data: one{sep}data: two\n\n");
             assert_eq!(
-                find_event_boundary(buf.as_bytes()),
+                find_event_boundary(buf.as_bytes(), 0),
                 Some((9, len)),
                 "separator {sep:?} ends the first event"
             );
         }
 
         // Nothing that is not a blank line ends one.
-        assert_eq!(find_event_boundary(b"data: one\ndata: two\n"), None);
-        assert_eq!(find_event_boundary(b""), None);
+        assert_eq!(find_event_boundary(b"data: one\ndata: two\n", 0), None);
+        assert_eq!(find_event_boundary(b"", 0), None);
     }
 
     /// **A `\r` at a chunk edge is split eagerly, and the residual is what
@@ -24401,19 +24446,23 @@ mod tests {
     #[test]
     fn a_carriage_return_at_a_chunk_edge_still_ends_its_event() {
         // The end of the buffer is the end of the evidence.
-        assert_eq!(find_event_boundary(b"data: one\r\r"), Some((9, 2)));
-        assert_eq!(find_event_boundary(b"data: one\r"), None, "one is not two");
+        assert_eq!(find_event_boundary(b"data: one\r\r", 0), Some((9, 2)));
+        assert_eq!(
+            find_event_boundary(b"data: one\r", 0),
+            None,
+            "one is not two"
+        );
 
         // With the next byte in hand the length follows what really arrived.
-        assert_eq!(find_event_boundary(b"data: one\r\rd"), Some((9, 2)));
-        assert_eq!(find_event_boundary(b"data: one\r\r\nd"), Some((9, 3)));
-        assert_eq!(find_event_boundary(b"data: one\r\n\r\nd"), Some((9, 4)));
+        assert_eq!(find_event_boundary(b"data: one\r\rd", 0), Some((9, 2)));
+        assert_eq!(find_event_boundary(b"data: one\r\r\nd", 0), Some((9, 3)));
+        assert_eq!(find_event_boundary(b"data: one\r\n\r\nd", 0), Some((9, 4)));
 
         // The residual, named: the `\r\r\n` split across a chunk edge leaves a
         // `\n` heading the next event. It carries no `data:` prefix, so the
         // turn path's line walk skips it, and the proxy forwards every byte it
         // consumed either way — so the split is invisible downstream.
-        let (pos, len) = find_event_boundary(b"data: one\r\r").expect("a boundary");
+        let (pos, len) = find_event_boundary(b"data: one\r\r", 0).expect("a boundary");
         assert_eq!(&b"data: one\r\r"[pos..pos + len], b"\r\r");
         assert!(
             !"\ndata: two"
@@ -24423,6 +24472,160 @@ mod tests {
                 .starts_with("data:"),
             "the stray newline heads a line no reader acts on"
         );
+    }
+
+    /// An event's bytes and the boundary that ended it.
+    type FramedEvent = (Vec<u8>, Vec<u8>);
+
+    /// The events (each with the boundary that ended it) a reader takes out of
+    /// `stream` delivered in reads that end at `cuts`, and what is left
+    /// unterminated: searching through [`EventScan`] when `resumed`, or from
+    /// the buffer's start after every read.
+    fn read_in_chunks(stream: &[u8], cuts: &[usize], resumed: bool) -> (Vec<FramedEvent>, Vec<u8>) {
+        let mut scan = EventScan::default();
+        let mut buf = Vec::new();
+        let mut events = Vec::new();
+        let mut start = 0;
+        for &end in cuts.iter().chain([stream.len()].iter()) {
+            buf.extend_from_slice(&stream[start..end]);
+            start = end;
+            loop {
+                let found = if resumed {
+                    scan.next_boundary(&buf)
+                } else {
+                    find_event_boundary(&buf, 0)
+                };
+                let Some((pos, len)) = found else { break };
+                let event = buf.drain(..pos).collect();
+                let boundary = buf.drain(..len).collect();
+                events.push((event, boundary));
+            }
+        }
+        (events, buf)
+    }
+
+    /// **A resumed search reads every stream exactly as a search from the
+    /// start does, however it is chunked** — every string of up to eight
+    /// bytes over an event byte, `\r` and `\n`, cut into reads every way it
+    /// can be, which splits every terminator pair the format allows at every
+    /// byte inside it.
+    ///
+    /// The reference is the search from the start **at the same chunking**,
+    /// not the whole buffer: a `\r` ending a read is read as a whole terminator
+    /// ([`terminator_len`]), so a stream with carriage returns can split
+    /// differently when cut differently, and that rule belongs to the format's
+    /// reading, not to where the search resumes.
+    #[test]
+    fn a_resumed_boundary_search_reads_every_chunking_as_a_search_from_the_start() {
+        let alphabet = b"d\r\n";
+        let mut compared = 0usize;
+        for len in 0..=8u32 {
+            for index in 0..alphabet.len().pow(len) {
+                let mut rest = index;
+                let stream: Vec<u8> = (0..len)
+                    .map(|_| {
+                        let byte = alphabet[rest % alphabet.len()];
+                        rest /= alphabet.len();
+                        byte
+                    })
+                    .collect();
+                // Every subset of the offsets between bytes is one chunking.
+                for mask in 0..1usize << len.saturating_sub(1) {
+                    let cuts: Vec<usize> = (1..len as usize)
+                        .filter(|&at| mask & (1 << (at - 1)) != 0)
+                        .collect();
+                    assert_eq!(
+                        read_in_chunks(&stream, &cuts, true),
+                        read_in_chunks(&stream, &cuts, false),
+                        "{stream:?} cut at {cuts:?}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 800_000, "{compared} chunkings compared");
+    }
+
+    /// **A whole stream, with every terminator pair and multi-field events,
+    /// reads the same at every chunking a resumed search is given**: one byte
+    /// at a time, every fixed read size up to its length, and every single
+    /// cut. Data payloads match the whole-buffer result for every terminator
+    /// pair; the `\n`-only twin also has identical raw event boundaries.
+    #[test]
+    fn a_resumed_boundary_search_reads_a_whole_stream_the_same_at_every_chunking() {
+        let pairs = [
+            "\n\n", "\n\r", "\n\r\n", "\r\n\n", "\r\n\r", "\r\n\r\n", "\r\r", "\r\r\n",
+        ];
+        let mut text = String::from(": a comment\n\n");
+        for (id, end) in pairs.iter().enumerate() {
+            text.push_str(&format!(
+                "id: {id}\r\ndata: {{\"n\":{id}}}\rdata: {{}}{end}"
+            ));
+        }
+        text.push_str("data: [DONE]");
+        let newline_only = text.replace("\r\n", "\n").replace('\r', "\n");
+
+        for stream in [text.as_bytes(), newline_only.as_bytes()] {
+            let whole = read_in_chunks(stream, &[], false);
+            assert!(whole.0.len() >= pairs.len(), "{whole:?}");
+            let payloads = |events: &[FramedEvent]| {
+                events
+                    .iter()
+                    .filter_map(|(event, _)| sse_event_data(std::str::from_utf8(event).unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            let expected_payloads = payloads(&whole.0);
+            assert_eq!(expected_payloads.len(), pairs.len());
+            let mut chunkings: Vec<Vec<usize>> = (1..=stream.len())
+                .map(|size| (size..stream.len()).step_by(size).collect())
+                .collect();
+            chunkings.extend((1..stream.len()).map(|at| vec![at]));
+            for cuts in chunkings {
+                let resumed = read_in_chunks(stream, &cuts, true);
+                assert_eq!(
+                    resumed,
+                    read_in_chunks(stream, &cuts, false),
+                    "cut at {cuts:?}"
+                );
+                assert_eq!(payloads(&resumed.0), expected_payloads, "cut at {cuts:?}");
+                assert_eq!(
+                    sse_event_data(std::str::from_utf8(&resumed.1).unwrap()),
+                    sse_event_data(std::str::from_utf8(&whole.1).unwrap()),
+                    "unterminated tail at {cuts:?}"
+                );
+                if stream == newline_only.as_bytes() {
+                    assert_eq!(resumed, whole, "cut at {cuts:?}");
+                }
+            }
+        }
+    }
+
+    /// A mebibyte event delivered one byte at a time completes within a
+    /// deadline checked after every read. Searching from the buffer's start
+    /// each time would examine about 2^39 offsets, exceeding the deadline.
+    #[test]
+    fn a_resumed_boundary_search_finishes_within_a_deadline() {
+        let event_bytes = peer_read::MAX_SSE_EVENT_BYTES;
+        let mut stream = vec![b'x'; event_bytes];
+        stream.extend_from_slice(b"\n\n");
+        let mut scan = EventScan::default();
+        let mut buf = Vec::with_capacity(stream.len());
+        let bound = std::time::Duration::from_secs(120);
+        let started = std::time::Instant::now();
+        let mut found = None;
+        for &byte in &stream {
+            buf.push(byte);
+            found = scan.next_boundary(&buf);
+            assert!(
+                started.elapsed() < bound,
+                "one mebibyte read a byte at a time took over {bound:?} at byte {}",
+                buf.len()
+            );
+            if found.is_some() {
+                break;
+            }
+        }
+        assert_eq!(found, Some((event_bytes, 2)));
     }
 
     /// **An event's fields are split the same way its edges are.**

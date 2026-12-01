@@ -4006,6 +4006,63 @@ fn a_stream_framed_with_bare_carriage_returns_is_split_into_its_events() {
     });
 }
 
+/// **A stream read one byte at a time is forwarded event by event, in time
+/// that grows with its length.**
+///
+/// Every byte of the upstream's body arrives as its own transport read, so
+/// every line terminator of every pair it ends its events with is split across
+/// reads, and the stream opens with a comment event of half a megabyte. Every
+/// event is still found (each payload's model is rewritten, which only an
+/// event read as one can be), and the comment's bytes are forwarded whole. The
+/// time bound is the work bound: a search of the whole frame buffer after
+/// every read would examine about 2^37 bytes for the comment alone.
+#[test]
+fn a_stream_read_one_byte_at_a_time_is_forwarded_in_linear_time() {
+    run(|| {
+        let comment_bytes = 512 * 1024;
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkStreamingOneBytePerChunk { comment_bytes },
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+
+        // About two seconds unoptimized when each byte is examined a bounded
+        // number of times; a search from the start runs for many minutes.
+        let bound = std::time::Duration::from_secs(120);
+        let request = post(
+            "/v1/chat/completions",
+            &key,
+            &format!(
+                r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+            ),
+        );
+        let (status, body) = runtime
+            .block_on(async { tokio::time::timeout(bound, exchange(&core, &request)).await })
+            .unwrap_or_else(|_| {
+                panic!("half a megabyte read a byte at a time took over {bound:?}")
+            });
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("[DONE]"), "the stream ran to its end");
+        assert!(
+            body.contains(&"x".repeat(comment_bytes - 2)),
+            "the comment event was forwarded whole"
+        );
+        assert!(
+            !body.contains(STREAM_WIRE_MODEL),
+            "every payload's model was rewritten, so every event was read as one"
+        );
+        assert_eq!(
+            body.matches(&format!("\"model\":\"{MODEL}\"")).count(),
+            3,
+            "the reasoning, content and usage events, each rewritten once"
+        );
+        assert!(mock.refund_hits() >= 1, "the streaming hold settled");
+    });
+}
+
 /// REGRESSION: **a proxied completion that names no cache key carries none,
 /// and a caller's own `cache_key` never travels.**
 ///

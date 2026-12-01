@@ -55,9 +55,9 @@ use crate::proxy_cache::{ProxyCacheStore, ProxyClaim, ProxyLineage};
 use crate::recorded::{RecordedBody, recorded_answer, recorded_cut_answer, recorded_request};
 use crate::whole_answer::WholeAnswer;
 use crate::{
-    ChargePricing, EidolaResolved, Inner, ModelInfo, backends, client_pool, db, fetch_models,
-    fetch_models_on, find_event_boundary, flush_attestations, is_event_stream, local_models,
-    now_ms, parse_server_error_message,
+    ChargePricing, EidolaResolved, EventScan, Inner, ModelInfo, backends, client_pool, db,
+    fetch_models, fetch_models_on, flush_attestations, is_event_stream, local_models, now_ms,
+    parse_server_error_message,
 };
 use eidola_common::engine_protocol::{CACHED_PREFIX_MEMBER, CachedPrefix};
 
@@ -2582,6 +2582,7 @@ impl Inner {
 
             let mut byte_stream = response.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
+            let mut scan = EventScan::default();
             // What the Record will keep, and how much really arrived — the two are
             // not the same number, and the row says so when they differ.
             let mut raw = RecordedBody::default();
@@ -2655,7 +2656,7 @@ impl Inner {
                 };
                 buf.extend_from_slice(&bytes);
                 let mut oversized = false;
-                while let Some((pos, boundary_len)) = find_event_boundary(&buf) {
+                while let Some((pos, boundary_len)) = scan.next_boundary(&buf) {
                     // The frame ceiling is asked of a complete event **before** it
                     // is drained and forwarded (`peer_read::event_past_ceiling`).
                     if crate::peer_read::event_past_ceiling(Some(pos), 0) {

@@ -135,6 +135,16 @@ pub enum ChatBehavior {
     /// events correctly and then parses their fields with `str::lines()` is
     /// caught too — see [`write_sse_stream_with_terminator`].
     OkStreamingBareCarriageReturns,
+    /// The [`ChatBehavior::OkStreamingBareCarriageReturns`] answer delivered
+    /// **one byte per HTTP chunk**, so every byte reaches the reader as its own
+    /// transport read, and ending its events with **every pair of line
+    /// terminators the format allows**, each split across reads by that.
+    ///
+    /// It opens with a comment event of `comment_bytes` bytes. A reader that
+    /// searches its whole frame buffer for an event's end after every read
+    /// spends time in the square of that event's length here; one that resumes
+    /// where its last search stopped spends time in proportion to it.
+    OkStreamingOneBytePerChunk { comment_bytes: usize },
     /// The **real server's** streaming shape: content, a usage chunk, then a
     /// terminal metadata event (`object == "eidola.chat.completion.metadata"`)
     /// carrying the refund, then `[DONE]`.
@@ -2796,6 +2806,9 @@ async fn handle_chat(
         ChatBehavior::OkStreamingBareCarriageReturns => {
             write_sse_stream_with_terminator(stream, &[STREAM_CONTENT], "\r").await
         }
+        ChatBehavior::OkStreamingOneBytePerChunk { comment_bytes } => {
+            write_sse_stream_one_byte_per_chunk(stream, comment_bytes).await
+        }
         ChatBehavior::StreamingWithMetadataRefund => {
             let refund = completed_refunds();
             write_sse_stream_with_metadata(stream, &[STREAM_CONTENT], refund).await
@@ -4342,6 +4355,68 @@ async fn write_sse_stream_with_terminator(
     stream.write_all(b"0\r\n\r\n").await?;
     stream.flush().await?;
     Ok(())
+}
+
+/// [`ChatBehavior::OkStreamingOneBytePerChunk`]: a comment event of
+/// `comment_bytes` bytes, then the ordinary answer's events (reasoning,
+/// content, usage, `[DONE]`) behind `id:` lines, with each event ended by a
+/// different pair of the format's line terminators, and every byte of the
+/// body its own HTTP chunk.
+///
+/// The events all name the model in the upstream's spelling, so the proxy's
+/// per-event rewrite shows which of them were read as events.
+async fn write_sse_stream_one_byte_per_chunk(
+    stream: &mut TcpStream,
+    comment_bytes: usize,
+) -> std::io::Result<()> {
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream\r\n\
+                Transfer-Encoding: chunked\r\n\
+                Connection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+
+    let reasoning = serde_json::json!({
+        "model": STREAM_WIRE_MODEL,
+        "choices": [{ "delta": { "reasoning": "thinking…" } }]
+    });
+    let content = serde_json::json!({
+        "model": STREAM_WIRE_MODEL,
+        "choices": [{ "delta": { "content": STREAM_CONTENT } }]
+    });
+    let usage = serde_json::json!({
+        "model": STREAM_WIRE_MODEL,
+        "choices": [],
+        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
+    });
+    let mut body = Vec::new();
+    body.extend_from_slice(b": ");
+    body.resize(comment_bytes.max(2), b'x');
+    body.extend_from_slice(b"\n\n");
+    for end in ["\n\r", "\r\n\r", "\r\r\n"] {
+        body.extend_from_slice(format!(": comment{end}").as_bytes());
+    }
+    for (id, (payload, end)) in [
+        (reasoning.to_string(), "\r\n\r\n"),
+        (content.to_string(), "\r\r"),
+        (usage.to_string(), "\r\n\n"),
+        ("[DONE]".to_string(), "\n\r\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        body.extend_from_slice(format!("id: {id}\r\ndata: {payload}{end}").as_bytes());
+    }
+
+    let mut framed = Vec::with_capacity(body.len() * 6 + 5);
+    for byte in body {
+        framed.extend_from_slice(b"1\r\n");
+        framed.push(byte);
+        framed.extend_from_slice(b"\r\n");
+    }
+    framed.extend_from_slice(b"0\r\n\r\n");
+    stream.write_all(&framed).await?;
+    stream.flush().await
 }
 
 /// The worst-case cost of `request` under the catalog row it names, as the
