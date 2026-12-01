@@ -54,3 +54,7 @@ updates-revert = Go back to the built-in version
 updates-revert-note = The app can always go back to the version built into it, and restarts into it.
 updates-reverting = Going back…
 updates-revert-failed = Couldn’t go back: { $reason }
+
+# Every verified intermediate release is listed, oldest first.
+updates-skipped-versions = Verified versions skipped: { $versions }
+updates-checkpoint = Install this version before continuing to newer releases.

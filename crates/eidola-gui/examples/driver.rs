@@ -1638,6 +1638,8 @@ mod driver {
                         checked_at_ms: eidola_app_core::now_ms() - 23 * 60 * 1000,
                         result: UpdateCheckResult::UpdateAvailable {
                             release: VerifiedRelease {
+                                skipped_versions: Vec::new(),
+                                checkpoint: false,
                                 version: "0.2.0".into(),
                                 tag: "v0.2.0".into(),
                                 git_commit: "0123456789abcdef0123456789abcdef01234567".into(),

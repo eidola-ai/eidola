@@ -152,11 +152,11 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 ### First-install downgrade
 
-**Why it matters.** Once Eidola has installed an update, it enforces continuity — refusing any future update that doesn't explicitly descend from the exact commit you are running, which blocks stale-release substitution and rollback attacks ([How your app verifies an update](releases.md#how-your-app-verifies-an-update)). A brand-new installation, however, has no prior recorded commit to check against (and no build can embed its own release commit hash without creating a circular dependency). An attacker controlling your download mirror could therefore serve a genuinely signed, internally consistent *older* release to a fresh install.
+**Why it matters.** A download mirror can offer a genuinely signed older release to a first-time installer. Signatures prove who authorized a release, not that it is current. A mirror can also withhold newer releases from an existing installation.
 
-**Where things stand today.** Stepping through updates on an existing install checks version ordering and continuity once recorded; on desktop, full in-place atomic replacement of a running app is also still being wired on top of the verified staging pipeline. First-install freshness remains outside what the client can prove by itself.
+**Where things stand today.** Self-update checks version ordering and a signed predecessor chain anchored in the running version, including on a fresh install. It does not prove freshness or authenticate the running binary itself. On desktop, full in-place replacement is still being wired on top of verified staging.
 
-**Direction.** To let even a first-time installer check that a download is genuinely current, we are considering embedding a public *freshness anchor* — such as a recent timestamped artifact from a public append-only system — into each release, alongside completing safe in-place update promotion on desktop.
+**Direction.** We are considering a public freshness anchor to help detect withheld updates. Authenticating the initial download remains separate from following its update chain.
 
 ### Non-source-bootstrapped build inputs
 

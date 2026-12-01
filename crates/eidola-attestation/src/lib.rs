@@ -34,6 +34,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub mod trust_shapes;
+pub mod update_policy;
 pub use trust_shapes::{
     ArtifactManifestRef, HumanAttestationRef, PreviousRelease, ReleaseIndex, TrustConstants,
 };

@@ -857,6 +857,8 @@ fn library_tab_order_reaches_a_parent_before_the_row_verbs(cx: &mut TestAppConte
 
 fn verified_release(claims_accepted: bool) -> VerifiedRelease {
     VerifiedRelease {
+        skipped_versions: Vec::new(),
+        checkpoint: false,
         version: "0.2.0".into(),
         tag: "v0.2.0".into(),
         git_commit: "0123456789abcdef0123456789abcdef01234567".into(),
@@ -922,6 +924,47 @@ fn open_updates(
     open_view(cx, |window, cx| {
         cx.new(|cx| UpdatesView::new(stores.clone(), window, cx))
     })
+}
+
+#[gpui::test]
+fn updates_lists_every_skipped_version_before_either_consent(cx: &mut TestAppContext) {
+    use eidola_gui::probe;
+    let _probes = probes_on();
+    for changed_claims in [false, true] {
+        let mut release = verified_release(false);
+        release.skipped_versions = (1..=6).map(|n| format!("0.0.{n}")).collect();
+        release.checkpoint = true;
+        let stores = stub_stores(cx, |c| {
+            c.update_check = Some(snapshot(if changed_claims {
+                UpdateCheckResult::ClaimsChanged {
+                    release,
+                    comparison: claims_comparison(),
+                }
+            } else {
+                UpdateCheckResult::UpdateAvailable { release }
+            }));
+        });
+        let (window, _view) = open_updates(cx, &stores);
+        probe::clear_window(window.window_id().as_u64());
+        draw_window(cx, window);
+        let entries = probe::window_entries(window.window_id().as_u64());
+        let (_, skipped) = entries
+            .iter()
+            .find(|(n, _)| n == "updates/skipped-versions")
+            .unwrap();
+        assert!(
+            skipped
+                .label
+                .contains("0.0.1, 0.0.2, 0.0.3, 0.0.4, 0.0.5, 0.0.6")
+        );
+        assert!(entries.iter().any(|(n, _)| n == "updates/checkpoint"));
+        let consent = if changed_claims {
+            "updates/accept-claims"
+        } else {
+            "updates/view-release"
+        };
+        assert!(entries.iter().any(|(n, _)| n == consent));
+    }
 }
 
 #[gpui::test]

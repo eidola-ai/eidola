@@ -10,14 +10,15 @@
 //!   discover    → GET <releases>/latest/download/release.json (404 = nothing marked latest)
 //!   version     → release.version > installed, read before anything else
 //!   schema      → release.json.schema_version supported, shape held to it
-//!   continuity  → previous_release matches the installed commit, when one is known
+//!   continuity  → signed predecessors reach the running version, in strictly increasing order
 //!   fetch       → artifact-manifest.json + its bundle + each attestation + its bundle
 //!   verify-ci   → Fulcio chain, pinned identity, Rekor; identity bound to this release's tag
 //!   verify-human→ cosign-signed hashedrekord (PKIX SPKI in body) per attestation
 //!   templates   → render each template; require character-exact match
 //!   cross-check → resolved substitution values match release.x.y paths
 //!   bind        → every attestation names the sha256 of the manifest fetched
-//!   policy      → ≥ MIN_HUMAN_ATTESTATIONS independent attestations verified
+//!   policy      → independent attestations and release signatures meet the installed threshold
+//!   checkpoint  → stop before adopting a different policy or verifier
 //!   present     → return ReleaseSummary to the UI for user approval
 //!   install     → `install::stage` downloads and hashes; promotion is separate
 //! ```
@@ -29,9 +30,8 @@
 //! requires.
 //!
 //! **Where the latest release is found is not a trust decision.** The
-//! `latest` marker, the URLs in `release.json`, and `release.json` itself are
-//! all unsigned, and anyone who can edit the release listing can change
-//! them. What they can do with that is limited to pointing at a different
+//! `latest` marker and the URLs in `release.json` are unsigned. The release
+//! identity, predecessor and transition are authenticated by release signatures. What they can do with that is limited to pointing at a different
 //! release, which then has to pass every stage above, or pointing at
 //! nothing. Withholding an update is the one thing a discovery channel can
 //! always do, and no client-side check can tell a withheld release from no
@@ -63,7 +63,6 @@ pub mod human_attestation;
 #[cfg(feature = "desktop")]
 pub mod install;
 pub mod install_kind;
-pub mod installed;
 mod merkle;
 pub mod mobile;
 mod rekor_verify;
@@ -326,6 +325,12 @@ pub struct ReleasePins {
     pub trusted_attestant_fingerprints: Vec<String>,
     /// How many independent attestations a release needs.
     pub min_human_attestations: u32,
+    /// Identity of this binary's update policy, including verifier generation.
+    pub update_policy_sha256: String,
+    /// Additional log key for locally signed fixture evidence only.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub test_rekor_key: Option<Vec<u8>>,
 }
 
 impl ReleasePins {
@@ -338,6 +343,9 @@ impl ReleasePins {
                 .map(|s| s.to_string())
                 .collect(),
             min_human_attestations: trust_root::MIN_HUMAN_ATTESTATIONS,
+            update_policy_sha256: trust_root::UPDATE_POLICY_SHA256.to_string(),
+            #[cfg(feature = "test-support")]
+            test_rekor_key: None,
         }
     }
 }
@@ -420,6 +428,10 @@ pub struct ReleaseSummary {
     pub released_at: String,
     pub previous_release: Option<PreviousRelease>,
     pub attestations: Vec<VerifiedAttestation>,
+    /// Verified intermediate versions whose binaries will not be installed.
+    pub skipped_versions: Vec<String>,
+    /// This release must run before verification can continue to the latest.
+    pub checkpoint: bool,
 }
 
 /// One verified human attestation, ready to render. The verifier guarantees:
@@ -472,7 +484,7 @@ pub struct VerifiedAttestation {
 /// never hold: the envelope's hash, the installable's hash, and the
 /// identity the reconstruction must claim once the envelope is applied.
 /// The manifest is a function of source; a signature is a function of a
-/// key, so this is the layer that can carry it — see `docs/trust-root.md`.
+/// key, so this is the layer that can carry it — see `docs/releases.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppleSignatureAttestation {
     /// Lowercase hex sha256 of the container a browser downloads.
@@ -527,93 +539,46 @@ pub struct VerifiedClaim {
 /// default network `Fetcher` and emits no diagnostics. The dev loop uses
 /// [`check_for_update_with`] with a `Fetcher::Fixtures` and/or
 /// `VerifyOptions { verbose: true }`.
-pub async fn check_for_update(
-    installed_version: &str,
-    installed_git_commit: Option<&str>,
-) -> Result<Option<ReleaseSummary>, AppError> {
-    let fetcher = Fetcher::network()?;
+pub async fn check_for_update(installed_version: &str) -> Result<Option<ReleaseSummary>, AppError> {
     check_for_update_with(
-        &fetcher,
+        &Fetcher::network()?,
         VerifyOptions::default(),
         installed_version,
-        installed_git_commit,
     )
     .await
 }
 
-/// Verifier entry point with explicit byte source and options.
-///
-/// Same pipeline as [`check_for_update`]; only the byte source and
-/// diagnostic verbosity differ. See [`Fetcher`] and [`VerifyOptions`].
+/// Check the authenticated release chain with an explicit byte source.
 pub async fn check_for_update_with(
     fetcher: &Fetcher,
     opts: VerifyOptions,
     installed_version: &str,
-    installed_git_commit: Option<&str>,
 ) -> Result<Option<ReleaseSummary>, AppError> {
     let tracer = Tracer::new(opts.verbose);
-
-    // ── discover, version, schema, continuity ────────────────────────────
-    tracer.log("discover", "reading release.json");
-    let discovery = discover_next_release(
+    tracer.log("discover", "verifying the release chain");
+    match discover_next_release_traced(
         fetcher,
         trust_root::UPDATE_RELEASES_URL,
         installed_version,
-        installed_git_commit,
+        &ReleasePins::embedded(),
+        &crate::updates::expected_claims(),
+        &tracer,
     )
     .await
-    .map_err(|e| AppError::from(e.error))?;
-    let release = match discovery {
-        Discovery::NothingMarked => {
-            tracer.log("discover", "no release is marked latest; no update");
-            return Ok(None);
-        }
-        Discovery::NotNewer { version } => {
+    .map_err(|e| AppError::from(e.error))?
+    {
+        Discovery::Next { evidence, .. } => {
             tracer.log(
-                "version",
-                format!("latest is {version}; installed {installed_version} is current"),
+                "present",
+                format!(
+                    "release {} verified; skipped {:?}",
+                    evidence.summary.version, evidence.summary.skipped_versions
+                ),
             );
-            return Ok(None);
+            Ok(Some(evidence.summary))
         }
-        Discovery::Next {
-            release,
-            latest_version,
-        } => {
-            if release.version != latest_version {
-                tracer.log(
-                    "discover",
-                    format!(
-                        "latest is {latest_version}; {} is the next release after the installed one",
-                        release.version
-                    ),
-                );
-            }
-            *release
-        }
-    };
-    tracer.log(
-        "schema",
-        format!(
-            "schema_version={} version={} -> ok",
-            release.schema_version, release.version
-        ),
-    );
-    match (&release.previous_release, installed_git_commit) {
-        (Some(prev), _) => tracer.log(
-            "continuity",
-            format!(
-                "previous_release.version={} git_commit={}",
-                prev.version, prev.git_commit
-            ),
-        ),
-        (None, None) => tracer.log("continuity", "first install; no prior commit to anchor"),
-        (None, Some(_)) => { /* gate_release already refused */ }
+        Discovery::NothingMarked | Discovery::NotNewer { .. } => Ok(None),
     }
-
-    let evidence =
-        verify_release_traced(fetcher, &release, &ReleasePins::embedded(), &tracer).await?;
-    tracer.log("present", format!("release {} verified", release.version));
-    Ok(Some(evidence.summary))
 }
 
 /// What reading a `release.json` against the installed version found,
@@ -652,9 +617,8 @@ pub struct GateError {
 pub fn gate_release(
     release_json_bytes: &[u8],
     installed_version: &str,
-    installed_git_commit: Option<&str>,
 ) -> Result<ReleaseGate, GateError> {
-    let (value, version) = match read_version(release_json_bytes, installed_version)? {
+    let (_, version) = match read_version(release_json_bytes, installed_version)? {
         (_, version, VersionCompare::OlderOrEqual) => {
             return Ok(ReleaseGate::NotNewer { version });
         }
@@ -666,7 +630,7 @@ pub fn gate_release(
         reason,
     };
 
-    let release: ReleaseIndex = serde_json::from_value(value)
+    let release: ReleaseIndex = serde_json::from_slice(release_json_bytes)
         .map_err(|e| refuse(format!("release.json failed to parse: {e}")))?;
 
     if !trust_root::SUPPORTED_RELEASE_SCHEMA_VERSIONS.contains(&release.schema_version) {
@@ -689,7 +653,7 @@ pub fn gate_release(
         )));
     }
 
-    check_continuity(&release, installed_git_commit).map_err(|e| refuse(update_message(e)))?;
+    check_continuity(&release, installed_version).map_err(|e| refuse(update_message(e)))?;
 
     Ok(ReleaseGate::Newer(Box::new(release)))
 }
@@ -717,71 +681,60 @@ fn read_version(
     Ok((value, version, compared))
 }
 
-/// What discovery found: whether there is a release to offer, and which.
+/// The verified update to present. Discovery metadata alone never produces an offer.
 #[derive(Debug)]
 pub enum Discovery {
-    /// Nothing is marked latest.
     NothingMarked,
-    /// The release marked latest is not newer than the one installed.
-    NotNewer { version: String },
-    /// The release to verify and offer next, gated
-    /// ([`ReleaseGate::Newer`]) and with its signed material unchecked.
-    /// `latest_version` is the release marked latest, which is this one
-    /// unless the installed release is more than one behind it.
+    NotNewer {
+        version: String,
+    },
     Next {
         release: Box<ReleaseIndex>,
+        evidence: Box<ReleaseEvidence>,
         latest_version: String,
     },
 }
 
-/// Why discovery stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryError {
-    /// The version the release marked latest claims, once it has claimed to
-    /// be newer than the installed one. `None` means nothing claimed an
-    /// update.
     pub newer_version: Option<String>,
     pub error: ReleaseCheckError,
 }
 
-/// How many releases [`discover_next_release`] reads back through before it
-/// gives up. A client this far behind updates by a manual install.
-pub const MAX_RELEASE_HOPS: usize = 64;
+/// Bound untrusted discovery work and memory. Covers years of daily releases.
+pub const MAX_RELEASE_HOPS: usize = 4096;
+const MAX_CHAIN_BYTES: usize = 32 * 1024 * 1024;
 
-/// The release this client should be offered next.
-///
-/// **A release is checked by the clients of the release before it**, against
-/// the pins *they* embed (`releases/README.md` → Rotating the CI signing
-/// workflow). So when the installed commit is known, the release to offer
-/// is the one whose `previous_release` is that commit: the latest when the
-/// install is one release behind, and otherwise the first release after the
-/// installed one along the latest's history. A client several releases
-/// behind takes them one at a time, and each is verified under the pins of
-/// the release it replaces, which is the only chain of pins that holds
-/// across a rotation.
-///
-/// The history is read back from the latest through each `release.json`'s
-/// `previous_release`, by tag, through the same download redirects
-/// discovery uses. Those documents are unsigned and are used to *find* the
-/// next release, never to believe it: the release found is gated with the
-/// installed commit (strict continuity) and then has to pass
-/// [`verify_release`], whose human attestation names the previous commit it
-/// was sworn to. Only the fields the walk needs are read from the releases
-/// in between, so a later release in a schema this build cannot parse does
-/// not stop a client from taking the one it can.
-///
-/// With no installed commit known (a fresh install, or one replaced behind
-/// the updater's back) there is nothing to anchor continuity to, and the
-/// release offered is the oldest one newer than the installed version along
-/// the latest's history, gated without a commit. That is still the release
-/// whose clients' pins are the ones this build holds, so a fresh install of
-/// an older release steps across a pin rotation instead of reporting the
-/// rotated release as unverifiable.
+/// Find the installed version backwards through discovery hints, then verify
+/// each transition forwards. Skip a binary only when it embeds exactly this
+/// client's update policy and verifier generation. Never adopt remote policy.
+/// A checkpoint is offered before applying any later release's schema or
+/// verification policy; future schemas beyond it do not strand an old client.
 pub async fn discover_next_release(
     fetcher: &Fetcher,
     releases_url: &str,
     installed_version: &str,
-    installed_git_commit: Option<&str>,
+    pins: &ReleasePins,
+    expected_claims: &[crate::updates::Claim],
+) -> Result<Discovery, DiscoveryError> {
+    discover_next_release_traced(
+        fetcher,
+        releases_url,
+        installed_version,
+        pins,
+        expected_claims,
+        &Tracer::new(false),
+    )
+    .await
+}
+
+async fn discover_next_release_traced(
+    fetcher: &Fetcher,
+    releases_url: &str,
+    installed_version: &str,
+    pins: &ReleasePins,
+    expected_claims: &[crate::updates::Claim],
+    tracer: &Tracer,
 ) -> Result<Discovery, DiscoveryError> {
     let latest_bytes = match fetcher.fetch_latest_release_json(releases_url).await {
         Ok(Some(bytes)) => bytes,
@@ -808,82 +761,146 @@ pub async fn discover_next_release(
             });
         }
     };
-    // From here the latest has claimed an update, so every refusal names it.
-    let claimed = |error: ReleaseCheckError| DiscoveryError {
+    let claimed = |error| DiscoveryError {
         newer_version: Some(latest_version.clone()),
         error,
     };
-    let refuse = |reason: String| claimed(ReleaseCheckError::Rejected(reason));
-    // The release found, held to its schema and to continuity from the
-    // installed commit when one is known.
-    let offer = |bytes: &[u8]| match gate_release(bytes, installed_version, installed_git_commit) {
-        Ok(ReleaseGate::Newer(release)) => Ok(Discovery::Next {
-            release,
-            latest_version: latest_version.clone(),
-        }),
-        Ok(ReleaseGate::NotNewer { version }) => Err(refuse(format!(
-            "release {version} was found as the next release but is not newer than the \
-             installed version {installed_version}"
-        ))),
-        Err(GateError { reason, .. }) => Err(refuse(reason)),
-    };
-
+    let refuse = |reason| claimed(ReleaseCheckError::Rejected(reason));
+    let mut chain = Vec::new();
     let mut bytes = latest_bytes;
-    for _ in 0..MAX_RELEASE_HOPS {
-        let link = ReleaseLink::read(&bytes).map_err(refuse)?;
-        let Some((prev_version, prev_commit)) = link.previous else {
-            return match installed_git_commit {
-                // The oldest release there is, and newer than this build.
-                None => offer(&bytes),
-                Some(installed_commit) => Err(refuse(format!(
-                    "release {} declares no previous release, so the history of the latest \
-                     release {latest_version} does not reach the installed commit \
-                     `{installed_commit}`",
-                    link.version
-                ))),
-            };
+    let mut total_bytes = 0usize;
+    loop {
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if chain.len() >= MAX_RELEASE_HOPS || total_bytes > MAX_CHAIN_BYTES {
+            return Err(refuse(
+                "release history exceeds the bounded update check".into(),
+            ));
+        }
+        let link = ReleaseLink::read(&bytes).map_err(&refuse)?;
+        let Some((previous_version, previous_commit)) = link.previous else {
+            return Err(refuse(
+                "continuity failure: release declares no previous release".into(),
+            ));
         };
-        if installed_git_commit.is_some_and(|c| prev_commit.eq_ignore_ascii_case(c)) {
-            return offer(&bytes);
+        if !matches!(
+            compare_versions(&link.version, &previous_version)
+                .map_err(|e| refuse(update_message(e)))?,
+            VersionCompare::Newer
+        ) {
+            return Err(refuse(
+                "continuity failure: predecessor is not strictly older".into(),
+            ));
         }
-        let older = compare_versions(&prev_version, installed_version)
-            .map_err(|e| refuse(update_message(e)))?;
-        if matches!(older, VersionCompare::OlderOrEqual) {
-            return match installed_git_commit {
-                // This release is the oldest one newer than the installed
-                // version.
-                None => offer(&bytes),
-                // The history went past the installed release without
-                // passing through it: a fork, or a release.json describing
-                // someone else's history.
-                Some(installed_commit) => Err(refuse(format!(
-                    "continuity failure: the history of the latest release {latest_version} \
-                     passes release {prev_version} (commit `{prev_commit}`) without reaching \
-                     the installed commit `{installed_commit}` ({installed_version}). Either \
-                     the installed release is not one of this line's, or someone served a \
-                     forked release.json."
-                ))),
-            };
+        chain.push(bytes);
+        if previous_version == installed_version {
+            break;
         }
-        let tag = format!("v{prev_version}");
-        let fetched = fetcher
-            .fetch_release_json(releases_url, &tag)
-            .await
-            .map_err(&claimed)?;
-        let found = ReleaseLink::read(&fetched).map_err(refuse)?;
-        if found.version != prev_version || !found.git_commit.eq_ignore_ascii_case(&prev_commit) {
+        if !matches!(
+            compare_versions(&previous_version, installed_version)
+                .map_err(|e| refuse(update_message(e)))?,
+            VersionCompare::Newer
+        ) {
             return Err(refuse(format!(
-                "release {} names its previous release as {prev_version} at commit \
-                 `{prev_commit}`, but the release.json under {tag} is {} at commit `{}`",
-                link.version, found.version, found.git_commit
+                "continuity failure: history does not reach installed version {installed_version}"
             )));
         }
-        bytes = fetched;
+        bytes = fetcher
+            .fetch_release_json(releases_url, &format!("v{previous_version}"))
+            .await
+            .map_err(&claimed)?;
+        let found = ReleaseLink::read(&bytes).map_err(&refuse)?;
+        if found.version != previous_version
+            || !found.git_commit.eq_ignore_ascii_case(&previous_commit)
+        {
+            return Err(refuse(
+                "continuity failure: predecessor version or commit differs from its release.json"
+                    .into(),
+            ));
+        }
     }
-    Err(refuse(format!(
-        "the installed release is more than {MAX_RELEASE_HOPS} releases behind the latest \
-         ({latest_version}); install the latest release manually"
-    )))
+
+    let (release, evidence) = verify_chain(
+        chain,
+        installed_version,
+        &pins.update_policy_sha256,
+        expected_claims,
+        |release| async move { verify_release_traced(fetcher, &release, pins, tracer).await },
+    )
+    .await
+    .map_err(&claimed)?;
+    Ok(Discovery::Next {
+        release,
+        evidence: Box::new(evidence),
+        latest_version,
+    })
+}
+
+/// Traverse only with the installed verifier. The callback boundary keeps
+/// discovery/selection testable without replacing cryptographic checks in
+/// production or exposing a verification bypass through the public API.
+async fn verify_chain<
+    Fut: std::future::Future<Output = Result<ReleaseEvidence, ReleaseCheckError>>,
+>(
+    chain: Vec<Vec<u8>>,
+    installed_version: &str,
+    policy_sha256: &str,
+    expected_claims: &[crate::updates::Claim],
+    verify: impl Fn(ReleaseIndex) -> Fut,
+) -> Result<(Box<ReleaseIndex>, ReleaseEvidence), ReleaseCheckError> {
+    let refuse = ReleaseCheckError::Rejected;
+    let mut previous_version = installed_version.to_string();
+    let mut previous_commit: Option<String> = None;
+    let mut skipped_versions = Vec::new();
+    let mut remaining = chain.into_iter().rev().peekable();
+    while let Some(bytes) = remaining.next() {
+        let release = match gate_release(&bytes, &previous_version).map_err(|e| refuse(e.reason))? {
+            ReleaseGate::Newer(release) => release,
+            ReleaseGate::NotNewer { .. } => {
+                return Err(refuse("release chain does not advance".into()));
+            }
+        };
+        if let Some(commit) = &previous_commit
+            && !release
+                .previous_release
+                .as_ref()
+                .is_some_and(|p| p.git_commit.eq_ignore_ascii_case(commit))
+        {
+            return Err(refuse(
+                "continuity failure: signed predecessor commit differs".into(),
+            ));
+        }
+        let transition = release.transition.as_ref().ok_or_else(|| {
+            refuse(
+                "release has no authenticated transition; cannot establish version continuity"
+                    .into(),
+            )
+        })?;
+        if transition.required_policy_sha256 != policy_sha256 {
+            return Err(refuse(
+                "release requires another update policy; a checkpoint is missing".into(),
+            ));
+        }
+        let mut evidence = verify((*release).clone()).await?;
+        // Only verified evidence may decide whether to skip this binary.
+        let checkpoint = transition.installed_policy_sha256 != policy_sha256;
+        // A structural manifest change must also be presented, never hidden
+        // inside a skipped release. Existing explicit-acceptance UI handles it.
+        let manifest: serde_json::Value = serde_json::from_slice(&evidence.manifest_bytes)
+            .map_err(|e| refuse(format!("artifact manifest failed to parse: {e}")))?;
+        let changes = crate::updates::compare_claims(
+            expected_claims,
+            &crate::updates::attested_claims(&manifest),
+        );
+        if checkpoint || !changes.is_empty() || remaining.peek().is_none() {
+            evidence.summary.skipped_versions = skipped_versions;
+            evidence.summary.checkpoint = checkpoint;
+            return Ok((release, evidence));
+        }
+        previous_version = release.version.clone();
+        previous_commit = Some(release.git_commit.clone());
+        skipped_versions.push(release.version.clone());
+    }
+    unreachable!("discovery includes at least one newer release")
 }
 
 /// The fields of a `release.json` that place it in a history, read without
@@ -954,7 +971,18 @@ async fn verify_release_traced(
     pins: &ReleasePins,
     tracer: &Tracer,
 ) -> Result<ReleaseEvidence, ReleaseCheckError> {
-    let trust = trust::load()?;
+    #[allow(unused_mut)]
+    let mut trust = trust::load()?;
+    #[cfg(feature = "test-support")]
+    if let Some(spki_der) = &pins.test_rekor_key {
+        trust.rekor_keys.push(trust::RekorKey {
+            log_id: sha2::Sha256::digest(spki_der).into(),
+            spki_der: spki_der.clone(),
+            key_details: trust::KeyDetails::Ed25519,
+            valid_from: 0,
+            valid_until: None,
+        });
+    }
     tracer.log("trust", "embedded Sigstore trust root loaded");
 
     // ── verify CI side ───────────────────────────────────────────────────
@@ -1124,7 +1152,7 @@ async fn verify_release_traced(
     // Policy: minimum number of independently-verified attestations. The
     // threshold is pinned in the *embedded* trust root rather than in
     // `release.json` so an adversary who controls the index can't lower
-    // the bar — see module docs and `docs/trust-root.md`.
+    // the bar — see module docs and `docs/releases.md`.
     if (verified_attestations.len() as u32) < pins.min_human_attestations {
         return Err(ReleaseCheckError::Rejected(format!(
             "release verified only {} human attestation(s); embedded policy requires ≥{}",
@@ -1141,6 +1169,38 @@ async fn verify_release_traced(
         ),
     );
 
+    if let Some(transition) = &release.transition {
+        if transition.artifact_manifest_sha256 != manifest_sha256_hex {
+            return Err(ReleaseCheckError::Rejected(
+                "release transition names another artifact manifest".into(),
+            ));
+        }
+        let statement = eidola_attestation::update_policy::release_statement(release)
+            .map_err(|e| ReleaseCheckError::Rejected(e.to_string()))?;
+        let mut signers = std::collections::HashSet::new();
+        for reference in release.release_signatures.as_deref().unwrap_or_default() {
+            let bundle = fetcher
+                .fetch_url(&reference.url, "release signature")
+                .await?;
+            let (fingerprint, _) = human_attestation::verify_signed_blob(
+                &statement,
+                &bundle,
+                &trust,
+                &pins.trusted_attestant_fingerprints,
+            )?;
+            if !signers.insert(fingerprint) {
+                return Err(ReleaseCheckError::Rejected(
+                    "release signatures repeat a signing key".into(),
+                ));
+            }
+        }
+        if signers.len() < pins.min_human_attestations as usize {
+            return Err(ReleaseCheckError::Rejected(
+                "release signatures do not meet the installed threshold".into(),
+            ));
+        }
+    }
+
     // Turning "manifest authentic" into "downloaded bytes authentic" is
     // [`install::stage`]'s job, not this function's: it hashes each
     // downloaded artifact against what the manifest here declares, and
@@ -1150,6 +1210,8 @@ async fn verify_release_traced(
 
     Ok(ReleaseEvidence {
         summary: ReleaseSummary {
+            skipped_versions: Vec::new(),
+            checkpoint: false,
             version: release.version.clone(),
             git_commit: release.git_commit.clone(),
             git_tag: release.git_tag.clone(),
@@ -1186,9 +1248,8 @@ enum NoUpdateOrError {
 fn parse_and_gate_release(
     release_json_bytes: &[u8],
     installed_version: &str,
-    installed_git_commit: Option<&str>,
 ) -> Result<ReleaseIndex, NoUpdateOrError> {
-    match gate_release(release_json_bytes, installed_version, installed_git_commit) {
+    match gate_release(release_json_bytes, installed_version) {
         Ok(ReleaseGate::Newer(release)) => Ok(*release),
         Ok(ReleaseGate::NotNewer { .. }) => Err(NoUpdateOrError::NoUpdate),
         Err(e) => Err(NoUpdateOrError::Error(AppError::Update {
@@ -1238,6 +1299,17 @@ fn check_schema_shape(release: &ReleaseIndex) -> Result<(), AppError> {
         )));
     }
 
+    let chained = release.schema_version >= eidola_attestation::update_policy::RELEASE_SCHEMA;
+    if chained != release.transition.is_some() || chained != release.release_signatures.is_some() {
+        return Err(refuse(
+            "release transition and signatures must be present exactly from schema 3".into(),
+        ));
+    }
+    if chained {
+        eidola_attestation::update_policy::release_statement(release)
+            .map_err(|e| refuse(e.to_string()))?;
+    }
+
     Ok(())
 }
 
@@ -1253,6 +1325,11 @@ fn compare_versions(latest: &str, installed: &str) -> Result<VersionCompare, App
     let installed_v = semver::Version::parse(installed).map_err(|e| AppError::Update {
         message: format!("installed version is not valid semver ({installed}): {e}"),
     })?;
+    if !latest_v.build.is_empty() || !installed_v.build.is_empty() {
+        return Err(AppError::Update {
+            message: "release versions may not carry build metadata".into(),
+        });
+    }
     Ok(if latest_v > installed_v {
         VersionCompare::Newer
     } else {
@@ -1260,43 +1337,18 @@ fn compare_versions(latest: &str, installed: &str) -> Result<VersionCompare, App
     })
 }
 
-fn check_continuity(
-    release: &ReleaseIndex,
-    installed_git_commit: Option<&str>,
-) -> Result<(), AppError> {
-    // First install (no prior commit) bypasses continuity. There's no
-    // installed state to anchor against, so we trust the release purely
-    // on the cryptographic verification stages (and the user's review of
-    // the attestation prose at install time).
-    let Some(installed) = installed_git_commit else {
-        return Ok(());
-    };
-
-    let Some(prev) = release.previous_release.as_ref() else {
+fn check_continuity(release: &ReleaseIndex, installed_version: &str) -> Result<(), AppError> {
+    if !release
+        .previous_release
+        .as_ref()
+        .is_some_and(|p| p.version == installed_version)
+    {
         return Err(AppError::Update {
             message: format!(
-                "client has installed git_commit `{installed}` but the new release.json \
-                 declares no `previous_release` — cannot verify continuity"
-            ),
-        });
-    };
-
-    // Strict equality. v1 doesn't attempt fast-forward / multi-hop
-    // reachability — that requires querying GitHub for commit ancestry,
-    // and the simpler "must update through each release in order" model is
-    // sufficient until the cadence makes it painful.
-    if !prev.git_commit.eq_ignore_ascii_case(installed) {
-        return Err(AppError::Update {
-            message: format!(
-                "continuity failure: new release.previous_release.git_commit is `{}`, \
-                 but the installed git_commit is `{}`. The new release is not a direct \
-                 successor; either you have an old client that skipped a release, or \
-                 someone served a forked release.json.",
-                prev.git_commit, installed
+                "continuity failure: release must name installed version {installed_version} as its predecessor"
             ),
         });
     }
-
     Ok(())
 }
 
@@ -1493,7 +1545,7 @@ mod tests {
     fn release_json(version: &str, previous_commit: Option<&str>) -> Vec<u8> {
         let prev = match previous_commit {
             Some(c) => {
-                format!(r#""previous_release": {{"version": "0.0.1", "git_commit": "{c}"}},"#)
+                format!(r#""previous_release": {{"version": "1.0.0", "git_commit": "{c}"}},"#)
             }
             None => String::new(),
         };
@@ -1522,14 +1574,14 @@ mod tests {
     #[test]
     fn no_update_when_latest_equals_installed() {
         let bytes = release_json("1.0.0", None);
-        let r = parse_and_gate_release(&bytes, "1.0.0", None);
+        let r = parse_and_gate_release(&bytes, "1.0.0");
         assert!(is_no_update(&r));
     }
 
     #[test]
     fn no_update_when_latest_older_than_installed() {
         let bytes = release_json("0.9.0", None);
-        let r = parse_and_gate_release(&bytes, "1.0.0", None);
+        let r = parse_and_gate_release(&bytes, "1.0.0");
         assert!(is_no_update(&r));
     }
 
@@ -1545,7 +1597,7 @@ mod tests {
             "human_attestations": [{"attestant_id":"x","url":"x","bundle_url":"x"}]
         }"#
         .to_vec();
-        let err = unwrap_err(parse_and_gate_release(&bytes, "1.0.0", None));
+        let err = unwrap_err(parse_and_gate_release(&bytes, "1.0.0"));
         let msg = format!("{err}");
         assert!(msg.contains("schema_version"), "got: {msg}");
     }
@@ -1800,6 +1852,7 @@ mod tests {
                     "version": "1.1.0",
                     "git_commit": "9c3a000000000000000000000000000000000001",
                     "git_tag": "v1.1.0",
+                    "previous_release": {{"version": "1.0.0", "git_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
                     "released_at": "2026-05-26T17:00:00Z",
                     "artifact_manifest": {{"url":"x","sigstore_bundle_url":"x"}},
                     "human_attestations": [{{"attestant_id":"x","url":"x","bundle_url":"x"}}]
@@ -1813,28 +1866,28 @@ mod tests {
 
         #[test]
         fn schema_1_without_an_index_is_the_shape_releases_emit_today() {
-            let release = parse_and_gate_release(&release(1, ""), "1.0.0", None)
+            let release = parse_and_gate_release(&release(1, ""), "1.0.0")
                 .expect("today's emitted shape must keep verifying");
             assert!(release.artifacts.is_none());
         }
 
         #[test]
         fn schema_2_with_an_index_is_accepted_before_anything_emits_it() {
-            let release = parse_and_gate_release(&release(2, INDEX), "1.0.0", None)
+            let release = parse_and_gate_release(&release(2, INDEX), "1.0.0")
                 .expect("the shape the next rotation emits must already verify");
             assert_eq!(release.artifacts.unwrap().len(), 1);
         }
 
         #[test]
         fn schema_1_carrying_an_index_is_refused() {
-            let err = unwrap_err(parse_and_gate_release(&release(1, INDEX), "1.0.0", None));
+            let err = unwrap_err(parse_and_gate_release(&release(1, INDEX), "1.0.0"));
             let msg = format!("{err}");
             assert!(msg.contains("only from schema 2 on"), "got: {msg}");
         }
 
         #[test]
         fn schema_2_without_an_index_is_refused() {
-            let err = unwrap_err(parse_and_gate_release(&release(2, ""), "1.0.0", None));
+            let err = unwrap_err(parse_and_gate_release(&release(2, ""), "1.0.0"));
             let msg = format!("{err}");
             assert!(msg.contains("carries no `artifacts`"), "got: {msg}");
         }
@@ -1842,7 +1895,7 @@ mod tests {
         #[test]
         fn schema_1_carrying_signature_material_is_refused() {
             let extra = r#", "apple_signature_bundle": {"url": "https://example.com/s.zip"}"#;
-            let err = unwrap_err(parse_and_gate_release(&release(1, extra), "1.0.0", None));
+            let err = unwrap_err(parse_and_gate_release(&release(1, extra), "1.0.0"));
             let msg = format!("{err}");
             assert!(msg.contains("apple_signature_bundle"), "got: {msg}");
         }
@@ -1851,7 +1904,7 @@ mod tests {
         fn schema_2_may_omit_signature_material() {
             // A release with no signed macOS installable publishes none;
             // that is an absence, not an omission.
-            parse_and_gate_release(&release(2, INDEX), "1.0.0", None)
+            parse_and_gate_release(&release(2, INDEX), "1.0.0")
                 .expect("a release without an envelope must still verify");
         }
     }
@@ -1859,57 +1912,32 @@ mod tests {
     #[test]
     fn rejects_invalid_semver_in_release() {
         let bytes = release_json("not.semver.at.all", None);
-        let err = unwrap_err(parse_and_gate_release(&bytes, "1.0.0", None));
+        let err = unwrap_err(parse_and_gate_release(&bytes, "1.0.0"));
         let msg = format!("{err}");
         assert!(msg.contains("semver"), "got: {msg}");
     }
 
     #[test]
-    fn first_install_bypasses_continuity() {
-        // No installed git_commit + release with previous_release ⇒ OK;
-        // continuity stage skipped, returns the parsed ReleaseIndex
-        // ready for the crypto stages.
-        let bytes = release_json("1.1.0", Some("5e1f000000000000000000000000000000000002"));
-        let release = parse_and_gate_release(&bytes, "1.0.0", None)
-            .expect("first install with prior release should pass gating");
-        assert_eq!(release.version, "1.1.0");
-    }
-
-    #[test]
-    fn continuity_passes_when_previous_matches_installed() {
-        let installed_commit = "5e1f000000000000000000000000000000000002";
-        let bytes = release_json("1.1.0", Some(installed_commit));
-        let release = parse_and_gate_release(&bytes, "1.0.0", Some(installed_commit))
-            .expect("matching continuity should pass gating");
-        assert_eq!(release.version, "1.1.0");
-        assert_eq!(
-            release.previous_release.unwrap().git_commit,
-            installed_commit
-        );
-    }
-
-    #[test]
-    fn continuity_fails_when_previous_differs_from_installed() {
+    fn continuity_anchors_on_version_without_an_installed_commit() {
         let bytes = release_json("1.1.0", Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-        let err = unwrap_err(parse_and_gate_release(
-            &bytes,
-            "1.0.0",
-            Some("5e1f000000000000000000000000000000000002"),
-        ));
-        let msg = format!("{err}");
-        assert!(msg.contains("continuity"), "got: {msg}");
+        let release = parse_and_gate_release(&bytes, "1.0.0").unwrap();
+        assert_eq!(release.version, "1.1.0");
     }
 
     #[test]
-    fn continuity_fails_when_release_has_no_previous_and_client_does() {
-        let bytes = release_json("1.1.0", None);
+    fn continuity_requires_the_exact_previous_version() {
+        let bytes = release_json("1.1.0", Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let err = unwrap_err(parse_and_gate_release(&bytes, "1.0.1"));
+        assert!(err.to_string().contains("continuity failure"));
+    }
+
+    #[test]
+    fn continuity_requires_a_predecessor_even_on_first_install() {
         let err = unwrap_err(parse_and_gate_release(
-            &bytes,
+            &release_json("1.1.0", None),
             "1.0.0",
-            Some("5e1f000000000000000000000000000000000002"),
         ));
-        let msg = format!("{err}");
-        assert!(msg.contains("cannot verify continuity"), "got: {msg}");
+        assert!(err.to_string().contains("continuity failure"));
     }
 
     #[test]
@@ -1941,3 +1969,6 @@ mod tests {
         assert_eq!(prev.git_commit, "5e1f000000000000000000000000000000000002");
     }
 }
+
+#[cfg(test)]
+mod chain_tests;

@@ -212,6 +212,9 @@ pub fn run(args: Args) -> Result<()> {
         ),
     };
 
+    let transition =
+        crate::chain::transition(&args.workspace_root, &prev_tag, &artifact_manifest_sha256)?;
+
     // The engineer may not affirm what nothing checked. `manifest_reproduced`
     // is backed by the byte-equality above; this is the same posture for the
     // one other claim with a mechanical meaning — apply the published
@@ -515,22 +518,10 @@ pub fn run(args: Args) -> Result<()> {
     let att_url = asset_url(&assets, &attestation_filename)?;
     let att_bundle_url = asset_url(&assets, &bundle_filename)?;
 
-    // `release.json` is a pure URL index. Policy fields (threshold, allowed
-    // identities, allowed schema versions) live in the verifier's embedded
-    // trust root so a forged index can't downgrade them — see
-    // `docs/trust-root.md`.
-    //
-    // Emitted at schema 1 while clients accept 1 and 2. Schema 2 adds the
-    // artifact index the installer downloads from (`artifacts`, and
-    // `apple_signature_bundle` where one was published); this is the emit
-    // half of that rotation, and it flips a release *after* the accepting
-    // build is in the wild — `releases/README.md`, "Rotating document
-    // schema versions". Emitting the index here before then would strand
-    // every installed client on a shape it refuses — including the
-    // `apple_signature_bundle` entry that points at the material uploaded
-    // above, which is why that upload is published and indexed in
-    // different releases.
-    let release_json = serde_json::json!({
+    // Keep the old shape for the first accepting release. Once its
+    // predecessor supports schema 3, sign the security-relevant transition
+    // separately from the discovery URLs and human-readable attestation.
+    let mut release_json = serde_json::json!({
         "schema_version": 1,
         "version": release_version,
         "git_commit": git_commit,
@@ -552,6 +543,43 @@ pub fn run(args: Args) -> Result<()> {
             "bundle_url": att_bundle_url,
         }],
     });
+    if let Some(transition) = transition {
+        release_json["schema_version"] = eidola_attestation::update_policy::RELEASE_SCHEMA.into();
+        release_json["transition"] = serde_json::to_value(&transition)?;
+        release_json["artifacts"] =
+            serde_json::to_value(artifact_index(&manifest_bytes, &assets)?)?;
+        let signature_name = format!("eidola-gui-{release_version}-macos-universal.sigbundle.zip");
+        if let Ok(url) = asset_url(&assets, &signature_name) {
+            release_json["apple_signature_bundle"] = serde_json::json!({ "url": url });
+        }
+        let signature_name = format!("release-{}.bundle.json", args.attestant_id);
+        release_json["release_signatures"] = serde_json::json!([{
+            "url": format!("https://github.com/{}/releases/download/{}/{}", args.repo, args.tag, signature_name)
+        }]);
+        let index: eidola_attestation::ReleaseIndex = serde_json::from_value(release_json.clone())?;
+        let statement = eidola_attestation::update_policy::release_statement(&index)?;
+        let statement_path = tmp.path().join("release-statement.json");
+        let signature_path = tmp.path().join(&signature_name);
+        fs::write(&statement_path, &statement)?;
+        println!("=== Release transition ===");
+        println!("  predecessor: {prev_tag}");
+        println!(
+            "  required update policy: {}",
+            transition.required_policy_sha256
+        );
+        println!(
+            "  installed update policy: {}",
+            transition.installed_policy_sha256
+        );
+        println!(
+            "  checkpoint: {}",
+            transition.required_policy_sha256 != transition.installed_policy_sha256
+        );
+        affirm_or_abort("Type 'yes' to authorize this release transition")?;
+        cosign_sign_blob(&args.cosign_key, &statement_path, &signature_path)?;
+        gh_upload(&args.repo, &args.tag, &[signature_path.to_str().unwrap()])?;
+    }
+
     let release_json_path = tmp.path().join("release.json");
     let release_json_str = serde_json::to_string_pretty(&release_json)? + "\n";
     fs::write(&release_json_path, release_json_str.as_bytes())?;
@@ -577,6 +605,42 @@ pub fn run(args: Args) -> Result<()> {
     println!();
     println!("Release {} attested and published as latest.", args.tag);
     Ok(())
+}
+
+/// Match published assets to manifest rows; unavailable installables remain
+/// unindexed. OCI images are fetched by digest, never through this index.
+fn artifact_index(
+    manifest: &[u8],
+    assets: &[GhAsset],
+) -> Result<BTreeMap<String, serde_json::Value>> {
+    let manifest: serde_json::Value = serde_json::from_slice(manifest)?;
+    let rows = manifest["artifacts"]
+        .as_object()
+        .context("manifest artifacts")?;
+    let mut index = BTreeMap::new();
+    for (key, row) in rows {
+        let name = match row["type"].as_str() {
+            Some("nix") => format!("{key}.tar.gz"),
+            Some("bundle") => format!("{key}.tar"),
+            Some("file") if key.contains("-deb-") => format!("{key}.deb"),
+            Some("file") if key.starts_with("eidola-cli-linux-static-") => key.clone(),
+            Some("oci") => continue,
+            Some("file")
+                if matches!(
+                    key.as_str(),
+                    "eidola-gui-macos-universal-zip" | "eidola-mobile-android-apk"
+                ) =>
+            {
+                continue;
+            }
+            _ => bail!("artifact {key} has no release publication rule"),
+        };
+        index.insert(
+            key.clone(),
+            serde_json::json!({ "url": asset_url(assets, &name)? }),
+        );
+    }
+    Ok(index)
 }
 
 fn require_tool(name: &str) -> Result<()> {
@@ -846,6 +910,35 @@ fn rfc3339_seconds_utc(t: time::OffsetDateTime) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn artifact_index_uses_published_names_and_requires_every_download() {
+        let manifest = serde_json::to_vec(&serde_json::json!({"artifacts": {
+            "app": {"type":"nix"}, "mobile": {"type":"bundle"},
+            "eidola-cli-linux-static-amd64": {"type":"file"},
+            "eidola-gui-linux-deb-amd64": {"type":"file"},
+            "server": {"type":"oci"}, "eidola-gui-macos-universal-zip": {"type":"file"},
+            "eidola-mobile-android-apk": {"type":"file"},
+        }}))
+        .unwrap();
+        let assets: Vec<GhAsset> = [
+            "app.tar.gz",
+            "mobile.tar",
+            "eidola-cli-linux-static-amd64",
+            "eidola-gui-linux-deb-amd64.deb",
+        ]
+        .into_iter()
+        .map(|name| GhAsset {
+            name: name.into(),
+            url: format!("https://example.invalid/{name}"),
+        })
+        .collect();
+        let index = artifact_index(&manifest, &assets).unwrap();
+        assert_eq!(index.len(), 4);
+        assert_eq!(index["app"]["url"], "https://example.invalid/app.tar.gz");
+        assert!(artifact_index(&manifest, &assets[..3]).is_err());
+        assert!(artifact_index(br#"{"artifacts":{"new":{"type":"unknown"}}}"#, &assets).is_err());
+    }
+
     #[test]
     fn attested_at_is_rfc3339_whole_seconds_in_utc() {
         let t = time::OffsetDateTime::from_unix_timestamp_nanos(1_795_000_000_123_456_789)

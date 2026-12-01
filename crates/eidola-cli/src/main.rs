@@ -304,11 +304,6 @@ enum UpdateCommand {
         /// compile-time version). Useful for testing the continuity gate.
         #[arg(long)]
         installed_version: Option<String>,
-        /// Pin the installed git commit (default: the one the updater
-        /// recorded installing, or none, which skips continuity). Useful
-        /// for testing.
-        #[arg(long)]
-        installed_git_commit: Option<String>,
         /// (dev only) read release bytes from a local directory instead
         /// of GitHub. The directory must contain `release.json` plus each
         /// referenced asset by URL basename (e.g. `artifact-manifest.json`,
@@ -2226,30 +2221,14 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             command:
                 UpdateCommand::Verify {
                     installed_version,
-                    installed_git_commit,
                     fixtures_dir,
                     verbose,
                 },
         }) => {
             let installed_version =
                 installed_version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-            // The commit the updater recorded installing, unless one is
-            // pinned on the command line.
-            let installed_git_commit = installed_git_commit.or_else(|| {
-                let (_, data_dir) = profile_dirs();
-                eidola_app_core::updater::installed::running_install_commit(&data_dir)
-            });
-            let installed_git_commit = installed_git_commit.as_deref();
-
             eprintln!("Checking for updates...");
-            eprintln!(
-                "  installed version: {installed_version}{}",
-                installed_git_commit
-                    .map(|c| format!(" (commit {c})"))
-                    .unwrap_or_else(
-                        || " (no installed commit recorded; continuity not checked)".into()
-                    )
-            );
+            eprintln!("  installed version: {installed_version}");
             if let Some(d) = fixtures_dir.as_deref() {
                 eprintln!("  fixtures dir:      {d} (dev mode; no network fetches)");
             }
@@ -2278,13 +2257,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 }
             };
             let opts = eidola_app_core::updater::VerifyOptions { verbose };
-            let summary = eidola_app_core::updater::check_for_update_with(
-                &fetcher,
-                opts,
-                &installed_version,
-                installed_git_commit,
-            )
-            .await?;
+            let summary =
+                eidola_app_core::updater::check_for_update_with(&fetcher, opts, &installed_version)
+                    .await?;
 
             match summary {
                 None => {
@@ -2775,6 +2750,7 @@ fn print_update_check(
             }
         }
         UpdateCheckResult::UpdateAvailable { release } => {
+            print_skipped_versions(&release.skipped_versions, release.checkpoint);
             println!(
                 "Eidola v{} is available — verified against this build's trust root.",
                 release.version
@@ -2818,6 +2794,7 @@ fn print_update_check(
             release,
             comparison,
         } => {
+            print_skipped_versions(&release.skipped_versions, release.checkpoint);
             println!(
                 "Release v{} verified cryptographically, but its attested claims differ \
                  from what this build expects.",
@@ -2855,7 +2832,17 @@ fn print_update_check(
     }
 }
 
+fn print_skipped_versions(versions: &[String], checkpoint: bool) {
+    if !versions.is_empty() {
+        println!("Verified versions skipped: {}", versions.join(", "));
+    }
+    if checkpoint {
+        println!("Install this version before continuing to newer releases.");
+    }
+}
+
 fn print_release_summary(s: &eidola_app_core::updater::ReleaseSummary) {
+    print_skipped_versions(&s.skipped_versions, s.checkpoint);
     println!("=== New release available ===");
     println!();
     println!("  version:    {}", s.version);

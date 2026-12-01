@@ -27,6 +27,8 @@ pub fn staged_evidence(release: &StagedRelease) -> Result<ReleaseEvidence, Strin
     let index = &release.index;
     Ok(ReleaseEvidence {
         summary: ReleaseSummary {
+            skipped_versions: Vec::new(),
+            checkpoint: false,
             version: index.version.clone(),
             git_commit: index.git_commit.clone(),
             git_tag: index.git_tag.clone(),

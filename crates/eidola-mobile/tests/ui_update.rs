@@ -56,6 +56,8 @@ fn pending() -> PendingBundleUpdate {
     .unwrap();
     let evidence = ReleaseEvidence {
         summary: ReleaseSummary {
+            skipped_versions: (1..=6).map(|n| format!("0.0.{n}")).collect(),
+            checkpoint: true,
             version: index.version.clone(),
             git_commit: index.git_commit.clone(),
             git_tag: index.git_tag.clone(),
@@ -234,6 +236,11 @@ fn nothing_is_installed_until_the_approval(cx: &mut TestAppContext) {
         panic!("not offered: {:?}", display(&f, cx));
     };
     assert_eq!(f.installs.get(), 0, "a check installed something");
+    assert_eq!(
+        offer.summary.skipped_versions,
+        ["0.0.1", "0.0.2", "0.0.3", "0.0.4", "0.0.5", "0.0.6"]
+    );
+    assert!(offer.summary.checkpoint);
 
     // The fixture's manifest attests none of the claims this build expects:
     // the approval waits for the reader's acceptance of the change.

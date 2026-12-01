@@ -51,7 +51,7 @@
 //! | [`UpdateCheckResult::CheckFailed`] | Nothing could be fetched (offline, a server error, a rate limit), or the `release.json` found was unreadable before it claimed any version — not a security signal | Quiet. "Couldn't check (offline?)" in the Updates window; retry next cycle. Never alarms. A standing `Unverifiable`/`ClaimsChanged` state is **not** overwritten by a later `CheckFailed` (see [`UpdateState::absorb`]). |
 //! | [`UpdateCheckResult::UpToDate`] | No newer `latest` release | Includes "no release is marked latest" (HTTP 404) and "latest is older/equal". |
 //! | [`UpdateCheckResult::UpdateAvailable`] | `latest` is newer and passes every check `crate::updater::verify_release` makes | "Eidola vX.Y.Z is available", with who attested it. One action: open the release page. |
-//! | [`UpdateCheckResult::Unverifiable`] | A newer `latest` fails verification: a missing or bad signature, the wrong identity, CI's identity bound to another tag, a missing, untrusted, malformed or unbound human attestation, too few of them, or an index that does not hold to its schema or continue from the installed commit | **Possible fake / channel compromise.** Hard, visible security state — never silent, never offers the artifact. `reason` states exactly what failed. Persists until a later check finds a verifiable `latest`. |
+//! | [`UpdateCheckResult::Unverifiable`] | A newer `latest` fails verification: a missing or bad signature, the wrong identity, CI's identity bound to another tag, a missing, untrusted, malformed or unbound human attestation, too few of them, or an index that does not hold to its schema or continue from the running version | **Possible fake / channel compromise.** Hard, visible security state — never silent, never offers the artifact. `reason` states exactly what failed. Persists until a later check finds a verifiable `latest`. |
 //! | [`UpdateCheckResult::ClaimsChanged`] | Verifies cryptographically, but the attested claims differ structurally from what this build expects | **Authentic, but the threat model changed.** Surfaces a side-by-side of expected vs attested claims; default NOT trusted. An explicit "treat as update" action ([`crate::AppCore::accept_changed_claims`]) records the user's choice. |
 //!
 //! ## Expected claims — the concrete set
@@ -429,6 +429,10 @@ pub struct VerifiedRelease {
     /// the user explicitly chose "treat as update" for this exact
     /// manifest (matched by version + manifest hash).
     pub claims_accepted: bool,
+    #[serde(default)]
+    pub skipped_versions: Vec<String>,
+    #[serde(default)]
+    pub checkpoint: bool,
 }
 
 /// Who attested a release, as their verified attestation states it.
@@ -504,7 +508,8 @@ pub struct AcceptedClaims {
 /// attestations the embedded policy requires ([`crate::updater::verify_release`]).
 /// State with no stamp predates that and holds verdicts reached on CI's
 /// signature alone.
-pub const VERDICT_RULES: u32 = 1;
+// Rule 2 requires signed predecessor versions and policy checkpoints.
+pub const VERDICT_RULES: u32 = 2;
 
 /// On-disk update-check state (`<data_dir>/update-state.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -617,10 +622,6 @@ pub struct CheckContext {
     pub releases_url: String,
     /// The running binary's semver.
     pub installed_version: String,
-    /// The commit the installed release was cut from, when the updater
-    /// installed it (`updater::installed`). `None` is a fresh install:
-    /// continuity is not checked, and the latest release is the one offered.
-    pub installed_git_commit: Option<String>,
     /// The trust pins every check runs against.
     pub pins: updater::ReleasePins,
     /// The expected structural claim set (see module docs).
@@ -693,7 +694,6 @@ impl CheckContext {
         Self {
             releases_url: releases_url.into(),
             installed_version: installed_version.into(),
-            installed_git_commit: None,
             pins: updater::ReleasePins::embedded(),
             expected_claims: expected_claims(),
         }
@@ -726,13 +726,13 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
     let fetcher = updater::Fetcher::Network(client.clone());
 
     // ── discover: the release marked `latest`, and the one to offer ─────
-    // With the installed commit known, that is the first release after it
-    // along the latest's history (`updater::discover_next_release`).
-    let release = match updater::discover_next_release(
+    // Every skipped release is verified; stop at the first checkpoint.
+    let evidence = match updater::discover_next_release(
         &fetcher,
         &ctx.releases_url,
         &ctx.installed_version,
-        ctx.installed_git_commit.as_deref(),
+        &ctx.pins,
+        &ctx.expected_claims,
     )
     .await
     {
@@ -746,7 +746,7 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
                 latest_version: Some(version),
             });
         }
-        Ok(updater::Discovery::Next { release, .. }) => *release,
+        Ok(updater::Discovery::Next { evidence, .. }) => *evidence,
         // Nothing claimed an update, or what failed was the network: no
         // security state either way. A body over the bound is the one
         // `Rejected` discovery can produce before a version is read, and it
@@ -775,22 +775,6 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
         }
     };
 
-    // From here on, a newer release has been claimed — every failure to
-    // verify it is a security state, and only an unreachable file is not.
-    let evidence = match updater::verify_release(&fetcher, &release, &ctx.pins).await {
-        Ok(evidence) => evidence,
-        Err(updater::ReleaseCheckError::Unreachable(message)) => {
-            return settled(UpdateCheckResult::CheckFailed { message });
-        }
-        Err(updater::ReleaseCheckError::Rejected(reason)) => {
-            return settled(UpdateCheckResult::Unverifiable {
-                version: release.version.clone(),
-                tag: release.git_tag.clone(),
-                reason,
-            });
-        }
-    };
-
     // ── claims: structural comparison against the expected set ──────────
     let manifest_value: serde_json::Value =
         serde_json::from_slice(&evidence.manifest_bytes).unwrap_or(serde_json::Value::Null);
@@ -803,6 +787,8 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
             &ctx.releases_url,
             &summary.git_tag,
         )),
+        skipped_versions: summary.skipped_versions,
+        checkpoint: summary.checkpoint,
         version: summary.version,
         tag: summary.git_tag,
         git_commit: summary.git_commit,
@@ -2838,6 +2824,8 @@ mod tests {
     /// it — the state that can promote itself to an available update.
     fn state_with_accepted_claims_change() -> UpdateState {
         let release = VerifiedRelease {
+            skipped_versions: Vec::new(),
+            checkpoint: false,
             version: "9.9.9".into(),
             tag: "v9.9.9".into(),
             git_commit: "c".repeat(40),
@@ -2980,6 +2968,8 @@ mod tests {
     fn check_failed_does_not_clear_standing_claims_changed() {
         let mut state = UpdateState::default();
         let release = VerifiedRelease {
+            skipped_versions: Vec::new(),
+            checkpoint: false,
             version: "9.9.9".into(),
             tag: "v9.9.9".into(),
             git_commit: "c".repeat(40),

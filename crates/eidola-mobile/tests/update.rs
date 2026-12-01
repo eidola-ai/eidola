@@ -147,6 +147,8 @@ async fn release(
     .unwrap();
     let evidence = ReleaseEvidence {
         summary: ReleaseSummary {
+            skipped_versions: Vec::new(),
+            checkpoint: false,
             version: "0.0.9".into(),
             git_commit: "9c3a000000000000000000000000000000000009".into(),
             git_tag: TAG.into(),

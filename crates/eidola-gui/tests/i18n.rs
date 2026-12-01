@@ -359,6 +359,7 @@ fn every_message_formats_in_every_shipped_locale(cx: &mut TestAppContext) {
                 // the output — so a new variable joins this list or the message
                 // fails here rather than on a reader's screen.
                 args.set("version", "0.0.0");
+                args.set("versions", "0.0.1, 0.0.2");
                 args.set("model", "Gemma 4 27B");
                 args.set("depth", 4);
                 args.set("limit", 4);

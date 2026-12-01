@@ -95,6 +95,24 @@ impl UpdatesView {
         let accepted = self.stores.updates.read(cx).claims_accepted_for(offer);
         let version = offer.summary.version.clone();
         let mut col = div().flex().flex_col();
+        if !offer.summary.skipped_versions.is_empty() {
+            let text = msg::updates_skipped_versions(cx, offer.summary.skipped_versions.join(", "));
+            col = col.child(
+                div()
+                    .id("updates-skipped-versions")
+                    .probe("updates/skipped-versions", Role::Label, text.clone())
+                    .child(note(text, cx)),
+            );
+        }
+        if offer.summary.checkpoint {
+            let text = msg::updates_checkpoint(cx);
+            col = col.child(
+                div()
+                    .id("updates-checkpoint")
+                    .probe("updates/checkpoint", Role::Label, text.clone())
+                    .child(note(text, cx)),
+            );
+        }
         if offer.claims_changed() && !accepted {
             let matching = offer
                 .claims

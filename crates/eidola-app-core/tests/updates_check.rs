@@ -18,13 +18,17 @@
 //! the captured `v0.0.8`: its genuine CI-cosign-signed manifest and bundle,
 //! and a human attestation over that same manifest signed by a throwaway
 //! key and logged in the public Rekor (`tests/fixtures/v0.0.8/`). Both
-//! verify against the *embedded* Sigstore trust root, so no trust anchor
-//! is stubbed. A test context moves two pins by default: the trusted
+//! verify against the *embedded* Sigstore trust root. Release transitions
+//! additionally use deterministic local signing and log keys; the real
+//! signature, digest, SET, and inclusion checks run for those too. A test context moves two pins by default: the trusted
 //! attestant keys, to the throwaway key's fingerprint, and the CI identity,
 //! to the workflow that signed v0.0.8 (the embedded pin names the workflow
 //! that signs releases since). Rows that need a different pin (wrong
 //! identity, changed expected claims, a higher threshold) move that pin in
 //! `CheckContext`, never the crypto.
+
+#[path = "support/release_chain.rs"]
+mod release_chain;
 
 use eidola_app_core::updates::{
     AcceptedClaims, CheckContext, Claim, ReleaseAttestant, UpdateCheckResult, UpdateCheckSnapshot,
@@ -102,7 +106,7 @@ impl Files {
 fn release_json(server_uri: &str, tag: &str) -> serde_json::Value {
     let version = tag.strip_prefix('v').unwrap_or(tag);
     let base = format!("{server_uri}/download/{tag}");
-    serde_json::json!({
+    let mut index = serde_json::json!({
         "schema_version": 1,
         "version": version,
         "git_commit": FIXTURE_COMMIT,
@@ -118,7 +122,13 @@ fn release_json(server_uri: &str, tag: &str) -> serde_json::Value {
             "url": format!("{base}/attestation-throwaway.json"),
             "bundle_url": format!("{base}/attestation-throwaway.bundle.json"),
         }],
-    })
+    });
+    release_chain::upgrade(
+        &mut index,
+        FIXTURE_MANIFEST,
+        format!("{base}/release.bundle.json"),
+    );
+    index
 }
 
 /// Serve `index` as the latest release's `release.json`, and `files` under
@@ -130,6 +140,13 @@ async fn mount_release_with(
     files: Files,
     delay: Option<std::time::Duration>,
 ) {
+    // Always sign the genuine index, before the caller's tampering.
+    let signature = release_chain::sign(&release_json(&server.uri(), tag));
+    Mock::given(method("GET"))
+        .and(path(format!("/download/{tag}/release.bundle.json")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(signature))
+        .mount(server)
+        .await;
     let mut response = ResponseTemplate::new(200).set_body_json(index);
     if let Some(delay) = delay {
         response = response.set_delay(delay);
@@ -225,6 +242,7 @@ fn ctx(server: &MockServer, installed: &str) -> CheckContext {
     ctx.expected_claims = fixture_expected_claims();
     ctx.pins.trusted_attestant_fingerprints = vec![THROWAWAY_FINGERPRINT.to_string()];
     ctx.pins.ci_identity_pattern = FIXTURE_CI_IDENTITY_PATTERN.into();
+    release_chain::pin(&mut ctx.pins);
     ctx
 }
 
@@ -1383,7 +1401,7 @@ fn the_committed_manifest_is_held_to_its_own_cli_rows() {
 }
 
 // ---------------------------------------------------------------------------
-// Rows: continuity from the installed commit, and the walk to the next release
+// Rows: version continuity and checkpoint discovery
 // ---------------------------------------------------------------------------
 
 /// Unverifiable, naming `version` and a reason containing `reason_contains`.
@@ -1404,13 +1422,6 @@ fn assert_unverifiable_naming(result: &UpdateCheckResult, version: &str, reason_
     );
 }
 
-/// A context for an install the updater recorded: v0.0.6 at `commit`.
-fn installed_ctx(server: &MockServer, commit: &str) -> CheckContext {
-    let mut ctx = ctx(server, "0.0.6");
-    ctx.installed_git_commit = Some(commit.to_string());
-    ctx
-}
-
 /// Serve `index` as the latest release's `release.json`.
 async fn mount_latest_index(server: &MockServer, index: serde_json::Value) {
     Mock::given(method("GET"))
@@ -1423,7 +1434,14 @@ async fn mount_latest_index(server: &MockServer, index: serde_json::Value) {
 /// Serve the genuine v0.0.8 release under its tag, `release.json` included,
 /// as an earlier release than the one marked latest.
 async fn mount_fixture_release_under_its_tag(server: &MockServer, files: Files) {
-    let index = release_json(&server.uri(), FIXTURE_TAG);
+    let mut index = release_json(&server.uri(), FIXTURE_TAG);
+    index["transition"]["installed_policy_sha256"] = "a".repeat(64).into();
+    let signature = release_chain::sign(&index);
+    Mock::given(method("GET"))
+        .and(path(format!("/download/{FIXTURE_TAG}/release.bundle.json")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(signature))
+        .mount(server)
+        .await;
     Mock::given(method("GET"))
         .and(path(format!("/download/{FIXTURE_TAG}/release.json")))
         .respond_with(ResponseTemplate::new(200).set_body_json(index))
@@ -1467,16 +1485,11 @@ fn later_index(version: &str, previous: (&str, &str)) -> serde_json::Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_release_continuing_from_the_installed_commit_is_offered() {
+async fn a_release_continuing_from_the_installed_version_is_offered() {
     let server = MockServer::start().await;
     mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
 
-    let result = check_for_update(
-        &http_client(),
-        &installed_ctx(&server, FIXTURE_PREVIOUS_COMMIT),
-        None,
-    )
-    .await;
+    let result = check_for_update(&http_client(), &ctx(&server, OLD_INSTALLED), None).await;
     let UpdateCheckResult::UpdateAvailable { release } = result else {
         panic!("expected UpdateAvailable, got: {result:#?}");
     };
@@ -1484,40 +1497,25 @@ async fn a_release_continuing_from_the_installed_commit_is_offered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_latest_release_that_does_not_descend_from_the_installed_commit_is_unverifiable() {
+async fn an_unsigned_predecessor_version_edit_cannot_reanchor_the_chain() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
-
-    // The latest names 0.0.6 at another commit than the one installed as
-    // 0.0.6: someone else's history.
-    let result = check_for_update(
-        &http_client(),
-        &installed_ctx(&server, &"d".repeat(40)),
-        None,
-    )
-    .await;
-    assert_unverifiable(&result, "continuity failure");
-    let UpdateCheckResult::Unverifiable { version, .. } = &result else {
-        unreachable!()
-    };
-    assert_eq!(version, "0.0.8");
+    let mut index = release_json(&server.uri(), FIXTURE_TAG);
+    index["previous_release"]["version"] = "0.0.7".into();
+    mount_release_with(&server, FIXTURE_TAG, index, Files::genuine(), None).await;
+    let result = check_for_update(&http_client(), &ctx(&server, "0.0.7"), None).await;
+    assert_unverifiable(&result, "messageDigest");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_two_releases_behind_is_offered_the_next_one() {
     // v0.0.9 is marked latest and follows v0.0.8, which follows the
-    // installed commit. v0.0.9's own files are never served: the client
+    // installed version. v0.0.9's own files are never served: the client
     // offers v0.0.8, verified under the pins of the release it replaces.
     let server = MockServer::start().await;
     mount_latest_index(&server, later_index("0.0.9", ("0.0.8", FIXTURE_COMMIT))).await;
     mount_fixture_release_under_its_tag(&server, Files::genuine()).await;
 
-    let result = check_for_update(
-        &http_client(),
-        &installed_ctx(&server, FIXTURE_PREVIOUS_COMMIT),
-        None,
-    )
-    .await;
+    let result = check_for_update(&http_client(), &ctx(&server, OLD_INSTALLED), None).await;
     let UpdateCheckResult::UpdateAvailable { release } = result else {
         panic!("expected UpdateAvailable, got: {result:#?}");
     };
@@ -1537,12 +1535,7 @@ async fn a_later_release_this_build_cannot_parse_does_not_stop_the_next_one() {
     mount_latest_index(&server, latest).await;
     mount_fixture_release_under_its_tag(&server, Files::genuine()).await;
 
-    let result = check_for_update(
-        &http_client(),
-        &installed_ctx(&server, FIXTURE_PREVIOUS_COMMIT),
-        None,
-    )
-    .await;
+    let result = check_for_update(&http_client(), &ctx(&server, OLD_INSTALLED), None).await;
     assert!(
         matches!(&result, UpdateCheckResult::UpdateAvailable { release } if release.version == "0.0.8"),
         "expected v0.0.8 to be offered, got: {result:#?}"
@@ -1562,16 +1555,14 @@ async fn the_next_release_has_to_verify_for_itself() {
     )
     .await;
 
-    let result = check_for_update(
-        &http_client(),
-        &installed_ctx(&server, FIXTURE_PREVIOUS_COMMIT),
-        None,
-    )
-    .await;
+    let result = check_for_update(&http_client(), &ctx(&server, OLD_INSTALLED), None).await;
     let UpdateCheckResult::Unverifiable { version, .. } = &result else {
         panic!("expected Unverifiable, got: {result:#?}");
     };
-    assert_eq!(version, "0.0.8", "the refusal names the release offered");
+    assert_eq!(
+        version, "0.0.9",
+        "the refusal names the claimed latest release"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1582,14 +1573,9 @@ async fn a_history_that_disagrees_with_itself_is_unverifiable() {
     mount_latest_index(&server, later_index("0.0.9", ("0.0.8", &"e".repeat(40)))).await;
     mount_fixture_release_under_its_tag(&server, Files::genuine()).await;
 
-    let result = check_for_update(
-        &http_client(),
-        &installed_ctx(&server, FIXTURE_PREVIOUS_COMMIT),
-        None,
-    )
-    .await;
+    let result = check_for_update(&http_client(), &ctx(&server, OLD_INSTALLED), None).await;
     // The refusal names the release that claimed an update.
-    assert_unverifiable_naming(&result, "0.0.9", "names its previous release as 0.0.8");
+    assert_unverifiable_naming(&result, "0.0.9", "predecessor version or commit differs");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1597,12 +1583,7 @@ async fn a_release_missing_from_the_history_is_unverifiable() {
     let server = MockServer::start().await;
     mount_latest_index(&server, later_index("0.0.9", ("0.0.8", FIXTURE_COMMIT))).await;
 
-    let result = check_for_update(
-        &http_client(),
-        &installed_ctx(&server, FIXTURE_PREVIOUS_COMMIT),
-        None,
-    )
-    .await;
+    let result = check_for_update(&http_client(), &ctx(&server, OLD_INSTALLED), None).await;
     assert!(
         matches!(&result, UpdateCheckResult::Unverifiable { version, .. } if version == "0.0.9"),
         "expected Unverifiable naming 0.0.9, got: {result:#?}"
@@ -1619,49 +1600,20 @@ async fn an_unreachable_release_in_the_history_is_check_failed() {
         .mount(&server)
         .await;
 
-    let result = check_for_update(
-        &http_client(),
-        &installed_ctx(&server, FIXTURE_PREVIOUS_COMMIT),
-        None,
-    )
-    .await;
+    let result = check_for_update(&http_client(), &ctx(&server, OLD_INSTALLED), None).await;
     assert_check_failed(&result);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_history_longer_than_the_walk_is_unverifiable() {
-    // v0.0.1 … v0.0.70, each following the one before, with the installed
-    // release at 0.0.0. No real release is behind any of them; the walk
-    // stops before it would need one.
+async fn a_cycle_in_the_discovery_history_is_rejected() {
     let server = MockServer::start().await;
-    let commit = |n: u32| format!("{n:040x}");
-    let index = |n: u32| {
-        let mut index = later_index(&format!("0.0.{n}"), ("", ""));
-        index["git_commit"] = commit(n).into();
-        index["previous_release"] = serde_json::json!({
-            "version": format!("0.0.{}", n - 1),
-            "git_commit": commit(n - 1),
-        });
-        index
-    };
-    mount_latest_index(&server, index(70)).await;
-    for n in 1..70 {
-        Mock::given(method("GET"))
-            .and(path(format!("/download/v0.0.{n}/release.json")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(index(n)))
-            .mount(&server)
-            .await;
-    }
-    let mut ctx = ctx(&server, "0.0.0");
-    ctx.installed_git_commit = Some(commit(0));
-
-    let result = check_for_update(&http_client(), &ctx, None).await;
-    assert_unverifiable_naming(&result, "0.0.70", "releases behind the latest");
+    mount_latest_index(&server, later_index("0.0.9", ("0.0.9", &"9".repeat(40)))).await;
+    assert_unverifiable_naming(&check(&server).await, "0.0.9", "not strictly older");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_install_two_releases_behind_is_offered_the_next_one() {
-    // No installed commit is known, but the latest is still reached one
+    // No installed version is known, but the latest is still reached one
     // release at a time: v0.0.8 is the release whose clients' pins this
     // build holds.
     let server = MockServer::start().await;
@@ -1676,16 +1628,47 @@ async fn a_fresh_install_two_releases_behind_is_offered_the_next_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fresh_install_between_releases_is_offered_the_oldest_newer_one() {
-    // 0.0.7 is no release's version. The walk stops at the first release
-    // whose predecessor is not newer than it.
+async fn a_version_absent_from_the_history_is_refused() {
     let server = MockServer::start().await;
     mount_latest_index(&server, later_index("0.0.9", ("0.0.8", FIXTURE_COMMIT))).await;
     mount_fixture_release_under_its_tag(&server, Files::genuine()).await;
-
     let result = check_for_update(&http_client(), &ctx(&server, "0.0.7"), None).await;
-    assert!(
-        matches!(&result, UpdateCheckResult::UpdateAvailable { release } if release.version == "0.0.8"),
-        "expected v0.0.8 to be offered, got: {result:#?}"
-    );
+    assert_unverifiable_naming(&result, "0.0.9", "does not reach installed version");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn release_transition_policy_and_manifest_are_signed() {
+    for (field, expected) in [
+        ("installed_policy_sha256", "messageDigest"),
+        ("artifact_manifest_sha256", "another artifact manifest"),
+        ("required_policy_sha256", "checkpoint is missing"),
+    ] {
+        let server = MockServer::start().await;
+        let mut index = release_json(&server.uri(), FIXTURE_TAG);
+        index["transition"][field] = "f".repeat(64).into();
+        mount_release_with(&server, FIXTURE_TAG, index, Files::genuine(), None).await;
+        assert_unverifiable(&check(&server).await, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn release_signatures_are_mandatory_independent_and_pinned() {
+    for (repeat, expected) in [(false, "do not meet"), (true, "repeat a signing key")] {
+        let server = MockServer::start().await;
+        let mut index = release_json(&server.uri(), FIXTURE_TAG);
+        let signature = index["release_signatures"][0].clone();
+        index["release_signatures"] = if repeat {
+            serde_json::json!([signature, signature])
+        } else {
+            serde_json::json!([])
+        };
+        mount_release_with(&server, FIXTURE_TAG, index, Files::genuine(), None).await;
+        assert_unverifiable(&check(&server).await, expected);
+    }
+    let server = MockServer::start().await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    let mut context = ctx(&server, OLD_INSTALLED);
+    context.pins.trusted_attestant_fingerprints = vec![THROWAWAY_FINGERPRINT.into()];
+    let result = check_for_update(&http_client(), &context, None).await;
+    assert_unverifiable(&result, "signer is not authorized");
 }

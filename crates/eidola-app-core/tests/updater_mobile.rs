@@ -18,6 +18,9 @@
 //!   install tests start from an `InstallPlan`: a manifest carrying a bundle
 //!   row cannot be CI-signed outside a release.
 
+#[path = "support/release_chain.rs"]
+mod release_chain;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -408,6 +411,8 @@ fn release(server: &MockServer, indexed: bool) -> ReleaseIndex {
 fn evidence(manifest_bytes: Vec<u8>) -> ReleaseEvidence {
     ReleaseEvidence {
         summary: ReleaseSummary {
+            skipped_versions: Vec::new(),
+            checkpoint: false,
             version: TAG.trim_start_matches('v').into(),
             git_commit: "9c3a000000000000000000000000000000000009".into(),
             git_tag: TAG.into(),
@@ -892,6 +897,7 @@ fn fixture_pins() -> ReleasePins {
     let mut pins = ReleasePins::embedded();
     pins.trusted_attestant_fingerprints = vec![THROWAWAY_FINGERPRINT.into()];
     pins.ci_identity_pattern = FIXTURE_CI_IDENTITY_PATTERN.into();
+    release_chain::pin(&mut pins);
     pins
 }
 
@@ -900,7 +906,7 @@ fn fixture_pins() -> ReleasePins {
 async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
     let server = MockServer::start().await;
     let base = format!("{}/download/v0.0.8", server.uri());
-    let index = serde_json::json!({
+    let mut index = serde_json::json!({
         "schema_version": 1,
         "version": "0.0.8",
         "git_commit": "bb7773fafbaa90d40e7c7634ff7f690b54dd9be9",
@@ -920,6 +926,17 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
             "bundle_url": format!("{base}/attestation-throwaway.bundle.json"),
         }],
     });
+    release_chain::upgrade(
+        &mut index,
+        FIXTURE_MANIFEST,
+        format!("{base}/release.bundle.json"),
+    );
+    let signature = release_chain::sign(&index);
+    Mock::given(method("GET"))
+        .and(path("/download/v0.0.8/release.bundle.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(signature))
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path("/latest/download/release.json"))
         .respond_with(ResponseTemplate::new(200).set_body_json(index))
@@ -946,7 +963,7 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_verifies_a_real_release_before_reading_its_bundle() {
     let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
-    let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", None, &fixture_pins())
+    let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", &fixture_pins())
         .await
         .unwrap_err();
     // Verified for real (the signatures and the attestation all passed:
@@ -967,7 +984,7 @@ async fn prepare_refuses_a_manifest_its_signatures_do_not_cover() {
     let at = tampered.iter().position(|b| *b == b'{').unwrap() + 1;
     tampered.insert(at, b' ');
     let server = serve_v0_0_8(&tampered).await;
-    let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", None, &fixture_pins())
+    let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", &fixture_pins())
         .await
         .unwrap_err();
     assert!(matches!(err, ReleaseCheckError::Rejected(_)), "{err:?}");
@@ -978,7 +995,7 @@ async fn prepare_refuses_a_release_attested_by_nobody_it_trusts() {
     let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
     let mut pins = fixture_pins();
     pins.trusted_attestant_fingerprints = vec!["0".repeat(64)];
-    let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", None, &pins)
+    let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", &pins)
         .await
         .unwrap_err();
     assert!(matches!(err, ReleaseCheckError::Rejected(_)), "{err:?}");
@@ -987,7 +1004,7 @@ async fn prepare_refuses_a_release_attested_by_nobody_it_trusts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn prepare_offers_nothing_when_the_bundle_is_current() {
     let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
-    let prepared = mobile::prepare(&fetcher(), &server.uri(), "0.0.8", None, &fixture_pins())
+    let prepared = mobile::prepare(&fetcher(), &server.uri(), "0.0.8", &fixture_pins())
         .await
         .unwrap();
     assert!(matches!(

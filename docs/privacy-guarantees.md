@@ -101,10 +101,7 @@ Every item is a permanent property of a specific release. Most are inherent attr
 
 **6.6.** The required minimum number of human attestations is pinned in the *currently installed* client, not in the incoming release. A coerced single attestant cannot lower the bar by shipping a release that requires fewer signatures.
 
-**6.7.** Self-update rejects any release that is not strictly newer than the installed version. Once the updater has recorded the installed commit, self-update also requires the incoming release to chain back through its declared predecessor commits to that recorded commit, blocking stale-release substitution and rollback to a known-bad past release.
-
-> [!WARNING]
-> **TODO, blocks release.** Recording the installed commit during in-place update installation is not yet wired up, so today self-update enforces version monotonicity only and continuity checks remain inactive until that wiring lands. Resolve before attesting a release. See [#467](https://github.com/eidola-ai/eidola/issues/467).
+**6.7.** Self-update accepts only strictly newer releases connected to the running client's version by a verified chain of signed predecessors. It checks every transition against the installed client's update policy. Intermediate versions may be skipped only while that policy and its verifier remain unchanged; the approval screen lists every skipped version. A policy change requires installing the release that introduces it before continuing. This does not prove that the release offered is the newest available.
 
 **6.8.** Release-document schema versions are exact integers with no semver tolerance. The verifier refuses a release document or attestation whose version is outside its pinned supported set. An artifact manifest with a version outside that set, or with a field the verifier does not recognize, is never accepted silently: it is shown to the user as a release whose claims differ from what the installed client expects, and is not trusted unless the user explicitly accepts it. (See [Verifiable releases](releases.md#the-compiled-in-trust-root).)
 
