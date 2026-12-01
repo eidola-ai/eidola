@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use eidola_app_core::AppCore;
-use eidola_app_core::updates::UpdateCheckSnapshot;
+use eidola_app_core::updates::{InstallStatus, UpdateCheckSnapshot};
 use gpui::{Context, Task};
 
 pub struct UpdateStore {
@@ -19,6 +19,13 @@ pub struct UpdateStore {
     checking: bool,
     /// Supersede slot for a manual check.
     task: Option<Task<()>>,
+    /// Where installing the offered update stands in this process.
+    install_status: InstallStatus,
+    /// The install the user asked for, while it runs.
+    install_task: Option<Task<()>>,
+    /// Set once this process has handed off to the updated app, so a
+    /// second notice cannot start it twice.
+    relaunching: bool,
 }
 
 impl UpdateStore {
@@ -28,6 +35,9 @@ impl UpdateStore {
             snapshot: None,
             checking: false,
             task: None,
+            install_status: InstallStatus::Idle,
+            install_task: None,
+            relaunching: false,
         }
     }
 
@@ -38,6 +48,62 @@ impl UpdateStore {
             snapshot,
             checking,
             task: None,
+            install_status: InstallStatus::Idle,
+            install_task: None,
+            relaunching: false,
+        }
+    }
+
+    pub fn install_status(&self) -> &InstallStatus {
+        &self.install_status
+    }
+
+    /// Install the offered update, then restart into it. Whatever started an
+    /// install (this window, or `eidola update install` over the control
+    /// socket), the restart happens in [`Self::refresh`] once it reports
+    /// back, so there is one place the app hands off to its successor.
+    pub fn install(&mut self, cx: &mut Context<Self>) {
+        if self.install_task.is_some() {
+            return;
+        }
+        let Some(core) = self.app_core.clone() else {
+            return;
+        };
+        self.install_task = Some(cx.spawn(async move |this, cx| {
+            let status = core.update_install().await;
+            let _ = this.update(cx, |this, cx| {
+                this.install_task = None;
+                this.install_status = status;
+                this.restart_if_installed(cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Hand off to the installed app: start it once this process exits, and
+    /// quit.
+    fn restart_if_installed(&mut self, cx: &mut Context<Self>) {
+        if self.relaunching {
+            return;
+        }
+        let InstallStatus::Installed { restart: true, .. } = self.install_status else {
+            return;
+        };
+        let Some(core) = self.app_core.as_ref() else {
+            return;
+        };
+        match core.update_relaunch() {
+            Ok(()) => {
+                self.relaunching = true;
+                cx.quit();
+            }
+            Err(e) => {
+                self.install_status = InstallStatus::Failed {
+                    version: None,
+                    message: e.to_string(),
+                };
+            }
         }
     }
 
@@ -55,6 +121,8 @@ impl UpdateStore {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if let Some(core) = self.app_core.as_ref() {
             self.snapshot = core.last_update_check();
+            self.install_status = core.update_install_status();
+            self.restart_if_installed(cx);
             cx.notify();
         }
     }

@@ -32,6 +32,16 @@ This gives you two ways to verify a macOS download:
 
 **What Apple sees and controls.** Notarizing a release sends a copy of the binary to Apple for scanning and ties the signature to Eidola's Apple developer team identity. Apple retains the ability to revoke Developer ID certificates or notarization tickets for Gatekeeper. This does *not* give Apple a way to silently modify Eidola's reproducible code — and anyone who wants to bypass Apple's signing layer altogether can build and run the unsigned app directly from source.
 
+### Desktop updates
+
+The desktop app checks for updates about once an hour and verifies the release it finds exactly as described in [Releases](releases.md). When a verified update is on offer, it downloads it in the background and holds every byte to a signed hash before anything is installed:
+
+- **macOS:** it downloads the unsigned app recorded in the CI-signed manifest and the detached signature material whose hash the human attestation records, applies the signatures itself, and checks that the result claims the Team ID and signing identifier the attestation names. That is the same reconstruction `just verify-apple` performs, run on every update. "Install and Restart" then replaces the app where it is installed, asking for an administrator's password when its folder needs one, and relaunches it.
+- **Debian / Ubuntu:** it downloads the `.deb` and checks it against the manifest's hash, then installs it with `pkexec apt-get install`, so the system asks for an administrator's password.
+- **Static Linux CLI:** `eidola update install` downloads the binary, checks it against the manifest, and replaces itself in place.
+
+Nix installs are left to the Nix profile that installed them, and a development build is never replaced. `eidola update install` asks the running app to install and restart when it is open, and installs the update itself otherwise.
+
 ## Mobile apps
 
 Phones operate under a completely different constraint than desktops: neither the Apple App Store nor Google Play distributes the exact bytes a developer builds, and store review gates every binary release. Shipping an ordinary native app through app stores would break reproducible verification and delay security updates behind store review.

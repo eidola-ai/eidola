@@ -13,7 +13,9 @@
 //! claims-changed state defaults to NOT trusted — "Treat as Update" is the
 //! explicit recorded choice.
 
-use eidola_app_core::updates::{ClaimsComparison, UpdateCheckResult, VerifiedRelease};
+use eidola_app_core::updates::{
+    ClaimsComparison, InstallStatus, UpdateCheckResult, VerifiedRelease,
+};
 use gpui::{
     Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
@@ -399,7 +401,6 @@ fn render_update_available(
     cx: &Context<UpdatesView>,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let _ = view;
     let mut col = centered_col()
         .child(div().font_semibold().child(SharedString::from(format!(
             "Eidola v{} is available.",
@@ -423,7 +424,57 @@ fn render_update_available(
             "Its claims differ from this build's expectations; you chose to treat it as an update.",
         ));
     }
-    col.child(div().h_2()).child(
+    let status = view.update.read(cx).install_status().clone();
+    let (install_label, install_enabled, note): (&str, bool, Option<String>) = match &status {
+        InstallStatus::Idle => ("Install and Restart", true, None),
+        InstallStatus::Downloading { .. } => ("Downloading…", false, None),
+        InstallStatus::Ready { .. } => ("Restart to Update", true, None),
+        InstallStatus::Installing { .. } => ("Installing…", false, None),
+        InstallStatus::Installed { .. } => ("Restarting…", false, None),
+        InstallStatus::Failed { message, .. } => (
+            "Try Again",
+            true,
+            Some(format!("The update was not installed: {message}")),
+        ),
+        InstallStatus::NotInstallable { reason } => ("", false, Some(reason.clone())),
+    };
+    col = col.child(div().h_2());
+    if let Some(note) = note {
+        col = col.child(
+            div()
+                .id("install-note")
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .probe("updates/install-note", gpui::Role::Label, note.clone())
+                .child(SharedString::from(note)),
+        );
+    }
+    let mut buttons = h_flex().gap_3();
+    if !matches!(status, InstallStatus::NotInstallable { .. }) {
+        // One predicate decides whether the wrapper is a tab stop and
+        // whether it carries the activation, as for Check Now.
+        let mut wrap = div().id("install-update-wrap").probe(
+            "updates/install",
+            gpui::Role::Button,
+            install_label,
+        );
+        if install_enabled {
+            wrap = wrap.on_click(cx.listener(|this, _, _, cx| {
+                this.update.update(cx, |store, cx| store.install(cx));
+            }));
+        }
+        buttons = buttons.child(
+            wrap.child(
+                Button::new("install-update")
+                    .role(RoleOverride::Presentational)
+                    .primary()
+                    .disabled(!install_enabled)
+                    .child(crate::theme::button_label(install_label))
+                    .tab_stop(false),
+            ),
+        );
+    }
+    buttons = buttons.child(
         // Probed wrapper for the a11y role/label — shrink-wraps the button so
         // its bounds are an honest click target.
         div()
@@ -433,11 +484,11 @@ fn render_update_available(
             .child(
                 Button::new("open-release")
                     .role(RoleOverride::Presentational)
-                    .primary()
                     .child(crate::theme::button_label("View Release…"))
                     .tab_stop(false),
             ),
-    )
+    );
+    col.child(buttons)
 }
 
 /// Who vouched for a verified release, in the order it lists them, and the

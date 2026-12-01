@@ -974,6 +974,53 @@ fn the_build_version_is_readable_in_about_and_updates(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_verified_update_offers_to_install_and_restart(cx: &mut TestAppContext) {
+    use eidola_app_core::updates::{UpdateCheckResult, UpdateCheckSnapshot, VerifiedRelease};
+    use eidola_gui::updates::UpdatesView;
+
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |c| {
+        c.update_check = Some(UpdateCheckSnapshot {
+            checked_at_ms: eidola_app_core::now_ms(),
+            result: UpdateCheckResult::UpdateAvailable {
+                release: VerifiedRelease {
+                    skipped_versions: Vec::new(),
+                    checkpoint: false,
+                    version: "0.2.0".into(),
+                    tag: "v0.2.0".into(),
+                    git_commit: "0".repeat(40),
+                    release_url: Some("https://example.invalid/v0.2.0".into()),
+                    published_at: None,
+                    ci_identity: "ci".into(),
+                    rekor_log_index: 1,
+                    attestants: Vec::new(),
+                    manifest_sha256: "ab".repeat(32),
+                    claims_accepted: false,
+                },
+            },
+        });
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| UpdatesView::new(stores, window, cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "updates/install",
+        gpui::Role::Button,
+        "Install and Restart",
+    );
+    assert_probe(
+        &entries,
+        "updates/view-release",
+        gpui::Role::Button,
+        "View Release…",
+    );
+
+    probe::set_probes_enabled(false);
+}
+
+#[gpui::test]
 fn hash_labels_are_short_enough_to_hear(cx: &mut TestAppContext) {
     let _guard = probes_on();
 

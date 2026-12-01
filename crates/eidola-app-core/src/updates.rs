@@ -511,6 +511,43 @@ pub struct AcceptedClaims {
 // Rule 2 requires signed predecessor versions and policy checkpoints.
 pub const VERDICT_RULES: u32 = 2;
 
+/// Where installing the offered update stands, in this process.
+///
+/// Held in memory by the process that downloads and installs (the app, or a
+/// CLI with no app running), never persisted: a download belongs to the
+/// process that checked it, and a restart starts from a fresh check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum InstallStatus {
+    /// Nothing downloaded and nothing under way.
+    Idle,
+    /// This install is not one the updater replaces (a Nix profile, a
+    /// development build, an app macOS is running from a temporary location).
+    NotInstallable {
+        reason: String,
+    },
+    Downloading {
+        version: String,
+    },
+    /// Downloaded and checked; installing it is one step away.
+    Ready {
+        version: String,
+    },
+    Installing {
+        version: String,
+    },
+    /// In place. `restart` is whether the running app has to be restarted
+    /// to run it.
+    Installed {
+        version: String,
+        restart: bool,
+    },
+    Failed {
+        version: Option<String>,
+        message: String,
+    },
+}
+
 /// On-disk update-check state (`<data_dir>/update-state.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateState {
