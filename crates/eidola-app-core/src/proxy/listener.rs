@@ -185,6 +185,7 @@ impl ProxyServer {
     /// system that refuses sixteen accepts in a row — so the seam exists to
     /// exercise what the *handle* then answers, which is the half this crate
     /// owns.
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn fail_accepting_for_test(&self, reason: &str) {
         *self.ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.to_string());
@@ -359,6 +360,7 @@ pub struct ProxyHandle {
     /// getting that wrong is a race (the old socket may or may not have been
     /// released), which is exactly the kind of thing a test must not depend on.
     /// One counter makes "nothing was started" a fact rather than a hope.
+    #[cfg(feature = "test-support")]
     binds: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -428,6 +430,7 @@ impl ProxyHandle {
         // `bound_address` is the one that always answers.
         let address = server.bound_address();
         door.server = Some(server);
+        #[cfg(feature = "test-support")]
         self.binds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(address)
@@ -497,12 +500,14 @@ impl ProxyHandle {
     }
 
     /// Test-only: how many sockets this handle has bound.
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn binds_for_test(&self) -> u64 {
         self.binds.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Test-only: see [`ProxyServer::fail_accepting_for_test`].
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn fail_accepting_for_test(&self, reason: &str) {
         if let Some(server) = self

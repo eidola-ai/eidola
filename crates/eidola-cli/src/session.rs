@@ -244,13 +244,13 @@ impl Session {
 
     pub async fn account_show(&self, backend: Option<&str>) -> Result<AccountShowResult, Failure> {
         let client = self.client()?;
-        Ok(client
+        client
             .lock()
             .await
             .call(&Call::AccountShow {
                 backend: backend.map(str::to_string),
             })
-            .await?)
+            .await
     }
 
     pub async fn account_prices(&self, backend: Option<&str>) -> Result<Vec<PriceInfo>, Failure> {
@@ -267,13 +267,13 @@ impl Session {
 
     pub async fn account_balances(&self, backend: Option<&str>) -> Result<BalancesResult, Failure> {
         let client = self.client()?;
-        Ok(client
+        client
             .lock()
             .await
             .call(&Call::AccountBalances {
                 backend: backend.map(str::to_string),
             })
-            .await?)
+            .await
     }
 
     /// Mint a checkout link, **with the identity the mint ran under**.
@@ -289,14 +289,14 @@ impl Session {
         price_id: String,
     ) -> Result<AccountCheckoutResult, Failure> {
         let client = self.client()?;
-        Ok(client
+        client
             .lock()
             .await
             .call(&Call::AccountCheckout {
                 price_id,
                 backend: backend.map(str::to_string),
             })
-            .await?)
+            .await
     }
 
     /// Every credential with its lifecycle state, from one read.
@@ -426,7 +426,7 @@ impl Session {
     /// The SOCKS pool.
     pub async fn socks_pool(&self) -> Result<eidola_app_core::SocksPoolInfo, Failure> {
         let client = self.client()?;
-        Ok(client.lock().await.call(&Call::SocksPool).await?)
+        client.lock().await.call(&Call::SocksPool).await
     }
 
     /// Add a proxy to the SOCKS pool, which the app applies in client mode.
@@ -500,7 +500,7 @@ impl Session {
     /// reconciling the two is the caller's whole job here.
     pub async fn models(&self) -> Result<ModelListResult, Failure> {
         let client = self.client()?;
-        Ok(client.lock().await.call(&Call::ModelList).await?)
+        client.lock().await.call(&Call::ModelList).await
     }
 
     pub async fn download_local_model(&self, url: String) -> Result<String, Failure> {
@@ -601,7 +601,7 @@ impl Session {
 
     pub async fn update_check(&self) -> Result<UpdateCheckSnapshot, Failure> {
         let client = self.client()?;
-        Ok(client.lock().await.call(&Call::UpdateCheck).await?)
+        client.lock().await.call(&Call::UpdateCheck).await
     }
 
     /// Take a turn, streaming its events to `tx`.
