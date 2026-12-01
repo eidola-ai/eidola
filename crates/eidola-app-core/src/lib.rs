@@ -2922,12 +2922,76 @@ impl Inner {
 
 // --- Update checking ----------------------------------------------------------
 
+/// Whether a download made for `ready_offer` (version, manifest hash) is the
+/// release the standing check offers.
+#[cfg(feature = "desktop")]
+fn download_still_offered(
+    ready_offer: Option<&(String, String)>,
+    offered: Option<&updates::VerifiedRelease>,
+) -> bool {
+    match (ready_offer, offered) {
+        (Some((version, manifest)), Some(release)) => {
+            *version == release.version && manifest.eq_ignore_ascii_case(&release.manifest_sha256)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod download_offer_tests {
+    use super::*;
+
+    fn offered(version: &str, manifest: &str) -> updates::VerifiedRelease {
+        updates::VerifiedRelease {
+            skipped_versions: Vec::new(),
+            checkpoint: false,
+            version: version.into(),
+            tag: format!("v{version}"),
+            git_commit: "0".repeat(40),
+            release_url: None,
+            published_at: None,
+            ci_identity: String::new(),
+            rekor_log_index: 1,
+            attestants: Vec::new(),
+            manifest_sha256: manifest.into(),
+            claims_accepted: false,
+        }
+    }
+
+    #[test]
+    fn a_download_stands_only_for_the_offer_it_was_made_for() {
+        let a = ("0.1.1".to_string(), "aa".repeat(32));
+        assert!(download_still_offered(
+            Some(&a),
+            Some(&offered("0.1.1", &"AA".repeat(32)))
+        ));
+        // Another release offered since.
+        assert!(!download_still_offered(
+            Some(&a),
+            Some(&offered("0.1.2", &"bb".repeat(32)))
+        ));
+        // The same version under another manifest.
+        assert!(!download_still_offered(
+            Some(&a),
+            Some(&offered("0.1.1", &"bb".repeat(32)))
+        ));
+        // No update on offer any more (unverifiable, claims changed, up to date).
+        assert!(!download_still_offered(Some(&a), None));
+        assert!(!download_still_offered(
+            None,
+            Some(&offered("0.1.1", &"aa".repeat(32)))
+        ));
+    }
+}
+
 /// The desktop install's in-memory state: what to show, the download it
 /// would install, and what to start in this process's place once it has.
 #[cfg(feature = "desktop")]
 struct DesktopUpdateCell {
     status: updates::InstallStatus,
     ready: Option<updater::install::desktop::ReadyUpdate>,
+    /// The version and manifest hash of the offer `ready` was downloaded for.
+    ready_offer: Option<(String, String)>,
     relaunch: Option<std::path::PathBuf>,
 }
 
@@ -2937,6 +3001,7 @@ impl Default for DesktopUpdateCell {
         Self {
             status: updates::InstallStatus::Idle,
             ready: None,
+            ready_offer: None,
             relaunch: None,
         }
     }
@@ -3063,19 +3128,41 @@ impl Inner {
         use updater::install::desktop;
         use updater::install_kind;
         let _op = self.desktop_update_op.lock().await;
-        if let s @ (updates::InstallStatus::Ready { .. }
-        | updates::InstallStatus::Installed { .. }) = self.desktop_update_status()
-        {
+        if let s @ updates::InstallStatus::Installed { .. } = self.desktop_update_status() {
             return s;
         }
         let offered = match self.update_state_snapshot().last.map(|s| s.result) {
-            Some(updates::UpdateCheckResult::UpdateAvailable { release }) => release,
-            _ => {
-                return updates::InstallStatus::Failed {
-                    version: None,
-                    message: "no verified update is on offer; check for updates first".into(),
-                };
+            Some(updates::UpdateCheckResult::UpdateAvailable { release }) => Some(release),
+            _ => None,
+        };
+        // **A download stands only for the offer it was made for.** A later
+        // check can offer another release, or stop offering any (a release
+        // that no longer verifies, or a claims change not yet accepted), and
+        // the download from before must not be installed in its place.
+        {
+            let mut cell = self
+                .desktop_update
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let still_offered = download_still_offered(cell.ready_offer.as_ref(), offered.as_ref());
+            if still_offered {
+                return cell.status.clone();
             }
+            if let Some(stale) = cell.ready.take() {
+                stale.discard();
+            }
+            cell.ready_offer = None;
+            if matches!(cell.status, updates::InstallStatus::Ready { .. }) {
+                cell.status = updates::InstallStatus::Idle;
+            }
+        }
+        let Some(offered) = offered else {
+            let status = updates::InstallStatus::Failed {
+                version: None,
+                message: "no verified update is on offer; check for updates first".into(),
+            };
+            self.set_desktop_update_status(status.clone());
+            return status;
         };
         let kind = install_kind::detect(install_kind::running_program());
         if let Err(e) = desktop::installable(&kind) {
@@ -3127,15 +3214,21 @@ impl Inner {
             // staging, never installed; a new download starts clean.
             let updates_dir = self.data_dir.join("updates");
             let _ = std::fs::remove_dir_all(&updates_dir);
+            let offer = (
+                pending.version().to_string(),
+                pending.manifest_sha256().to_string(),
+            );
             let ready = pending
                 .download(&fetcher, &updates_dir)
                 .await
                 .map_err(|e| e.to_string())?;
             let version = ready.version().to_string();
-            self.desktop_update
+            let mut cell = self
+                .desktop_update
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .ready = Some(ready);
+                .unwrap_or_else(|p| p.into_inner());
+            cell.ready = Some(ready);
+            cell.ready_offer = Some(offer);
             Ok(updates::InstallStatus::Ready { version })
         }
         .await
@@ -3148,23 +3241,21 @@ impl Inner {
     #[cfg(feature = "desktop")]
     async fn run_update_install(self: &Arc<Self>) -> updates::InstallStatus {
         use updater::install_kind;
-        if !matches!(
-            self.desktop_update_status(),
-            updates::InstallStatus::Ready { .. }
-        ) {
-            let status = self.run_update_download().await;
-            if !matches!(status, updates::InstallStatus::Ready { .. }) {
-                return status;
-            }
+        // Always through the download step: it is what holds a finished
+        // download to the offer standing now, and fetches that one if not.
+        let status = self.run_update_download().await;
+        if !matches!(status, updates::InstallStatus::Ready { .. }) {
+            return status;
         }
         let _op = self.desktop_update_op.lock().await;
-        let Some(ready) = self
-            .desktop_update
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .ready
-            .take()
-        else {
+        let Some(ready) = ({
+            let mut cell = self
+                .desktop_update
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cell.ready_offer = None;
+            cell.ready.take()
+        }) else {
             return self.desktop_update_status();
         };
         let version = ready.version().to_string();

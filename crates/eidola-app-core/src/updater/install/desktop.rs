@@ -41,6 +41,8 @@ use crate::updater::{
 
 /// The bundle directory the macOS containers hold.
 pub const MAC_BUNDLE_NAME: &str = "Eidola.app";
+/// The systemd user unit `eidola service install` writes.
+pub const SERVICE_UNIT: &str = "eidola.service";
 /// The manifest key of the unsigned macOS shipping zip.
 pub const MAC_UNSIGNED_ZIP_KEY: &str = "eidola-gui-macos-universal-zip";
 
@@ -418,7 +420,11 @@ old="$dir/.$base.old.$$"
 /usr/bin/ditto "$staged" "$new"
 /bin/mv "$installed" "$old"
 if /bin/mv "$new" "$installed"; then
-  /bin/rm -rf "$old"
+  # The update is in place. Removing the old copy can fail where it holds
+  # files this user may not delete (an app an administrator installed into
+  # a folder the user can write), and that must not turn a finished install
+  # into a reported failure: the hidden copy is only left behind.
+  /bin/rm -rf "$old" 2>/dev/null || true
 else
   /bin/mv "$old" "$installed"
   /bin/rm -rf "$new"
@@ -566,11 +572,50 @@ fn finish(
     }))
 }
 
+/// The systemd unit this process runs in, read from its cgroup path: the
+/// last `*.service` component of the unified (`0::`) hierarchy's line.
+fn systemd_service_of(cgroup: &str) -> Option<String> {
+    cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))?
+        .split('/')
+        .rev()
+        .find(|c| c.ends_with(".service"))
+        .map(str::to_string)
+}
+
 /// Start `target` once this process has exited: a detached helper polls
 /// for the pid, then opens the bundle (macOS) or runs the executable.
 /// The caller quits right after.
+///
+/// **Under the `eidola service` unit, systemd restarts it instead.** A
+/// helper started here stays in the unit's cgroup, which systemd kills
+/// whole when the unit stops, and the unit restarts only on failure, so a
+/// clean quit would leave the service down. The restart is queued without
+/// waiting (`--no-block`): systemd stops this process and starts the unit
+/// again, from the executable the update just replaced.
 pub fn relaunch_after_exit(target: &Path) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
+    if let Some(unit) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .as_deref()
+        .and_then(systemd_service_of)
+        .filter(|u| u == SERVICE_UNIT)
+    {
+        let status = Command::new("systemctl")
+            .args(["--user", "--no-block", "restart", &unit])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "`systemctl --user restart {unit}` failed ({status})"
+            )))
+        };
+    }
     let pid = std::process::id().to_string();
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
@@ -818,6 +863,50 @@ mod tests {
             PendingDesktopUpdate::from_evidence(&index, evidence, &InstallKind::Deb),
             Err(DesktopInstallError::Check(_))
         ));
+    }
+
+    #[test]
+    fn the_service_unit_is_read_from_the_unified_cgroup() {
+        let unit = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/eidola.service\n";
+        assert_eq!(systemd_service_of(unit).as_deref(), Some("eidola.service"));
+        // A desktop session's app scope is not the service.
+        let scope = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-eidola-1234.scope\n";
+        assert_eq!(
+            systemd_service_of(scope).as_deref(),
+            Some("user@1000.service")
+        );
+        assert_eq!(systemd_service_of("12:cpu:/x\n"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_old_copy_that_cannot_be_removed_does_not_fail_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("apps");
+        std::fs::create_dir(&apps).unwrap();
+        let installed = bundle(&apps, "Eidola.app", "old");
+        // A directory inside the old bundle this user may not delete from.
+        let locked = installed.join("Contents/MacOS");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let staged = bundle(&staging, "Eidola.app", "new");
+
+        let out = mac_swap(&installed, &staged);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(installed.join("Contents/MacOS/Eidola")).unwrap(),
+            "new"
+        );
+        // Let the tempdir clean up after itself.
+        for e in std::fs::read_dir(&apps).unwrap() {
+            let p = e.unwrap().path().join("Contents/MacOS");
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+        }
     }
 
     #[test]
