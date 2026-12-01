@@ -73,6 +73,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
+pub mod listener;
 pub mod serve;
 
 pub use serve::{Shutdown, serve_connection, serve_connection_with_shutdown};
@@ -238,22 +239,36 @@ impl Response {
 /// [`AppCore`]: crate::AppCore
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
+    Proxy(crate::proxy::Control),
     /// Open the connection: state the protocol and the app version.
     Hello,
     /// `AppCore::list_spaces`.
-    SpacesList { include_archived: bool },
+    SpacesList {
+        include_archived: bool,
+    },
     /// `AppCore::archive_space`.
-    SpacesArchive { space_id: String },
+    SpacesArchive {
+        space_id: String,
+    },
     /// `AppCore::rename_space`.
-    SpacesRename { space_id: String, title: String },
+    SpacesRename {
+        space_id: String,
+        title: String,
+    },
     /// `AppCore::account_show`. Every account and wallet verb names the
     /// Eidola backend it is about (`backend`); `None` is the default one,
     /// `eidola`.
-    AccountShow { backend: Option<String> },
+    AccountShow {
+        backend: Option<String>,
+    },
     /// `AppCore::account_prices`.
-    AccountPrices { backend: Option<String> },
+    AccountPrices {
+        backend: Option<String>,
+    },
     /// `AppCore::account_balances`.
-    AccountBalances { backend: Option<String> },
+    AccountBalances {
+        backend: Option<String>,
+    },
     /// `AppCore::account_checkout` — the payment link. Opening it is the
     /// caller's business; a browser belongs to whoever the human is looking at.
     AccountCheckout {
@@ -263,11 +278,17 @@ pub enum Call {
     /// `AppCore::account_fingerprint` — the name of the credential pair the
     /// backend holds now ([`crate::config::fingerprint_of`]), never the pair:
     /// what a caller compares a checkout's `minted_for` against.
-    AccountFingerprint { backend: Option<String> },
+    AccountFingerprint {
+        backend: Option<String>,
+    },
     /// `AppCore::wallet_credentials`.
-    WalletCredentials { backend: Option<String> },
+    WalletCredentials {
+        backend: Option<String>,
+    },
     /// `AppCore::wallet_spending_credentials`.
-    WalletSpending { backend: Option<String> },
+    WalletSpending {
+        backend: Option<String>,
+    },
     /// `AppCore::wallet_lifecycle` — every credential with its lifecycle
     /// state, from **one** read of the `credential_lifecycle` view.
     ///
@@ -277,13 +298,20 @@ pub enum Call {
     /// successor atomically, so two reads either side of it can show a
     /// credential in flight *and* the successor it turned into — a pair that
     /// never existed. One view, one read, one answer.
-    WalletLifecycle { backend: Option<String> },
+    WalletLifecycle {
+        backend: Option<String>,
+    },
     /// `AppCore::recover_spending_credentials`.
-    WalletRecover { backend: Option<String> },
+    WalletRecover {
+        backend: Option<String>,
+    },
     /// `AppCore::list_backends`.
     BackendList,
     /// `AppCore::set_backend_enabled`.
-    BackendSetEnabled { id: String, enabled: bool },
+    BackendSetEnabled {
+        id: String,
+        enabled: bool,
+    },
     /// `AppCore::set_backend_transport` — what a backend's requests are
     /// carried over: the profile's transport, or one of its own. A privacy
     /// setting, not part of the trust bundle: it changes the path a request
@@ -300,7 +328,9 @@ pub enum Call {
         transport: crate::backends::BackendTransport,
     },
     /// `AppCore::backend_models`.
-    BackendModels { id: String },
+    BackendModels {
+        id: String,
+    },
     /// `AppCore::local_models_state`, beside `AppCore::running_engines`.
     ///
     /// The two travel together because they answer one question between them
@@ -312,15 +342,26 @@ pub enum Call {
     /// `AppCore::download_local_model`. Returns as soon as the transfer is
     /// under way; the transfer belongs to the answering process, so it
     /// outlives the connection.
-    ModelDownload { url: String },
+    ModelDownload {
+        url: String,
+    },
     /// `AppCore::delete_local_model`.
-    ModelDelete { id: String },
+    ModelDelete {
+        id: String,
+    },
     /// `AppCore::load_local_model`.
-    ModelLoad { id: String },
+    ModelLoad {
+        id: String,
+    },
     /// `AppCore::unload_local_model`.
-    ModelUnload { id: String },
+    ModelUnload {
+        id: String,
+    },
     /// `AppCore::set_local_model_pinned`.
-    ModelSetPinned { id: String, pinned: bool },
+    ModelSetPinned {
+        id: String,
+        pinned: bool,
+    },
     /// `AppCore::detect_local_models` — every GGUF model the answering
     /// process can see on this machine, with the added model each already is.
     ModelScan,
@@ -331,15 +372,25 @@ pub enum Call {
         spec: crate::local_models::LocalModelSpec,
     },
     /// `AppCore::forget_local_model`.
-    ModelForget { id: String },
+    ModelForget {
+        id: String,
+    },
     /// `AppCore::accept_local_model_change`.
-    ModelAccept { id: String },
+    ModelAccept {
+        id: String,
+    },
     /// `AppCore::verify_local_model`.
-    ModelVerify { id: String },
+    ModelVerify {
+        id: String,
+    },
     /// `AppCore::add_local_model_folder`.
-    ModelAddFolder { path: String },
+    ModelAddFolder {
+        path: String,
+    },
     /// `AppCore::remove_local_model_folder`.
-    ModelRemoveFolder { path: String },
+    ModelRemoveFolder {
+        path: String,
+    },
     /// `AppCore::update_check`.
     UpdateCheck,
     /// `AppCore::default_model` — which model a turn that names none will use.
@@ -361,7 +412,9 @@ pub enum Call {
     /// length limit, streamed like `chat.stream`: the text being continued
     /// first, then what the model adds, with the finished
     /// [`crate::ChatResult`] as its `end`.
-    ChatContinue { action_id: String },
+    ChatContinue {
+        action_id: String,
+    },
     /// `AppCore::tor_status` — what the answering process's Tor client is
     /// doing; the client belongs to the process that holds the profile.
     TorStatus,
@@ -607,6 +660,7 @@ impl Call {
             Call::BackendList => "backend.list",
             Call::BackendSetEnabled { .. } => "backend.set_enabled",
             Call::BackendSetTransport { .. } => "backend.set_transport",
+            Call::Proxy(_) => "proxy.control",
             Call::TransportDefault => "transport.default",
             Call::TransportSetDefault { .. } => "transport.set_default",
             Call::BackendModels { .. } => "backend.models",
@@ -680,6 +734,7 @@ impl Call {
             Call::BackendSetTransport { id, transport } => {
                 serde_json::json!({ "id": id, "transport": transport })
             }
+            Call::Proxy(action) => serde_json::json!(action),
             Call::TransportSetDefault { transport } => {
                 serde_json::json!({ "transport": transport })
             }
@@ -844,6 +899,7 @@ impl Call {
                     transport: p.transport,
                 })
             }
+            "proxy.control" => Ok(Call::Proxy(of(verb, params)?)),
             "transport.default" => {
                 none(verb, params)?;
                 Ok(Call::TransportDefault)

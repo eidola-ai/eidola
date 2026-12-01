@@ -12436,6 +12436,8 @@ pub(crate) fn is_event_stream(headers: &http::header::HeaderMap) -> bool {
 
 pub struct AppCore {
     runtime: rt::Runtime,
+    #[cfg(feature = "desktop")]
+    pub proxy_listener: proxy::listener::ProxyHandle,
     inner: Arc<Inner>,
     /// The invalidation bus, shared with `Inner` so callers can subscribe
     /// while `Inner` emits on the tokio runtime.
@@ -12443,6 +12445,17 @@ pub struct AppCore {
 }
 
 impl AppCore {
+    /// Validate the profile before starting either resident-only worker.
+    /// Both desktop and headless owners must do this; offline administration
+    /// must not start jobs that could spend or mint during a short command.
+    #[cfg(feature = "desktop")]
+    pub fn start_profile_host(&self) -> Result<(), AppError> {
+        self.runtime().block_on(self.open_database())?;
+        self.start_subspace_driver();
+        self.start_credential_provisioner();
+        Ok(())
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub fn runtime(&self) -> &tokio::runtime::Runtime {
         &self.runtime
@@ -13366,6 +13379,8 @@ impl AppCore {
         let tor = tor::TorSlot::new(&data_dir, bus.clone());
         Ok(Self {
             runtime,
+            #[cfg(feature = "desktop")]
+            proxy_listener: Default::default(),
             bus: bus.clone(),
             inner: Arc::new_cyclic(|self_ref| Inner {
                 self_ref: self_ref.clone(),

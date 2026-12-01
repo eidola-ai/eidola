@@ -1,4 +1,7 @@
 mod client;
+mod host;
+mod launch;
+mod proxy;
 mod service;
 mod session;
 
@@ -19,18 +22,6 @@ use session::{Session, Startup};
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Open the local profile in this process instead of asking a running
-    /// Eidola over its control socket. For debugging: it forces the mode, it
-    /// does not bypass the lock, so it fails while another Eidola holds the
-    /// profile.
-    #[arg(long, global = true)]
-    embedded: bool,
-    /// How long to wait, in seconds, for another `eidola` command that holds
-    /// the local profile to finish with it. Commands run against a profile no
-    /// app is serving take turns; 0 refuses at once instead of waiting.
-    #[arg(long, global = true, value_name = "SECONDS",
-          default_value_t = session::DEFAULT_LOCK_WAIT.as_secs())]
-    lock_wait: u64,
 }
 
 /// `eidola configure --transport`: the default transport.
@@ -135,66 +126,21 @@ enum SocksCommand {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Set the server base URL
-    Configure {
-        /// The Eidola backend whose trust bundle and domain separator are set
-        /// (the default one, `eidola`, when not named). `--transport` is the
-        /// profile's, whichever backend is named.
-        #[arg(long)]
-        backend: Option<String>,
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Path to PEM-encoded SEV-SNP ARK (Root CA) certificate
-        #[arg(long)]
-        hardware_root_ca: Option<String>,
-        /// Path to PEM-encoded SEV-SNP ASK (Intermediate CA) certificate
-        #[arg(long)]
-        hardware_intermediate_ca: Option<String>,
-        /// Add a trusted server launch identity:
-        /// `<measurement>:<host_data>:<guest_policy>` (the SEV-SNP launch
-        /// digest, the config hash it is launched with, the guest policy)
-        #[arg(long)]
-        trust_measurement: Option<String>,
-        /// Trust a whole pin, for a direct engine: a JSON
-        /// `AllowedMeasurement` (an SEV-SNP or TDX launch identity, its
-        /// machine policy, the GPUs it attests), or `@<path>` of a file
-        /// holding one. It replaces the compiled engine pins
-        #[arg(long)]
-        trust_pin: Option<String>,
-        /// Remove a trusted server launch identity: `<measurement>:<host_data>`
-        #[arg(long)]
-        untrust_measurement: Option<String>,
-        /// Drop every trusted-measurement override (revert to the pin)
-        #[arg(
-            long,
-            conflicts_with = "trust_measurement",
-            conflicts_with = "untrust_measurement"
-        )]
-        clear_trusted_measurements: bool,
-        /// Remove the base-URL override (revert to the trust-root pin)
-        #[arg(long, conflicts_with = "base_url")]
-        clear_base_url: bool,
-        /// Remove the ARK override (revert to the production AMD chain)
-        #[arg(long, conflicts_with = "hardware_root_ca")]
-        clear_hardware_root_ca: bool,
-        /// Remove the ASK override (revert to the production AMD chain)
-        #[arg(long, conflicts_with = "hardware_intermediate_ca")]
-        clear_hardware_intermediate_ca: bool,
-        /// The default transport: what the Eidola backend (unless
-        /// `eidola backend transport eidola` gives it its own), every backend
-        /// set to `default`, and the updater are carried over: `direct`,
-        /// `tor`, or `socks5h` (the pool of `eidola transport socks`), the
-        /// last two with no fallback
-        #[arg(long, value_enum)]
-        transport: Option<TransportArg>,
-        /// The domain separator the backend's issuer keys are checked under,
-        /// in place of the built-in one
-        #[arg(long)]
-        domain_separator: Option<String>,
-        /// Remove the domain-separator override (revert to the built-in one)
-        #[arg(long, conflicts_with = "domain_separator")]
-        clear_domain_separator: bool,
+    /// Launch an installed coding agent with a session-only inference provider.
+    Launch(launch::Launch),
+    /// Manage the resident owner's inference proxy.
+    Proxy {
+        #[command(subcommand)]
+        command: proxy::Command,
     },
+    /// Own the profile and serve local clients in the foreground (no GUI).
+    Serve {
+        /// Enable the inference listener, failing startup if it cannot bind.
+        #[arg(long)]
+        proxy: bool,
+    },
+    /// Set the server base URL
+    Configure(Configure),
     /// Manage account
     Account {
         /// The Eidola backend whose account this is (the default one,
@@ -268,6 +214,114 @@ enum Command {
     },
 }
 
+#[derive(clap::Args)]
+struct Configure {
+    /// The Eidola backend whose trust bundle and domain separator are set
+    /// (the default one, `eidola`, when not named). `--transport` is the
+    /// profile's, whichever backend is named.
+    #[arg(long)]
+    backend: Option<String>,
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Path to PEM-encoded SEV-SNP ARK (Root CA) certificate
+    #[arg(long)]
+    hardware_root_ca: Option<String>,
+    /// Path to PEM-encoded SEV-SNP ASK (Intermediate CA) certificate
+    #[arg(long)]
+    hardware_intermediate_ca: Option<String>,
+    /// Add a trusted server launch identity:
+    /// `<measurement>:<host_data>:<guest_policy>` (the SEV-SNP launch
+    /// digest, the config hash it is launched with, the guest policy)
+    #[arg(long)]
+    trust_measurement: Option<String>,
+    /// Trust a whole pin, for a direct engine: a JSON
+    /// `AllowedMeasurement` (an SEV-SNP or TDX launch identity, its
+    /// machine policy, the GPUs it attests), or `@<path>` of a file
+    /// holding one. It replaces the compiled engine pins
+    #[arg(long)]
+    trust_pin: Option<String>,
+    /// Remove a trusted server launch identity: `<measurement>:<host_data>`
+    #[arg(long)]
+    untrust_measurement: Option<String>,
+    /// Drop every trusted-measurement override (revert to the pin)
+    #[arg(
+        long,
+        conflicts_with = "trust_measurement",
+        conflicts_with = "untrust_measurement"
+    )]
+    clear_trusted_measurements: bool,
+    /// Remove the base-URL override (revert to the trust-root pin)
+    #[arg(long, conflicts_with = "base_url")]
+    clear_base_url: bool,
+    /// Remove the ARK override (revert to the production AMD chain)
+    #[arg(long, conflicts_with = "hardware_root_ca")]
+    clear_hardware_root_ca: bool,
+    /// Remove the ASK override (revert to the production AMD chain)
+    #[arg(long, conflicts_with = "hardware_intermediate_ca")]
+    clear_hardware_intermediate_ca: bool,
+    /// The default transport: what the Eidola backend (unless
+    /// `eidola backend transport eidola` gives it its own), every backend
+    /// set to `default`, and the updater are carried over: `direct`,
+    /// `tor`, or `socks5h` (the pool of `eidola transport socks`), the
+    /// last two with no fallback
+    #[arg(long, value_enum)]
+    transport: Option<TransportArg>,
+    /// The domain separator the backend's issuer keys are checked under,
+    /// in place of the built-in one
+    #[arg(long)]
+    domain_separator: Option<String>,
+    /// Remove the domain-separator override (revert to the built-in one)
+    #[arg(long, conflicts_with = "domain_separator")]
+    clear_domain_separator: bool,
+}
+
+impl Configure {
+    fn touches_trust(&self) -> bool {
+        self.base_url.is_some()
+            || self.hardware_root_ca.is_some()
+            || self.hardware_intermediate_ca.is_some()
+            || self.trust_measurement.is_some()
+            || self.trust_pin.is_some()
+            || self.untrust_measurement.is_some()
+            || self.clear_trusted_measurements
+            || self.clear_base_url
+            || self.clear_hardware_root_ca
+            || self.clear_hardware_intermediate_ca
+            || self.domain_separator.is_some()
+            || self.clear_domain_separator
+    }
+}
+
+impl Cli {
+    /// Offline authority is selected by the operation, never by socket availability.
+    fn offline_admin(&self) -> bool {
+        match &self.command {
+            None => true,
+            Some(Command::Configure(c)) => c.touches_trust(),
+            Some(Command::Account {
+                command:
+                    Some(
+                        AccountCommand::Create { .. }
+                        | AccountCommand::Configure { .. }
+                        | AccountCommand::AcceptTerms { .. }
+                        | AccountCommand::Reset
+                        | AccountCommand::Export { .. }
+                        | AccountCommand::Allocate { .. },
+                    ),
+                ..
+            }) => true,
+            Some(Command::Backend {
+                command:
+                    BackendCommand::Add { .. }
+                    | BackendCommand::Remove { .. }
+                    | BackendCommand::Restore { .. }
+                    | BackendCommand::Token { .. },
+            }) => true,
+            _ => false,
+        }
+    }
+}
+
 /// The systemd user-service sugar. Handled *before* the core is built (see
 /// `main`): the whole point of `service stop` is to be usable while the
 /// running service holds the local database's exclusive lock.
@@ -280,6 +334,9 @@ enum ServiceCommand {
         /// one beside this executable, else the first on `PATH`.
         #[arg(long)]
         exec: Option<String>,
+        /// Install this standalone CLI as the foreground owner (no GUI).
+        #[arg(long, conflicts_with = "exec")]
+        headless: bool,
     },
     /// Start the service now
     Start,
@@ -923,14 +980,7 @@ fn report_startup(e: &Startup) {
             );
         }
         Startup::Dial(e) => failure_hint(e),
-        Startup::Busy { .. } => {
-            eprintln!(
-                "hint: the local database is single-writer, and with no Eidola app \
-                 running each `eidola` command opens it in turn — wait for that \
-                 command to finish (`eidola model load` holds it until stopped), \
-                 raise --lock-wait, or start the Eidola app so commands share it"
-            );
-        }
+        Startup::NoOwner => {}
     }
 }
 
@@ -1076,16 +1126,32 @@ fn main() {
     // when the local database is held by another Eidola (opening the profile
     // takes its exclusive lock and can fail with `DatabaseInUse`).
     let cli = Cli::parse();
+    if let Some(Command::Launch(launch)) = &cli.command {
+        if let Err(message) = launch.run() {
+            eprintln!("error: {message}");
+            std::process::exit(1);
+        }
+        return;
+    }
     eidola_app_core::updater::install_kind::declare_running_program(
         eidola_app_core::updater::install_kind::Program::Cli,
     );
+
+    if let Some(Command::Serve { proxy }) = &cli.command {
+        let (config, data) = profile_dirs();
+        if let Err(e) = host::run(config, data, *proxy) {
+            report(&Failure::App(e));
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // `service` never touches the local database — and must not: the running
     // service holds its exclusive lock, so building the core here would make
     // `eidola service stop` fail exactly when it is needed.
     if let Some(Command::Service { command }) = &cli.command {
         let result = match command {
-            ServiceCommand::Install { exec } => service::install(exec.clone()),
+            ServiceCommand::Install { exec, headless } => service::install(exec.clone(), *headless),
             ServiceCommand::Start => service::start(),
             ServiceCommand::Stop => service::stop(),
         };
@@ -1125,27 +1191,8 @@ fn main() {
         }
     }
 
-    // Decide who answers — the running Eidola, or this process. Either way the
-    // session (and its tokio runtime) is built outside any async context so it
-    // can be dropped cleanly when main returns.
     let (config_dir, data_dir) = profile_dirs();
-    let mut announce = |pid: Option<u32>| {
-        let who = match pid {
-            Some(pid) => format!("another `eidola` command (pid {pid})"),
-            None => "another `eidola` command".to_string(),
-        };
-        eprintln!(
-            "waiting for {who} to finish with this profile (up to {}s; --lock-wait changes this)…",
-            cli.lock_wait
-        );
-    };
-    let session = match Session::open_waiting(
-        config_dir,
-        data_dir,
-        cli.embedded,
-        std::time::Duration::from_secs(cli.lock_wait),
-        &mut announce,
-    ) {
+    let session = match Session::open(config_dir, data_dir, cli.offline_admin()) {
         Ok(session) => session,
         Err(e) => {
             report_startup(&e);
@@ -1167,6 +1214,7 @@ fn main() {
 
 async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
     match cli.command {
+        Some(Command::Proxy { command }) => proxy::run(session, command).await,
         None => {
             // The trust bundle is the one surface the control socket has no
             // verb for, in either direction — reading it back is the other
@@ -1176,6 +1224,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             let account = core.account_state(EIDOLA_BACKEND_ID).await?;
             let default_model = core.default_model().await?;
             let trust = core.eidola_trust(EIDOLA_BACKEND_ID).await?;
+            let wallet = core.wallet_lifecycle(EIDOLA_BACKEND_ID).await?;
+            let (spending, active) = wallet_sections(&wallet);
+            println!("wallet_credentials: {} {}", spending.len(), active.len());
             println!("config path: {:?}", config::default_config_path());
             println!(
                 "base_url: {}{}",
@@ -1264,35 +1315,25 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             }
             Ok(())
         }
-        Some(Command::Configure {
-            backend,
-            base_url,
-            hardware_root_ca,
-            hardware_intermediate_ca,
-            trust_measurement,
-            trust_pin,
-            untrust_measurement,
-            clear_trusted_measurements,
-            clear_base_url,
-            clear_hardware_root_ca,
-            clear_hardware_intermediate_ca,
-            transport,
-            domain_separator,
-            clear_domain_separator,
-        }) => {
+        Some(Command::Configure(configure)) => {
+            let touches_trust = configure.touches_trust();
+            let Configure {
+                backend,
+                base_url,
+                hardware_root_ca,
+                hardware_intermediate_ca,
+                trust_measurement,
+                trust_pin,
+                untrust_measurement,
+                clear_trusted_measurements,
+                clear_base_url,
+                clear_hardware_root_ca,
+                clear_hardware_intermediate_ca,
+                transport,
+                domain_separator,
+                clear_domain_separator,
+            } = configure;
             let backend = backend_or_default(backend.as_deref());
-            let touches_trust = base_url.is_some()
-                || hardware_root_ca.is_some()
-                || hardware_intermediate_ca.is_some()
-                || trust_measurement.is_some()
-                || trust_pin.is_some()
-                || untrust_measurement.is_some()
-                || clear_trusted_measurements
-                || clear_base_url
-                || clear_hardware_root_ca
-                || clear_hardware_intermediate_ca
-                || domain_separator.is_some()
-                || clear_domain_separator;
             if !touches_trust && transport.is_none() {
                 return Err(AppError::Config {
                     message: "specify at least one option (see --help)".into(),
@@ -1577,8 +1618,8 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         let spends = session.recover_spending_credentials(backend).await?;
                         let still_spending =
                             session.wallet_spending_credentials(backend).await?.len();
-                        let issuances = session.recover_pending_issuances(backend).await?;
-                        for line in recovery_report(&spends, still_spending, issuances.as_ref()) {
+                        // The resident provisioner recovers authenticated issuances on its own schedule.
+                        for line in recovery_report(&spends, still_spending, None) {
                             println!("{line}");
                         }
                         Ok(())
@@ -1592,25 +1633,6 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             space,
             continue_post,
         }) => {
-            // No --model flag → the default template's agent model, resolved
-            // by **whichever process takes the turn**, at the moment it takes
-            // it. Embedded, that is this one: it owns the profile for the
-            // whole command, so resolving here *is* resolving at turn start.
-            // In client mode the app owns it, and the default template — or
-            // that template's agent model — can be changed between this
-            // lookup and the turn; a resolved default is indistinguishable on
-            // the wire from a model the reader named, so sending one would
-            // leave the app unable to apply its own current answer. It
-            // therefore travels unnamed.
-            //
-            // A continuation names no model: the answer it continues names its
-            // own participant and model, and is continued by exactly those.
-            let model = match model {
-                Some(m) => Some(m),
-                None if session.is_client() || continue_post.is_some() => None,
-                None => Some(session.default_model().await?),
-            };
-
             // Engine-served models load on demand inside the request path
             // (app-core evicts LRU idle engines to make room); this block
             // only narrates the potentially-long first-load wait, and can do
@@ -1869,15 +1891,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             ModelCommand::Download { url } => {
                 let id = session.download_local_model(url).await?;
                 println!("downloading {id}…");
-                if session.is_client() {
-                    // Whoever runs the transfer owns it. In client mode that
-                    // is the app, so this loop is watching, not driving.
-                    println!(
-                        "the running Eidola owns this transfer — it continues if you stop watching"
-                    );
-                }
-                // In embedded mode the transfer task dies with this process,
-                // so wait for it, rendering a progress line.
+                println!(
+                    "the running Eidola owns this transfer — it continues if you stop watching"
+                );
                 let slug = eidola_app_core::parse_model_ref(&id).model;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -1937,22 +1953,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     }
                     println!("chat with it: `eidola chat \"hi\" --model {}`", m.id);
                 }
-                // The engine belongs to whichever process loaded it. In
-                // embedded mode that is this one, so exiting would kill it —
-                // keep serving until Ctrl-C. In client mode it is the app's,
-                // which holds engines for its whole lifetime, so there is
-                // nothing here to wait for and unloading on the way out would
-                // take away what was just asked for.
-                if session.is_client() {
-                    println!(
-                        "the running Eidola holds this engine — `eidola model unload {id}` stops it"
-                    );
-                    return Ok(());
-                }
-                println!("serving — press Ctrl-C to stop");
-                let _ = tokio::signal::ctrl_c().await;
-                session.unload_local_model(id.clone()).await.ok();
-                println!("\nunloaded {id}");
+                println!(
+                    "the running Eidola holds this engine — `eidola model unload {id}` stops it"
+                );
                 Ok(())
             }
             ModelCommand::Unload { id } => {
@@ -2241,17 +2244,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             // its SOCKS pool.
             let fetcher = match fixtures_dir.as_deref() {
                 Some(dir) => eidola_app_core::updater::Fetcher::fixtures(dir),
-                None if session.is_embedded() => {
-                    session
-                        .local("`eidola update verify`")?
-                        .update_fetcher()
-                        .await?
-                }
                 None => {
                     if !session.transport_default().await?.is_direct() {
-                        return Err(Failure::EmbeddedOnly {
-                            what: "`eidola update verify` while the default transport is not direct",
-                        });
+                        return Err(AppError::Config { message: "use `eidola update check` for verification using the owner’s configured transport".into() }.into());
                     }
                     eidola_app_core::updater::Fetcher::network()?
                 }
@@ -2274,7 +2269,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         Some(Command::Transport {
             command: TransportCommand::Socks { command },
         }) => socks_command(session, command).await,
-        Some(Command::Service { .. }) => Ok(()),
+        Some(Command::Service { .. } | Command::Serve { .. } | Command::Launch(_)) => Ok(()),
     }
 }
 
@@ -4424,7 +4419,7 @@ mod tests {
     fn configure_refuses_every_input_before_it_writes_any() {
         let dir = tempfile::tempdir().expect("tempdir");
         let session =
-            Session::open(dir.path().into(), dir.path().join("data"), false).expect("embedded");
+            Session::open(dir.path().into(), dir.path().join("data"), true).expect("offline admin");
         let core = session.local("the test").expect("embedded");
         let base_url = |backend: &str| {
             session

@@ -139,19 +139,7 @@ pub fn open_app_core() -> Result<Arc<AppCore>, eidola_app_core::error::AppError>
         .ok_or_else(|| missing("configuration"))?;
     let data_dir = eidola_app_core::config::default_data_dir().ok_or_else(|| missing("data"))?;
     let core = Arc::new(open_after_commands(config_dir, data_dir)?);
-    core.runtime().block_on(core.open_database())?;
-    // **The app drives delegated conversations; nothing else in it will.** A
-    // sub-space has no window, so app-core gives it its turns — but only if
-    // somebody starts that, and leaving the start to whoever eventually spawns
-    // one would make a room that sits at its brief forever the *default*
-    // outcome of forgetting a line. Started here, at the one place a long-lived
-    // Eidola builds its core, it cannot be forgotten. It costs an install with
-    // no delegated conversations exactly one empty sweep.
-    core.start_subspace_driver();
-    // **And it keeps credits issued ahead of need.** The provisioner belongs to
-    // the long-lived process for the same reason: a one-shot CLI exits long
-    // before its first look, and this is the process that holds the profile.
-    core.start_credential_provisioner();
+    core.start_profile_host()?;
     Ok(core)
 }
 

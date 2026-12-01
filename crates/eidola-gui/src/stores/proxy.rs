@@ -23,7 +23,6 @@ use eidola_app_core::AppCore;
 use eidola_app_core::error::AppError;
 use eidola_app_core::proxy::{
     LocalExposure, MintedProxyKey, ProxyKeyInfo, ProxySettings, ProxySettingsUpdate,
-    parse_bind_address,
 };
 use gpui::{Context, Task};
 
@@ -189,10 +188,13 @@ pub struct ProxyStore {
 impl ProxyStore {
     pub fn new(app_core: Option<Arc<AppCore>>) -> Self {
         Self {
+            handle: app_core
+                .as_ref()
+                .map(|c| c.proxy_listener.clone())
+                .unwrap_or_default(),
             app_core,
             settings: Loadable::NotLoaded,
             keys: Loadable::NotLoaded,
-            handle: ProxyHandle::default(),
             settings_task: None,
             keys_task: None,
             op_tasks: HashMap::new(),
@@ -347,6 +349,7 @@ impl ProxyStore {
         self.handle
             .accept_failure()
             .map(ListenFailure::StoppedAccepting)
+            .or_else(|| self.handle.bind_refusal().map(ListenFailure::Refused))
             .or_else(|| self.listen_error.clone().map(ListenFailure::Refused))
     }
 
@@ -422,7 +425,10 @@ impl ProxyStore {
         self.settings = std::mem::take(&mut self.settings).to_loading();
         let settings_core = core.clone();
         self.settings_task = Some(cx.spawn(async move |this, cx| {
-            let result = bridge(settings_core, |c| async move { c.proxy_settings().await }).await;
+            let result = bridge(settings_core, |c| async move {
+                Ok(c.proxy_listener.reconcile(&c, None).await?.0)
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 this.settings_task = None;
                 this.land_settings_read(result, cx);
@@ -456,7 +462,7 @@ impl ProxyStore {
         cx: &mut Context<Self>,
     ) {
         self.settings = std::mem::take(&mut self.settings).resolve(result);
-        self.reconcile_listener(cx);
+
         cx.notify();
     }
 
@@ -470,63 +476,6 @@ impl ProxyStore {
         cx: &mut Context<Self>,
     ) {
         self.land_settings_read(result, cx);
-    }
-
-    /// Bring the listener into line with the settings.
-    ///
-    /// **Reconciliation, not a command.** The reader's intent lives in the
-    /// database and this is the one place that acts on it, so a bus-driven
-    /// change made in another window moves this process's socket exactly as a
-    /// click in this one does — and a restart is idempotent, because the
-    /// question asked is "is what is bound what the settings describe" rather
-    /// than "did something just change".
-    ///
-    /// **A listener that gave up is reconcilable again, and that falls out of
-    /// the same question.** The accept loop stops after sixteen consecutive
-    /// refused accepts, and a stopped loop answers no address — so the
-    /// comparison below misses, and this restarts it. Nothing special-cases the
-    /// terminal state; what makes it recoverable is that the handle stops
-    /// claiming an address the moment it stops accepting on one.
-    fn reconcile_listener(&mut self, cx: &mut Context<Self>) {
-        let Some(core) = self.app_core.clone() else {
-            return;
-        };
-        // A settings read that has not answered says nothing about what should
-        // be listening, so nothing is started or stopped on it.
-        let Some(settings) = self.settings.value().cloned() else {
-            return;
-        };
-        if !settings.enabled {
-            self.handle.stop();
-            self.listen_error = None;
-            cx.notify();
-            return;
-        }
-        // **Compared as values, never as text.** `SocketAddr`'s own `Display`
-        // brackets an IPv6 host (`[::1]:11437`) and a naive `host:port` join
-        // does not, so an IPv6 binding — `::1` is explicitly supported — never
-        // matched what was bound: every refresh treated a correct listener as
-        // wrong and restarted it, and since a restart closes before it binds,
-        // any unrelated invalidation could leave the endpoint stopped when the
-        // old socket had not been released yet. An address that does not parse
-        // falls through to `start`, which is the one place that reports why.
-        let wanted = parse_bind_address(&settings.bind_address)
-            .ok()
-            .map(|ip| SocketAddr::new(ip, settings.bind_port));
-        if wanted.is_some() && self.handle.address() == wanted {
-            return;
-        }
-        match self.handle.start(&core, &settings) {
-            Ok(_) => self.listen_error = None,
-            Err(e) => {
-                // `start` closed the running listener before it tried to bind,
-                // so a refused address leaves the proxy **stopped** rather than
-                // still answering on the old one: a reader who changed the
-                // binding must not be told it moved when it did not.
-                self.listen_error = Some(e);
-            }
-        }
-        cx.notify();
     }
 
     /// **Advance the cached snapshot as the write leaves** (STATE.md's
@@ -546,7 +495,7 @@ impl ProxyStore {
     /// **An optimistic edit is a promise the failure exit has to keep.** The
     /// resolving read cannot be relied on to take a refused edit back, because
     /// it can fail too — and `Failed { prior }` then preserves the edit, which
-    /// here is not just a wrong picture: [`Self::reconcile_listener`] acts on
+    /// here is not just a wrong picture: listener reconciliation acts on
     /// it, so a refused enable started the listener against the database's old
     /// intent and kept it running until something unrelated re-read. So the
     /// displaced value is captured **once per chain** — when the first edit on
@@ -768,10 +717,9 @@ impl ProxyStore {
             op,
             cx,
             move |core| async move {
-                bridge(
-                    core,
-                    |c| async move { c.update_proxy_settings(update).await },
-                )
+                bridge(core, |c| async move {
+                    Ok(c.proxy_listener.reconcile(&c, Some(update)).await?.0)
+                })
                 .await
             },
             move |this, landing, result, cx| {
@@ -923,7 +871,6 @@ impl ProxyStore {
                 self.restore.remove(&op);
                 if self.op_tasks.is_empty() {
                     self.settings = Loadable::loaded(settings);
-                    self.reconcile_listener(cx);
                 }
             }
             (Landing::Current, Err(e)) => {

@@ -160,9 +160,7 @@ impl From<ProtocolError> for Failure {
 /// what to do about it.
 #[derive(Debug)]
 pub enum Dial {
-    /// Nothing is listening — no socket file, a file left behind by a process
-    /// that is gone, or a path no socket address can hold in the first place.
-    /// There is no app to ask, so the caller opens the profile itself.
+    /// Absent or stale socket; ordinary commands never open the database.
     NoListener,
     /// The socket exists and accepted a connection, but the handshake went
     /// unanswered. Something is holding the path without serving it.
@@ -180,31 +178,13 @@ pub enum Dial {
 
 /// Whether a failure to reach the socket means "no app is running here".
 ///
-/// Three conditions qualify. Two are about the filesystem: no socket file at
-/// all, and a socket file nobody is listening on — what a process that died
-/// without tidying up leaves behind. The third never reaches the filesystem:
-/// **a path no socket address can hold**. A Unix address carries the path
-/// inside `sun_path`, about a hundred bytes, so a data directory deep enough
-/// (or a path with an interior NUL) is refused by the standard library before
-/// any syscall. Nothing can be *listening* on an address nothing can bind, so
-/// that is an absent app by construction — and reading it as a transport
-/// failure instead made every command fail on such a machine, including the
-/// ones embedded mode would have served, since the database has no such limit
-/// and sits happily at that path.
-///
-/// The distinguishing mark is that the standard library made the error itself
-/// (`raw_os_error` is `None`): an `InvalidInput` the *kernel* returned would
-/// be about the socket rather than about the path, and stays a condition of
-/// its own. So does everything else — a permission failure, a path occupied
-/// by something that is not a socket — because quietly reading one of those
-/// as "the app must not be running" would send the caller off to take a lock
-/// it may not be entitled to and then report the wrong problem.
+/// Other errors (including a path too long for a Unix socket) describe a
+/// problem starting the owner will not fix. Report the OS diagnostic.
 pub fn no_listener(e: &io::Error) -> bool {
-    match e.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => true,
-        io::ErrorKind::InvalidInput => e.raw_os_error().is_none(),
-        _ => false,
-    }
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
 }
 
 /// Whether two config roots name the same profile.
@@ -542,23 +522,11 @@ mod tests {
                 "{kind:?} is a condition of its own, not an absent app"
             );
         }
-        // An address the standard library would not even build: nothing can
-        // be listening on it, so this is an absent app.
-        assert!(no_listener(&io::Error::from(io::ErrorKind::InvalidInput)));
-        // The same kind from the *kernel* is about the socket rather than
-        // about the path, and stays a condition of its own.
-        assert!(!no_listener(&io::Error::from_raw_os_error(
-            rustix::io::Errno::INVAL.raw_os_error()
-        )));
+        assert!(!no_listener(&io::Error::from(io::ErrorKind::InvalidInput)));
     }
 
     #[tokio::test]
-    async fn a_socket_path_too_long_to_exist_is_no_listener() {
-        // A Unix address holds its path in `sun_path`, about a hundred bytes,
-        // so a deep enough data directory is refused before any syscall. The
-        // database has no such limit and sits happily there, so reading this
-        // as a transport failure took embedded mode away from a machine that
-        // could have been served.
+    async fn a_socket_path_too_long_is_a_transport_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let deep = dir.path().join("d".repeat(120));
         std::fs::create_dir(&deep).expect("a data directory that far down");
@@ -566,13 +534,10 @@ mod tests {
             socket_path(&deep).as_os_str().len() > 108,
             "the fixture has to overflow the address to prove anything"
         );
-        match Client::connect(dir.path(), &deep).await {
-            Err(Dial::NoListener) => {}
-            other => panic!(
-                "nothing can be listening on an address nothing can bind: {:?}",
-                other.map(|_| ())
-            ),
-        }
+        assert!(matches!(
+            Client::connect(dir.path(), &deep).await,
+            Err(Dial::Failed(Failure::Transport { .. }))
+        ));
     }
 
     #[tokio::test]

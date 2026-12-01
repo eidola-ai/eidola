@@ -109,9 +109,9 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 **Why it matters.** If your app converts account credit into a token and spends that token one second later, anyone watching the gateway or database can pair the linked conversion with the unlinked spend that immediately follows — linking that token's first request (and any subsequent turns sharing its prefix-cache key) back to your account.
 
-**Where things stand today.** While the desktop app is running, [background buffering](anonymous-credits.md#fixed-denominations-and-buffering-ahead) converts $1.00 tokens ahead of need at random 10–50 minute intervals unrelated to your chat activity. However, your app still falls back to just-in-time conversion when nothing held can pay for a request — on a fresh install, after a week of inactivity, from a standalone CLI run without the desktop app open, or when your remaining account balance is under $1.00. Standard $1.00 allocations keep this fallback infrequent, and CLI users can pre-allocate tokens manually with `eidola account allocate`.
+**Where things stand today.** While the desktop app or headless owner is running, [background buffering](anonymous-credits.md#fixed-denominations-and-buffering-ahead) converts $1.00 tokens ahead of need at random 10–50 minute intervals unrelated to your chat activity. However, your app still falls back to just-in-time conversion when nothing held can pay for a request — on a fresh install, after a week of inactivity, or when your remaining account balance is under $1.00. Standard $1.00 allocations keep this fallback infrequent, and CLI users can pre-allocate tokens manually with `eidola account allocate`.
 
-**Direction.** A lightweight background buffering option could close this gap for CLI-only users who do not keep the desktop app running, and it is an approach we are considering.
+Running `eidola serve` between CLI invocations gives the headless wallet the same opportunity to buffer. Starting it immediately before a request does not.
 
 ### First sight of a weekly key
 

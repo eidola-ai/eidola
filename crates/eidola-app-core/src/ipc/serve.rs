@@ -691,7 +691,7 @@ fn gate(request: &Request, greeted: bool) -> Option<ProtocolError> {
 /// Run one verb, streaming any chunks through `out`, and answer with the
 /// `end` payload or a typed failure.
 async fn answer(
-    core: &AppCore,
+    core: &Arc<AppCore>,
     app_version: &str,
     id: u64,
     call: Call,
@@ -710,6 +710,39 @@ async fn answer(
     use crate::accounts::backend_or_default;
 
     match call {
+        Call::Proxy(action) => {
+            use crate::proxy::{Control, Status};
+            let listener = &core.proxy_listener;
+            let settings = match action {
+                Control::Status => core.proxy_settings().await.map_err(failed)?,
+                Control::Configure { update } => {
+                    let (settings, bound) = listener
+                        .reconcile(core, Some(update))
+                        .await
+                        .map_err(failed)?;
+                    bound.map_err(failed)?;
+                    settings
+                }
+                Control::Backend { id, exposed } => core
+                    .set_proxy_backend_exposed(id, exposed)
+                    .await
+                    .map_err(failed)?,
+                Control::Keys => return ok(core.proxy_keys().await.map_err(failed)?),
+                Control::CreateKey { label } => {
+                    return ok(core.create_proxy_key(label).await.map_err(failed)?);
+                }
+                Control::RevokeKey { id } => {
+                    return ok(core.revoke_proxy_key(id).await.map_err(failed)?);
+                }
+            };
+            ok(Status {
+                settings,
+                listening: listener.address(),
+                failure: listener
+                    .accept_failure()
+                    .or_else(|| listener.bind_refusal().map(|e| e.to_string())),
+            })
+        }
         Call::Hello => ok(HelloResult {
             protocol: PROTOCOL_VERSION,
             app_version: app_version.to_string(),

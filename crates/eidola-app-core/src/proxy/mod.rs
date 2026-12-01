@@ -75,7 +75,28 @@
 //! [`crate::proxy_cache`] and [`route`].
 
 pub mod http;
+pub mod listener;
 pub mod route;
+
+/// Profile administration over the same-user Unix socket only. Never route
+/// these operations from the proxy's bearer-authenticated HTTP listener.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Control {
+    Status,
+    Configure { update: ProxySettingsUpdate },
+    Backend { id: String, exposed: bool },
+    Keys,
+    CreateKey { label: String },
+    RevokeKey { id: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub settings: ProxySettings,
+    pub listening: Option<std::net::SocketAddr>,
+    pub failure: Option<String>,
+}
 
 use std::net::IpAddr;
 
@@ -148,7 +169,7 @@ impl LocalExposure {
 }
 
 /// The proxy's configuration, resolved.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxySettings {
     /// Whether the proxy should be listening. The listener is the app's to
     /// run; this is the stored intent it reads at launch and on every change.
@@ -188,7 +209,8 @@ impl ProxySettings {
 
 /// The fields a settings write may move. Absent means unchanged, the shape
 /// every other update struct in this crate takes.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProxySettingsUpdate {
     pub enabled: Option<bool>,
     pub bind_address: Option<String>,
@@ -198,7 +220,7 @@ pub struct ProxySettingsUpdate {
 
 /// One key, as the settings pane sees it. The key itself is not here: it
 /// existed once, in the answer to [`AppCore::create_proxy_key`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyKeyInfo {
     pub id: String,
     pub label: String,
@@ -238,7 +260,7 @@ impl ProxyKeyInfo {
 }
 
 /// A key at the one moment it exists in full.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MintedProxyKey {
     pub info: ProxyKeyInfo,
     /// **Shown once and then unrecoverable.** Only the digest is stored, so
