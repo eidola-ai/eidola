@@ -132,6 +132,51 @@ fn the_host_tier_round_trips_snapshots() {
     h.check_all(true);
 }
 
+/// The executor logs the maintenance it runs only when recording: a serving node, which
+/// does not record, would otherwise keep an entry for every operation it ever ran. The
+/// recording run is the baseline showing the workload runs every logged kind (zeroes,
+/// crypts, transfers both ways, host zeroes); both runs give the same output.
+fn maintenance_is_logged_only_when_recording() {
+    let _guard = memlock_guard();
+    let g = SamplingParams::greedy();
+    let mut outputs = Vec::new();
+    for record in [true, false] {
+        let mut cfg = exec_config(48, 5, 3);
+        cfg.host_blocks = 64;
+        cfg.host_state_buffers = 8;
+        cfg.record = record;
+        let mut h = Harness::new(fixture(), cfg, sched(true));
+        let mut rng = TestRng(3);
+        let first = rng.tokens(14, VOCAB);
+        let mut out = vec![h.run_one(request(1, first.clone(), g, 6, keyed(1)))];
+        for id in 2..7u64 {
+            out.push(h.run_one(request(id, rng.tokens(14, VOCAB), g, 6, keyed(id as u8))));
+        }
+        out.push(h.run_one(request(9, first, g, 6, keyed(1))));
+        h.now += CachePolicy::default().max_age_ms + 1;
+        h.eng.sweep(h.now).unwrap();
+        h.flush();
+        let x = h.eng.executor();
+        let logged = [
+            x.zero_log().len(),
+            x.crypt_log().len(),
+            x.transfer_log().iter().filter(|t| t.4).count(),
+            x.transfer_log().iter().filter(|t| !t.4).count(),
+            x.host_zero_log().len(),
+        ];
+        if record {
+            assert!(
+                logged.iter().all(|&n| n > 0),
+                "a kind never ran: {logged:?}"
+            );
+        } else {
+            assert_eq!(logged, [0; 5], "maintenance logged without recording");
+        }
+        outputs.push(out);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
 fn expired_snapshots_are_zeroed() {
     let mut s = sched(false);
     s.cache = CachePolicy {
@@ -223,6 +268,7 @@ on_each_fixture!(
     idle_snapshots_are_ciphertext_and_a_hit_after_them_is_exact,
     a_recomputed_snapshot_is_the_same_bytes,
     the_host_tier_round_trips_snapshots,
+    maintenance_is_logged_only_when_recording,
     expired_snapshots_are_zeroed,
     a_randomized_workload_keeps_every_invariant,
 );

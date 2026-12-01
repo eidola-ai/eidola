@@ -10,6 +10,7 @@ mod mimo_common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use eidola_engine::engine::CacheScope;
+use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
 use mimo_common::*;
 
@@ -187,6 +188,49 @@ fn a_host_hit_equals_a_device_hit_and_a_recompute() {
             assert!(outs[1].2.promoted_blocks > 0, "served from the host tier");
         }
     }
+}
+
+/// The executor logs the maintenance it runs only when recording: a serving node, which
+/// does not record, would otherwise keep an entry for every operation it ever ran. The
+/// recording run is the baseline showing the workload runs every logged kind (zeroes,
+/// crypts, transfers both ways, host zeroes); both runs give the same output.
+#[test]
+fn maintenance_is_logged_only_when_recording() {
+    let _locked = memlock_guard();
+    let g = SamplingParams::greedy();
+    let mut outputs = Vec::new();
+    for record in [true, false] {
+        let mut cfg = exec_config(24, vec![0, 1]);
+        cfg.host_blocks = HOST;
+        cfg.record = record;
+        let mut h = Harness::new(fixture(), cfg, sched(true));
+        let mut rng = TestRng(72);
+        let prompt = rng.tokens(30, VOCAB);
+        run_one(&mut h, 1, prompt.clone(), g, keyed(1));
+        push_out(&mut h, &mut rng);
+        run_one(&mut h, 2, prompt, g, keyed(1));
+        h.now += CachePolicy::default().max_age_ms + 1;
+        h.eng.sweep(h.now).unwrap();
+        h.flush();
+        let x = h.eng.executor();
+        let logged = [
+            x.zero_log().len(),
+            x.crypt_log().len(),
+            x.transfer_log().iter().filter(|t| t.4).count(),
+            x.transfer_log().iter().filter(|t| !t.4).count(),
+            x.host_zero_log().len(),
+        ];
+        if record {
+            assert!(
+                logged.iter().all(|&n| n > 0),
+                "a kind never ran: {logged:?}"
+            );
+        } else {
+            assert_eq!(logged, [0; 5], "maintenance logged without recording");
+        }
+        outputs.push(h.outputs.clone());
+    }
+    assert_eq!(outputs[0], outputs[1]);
 }
 
 /// Randomized traffic over small device pools and a small host tier: both tiers under

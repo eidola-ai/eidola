@@ -66,8 +66,10 @@ pub struct QwenCpuExecutorConfig {
     /// Token ids the model may emit (the tokenizer's vocabulary); the head's rows past it
     /// take no part in sampling, drafting or acceptance.
     pub sampleable_vocab_size: u32,
-    /// Testing aid: compute logits at every computed position and keep a
-    /// [`QwenRowRecord`] of every row and every stored state.
+    /// Testing aid: compute logits at every computed position, keep a
+    /// [`QwenRowRecord`] of every row and every stored state, and log every maintenance
+    /// operation ([`QwenCpuExecutor::zero_log`] and its siblings). Nothing drains the
+    /// logs, so a serving executor leaves this off.
     pub record: bool,
 }
 
@@ -380,23 +382,25 @@ impl QwenCpuExecutor {
         self.pools.len() as u32
     }
 
-    /// Every executed zero as `(step, group, block)` (the state pool's index for a state
-    /// buffer).
+    /// Every zero executed while recording ([`QwenCpuExecutorConfig::record`]), as
+    /// `(step, group, block)` (the state pool's index for a state buffer).
     pub fn zero_log(&self) -> &[(u64, u32, u32)] {
         &self.zero_log
     }
 
-    /// Every executed encrypt (`true`) or decrypt as `(step, group, block, encrypt)`.
+    /// Every encrypt (`true`) or decrypt executed while recording, as
+    /// `(step, group, block, encrypt)`.
     pub fn crypt_log(&self) -> &[(u64, u32, u32, bool)] {
         &self.crypt_log
     }
 
-    /// Every executed demote (`true`) or promote as `(step, group, block, host, demote)`.
+    /// Every demote (`true`) or promote executed while recording, as
+    /// `(step, group, block, host, demote)`.
     pub fn transfer_log(&self) -> &[(u64, u32, u32, u32, bool)] {
         &self.transfer_log
     }
 
-    /// Every executed host zero as `(step, group, host)`.
+    /// Every host zero executed while recording, as `(step, group, host)`.
     pub fn host_zero_log(&self) -> &[(u64, u32, u32)] {
         &self.host_zero_log
     }
@@ -1200,7 +1204,9 @@ impl QwenCpuExecutor {
                     } else {
                         self.pools[group as usize].zero(block);
                     }
-                    self.zero_log.push((self.steps, group, block));
+                    if self.cfg.record {
+                        self.zero_log.push((self.steps, group, block));
+                    }
                 }
                 Maintenance::Encrypt {
                     group,
@@ -1224,7 +1230,9 @@ impl QwenCpuExecutor {
                     } else {
                         self.pools[group as usize].crypt(block, key, &nonce, encrypt);
                     }
-                    self.crypt_log.push((self.steps, group, block, encrypt));
+                    if self.cfg.record {
+                        self.crypt_log.push((self.steps, group, block, encrypt));
+                    }
                 }
                 Maintenance::Demote { group, block, host } => {
                     if group == state {
@@ -1242,8 +1250,10 @@ impl QwenCpuExecutor {
                         );
                         Pool::transfer(&self.pools[g], block, &mut self.host_pools[g], host);
                     }
-                    self.transfer_log
-                        .push((self.steps, group, block, host, true));
+                    if self.cfg.record {
+                        self.transfer_log
+                            .push((self.steps, group, block, host, true));
+                    }
                 }
                 Maintenance::Promote { group, host, block } => {
                     if group == state {
@@ -1270,8 +1280,10 @@ impl QwenCpuExecutor {
                         );
                         Pool::transfer(&self.host_pools[g], host, &mut self.pools[g], block);
                     }
-                    self.transfer_log
-                        .push((self.steps, group, block, host, false));
+                    if self.cfg.record {
+                        self.transfer_log
+                            .push((self.steps, group, block, host, false));
+                    }
                 }
                 Maintenance::ZeroHost { group, host } => {
                     if group == state {
@@ -1279,7 +1291,9 @@ impl QwenCpuExecutor {
                     } else {
                         self.host_pools[group as usize].zero(host);
                     }
-                    self.host_zero_log.push((self.steps, group, host));
+                    if self.cfg.record {
+                        self.host_zero_log.push((self.steps, group, host));
+                    }
                 }
             }
         }

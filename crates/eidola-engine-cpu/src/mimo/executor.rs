@@ -60,8 +60,10 @@ pub struct CpuExecutorConfig {
     /// rows go through every row-wise kernel and are discarded; with row-independent
     /// kernels they cannot change any real row.
     pub pad_batches: bool,
-    /// Testing aid: compute logits at every computed position and keep a [`RowRecord`] of
-    /// every row (see [`CpuExecutor::take_records`]).
+    /// Testing aid: compute logits at every computed position, keep a [`RowRecord`] of
+    /// every row (see [`CpuExecutor::take_records`]), and log every maintenance operation
+    /// ([`CpuExecutor::zero_log`] and its siblings). Nothing drains the logs, so a
+    /// serving executor leaves this off.
     pub record: bool,
 }
 
@@ -450,7 +452,8 @@ impl CpuExecutor {
         self.steps
     }
 
-    /// Every executed zero as `(step, group, block)`.
+    /// Every zero executed while recording ([`CpuExecutorConfig::record`]), as
+    /// `(step, group, block)`.
     pub fn zero_log(&self) -> &[(u64, u32, u32)] {
         &self.zero_log
     }
@@ -465,17 +468,19 @@ impl CpuExecutor {
         self.pools[group as usize].is_encrypted(block)
     }
 
-    /// Every executed encrypt (`true`) or decrypt as `(step, group, block, encrypt)`.
+    /// Every encrypt (`true`) or decrypt executed while recording, as
+    /// `(step, group, block, encrypt)`.
     pub fn crypt_log(&self) -> &[(u64, u32, u32, bool)] {
         &self.crypt_log
     }
 
-    /// Every executed demote (`true`) or promote as `(step, group, block, host, demote)`.
+    /// Every demote (`true`) or promote executed while recording, as
+    /// `(step, group, block, host, demote)`.
     pub fn transfer_log(&self) -> &[(u64, u32, u32, u32, bool)] {
         &self.transfer_log
     }
 
-    /// Every executed host zero as `(step, group, host)`.
+    /// Every host zero executed while recording, as `(step, group, host)`.
     pub fn host_zero_log(&self) -> &[(u64, u32, u32)] {
         &self.host_zero_log
     }
@@ -963,7 +968,9 @@ impl Executor for CpuExecutor {
             match *m {
                 Maintenance::Zero { group, block } => {
                     self.pools[group as usize].zero(block);
-                    self.zero_log.push((self.steps, group, block));
+                    if self.cfg.record {
+                        self.zero_log.push((self.steps, group, block));
+                    }
                 }
                 Maintenance::Copy { group, src, dst } => {
                     self.pools[group as usize].copy(src, dst);
@@ -988,7 +995,9 @@ impl Executor for CpuExecutor {
                         .get(key as usize)
                         .unwrap_or_else(|| panic!("maintenance names key {key}, not in the step"));
                     self.pools[group as usize].crypt(block, key, &nonce, encrypt);
-                    self.crypt_log.push((self.steps, group, block, encrypt));
+                    if self.cfg.record {
+                        self.crypt_log.push((self.steps, group, block, encrypt));
+                    }
                 }
                 Maintenance::Demote { group, block, host } => {
                     let g = group as usize;
@@ -997,8 +1006,10 @@ impl Executor for CpuExecutor {
                         "group {group} block {block}: demote of a plaintext block"
                     );
                     Pool::transfer(&self.pools[g], block, &mut self.host_pools[g], host);
-                    self.transfer_log
-                        .push((self.steps, group, block, host, true));
+                    if self.cfg.record {
+                        self.transfer_log
+                            .push((self.steps, group, block, host, true));
+                    }
                 }
                 Maintenance::Promote { group, host, block } => {
                     let g = group as usize;
@@ -1011,12 +1022,16 @@ impl Executor for CpuExecutor {
                         "group {group} block {block}: promote into a block that is not zero"
                     );
                     Pool::transfer(&self.host_pools[g], host, &mut self.pools[g], block);
-                    self.transfer_log
-                        .push((self.steps, group, block, host, false));
+                    if self.cfg.record {
+                        self.transfer_log
+                            .push((self.steps, group, block, host, false));
+                    }
                 }
                 Maintenance::ZeroHost { group, host } => {
                     self.host_pools[group as usize].zero(host);
-                    self.host_zero_log.push((self.steps, group, host));
+                    if self.cfg.record {
+                        self.host_zero_log.push((self.steps, group, host));
+                    }
                 }
             }
         }
