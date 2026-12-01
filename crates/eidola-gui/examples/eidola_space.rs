@@ -2126,7 +2126,7 @@ fn main() {
         // that `WindowBounds::centered` can't take).
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(900.), px(680.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(900.), px(680.)), cx)),
                 titlebar: Some(TitlebarOptions {
                     appears_transparent: true,
                     ..Default::default()

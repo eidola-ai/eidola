@@ -669,6 +669,19 @@ pub fn register(s: &mut Snapshots) {
         })
     });
 
+    // Filled radicals and delimiters, plus a stroked cancellation mark, exercise
+    // both PathBuilder modes used by the math renderer.
+    s.add("display_math_paths", win, |window, cx| {
+        cx.new(|cx| {
+            let state = EditorState {
+                markdown: "Intro paragraph.\n\n$$\n\\sqrt{x^2+1}+\\left(\\frac{a}{b}\\right)+\\cancel{x+y}\n$$\n\nOutro paragraph.".into(),
+                selection: Selection::Cursor(0),
+                ..Default::default()
+            };
+            EditorHarness::with_state(state, window, cx)
+        })
+    });
+
     // Display math — cursor inside (raw LaTeX edit mode).
     s.add("display_math_cursor_inside", win, |window, cx| {
         cx.new(|cx| {

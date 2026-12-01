@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use gpui::{
-    App, Bounds, FontStyle, FontWeight, Hsla, Path, Pixels, Point, SharedString, Size, TextRun,
+    App, Bounds, FontStyle, FontWeight, Hsla, Pixels, Point, SharedString, Size, TextRun,
     TextSystem, Window, fill, point, px, size,
 };
 use ratex_layout::{LayoutOptions, layout, to_display_list};
@@ -353,13 +353,8 @@ fn make_gpui_font(font_name: &str) -> gpui::Font {
 /// website draws them at the same width (`crates/eidola-www/src/math.rs`).
 pub const STROKE_EM: f32 = 0.046;
 
-/// Convert a RaTeX SVG-style path (radical signs, large delimiters)
-/// into a gpui `Path<Pixels>` and paint it filled — or, for a path RaTeX
-/// marks unfilled (a cancel line), stroked at [`STROKE_EM`]. Cubic Bézier
-/// commands are flattened to two quadratics each — gpui's path API
-/// only supports moves, lines, and quadratic curves, and that
-/// approximation is visually indistinguishable for the smooth curves
-/// in math chrome at body font sizes.
+/// Convert a RaTeX SVG-style path (radical signs, large delimiters) to a
+/// gpui path and paint it filled, or stroke it at [`STROKE_EM`] when unfilled.
 #[allow(clippy::too_many_arguments)]
 fn paint_path_commands(
     window: &mut Window,
@@ -380,59 +375,16 @@ fn paint_path_commands(
             origin.y + px((y_em + y as f32) * em),
         )
     };
-    if !fill {
-        let mut builder = gpui::PathBuilder::stroke(px((STROKE_EM * em).max(1.0)));
-        for cmd in commands {
-            match *cmd {
-                PathCommand::MoveTo { x, y } => builder.move_to(to_px(x, y)),
-                PathCommand::LineTo { x, y } => builder.line_to(to_px(x, y)),
-                PathCommand::QuadTo { x1, y1, x, y } => {
-                    builder.curve_to(to_px(x, y), to_px(x1, y1))
-                }
-                PathCommand::CubicTo {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    x,
-                    y,
-                } => builder.cubic_bezier_to(to_px(x, y), to_px(x1, y1), to_px(x2, y2)),
-                PathCommand::Close => builder.close(),
-            }
-        }
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, color);
-        }
-        return;
-    }
-    let mut path: Option<Path<Pixels>> = None;
-    let mut last = point(px(0.0), px(0.0));
+    let mut builder = if fill {
+        gpui::PathBuilder::fill()
+    } else {
+        gpui::PathBuilder::stroke(px((STROKE_EM * em).max(1.0)))
+    };
     for cmd in commands {
         match *cmd {
-            PathCommand::MoveTo { x, y } => {
-                let p = to_px(x, y);
-                if path.is_none() {
-                    path = Some(Path::new(p));
-                } else if let Some(ref mut pp) = path {
-                    pp.move_to(p);
-                }
-                last = p;
-            }
-            PathCommand::LineTo { x, y } => {
-                let p = to_px(x, y);
-                if let Some(ref mut pp) = path {
-                    pp.line_to(p);
-                }
-                last = p;
-            }
-            PathCommand::QuadTo { x1, y1, x, y } => {
-                let p = to_px(x, y);
-                let ctrl = to_px(x1, y1);
-                if let Some(ref mut pp) = path {
-                    pp.curve_to(p, ctrl);
-                }
-                last = p;
-            }
+            PathCommand::MoveTo { x, y } => builder.move_to(to_px(x, y)),
+            PathCommand::LineTo { x, y } => builder.line_to(to_px(x, y)),
+            PathCommand::QuadTo { x1, y1, x, y } => builder.curve_to(to_px(x, y), to_px(x1, y1)),
             PathCommand::CubicTo {
                 x1,
                 y1,
@@ -440,46 +392,12 @@ fn paint_path_commands(
                 y2,
                 x,
                 y,
-            } => {
-                // Flatten cubic [P0, C1, C2, P3] → two quadratics.
-                let p0 = last;
-                let c1 = to_px(x1, y1);
-                let c2 = to_px(x2, y2);
-                let p3 = to_px(x, y);
-                let mid = point(
-                    px((f32::from(p0.x)
-                        + 3.0 * f32::from(c1.x)
-                        + 3.0 * f32::from(c2.x)
-                        + f32::from(p3.x))
-                        / 8.0),
-                    px((f32::from(p0.y)
-                        + 3.0 * f32::from(c1.y)
-                        + 3.0 * f32::from(c2.y)
-                        + f32::from(p3.y))
-                        / 8.0),
-                );
-                let q1 = point(
-                    px((f32::from(p0.x) + 3.0 * f32::from(c1.x)) / 4.0),
-                    px((f32::from(p0.y) + 3.0 * f32::from(c1.y)) / 4.0),
-                );
-                let q2 = point(
-                    px((3.0 * f32::from(c2.x) + f32::from(p3.x)) / 4.0),
-                    px((3.0 * f32::from(c2.y) + f32::from(p3.y)) / 4.0),
-                );
-                if let Some(ref mut pp) = path {
-                    pp.curve_to(mid, q1);
-                    pp.curve_to(p3, q2);
-                }
-                last = p3;
-            }
-            PathCommand::Close => {
-                // gpui's Path is implicitly closed by the renderer
-                // when filled. Nothing to emit.
-            }
+            } => builder.cubic_bezier_to(to_px(x, y), to_px(x1, y1), to_px(x2, y2)),
+            PathCommand::Close => builder.close(),
         }
     }
-    if let Some(p) = path {
-        window.paint_path(p, color);
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
     }
 }
 

@@ -1329,6 +1329,20 @@ build_linux_gui_via_docker() {
 run_linux_nix_container() {
   local arch="$1" what="$2"
   local nix_store_volume digest hashes platform build_script
+  local -a repo_mounts=(-v "$REPO_ROOT:/repo")
+
+  # Linked worktrees keep their Git metadata outside the checkout. Preserve
+  # both .git's path and the metadata's backlink to the checkout: Nix's Git
+  # reader follows both, even though its input is mounted at /repo.
+  if [[ -f "$REPO_ROOT/.git" ]]; then
+    local git_dir git_common_dir
+    git_dir="$(git -C "$REPO_ROOT" rev-parse --absolute-git-dir)"
+    git_common_dir="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir)"
+    repo_mounts+=(-v "$REPO_ROOT:$REPO_ROOT:ro" -v "$git_common_dir:$git_common_dir:ro")
+    if [[ "$git_dir" != "$git_common_dir" && "$git_dir" != "$git_common_dir/"* ]]; then
+      repo_mounts+=(-v "$git_dir:$git_dir:ro")
+    fi
+  fi
 
   if ! command -v docker >/dev/null 2>&1; then
     echo "error: building the Linux artifacts on a non-Linux host requires docker" >&2
@@ -1384,7 +1398,7 @@ filter-syscalls = false"
   if ! hashes="$(
     docker run --rm --platform "$platform" \
       --privileged \
-      -v "$REPO_ROOT":/repo \
+      "${repo_mounts[@]}" \
       -v "${nix_store_volume}:/nix" \
       -w /repo \
       -e WHAT="$what" \

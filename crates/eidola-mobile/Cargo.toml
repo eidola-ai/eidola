@@ -37,9 +37,9 @@ eidola-app-core = { path = "../eidola-app-core", default-features = false }
 eidola-i18n = { path = "../eidola-i18n", features = ["runtime"] }
 eidola-theme = { path = "../eidola-theme" }
 fluent-bundle = "0.16"
-gpui = { package = "gpui-pre", version = "=0.3.12" }
-gpui-component = "=0.10.0"
-gpui-kit-assets = "=0.10.0"
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui-component = "=0.12.0"
+gpui-kit-assets = "=0.12.0"
 gpui-markdown-editor = { path = "../gpui-markdown-editor" }
 log = "0.4"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
@@ -54,10 +54,10 @@ tokio = { version = "1", default-features = false, features = ["io-util", "sync"
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The single-threaded web platform on the stable toolchain: no default
 # features (they turn on the multi-threaded web backend).
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false }
 # The web platform itself, constructed here to allow the browser's fonts as a
 # fallback for CJK text (`src/web.rs`).
-gpui_web = { package = "gpui-pre-web", version = "=0.3.12", default-features = false }
+gpui_web = { package = "gpui-pre-web", version = "=0.3.15", default-features = false }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -73,7 +73,7 @@ eidola-i18n = { path = "../eidola-i18n", default-features = false, features = ["
 eidola-mobile = { path = ".", features = ["self-test", "dev"] }
 # The interface's store and entity lifecycle under gpui's test app
 # (`tests/ui_lifecycle.rs`).
-gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
 hex = "0.4"
 reqwest = { version = "0.13", default-features = false }
 rustls-rustcrypto = "0.1.0-pre.0"
@@ -87,7 +87,7 @@ wiremock = "0.6"
 # otherwise compile gpui's Metal shaders with Apple's `metal` tool; runtime
 # shaders (as the GUI builds them) need no toolchain beyond Xcode's CLT.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["runtime_shaders"] }
 
 # The licence REUSE.toml declares for this crate: Cargo takes SPDX list
 # identifiers only. crates/mobile-licences reads it for the app's licences.
