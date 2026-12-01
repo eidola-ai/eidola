@@ -196,6 +196,9 @@ impl Tokenizer {
         sha256: String,
         pinned: bool,
     ) -> Result<Tokenizer, ChatError> {
+        let ids = pinned
+            .then(|| ids::IdsEncoder::new(tokenizer_json))
+            .transpose()?;
         let mut inner = tokenizers::Tokenizer::from_bytes(tokenizer_json)
             .map_err(|e| ChatError::InvalidArtifact(format!("tokenizer.json: {e}")))?;
         without_word_cache(&mut inner);
@@ -264,9 +267,6 @@ impl Tokenizer {
                 )));
             }
         }
-        let ids = pinned
-            .then(|| ids::IdsEncoder::new(tokenizer_json, &inner))
-            .transpose()?;
         Ok(Tokenizer {
             inner,
             ids,

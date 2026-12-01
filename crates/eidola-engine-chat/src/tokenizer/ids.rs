@@ -1,6 +1,10 @@
 //! IDs-only encoding for the pinned byte-level BPE pipelines.
 
-use super::{Tokenizer, tokenization_failed};
+mod config;
+
+use super::Tokenizer;
+#[cfg(test)]
+use super::tokenization_failed;
 use crate::ChatError;
 use aho_corasick::{AhoCorasick, MatchKind};
 use std::{collections::HashMap, ops::Range};
@@ -24,110 +28,75 @@ pub(super) struct IdsEncoder {
 }
 
 impl IdsEncoder {
-    pub(super) fn new(json: &[u8], tokenizer: &tokenizers::Tokenizer) -> Result<Self, ChatError> {
-        let v: serde_json::Value = serde_json::from_slice(json).map_err(tokenization_failed)?;
-        let invalid =
-            || ChatError::InvalidArtifact("unsupported IDs-only tokenizer pipeline".into());
-        let model = &v["model"];
-        if model["type"] != "BPE"
-            || !model["dropout"].is_null()
-            || !model["unk_token"].is_null()
-            || model["ignore_merges"].as_bool().unwrap_or(false)
-            || model["byte_fallback"].as_bool().unwrap_or(false)
-            || model["continuing_subword_prefix"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-            || model["end_of_word_suffix"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-            || v["post_processor"]["type"] != "ByteLevel"
-            || !v["truncation"].is_null()
-            || !v["padding"].is_null()
-        {
-            return Err(invalid());
-        }
-        let nfc = v["normalizer"]["type"] == "NFC";
-        if !nfc
-            && !(v["normalizer"]["type"] == "Sequence"
-                && v["normalizer"]["normalizers"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty))
-        {
-            return Err(invalid());
-        }
-        let stages = v["pre_tokenizer"]["pretokenizers"]
+    /// Builds the encoder only after checking the file contract in
+    /// [`config::validate`]. Unsupported properties are artifact errors; there is
+    /// no fallback to a different encoding pipeline.
+    pub(super) fn new(json: &[u8]) -> Result<Self, ChatError> {
+        use config::{field, id};
+
+        let v = config::parse(json)?;
+        let model = field(&v, "model");
+        let nfc = field(field(&v, "normalizer"), "type").as_str() == Some("NFC");
+        let stages = field(field(&v, "pre_tokenizer"), "pretokenizers")
             .as_array()
-            .ok_or_else(invalid)?;
-        let (byte_level, splits) = stages.split_last().ok_or_else(invalid)?;
-        if byte_level["type"] != "ByteLevel"
-            || byte_level["add_prefix_space"] != false
-            || byte_level["use_regex"] != false
-        {
-            return Err(invalid());
-        }
-        let splits = splits
+            .expect("validated stages");
+        let splits = stages[..stages.len() - 1]
             .iter()
             .map(|stage| {
-                if stage["type"] != "Split"
-                    || stage["behavior"] != "Isolated"
-                    || stage["invert"] != false
-                {
-                    return Err(invalid());
-                }
-                Regex::new(stage["pattern"]["Regex"].as_str().ok_or_else(invalid)?)
-                    .map_err(tokenization_failed)
+                Regex::new(
+                    field(field(stage, "pattern"), "Regex")
+                        .as_str()
+                        .expect("validated regex"),
+                )
+                .map_err(|e| config::unsupported("pre_tokenizer.pattern", &e.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut added: Vec<_> = tokenizer.get_added_tokens_decoder().into_iter().collect();
-        added.sort_by_key(|(id, _)| *id);
-        let added_ids = added.iter().map(|(id, _)| *id).collect();
+        let tokens = field(&v, "added_tokens")
+            .as_array()
+            .expect("validated added tokens");
+        let added_ids = tokens
+            .iter()
+            .map(|token| id(field(token, "id")).expect("validated ID"))
+            .collect();
         let added = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
-            .build(added.iter().map(|(_, token)| &token.content))
-            .map_err(tokenization_failed)?;
+            .build(
+                tokens
+                    .iter()
+                    .map(|token| field(token, "content").as_str().expect("validated content")),
+            )
+            .map_err(|e| config::unsupported("added_tokens", &e.to_string()))?;
         let decoder = super::byte_level_decoder_table();
-        let vocab = model["vocab"].as_object().ok_or_else(invalid)?;
-        let mut bytes = [u32::MAX; 256];
-        let mut lengths = vec![0; tokenizer.get_vocab_size(true)];
+        let vocab: HashMap<_, _> = field(model, "vocab")
+            .as_object()
+            .expect("validated vocabulary")
+            .iter()
+            .map(|(token, raw)| (token.as_str(), id(raw).expect("validated ID")))
+            .collect();
+        let mut bytes = [0; 256];
+        let mut lengths = vec![0; vocab.len()];
         let mut vocabulary_shapes = Vec::with_capacity(vocab.len());
-        for (token, id) in vocab {
-            let id = id.as_u64().ok_or_else(invalid)? as u32;
+        for (token, id) in &vocab {
             let decoded = super::byte_level_token_bytes(token, &decoder);
-            lengths[id as usize] = decoded.len();
+            lengths[*id as usize] = decoded.len();
             vocabulary_shapes.push((alphabet(&decoded), decoded.len()));
-            if let [byte] = decoded.as_slice() {
-                bytes[*byte as usize] = id;
-            }
         }
-        if bytes.contains(&u32::MAX) {
-            return Err(invalid());
+        for (c, byte) in decoder {
+            bytes[byte as usize] = vocab[c.to_string().as_str()];
         }
-        let longest = *lengths.iter().max().ok_or_else(invalid)?;
+        let longest = *lengths.iter().max().expect("complete byte alphabet");
         let mut merges = HashMap::new();
-        for (rank, pair) in model["merges"]
+        for (rank, pair) in field(model, "merges")
             .as_array()
-            .ok_or_else(invalid)?
+            .expect("validated merges")
             .iter()
             .enumerate()
         {
-            let (a, b) = if let Some(pair) = pair.as_array() {
-                (
-                    pair[0].as_str().ok_or_else(invalid)?,
-                    pair[1].as_str().ok_or_else(invalid)?,
-                )
-            } else {
-                pair.as_str()
-                    .and_then(|s| s.split_once(' '))
-                    .ok_or_else(invalid)?
-            };
-            let id = |s: &str| {
-                vocab
-                    .get(s)
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|id| id as u32)
-                    .ok_or_else(invalid)
-            };
-            merges.insert((id(a)?, id(b)?), (rank as u32, id(&format!("{a}{b}"))?));
+            let (a, b) = config::merge_pair(pair).expect("validated pair");
+            merges.insert(
+                (vocab[a], vocab[b]),
+                (rank as u32, vocab[format!("{a}{b}").as_str()]),
+            );
         }
         Ok(Self {
             added,
@@ -736,3 +705,6 @@ mod tests {
 
 #[cfg(test)]
 mod differential;
+
+#[cfg(test)]
+mod validation_tests;
