@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# The emit side of the next manifest schema, run before any release emits it.
+# The emit side of manifest schema `FLIP_TO`, composed over fixtures.
 #
 # Emitting a new `artifact-manifest.json` schema is one assignment in
-# `scripts/artifact-manifest.sh` (`MANIFEST_SCHEMA_VERSION`), made at
-# release time once a release accepting that schema has shipped
+# `scripts/artifact-manifest.sh` (`MANIFEST_SCHEMA_VERSION`)
 # (releases/README.md → Rotating document schema versions). Everything that
 # assignment turns on — the rows each producer composes from the schema that
 # records them, and the artifact set `check-complete` requires — is code that
-# otherwise first runs on the release that needs it. So it runs here, on
-# every PR, against a copy of the script with the constant flipped:
+# otherwise runs only on a build that measures real artifacts. So it runs
+# here, on every PR, against a copy of the script with the constant set to
+# `FLIP_TO` (the script itself, once it emits that schema):
 #
 #   * the flip is exactly one line, and the committed script differs from
 #     the flipped copy in that line alone;
-#   * as committed (below the flip), the mobile producer records nothing;
+#   * while the script emits a lower schema, the mobile producer records
+#     nothing;
 #   * flipped, the mobile producer records the fixture bundle and APK
 #     (scripts/fixtures/manifest-flip/: a small bundle, stand-in APK bytes),
 #     and the script's own `verify-full` composes them with every other row

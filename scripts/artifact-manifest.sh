@@ -112,7 +112,7 @@ NIX_IMAGE="nixos/nix:2.31.2@sha256:29fc5fe207f159ceb0143c25c19c774062fee02ce5eda
 # the only site that turns a new shape on: everything schema-dependent
 # below reads it. Clients accept a new version one release before this
 # moves — `releases/README.md` → "Rotating document schema versions".
-MANIFEST_SCHEMA_VERSION=2
+MANIFEST_SCHEMA_VERSION=6
 
 # The schema at which the Linux artifact rows take their current shape (the
 # same boundary `ARTIFACT_SET_SCHEMA` names on the client side). Below it,
@@ -1329,6 +1329,20 @@ build_linux_gui_via_docker() {
 run_linux_nix_container() {
   local arch="$1" what="$2"
   local nix_store_volume digest hashes platform build_script
+  local -a repo_mounts=(-v "$REPO_ROOT:/repo")
+
+  # Linked worktrees keep their Git metadata outside the checkout. Preserve
+  # both .git's path and the metadata's backlink to the checkout: Nix's Git
+  # reader follows both, even though its input is mounted at /repo.
+  if [[ -f "$REPO_ROOT/.git" ]]; then
+    local git_dir git_common_dir
+    git_dir="$(git -C "$REPO_ROOT" rev-parse --absolute-git-dir)"
+    git_common_dir="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir)"
+    repo_mounts+=(-v "$REPO_ROOT:$REPO_ROOT:ro" -v "$git_common_dir:$git_common_dir:ro")
+    if [[ "$git_dir" != "$git_common_dir" && "$git_dir" != "$git_common_dir/"* ]]; then
+      repo_mounts+=(-v "$git_dir:$git_dir:ro")
+    fi
+  fi
 
   if ! command -v docker >/dev/null 2>&1; then
     echo "error: building the Linux artifacts on a non-Linux host requires docker" >&2
@@ -1384,7 +1398,7 @@ filter-syscalls = false"
   if ! hashes="$(
     docker run --rm --platform "$platform" \
       --privileged \
-      -v "$REPO_ROOT":/repo \
+      "${repo_mounts[@]}" \
       -v "${nix_store_volume}:/nix" \
       -w /repo \
       -e WHAT="$what" \
@@ -1569,6 +1583,21 @@ build_macos_artifacts() {
   )"
 
   copy_named_artifact "$GUI_ARCHIVE_PATH" "eidola-gui-macos-universal.tar.gz"
+
+  # The unsigned shipping zip, built from the same `.app`: the container a
+  # macOS download arrives in before it is signed, and the input the
+  # updater reconstructs the signed app from. Published under the name
+  # `scripts/release-assets.sh` gives its row.
+  if records_current_linux_shape; then
+    GUI_ZIP_PATH="$(
+      nix build \
+        '.#eidola-gui-macos-universal-zip' \
+        --no-link \
+        --print-out-paths \
+        --show-trace
+    )"
+    copy_named_artifact "$GUI_ZIP_PATH" "eidola-gui-macos-universal-unsigned.zip"
+  fi
 }
 
 nix_nar_hash() {
@@ -1607,7 +1636,7 @@ file_sha256() {
 }
 
 print_macos_manifest() {
-  local gui_hash gui_archive cli_row='{}'
+  local gui_hash gui_archive zip_sha cli_row='{}' zip_row='{}'
 
   if [[ -z "${GUI_PATH:-}" || -z "${GUI_ARCHIVE_PATH:-}" ]]; then
     echo "error: print_macos_manifest called before build_macos_artifacts" >&2
@@ -1634,6 +1663,25 @@ print_macos_manifest() {
     )"
   fi
 
+  if records_current_linux_shape; then
+    if [[ -z "${GUI_ZIP_PATH:-}" ]]; then
+      echo "error: print_macos_manifest called before build_macos_artifacts" >&2
+      return 1
+    fi
+    zip_sha="$(file_sha256 "$GUI_ZIP_PATH")" || return 1
+    zip_row="$(
+      jq -n \
+        --arg zip_sha "$zip_sha" \
+        '{
+          "eidola-gui-macos-universal-zip": {
+            type: "file",
+            platform: "darwin/universal",
+            sha256: $zip_sha
+          }
+        }'
+    )"
+  fi
+
   gui_hash="$(nix_nar_hash "$GUI_PATH")"
   gui_archive="$(file_sha256 "$GUI_ARCHIVE_PATH")"
 
@@ -1642,6 +1690,7 @@ print_macos_manifest() {
     --arg gui_hash "$gui_hash" \
     --arg gui_archive "$gui_archive" \
     --argjson cli_row "$cli_row" \
+    --argjson zip_row "$zip_row" \
     '{
       schema_version: $schema,
       artifacts: ({
@@ -1651,7 +1700,7 @@ print_macos_manifest() {
           narHash: $gui_hash,
           archiveSha256: $gui_archive
         }
-      } + $cli_row)
+      } + $cli_row + $zip_row)
     }'
 }
 

@@ -921,7 +921,11 @@ jobs:
           name: eidola
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
 
-      - name: Build macOS CLI universal binary
+      - name: Build and record the macOS artifacts
+        # The `.app`, its archive, and the unsigned shipping zip built from
+        # the same `.app`: the container a macOS download arrives in before
+        # it is signed. Unsigned: signing needs a key, and no key reaches
+        # this job.
         id: partial
         run: |
           ./scripts/artifact-manifest.sh build-macos \
@@ -933,38 +937,16 @@ jobs:
           echo "EOF" >> "$GITHUB_OUTPUT"
 
       - name: Upload the macOS archives
-        # The bytes `archiveSha256` covers, kept rather than discarded:
-        # docs/verification.md promises a `sha256sum` a user can run, which
-        # needs the file to exist somewhere they can fetch it. The tagged
+        # The bytes `archiveSha256` and the zip's `sha256` cover, kept
+        # rather than discarded: docs/verification.md promises a
+        # `sha256sum` a user can run, which needs the file to exist
+        # somewhere they can fetch it. The tagged
         # release workflow pulls these from this run and re-checks each
         # hash against the manifest before attaching them.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets-macos
           path: /tmp/eidola-release-assets
-          if-no-files-found: error
-          # A job re-run reaches the original failure instead of dying on the
-          # artifact this attempt already uploaded.
-          overwrite: true
-
-      - name: Build the unsigned macOS shipping zip
-        # The container a macOS download arrives in, built from the same
-        # `.app` the step above measured. Unsigned: signing needs a key, and
-        # no key reaches this job. Building it here means the recipe is
-        # exercised on every run rather than first attempted at release
-        # time, and the file is available for a release to sign and publish.
-        run: |
-          zip_path="$(nix build '.#eidola-gui-macos-universal-zip' \
-            --no-link --print-out-paths --show-trace)"
-          mkdir -p /tmp/eidola-shipping
-          cp "$zip_path" /tmp/eidola-shipping/eidola-gui-macos-universal.zip
-          shasum -a 256 /tmp/eidola-shipping/eidola-gui-macos-universal.zip
-
-      - name: Upload the unsigned macOS shipping zip
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: eidola-gui-macos-universal-zip
-          path: /tmp/eidola-shipping/eidola-gui-macos-universal.zip
           if-no-files-found: error
           # A job re-run reaches the original failure instead of dying on the
           # artifact this attempt already uploaded.

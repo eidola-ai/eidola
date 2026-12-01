@@ -393,6 +393,12 @@ pub enum Call {
     },
     /// `AppCore::update_check`.
     UpdateCheck,
+    /// `AppCore::update_install` — in the app's process, so the app is what
+    /// restarts into the new version.
+    UpdateInstall,
+    /// `AppCore::update_request_restart` — sent after `update.install`'s
+    /// result has arrived, so the app's quit cannot cut that response off.
+    UpdateRestart,
     /// `AppCore::default_model` — which model a turn that names none will use.
     ///
     /// Resolving it needs the database, so a caller without one cannot say the
@@ -479,6 +485,8 @@ pub const VERBS: &[&str] = &[
     "model.add_folder",
     "model.remove_folder",
     "update.check",
+    "update.install",
+    "update.restart",
     "chat.default_model",
     "chat.stream",
     "chat.continue",
@@ -678,6 +686,8 @@ impl Call {
             Call::ModelAddFolder { .. } => "model.add_folder",
             Call::ModelRemoveFolder { .. } => "model.remove_folder",
             Call::UpdateCheck => "update.check",
+            Call::UpdateInstall => "update.install",
+            Call::UpdateRestart => "update.restart",
             Call::ChatDefaultModel => "chat.default_model",
             Call::ChatStream { .. } => "chat.stream",
             Call::ChatContinue { .. } => "chat.continue",
@@ -709,6 +719,8 @@ impl Call {
             | Call::ModelList
             | Call::ModelScan
             | Call::UpdateCheck
+            | Call::UpdateInstall
+            | Call::UpdateRestart
             | Call::TorStatus
             | Call::SocksPool
             | Call::SocksRefresh
@@ -1001,6 +1013,14 @@ impl Call {
             "update.check" => {
                 none(verb, params)?;
                 Ok(Call::UpdateCheck)
+            }
+            "update.install" => {
+                none(verb, params)?;
+                Ok(Call::UpdateInstall)
+            }
+            "update.restart" => {
+                none(verb, params)?;
+                Ok(Call::UpdateRestart)
             }
             "chat.default_model" => {
                 none(verb, params)?;
@@ -2415,6 +2435,8 @@ mod tests {
                 path: "/models".into(),
             },
             Call::UpdateCheck,
+            Call::UpdateInstall,
+            Call::UpdateRestart,
             Call::ChatDefaultModel,
             Call::ChatStream {
                 prompt: "hello".into(),
@@ -2922,6 +2944,8 @@ mod tests {
             "backend.list",
             "model.list",
             "update.check",
+            "update.install",
+            "update.restart",
             "chat.default_model",
         ] {
             for accepted in [

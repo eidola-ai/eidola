@@ -16,8 +16,8 @@ license = "GPL-3.0-only"
 [dependencies]
 # The same exact pins as eidola-gui (see its AGENTS.md → gpui / gpui-component
 # pinning), so the workspace resolves one gpui.
-gpui = { package = "gpui-pre", version = "=0.3.12" }
-gpui-component = "=0.10.0"
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui-component = "=0.12.0"
 gpui-markdown-editor = { path = "../gpui-markdown-editor" }
 # The persisted appearance settings the palettes and schedule speak.
 eidola-app-core = { path = "../eidola-app-core", default-features = false }

@@ -352,10 +352,18 @@ enum UpdateCommand {
     /// update available / unverifiable (security warning, exit code 2) /
     /// claims changed (side-by-side, exit code 3) / check failed.
     Check,
+    /// Check for a verified update, then download and install it.
+    ///
+    /// When the app is running, the app installs it and restarts into it.
+    /// Otherwise this process installs it: the macOS app wherever it was
+    /// put (asking for an administrator's password when its folder needs
+    /// one), the `.deb` through `pkexec apt-get`, or the static Linux CLI in
+    /// place. Only a release the check reports as an update is installed: a
+    /// changed threat model has to be accepted in the app first.
+    Install,
     /// Run the full self-update verification pipeline (CI Sigstore +
     /// human cosign+Rekor + template equality) against `release.json`.
-    /// Prints the verified attestation prose. Does not install — that's
-    /// a future `--install` flag once step 5 lands.
+    /// Prints the verified attestation prose, and installs nothing.
     Verify {
         /// Pin the installed version explicitly (default: this binary's
         /// compile-time version). Useful for testing the continuity gate.
@@ -2218,6 +2226,54 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     std::process::exit(3);
                 }
                 _ => Ok(()),
+            }
+        }
+        Some(Command::Update {
+            command: UpdateCommand::Install,
+        }) => {
+            use eidola_app_core::updates::{InstallStatus, UpdateCheckResult};
+            let checked_by = session.app_version().await;
+            let snapshot = session.update_check().await?;
+            if let Some(note) = update_check_attribution(checked_by.as_deref()) {
+                eprintln!("{note}");
+            }
+            match &snapshot.result {
+                UpdateCheckResult::UpdateAvailable { release } => {
+                    eprintln!("Installing Eidola {}...", release.version);
+                }
+                _ => {
+                    print_update_check(&snapshot, checked_by.as_deref());
+                    return match snapshot.result {
+                        UpdateCheckResult::Unverifiable { .. } => std::process::exit(2),
+                        UpdateCheckResult::ClaimsChanged { .. } => std::process::exit(3),
+                        UpdateCheckResult::CheckFailed { .. } => std::process::exit(1),
+                        _ => Ok(()),
+                    };
+                }
+            }
+            match session.update_install().await? {
+                InstallStatus::Installed { version, restart } => {
+                    if checked_by.is_some() && restart {
+                        // The response has arrived; only now may the app quit.
+                        session.update_restart().await;
+                        println!("Installed Eidola {version}. The app is restarting into it.");
+                    } else {
+                        println!("Installed Eidola {version}. Restart Eidola to run it.");
+                    }
+                    Ok(())
+                }
+                InstallStatus::NotInstallable { reason } => {
+                    eprintln!("This install cannot update itself: {reason}");
+                    std::process::exit(1);
+                }
+                InstallStatus::Failed { message, .. } => {
+                    eprintln!("The update was not installed: {message}");
+                    std::process::exit(1);
+                }
+                other => {
+                    eprintln!("The update was not installed ({other:?}).");
+                    std::process::exit(1);
+                }
             }
         }
         Some(Command::Update {

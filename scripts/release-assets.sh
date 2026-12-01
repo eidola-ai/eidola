@@ -33,16 +33,18 @@
 #     `release.json` indexes for the key, which the mobile updater
 #     downloads, checks against this hash, and then checks file by file
 #     against the row's own listing.
-#   * `eidola-mobile-android-apk` is deliberately **not** published, for
-#     the macOS zip's reason: it is the *unsigned* APK, recorded so a
-#     verifier can reproduce it; the APK a user installs is signed, and its
-#     hash and signing identity belong in the human attestation. A signed
-#     APK reduces to this file once its signature is stripped
-#     (`mobile/android/tools/strip_apk_signature.py`).
-#   * `eidola-gui-macos-universal-zip` is deliberately **not** published.
-#     It is the *unsigned* container, recorded so a verifier can reproduce
-#     the recipe; the macOS installable is the Developer ID-signed zip,
-#     whose hash lives in the human attestation (docs/verification.md).
+#   * `eidola-gui-macos-universal-zip` carries the `sha256` of the
+#     *unsigned* macOS container. Published as
+#     `eidola-gui-macos-universal-unsigned.zip`: the input the desktop
+#     updater reconstructs the signed app from, with the detached signature
+#     material `release-tool attest` publishes. The Developer ID-signed zip
+#     a user downloads is published by `attest` too, and its hash lives in
+#     the human attestation (docs/verification.md).
+#   * `eidola-mobile-android-apk` is deliberately **not** published: it is
+#     the *unsigned* APK, recorded so a verifier can reproduce it; the APK a
+#     user installs is signed, and its hash and signing identity belong in
+#     the human attestation. A signed APK reduces to this file once its
+#     signature is stripped (`mobile/android/tools/strip_apk_signature.py`).
 #   * `oci` rows are pulled from a registry by digest, not downloaded.
 #
 # Any other row shape is a hard failure. A new artifact class must be a
@@ -334,10 +336,6 @@ problems = []
 published = []
 
 NOT_PUBLISHED = {
-    "eidola-gui-macos-universal-zip": (
-        "the unsigned macOS container; the installable is the Developer "
-        "ID-signed zip, whose hash lives in the human attestation"
-    ),
     "eidola-mobile-android-apk": (
         "the unsigned Android APK; the installable is the signed APK, whose "
         "hash and signing identity live in the human attestation"
@@ -354,6 +352,8 @@ def expected(name, entry):
         return None
     if kind == "nix":
         return name + ".tar.gz", entry.get("archiveSha256")
+    if kind == "file" and name == "eidola-gui-macos-universal-zip":
+        return "eidola-gui-macos-universal-unsigned.zip", entry.get("sha256")
     if kind == "file" and "-deb-" in name:
         return name + ".deb", entry.get("sha256")
     if kind == "file" and name.startswith("eidola-cli-linux-static-"):

@@ -2457,6 +2457,13 @@ struct Inner {
     update_checks_started: std::sync::atomic::AtomicU64,
     /// Latch so `start_update_polling` spawns at most one poll loop.
     update_polling: std::sync::atomic::AtomicBool,
+    /// Where installing the offered update stands, and the download it
+    /// would install. In memory only: see [`updates::InstallStatus`].
+    #[cfg(feature = "desktop")]
+    desktop_update: std::sync::Mutex<DesktopUpdateCell>,
+    /// One download or install at a time.
+    #[cfg(feature = "desktop")]
+    desktop_update_op: tokio::sync::Mutex<()>,
     /// Invalidation bus — emits a [`Change`] after every durable commit.
     bus: BroadcastSource,
     /// The Eidola model catalog this core reads (notices, identity, the
@@ -2948,6 +2955,114 @@ impl Inner {
 
 // --- Update checking ----------------------------------------------------------
 
+/// Whether a download made for `ready_offer` (version, manifest hash) is the
+/// release the standing check offers.
+#[cfg(feature = "desktop")]
+fn download_still_offered(
+    ready_offer: Option<&(String, String)>,
+    offered: Option<&updates::VerifiedRelease>,
+) -> bool {
+    match (ready_offer, offered) {
+        (Some((version, manifest)), Some(release)) => {
+            *version == release.version && manifest.eq_ignore_ascii_case(&release.manifest_sha256)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod download_offer_tests {
+    use super::*;
+
+    fn offered(version: &str, manifest: &str) -> updates::VerifiedRelease {
+        updates::VerifiedRelease {
+            skipped_versions: Vec::new(),
+            checkpoint: false,
+            version: version.into(),
+            tag: format!("v{version}"),
+            git_commit: "0".repeat(40),
+            release_url: None,
+            published_at: None,
+            ci_identity: String::new(),
+            rekor_log_index: 1,
+            attestants: Vec::new(),
+            manifest_sha256: manifest.into(),
+            claims_accepted: false,
+        }
+    }
+
+    #[test]
+    fn a_restart_is_asked_for_only_once_an_update_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).unwrap();
+        assert!(core.update_request_restart().is_err());
+        assert!(!core.update_restart_requested());
+        core.inner.desktop_update.lock().unwrap().status = updates::InstallStatus::Installed {
+            version: "0.1.1".into(),
+            restart: false,
+        };
+        // An install the app does not restart for (the CLI's own) cannot be.
+        assert!(core.update_request_restart().is_err());
+        core.inner.desktop_update.lock().unwrap().status = updates::InstallStatus::Installed {
+            version: "0.1.1".into(),
+            restart: true,
+        };
+        core.update_request_restart().unwrap();
+        assert!(core.update_restart_requested());
+    }
+
+    #[test]
+    fn a_download_stands_only_for_the_offer_it_was_made_for() {
+        let a = ("0.1.1".to_string(), "aa".repeat(32));
+        assert!(download_still_offered(
+            Some(&a),
+            Some(&offered("0.1.1", &"AA".repeat(32)))
+        ));
+        // Another release offered since.
+        assert!(!download_still_offered(
+            Some(&a),
+            Some(&offered("0.1.2", &"bb".repeat(32)))
+        ));
+        // The same version under another manifest.
+        assert!(!download_still_offered(
+            Some(&a),
+            Some(&offered("0.1.1", &"bb".repeat(32)))
+        ));
+        // No update on offer any more (unverifiable, claims changed, up to date).
+        assert!(!download_still_offered(Some(&a), None));
+        assert!(!download_still_offered(
+            None,
+            Some(&offered("0.1.1", &"aa".repeat(32)))
+        ));
+    }
+}
+
+/// The desktop install's in-memory state: what to show, the download it
+/// would install, and what to start in this process's place once it has.
+#[cfg(feature = "desktop")]
+struct DesktopUpdateCell {
+    status: updates::InstallStatus,
+    ready: Option<updater::install::desktop::ReadyUpdate>,
+    /// The version and manifest hash of the offer `ready` was downloaded for.
+    ready_offer: Option<(String, String)>,
+    relaunch: Option<std::path::PathBuf>,
+    /// Set by [`AppCore::update_request_restart`].
+    restart_requested: bool,
+}
+
+#[cfg(feature = "desktop")]
+impl Default for DesktopUpdateCell {
+    fn default() -> Self {
+        Self {
+            status: updates::InstallStatus::Idle,
+            ready: None,
+            ready_offer: None,
+            relaunch: None,
+            restart_requested: false,
+        }
+    }
+}
+
 /// The update state, and the one fact that decides who may write it.
 ///
 /// `applied_check` is not part of the persisted state and never travels with
@@ -3038,6 +3153,196 @@ impl Inner {
     /// moment the user has since moved on from — accepting "treat as update"
     /// while the request reporting on that very manifest is in the air is one
     /// keystroke, and the reward used to be the warning coming straight back.
+    #[cfg(feature = "desktop")]
+    fn desktop_update_status(&self) -> updates::InstallStatus {
+        self.desktop_update
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .status
+            .clone()
+    }
+
+    #[cfg(feature = "desktop")]
+    fn set_desktop_update_status(&self, status: updates::InstallStatus) {
+        self.desktop_update
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .status = status;
+        self.bus.emit(Change::UpdateState);
+    }
+
+    /// Download and check the update the last check offered, for the install
+    /// this process belongs to. Idempotent: a download already done or under
+    /// way is the answer.
+    ///
+    /// **Only what the standing verdict offers is downloaded.** The release
+    /// found here must be the version and manifest the last check reported
+    /// as an update, so a changed threat model the user has not accepted
+    /// (`ClaimsChanged`) is never fetched, let alone installed.
+    #[cfg(feature = "desktop")]
+    async fn run_update_download(&self) -> updates::InstallStatus {
+        use updater::install::desktop;
+        use updater::install_kind;
+        let _op = self.desktop_update_op.lock().await;
+        if let s @ updates::InstallStatus::Installed { .. } = self.desktop_update_status() {
+            return s;
+        }
+        let offered = match self.update_state_snapshot().last.map(|s| s.result) {
+            Some(updates::UpdateCheckResult::UpdateAvailable { release }) => Some(release),
+            _ => None,
+        };
+        // **A download stands only for the offer it was made for.** A later
+        // check can offer another release, or stop offering any (a release
+        // that no longer verifies, or a claims change not yet accepted), and
+        // the download from before must not be installed in its place.
+        {
+            let mut cell = self
+                .desktop_update
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let still_offered = download_still_offered(cell.ready_offer.as_ref(), offered.as_ref());
+            if still_offered {
+                return cell.status.clone();
+            }
+            if let Some(stale) = cell.ready.take() {
+                stale.discard();
+            }
+            cell.ready_offer = None;
+            if matches!(cell.status, updates::InstallStatus::Ready { .. }) {
+                cell.status = updates::InstallStatus::Idle;
+            }
+        }
+        let Some(offered) = offered else {
+            let status = updates::InstallStatus::Failed {
+                version: None,
+                message: "no verified update is on offer; check for updates first".into(),
+            };
+            self.set_desktop_update_status(status.clone());
+            return status;
+        };
+        let kind = install_kind::detect(install_kind::running_program());
+        if let Err(e) = desktop::installable(&kind) {
+            let status = updates::InstallStatus::NotInstallable {
+                reason: e.to_string(),
+            };
+            self.set_desktop_update_status(status.clone());
+            return status;
+        }
+        self.set_desktop_update_status(updates::InstallStatus::Downloading {
+            version: offered.version.clone(),
+        });
+        let failed = |message: String| updates::InstallStatus::Failed {
+            version: Some(offered.version.clone()),
+            message,
+        };
+        let status = async {
+            let client = self.update_client().await.map_err(|e| e.to_string())?;
+            let fetcher = updater::Fetcher::Network(client);
+            let releases_url = self.load_config().update_releases_url();
+            let pending = match desktop::prepare(
+                &fetcher,
+                &releases_url,
+                env!("CARGO_PKG_VERSION"),
+                &updater::ReleasePins::embedded(),
+                &kind,
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            {
+                desktop::DesktopUpdate::Available(p) => p,
+                desktop::DesktopUpdate::UpToDate { .. } => {
+                    return Ok(updates::InstallStatus::Idle);
+                }
+            };
+            if pending.version() != offered.version
+                || !pending
+                    .manifest_sha256()
+                    .eq_ignore_ascii_case(&offered.manifest_sha256)
+            {
+                return Err(format!(
+                    "the release found now ({}) is not the one the last check offered ({}); \
+                     check for updates again",
+                    pending.version(),
+                    offered.version
+                ));
+            }
+            // Whatever an earlier process left here is this module's own
+            // staging, never installed; a new download starts clean.
+            let updates_dir = self.data_dir.join("updates");
+            let _ = std::fs::remove_dir_all(&updates_dir);
+            let offer = (
+                pending.version().to_string(),
+                pending.manifest_sha256().to_string(),
+            );
+            let ready = pending
+                .download(&fetcher, &updates_dir)
+                .await
+                .map_err(|e| e.to_string())?;
+            let version = ready.version().to_string();
+            let mut cell = self
+                .desktop_update
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cell.ready = Some(ready);
+            cell.ready_offer = Some(offer);
+            Ok(updates::InstallStatus::Ready { version })
+        }
+        .await
+        .unwrap_or_else(failed);
+        self.set_desktop_update_status(status.clone());
+        status
+    }
+
+    /// Install the downloaded update, downloading it first if need be.
+    #[cfg(feature = "desktop")]
+    async fn run_update_install(self: &Arc<Self>) -> updates::InstallStatus {
+        use updater::install_kind;
+        // Always through the download step: it is what holds a finished
+        // download to the offer standing now, and fetches that one if not.
+        let status = self.run_update_download().await;
+        if !matches!(status, updates::InstallStatus::Ready { .. }) {
+            return status;
+        }
+        let _op = self.desktop_update_op.lock().await;
+        let Some(ready) = ({
+            let mut cell = self
+                .desktop_update
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cell.ready_offer = None;
+            cell.ready.take()
+        }) else {
+            return self.desktop_update_status();
+        };
+        let version = ready.version().to_string();
+        self.set_desktop_update_status(updates::InstallStatus::Installing {
+            version: version.clone(),
+        });
+        let program = install_kind::running_program();
+        // Blocking: it may wait on a password prompt.
+        let result = tokio::task::spawn_blocking(move || ready.install(program)).await;
+        let status = match result {
+            Ok(Ok(installed)) => {
+                let restart = installed.relaunch.is_some();
+                self.desktop_update
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .relaunch = installed.relaunch;
+                updates::InstallStatus::Installed { version, restart }
+            }
+            Ok(Err(e)) => updates::InstallStatus::Failed {
+                version: Some(version),
+                message: e.to_string(),
+            },
+            Err(e) => updates::InstallStatus::Failed {
+                version: Some(version),
+                message: format!("the install task failed: {e}"),
+            },
+        };
+        self.set_desktop_update_status(status.clone());
+        status
+    }
+
     async fn run_update_check(&self) -> updates::UpdateCheckSnapshot {
         let started = self
             .update_checks_started
@@ -13398,6 +13703,10 @@ impl AppCore {
                 update_state: Mutex::new(UpdateStateCell::default()),
                 update_checks_started: std::sync::atomic::AtomicU64::new(0),
                 update_polling: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "desktop")]
+                desktop_update: std::sync::Mutex::new(DesktopUpdateCell::default()),
+                #[cfg(feature = "desktop")]
+                desktop_update_op: tokio::sync::Mutex::new(()),
                 bus: bus.clone(),
                 local: Arc::new(local_models::LocalRuntime::default()),
                 spend_gate: BackendGates::default(),
@@ -14243,10 +14552,114 @@ impl AppCore {
         let inner = self.inner.clone();
         self.runtime.spawn(async move {
             loop {
-                let _ = inner.run_update_check().await;
+                let _snapshot = inner.run_update_check().await;
+                // Updates download in the background, so installing is one
+                // step once the user asks for it.
+                #[cfg(feature = "desktop")]
+                if matches!(
+                    _snapshot.result,
+                    updates::UpdateCheckResult::UpdateAvailable { .. }
+                ) {
+                    let _ = inner.run_update_download().await;
+                }
                 rt::sleep(updates::next_poll_delay(&mut OsRng)).await;
             }
         });
+    }
+
+    /// Where installing the offered update stands in this process.
+    #[cfg(feature = "desktop")]
+    pub fn update_install_status(&self) -> updates::InstallStatus {
+        self.inner.desktop_update_status()
+    }
+
+    /// Download and check the offered update without installing it.
+    #[cfg(feature = "desktop")]
+    pub async fn update_download(&self) -> updates::InstallStatus {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.run_update_download().await })
+            .await
+            .unwrap_or_else(|e| updates::InstallStatus::Failed {
+                version: None,
+                message: format!("the download task failed: {e}"),
+            })
+    }
+
+    /// Install the offered update (downloading it first if it is not yet),
+    /// for the install this process belongs to. May ask for an
+    /// administrator's password. When it reports `restart`, the app calls
+    /// [`Self::update_relaunch`] and quits.
+    #[cfg(feature = "desktop")]
+    pub async fn update_install(&self) -> updates::InstallStatus {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.run_update_install().await })
+            .await
+            .unwrap_or_else(|e| updates::InstallStatus::Failed {
+                version: None,
+                message: format!("the install task failed: {e}"),
+            })
+    }
+
+    /// Ask the app to restart into the update it has installed. This is how
+    /// `eidola update install` hands off over the control socket: the CLI
+    /// receives the install's result first and asks for the restart after,
+    /// so the response it waits on is never cut off by the app quitting.
+    /// Only an installed update that needs a restart can be asked for.
+    #[cfg(feature = "desktop")]
+    pub fn update_request_restart(&self) -> Result<(), AppError> {
+        {
+            let mut cell = self
+                .inner
+                .desktop_update
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !matches!(
+                cell.status,
+                updates::InstallStatus::Installed { restart: true, .. }
+            ) {
+                return Err(AppError::Update {
+                    message: "no installed update is waiting for a restart".into(),
+                });
+            }
+            cell.restart_requested = true;
+        }
+        self.inner.bus.emit(Change::UpdateState);
+        Ok(())
+    }
+
+    /// Whether a restart into the installed update has been asked for
+    /// ([`Self::update_request_restart`]).
+    #[cfg(feature = "desktop")]
+    pub fn update_restart_requested(&self) -> bool {
+        self.inner
+            .desktop_update
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .restart_requested
+    }
+
+    /// Start the installed update once this process exits, with `args`
+    /// (the mode this process was launched in). The caller quits right
+    /// after.
+    #[cfg(feature = "desktop")]
+    pub fn update_relaunch(&self, args: &[String]) -> Result<(), AppError> {
+        let target = self
+            .inner
+            .desktop_update
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .relaunch
+            .clone()
+            .ok_or_else(|| AppError::Update {
+                message: "no installed update is waiting for a restart".into(),
+            })?;
+        updater::install::desktop::relaunch_after_exit(&target, args).map_err(|e| {
+            AppError::Update {
+                message: format!("starting the updated app: {e}"),
+            }
+        })
     }
 
     /// Start driving **agent-spawned sub-spaces** in this process (see

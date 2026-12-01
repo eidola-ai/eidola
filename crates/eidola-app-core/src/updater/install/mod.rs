@@ -44,6 +44,7 @@
 //! root is created, moved, or removed by anything in here.
 
 mod archive;
+pub mod desktop;
 
 /// Unpack a container under the installer's rules — no symbolic links, no
 /// traversal, no duplicate members, bounded in members and in bytes.

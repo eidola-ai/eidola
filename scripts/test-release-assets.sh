@@ -9,16 +9,16 @@
 #
 #   * the happy path publishes exactly the rows the table covers, under
 #     the names derived from their manifest keys — each architecture's
-#     static Linux CLI under its bare key;
+#     static Linux CLI under its bare key, and the unsigned macOS container
+#     as `eidola-gui-macos-universal-unsigned.zip`;
 #   * a file whose bytes changed after measurement is rejected — the one
 #     failure the whole cross-workflow seam exists to catch;
 #   * a recorded artifact with no file is rejected, because a signed
 #     manifest pointing at an undownloadable file is the gap this closes;
 #   * an artifact class nobody put in the publication table is rejected
 #     rather than silently skipped;
-#   * `oci` rows and the unsigned macOS container and Android APK are
-#     skipped by construction, and their absence from the directory is not
-#     an error;
+#   * `oci` rows and the unsigned Android APK are skipped by construction,
+#     and their absence from the directory is not an error;
 #   * the mobile app bundle is published as its container, `<key>.tar`,
 #     and a container that changed after it was measured is rejected.
 #
@@ -71,16 +71,18 @@ make_case() {
   printf 'static cli bytes\n' > "$case_dir/dir/eidola-cli-linux-static-amd64"
   printf 'arm64 static cli bytes\n' > "$case_dir/dir/eidola-cli-linux-static-arm64"
   printf 'bundle container bytes\n' > "$case_dir/dir/eidola-mobile-bundle.tar"
+  printf 'unsigned macos zip bytes\n' > "$case_dir/dir/eidola-gui-macos-universal-unsigned.zip"
   python3 - "$case_dir" "$(sha_of "$case_dir/dir/eidola-gui-linux-nix-amd64.tar.gz")" \
     "$(sha_of "$case_dir/dir/eidola-gui-linux-deb-amd64.deb")" \
     "$(sha_of "$case_dir/dir/eidola-gui-linux-deb-arm64.deb")" \
     "$(sha_of "$case_dir/dir/eidola-cli-linux-static-amd64")" \
     "$(sha_of "$case_dir/dir/eidola-cli-linux-static-arm64")" \
-    "$(sha_of "$case_dir/dir/eidola-mobile-bundle.tar")" <<'PY'
+    "$(sha_of "$case_dir/dir/eidola-mobile-bundle.tar")" \
+    "$(sha_of "$case_dir/dir/eidola-gui-macos-universal-unsigned.zip")" <<'PY'
 import json
 import sys
 
-case_dir, nix_sha, amd_sha, arm_sha, cli_sha, cli_arm_sha, bundle_sha = sys.argv[1:8]
+case_dir, nix_sha, amd_sha, arm_sha, cli_sha, cli_arm_sha, bundle_sha, zip_sha = sys.argv[1:9]
 manifest = {
     "schema_version": 6,
     "enclave": {},
@@ -117,15 +119,16 @@ manifest = {
             "platform": "linux/arm64",
             "sha256": cli_arm_sha,
         },
-        # Recorded, deliberately not published — and deliberately absent
-        # from the directory, so a rule that merely tolerated it would not
-        # look the same as one that skips it.
+        # Published under a name of its own, not one derived from the key
+        # by an extension: `-unsigned` beside the signed zip.
         "eidola-gui-macos-universal-zip": {
             "type": "file",
             "platform": "darwin/universal",
-            "sha256": "sha256:" + "b" * 64,
+            "sha256": zip_sha,
         },
-        # The same for the unsigned Android APK.
+        # Recorded, deliberately not published — and deliberately absent
+        # from the directory, so a rule that merely tolerated it would not
+        # look the same as one that skips it.
         "eidola-mobile-android-apk": {
             "type": "file",
             "platform": "android/universal",
@@ -161,6 +164,7 @@ eidola-cli-linux-static-arm64
 eidola-gui-linux-deb-amd64.deb
 eidola-gui-linux-deb-arm64.deb
 eidola-gui-linux-nix-amd64.tar.gz
+eidola-gui-macos-universal-unsigned.zip
 eidola-mobile-bundle.tar"
   actual="$(sed 's|.*/||' "$TMP_ROOT/ok/stdout" | sort)"
   if [[ "$actual" == "$expected" ]]; then
@@ -252,6 +256,23 @@ else
     note "rejected, naming the row"
   else
     fail "rejected, but not for the missing file:"$'\n'"$(cat "$TMP_ROOT/renamed-cli/stderr")"
+  fi
+fi
+
+echo "── the unsigned macOS zip under another name is not found ──"
+# Its asset name is fixed, and is what release-tool indexes for the updater:
+# the same bytes under the key's own name (or the signed zip's) are not it.
+make_case "$TMP_ROOT/renamed-zip"
+mv "$TMP_ROOT/renamed-zip/dir/eidola-gui-macos-universal-unsigned.zip" \
+  "$TMP_ROOT/renamed-zip/dir/eidola-gui-macos-universal-zip.zip"
+if run_case "$TMP_ROOT/renamed-zip"; then
+  fail "the unsigned macOS zip under a name its row does not give was accepted"
+else
+  if grep -q "eidola-gui-macos-universal-zip: the manifest records this artifact" \
+    "$TMP_ROOT/renamed-zip/stderr"; then
+    note "rejected, naming the row"
+  else
+    fail "rejected, but not for the missing file:"$'\n'"$(cat "$TMP_ROOT/renamed-zip/stderr")"
   fi
 fi
 
