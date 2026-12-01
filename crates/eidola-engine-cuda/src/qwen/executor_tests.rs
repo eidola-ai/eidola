@@ -235,3 +235,64 @@ fn crypt_membership_preserves_batches_with_linear_comparison_bound() {
     assert!(ex.slot_state_is_zero(0));
     assert_eq!(ex.dev.counters().synchronizes(), 1);
 }
+
+#[test]
+fn kv_only_rows_omit_read_metadata_and_pack_identically() {
+    for fast in [false, true] {
+        let ex = executor(fast, 8, 262_144, 256);
+        for (c, n, k) in [(261_632, 256, 0), (261_631, 1, 3)] {
+            let mut row = ex.pad_row(k);
+            row.c = c;
+            row.toks = vec![1; n];
+            row.run.start = c;
+            row.run.src_pos = c;
+            row.run.host.clone_from(&row.toks);
+            row.run.tail_from = c + n32(n);
+            let (p, _) = ex.plan(&[row], true);
+            let mut reference = p.clone();
+            let mut page_words = 0;
+            let mut copied_pages = 0;
+            for (d, r) in p
+                .trail
+                .iter()
+                .chain(&p.rewrite)
+                .zip(reference.trail.iter_mut().chain(&mut reference.rewrite))
+            {
+                let positions: Vec<_> = d.attn.query.iter().map(|&s| (ex.pad_slot(), s)).collect();
+                r.attn = ex.drafter_attn(&positions, false);
+                assert_eq!(d.attn.rope, r.attn.rope);
+                assert_eq!(d.attn.query, r.attn.query);
+                assert_eq!(d.attn.targets, r.attn.targets);
+                assert!(d.attn.tables.is_empty());
+                assert!(d.attn.requests.is_empty());
+                page_words += r.attn.tables.len()
+                    + r.attn.requests.iter().map(|r| r.pages.len()).sum::<usize>();
+                if fast {
+                    let mut g = ex.geo().drafter;
+                    g.partial_rows = u32::MAX;
+                    copied_pages += plan::fa2_plan(&r.attn.requests, &g)
+                        .unwrap()
+                        .passes()
+                        .iter()
+                        .map(|p| p.indices.len())
+                        .sum::<usize>();
+                }
+            }
+            let geo = ex.geo();
+            let shape = Shape::of(&p, &geo).unwrap();
+            assert_eq!(shape, Shape::of(&reference, &geo).unwrap());
+            let layout = Layout::new(&shape);
+            assert_eq!(
+                plan::pack(&p, &layout, &geo).unwrap(),
+                plan::pack(&reference, &layout, &geo).unwrap()
+            );
+            if fast && k == 0 {
+                assert_eq!(page_words, 261_887);
+                assert_eq!(copied_pages, 1_308_799);
+            }
+            eprintln!(
+                "KV-only fast={fast} rows={n} drafts={k}: {page_words} read-metadata words + {copied_pages} copied pages -> 0"
+            );
+        }
+    }
+}

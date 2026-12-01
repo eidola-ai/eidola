@@ -1235,7 +1235,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
 
     /// The drafter's attention rows for rows at positions `s` of `slot`s, consecutive
     /// positions of one slot sharing a request.
-    fn drafter_attn(&self, rows: &[(Slot, u32)]) -> AttnRows {
+    fn drafter_attn(&self, rows: &[(Slot, u32)], kv_only: bool) -> AttnRows {
         let bs = self.cfg.block_size;
         let fast = self.dev.profile() == QwenProfile::Fast;
         let mut a = AttnRows::default();
@@ -1250,11 +1250,11 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 a.rope.push(s - 1);
                 a.query.push(s);
                 a.targets.push(self.wblk(slot, DRAFTER, s) * bs + s % bs);
-                if !fast {
+                if !fast && !kv_only {
                     a.tables.extend(self.table_row(slot, DRAFTER));
                 }
             }
-            if fast {
+            if fast && !kv_only {
                 let last = rows[j - 1].1;
                 // Keys from position 1: relative key `x` is position `x + 1`.
                 a.requests
@@ -1326,7 +1326,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 pass.draws.push(SampleRow::new(&r.params, r.p() + 1, m));
                 at.push((r.slot, r.p()));
             }
-            pass.attn = self.drafter_attn(&at);
+            pass.attn = self.drafter_attn(&at, pass.kv_only);
             p.lead.push(pass);
             // The chain: depth `j` drafts from the previous depth's normed rows.
             let mut prev: Vec<u32> = (0..dn).collect();
@@ -1351,7 +1351,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                         at.push((r.slot, r.p() + j));
                     }
                 }
-                pass.attn = self.drafter_attn(&at);
+                pass.attn = self.drafter_attn(&at, pass.kv_only);
                 for (d, &i) in draft_rows.iter().enumerate() {
                     let r = &rows[i];
                     let row = if r.k > j { now[d] } else { 0 };
@@ -1416,7 +1416,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 }
             }
             if !at.is_empty() {
-                pass.attn = self.drafter_attn(&at);
+                pass.attn = self.drafter_attn(&at, pass.kv_only);
                 p.trail = Some(pass);
             }
         }
@@ -1473,7 +1473,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                         at.push((r.slot, r.e() + j));
                     }
                 }
-                pass.attn = self.drafter_attn(&at);
+                pass.attn = self.drafter_attn(&at, pass.kv_only);
                 p.rewrite = Some(pass);
             }
             // Taps at every block's last position, and the kept normed states (none for
