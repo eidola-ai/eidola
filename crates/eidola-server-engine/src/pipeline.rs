@@ -96,21 +96,16 @@ pub fn prepare(
     };
     // Only the template's own text becomes control tokens: one spelled by the
     // request's data is encoded as the text it is.
+    // The window refusal precedes any cached-prefix budget refusal. A caller
+    // cannot make this prompt fit by retrying without its declaration.
     let tokens = model
         .tokenizer()
-        .encode_prompt(&prompt)
-        .map_err(|e| ApiError::invalid(e.to_string()))?;
+        .encode_prompt_with_limit(&prompt, max_model_len as usize)
+        .map_err(|e| ApiError::invalid(e.to_string()))?
+        .ok_or_else(|| ApiError::ContextLengthExceeded(format!(
+            "the prompt needs at least {max_model_len} tokens; this model's limit is {max_model_len} including at least one completion token"
+        )))?;
     let prompt_tokens = tokens.len() as u32;
-    // The window first. A prompt it cannot hold is refused as that whatever was
-    // declared: a declared budget may reach the whole window, and a client told its
-    // budget was exceeded sends the request again without one, which could only be
-    // refused here a second time.
-    if prompt_tokens >= max_model_len {
-        return Err(ApiError::ContextLengthExceeded(format!(
-            "the prompt is {prompt_tokens} tokens; this model's limit is {max_model_len} \
-             including at least one completion token"
-        )));
-    }
     // The declaration prices the prompt at `cached_tokens + new_tokens` at most: a longer
     // one is refused here, before the engine sees it.
     if cached_prefix.is_some_and(|p| u64::from(prompt_tokens) > p.prompt_limit()) {

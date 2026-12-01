@@ -314,12 +314,9 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
     // (which runs to completion even if this handler is dropped by a disconnect), comes
     // back with the prepared request, and goes on into the engine with the submission.
     // It is released only when the work it admitted has ended.
-    let (prepared, permit) = tokio::task::spawn_blocking(move || {
-        let prepared = prepare(&prep_state, id, req);
-        prepared.map(|p| (p, permit))
-    })
-    .await
-    .map_err(|_| ApiError::Internal("request preparation panicked"))??;
+    let (prepared, permit) = spawn_preparation(permit, move || prepare(&prep_state, id, req))
+        .await
+        .map_err(|_| ApiError::Internal("request preparation panicked"))??;
     let Prepared {
         request,
         prompt_tokens,
@@ -373,6 +370,16 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
         cached_prompt_tokens: 0,
     };
     Ok(stream_response(run, decoder))
+}
+
+/// The blocking work owns its admission permit, including when its caller
+/// drops the join handle. Success returns the permit with the prepared value;
+/// refusal or an abandoned result releases it when the work finishes.
+fn spawn_preparation<T: Send + 'static>(
+    permit: crate::worker::Permit,
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> tokio::task::JoinHandle<Result<(T, crate::worker::Permit), ApiError>> {
+    tokio::task::spawn_blocking(move || work().map(|prepared| (prepared, permit)))
 }
 
 fn prepare(state: &AppState, id: u64, req: ValidRequest) -> Result<Prepared, ApiError> {
@@ -659,5 +666,48 @@ impl Stream for Shaped {
             this.events.on_output(output, &mut this.framer);
         }
         Poll::Ready(Some(Ok(this.framer.frame())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abandoned_preparation_holds_its_permit_until_the_work_finishes() {
+        for refused in [false, true] {
+            let admission = Admission::new(1);
+            let permit = admission.try_acquire().unwrap();
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let handler = tokio::spawn(async move {
+                spawn_preparation(permit, move || {
+                    let _ = started_tx.send(());
+                    let _ = wait.recv();
+                    if refused {
+                        Err(ApiError::invalid("context"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+            });
+            started.await.unwrap();
+            handler.abort();
+            assert!(handler.await.unwrap_err().is_cancelled());
+            let held = admission.in_flight();
+            let unavailable = admission.try_acquire().is_none();
+            release.send(()).unwrap();
+            assert_eq!(held, 1);
+            assert!(unavailable);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while admission.in_flight() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(admission.try_acquire().is_some());
+        }
     }
 }
