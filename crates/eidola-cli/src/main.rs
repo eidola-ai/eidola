@@ -1,5 +1,6 @@
 mod client;
 mod host;
+mod launch;
 mod proxy;
 mod service;
 mod session;
@@ -125,6 +126,8 @@ enum SocksCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch an installed coding agent with a session-only inference provider.
+    Launch(launch::Launch),
     /// Manage the resident owner's inference proxy.
     Proxy {
         #[command(subcommand)]
@@ -1123,6 +1126,13 @@ fn main() {
     // when the local database is held by another Eidola (opening the profile
     // takes its exclusive lock and can fail with `DatabaseInUse`).
     let cli = Cli::parse();
+    if let Some(Command::Launch(launch)) = &cli.command {
+        if let Err(message) = launch.run() {
+            eprintln!("error: {message}");
+            std::process::exit(1);
+        }
+        return;
+    }
     eidola_app_core::updater::install_kind::declare_running_program(
         eidola_app_core::updater::install_kind::Program::Cli,
     );
@@ -2259,7 +2269,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         Some(Command::Transport {
             command: TransportCommand::Socks { command },
         }) => socks_command(session, command).await,
-        Some(Command::Service { .. } | Command::Serve { .. }) => Ok(()),
+        Some(Command::Service { .. } | Command::Serve { .. } | Command::Launch(_)) => Ok(()),
     }
 }
 
