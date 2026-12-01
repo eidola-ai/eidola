@@ -949,10 +949,13 @@ impl KvManager {
     /// sealed and takes back the window blocks it already attached to cache entries at the
     /// others, freeing those no sequence maps any more (the ones already behind its own
     /// window). The sequence itself loses nothing; those points are simply not retained.
-    /// Returns whether any block was freed.
+    /// Returns whether that made room: a block freed, or the sequence's own base, which a
+    /// snapshot it attached also held, left to it alone, so its next state is stored in
+    /// place rather than in a fresh buffer.
     pub fn unpin(&mut self, id: SeqId) -> bool {
         let seq = self.seqs.get_mut(&id).expect("live sequence");
         seq.points.clear();
+        let base = seq.state.as_ref().map(|st| st.base);
         let attached = std::mem::take(&mut seq.attached);
         let snapshots = seq
             .state
@@ -971,7 +974,8 @@ impl KvManager {
                 entry.blocks[p] = NULL_STATE;
                 entry.attachment[p] = 0;
                 self.pools[p].holder[b as usize] = NO_ENTRY;
-                freed |= self.pools[p].refs[b as usize] == 1;
+                let refs = self.pools[p].refs[b as usize];
+                freed |= refs == 1 || (base == Some(b) && refs == 2);
                 self.decref(p, b);
                 self.settle(p, b, None);
             }
@@ -3102,6 +3106,47 @@ mod tests {
         assert!(kv.state_snapshots().is_empty());
         assert!(kv.pending_zeros().contains(&(p, regen)));
         assert_eq!(kv.lookup(&salt(), &tokens[..12], 0), 0);
+    }
+
+    /// A sequence whose base is also its own regeneration snapshot cannot store its next
+    /// boundary in place while the entry holds that buffer; giving up its retention makes
+    /// the base its own again, so the row fits though no buffer was freed, and `unpin`
+    /// says so.
+    #[test]
+    fn unpin_reports_a_base_it_made_exclusive() {
+        // Two allocatable state buffers, one base for each of two sequences.
+        let spec = crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0);
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let first: Vec<u32> = (0..9).collect();
+        let other: Vec<u32> = (20..25).collect();
+        for (id, tokens) in [(1, &first), (2, &other)] {
+            let n = tokens.len() as u32;
+            assert_eq!(kv.admit(id, salt(), true, tokens, n, 0), Some(0));
+            assert!(kv.allocate(id, n));
+            assert!(kv.reserve_state(id, n));
+            kv.commit(id, n, tokens, 0);
+        }
+        kv.take_pending();
+        kv.check_invariants();
+        // Prompt 9: the row's last boundary (8) is its regeneration point, so its base
+        // is the snapshot the entry at 8 holds.
+        let (base, len) = kv.state_bases()[&1];
+        assert_eq!(len, 8);
+        assert!(kv.state_snapshots().iter().any(|s| s.0 == 8 && s.1 == base));
+        // The row reaching 12 needs a fresh buffer while the entry holds the base, and
+        // the other buffer is sequence 2's base.
+        assert!(kv.allocate(1, 12));
+        assert!(!kv.reserve_state(1, 12));
+        assert!(kv.unpin(1), "the base is the sequence's own again");
+        kv.check_invariants();
+        assert!(kv.state_snapshots().iter().all(|s| s.1 != base));
+        assert!(kv.reserve_state(1, 12));
+        assert_eq!(
+            kv.state_row(1).unwrap().1,
+            vec![(12, base)],
+            "stored in place"
+        );
+        kv.check_invariants();
     }
 
     /// A snapshot is ordered for reclaim by when the sequence that left it was

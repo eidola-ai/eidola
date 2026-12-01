@@ -581,6 +581,29 @@ fn a_pool_of_one_plus_two_per_seat_never_preempts() {
     assert_eq!(h.eng.stats().preemptions, 0);
 }
 
+/// Two sequences on two allocatable buffers, each base also its own regeneration
+/// snapshot (each prompt one token past a boundary): a sequence crossing its next
+/// boundary gives that retention up and stores in place, and neither is preempted.
+#[test]
+fn a_base_held_by_its_own_snapshot_is_taken_back_without_preempting() {
+    let mut h = Harness::new(qspec(256, 3), sched(false), MockConfig::default());
+    let mut rng = TestRng(40);
+    let g = SamplingParams::greedy();
+    let prompts = [
+        rng.tokens(2 * BS as usize + 1, VOCAB),
+        rng.tokens(BS as usize + 1, VOCAB),
+    ];
+    for (id, prompt) in (1..).zip(&prompts) {
+        h.submit(request(id, prompt.clone(), g, 2 * BS, keyed(id as u8)));
+    }
+    h.run();
+    h.flush();
+    for (id, prompt) in (1..).zip(&prompts) {
+        assert_eq!(h.outputs[&id], h.expected(prompt, &g, 2 * BS, &[]), "{id}");
+    }
+    assert_eq!(h.eng.stats().preemptions, 0);
+}
+
 /// A long conversation through a state pool far smaller than its retained snapshots:
 /// each turn resumes from the one before, and the oldest snapshots are taken back.
 #[test]
