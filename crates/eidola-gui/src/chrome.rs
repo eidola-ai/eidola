@@ -51,13 +51,10 @@
 //! [`corner_clearance`] away from the arcs (the minimap). The helpers are
 //! no-ops on macOS / SSD / tiled edges, so views apply them unconditionally.
 
-#![cfg_attr(target_os = "macos", allow(unused))]
-
 use gpui::{
-    AnyView, App, AppContext, Bounds, Context, CursorStyle, Decorations, Div, Edges, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render, ResizeEdge,
-    SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Tiling, Window, div, point,
-    prelude::FluentBuilder, px, size,
+    AnyView, App, AppContext, Context, CursorStyle, Decorations, Div, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Tiling, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable, ThemeStyled as _, h_flex};
 
@@ -739,6 +736,7 @@ fn control_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Pixels, ResizeEdge, Size, point, size};
 
     fn win() -> Size<Pixels> {
         size(px(800.), px(600.))
