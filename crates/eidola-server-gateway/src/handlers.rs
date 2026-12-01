@@ -892,8 +892,28 @@ pub(crate) async fn run_paid_request(
     resolution: Result<ResolvedModel, crate::models::ModelRefError>,
     recording: impl Future<Output = Result<PaidInputs, ServerError>> + Send + 'static,
 ) -> Result<axum::response::Response, ServerError> {
+    run_paid_request_within(
+        state,
+        validated,
+        resolution,
+        recording,
+        MAX_REQUEST_DURATION,
+    )
+    .await
+}
+
+/// [`run_paid_request`] with the request's deadline `duration` from its
+/// start rather than [`MAX_REQUEST_DURATION`]: what tests of the deadline
+/// run.
+pub(crate) async fn run_paid_request_within(
+    state: AppState,
+    validated: ValidatedRequest,
+    resolution: Result<ResolvedModel, crate::models::ModelRefError>,
+    recording: impl Future<Output = Result<PaidInputs, ServerError>> + Send + 'static,
+    duration: Duration,
+) -> Result<axum::response::Response, ServerError> {
     let answer = tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + MAX_REQUEST_DURATION;
+        let deadline = tokio::time::Instant::now() + duration;
         let inputs = recording.await?;
 
         // --- POINT OF NO RETURN: every nullifier is recorded ---
@@ -940,9 +960,17 @@ async fn refuse_paid(
 }
 
 /// Open the engine's stream for a paid request. A refusal, or no engine
-/// answering, is settled here as a refusal ([`refuse_paid`]); not opened by
-/// the deadline, the engine may have begun, and the whole hold is charged.
-/// Either way the error is the request's answer, its refunds in it.
+/// answering, is settled here as a refusal ([`refuse_paid`]). Not opened by
+/// the deadline, a request that declares a cached prefix is refused for the
+/// request fee too: its engine opens its stream only once it has admitted
+/// the request, and the router waits for that as long as the deadline allows
+/// (`engine_router::STREAM_HEADERS_LIMIT`), so it was not admitted, and
+/// nothing of it was computed but, should admission and the deadline meet,
+/// the step that admitted it. Any other request's stream opens at acceptance
+/// and the router gives up on its headers far inside the deadline, so one not
+/// opened by then is past what the router bounds: the engine may have begun,
+/// and the whole hold is charged. Either way the error is the request's
+/// answer, its refunds in it.
 async fn open_upstream(
     state: &AppState,
     validated: &ValidatedRequest,
@@ -953,6 +981,9 @@ async fn open_upstream(
         Ok(Ok(rx)) => Opened::Stream(rx),
         // Nothing was generated: the engine refused it or never took it.
         Ok(Err(e)) => Opened::Answered(refuse_paid(state, inputs, &e).await),
+        Err(_) if validated.request().cached_prefix.is_some() => {
+            Opened::Answered(refuse_paid(state, inputs, &request_deadline_error()).await)
+        }
         Err(_) => {
             let refunds = settle_inputs(state, inputs, inputs.hold()).await;
             Opened::Answered(error_response_with_refunds(

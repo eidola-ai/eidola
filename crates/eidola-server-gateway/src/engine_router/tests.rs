@@ -20,6 +20,7 @@ use tinfoil_verifier::AllowedMeasurement;
 use super::*;
 use crate::engine_trust::protocol::engine_request_body;
 use crate::engine_trust::{PinnedWeights, PromptCachePolicy};
+use crate::handlers::MAX_REQUEST_DURATION;
 use crate::types::{
     CacheKey, Capability, Model, ModelCapabilities, ModelPricing, OutputBudgetClass,
     PinnedWeightsCapability, PromptCacheCapability, ScaledPrice,
@@ -1986,14 +1987,21 @@ async fn paid_handler(
     router: &EngineRouter,
     hold: u128,
 ) -> (Handler, Completion, crate::AppState, String, Vec<u8>) {
-    paid_handler_for(router, request(MODEL_A, None, true), hold).await
+    paid_handler_for(
+        router,
+        request(MODEL_A, None, true),
+        hold,
+        MAX_REQUEST_DURATION,
+    )
+    .await
 }
 
-/// [`paid_handler`] for `validated`.
+/// [`paid_handler`] for `validated`, with its deadline `within` of its start.
 async fn paid_handler_for(
     router: &EngineRouter,
     validated: ValidatedRequest,
     hold: u128,
+    within: Duration,
 ) -> (Handler, Completion, crate::AppState, String, Vec<u8>) {
     use crate::credentials::tests::{Cache, DAY, add_key, spend};
 
@@ -2034,7 +2042,7 @@ async fn paid_handler_for(
             vec![hold],
         ))
     };
-    let handler = Box::pin(crate::handlers::run_paid_request(
+    let handler = Box::pin(crate::handlers::run_paid_request_within(
         state.clone(),
         validated,
         Ok(crate::backend::ResolvedModel {
@@ -2042,6 +2050,7 @@ async fn paid_handler_for(
             echo: MODEL_A.to_string(),
         }),
         recording,
+        within,
     ));
     (handler, completion, state, hex::encode(hash), nullifier)
 }
@@ -2051,20 +2060,26 @@ async fn paid_handler_for(
 /// `[DONE]`, and the credits the client holds after completing its refund:
 /// the one the stream's metadata event carried, or a refusal's.
 async fn paid_request(router: &EngineRouter, hold: u128) -> (u16, bool, u128) {
-    let (status, finished, credits, _) =
-        paid_request_for(router, request(MODEL_A, None, true), hold).await;
+    let (status, finished, credits, _) = paid_request_for(
+        router,
+        request(MODEL_A, None, true),
+        hold,
+        MAX_REQUEST_DURATION,
+    )
+    .await;
     (status, finished, credits)
 }
 
-/// [`paid_request`] for `validated`, with the answer's body: a refusal's error
-/// body, or a stream's metadata event.
+/// [`paid_request`] for `validated`, its deadline `within` of its start, with
+/// the answer's body: a refusal's error body, or a stream's metadata event.
 async fn paid_request_for(
     router: &EngineRouter,
     validated: ValidatedRequest,
     hold: u128,
+    within: Duration,
 ) -> (u16, bool, u128, serde_json::Value) {
     use base64::Engine as _;
-    let (handler, c, _, _, _) = paid_handler_for(router, validated, hold).await;
+    let (handler, c, _, _, _) = paid_handler_for(router, validated, hold, within).await;
     let (status, finished, body) = tokio::time::timeout(Duration::from_secs(10), async {
         let response = handler.await.unwrap();
         let status = response.status().as_u16();
@@ -2193,6 +2208,173 @@ async fn a_declared_prefix_refusal_is_returned_not_retried() {
     );
 }
 
+/// A request for `MODEL_A` under `key` that declares a cached prefix.
+fn declared_request(key: &str) -> ValidatedRequest {
+    ValidatedRequest::from_bytes(bytes::Bytes::from(request_text(
+        MODEL_A,
+        Some(key),
+        true,
+        r#","cached_prefix":{"cached_tokens":256,"new_tokens":40}"#,
+    )))
+    .unwrap()
+}
+
+/// **A request that declares a cached prefix waits for its engine's
+/// admission, however long the engine's queue.** Its node opens the response
+/// only once the engine has admitted it, so the headers limit that gives up
+/// on a node that has stopped answering does not apply: requests waiting on
+/// the engine their key ranks first, more of them than the breaker's
+/// threshold, are waited on past that limit, the engine ranked second never
+/// sees them, the wait counts nothing against the first, and once its queue
+/// moves it serves them. The wait ends sooner only when the engine stops
+/// answering: its breaker opening while a request waits (a failed probe)
+/// sends that request to the next engine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_request_waits_for_its_engines_admission() {
+    let engines = [
+        engine(Identity::of(MODEL_A)).await,
+        engine(Identity::of(MODEL_A)).await,
+    ];
+    let refs: Vec<&Engine> = engines.iter().collect();
+    let config = RouterConfig {
+        stream_headers_limit: Duration::from_millis(300),
+        ..fast_config()
+    };
+    let router = router_with(&refs, models(), config);
+    let rows: Vec<EnginePlacementRow> = engines
+        .iter()
+        .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
+        .collect();
+    router.apply_placement(&rows).await;
+    router.probe_due().await;
+    let (home, other) = (&engines[0], &engines[1]);
+    let key = key_text(key_ranking_first(
+        &router,
+        MODEL_A,
+        &home.base_url,
+        &[&other.base_url],
+    ));
+    let send = |router: &EngineRouter| {
+        let router = router.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let mut rx = router.send_stream(&declared_request(&key)).await?;
+            let mut done = false;
+            while let Some(event) = rx.recv().await {
+                done |= matches!(event, Ok(BackendStreamEvent::Done(..)));
+            }
+            Ok::<bool, ServerError>(done)
+        })
+    };
+
+    // A queue that takes several times the headers limit to reach them.
+    home.set_mode(Mode::Stall);
+    let waiting: Vec<_> = (0..config.breaker.failure_threshold)
+        .map(|_| send(&router))
+        .collect();
+    tokio::time::sleep(4 * config.stream_headers_limit).await;
+    assert_eq!(home.chats().len(), waiting.len(), "each reached its engine");
+    assert!(other.chats().is_empty(), "tried elsewhere while waiting");
+    assert!(
+        waiting.iter().all(|w| !w.is_finished()),
+        "given up on while waiting"
+    );
+    home.state.release.notify_waiters();
+    for w in waiting {
+        let served = tokio::time::timeout(Duration::from_secs(5), w)
+            .await
+            .expect("served once admitted")
+            .unwrap();
+        assert!(matches!(served, Ok(true)), "served whole by its engine");
+    }
+    assert!(other.chats().is_empty());
+    let home_upstream = upstream(&router, MODEL_A, &home.base_url);
+    assert!(home_upstream.routable(), "the waits counted against it");
+
+    // Its engine stops answering while a request waits: the breaker opens
+    // (as a failed probe opens it), and the request goes on.
+    let waiting = send(&router);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while home.chats().len() < 3 {
+        assert!(
+            std::time::Instant::now() < until,
+            "never reached its engine"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    home_upstream
+        .breaker()
+        .trip(Instant::now(), &config.breaker);
+    let served = tokio::time::timeout(ADMISSION_WAIT_CHECK + Duration::from_secs(5), waiting)
+        .await
+        .expect("given up on once its engine opened")
+        .unwrap();
+    assert!(matches!(served, Ok(true)), "served by the next engine");
+    assert_eq!(other.chats().len(), 1);
+    home.state.release.notify_waiters();
+}
+
+/// **A request that declares a cached prefix and is never admitted by its
+/// deadline is charged the request fee**, through the chat handler's own
+/// settlement: its engine opened nothing, so nothing of it was computed, and
+/// no other engine is tried after it.
+#[test]
+fn a_declared_request_not_admitted_by_its_deadline_is_charged_the_fee() {
+    // Signing a refund needs more stack than a test thread has.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_declared_request_not_admitted())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_declared_request_not_admitted() {
+    let fee = eidola_common::pricing::REQUEST_FEE_CREDITS as u128;
+    let engines = [
+        engine(Identity::of(MODEL_A)).await,
+        engine(Identity::of(MODEL_A)).await,
+    ];
+    let refs: Vec<&Engine> = engines.iter().collect();
+    let config = RouterConfig {
+        stream_headers_limit: Duration::from_millis(300),
+        ..fast_config()
+    };
+    let router = router_with(&refs, models(), config);
+    let rows: Vec<EnginePlacementRow> = engines
+        .iter()
+        .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
+        .collect();
+    router.apply_placement(&rows).await;
+    router.probe_due().await;
+    let (home, other) = (&engines[0], &engines[1]);
+    let key = key_text(key_ranking_first(
+        &router,
+        MODEL_A,
+        &home.base_url,
+        &[&other.base_url],
+    ));
+    home.set_mode(Mode::Stall);
+    let validated = declared_request(&key);
+    let hold =
+        crate::handlers::tests::worst_case_cost(validated.request(), &catalog_model()).unwrap();
+    let (answered, finished, credits, body) =
+        paid_request_for(&router, validated, hold, Duration::from_secs(2)).await;
+    assert_eq!(answered, 504);
+    assert!(!finished);
+    assert_eq!(body["error"]["type"], "timeout");
+    assert_eq!(credits, CREDITS - fee, "charged the fee alone");
+    assert_eq!(home.chats().len(), 1);
+    assert!(other.chats().is_empty(), "tried elsewhere");
+    home.state.release.notify_waiters();
+}
+
 /// **A paid request refused before an engine produced anything is charged
 /// the request fee and nothing more**, through the chat handler's own
 /// settlement: each of the node's two declared-prefix refusals, relayed with
@@ -2287,7 +2469,7 @@ async fn a_refused_paid_request() {
         }
         let validated = ValidatedRequest::from_bytes(bytes::Bytes::from(text.clone())).unwrap();
         let (answered, finished, credits, body) =
-            paid_request_for(&router, validated, hold_of(text)).await;
+            paid_request_for(&router, validated, hold_of(text), MAX_REQUEST_DURATION).await;
         assert_eq!(answered, status, "{case}");
         assert!(!finished, "{case}");
         assert_eq!(body["error"]["type"], error_type, "{case}");

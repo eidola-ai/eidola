@@ -564,7 +564,9 @@ pub mod metrics {
 
     /// Attempts to hand a chat request to an engine, by `model` and
     /// `outcome`: `response` (the engine answered with a stream),
-    /// `no_headers` (no response headers in time), `no_response` (no
+    /// `no_headers` (no response headers in time), `opened_while_waiting`
+    /// (a request that declares a cached prefix gave up on an engine whose
+    /// breaker opened while it waited for admission), `no_response` (no
     /// attested connection, or one that closed under the request),
     /// `misconfigured` (the engine refused the gateway's token, weights or
     /// model; its breaker opens), `overloaded` (at capacity; the next engine
