@@ -460,7 +460,7 @@ impl Inner {
         let target = self
             .resolve_utility_target(db_conn, model_ref, "router")
             .await?;
-        self.utility_completion(db_conn, &target, system, user, MAX_COMPLETION_TOKENS)
+        self.utility_completion(db_conn, &target, system, user, MAX_COMPLETION_TOKENS, None)
             .await
     }
 }

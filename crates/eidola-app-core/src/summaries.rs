@@ -415,10 +415,12 @@ impl Inner {
                     SUMMARY_SYSTEM_PROMPT,
                     &prompt,
                     MAX_COMPLETION_TOKENS,
+                    Some(space_id),
                 )
                 .await
             {
                 Ok(reply) => reply,
+                Err(AppError::SpaceArchived { .. }) => break,
                 Err(e) => {
                     eprintln!(
                         "warning: branch #{} could not be summarized ({e})",
@@ -434,15 +436,19 @@ impl Inner {
                 );
                 continue;
             };
-            self.commit_branch_summary(
-                &conn,
-                space_id,
-                &target.canonical,
-                &key,
-                stored.get(&key.root_item_id),
-                &summary,
-            )
-            .await?;
+            if !self
+                .commit_branch_summary(
+                    &conn,
+                    space_id,
+                    &target.canonical,
+                    &key,
+                    stored.get(&key.root_item_id),
+                    &summary,
+                )
+                .await?
+            {
+                break;
+            }
             // Stored now, which answers freshness on its own.
             self.summary_attempts
                 .lock()
@@ -460,7 +466,8 @@ impl Inner {
     /// edges and its text — and is only a summary with all of them: an action
     /// that lost its tip edge is a generation the cache cannot read back, so
     /// the next pass would see no stored summary and open a second item for
-    /// the same branch beside it.
+    /// the same branch beside it. Liveness is checked inside the write
+    /// transaction, so an archival and a summary commit cannot cross.
     async fn commit_branch_summary(
         &self,
         conn: &turso::Connection,
@@ -469,13 +476,13 @@ impl Inner {
         key: &BranchKey,
         prior: Option<&db::BranchSummaryRow>,
         summary: &str,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         db::begin_write(conn).await?;
         let written = Self::write_branch_summary(conn, space_id, model, key, prior, summary).await;
         match written {
-            Ok(()) => {
+            Ok(written) => {
                 conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                Ok(())
+                Ok(written)
             }
             Err(e) => {
                 // Best-effort rollback; the original error is the one to report.
@@ -493,7 +500,13 @@ impl Inner {
         key: &BranchKey,
         prior: Option<&db::BranchSummaryRow>,
         summary: &str,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
+        if !db::get_space(conn, space_id)
+            .await?
+            .is_some_and(|space| space.archived_at.is_none())
+        {
+            return Ok(false);
+        }
         let action_id = Uuid::now_v7().to_string();
         let (item_id, supersedes) = match prior {
             Some(p) => (p.item_id.clone(), Some(p.action_id.clone())),
@@ -545,7 +558,7 @@ impl Inner {
             summary,
         )
         .await?;
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -410,6 +410,96 @@ fn an_archived_space_is_not_summarized() {
     });
 }
 
+/// Archival during response reading settles the admitted spend, drops its
+/// summary, and refuses every remaining branch, including after an empty reply.
+#[test]
+fn archival_during_a_summary_stops_further_requests_and_writes() {
+    for reply in [SUMMARY, ""] {
+        run(move || archive_during_summary(true, reply));
+    }
+}
+
+/// Route setup can await before request admission, so its initial space
+/// snapshot cannot authorize a spend after archival.
+#[test]
+fn archival_before_summary_admission_starts_no_paid_request() {
+    run(|| archive_during_summary(false, SUMMARY));
+}
+
+fn archive_during_summary(response: bool, reply: &str) {
+    let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+        chat: ChatBehavior::OkStreaming,
+        summary: SummaryBehavior::Reply(reply.into()),
+        ..MockConfig::default()
+    });
+    with_account(&core);
+    let fx = branched_space(&core);
+    core.runtime()
+        .block_on(core.post_reply(
+            "Is the interval always the same?".into(),
+            Some(fx.space.clone()),
+            Some(fx.spine_post.clone()),
+        ))
+        .expect("second eligible branch");
+    core.runtime()
+        .block_on(core.set_space_router_model(
+            fx.space.clone(),
+            Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+        ))
+        .expect("remote utility");
+    core.test_take_summary_triggers();
+    let mut window = core.test_open_summary_window(response);
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| summarize(&core, &fx.space));
+        let resume = core
+            .runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), window.recv()).await })
+            .expect("summary reaches window")
+            .expect("pause handle");
+        drop(window);
+        assert_eq!(summary_calls(&mock).len(), usize::from(response));
+        if response {
+            let lifecycle = core
+                .runtime()
+                .block_on(core.wallet_lifecycle("eidola"))
+                .unwrap();
+            assert!(
+                lifecycle.iter().any(|c| c.state == "spending"),
+                "response is unsettled"
+            );
+        }
+        core.runtime()
+            .block_on(core.archive_space(fx.space.clone()))
+            .expect("archive");
+        let mut changes = core.subscribe_changes();
+        resume.send(()).expect("resume summary");
+        pass.join().expect("summary finishes");
+        assert!(
+            summary_actions(&core, &fx.space).is_empty(),
+            "archived spaces receive no summaries"
+        );
+        assert_eq!(
+            summary_calls(&mock).len(),
+            usize::from(response),
+            "no request starts after archival"
+        );
+        assert!(
+            !drain(&mut changes)
+                .iter()
+                .any(|change| matches!(change, Change::Space(_))),
+            "no summary commit is announced"
+        );
+    });
+    let lifecycle = core
+        .runtime()
+        .block_on(core.wallet_lifecycle("eidola"))
+        .unwrap();
+    assert!(
+        !lifecycle.iter().any(|c| c.state == "spending"),
+        "every admitted spend settles"
+    );
+}
+
 /// The summary calls' bodies exactly as the mock received them.
 fn summary_calls_sent(mock: &MockServer) -> Vec<Vec<u8>> {
     mock.chat_sent_bodies()

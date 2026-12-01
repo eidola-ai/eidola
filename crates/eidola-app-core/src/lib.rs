@@ -2698,6 +2698,18 @@ struct Inner {
     #[cfg(feature = "test-support")]
     anchor_lookup_faults: std::sync::atomic::AtomicU32,
     summary_gate: tokio::sync::Mutex<()>,
+    /// Orders archival against summary request startup and walk claims. Readers
+    /// recheck the row under this gate; archival holds the writer through commit
+    /// and process-record cleanup. No database transaction spans network I/O.
+    space_lifecycle: tokio::sync::RwLock<()>,
+    /// Test-only pauses around summary request admission and after headers,
+    /// while the response still needs to be read and its spend settled.
+    #[cfg(feature = "test-support")]
+    summary_request_window:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
+    #[cfg(feature = "test-support")]
+    summary_response_window:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
     /// Space id → the most recent summary trigger's timestamp: the trailing
     /// debounce that keeps an exchange (the post, then the answer it draws)
     /// from summarizing the same branch twice.
@@ -7473,6 +7485,7 @@ impl Inner {
             });
         }
 
+        let _lifecycle = self.space_lifecycle.write().await;
         let retirement = db::retire_participant_tx(&conn, participant_id, now_ms()).await?;
         if !retirement.retired {
             // The pre-check read a live row, so a `false` here means another
@@ -7529,6 +7542,7 @@ impl Inner {
         // be overtaken by another window's promotion, and a soft-remove aimed at
         // a row that has since become global retires a shared agent outright.
         // See `db::remove_space_participant_tx`.
+        let _lifecycle = self.space_lifecycle.write().await;
         let departure =
             db::remove_space_participant_tx(&conn, space_id, participant_id, now_ms()).await?;
         let removed = match departure.outcome {
@@ -7982,6 +7996,7 @@ impl Inner {
     /// because an archived room is never armed.
     async fn archive_space(&self, space_id: &str) -> Result<bool, AppError> {
         let db_conn = self.db_conn().await?;
+        let _lifecycle = self.space_lifecycle.write().await;
         let archived = db::archive_space_tx(&db_conn, space_id, now_ms()).await?;
         self.close_rooms(&archived);
         if !archived.is_empty() {
@@ -13453,6 +13468,11 @@ impl AppCore {
                 #[cfg(feature = "test-support")]
                 anchor_lookup_faults: std::sync::atomic::AtomicU32::new(0),
                 summary_gate: tokio::sync::Mutex::new(()),
+                space_lifecycle: tokio::sync::RwLock::new(()),
+                #[cfg(feature = "test-support")]
+                summary_request_window: Mutex::new(None),
+                #[cfg(feature = "test-support")]
+                summary_response_window: Mutex::new(None),
                 summary_triggers: Mutex::new(std::collections::HashMap::new()),
                 summary_attempts: Mutex::new(std::collections::HashMap::new()),
                 memory_gate: tokio::sync::Mutex::new(()),
@@ -15668,6 +15688,40 @@ impl AppCore {
             .lock()
             .expect("summary trigger lock poisoned")
             .contains_key(space_id)
+    }
+
+    /// Test-only seam: pause a summary before and after admission (`false`) or
+    /// after response headers (`true`). Dropping the receiver disables pauses.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_open_summary_window(
+        &self,
+        response: bool,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let window = if response {
+            &self.inner.summary_response_window
+        } else {
+            &self.inner.summary_request_window
+        };
+        *window.lock().expect("summary window lock poisoned") = Some(tx);
+        rx
+    }
+
+    /// Test-only observer: rooms whose walk meter or ending is held in memory.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_walk_rooms(&self) -> Vec<String> {
+        let mut rooms: Vec<_> = self
+            .inner
+            .subspace_walks
+            .lock()
+            .expect("walk map poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        rooms.sort();
+        rooms
     }
 
     /// Test-only seam: run one branch-summary pass to completion.

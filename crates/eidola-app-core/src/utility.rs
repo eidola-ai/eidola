@@ -320,6 +320,12 @@ impl Inner {
     ///
     /// Opens the route, places and settles a hold when the target bills, and
     /// returns the assistant's content. Persists nothing.
+    ///
+    /// A space-scoped call checks liveness under `space_lifecycle` before any
+    /// spend is acquired and holds its reader through response headers. Thus
+    /// archival cannot overtake an admitted request before it is sent, even
+    /// across provisioning, connection setup, or durability waits. Archival
+    /// may wait for headers, but never for the response body or settlement.
     pub(crate) async fn utility_completion(
         &self,
         db_conn: &turso::Connection,
@@ -327,10 +333,33 @@ impl Inner {
         system: &str,
         user: &str,
         max_completion_tokens: u32,
+        space_id: Option<&str>,
     ) -> Result<String, AppError> {
         let now = now_ms();
         let route = self.open_utility_route(target).await?;
         let max_completion_tokens = route.completion_tokens(max_completion_tokens);
+        #[cfg(feature = "test-support")]
+        if space_id.is_some() {
+            crate::subspace_driver::pause_in_window(&self.summary_request_window).await;
+        }
+        let admission = if let Some(space_id) = space_id {
+            let guard = self.space_lifecycle.read().await;
+            if !db::get_space(db_conn, space_id)
+                .await?
+                .is_some_and(|space| space.archived_at.is_none())
+            {
+                return Err(AppError::SpaceArchived {
+                    space_id: space_id.to_string(),
+                });
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        #[cfg(feature = "test-support")]
+        if space_id.is_some() {
+            crate::subspace_driver::pause_in_window(&self.summary_request_window).await;
+        }
 
         let messages = vec![
             serde_json::json!({ "role": "system", "content": system }),
@@ -406,6 +435,11 @@ impl Inner {
             },
             None => request.send().await,
         };
+        drop(admission);
+        #[cfg(feature = "test-support")]
+        if space_id.is_some() {
+            crate::subspace_driver::pause_in_window(&self.summary_response_window).await;
+        }
         let response = match sent {
             Ok(resp) => resp,
             Err(e) => {
@@ -532,6 +566,83 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Archival queues behind an admitted request even when that request has
+    /// not sent anything yet, then commits while its response is still unread.
+    #[test]
+    fn archival_cannot_overtake_an_admitted_summary_request() {
+        use std::future::Future;
+        use std::task::Poll;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).unwrap();
+        core.runtime().block_on(async {
+            let mock = MockServer::start().await;
+            Mock::given(path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"content": "A summary."}}]
+                })))
+                .mount(&mock)
+                .await;
+            core.add_backend(crate::NewBackend {
+                id: "summary".into(),
+                kind: crate::BackendKind::OpenAi,
+                display_name: String::new(),
+                base_url: Some(mock.uri()),
+                api_key: None,
+                model_overrides: None,
+            })
+            .await
+            .unwrap();
+            let space = core.create_space(None).await.unwrap().id;
+            let mut requests = core.test_open_summary_window(false);
+            let mut responses = core.test_open_summary_window(true);
+            let inner = core.inner.clone();
+            let request_space = space.clone();
+            let request = tokio::spawn(async move {
+                let conn = inner.db_conn().await.unwrap();
+                let target = inner
+                    .resolve_utility_target(&conn, "model@summary", "branch summary")
+                    .await
+                    .unwrap();
+                inner
+                    .utility_completion(
+                        &conn,
+                        &target,
+                        "Summarize.",
+                        "A branch.",
+                        160,
+                        Some(&request_space),
+                    )
+                    .await
+            });
+            requests.recv().await.unwrap().send(()).unwrap();
+            let admitted = requests.recv().await.unwrap();
+            drop(requests);
+            let mut archive = Box::pin(core.inner.archive_space(&space));
+            futures_util::future::poll_fn(|cx| {
+                assert!(
+                    archive.as_mut().poll(cx).is_pending(),
+                    "archival cannot pass a request before send"
+                );
+                if core.inner.space_lifecycle.try_read().is_err() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert!(mock.received_requests().await.unwrap().is_empty());
+            admitted.send(()).unwrap();
+            let response = responses.recv().await.unwrap();
+            drop(responses);
+            assert!(archive.await.unwrap());
+            response.send(()).unwrap();
+            assert_eq!(request.await.unwrap().unwrap(), "A summary.");
+            assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+        });
+    }
 
     #[test]
     fn clipping_respects_char_boundaries() {

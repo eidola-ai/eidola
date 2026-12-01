@@ -17116,3 +17116,65 @@ mod local_stack;
 fn local_cpu_stack_completes_a_paid_turn() {
     run(local_stack::paid_turn);
 }
+
+/// A summary response in flight can settle after archival even when reading
+/// fails, without writing a checkpoint or stranding the paid request's hold.
+#[test]
+fn an_archived_turns_failed_summary_still_settles() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            summary: chat_harness::SummaryBehavior::ReplyPaddedPastCeiling("Tides.".into()),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let space = branched_eidola_space(&core);
+        core.runtime()
+            .block_on(core.post("How high do spring tides get?".into(), Some(space.clone())))
+            .expect("second eligible branch");
+        core.runtime()
+            .block_on(core.set_space_router_model(
+                space.clone(),
+                Some(chat_harness::ROUTER_REMOTE_MODEL.into()),
+            ))
+            .expect("remote utility");
+        core.test_take_summary_triggers();
+        let mut window = core.test_open_summary_window(true);
+        std::thread::scope(|scope| {
+            let pass = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.test_refresh_branch_summaries(space.clone()))
+            });
+            let resume = core
+                .runtime()
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), window.recv()).await
+                })
+                .expect("summary reaches response")
+                .expect("pause handle");
+            drop(window);
+            core.runtime()
+                .block_on(core.archive_space(space.clone()))
+                .expect("archive");
+            resume.send(()).expect("resume response read");
+            pass.join()
+                .expect("pass finishes")
+                .expect("summary degrades");
+        });
+        assert_eq!(
+            mock.chat_bodies()
+                .iter()
+                .filter(|body| body["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(chat_harness::SUMMARY_PROMPT_HEAD)))
+                .count(),
+            1,
+            "the failed response cannot start a second summary after archival"
+        );
+        assert_settled(&core);
+        let actions = core
+            .runtime()
+            .block_on(core.test_space_actions(space))
+            .unwrap();
+        assert!(actions.iter().all(|a| a.action_type != "checkpoint"));
+    });
+}
