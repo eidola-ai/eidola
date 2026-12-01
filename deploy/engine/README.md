@@ -14,6 +14,16 @@ A `cuda` deployment runs on the platform release's GPU image (`cvm-version: X+gp
 
 Three deployments are committed, all pinned and not launched: `mimo-v2.6-flash/b300x1/`, MiMo-V2.6-Flash on one B300, `qwen3.8-27b/b200x1/`, Qwen3.8-27B on one B200 (its machines the platform endorsements' `tdx-b200-1-5-20-prod`), and `qwen3.5-2b/cpu16/`, Qwen3.5-2B on the cpu executor with no GPU, on SEV-SNP (16 vCPUs, 32 GiB, the prefix cache off). Each one's weights pack is the modelwrap schema 1 pack of its catalog row's `repo@revision` (reproducible: `modelwrap --schema 1 <repo>@<revision>` rebuilds the reference from the repository).
 
+Host sizing includes transient prompt normalization and tokenization, reserving 22 times the body cap per admitted request for preparation. The allocation tests cover NFC expansion, long pre-tokens, tool rendering and both body caps: the largest preparation increment in those cap-sized measurements is below 20 times the body, leaving over 10% margin. At the body and JSON-value caps, each request slot reserves 1,032 MiB across its read and admission pools. The derived reservations below include process headroom and block tables; GPU rows also show their 64 GiB host KV tier. The gateway build checks these against the committed VM sizes.
+
+| Deployment | Request slots | `host_memory_bytes` (GiB) | With host KV tier (GiB) | VM (GiB) |
+|---|---:|---:|---:|---:|
+| MiMo-V2.6-Flash | 64 | 68.546875 | 132.546875 | 192 |
+| Qwen3.8-27B | 64 | 68.51171875 | 132.51171875 | 192 |
+| Qwen3.5-2B CPU | 8 | 12.06253052 | 12.06253052 | 32 |
+
+The CPU total is about 19 GB including its attention KV, recurrent-state buffers and 4.5 GB of mapped weights. Use this derived sizing for capacity decisions; estimates in hash-pinned configuration comments are informational.
+
 Every deployment committed here must be pinned in `releases/trust/engine-enclaves.json`, and every pin there must match the files here: the gateway's build checks both directions and refuses to build otherwise. Layout, the pin's derivation, and the release-time measurement are in `crates/measure-enclave/AGENTS.md`.
 
 ## The image: platform release manifests
