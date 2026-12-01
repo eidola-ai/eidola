@@ -909,6 +909,10 @@ async fn answer(
         }
         Call::UpdateCheck => ok(core.update_check().await),
         Call::UpdateInstall => ok(core.update_install().await),
+        Call::UpdateRestart => {
+            core.update_request_restart().map_err(failed)?;
+            ok(super::Done {})
+        }
         Call::ChatDefaultModel => {
             let model = core.default_model().await.map_err(failed)?;
             ok(super::DefaultModelResult { model })

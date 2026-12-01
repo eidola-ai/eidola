@@ -2250,10 +2250,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             }
             match session.update_install().await? {
                 InstallStatus::Installed { version, restart } => {
-                    if checked_by.is_some() {
+                    if checked_by.is_some() && restart {
+                        // The response has arrived; only now may the app quit.
+                        session.update_restart().await;
                         println!("Installed Eidola {version}. The app is restarting into it.");
-                    } else if restart {
-                        println!("Installed Eidola {version}.");
                     } else {
                         println!("Installed Eidola {version}. Restart Eidola to run it.");
                     }

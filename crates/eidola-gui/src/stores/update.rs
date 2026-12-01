@@ -58,10 +58,14 @@ impl UpdateStore {
         &self.install_status
     }
 
-    /// Install the offered update, then restart into it. Whatever started an
-    /// install (this window, or `eidola update install` over the control
-    /// socket), the restart happens in [`Self::refresh`] once it reports
-    /// back, so there is one place the app hands off to its successor.
+    /// Install the offered update, then restart into it.
+    ///
+    /// **The restart follows whoever asked for the install.** Started here,
+    /// it follows this call's own result. Started by `eidola update install`
+    /// over the control socket, it waits for that command's separate
+    /// `update.restart` ([`Self::refresh`]), which it sends only once the
+    /// install's response has reached it: quitting on the status change
+    /// alone would close the socket under a response still being written.
     pub fn install(&mut self, cx: &mut Context<Self>) {
         if self.install_task.is_some() {
             return;
@@ -74,6 +78,7 @@ impl UpdateStore {
             let _ = this.update(cx, |this, cx| {
                 this.install_task = None;
                 this.install_status = status;
+                // This window asked, so its own answer is the cue.
                 this.restart_if_installed(cx);
                 cx.notify();
             });
@@ -93,7 +98,13 @@ impl UpdateStore {
         let Some(core) = self.app_core.as_ref() else {
             return;
         };
-        match core.update_relaunch() {
+        // The new process starts in the mode this one was launched in.
+        let args: Vec<String> = if crate::lifecycle::LaunchOptions::from_env().windowless {
+            vec!["--windowless".to_string()]
+        } else {
+            Vec::new()
+        };
+        match core.update_relaunch(&args) {
             Ok(()) => {
                 self.relaunching = true;
                 cx.quit();
@@ -122,7 +133,9 @@ impl UpdateStore {
         if let Some(core) = self.app_core.as_ref() {
             self.snapshot = core.last_update_check();
             self.install_status = core.update_install_status();
-            self.restart_if_installed(cx);
+            if core.update_restart_requested() {
+                self.restart_if_installed(cx);
+            }
             cx.notify();
         }
     }

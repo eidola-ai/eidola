@@ -2959,6 +2959,26 @@ mod download_offer_tests {
     }
 
     #[test]
+    fn a_restart_is_asked_for_only_once_an_update_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).unwrap();
+        assert!(core.update_request_restart().is_err());
+        assert!(!core.update_restart_requested());
+        core.inner.desktop_update.lock().unwrap().status = updates::InstallStatus::Installed {
+            version: "0.1.1".into(),
+            restart: false,
+        };
+        // An install the app does not restart for (the CLI's own) cannot be.
+        assert!(core.update_request_restart().is_err());
+        core.inner.desktop_update.lock().unwrap().status = updates::InstallStatus::Installed {
+            version: "0.1.1".into(),
+            restart: true,
+        };
+        core.update_request_restart().unwrap();
+        assert!(core.update_restart_requested());
+    }
+
+    #[test]
     fn a_download_stands_only_for_the_offer_it_was_made_for() {
         let a = ("0.1.1".to_string(), "aa".repeat(32));
         assert!(download_still_offered(
@@ -2993,6 +3013,8 @@ struct DesktopUpdateCell {
     /// The version and manifest hash of the offer `ready` was downloaded for.
     ready_offer: Option<(String, String)>,
     relaunch: Option<std::path::PathBuf>,
+    /// Set by [`AppCore::update_request_restart`].
+    restart_requested: bool,
 }
 
 #[cfg(feature = "desktop")]
@@ -3003,6 +3025,7 @@ impl Default for DesktopUpdateCell {
             ready: None,
             ready_offer: None,
             relaunch: None,
+            restart_requested: false,
         }
     }
 }
@@ -14430,10 +14453,49 @@ impl AppCore {
             })
     }
 
-    /// Start the installed update once this process exits. The caller quits
-    /// right after.
+    /// Ask the app to restart into the update it has installed. This is how
+    /// `eidola update install` hands off over the control socket: the CLI
+    /// receives the install's result first and asks for the restart after,
+    /// so the response it waits on is never cut off by the app quitting.
+    /// Only an installed update that needs a restart can be asked for.
     #[cfg(feature = "desktop")]
-    pub fn update_relaunch(&self) -> Result<(), AppError> {
+    pub fn update_request_restart(&self) -> Result<(), AppError> {
+        {
+            let mut cell = self
+                .inner
+                .desktop_update
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !matches!(
+                cell.status,
+                updates::InstallStatus::Installed { restart: true, .. }
+            ) {
+                return Err(AppError::Update {
+                    message: "no installed update is waiting for a restart".into(),
+                });
+            }
+            cell.restart_requested = true;
+        }
+        self.inner.bus.emit(Change::UpdateState);
+        Ok(())
+    }
+
+    /// Whether a restart into the installed update has been asked for
+    /// ([`Self::update_request_restart`]).
+    #[cfg(feature = "desktop")]
+    pub fn update_restart_requested(&self) -> bool {
+        self.inner
+            .desktop_update
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .restart_requested
+    }
+
+    /// Start the installed update once this process exits, with `args`
+    /// (the mode this process was launched in). The caller quits right
+    /// after.
+    #[cfg(feature = "desktop")]
+    pub fn update_relaunch(&self, args: &[String]) -> Result<(), AppError> {
         let target = self
             .inner
             .desktop_update
@@ -14444,8 +14506,10 @@ impl AppCore {
             .ok_or_else(|| AppError::Update {
                 message: "no installed update is waiting for a restart".into(),
             })?;
-        updater::install::desktop::relaunch_after_exit(&target).map_err(|e| AppError::Update {
-            message: format!("starting the updated app: {e}"),
+        updater::install::desktop::relaunch_after_exit(&target, args).map_err(|e| {
+            AppError::Update {
+                message: format!("starting the updated app: {e}"),
+            }
         })
     }
 

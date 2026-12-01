@@ -572,6 +572,27 @@ fn finish(
     }))
 }
 
+/// The helper's `sh` arguments: wait for `pid` to exit, then open the
+/// bundle (macOS) or run the executable, passing `args` on either way.
+fn relaunch_argv(pid: u32, target: &Path, args: &[String]) -> Vec<std::ffi::OsString> {
+    let mut argv: Vec<std::ffi::OsString> = vec![
+        "-c".into(),
+        r#"pid=$1; shift; while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done; exec "$@""#.into(),
+        "sh".into(),
+        pid.to_string().into(),
+    ];
+    if target.extension().is_some_and(|e| e == "app") {
+        argv.extend(["/usr/bin/open".into(), "-n".into(), target.into()]);
+        if !args.is_empty() {
+            argv.push("--args".into());
+        }
+    } else {
+        argv.push(target.into());
+    }
+    argv.extend(args.iter().map(Into::into));
+    argv
+}
+
 /// The systemd unit this process runs in, read from its cgroup path: the
 /// last `*.service` component of the unified (`0::`) hierarchy's line.
 fn systemd_service_of(cgroup: &str) -> Option<String> {
@@ -594,7 +615,10 @@ fn systemd_service_of(cgroup: &str) -> Option<String> {
 /// clean quit would leave the service down. The restart is queued without
 /// waiting (`--no-block`): systemd stops this process and starts the unit
 /// again, from the executable the update just replaced.
-pub fn relaunch_after_exit(target: &Path) -> std::io::Result<()> {
+///
+/// `args` are passed to the new process, so it starts in the mode this one
+/// was launched in (`--windowless`).
+pub fn relaunch_after_exit(target: &Path, args: &[String]) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     if let Some(unit) = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
@@ -616,19 +640,8 @@ pub fn relaunch_after_exit(target: &Path) -> std::io::Result<()> {
             )))
         };
     }
-    let pid = std::process::id().to_string();
     let mut cmd = Command::new("/bin/sh");
-    cmd.args([
-        "-c",
-        r#"pid=$1; shift; while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done; exec "$@""#,
-        "sh",
-        &pid,
-    ]);
-    if target.extension().is_some_and(|e| e == "app") {
-        cmd.arg("/usr/bin/open").arg("-n").arg(target);
-    } else {
-        cmd.arg(target);
-    }
+    cmd.args(relaunch_argv(std::process::id(), target, args));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -863,6 +876,36 @@ mod tests {
             PendingDesktopUpdate::from_evidence(&index, evidence, &InstallKind::Deb),
             Err(DesktopInstallError::Check(_))
         ));
+    }
+
+    #[test]
+    fn the_restarted_app_keeps_the_mode_it_was_launched_in() {
+        let tail = |target: &str, args: &[&str]| -> Vec<String> {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            relaunch_argv(7, Path::new(target), &args)
+                .into_iter()
+                .skip(4)
+                .map(|a| a.into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            tail("/usr/libexec/eidola/eidola-gui", &["--windowless"]),
+            ["/usr/libexec/eidola/eidola-gui", "--windowless"]
+        );
+        assert_eq!(
+            tail("/Applications/Eidola.app", &["--windowless"]),
+            [
+                "/usr/bin/open",
+                "-n",
+                "/Applications/Eidola.app",
+                "--args",
+                "--windowless"
+            ]
+        );
+        assert_eq!(
+            tail("/Applications/Eidola.app", &[]),
+            ["/usr/bin/open", "-n", "/Applications/Eidola.app"]
+        );
     }
 
     #[test]
