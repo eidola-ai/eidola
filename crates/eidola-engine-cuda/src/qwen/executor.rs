@@ -36,9 +36,13 @@
 #[path = "program.rs"]
 mod program;
 
+#[cfg(test)]
+#[path = "executor_tests.rs"]
+mod tests;
+
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use eidola_engine::executor::{
     Executor, ExecutorError, Maintenance, SeqEntry, Slot, StateRow, StateWrite, StepInput,
@@ -71,6 +75,13 @@ use program::{Caps, Scratch};
 const TARGET: usize = 0;
 /// KV group of the drafter's layer, when drafting.
 const DRAFTER: usize = 1;
+
+/// A physical block's identity across KV and state pools.
+#[derive(Clone, Copy, Debug, Eq)]
+#[cfg_attr(not(test), derive(PartialEq, Hash))]
+struct CryptBlock(u32, u32);
+
+type CryptBlocks = HashSet<CryptBlock>;
 
 /// How the executor reaches a row's DeltaNet states at its `context_len`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -677,8 +688,10 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     fn flush_crypts(
         &self,
         batch: &mut Vec<CipherRange<'_>>,
-        blocks: &mut Vec<(u32, u32)>,
+        blocks: &mut CryptBlocks,
     ) -> Result<()> {
+        #[cfg(test)]
+        tests::record_crypts(batch);
         // SAFETY: each range is a piece of one block of a pool; the blocks are distinct
         // (`blocks`), so the ranges do not overlap.
         let r = unsafe { self.dev.cipher_ranges(batch) };
@@ -719,7 +732,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     fn maintain(&mut self, step: &StepInput) -> Result<()> {
         let state = self.state_pool();
         let mut batch: Vec<CipherRange<'_>> = Vec::new();
-        let mut blocks: Vec<(u32, u32)> = Vec::new();
+        let mut blocks = CryptBlocks::default();
         // Whether the device's queue has drained since anything was queued on it: a run
         // of host zeros waits for it once.
         let mut drained = false;
@@ -730,7 +743,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             match *m {
                 Maintenance::Encrypt { group, block, .. }
                 | Maintenance::Decrypt { group, block, .. } => {
-                    if blocks.contains(&(group, block)) {
+                    if blocks.contains(&CryptBlock(group, block)) {
                         self.flush_crypts(&mut batch, &mut blocks)?;
                     }
                 }
@@ -770,7 +783,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                         .get(key as usize)
                         .unwrap_or_else(|| panic!("maintenance names key {key}, not in the step"));
                     self.crypt(group, block, key, &nonce, encrypt, &mut batch)?;
-                    blocks.push((group, block));
+                    blocks.insert(CryptBlock(group, block));
                 }
                 Maintenance::Demote { group, block, host } => {
                     let enc = if group == state {
