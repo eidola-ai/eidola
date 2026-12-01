@@ -113,6 +113,7 @@ pub fn resolve(stored: Option<&str>, preferred: &[String]) -> &'static str {
 
 /// Switch the active locale and repaint. The one path a locale changes through.
 pub fn apply(tag: &str, cx: &mut App) {
+    eidola_gui_common::i18n::apply(tag, cx);
     let Some(tag) = eidola_i18n::runtime::shipped(LOCALES, tag) else {
         return;
     };

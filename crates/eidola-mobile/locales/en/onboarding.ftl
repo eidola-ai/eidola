@@ -1,5 +1,5 @@
 # The first run on a phone (src/ui/onboarding.rs). Most messages are the
-# desktop app's onboarding messages, word for word (crates/eidola-gui/locales/),
+# desktop app's onboarding messages, word for word (crates/eidola-gui-common/locales/),
 # so the two apps say the same thing; the rest are the phone's own.
 #
 # TRANSLATORS: the page bodies are **Markdown** (`##` a heading, `*word*`

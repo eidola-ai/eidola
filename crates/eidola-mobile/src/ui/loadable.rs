@@ -52,16 +52,6 @@ impl<T> Loadable<T> {
         }
     }
 
-    pub fn value_mut(&mut self) -> Option<&mut T> {
-        match self {
-            Self::Loaded { value, .. }
-            | Self::Failed {
-                prior: Some(value), ..
-            } => Some(value),
-            _ => None,
-        }
-    }
-
     pub fn into_value(self) -> Option<T> {
         match self {
             Self::Loaded { value, .. }

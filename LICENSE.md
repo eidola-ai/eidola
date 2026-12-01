@@ -18,7 +18,7 @@ This repository contains several components under different licenses. This file 
 | `eidola-gui` | [GPL-3.0-only](LICENSES/GPL-3.0-only.txt) |
 | `eidola-notepad` | [GPL-3.0-only](LICENSES/GPL-3.0-only.txt) |
 | `eidola-mobile` | [GPL-3.0-only with the app store permission](LICENSES/LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission.txt) |
-| `eidola-theme`, `eidola-i18n` (shared by the GUI and the mobile app) | [GPL-3.0-only with the app store permission](LICENSES/LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission.txt) |
+| `eidola-gui-common`, `eidola-theme`, `eidola-i18n` (shared by the GUI and the mobile app) | [GPL-3.0-only with the app store permission](LICENSES/LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission.txt) |
 | `eidola-apple` | [MIT](LICENSES/MIT.txt) OR [Apache-2.0](LICENSES/Apache-2.0.txt) |
 | all other crates | [MIT](LICENSES/MIT.txt) OR [Apache-2.0](LICENSES/Apache-2.0.txt) |
 
@@ -28,7 +28,7 @@ The split is deliberate. Eidola's privacy guarantees are properties of verifiabl
 
 The mobile app is distributed through app stores, and GPLv3 alone does not allow that: a store's terms of use and usage rules (limits on devices and copies, no redistribution) and the measures it applies to what it delivers (Apple re-signs and encrypts it) are further restrictions on recipients, which section 10 forbids anyone conveying the program to impose, and they conflict with the conditions under which section 6 lets object code be conveyed.
 
-So the GPL crates the mobile app bundle is built from — `eidola-app-core`, `eidola-mobile`, `eidola-theme` and `eidola-i18n` — are licensed under GPL-3.0-only **with an additional permission under section 7**, granted by Eidola, Inc. Its full text follows the GPL's in [`LICENSES/LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission.txt`](LICENSES/LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission.txt). It permits anyone — Eidola or a fork — to convey these crates, or a work based on them, in object code through an app store on that store's terms, provided that:
+So the GPL crates the mobile app bundle is built from — `eidola-app-core`, `eidola-mobile`, `eidola-gui-common`, `eidola-theme` and `eidola-i18n` — are licensed under GPL-3.0-only **with an additional permission under section 7**, granted by Eidola, Inc. Its full text follows the GPL's in [`LICENSES/LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission.txt`](LICENSES/LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission.txt). It permits anyone — Eidola or a fork — to convey these crates, or a work based on them, in object code through an app store on that store's terms, provided that:
 
 - the store's own restrictions are the only ones: the conveyor adds none of its own;
 - the complete Corresponding Source stays available under the GPL with this permission, to anyone, at no charge, from a network server, for as long as the app is offered through the store;
@@ -49,11 +49,9 @@ The Newsreader faces (`crates/eidola-theme/assets/fonts/`, and the website's `ww
 
 ## Documentation and website
 
-The documentation (`docs/`) and website content (`www/`) are licensed under
-[CC-BY-4.0](LICENSES/CC-BY-4.0.txt).
+The documentation (`docs/`) and website content (`www/`) are licensed under [CC-BY-4.0](LICENSES/CC-BY-4.0.txt).
 
-**Exception:** the legal instruments of Eidola, Inc. — the terms of service (`www/pages/terms.md`), the privacy policy (`www/pages/privacy.md`), and the contributor license agreements (`CLA-INDIVIDUAL.md`, `CLA-CORPORATE.md`) — are published for transparency, not reuse. See
-[`LICENSES/LicenseRef-Eidola-Legal.txt`](LICENSES/LicenseRef-Eidola-Legal.txt).
+**Exception:** the legal instruments of Eidola, Inc. — the terms of service (`www/pages/terms.md`), the privacy policy (`www/pages/privacy.md`), and the contributor license agreements (`CLA-INDIVIDUAL.md`, `CLA-CORPORATE.md`) — are published for transparency, not reuse. See [`LICENSES/LicenseRef-Eidola-Legal.txt`](LICENSES/LicenseRef-Eidola-Legal.txt).
 
 ## Trademarks
 

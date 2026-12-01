@@ -12,6 +12,7 @@ name = "eidola-gui"
 path = "src/main.rs"
 
 [dependencies]
+eidola-gui-common = { path = "../eidola-gui-common", features = ["desktop"] }
 # gpui comes from `gpui-pre`, the crates.io snapshot of Zed's gpui crates that
 # gpui-component itself depends on, aliased so source paths stay `gpui::` /
 # `gpui_platform::`. gpui-component pins `gpui-pre` with `=`, so these pins
@@ -48,24 +49,10 @@ gpui-markdown-editor = { path = "../gpui-markdown-editor" }
 # The Circadian palettes, the Newsreader faces and the prose typography,
 # shared with the mobile app (`src/theme.rs` wires them to this app's config).
 eidola-theme = { path = "../eidola-theme" }
-# Localization (see `src/i18n.rs`). `eidola-i18n`'s runtime holds the rules
-# shared with the mobile app (the merged-bundle fallback, negotiation);
-# `fluent-bundle` is the bundle type it builds; `unic-langid` supplies locale
-# identifiers; `sys-locale` reads the OS's preferred-language list for
-# negotiation. All pure Rust (sys-locale reaches CoreFoundation/`libc` through
-# plain extern declarations, no C to compile), which is what the
-# cross-compilation convention requires. The FTL itself is embedded at build
-# time — nothing here ever reads a translation from disk.
-eidola-i18n = { path = "../eidola-i18n", features = ["runtime"] }
-fluent-bundle = "0.16"
-sys-locale = "0.3"
-unic-langid = "0.9"
 # Only for `localtime_r` (the circadian clock's local hour) — already in the
 # tree via gpui; the workspace avoids a chrono dependency.
 libc = "0.2"
 serde_json = "1"
-# The launch spread of added gateways' catalog fetches.
-rand_core = { version = "0.6", features = ["getrandom"] }
 # `signal` backs the windowless mode's SIGTERM/SIGINT → `cx.quit()` bridge
 # (`lifecycle::install_signal_quit`); `time` its bounded engine teardown and the
 # control socket's bounded accept retry. `net` + `io-util` + `rt` are the
@@ -99,11 +86,6 @@ objc2-app-kit = { version = "0.3", features = [
 ] }
 objc2-foundation = { version = "0.3", features = ["NSError", "NSString"] }
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }
-
-[build-dependencies]
-# `build.rs` parses every locale's FTL and generates the typed accessors from
-# the English source (`eidola-i18n`'s codegen, shared with the mobile app).
-eidola-i18n = { path = "../eidola-i18n", default-features = false, features = ["codegen"] }
 
 [dev-dependencies]
 # app-core's test seams for behavior tests over a real core (a fixture model

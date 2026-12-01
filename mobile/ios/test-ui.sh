@@ -7,8 +7,8 @@
 #   - the first run on a fresh install: an account created under the terms the consent page
 #     rendered, its credentials, the plans, a checkout handed to the system browser, the balance
 #     read again on coming back;
-#   - a whole conversation (a new conversation, the keyboard, a streamed answer with its
-#     reasoning, markdown, a reply branch, scrolling, the Library, an untouched one not kept);
+#   - the shared space view (the keyboard, markdown answers, forks and swipes,
+#     floating/docking/resizing drafts, the minimap, inspector and draft retention);
 #   - settings applied live (the night palette, the text size), the wallet, About, the licences;
 #   - a cold relaunch at night;
 #   - the update: approved, restarted into and confirmed; a broken one falling back; the way

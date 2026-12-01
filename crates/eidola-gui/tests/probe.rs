@@ -1311,6 +1311,7 @@ fn open_view<V: gpui::Render + 'static>(
     cx.update(|cx| {
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
+        eidola_gui::install_host_services(cx);
 
         let mut inner: Option<Entity<V>> = None;
         let window = cx
@@ -8345,9 +8346,12 @@ fn record_spend_group_header_is_a_readable_node(cx: &mut TestAppContext) {
 /// can be asserted against the tree itself; this scan is the gate.
 #[test]
 fn self_annotating_widgets_opt_out_of_their_own_a11y_nodes() {
-    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut offenders = Vec::new();
-    let mut stack = vec![src_root];
+    let mut stack = vec![
+        crate_root.join("src"),
+        crate_root.join("../eidola-gui-common/src"),
+    ];
     let mut seen = 0usize;
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
@@ -9727,7 +9731,7 @@ fn a_brief_wears_no_backend_and_an_answer_still_does(cx: &mut TestAppContext) {
 /// and that is the half that was missing.
 #[test]
 fn the_acting_gates_cells_re_drive_its_loading() {
-    let source = include_str!("../src/space_view/mod.rs");
+    let source = include_str!("../../eidola-gui-common/src/space_view/mod.rs");
     for store in ["stores.participants", "stores.space_settings"] {
         let at = source
             .find(&format!("cx.observe(&{store},"))

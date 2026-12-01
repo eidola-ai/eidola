@@ -59,6 +59,7 @@ SPDX-License-Identifier = "GPL-3.0-only"
 path = [
     "crates/eidola-app-core/**",
     "crates/eidola-mobile/**",
+    "crates/eidola-gui-common/**",
     "crates/eidola-theme/**",
     "crates/eidola-i18n/**",
 ]

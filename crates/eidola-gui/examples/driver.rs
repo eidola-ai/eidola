@@ -3714,6 +3714,7 @@ mod driver {
         let mut cx = VisualTestAppContext::with_asset_source(platform, Arc::new(Assets));
         cx.update(|cx| {
             gpui_component::init(cx);
+            eidola_gui::install_host_services(cx);
             eidola_gui::theme::install(cx);
             // The real app's keymap, so simulated keystrokes resolve identically
             // (⌘↩ submit, ⌥⌘M picker, editor motion …). App-global action

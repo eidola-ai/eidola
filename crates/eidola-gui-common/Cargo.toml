@@ -1,0 +1,45 @@
+[package]
+name = "eidola-gui-common"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+license = "GPL-3.0-only"
+
+[features]
+default = []
+desktop = ["eidola-app-core/desktop", "tokio/signal", "tokio/time", "tokio/net", "tokio/rt"]
+
+[dependencies]
+eidola-app-core = { path = "../eidola-app-core", default-features = false }
+eidola-theme = { path = "../eidola-theme" }
+eidola-i18n = { path = "../eidola-i18n", features = ["runtime"] }
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui-component = "=0.12.0"
+gpui-markdown-editor = { path = "../gpui-markdown-editor" }
+fluent-bundle = "0.16"
+sys-locale = "0.3"
+unic-langid = "0.9"
+serde_json = "1"
+rand_core = { version = "0.6", features = ["getrandom"] }
+tokio = { version = "1", default-features = false, features = ["sync", "io-util"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
+web-time = "1"
+
+[build-dependencies]
+eidola-i18n = { path = "../eidola-i18n", default-features = false, features = ["codegen"] }
+
+[dev-dependencies]
+eidola-app-core = { path = "../eidola-app-core", default-features = false, features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
+
+# Standalone native tests use the same shader path as the desktop app and
+# mobile tests; testing this crate must not depend on building the GUI too.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["runtime_shaders"] }
+
+[package.metadata.eidola]
+licence = "LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission"

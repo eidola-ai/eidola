@@ -29,10 +29,10 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
-use super::conversation::now_ms;
 use super::i18n::msg;
 use super::loadable::Loadable;
 use super::nav::{Dest, NavEvent};
+use super::now_ms;
 use super::probe::Probe as _;
 use super::stores::Stores;
 use super::widgets::{

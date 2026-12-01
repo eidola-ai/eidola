@@ -4,19 +4,19 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 
 ## Store / view boundary
 
-- Views never call `AppCore` directly; they observe `src/stores/` (`Stores` in `AppGlobal`) and call store methods (`src/bridge.rs`).
+- Views never call `AppCore` directly; they observe `../eidola-gui-common/src/stores/` (`Stores` in `AppGlobal`) and call store methods (`../eidola-gui-common/src/bridge.rs`).
 - `stores::install_bus_bridge` is the one sanctioned `.detach()` for domain plumbing (`BusBridge::quiesce()` stops dispatch on quit); `theme::wire_config`'s clock is the other app-lifetime task.
 - **Mandatory `gpui_component::Root`:** Wrap every window root (`chrome::themed_root`) before `cx.open_window`; `gpui_component::Input` panics without it.
 - Utility windows are `AppGlobal` singletons; space windows are lenses over shared `Entity<Space>`.
 
-## SpaceView (`src/space_view/`)
+## SpaceView (`../eidola-gui-common/src/space_view/`)
 
 - Recursively nested scrollers (vertical root→leaf, horizontal branch snap) + minimap, composer, find bar, inspector.
 - **Virtualization & height cache (`layout.rs`):** Only viewport ± `VIRT_MARGIN` posts mount `MarkdownEditor`; cache keys on `(body_width, font_scale)`, not raw width; compact settled posts reserve action-row height.
 - **Warm pass:** `warm_remaining` briefly mounts unmeasured on-path posts for prepaint measurement (never off-branch siblings).
 - **Identity & motion:** `PostData::item_id` forwards drafts/focus across edited action IDs. Programmatic jumps use `PageGlide`; gestures/keyboard nav cancel glides.
 
-## App lifecycle, IPC & proxy (`src/lifecycle.rs`, `src/ipc.rs`, `src/proxy.rs`)
+## App lifecycle, IPC & proxy (`src/lifecycle.rs`, `src/ipc.rs`, `../eidola-gui-common/src/proxy.rs`)
 
 - **macOS two-tier quit:** Stays `Regular` at zero windows (⌘N works). **⌘Q** retires to `Accessory` (deferred close; keeps status item, stores, engines, IPC, proxy alive); **Status menu ▸ Quit** (`QuitApp`) runs full shutdown. `base_window_options` restores `Regular` on open.
 - **Linux:** Windowed launches quit on last window (no tray); long-lived mode is `--windowless` (`SIGTERM`/`SIGINT` → `cx.quit()`).
@@ -30,9 +30,9 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 - `font_scale` scales `UI_FONT_SIZE` and `prose_style`; single-line `Input`s need `.py(theme::INPUT_PY)`.
 - `apply` syncs `NSAppearance`; `observe_window_appearance` defers a tick for GNOME portal `RefCell` safety.
 
-## Localization (`locales/`, `build.rs`, `crates/eidola-i18n`)
+## Localization (`../eidola-gui-common/locales/`, `../eidola-gui-common/build.rs`, `crates/eidola-i18n`)
 
-- **Compile-time Fluent only — never runtime-loaded.** `build.rs` embeds `locales/<tag>/*.ftl` as typed `i18n::msg::*` accessors (security boundary: binary hash is trust root).
+- **Compile-time Fluent only — never runtime-loaded.** The shared crate's `build.rs` embeds its `locales/<tag>/*.ftl` as typed `i18n::msg::*` accessors (security boundary: binary hash is trust root).
 - `eidola-i18n` validates FTL, canonical tags, IDs, variables, cycles, and Fluent's 100-placeable limit; `-fixed-` terms cannot be overridden.
 
 ## macOS UX & `.app` bundling
@@ -57,5 +57,5 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 
 - **CI (`cargo test -p eidola-gui`):** `tests/behavior.rs`, `tests/stores.rs` (bind `Backing` guard to drain tokio), `tests/probe.rs` (AccessKit + opt-out scan).
 - **Local macOS:** `tests/visual.rs` (`just render-snapshots[-update]`), `examples/driver.rs` (`just driver`), `crates/eidola-gui/manual-verification.md`.
-- **Probes (`src/probe.rs`):** Annotate interactive UI with `.probe` (`probe_delegating`, `probe_value`, `probe_bounds`), derive shared IDs from `name_prefix`, and take the thread-local RAII guard.
+- **Probes (`../eidola-gui-common/src/probe.rs`):** Annotate interactive UI with `.probe` (`probe_delegating`, `probe_value`, `probe_bounds`), derive shared IDs from `name_prefix`, and take the thread-local RAII guard.
 - **Widgets & caveats:** Hoisted (`Button`, `Checkbox`): `RoleOverride::Presentational` + `.tab_stop(false)` (`aria_toggled`). Focus-bearing (`Input`, `Textarea`, `Switch`): label right after construction inside `probe_bounds`. Never add `Role::Heading` (broken on `accesskit_macos`). Put `Role::List`/roving focus on `uniform_list`'s container with `aria_position_in_set`/`aria_size_of_set` on rows; hand focus back on unmount/prune.

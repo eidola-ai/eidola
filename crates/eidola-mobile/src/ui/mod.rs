@@ -3,17 +3,15 @@
 //!
 //! - [`app`]: boot, the screen stack ([`nav`]), the frame that avoids the
 //!   notch and keyboard, and the bundle's confirmation after its first frame.
-//! - [`stores`] / [`conversation`] / [`account_store`] / [`update_store`]:
-//!   the domain state (the Library index, one entity per space, the account
-//!   and wallet, the self-update) and the bus bridge that keeps it true.
+//! - [`stores`]: the shared GUI's Library/Space entities, together with
+//!   mobile [`account_store`] and [`update_store`] services.
 //! - [`host`]: what the interface asks of the shell and the page.
-//! - [`library`], [`conversation_view`], [`composer`]: the conversations.
+//! - [`library`], [`conversation_view`]: navigation around the shared SpaceView.
 //! - [`onboarding`], [`settings`], [`account_view`], [`purchase`],
 //!   [`appearance`], [`updates_view`], [`about`]: the first run, and
 //!   everything else a reader needs; [`widgets`] their shared pieces.
 //! - [`theme`], [`i18n`]: the shared Circadian look and the compile-time
 //!   locales, wired to this app.
-//! - [`errors`]: typed errors become words at render.
 //! - [`probe`]: roles and labels, and the development bundle's probe mirror.
 //!
 //! The interface is target-independent; only its entry point (`crate::web`)
@@ -24,11 +22,7 @@ pub mod account_store;
 pub mod account_view;
 pub mod app;
 pub mod appearance;
-pub mod branch;
-pub mod composer;
-pub mod conversation;
 pub mod conversation_view;
-pub mod errors;
 pub mod host;
 pub mod i18n;
 pub mod library;
@@ -59,7 +53,6 @@ pub const TOUCH: Pixels = px(44.);
 gpui_kit_assets::icon_assets!(
     pub Icons,
     [
-        ArrowUp,
         Check,
         ChevronDown,
         ChevronLeft,
@@ -69,7 +62,6 @@ gpui_kit_assets::icon_assets!(
         EyeOff,
         Minus,
         Plus,
-        Reply,
         Settings,
         SquarePen
     ]
@@ -78,9 +70,27 @@ gpui_kit_assets::icon_assets!(
 /// Initialise the libraries, the theme and the source locale. Before the
 /// window opens.
 pub fn init(cx: &mut App) {
+    #[cfg(feature = "dev")]
+    eidola_gui_common::probe::set_probes_enabled(true);
     gpui_component::init(cx);
     gpui_markdown_editor::init(cx);
     theme::install(cx);
+    use eidola_gui_common::actions::{FindInSpace, ToggleInspector};
+    use gpui_markdown_editor::secondary_key_binding;
+    cx.bind_keys([
+        gpui::KeyBinding::new(
+            "cmd-alt-i",
+            gpui::Unbind("inspector::ToggleInspector".into()),
+            None,
+        ),
+        gpui::KeyBinding::new(
+            "ctrl-shift-i",
+            gpui::Unbind("inspector::ToggleInspector".into()),
+            None,
+        ),
+        secondary_key_binding("secondary-alt-i", ToggleInspector, None, cx),
+        secondary_key_binding("secondary-f", FindInSpace, None, cx),
+    ]);
 }
 
 /// Open the app's window over `boot`.
@@ -100,7 +110,7 @@ pub fn open_window(boot: app::Boot, preferred_languages: Vec<String>, cx: &mut A
 /// to localize.
 pub fn fmt_when(ms: i64) -> SharedString {
     let (y, mo, d, h, mi) = local_parts(ms);
-    let (ty, tmo, td, _, _) = local_parts(conversation::now_ms());
+    let (ty, tmo, td, _, _) = local_parts(now_ms());
     if (y, mo, d) == (ty, tmo, td) {
         format!("{h:02}:{mi:02}").into()
     } else {
@@ -138,5 +148,20 @@ fn local_parts(ms: i64) -> (i64, i64, i64, i64, i64) {
         let m = if mp < 10 { mp + 3 } else { mp - 9 };
         let y = yoe + era * 400 + i64::from(m <= 2);
         (y, m, d, rem / 3600, rem % 3600 / 60)
+    }
+}
+
+/// Unix milliseconds, using the browser clock on wasm (std's clock cannot run there).
+pub(crate) fn now_ms() -> i64 {
+    #[cfg(target_family = "wasm")]
+    {
+        js_sys::Date::now() as i64
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64
     }
 }

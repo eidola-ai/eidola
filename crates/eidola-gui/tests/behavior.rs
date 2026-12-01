@@ -3159,6 +3159,7 @@ fn open_view<V: gpui::Render + 'static>(
         // colour-bearing assertions match production.
         gpui_component::init(cx);
         eidola_gui::theme::install(cx);
+        eidola_gui::install_host_services(cx);
 
         let mut inner: Option<Entity<V>> = None;
         let window = cx
@@ -3246,6 +3247,14 @@ fn open_floating_composer_scene(
     cx: &mut TestAppContext,
     space_id: &str,
 ) -> (AnyWindowHandle, Entity<SpaceView>, VisualTestContext) {
+    open_floating_composer_for_target(cx, space_id, false)
+}
+
+fn open_floating_composer_for_target(
+    cx: &mut TestAppContext,
+    space_id: &str,
+    mobile: bool,
+) -> (AnyWindowHandle, Entity<SpaceView>, VisualTestContext) {
     use eidola_app_core::{PostBlock, PostNode, PostParticipant};
     let post = |aid: &str, parent: Option<&str>, user: bool| PostNode {
         action_id: aid.into(),
@@ -3293,7 +3302,22 @@ fn open_floating_composer_scene(
         .collect();
 
     let stores = stub_stores_with_config(cx);
-    let (window, view) = open_space(cx, &stores, Some(space_id.into()));
+    let (window, view) = if mobile {
+        open_view(cx, |window, cx| {
+            cx.new(|cx| {
+                SpaceView::new_mobile(
+                    stores.clone(),
+                    Some(space_id.into()),
+                    WindowInput::new(cx),
+                    px(0.),
+                    window,
+                    cx,
+                )
+            })
+        })
+    } else {
+        open_space(cx, &stores, Some(space_id.into()))
+    };
     view.update(cx, |v, cx| {
         v.space()
             .update(cx, |s, cx| s.set_post_tree_for_test(nodes, cx));
@@ -4080,6 +4104,101 @@ fn space_post_only_appends_user_without_streaming(cx: &mut TestAppContext) {
         let space = v.space().read(cx);
         assert!(!space.is_streaming(), "post-only does not stream");
         assert_eq!(space.messages()[0].message.content, "just save this");
+    });
+}
+
+/// The durable write can refuse a gesture the view accepted. Its receipt
+/// returns the same editor and uncompacted reference ordinals only to the
+/// sending window; the other lens must never gain a copy of private words.
+#[gpui::test]
+fn space_post_persistence_refusal_restores_only_the_sending_editor(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let core =
+        std::sync::Arc::new(AppCore::new(dir.path().into(), dir.path().join("data")).unwrap());
+    let id = core.runtime().block_on(core.create_space(None)).unwrap().id;
+    let stores = cx.update(|cx| Stores::for_test(core.clone(), cx));
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    let (window, sender) = open_space(cx, &stores, Some(id.clone()));
+    let (_, other) = open_space(cx, &stores, Some(id));
+    cx.update_window(window, |_, window, cx| {
+        sender.update(cx, |v, cx| {
+            v.seed_draft_quote_for_test(
+                None,
+                "Keep my words {{ embed 7 }}",
+                vec![(7, "Source", "missing passage")],
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    let original = sender.read_with(cx, |v, _| v.composer_state_for_test().unwrap());
+    dispatch_space_action(&sender, window, cx, Send);
+    wait_until(cx, "the stale quote is refused", |cx| {
+        sender.read_with(cx, |v, cx| v.error_for_test(cx).is_some())
+    });
+    sender.read_with(cx, |v, cx| {
+        let restored = v
+            .composer_state_for_test()
+            .expect("the refused draft is active again");
+        assert_eq!(
+            restored.entity_id(),
+            original.entity_id(),
+            "editor identity and selection survive"
+        );
+        assert_eq!(restored.read(cx).value(), "Keep my words {{ embed 7 }}");
+        assert_eq!(
+            v.active_draft_references_for_test(),
+            vec![(7, "missing passage".into())]
+        );
+    });
+    other.read_with(cx, |v, cx| {
+        assert!(
+            v.composer_state_for_test().is_none(),
+            "another window did not submit this draft"
+        );
+        assert!(
+            v.tail_draft_state_for_test()
+                .is_none_or(|editor| editor.read(cx).is_empty())
+        );
+    });
+}
+
+/// A committed post followed by a failed read/turn is already durable. Its
+/// old composer must never be resurrected and offered for a duplicate send.
+#[gpui::test]
+fn space_post_persistence_success_is_not_undone_by_a_later_failure(cx: &mut TestAppContext) {
+    let stores = stub_stores_with_config(cx);
+    let (window, view) = open_space(cx, &stores, None);
+    set_space_composer_text(&view, window, cx, "Already saved");
+    dispatch_space_action(&view, window, cx, PostOnly);
+    cx.run_until_parked();
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    space.update(cx, |s, cx| {
+        s.apply_chat_failure_for_test(
+            AppError::Internal {
+                message: "post-commit transcript read failed".into(),
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        assert!(v.error_for_test(cx).is_some());
+        assert!(
+            v.composer_state_for_test().is_none(),
+            "the saved post stays consumed"
+        );
+        assert!(
+            v.tail_draft_state_for_test()
+                .is_none_or(|editor| editor.read(cx).is_empty())
+        );
+        assert_eq!(
+            v.space().read(cx).messages()[0].message.content,
+            "Already saved"
+        );
     });
 }
 
@@ -6098,6 +6217,74 @@ fn space_composer_resize_drag_pins_exact_height_and_reverts_on_deactivate(cx: &m
             "the fraction survives deactivation ({} vs {pinned})",
             v.composer_fraction_for_test()
         );
+    });
+}
+
+#[gpui::test]
+fn space_mobile_composer_see_in_context_docks_a_tall_resized_draft(cx: &mut TestAppContext) {
+    let (window, view, mut vcx) = open_floating_composer_for_target(cx, "mobile-dock", true);
+    const WIN: f32 = 722.0;
+    vcx.simulate_resize(gpui::size(px(390.), px(WIN)));
+    set_space_composer_text(
+        &view,
+        window,
+        &mut vcx,
+        &"A draft long enough to fill its floating viewport.\n".repeat(40),
+    );
+    vcx.run_until_parked();
+    for _ in 0..2 {
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    view.update(&mut vcx, |v, cx| {
+        v.scroll_page_to_top_for_test();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let editor = view
+        .read_with(&vcx, |v, _| v.composer_state_for_test())
+        .expect("the mobile draft is active");
+    let original_height = view.read_with(&vcx, |v, _| {
+        assert!(v.composer_overlayed_for_test());
+        v.composer_float_bar_h_for_test(WIN)
+    });
+    assert!((original_height - WIN * 0.5).abs() < 1.0);
+
+    // The physical phone failure: an 80px upward drag crosses 60% of the
+    // viewport, so the floating bar now starts above the old 40% home target.
+    view.update(&mut vcx, |v, cx| {
+        v.begin_composer_resize_for_test(400.0, WIN, cx);
+        v.move_composer_resize_for_test(320.0, WIN, cx);
+        v.end_composer_resize_for_test(cx);
+    });
+    vcx.run_until_parked();
+    view.read_with(&vcx, |v, _| {
+        assert!(v.composer_overlayed_for_test());
+        assert!(v.composer_sizing_is_exact_for_test());
+        let resized = v.composer_float_bar_h_for_test(WIN);
+        assert!((resized - original_height - 80.0).abs() < 1.0);
+        assert!(resized > WIN * 0.6);
+    });
+
+    vcx.update(|window, cx| view.update(cx, |v, cx| v.dock_active_draft_for_test(window, cx)));
+    view.update(&mut vcx, |v, _| v.drive_page_glide_for_test(1.0));
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    view.read_with(&vcx, |v, _| {
+        assert!(
+            !v.composer_overlayed_for_test(),
+            "See in context must dock a resized draft, not leave its floating controls visible"
+        );
+        assert_eq!(
+            v.composer_state_for_test().unwrap().entity_id(),
+            editor.entity_id()
+        );
+        assert!(
+            v.composer_sizing_is_exact_for_test(),
+            "docking keeps the user's resize"
+        );
+        assert!(v.composer_scroll_offset_y_for_test().abs() < 1.0);
     });
 }
 
@@ -25480,7 +25667,7 @@ fn space_a_covering_panel_hands_back_from_a_control_inside_it(cx: &mut TestAppCo
 fn the_find_maps_column_carries_both_scroll_indicators(_cx: &mut TestAppContext) {
     let src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/space_view/find_overlay.rs"
+        "/../eidola-gui-common/src/space_view/find_overlay.rs"
     ))
     .expect("the overlay's source");
     for axis in ["vertical_floating", "horizontal_floating"] {

@@ -4,7 +4,8 @@
 # 10.0.2.2), which trusts the local dev stack's gateway behind its attesting shim
 # (tools/account_stack.sh) and takes its update from a fixture release (tools/update_fixtures.py),
 # driven by real taps and typing (`adb shell input`) through the first run with a new account and
-# a checkout in the browser, a whole conversation, settings applied live, the system back
+# a checkout in the browser, the shared space view (forks, swipes, draft docking and minimap),
+# settings applied live, the system back
 # gesture, a cold relaunch and the update (approved, fallen back from, reverted); the elements
 # found by probe name in the WebView's accessibility tree. Screenshots and a screen recording go
 # to OUT (default build/ui). Needs docker (the database).

@@ -328,9 +328,9 @@ pub fn grouped_digest(digest: &str) -> SharedString {
         .into()
 }
 
-/// A one-line text field on the markdown editor (the composer's field, so
-/// the system keyboard and its input methods behave the same way): the touch
-/// that lands in it asks for the keyboard.
+/// A one-line text field using the same markdown editor as the shared draft,
+/// so the system keyboard and its input methods behave the same way. A touch
+/// inside the field asks for the keyboard.
 pub struct TextField {
     editor: Entity<MarkdownEditorState>,
     _editor: Subscription,

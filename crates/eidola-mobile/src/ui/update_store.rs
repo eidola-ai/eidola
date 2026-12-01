@@ -18,6 +18,7 @@
 //! typed (the release, the claims, the error), and the screen words it.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use eidola_app_core::AppCore;
 use eidola_app_core::error::AppError;
@@ -101,7 +102,7 @@ impl Offer {
 }
 
 pub struct UpdateStore {
-    core: Rc<AppCore>,
+    core: Arc<AppCore>,
     host: Rc<dyn Host>,
     display: UpdateDisplay,
     /// The verified release the display offers; only [`Self::approve`]
@@ -120,7 +121,7 @@ pub struct UpdateStore {
 }
 
 impl UpdateStore {
-    pub fn new(core: Rc<AppCore>, host: Rc<dyn Host>, cx: &mut Context<Self>) -> Self {
+    pub fn new(core: Arc<AppCore>, host: Rc<dyn Host>, cx: &mut Context<Self>) -> Self {
         let mut store = Self {
             core,
             host,

@@ -13,6 +13,7 @@ use eidola_app_core::updater::mobile::PendingBundleUpdate;
 use eidola_app_core::{AppCore, DEFAULT_TEMPLATE_ID, NewTemplateParticipant};
 use serde::Deserialize;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::fixture::{StagedRelease, staged_evidence};
 use crate::ui::host::CheckUpdate;
@@ -86,7 +87,7 @@ fn pem_der(pem: &str) -> Result<Vec<u8>, base64::DecodeError> {
 /// the real bundle reader decides what it offers, and the approval the real
 /// download, checks and staging.
 pub fn fixture_update_check(url: String) -> CheckUpdate {
-    Rc::new(move |core: Rc<AppCore>| {
+    Rc::new(move |core: Arc<AppCore>| {
         let url = url.clone();
         Box::pin(async move {
             let fetcher = core

@@ -43,6 +43,7 @@ impl Global for ThemeState {}
 /// neutral palettes under the webview's appearance. After
 /// `gpui_component::init`.
 pub fn install(cx: &mut App) {
+    eidola_gui_common::theme::set_prose_monospace(MONO_FAMILY.into(), cx);
     if let Err(e) = eidola_theme::load_fonts(cx) {
         log::error!("failed to register Newsreader fonts: {e}");
     }
@@ -129,6 +130,8 @@ pub fn apply_fixed(mode: ThemeMode, cx: &mut App) {
 
 /// Point the theme's UI and mono families at faces the bundle carries.
 fn use_bundled_faces(cx: &mut App) {
+    eidola_gui_common::theme::set_font_scale(font_scale(cx), cx);
+    eidola_gui_common::theme::snapshot_ring_colors(cx);
     let theme = Theme::global_mut(cx);
     theme.font_family = UI_FAMILY.into();
     theme.mono_font_family = MONO_FAMILY.into();
@@ -171,10 +174,11 @@ pub fn font_scale(cx: &App) -> f32 {
         .unwrap_or(eidola_app_core::config::FONT_SCALE_DEFAULT)
 }
 
-/// The prose style every post body and the composer share — the desktop
-/// app's, at this app's type scale, so a post reads as what was typed.
+/// Prose for the mobile account and onboarding screens, including their
+/// document readers and text fields. The shared SpaceView supplies its own
+/// post and draft typography from `eidola-gui-common`.
 ///
-/// **One difference, for the phone's width**: a gentler heading ramp (h1 1.5×,
+/// These compact screens use a gentler heading ramp (h1 1.5×,
 /// h2 1.3×, h3 1.15×, h4–h6 1.05× the body, against the desktop's 2.5× / 1.75×
 /// / 1.25× / 1.125×), so a heading does not take the screen from the words
 /// beneath it. Size still carries the hierarchy, at the desktop's uniform
