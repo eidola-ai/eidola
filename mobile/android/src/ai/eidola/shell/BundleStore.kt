@@ -51,7 +51,7 @@ class BundleStore(private val dir: File, private val assets: AssetManager) {
     @Volatile private var serving = Serving(EMBEDDED, true)
 
     init {
-        versions.mkdirs()
+        Durable.makeDirectory(versions)
         try {
             state = StoreState.fromJson(JSONObject(File(dir, "state.json").readText()))
         } catch (_: Exception) {

@@ -91,9 +91,11 @@ class Edge(BaseHTTPRequestHandler):
                 LAST_SECRET["sha256"] = hashlib.sha256(secret.encode()).hexdigest()
         if self.command == "GET" and path == "/_stub/secret-sha256":
             with LOCK:
-                return self.reply(200, {"sha256": LAST_SECRET["sha256"]})
+                self.reply(200, {"sha256": LAST_SECRET["sha256"]})
+                return
         if self.command == "GET" and path == "/v1/prices":
-            return self.reply(200, {"data": PLANS})
+            self.reply(200, {"data": PLANS})
+            return
         if self.command == "POST" and path == "/v1/account/terms":
             with LOCK:
                 refuse = REFUSE["terms"] > 0
@@ -101,20 +103,25 @@ class Edge(BaseHTTPRequestHandler):
                     REFUSE["terms"] -= 1
                     NEEDS_TERMS.add(who)
             if refuse:
-                return self.reply(503, {"error": {"message": "the stand-in refused this submission"}})
+                self.reply(503, {"error": {"message": "the stand-in refused this submission"}})
+                return
         if self.command == "POST" and path == "/v1/account/checkout":
             with LOCK:
                 gated = who in NEEDS_TERMS
             if gated:
-                return self.reply(428, {"error": {"message": "terms acceptance required"}})
+                self.reply(428, {"error": {"message": "terms acceptance required"}})
+                return
             price = json.loads(body or b"{}").get("price_id", "")
             if price not in CREDITS:
-                return self.reply(400, {"error": {"message": "unknown price"}})
+                self.reply(400, {"error": {"message": "unknown price"}})
+                return
             with LOCK:
                 BOUGHT.setdefault(who, []).append(price)
-            return self.reply(200, {"checkout_url": f"https://example.com/?eidola-dev-checkout={price}"})
+            self.reply(200, {"checkout_url": f"https://example.com/?eidola-dev-checkout={price}"})
+            return
         if self.command == "GET" and path == "/v1/account/subscription":
-            return self.reply(200, {"state": "none"})
+            self.reply(200, {"state": "none"})
+            return
         resp, data = self.forward(body)
         if self.command == "POST" and path == "/v1/account/terms" and resp.status < 300:
             with LOCK:

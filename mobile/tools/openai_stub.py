@@ -153,6 +153,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(f"{len(done):x}\r\n".encode() + done + b"\r\n0\r\n\r\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
+            # The client stopped reading mid-stream (a cancelled turn): nothing is left to send.
             pass
 
 
