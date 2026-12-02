@@ -1,38 +1,32 @@
-//! Release officer tooling. The two release subcommands run in order on a tag
-//! that has already been pushed and built by CI:
+//! Release officer tooling. A release is attested by the release tool
+//! built from the release it follows (`release.rs`), so the trust
+//! constants, templates and policy compiled into this binary are the ones
+//! its clients embed. The two release subcommands run on a tag CI has
+//! already built and signed:
 //!
-//! 1. `release-tool verify <tag>` — fetches the CI-built
-//!    `artifact-manifest.json` + Sigstore bundle from the GitHub release,
-//!    verifies the bundle against the embedded trust root, compares the
-//!    CI manifest against the committed manifest byte-for-byte, and opens
-//!    the diff against the prior release tag for human review.
+//! 1. `release-tool verify <tag>` identifies the release from its CI-signed
+//!    `artifact-manifest.json`, checks CI's signature against this build's
+//!    pin, requires the manifest regenerated in the release checkout to
+//!    equal it byte for byte, and checks this build is the one to attest
+//!    it.
 //!
-//! 2. `release-tool attest <tag>` — interactively walks every claim in
-//!    `attestation-templates.json` (as committed at the *previous*
-//!    release tag — the copy installed clients verify against),
-//!    rendering each from the engineer's
-//!    inputs. Each claim requires typing the word `yes` to affirm; anything
-//!    else aborts. On full affirmation, signs the attestation file via
-//!    `cosign sign-blob --key <ref>` (where `<ref>` is a local PEM, a
-//!    PKCS#11 URI for a YubiKey/SmartCard, or any cosign-supported KMS
-//!    URI), which posts the signature to Sigstore Rekor as a
-//!    `hashedrekord` v0.0.1 entry and emits a Sigstore Bundle v0.3.
-//!    `release-tool` uploads the attestation JSON + bundle + the
-//!    `release.json` URL index to the GitHub release and marks it as
-//!    latest. See `docs/trust-root.md`.
+//! 2. `release-tool attest <tag>` does the same, then walks every claim in
+//!    the templates this build carries. Each claim requires typing `yes`.
+//!    On full affirmation it signs the attestation with
+//!    `cosign sign-blob --key <ref>` (a local PEM, a PKCS#11 URI for a
+//!    YubiKey/SmartCard, or a KMS URI), which posts a `hashedrekord` entry
+//!    to Rekor, signs the release transition the same way, uploads the
+//!    attestation, its bundle and `release.json` to the GitHub release, and
+//!    marks it latest. See `docs/trust-root.md`.
 //!
-//! Both CI and engineer sides ride the same Rekor entry shape:
-//! `hashedrekord` v0.0.1. They differ only in the publicKey arm — CI
-//! has a Fulcio keyless leaf cert; engineer has a PKIX
-//! SubjectPublicKeyInfo whose `sha256` fingerprint is pinned by
-//! `TRUSTED_ATTESTANT_FINGERPRINTS`. The Rekor v2 transition keeps
-//! `hashedrekord` (rekord and the SSH PKI are being retired), so this
-//! shape is forward-compatible.
+//! The tool reads no git history: which release it attests, and from
+//! which, is recorded in the signed manifest. `just release-verify` and
+//! `just release-attest` build it from the right tag.
 //!
 //! `apple detach|apply|inspect` are local, cross-platform operations over the
 //! detached Apple-signature contract. They invoke no Apple tools.
 //!
-//! The release workflow shells out to `gh`, `cosign`, and `git`. All must be on PATH. For
+//! The release workflow shells out to `gh` and `cosign`, which must be on PATH. For
 //! local PEM cosign keys the engineer also needs `COSIGN_PASSWORD` in
 //! the environment; for PKCS#11 / KMS keys, the device or KMS handles
 //! its own auth (PIN, IAM, ...).
@@ -44,12 +38,11 @@ use clap::{Parser, Subcommand};
 
 mod apple_verify;
 mod attest;
-mod chain;
+mod github;
 mod manifest;
 mod pkcs11;
-mod preflight;
-mod previous;
 mod provenance;
+mod release;
 mod trust;
 mod verify;
 
@@ -60,9 +53,16 @@ mod verify;
     version
 )]
 struct Cli {
-    /// Override the GitHub repo (default: parsed from `git config remote.origin.url`).
+    /// The GitHub repo releases are published to (default: the one this
+    /// build's clients discover releases in).
     #[arg(long, global = true, env = "EIDOLA_RELEASE_REPO")]
     repo: Option<String>,
+
+    /// The checkout of the release's tag, holding the
+    /// `artifact-manifest.json` regenerated from it (default: the current
+    /// directory).
+    #[arg(long, global = true)]
+    release_checkout: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -70,7 +70,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Verify CI's signed artifact-manifest.json and review the diff.
+    /// Identify the release and check everything `attest` relies on.
     Verify {
         /// The release tag, e.g. `v0.5.0`.
         tag: String,
@@ -118,14 +118,6 @@ enum Command {
         /// `the State of California, United States`).
         #[arg(long, env = "EIDOLA_ATTESTANT_JURISDICTION")]
         jurisdiction: String,
-
-        /// Escape hatch: sign from this templates file instead of the
-        /// ones committed at the previous release tag. Installed clients
-        /// verify against the templates embedded at the previous release,
-        /// so anything else produces a release they reject — use only for
-        /// a deliberate chain-breaking release.
-        #[arg(long)]
-        templates: Option<PathBuf>,
 
         /// The reproducible unsigned macOS container, whose sha256
         /// `artifact-manifest.json` records. Required together with
@@ -293,7 +285,9 @@ fn main() -> Result<()> {
         Command::Provenance(cmd) => {
             // Needs the workspace (for trust-constants.json and the default
             // provenance directory) but not a GitHub repo.
-            let workspace_root = workspace_root()?;
+            let workspace_root = cli
+                .release_checkout
+                .map_or_else(std::env::current_dir, Ok)?;
             match cmd {
                 ProvenanceCommand::Check { dir } => provenance::check(provenance::CheckArgs {
                     workspace_root,
@@ -318,29 +312,24 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Verify { tag } => {
-            let workspace_root = workspace_root()?;
-            let repo = resolve_repo(cli.repo.as_deref(), &workspace_root)?;
-            verify::run(verify::Args {
-                workspace_root,
-                repo,
-                tag,
-            })
-        }
+        Command::Verify { tag } => verify::run(verify::Args {
+            release_checkout: cli
+                .release_checkout
+                .map_or_else(std::env::current_dir, Ok)?,
+            repo: resolve_repo(cli.repo.as_deref())?,
+            tag,
+        }),
         Command::Attest {
             tag,
             cosign_key,
             attestant_id,
             attestant_name,
             jurisdiction,
-            templates,
             apple_unsigned_artifact,
             apple_signature_bundle,
             apple_shipped_artifact,
             dry_run,
         } => {
-            let workspace_root = workspace_root()?;
-            let repo = resolve_repo(cli.repo.as_deref(), &workspace_root)?;
             // `requires_all` above makes the three arrive together or not
             // at all, so the triple is either whole or absent here.
             let apple = match (
@@ -358,14 +347,15 @@ fn main() -> Result<()> {
                 _ => None,
             };
             attest::run(attest::Args {
-                workspace_root,
-                repo,
+                release_checkout: cli
+                    .release_checkout
+                    .map_or_else(std::env::current_dir, Ok)?,
+                repo: resolve_repo(cli.repo.as_deref())?,
                 tag,
                 cosign_key,
                 attestant_id,
                 attestant_name,
                 jurisdiction,
-                templates_override: templates,
                 apple,
                 dry_run,
             })
@@ -373,43 +363,24 @@ fn main() -> Result<()> {
     }
 }
 
-fn workspace_root() -> Result<PathBuf> {
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .context("running `git rev-parse --show-toplevel`")?;
-    if !out.status.success() {
-        bail!(
-            "git rev-parse failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let path = String::from_utf8(out.stdout)
-        .context("git output not utf-8")?
-        .trim()
-        .to_string();
-    Ok(PathBuf::from(path))
-}
-
-fn resolve_repo(override_repo: Option<&str>, workspace_root: &std::path::Path) -> Result<String> {
+/// The repo releases go to: `--repo`, or the one this build's clients
+/// discover releases in.
+fn resolve_repo(override_repo: Option<&str>) -> Result<String> {
     if let Some(r) = override_repo {
         return Ok(r.to_string());
     }
-    let out = std::process::Command::new("git")
-        .current_dir(workspace_root)
-        .args(["config", "--get", "remote.origin.url"])
-        .output()
-        .context("reading `remote.origin.url`")?;
-    if !out.status.success() {
-        bail!(
-            "no `remote.origin.url` configured; pass --repo owner/name (or set EIDOLA_RELEASE_REPO)"
-        );
-    }
-    let url = String::from_utf8(out.stdout)
-        .context("git output not utf-8")?
-        .trim()
-        .to_string();
-    parse_owner_repo(&url).with_context(|| format!("parsing repo from `{url}`"))
+    let url = eidola_app_core::trust_root::UPDATE_RELEASES_URL;
+    parse_owner_repo(url.strip_suffix("/releases").unwrap_or(url))
+        .with_context(|| format!("parsing the repo from `{url}`"))
+}
+
+/// Lowercase hex sha256.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Accept both `git@github.com:owner/repo.git` and

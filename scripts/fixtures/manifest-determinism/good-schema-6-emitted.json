@@ -100,5 +100,8 @@
       "measurement": "cea56f9f4f8440ae96e6e6528a7571f4179a062e7a0919b1021c98dd3bc9f44eeeda321568407130745f80057533c015"
     }
   },
-  "schema_version": 6
+  "previous_release": null,
+  "privacy_guarantees_sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+  "schema_version": 6,
+  "update_policy_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 }

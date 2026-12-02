@@ -1249,8 +1249,20 @@ pub fn attested_claims(manifest: &serde_json::Value) -> Vec<Claim> {
         }
     }
 
+    // The release fields place the release in its chain and name its
+    // policy. They are read by the release tool and checked by the chain
+    // walk's transitions, and they move with every release, so they are
+    // not claims a person is asked to accept.
     for key in obj.keys() {
-        if !matches!(key.as_str(), "schema_version" | "enclave" | "artifacts") {
+        if !matches!(
+            key.as_str(),
+            "schema_version"
+                | "enclave"
+                | "artifacts"
+                | "previous_release"
+                | "privacy_guarantees_sha256"
+                | "update_policy_sha256"
+        ) {
             claims.push(Claim {
                 key: format!("manifest.{key}"),
                 value: "unrecognized field".into(),

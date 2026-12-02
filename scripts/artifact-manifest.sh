@@ -15,6 +15,7 @@ Usage:
   scripts/artifact-manifest.sh record-mobile --bundle-dir DIR --apk PATH [--output PATH] [--artifact-dir DIR]
   scripts/artifact-manifest.sh measure [--config PATH] [--verify-attestations] [--server-enclave-output PATH]
   scripts/artifact-manifest.sh check-complete [--manifest PATH]
+  scripts/artifact-manifest.sh release-fields
   scripts/artifact-manifest.sh verify-full [--partial PATH ...] [--manifest PATH] [--config PATH] [--server-enclave PATH] [--output PATH] [--server-enclave-output PATH] [--verify-attestations]
   scripts/artifact-manifest.sh stamp-config [--metadata-file PATH] [--config PATH]
   scripts/artifact-manifest.sh check-engine-configs [--push] [--metadata-file PATH]
@@ -88,6 +89,18 @@ below that everything is still built and written, and the partial is empty.
   --verify-attestations        Verify the provenance of the CVM release manifest and SEV-SNP
                                IGVM image via Sigstore (requires gh CLI). Fails the command
                                if attestation verification fails.
+
+Every complete manifest (`update`, `verify-full`) carries, beside
+`schema_version`, `artifacts` and `enclave`, the release fields computed from
+this tree (`release_fields` in this script): `previous_release`,
+`privacy_guarantees_sha256` and `update_policy_sha256`. `release-fields` prints
+just those, as one JSON object; `verify-full` holds the committed manifest to
+them. Computing `previous_release` needs the full history and tags. To
+refresh the committed manifest's release fields without rebuilding anything:
+
+  jq -S --argjson f "$(scripts/artifact-manifest.sh release-fields)" '. + $f' \
+    artifact-manifest.json > artifact-manifest.json.new &&
+    mv artifact-manifest.json.new artifact-manifest.json
 EOF
 }
 
@@ -1821,19 +1834,66 @@ write_temp_file() {
   printf '%s\n' "$tmp_file"
 }
 
-merge_partials() {
+# The manifest's release fields, computed from this tree, as one canonical
+# JSON object. The tool that attests the release after this one is built
+# from this one and never checks this tree out, so what it needs from this
+# tree is recorded here, where CI's signature covers it:
+#
+#   previous_release           the release this tree follows: null, or its
+#                              version and the commit its tag names
+#                              (scripts/previous-release.py; needs history
+#                              and tags)
+#   privacy_guarantees_sha256  sha256 of docs/privacy-guarantees.md
+#   update_policy_sha256       the update policy this tree's clients are
+#                              built with (the update-policy-sha256 bin,
+#                              the computation app-core's build.rs makes)
+#
+# MANIFEST_RELEASE_FIELDS, when set, is used instead, as ENCLAVE_MEASUREMENTS
+# is: for composing fixtures (scripts/test-manifest-schema-flip.sh).
+# Returns non-zero rather than exiting, since callers run it in a
+# command substitution, where `set -e` does not reach.
+release_fields() {
+  local previous privacy policy
+  if [[ -n "${MANIFEST_RELEASE_FIELDS:-}" ]]; then
+    printf '%s\n' "$MANIFEST_RELEASE_FIELDS" | jq -cS .
+    return
+  fi
+  previous="$(python3 -I "$REPO_ROOT/scripts/previous-release.py" "$REPO_ROOT")" || return 1
+  privacy="$(compute_sha256 "$REPO_ROOT/docs/privacy-guarantees.md")" || return 1
+  policy="$(cd "$REPO_ROOT" && cargo run -q -p eidola-attestation --bin update-policy-sha256 -- "$REPO_ROOT")" || return 1
+  if [[ ! "$privacy" =~ ^[0-9a-f]{64}$ || ! "$policy" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "error: a release-field digest is not 64 lowercase hex (privacy: '$privacy', policy: '$policy')" >&2
+    return 1
+  fi
+  jq -cnS \
+    --argjson previous "$previous" \
+    --arg privacy "$privacy" \
+    --arg policy "$policy" \
+    '{previous_release: $previous, privacy_guarantees_sha256: $privacy, update_policy_sha256: $policy}'
+}
+
+# The artifact rows of every --partial, under the emitted schema: no
+# envelope beyond `schema_version`, for comparisons scoped to rows.
+merge_artifact_partials() {
   if [[ "${#PARTIAL_FILES[@]}" -eq 0 ]]; then
     echo "error: provide at least one --partial file" >&2
     exit 1
   fi
 
-  local merged
-  merged="$(jq -s --argjson schema "$MANIFEST_SCHEMA_VERSION" '
+  jq -S -s --argjson schema "$MANIFEST_SCHEMA_VERSION" '
     {
       schema_version: $schema,
       artifacts: (reduce .[] as $partial ({}; . + ($partial.artifacts // {})))
     }
-  ' "${PARTIAL_FILES[@]}")"
+  ' "${PARTIAL_FILES[@]}"
+}
+
+# The complete manifest: the rows of every --partial, the enclave block
+# (when measured) and the release fields, with keys sorted for canonical
+# output (matches the -cS normalization in verify).
+merge_partials() {
+  local merged fields
+  merged="$(merge_artifact_partials)" || return 1
 
   # If enclave measurements were computed, merge them in
   if [[ -n "${ENCLAVE_MEASUREMENTS:-}" ]]; then
@@ -1842,8 +1902,8 @@ merge_partials() {
       '. + {enclave: $enclave}')"
   fi
 
-  # Sort keys for canonical output (matches the -cS normalization in verify)
-  printf '%s\n' "$merged" | jq -S .
+  fields="$(release_fields)" || return 1
+  printf '%s\n' "$merged" | jq -S --argjson fields "$fields" '. + $fields'
 }
 
 verify_full_manifest() {
@@ -1943,7 +2003,7 @@ verify_oci_manifest() {
   fi
   keys="$(oci_target_keys "${requested[@]}")"
 
-  actual_norm="$(merge_partials | jq -cS .)"
+  actual_norm="$(merge_artifact_partials | jq -cS .)"
   committed_subset="$(jq -cS --argjson schema "$MANIFEST_SCHEMA_VERSION" --argjson keys "$keys" '
     . as $m | {
       schema_version: $schema,
@@ -2021,6 +2081,11 @@ update_manifest() {
   engine_metadata="${TMPDIR:-/tmp}/bake-metadata-engine.json"
   server_metadata="${TMPDIR:-/tmp}/bake-metadata-server.json"
   cli_metadata="${TMPDIR:-/tmp}/bake-metadata-cli.json"
+
+  # The release fields are composed last, but they need nothing built: a
+  # checkout that cannot compute them (no tags, a shallow clone) fails
+  # here rather than after every build.
+  release_fields > /dev/null || exit 1
 
   local run_started=$SECONDS
   PHASE_STARTED=$SECONDS
@@ -2221,14 +2286,16 @@ case "$COMMAND" in
     ;;
   check-complete)
     # Drift guard for the committed manifest: it must carry exactly the
-    # artifact set the emitted schema requires. Cheap enough to run on
-    # every PR, which is where a schema change should be caught — not at
-    # release time, and not by a client's claims dialog.
-    if assert_manifest_complete "$(jq -c . "$MANIFEST_FILE")"; then
-      echo "$MANIFEST_FILE carries the artifact set schema ${MANIFEST_SCHEMA_VERSION} requires."
-    else
-      exit 1
-    fi
+    # artifact set the emitted schema requires. Cheap enough to run on every
+    # PR, which is where a schema change should be caught — not at release
+    # time, and not by a client's claims dialog. Its values, the release
+    # fields included, are refreshed at release time and held to the tree by
+    # `verify-full`.
+    assert_manifest_complete "$(jq -c . "$MANIFEST_FILE")" || exit 1
+    echo "$MANIFEST_FILE carries the artifact set schema ${MANIFEST_SCHEMA_VERSION} requires."
+    ;;
+  release-fields)
+    release_fields
     ;;
   verify-full)
     verify_full_manifest

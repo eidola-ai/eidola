@@ -5,7 +5,7 @@
 //! using its embedded policy and stops at a release installing another one.
 
 use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::{ReleaseIndex, TrustConstants};
@@ -14,18 +14,8 @@ pub const RELEASE_SCHEMA: u32 = 3;
 
 /// The fields of `trust-constants.json` that update policy covers, and
 /// nothing else.
-///
-/// A publisher reads these from the *previous* release's file, written
-/// against that release's [`TrustConstants`], which may have fields this
-/// build has never heard of and lack ones it requires. So this shape
-/// ignores unknown fields, unlike every shape in [`crate::trust_shapes`]:
-/// whatever is not listed here is, by definition, not policy. A policy
-/// field renamed or removed still fails the parse, which is the point.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PolicyInputs {
-    /// Absent only in releases predating authenticated release chains.
-    #[serde(default)]
-    pub update_verifier_generation: Option<u32>,
     pub trusted_attestant_fingerprints: Vec<String>,
     pub min_human_attestations: u32,
     pub expected_ci_identity_pattern: String,
@@ -37,7 +27,6 @@ pub struct PolicyInputs {
 impl From<&TrustConstants> for PolicyInputs {
     fn from(c: &TrustConstants) -> Self {
         Self {
-            update_verifier_generation: c.update_verifier_generation,
             trusted_attestant_fingerprints: c.trusted_attestant_fingerprints.clone(),
             min_human_attestations: c.min_human_attestations,
             expected_ci_identity_pattern: c.expected_ci_identity_pattern.clone(),
@@ -51,19 +40,16 @@ impl From<&TrustConstants> for PolicyInputs {
 /// Hash only update-verification inputs. Formatting changes in the two
 /// embedded JSON documents conservatively create a checkpoint as well.
 ///
-/// The v1 encoding is fixed: a publisher computes its predecessor's policy
-/// with this function, so it must reproduce every hash an installed client
-/// was built with. A change to what policy covers is a new encoding beside
-/// this one (a new `domain`), never an edit to it.
+/// Only a release's own build computes its policy: its clients embed the
+/// hash, its manifest records it, and the release tool built from it
+/// signs the next release's transition from it. So the encoding may change
+/// between releases; a change is a checkpoint like any other policy change.
+/// Verifier code carries no number of its own here: what a verifier
+/// accepts is named by the schema versions it supports.
 pub fn digest(constants: &PolicyInputs, templates: &[u8], sigstore: &[u8]) -> Result<String> {
-    let generation = constants
-        .update_verifier_generation
-        .filter(|v| *v > 0)
-        .ok_or_else(|| anyhow::anyhow!("missing positive update_verifier_generation"))?;
     #[derive(Serialize)]
     struct Policy<'a> {
         domain: &'static str,
-        verifier_generation: u32,
         attestants: &'a [String],
         threshold: u32,
         ci_identity: &'a str,
@@ -74,8 +60,7 @@ pub fn digest(constants: &PolicyInputs, templates: &[u8], sigstore: &[u8]) -> Re
         sigstore_sha256: String,
     }
     let policy = Policy {
-        domain: "eidola-update-policy/v1",
-        verifier_generation: generation,
+        domain: "eidola-update-policy/v2",
         attestants: &constants.trusted_attestant_fingerprints,
         threshold: constants.min_human_attestations,
         ci_identity: &constants.expected_ci_identity_pattern,
@@ -151,57 +136,10 @@ mod tests {
     }
 
     #[test]
-    fn policy_v1_encoding_remains_reproducible_by_future_publishers() {
-        let mut c = constants();
-        c.update_verifier_generation = Some(7);
-        c.trusted_attestant_fingerprints = vec!["key".into()];
-        c.min_human_attestations = 2;
-        c.expected_ci_identity_pattern = "ci".into();
-        c.expected_ci_issuer = "issuer".into();
-        c.supported_release_schema_versions = vec![3];
-        c.supported_attestation_schema_versions = vec![1];
-        assert_eq!(
-            digest(&c, b"templates", b"roots").unwrap(),
-            "dda7340a816aa5da293a859a125c60497342d99634bd7a0dd08bae8a40113ce6"
-        );
-    }
-
-    #[test]
-    fn a_predecessor_file_hashes_as_its_own_build_hashed_it() {
-        // A client hashes its constants through `TrustConstants`; a
-        // publisher hashes the same file read as `PolicyInputs`.
-        let file = include_str!("../../../releases/trust/trust-constants.json");
-        let read: PolicyInputs = serde_json::from_str(file).unwrap();
-        assert_eq!(
-            super::digest(&read, b"templates", b"roots").unwrap(),
-            digest(&constants(), b"templates", b"roots").unwrap()
-        );
-    }
-
-    #[test]
-    fn policy_inputs_ignore_fields_other_releases_carry_but_not_missing_policy() {
-        let mut value = serde_json::to_value(constants()).unwrap();
-        let object = value.as_object_mut().unwrap();
-        object.remove("update_releases_url");
-        object.insert(
-            "update_discovery_url".into(),
-            json!("https://example.invalid"),
-        );
-        let read: PolicyInputs = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(
-            super::digest(&read, b"templates", b"roots").unwrap(),
-            digest(&constants(), b"templates", b"roots").unwrap()
-        );
-        value.as_object_mut().unwrap().remove("expected_ci_issuer");
-        assert!(serde_json::from_value::<PolicyInputs>(value).is_err());
-    }
-
-    #[test]
     fn every_verification_input_changes_policy_but_discovery_does_not() {
         let c = constants();
         let base = digest(&c, b"templates", b"roots").unwrap();
         for field in [
-            "update_verifier_generation",
             "trusted_attestant_fingerprints",
             "min_human_attestations",
             "expected_ci_identity_pattern",
@@ -211,9 +149,7 @@ mod tests {
         ] {
             let mut value = serde_json::to_value(&c).unwrap();
             match field {
-                "update_verifier_generation" | "min_human_attestations" => {
-                    value[field] = json!(999)
-                }
+                "min_human_attestations" => value[field] = json!(999),
                 "trusted_attestant_fingerprints" => value[field] = json!(["new key"]),
                 "supported_release_schema_versions" | "supported_attestation_schema_versions" => {
                     value[field] = json!([999])
@@ -232,10 +168,6 @@ mod tests {
         let mut changed = c;
         changed.update_releases_url = "https://another.example/releases".into();
         assert_eq!(digest(&changed, b"templates", b"roots").unwrap(), base);
-        changed.update_verifier_generation = None;
-        assert!(digest(&changed, b"templates", b"roots").is_err());
-        changed.update_verifier_generation = Some(0);
-        assert!(digest(&changed, b"templates", b"roots").is_err());
     }
 
     #[test]

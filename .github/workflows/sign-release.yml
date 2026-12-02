@@ -78,6 +78,11 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # every release tag, to read the previous release's pin
 
+      - name: Check the tag names the version its binaries report
+        env:
+          TAG: ${{ github.ref_name }}
+        run: ./scripts/check-tag-version.sh "$TAG"
+
       - name: Check this workflow against the previous release's pin
         env:
           TAG: ${{ github.ref_name }}
