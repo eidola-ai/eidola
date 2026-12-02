@@ -509,7 +509,8 @@ pub struct AcceptedClaims {
 /// State with no stamp predates that and holds verdicts reached on CI's
 /// signature alone.
 // Rule 2 requires signed predecessor versions and policy checkpoints.
-pub const VERDICT_RULES: u32 = 2;
+// Rule 3 refuses a release that names a pre-release version.
+pub const VERDICT_RULES: u32 = 3;
 
 /// Where installing the offered update stands, in this process.
 ///
