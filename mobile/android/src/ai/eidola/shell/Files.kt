@@ -7,13 +7,15 @@ import android.system.OsConstants
 import java.io.File
 import java.io.FileDescriptor
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
  * Every flush the shell makes goes through here. Debuggable builds record each one (as a path
- * relative to `base`) for the contract test page to check (`debug.syncLog`). Store queue only.
+ * relative to `base`) for the contract test page to check (`debug.syncLog`). Store queue only, or
+ * before it serves its first request.
  */
 object Durable {
     lateinit var base: File
@@ -40,11 +42,23 @@ object Durable {
         }
         record(dir)
     }
+
+    /**
+     * Creates `dir` and any missing ancestors, flushing each new directory's name into its parent:
+     * what is later made durable inside it is lost with it otherwise.
+     */
+    fun makeDirectory(dir: File) {
+        if (dir.isDirectory) return
+        val parent = dir.absoluteFile.parentFile ?: throw IOException("no parent for $dir")
+        makeDirectory(parent)
+        if (!dir.mkdir() && !dir.isDirectory) throw IOException("could not create $dir")
+        directory(parent)
+    }
 }
 
 class Files(private val dir: File) {
     init {
-        dir.mkdirs()
+        Durable.makeDirectory(dir)
     }
 
     private fun file(p: Params, key: String = "name"): File {
