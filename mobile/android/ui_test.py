@@ -580,11 +580,14 @@ def conversation():
     if exists("library/row/1"):
         fail("an untouched conversation was kept")
 
-    # A cold relaunch: the conversation reopens at its newest post.
+    # A cold relaunch starts with the shared view's first branch. Verify that
+    # both saved threads remain navigable.
     adb("shell", "am", "force-stop", PKG)
     adb("shell", "am", "start", "-W", "-n", f"{PKG}/ai.eidola.shell.MainActivity")
     wait_for("library/row/0", 90)
     tap("library/row/0")
+    wait_rect("space/post/1")
+    tap_in_transcript("space/band/dot/1")
     wait_rect("space/post/3")
     shot("14-relaunched")
     back()
