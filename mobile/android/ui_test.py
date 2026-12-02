@@ -106,6 +106,8 @@ def screen_scale():
 
 def band(rects):
     """The shared page's visible band, clear of the header and floating editor."""
+    if "conversation/back" not in rects:
+        fail("the shared space is no longer visible while scrolling")
     width, height = screen_size()
     top = rects["conversation/back"][0][3] + width * 0.06
     bottom = height - width * 0.16
@@ -173,7 +175,10 @@ def keyboard_up(timeout=10):
     deadline = time.time() + timeout
     while time.time() < deadline:
         out = adb("shell", "dumpsys", "input_method", capture=True).decode()
-        if "mInputShown=true" in out or "mIsInputViewShown=true" in out:
+        # The IME's own view can stay attached after it is hidden; Android
+        # still reports mIsInputViewShown=true then. Only the manager's shown
+        # state says whether Back would dismiss a keyboard or leave the page.
+        if "mInputShown=true" in out:
             return True
         time.sleep(0.5)
     return False
