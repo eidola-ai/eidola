@@ -26,7 +26,7 @@ Deterministic TEE launch-identity tools for Tinfoil firmware-less IGVM releases 
 - Shared deny-unknown-fields validator (`check_deployment`): widen schema and validator together (`crates/eidola-server-gateway/AGENTS.md`).
 - Reads `releases/trust/cvm-releases/`, measures local IGVMs (`--release-dir`, offline), validates pins (`tinfoil_verifier::validate_pins`), checks per-model agreement.
 - **Gateway build gate:** re-derives engine pins from committed configs, vendored manifests, and newest endorsements; fails PRs on drift or unpinned dirs. CI (`artifacts.yml`) verifies provenance and diffs `engine-enclaves.json`.
-- **Release order:** `just engine-image` → pin digest in `deploy/engine/**/tinfoil-config.yml` → re-measure → build gateway.
+- **Release order:** `just update-manifest` builds the node image, stamps its digest into every `deploy/engine/**/tinfoil-config.yml`, re-measures, then builds the gateway. CI's engine job (`artifact-manifest.sh check-engine-configs`) refuses a config naming any other image.
 
 ## TDX platform endorsements
 
