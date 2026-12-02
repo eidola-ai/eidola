@@ -922,6 +922,9 @@ jobs:
           extra_nix_config: |
             sandbox = true
             sandbox-fallback = false
+            # A path whose download fails (cache.nixos.org has answered HTTP 416)
+            # is built instead; a fixed-output path is still held to its hash.
+            fallback = true
 
       # Skipped on v* release tags so the attested macOS artifacts are
       # rebuilt from source instead of substituted from the project
@@ -1036,6 +1039,9 @@ jobs:
           extra_nix_config: |
             sandbox = true
             sandbox-fallback = false
+            # A path whose download fails (cache.nixos.org has answered HTTP 416)
+            # is built instead; a fixed-output path is still held to its hash.
+            fallback = true
 
       # Skipped on v* release tags so the attested Linux artifact is
       # rebuilt from source instead of substituted from the project
@@ -1133,6 +1139,9 @@ jobs:
           extra_nix_config: |
             sandbox = true
             sandbox-fallback = false
+            # A path whose download fails (cache.nixos.org has answered HTTP 416)
+            # is built instead; a fixed-output path is still held to its hash.
+            fallback = true
 
       # Skipped on v* release tags, like every other attested build here.
       - name: Configure Nix binary cache
