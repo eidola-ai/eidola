@@ -1128,15 +1128,22 @@
 
               dontUnpack = true;
 
+              # The CLI's process-boundary tests (`tests/profile_host.rs`)
+              # bind loopback TCP, which the Darwin sandbox denies unless the
+              # build asks for local networking. Loopback only: the sandbox
+              # still refuses every other connection, and the output does not
+              # depend on it.
               arm64 = mkPackage {
                 pname = "eidola-cli";
                 rustTarget = "aarch64-apple-darwin";
                 nixCrossSystem = null;
+                extraPackageArgs.__darwinAllowLocalNetworking = true;
               };
               x86_64 = mkPackage {
                 pname = "eidola-cli";
                 rustTarget = "x86_64-apple-darwin";
                 nixCrossSystem = null;
+                extraPackageArgs.__darwinAllowLocalNetworking = true;
               };
 
               buildPhase = ''

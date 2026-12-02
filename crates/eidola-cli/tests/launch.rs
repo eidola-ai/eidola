@@ -25,14 +25,24 @@ exit 37
         cmd
     };
     let no_key = launch().output().unwrap();
-    assert!(!no_key.status.success());
-    assert!(String::from_utf8_lossy(&no_key.stderr).contains("EIDOLA_PROXY_KEY"));
+    let no_key_stderr = String::from_utf8_lossy(&no_key.stderr);
+    assert!(
+        !no_key.status.success() && no_key_stderr.contains("EIDOLA_PROXY_KEY"),
+        "{}; stderr: {no_key_stderr:?}",
+        no_key.status
+    );
     let out = launch()
         .env("EIDOLA_PROXY_KEY", "test-only-credential")
         .args(["--prompt", "one argument"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(37));
+    assert_eq!(
+        out.status.code(),
+        Some(37),
+        "{}; stderr: {:?}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(!text.contains("test-only-credential"));
     let mut lines = text.lines();
