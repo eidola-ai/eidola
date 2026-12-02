@@ -8,6 +8,9 @@ import java.net.Socket
 
 private var failures = 0
 
+/** `Pipe.CONNECT_DEADLINE_MS`, which this test cannot import: Pipe.kt needs the Android SDK. */
+private const val SHELL_DEADLINE_MS = 30_000L
+
 private fun check(what: String, ok: Boolean) {
     println((if (ok) "ok   " else "FAIL ") + what)
     if (!ok) failures++
@@ -39,6 +42,15 @@ fun main() {
         check("a first address that never answers leaves time for one that does (${tookMs} ms)",
             silentFirst.getOrNull()?.inetAddress == v4 && tookMs < 4_000)
         silentFirst.getOrNull()?.close()
+
+        // The shell's own deadline: a silent first address must not take its half of it, which
+        // would outlast the core's connect timeout before a working address was ever tried.
+        val shellStart = System.nanoTime()
+        val silentUnderShellDeadline = dial(listOf(blackhole, v4), port, SHELL_DEADLINE_MS)
+        val shellTookMs = (System.nanoTime() - shellStart) / 1_000_000
+        check("a silent first address holds up the next for at most ATTEMPT_MS (${shellTookMs} ms)",
+            silentUnderShellDeadline.getOrNull()?.inetAddress == v4 && shellTookMs < ATTEMPT_MS + 1_000)
+        silentUnderShellDeadline.getOrNull()?.close()
 
         val first = dial(listOf(v4, v6), port, 5_000)
         check("the resolver's first address is dialled first", first.getOrNull()?.inetAddress == v4)
