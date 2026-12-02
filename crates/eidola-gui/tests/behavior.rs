@@ -19735,8 +19735,8 @@ fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) 
         v.pane_activated(cx);
         v.select_gateway("gw-a", cx);
     });
+    wait_until(cx, "the chosen gateway is read", |_| gw_a.hits() > 0);
     let_requests_land(cx);
-    assert!(gw_a.hits() > 0, "the chosen gateway is read");
     let s0 = seeded.hits();
 
     core.runtime()
@@ -19747,11 +19747,10 @@ fn the_account_pane_reads_the_gateway_it_falls_back_to(cx: &mut TestAppContext) 
         !stores.backends.read_with(cx, |b, _| b.is_enabled("gw-a"))
     });
     view.read_with(cx, |v, cx| assert_eq!(v.backend(cx), "eidola"));
+    wait_until(cx, "the gateway the page fell back to was read", |_| {
+        seeded.hits() > s0
+    });
     let_requests_land(cx);
-    assert!(
-        seeded.hits() > s0,
-        "the gateway the page fell back to was read"
-    );
 
     // Off the pane, a fallback waits for the pane to be shown.
     view.update(cx, |v, cx| {
