@@ -617,11 +617,15 @@ impl Session {
         }
     }
 
-    /// Install the offered update in the running app's process, so the app
-    /// is what restarts into it.
+    /// Install the offered update: in the app's process when the app is
+    /// running, so the app is what restarts into it.
     pub async fn update_install(&self) -> Result<eidola_app_core::updates::InstallStatus, Failure> {
-        let client = self.client()?;
-        client.lock().await.call(&Call::UpdateInstall).await
+        match &self.mode {
+            Mode::OfflineAdmin(core) => Ok(core.update_install().await),
+            Mode::Client { client, .. } => {
+                Ok(client.lock().await.call(&Call::UpdateInstall).await?)
+            }
+        }
     }
 
     /// Take a turn, streaming its events to `tx`.

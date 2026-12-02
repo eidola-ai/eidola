@@ -27,11 +27,15 @@ COPY --parents crates/*/Cargo.toml ./
 
 # Stub source files so cargo can resolve all workspace members.
 # Creates both lib.rs and main.rs (for [[bin]] crates) so that cargo can
-# resolve intra-workspace library dependencies during fetch.
+# resolve intra-workspace library dependencies during fetch, and a build.rs
+# for every crate with build-dependencies: without a build script cargo never
+# compiles those, and as host units (`--target` is explicit) they share
+# nothing with the target graph, so the real build would compile them all.
 RUN find . -name Cargo.toml -not -path ./Cargo.toml | while read -r manifest; do \
       dir="$(dirname "$manifest")/src"; mkdir -p "$dir"; \
       touch "$dir/lib.rs"; \
       if grep -q '^\[\[bin\]\]' "$manifest"; then echo 'fn main(){}' > "$dir/main.rs"; fi; \
+      if grep -Eq '^\[(.+\.)?build-dependencies[].]' "$manifest"; then echo 'fn main(){}' > "$(dirname "$manifest")/build.rs"; fi; \
     done
 
 ARG CARGO_PROFILE=release

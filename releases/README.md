@@ -21,6 +21,51 @@ This file is for contributors who need to *modify* something here.
 
 Most files here are **build inputs**. The corresponding **build output** — `artifact-manifest.json` at the repo root — is signed by CI and records the digests of what was actually produced (OCI `digest`, Nix `narHash` + `archiveSha256`). The two are kept separate to prevent build-context self-reference (`artifact-manifest.json` records the client digests, so copying it into the client build would create a cycle). How to check a published download: [`docs/apps.md`](../docs/apps.md).
 
+## How the pins roll up
+
+Every pin is derived from the artifact above it, so a change anywhere moves everything below it: a change to anything the node image is built from moves every engine pin, the gateway that compiles them in, and every client that pins that gateway. `just update-manifest` builds in exactly this order. Shaded nodes are rows of `artifact-manifest.json`.
+
+```mermaid
+flowchart TD
+  kernels["GPU kernel image<br/>eidola-engine-kernels"]
+  engine["Node image<br/>eidola-server-engine"]
+  econf["deploy/engine/*/*/tinfoil-config.yml"]
+  platform["Platform release images<br/>pinned by each config's cvm-version"]
+  epins["trust/engine-enclaves.json"]
+  gateway["Gateway image<br/>eidola-server"]
+  gconf["deploy/gateway/tinfoil-config.yml"]
+  senc["trust/server-enclave.json"]
+  core["eidola-app-core<br/>compiled-in trust root"]
+  cli["eidola-cli image<br/>eidola-cli-linux-static-amd64 / -arm64"]
+  mac["eidola-gui-macos-universal / -zip"]
+  linux["eidola-gui-linux-nix-amd64<br/>eidola-gui-linux-deb-amd64 / -arm64"]
+  bundle["eidola-mobile-bundle"]
+  apk["eidola-mobile-android-apk"]
+  postgres["eidola-postgres"]
+  billing["eidola-billing"]
+
+  kernels -->|digest pinned in its Containerfile| engine
+  engine -->|digest stamped| econf
+  econf -->|config hash| epins
+  platform -->|launch measurement, TDX policy| epins
+  epins -->|compiled in| gateway
+  gateway -->|digest stamped| gconf
+  gconf -->|config hash| senc
+  platform -->|launch measurement| senc
+  senc -->|compiled in| core
+  epins -.->|compiled in, for direct engines| core
+  core --> cli & mac & linux & bundle
+  bundle -->|embedded| apk
+
+  subgraph unpinned["Pinned by nothing above"]
+    postgres
+    billing
+  end
+
+  classDef row fill:#dbeafe,stroke:#1e40af,color:#1e3a8a
+  class engine,gateway,cli,mac,linux,bundle,apk,postgres,billing row
+```
+
 ## Rotation procedures
 
 Every rotation below ships as a normal release signed under the **current** trust root. The new client binary carries the new values; old clients keep running against the old values until the user accepts the update.
@@ -198,13 +243,13 @@ An engine pin's TDX machine policy and the machines it accepts come from a vendo
 
 ### Rolling engine deployments
 
-`trust/engine-enclaves.json` is same-sha: a gateway build accepts exactly the engine deployments committed in its tree, with no notion of a previous version. A change to an engine deployment therefore rolls out in order — **new engines → new gateways → client → shift → retire**:
+`trust/engine-enclaves.json` is same-sha: a gateway build accepts exactly the engine deployments committed in its tree, with no notion of a previous version, and every committed deployment runs the node image that tree builds (`just update-manifest` stamps it into each config and re-measures; the artifacts workflow refuses a config naming any other). A change to an engine deployment, or to anything the node image is built from, therefore rolls out in order — **new engines → new gateways → client → shift → retire**:
 
-1. Commit the new deployment (its `deploy/engine/<name>/<variant>/` directory) beside the old one, measure it (`measure-engine-enclaves`, release-time), and deploy it. A gateway built from this tree accepts both.
-2. Ship that gateway, then the client release pinning it.
-3. Shift traffic to the new deployment.
-4. Remove the old deployment's directory and re-measure; the next gateway build no longer accepts it.
+1. Commit the deployment change (a new `deploy/engine/<name>/<variant>/` directory, or an edit to one), run `just update-manifest`, and deploy every committed deployment from the result. The previous release's engines keep running beside them, serving the previous gateway.
+2. Ship that gateway, then the client release pinning it. It accepts only the engines its tree pins.
+3. Shift traffic to the new release.
+4. Retire the previous release's engines and gateway once no supported client pins them; a deployment no longer wanted is removed by deleting its directory before the next `just update-manifest`.
 
 New weights are a new model: a new weights hash, its own file under `models/` and its own deployments. Moving a tag onto them follows the same order: the new file and deployments land in step 1 with the tag still on the old file; the gateway release of step 2 moves the tag (and marks the old file `deprecated`, with `retire_after`); step 4 marks the old file `retired` as its deployments are removed. A client that named the old weights by hash keeps them until that release, and is then refused as retired.
 
-A deployment moved onto another platform release (`cvm-version`) vendors that release's manifest under `trust/cvm-releases/` in the same change (`deploy/engine/README.md` → The image), and the old manifest is removed with the last deployment naming it. An in-place config change moves its pin with it, so the new engine must be running before a gateway carrying that pin ships. Doctrine: `crates/eidola-server-gateway/AGENTS.md` → Eidola-hosted engines. The engine *image* is recorded in `artifact-manifest.json` from schema 4 (above; accepted, not yet emitted). Recording each deployment's launch identity there too is a further proposed rotation, written up in `crates/measure-enclave/AGENTS.md` → Engine deployments.
+A deployment moved onto another platform release (`cvm-version`) vendors that release's manifest under `trust/cvm-releases/` in the same change (`deploy/engine/README.md` → The image), and the old manifest is removed with the last deployment naming it. An in-place config change moves its pin with it, so the new engine must be running before a gateway carrying that pin ships. Doctrine: `crates/eidola-server-gateway/AGENTS.md` → Eidola-hosted engines. The engine *image* is recorded in `artifact-manifest.json` from schema 4 (above), and is the image every committed deployment names. Recording each deployment's launch identity there too is a further proposed rotation, written up in `crates/measure-enclave/AGENTS.md` → Engine deployments.

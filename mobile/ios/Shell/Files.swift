@@ -38,11 +38,22 @@ enum Durable {
     }
 }
 
-/// Creates `url` as a private directory: excluded from backup, protected until first unlock.
+/// Creates `url` as a private directory: excluded from backup, protected until first unlock. Each
+/// directory it creates (`url` and any missing ancestors) has its name flushed into its parent:
+/// what is later made durable inside it is lost with it otherwise.
 func makePrivateDirectory(_ url: URL) throws {
+    var created: [URL] = []
+    var missing = url.standardizedFileURL
+    while !FileManager.default.fileExists(atPath: missing.path) {
+        created.append(missing)
+        missing = missing.deletingLastPathComponent()
+    }
     try FileManager.default.createDirectory(
         at: url, withIntermediateDirectories: true,
         attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+    for dir in created.reversed() {
+        try Durable.directory(dir.deletingLastPathComponent().path)
+    }
     var u = url
     var values = URLResourceValues()
     values.isExcludedFromBackup = true

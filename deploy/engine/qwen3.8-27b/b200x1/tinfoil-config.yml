@@ -46,7 +46,7 @@ networks:
 
 containers:
   - name: "eidola-server-engine"
-    image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:116eac9f2c20df313006f9c21a9940bcf5a406c76a99a5c72ea8d0d955b6b13d"
+    image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:b33fbb8c28f4c7a393920e97bc5df06158f5e9a919a796957e764f2baf7aeb00"
     runtime: nvidia
     models: ["weights"]
     gpus: all

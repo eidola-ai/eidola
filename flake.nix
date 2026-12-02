@@ -520,17 +520,33 @@
           '';
         };
 
-        # Nixpkgs removes iconv stubs from its processed SDK in favor of a
-        # host-architecture library. Shipping binaries must use macOS's own
-        # iconv, including when building the Intel slice on Apple Silicon.
-        # Keep only these pinned original-SDK stubs and their reexport; adding
-        # the whole original SDK to the search path would bypass other SDK
-        # processing. Neither stub introduces a Nix store runtime dependency.
-        darwinIconvStubs = pkgs.runCommand "darwin-system-iconv-stubs" { } ''
-          mkdir -p "$out/lib"
-          cp ${pkgs.apple-sdk.src}/usr/lib/libiconv.2.tbd "$out/lib/"
-          cp ${pkgs.apple-sdk.src}/usr/lib/libcharset.1.tbd "$out/lib/"
-          ln -s libiconv.2.tbd "$out/lib/libiconv.tbd"
+        # Rust's `libc` crate asks for `-liconv` on Apple targets and the Nix
+        # apple-sdk carries no libiconv stub, so rust-lld needs one on its
+        # search path. Nixpkgs' own libiconv would make its store path the
+        # binary's install name, which exists on no user's Mac; this stub
+        # names the system's `/usr/lib/libiconv.2.dylib`, as Apple's SDK
+        # does. It exports nothing: no Eidola binary calls iconv, and a caller
+        # would fail to link rather than load a library that isn't there.
+        darwinLibiconvStub = pkgs.writeTextDir "lib/libiconv.tbd" ''
+          --- !tapi-tbd
+          tbd-version: 4
+          targets: [ x86_64-macos, arm64-macos ]
+          install-name: '/usr/lib/libiconv.2.dylib'
+          current-version: 7
+          compatibility-version: 7
+          ...
+        '';
+
+        # Fails the build if any Mach-O under `dir` loads a library by a Nix
+        # store path. The sandbox has every store path, so a test would never
+        # notice; a user's Mac has none of them.
+        refuseStoreDylibs = dir: ''
+          while IFS= read -r -d "" f; do
+            if otool -L "$f" 2>/dev/null | awk '/^\t/ { print $1 }' | grep -F "${builtins.storeDir}/"; then
+              echo "$f loads a library from the Nix store" >&2
+              exit 1
+            fi
+          done < <(find ${dir} -type f -print0)
         '';
 
         # Target configuration helper
@@ -565,7 +581,7 @@
               baseRustFlags
               "-C linker-flavor=ld64.lld"
               "-C linker=${rustLld}"
-              "-C link-arg=-L${darwinIconvStubs}/lib"
+              "-C link-arg=-L${darwinLibiconvStub}/lib"
             ];
 
             # Cross-compilation needs CARGO_BUILD_TARGET set.
@@ -1112,11 +1128,15 @@
 
               dontUnpack = true;
 
+              # The CLI's process-boundary tests (`tests/profile_host.rs`)
+              # bind loopback TCP, which the Darwin sandbox denies unless the
+              # build asks for local networking. Loopback only: the sandbox
+              # still refuses every other connection, and the output does not
+              # depend on it.
               arm64 = mkPackage {
                 pname = "eidola-cli";
                 rustTarget = "aarch64-apple-darwin";
                 nixCrossSystem = null;
-                # The process-boundary integration tests bind loopback ports.
                 extraPackageArgs.__darwinAllowLocalNetworking = true;
               };
               x86_64 = mkPackage {
@@ -1185,6 +1205,7 @@ with open(path, "wb") as f:
               installPhase = ''
                 echo "Universal binary:"
                 lipo -info "$out/bin/eidola"
+                ${refuseStoreDylibs "$out"}
               '';
 
               meta = {
@@ -1351,6 +1372,7 @@ with open(path, "wb") as f:
               installPhase = ''
                 echo "Eidola.app universal binary:"
                 lipo -info "$out/Eidola.app/Contents/MacOS/Eidola"
+                ${refuseStoreDylibs "$out"}
               '';
 
               meta = {

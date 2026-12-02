@@ -141,6 +141,7 @@ def size_of(path):
             try:
                 total += os.lstat(os.path.join(root, name)).st_size
             except FileNotFoundError:
+                # Removed since the walk listed it: it no longer counts.
                 pass
     return total
 

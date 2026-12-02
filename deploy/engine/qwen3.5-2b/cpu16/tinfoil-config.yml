@@ -51,7 +51,7 @@ networks:
 
 containers:
   - name: "eidola-server-engine"
-    image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:886c5e6a764b65e7a7c9c1760307d7efc0ba015e796c8d4abd0ca25665094234"
+    image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:b33fbb8c28f4c7a393920e97bc5df06158f5e9a919a796957e764f2baf7aeb00"
     models: ["weights"]
     networks:
       - egress

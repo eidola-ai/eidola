@@ -541,6 +541,20 @@ jobs:
             ${PUSH_FLAG} --targets server-engine \
             --metadata-file "${ENGINE_BAKE_METADATA_FILE}"
 
+      - name: Require every engine deployment to name this image
+        # Fatal, unlike the subset check below: the committed engine pins are
+        # measured over these configs, and no other job ties them to the
+        # image this tree builds.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          ./scripts/artifact-manifest.sh check-engine-configs ${PUSH_FLAG} \
+            --metadata-file "${ENGINE_BAKE_METADATA_FILE}"
+
       - name: Record the engine OCI partial
         id: partial
         env:
@@ -908,6 +922,9 @@ jobs:
           extra_nix_config: |
             sandbox = true
             sandbox-fallback = false
+            # A path whose download fails (cache.nixos.org has answered HTTP 416)
+            # is built instead; a fixed-output path is still held to its hash.
+            fallback = true
 
       # Skipped on v* release tags so the attested macOS artifacts are
       # rebuilt from source instead of substituted from the project
@@ -1022,6 +1039,9 @@ jobs:
           extra_nix_config: |
             sandbox = true
             sandbox-fallback = false
+            # A path whose download fails (cache.nixos.org has answered HTTP 416)
+            # is built instead; a fixed-output path is still held to its hash.
+            fallback = true
 
       # Skipped on v* release tags so the attested Linux artifact is
       # rebuilt from source instead of substituted from the project
@@ -1119,6 +1139,9 @@ jobs:
           extra_nix_config: |
             sandbox = true
             sandbox-fallback = false
+            # A path whose download fails (cache.nixos.org has answered HTTP 416)
+            # is built instead; a fixed-output path is still held to its hash.
+            fallback = true
 
       # Skipped on v* release tags, like every other attested build here.
       - name: Configure Nix binary cache
