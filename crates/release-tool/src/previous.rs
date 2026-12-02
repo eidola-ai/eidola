@@ -93,6 +93,19 @@ pub fn ci_pins_at(workspace_root: &Path, previous: &str) -> Result<(String, Stri
     ci_pins_from(&bytes).with_context(|| format!("reading {TRUST_CONSTANTS_PATH} at `{previous}`"))
 }
 
+/// The update policy installed clients of `previous` hold, read from the
+/// trust constants committed there. Only the policy's fields are read, so
+/// the file may be in any shape that release's build accepted.
+pub fn policy_at(
+    workspace_root: &Path,
+    previous: &str,
+) -> Result<eidola_attestation::update_policy::PolicyInputs> {
+    let bytes = git_show(workspace_root, previous, TRUST_CONSTANTS_PATH)?;
+    serde_json::from_slice(&bytes).with_context(|| {
+        format!("reading update policy from {TRUST_CONSTANTS_PATH} at `{previous}`")
+    })
+}
+
 fn ci_pins_from(bytes: &[u8]) -> Result<(String, String)> {
     // Read as JSON rather than through the current schema's struct: the
     // file is as an older release committed it, and only these two fields

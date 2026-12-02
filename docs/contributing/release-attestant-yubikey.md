@@ -158,7 +158,7 @@ just release-verify vX.Y.Z   # fetch & verify CI-signed manifest; inspect diff a
 just release-attest vX.Y.Z   # render claims, prompt to affirm each, sign with the YubiKey
 ```
 
-When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also checks the public-key algorithm and warns if the fingerprint is not yet pinned.)
+When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also checks the public-key algorithm, and refuses a key the previous release does not pin: those are the keys the clients updating to this release hold.)
 
 All four values can also be passed per invocation instead of via environment variables:
 

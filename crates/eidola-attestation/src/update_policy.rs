@@ -5,17 +5,57 @@
 //! using its embedded policy and stops at a release installing another one.
 
 use anyhow::{Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{ReleaseIndex, TrustConstants};
 
 pub const RELEASE_SCHEMA: u32 = 3;
 
+/// The fields of `trust-constants.json` that update policy covers, and
+/// nothing else.
+///
+/// A publisher reads these from the *previous* release's file, written
+/// against that release's [`TrustConstants`], which may have fields this
+/// build has never heard of and lack ones it requires. So this shape
+/// ignores unknown fields, unlike every shape in [`crate::trust_shapes`]:
+/// whatever is not listed here is, by definition, not policy. A policy
+/// field renamed or removed still fails the parse, which is the point.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PolicyInputs {
+    /// Absent only in releases predating authenticated release chains.
+    #[serde(default)]
+    pub update_verifier_generation: Option<u32>,
+    pub trusted_attestant_fingerprints: Vec<String>,
+    pub min_human_attestations: u32,
+    pub expected_ci_identity_pattern: String,
+    pub expected_ci_issuer: String,
+    pub supported_release_schema_versions: Vec<u32>,
+    pub supported_attestation_schema_versions: Vec<u32>,
+}
+
+impl From<&TrustConstants> for PolicyInputs {
+    fn from(c: &TrustConstants) -> Self {
+        Self {
+            update_verifier_generation: c.update_verifier_generation,
+            trusted_attestant_fingerprints: c.trusted_attestant_fingerprints.clone(),
+            min_human_attestations: c.min_human_attestations,
+            expected_ci_identity_pattern: c.expected_ci_identity_pattern.clone(),
+            expected_ci_issuer: c.expected_ci_issuer.clone(),
+            supported_release_schema_versions: c.supported_release_schema_versions.clone(),
+            supported_attestation_schema_versions: c.supported_attestation_schema_versions.clone(),
+        }
+    }
+}
+
 /// Hash only update-verification inputs. Formatting changes in the two
 /// embedded JSON documents conservatively create a checkpoint as well.
-/// The v1 encoding is fixed: future code must still reproduce old hashes.
-pub fn digest(constants: &TrustConstants, templates: &[u8], sigstore: &[u8]) -> Result<String> {
+///
+/// The v1 encoding is fixed: a publisher computes its predecessor's policy
+/// with this function, so it must reproduce every hash an installed client
+/// was built with. A change to what policy covers is a new encoding beside
+/// this one (a new `domain`), never an edit to it.
+pub fn digest(constants: &PolicyInputs, templates: &[u8], sigstore: &[u8]) -> Result<String> {
     let generation = constants
         .update_verifier_generation
         .filter(|v| *v > 0)
@@ -106,6 +146,10 @@ mod tests {
         serde_json::from_str(include_str!("../../../releases/trust/trust-constants.json")).unwrap()
     }
 
+    fn digest(c: &TrustConstants, templates: &[u8], sigstore: &[u8]) -> Result<String> {
+        super::digest(&c.into(), templates, sigstore)
+    }
+
     #[test]
     fn policy_v1_encoding_remains_reproducible_by_future_publishers() {
         let mut c = constants();
@@ -120,6 +164,36 @@ mod tests {
             digest(&c, b"templates", b"roots").unwrap(),
             "dda7340a816aa5da293a859a125c60497342d99634bd7a0dd08bae8a40113ce6"
         );
+    }
+
+    #[test]
+    fn a_predecessor_file_hashes_as_its_own_build_hashed_it() {
+        // A client hashes its constants through `TrustConstants`; a
+        // publisher hashes the same file read as `PolicyInputs`.
+        let file = include_str!("../../../releases/trust/trust-constants.json");
+        let read: PolicyInputs = serde_json::from_str(file).unwrap();
+        assert_eq!(
+            super::digest(&read, b"templates", b"roots").unwrap(),
+            digest(&constants(), b"templates", b"roots").unwrap()
+        );
+    }
+
+    #[test]
+    fn policy_inputs_ignore_fields_other_releases_carry_but_not_missing_policy() {
+        let mut value = serde_json::to_value(constants()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("update_releases_url");
+        object.insert(
+            "update_discovery_url".into(),
+            json!("https://example.invalid"),
+        );
+        let read: PolicyInputs = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            super::digest(&read, b"templates", b"roots").unwrap(),
+            digest(&constants(), b"templates", b"roots").unwrap()
+        );
+        value.as_object_mut().unwrap().remove("expected_ci_issuer");
+        assert!(serde_json::from_value::<PolicyInputs>(value).is_err());
     }
 
     #[test]

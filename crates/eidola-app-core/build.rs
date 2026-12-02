@@ -216,7 +216,7 @@ fn main() {
     let policy_constants: eidola_attestation::TrustConstants =
         serde_json::from_value(trust_constants.clone()).expect("trust constants shape");
     let update_policy_sha256 = eidola_attestation::update_policy::digest(
-        &policy_constants,
+        &(&policy_constants).into(),
         templates_json.as_bytes(),
         &fs::read(&sigstore_trusted_root_path).expect("Sigstore root"),
     )

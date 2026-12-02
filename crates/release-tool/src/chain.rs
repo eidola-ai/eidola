@@ -4,9 +4,8 @@
 use std::{path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
-use eidola_attestation::{TrustConstants, trust_shapes::ReleaseTransition, update_policy};
+use eidola_attestation::{trust_shapes::ReleaseTransition, update_policy};
 
-const CONSTANTS: &str = "releases/trust/trust-constants.json";
 const TEMPLATES: &str = "releases/schema/attestation-templates.json";
 const SIGSTORE: &str = "releases/trust/sigstore-trusted-root.json";
 
@@ -15,8 +14,7 @@ pub fn transition(
     previous: &str,
     manifest_sha256: &str,
 ) -> Result<Option<ReleaseTransition>> {
-    let before: TrustConstants =
-        serde_json::from_slice(&crate::previous::git_show(root, previous, CONSTANTS)?)?;
+    let before = crate::previous::policy_at(root, previous)?;
     // Accept before emit: the first accepting release is still published
     // in the predecessor's format. Its successor enables signed chains.
     if !before
@@ -77,7 +75,7 @@ pub fn transition(
             &crate::previous::git_show(root, previous, SIGSTORE)?,
         )?,
         installed_policy_sha256: update_policy::digest(
-            &after,
+            &(&after).into(),
             &std::fs::read(root.join(TEMPLATES))?,
             &std::fs::read(root.join(SIGSTORE))?,
         )?,
@@ -180,6 +178,8 @@ fn dependency_inputs(root: &Path, reference: &str) -> Result<(toml::Value, toml:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::previous::TRUST_CONSTANTS_PATH as CONSTANTS;
+    use eidola_attestation::TrustConstants;
 
     fn git(root: &Path, args: &[&str]) {
         let out = Command::new("git")
@@ -297,6 +297,69 @@ version = "9.0.0"
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_predecessor_written_in_an_older_shape_still_reads() {
+        // v0.0.8's file, verbatim: it has a field this build's
+        // `TrustConstants` does not know and lacks two it requires.
+        let dir = repo(false);
+        let root = dir.path();
+        write(
+            root,
+            CONSTANTS,
+            br#"{
+  "schema_version": 1,
+  "trusted_attestant_fingerprints": [
+    "8a43fac439b3509114063274268dd1b3e4cd9616709c6130ebea71d931bc28e6"
+  ],
+  "min_human_attestations": 1,
+  "expected_ci_identity_pattern": "https://github.com/eidola-ai/eidola/.github/workflows/tinfoil-build.yml@refs/tags/v*",
+  "expected_ci_issuer": "https://token.actions.githubusercontent.com",
+  "supported_release_schema_versions": [1],
+  "supported_attestation_schema_versions": [1],
+  "update_discovery_url": "https://api.github.com/repos/eidola-ai/eidola/releases/latest",
+  "server_url_template": "https://gateway-{hash}.eidola.containers.tinfoil.sh",
+  "server_url_hash_length": 16
+}
+"#,
+        );
+        commit(root);
+        git(root, &["tag", "v1.0.1"]);
+        constants(root, 1, true);
+        commit(root);
+        assert!(
+            transition(root, "v1.0.1", &"a".repeat(64))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_chained_predecessor_with_other_non_policy_fields_keeps_its_policy() {
+        // Non-policy fields renamed between releases leave the required
+        // policy exactly what the predecessor's own build computed.
+        let dir = repo(true);
+        let root = dir.path();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(CONSTANTS)).unwrap()).unwrap();
+        let built_with: TrustConstants = serde_json::from_value(value.clone()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        let url = object.remove("update_releases_url").unwrap();
+        object.insert("update_discovery_url".into(), url);
+        write(root, CONSTANTS, &serde_json::to_vec(&value).unwrap());
+        commit(root);
+        git(root, &["tag", "v1.0.1"]);
+        constants(root, 1, true);
+        commit(root);
+        let t = transition(root, "v1.0.1", &"a".repeat(64))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            t.required_policy_sha256,
+            update_policy::digest(&(&built_with).into(), b"templates", b"roots").unwrap()
+        );
+        assert_eq!(t.required_policy_sha256, t.installed_policy_sha256);
     }
 
     #[test]

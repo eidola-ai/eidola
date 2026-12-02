@@ -327,22 +327,25 @@ pub fn run(args: Args) -> Result<()> {
         attestant_algorithm.name()
     );
 
-    // Surface a loud warning if the signing key is not yet pinned. Expected
-    // for the very first release (the seed); harmful for subsequent ones.
-    let is_pinned = trust
-        .trusted_attestant_fingerprints
+    // The key must be one the clients updating to this release hold: the
+    // previous release's pinned keys, not this tree's. A key this tree adds
+    // is trusted only from the next release on. After a `v0.0.x` release no
+    // client is installed, so this tree's keys are the ones that count.
+    let installed_keys = if crate::previous::predates_public_releases(&prev_tag) {
+        trust.trusted_attestant_fingerprints.clone()
+    } else {
+        crate::previous::policy_at(&args.workspace_root, &prev_tag)?.trusted_attestant_fingerprints
+    };
+    if !installed_keys
         .iter()
-        .any(|fp| fp.eq_ignore_ascii_case(&key_fingerprint_sha256));
-    if !is_pinned {
-        eprintln!();
-        eprintln!(
-            "WARNING: signing key fingerprint `{key_fingerprint_sha256}` is NOT yet in\n\
-             `trusted_attestant_fingerprints` in releases/trust/trust-constants.json. Clients\n\
-             will reject this attestation until you commit + ship a release that adds the\n\
-             fingerprint (signed by an already-trusted key). This is expected for the very\n\
-             first release; ignore if intentional."
+        .any(|fp| fp.eq_ignore_ascii_case(&key_fingerprint_sha256))
+    {
+        bail!(
+            "signing key fingerprint `{key_fingerprint_sha256}` is not among the attestant keys \
+             clients updating from {prev_tag} hold, so they would reject this attestation. Sign \
+             with a key pinned in releases/trust/trust-constants.json at {prev_tag}; a key this \
+             release pins is accepted from the next release on."
         );
-        eprintln!();
     }
 
     let attested_at = rfc3339_seconds_utc(time::OffsetDateTime::now_utc())?;
