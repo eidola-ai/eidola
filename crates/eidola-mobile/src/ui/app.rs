@@ -730,6 +730,11 @@ mod tests {
 
         // Ordinary Back, a cross-space reference to a stacked screen, and a
         // cached draft opened from the Library all activate the same view.
+        let find_chord = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
         for route in 0..3 {
             if route < 2 {
                 navigate(Navigation::Open(LibraryEvent::New), &mut vcx);
@@ -740,7 +745,7 @@ mod tests {
             if route != 0 {
                 navigate(Navigation::Open(LibraryEvent::Open(id.clone())), &mut vcx);
             }
-            vcx.simulate_keystrokes("cmd-f");
+            vcx.simulate_keystrokes(find_chord);
             vcx.run_until_parked();
             assert!(
                 shared.read_with(&vcx, |view, _| view.find_open_for_test()),
