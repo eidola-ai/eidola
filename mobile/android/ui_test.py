@@ -155,13 +155,21 @@ def drag_transcript(dy):
 
 def tap_in_transcript(name, toward_end=False, tries=14):
     """Scroll a transcript probe into the visible band, then tap it."""
+    width, _ = screen_size()
     for _ in range(tries):
         rects, _ = dump(rectangles=True)
         top, bottom = band(rects)
         rect = visible_rect(name, rects)
+        if rect is None:
+            # Android clips offscreen nodes to zero height at the viewport
+            # edge. Their vertical position still tells us which way to
+            # scroll; following only the initial hint can pass a short target
+            # and then keep scrolling away from it.
+            rect = next((r for r in rects.get(name, [])
+                         if 0 < (r[0] + r[2]) / 2 < width and r[2] > r[0]), None)
         if rect:
             x, y = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
-            if top <= y <= bottom:
+            if top <= y <= bottom and rect[3] > rect[1]:
                 adb("shell", "input", "tap", str(x), str(y))
                 time.sleep(0.6)
                 return
