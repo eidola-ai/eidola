@@ -215,7 +215,6 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 pub fn build_info() -> Value {
     json!({
         "crate": env!("CARGO_PKG_NAME"),
-        "version": env!("CARGO_PKG_VERSION"),
         "git_sha": option_env!("EIDOLA_GIT_SHA"),
     })
 }

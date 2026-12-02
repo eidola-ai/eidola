@@ -3217,7 +3217,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-billing"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "axum",
  "deadpool-postgres",
@@ -3242,7 +3242,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-billing-cli"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "axum",
  "clap",
@@ -3282,7 +3282,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-common"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -3295,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-engine"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "chacha20",
  "eidola-common",
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-engine-chat"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "aho-corasick",
  "flate2",
@@ -3321,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-engine-cpu"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "eidola-engine",
  "eidola-engine-model",
@@ -3333,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-engine-cuda"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "cudarc",
  "eidola-engine",
@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-engine-kernels"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "hex",
  "serde",
@@ -3360,7 +3360,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-engine-model"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "hex",
  "memmap2",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-server-engine"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3506,7 +3506,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-server-gateway"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "anonymous-credit-tokens",
@@ -3551,7 +3551,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-telemetry"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -11893,7 +11893,7 @@ dependencies = [
 
 [[package]]
 name = "tinfoil-verifier"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "const-oid 0.9.6",

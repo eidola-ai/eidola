@@ -1,6 +1,9 @@
 [package]
 name = "eidola-engine-cpu"
-version.workspace = true
+# Never the release version: a server image links this crate, and its
+# bytes must not move with a client-only release
+# (scripts/check-server-crate-versions.py).
+version = "0.0.0"
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true

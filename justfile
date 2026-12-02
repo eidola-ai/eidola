@@ -340,6 +340,7 @@ check:
     cargo-deny check licenses bans sources
     cargo-deny --manifest-path crates/devtools/Cargo.toml check licenses sources
     ./scripts/check-manifest-determinism.sh
+    ./scripts/check-server-crate-versions.py
     ./scripts/check-rust-toolchain.sh
     ./scripts/test-check-rust-toolchain.sh
     ./scripts/test-require-needs-success.sh
