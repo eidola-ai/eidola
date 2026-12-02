@@ -1116,11 +1116,14 @@
                 pname = "eidola-cli";
                 rustTarget = "aarch64-apple-darwin";
                 nixCrossSystem = null;
+                # The process-boundary integration tests bind loopback ports.
+                extraPackageArgs.__darwinAllowLocalNetworking = true;
               };
               x86_64 = mkPackage {
                 pname = "eidola-cli";
                 rustTarget = "x86_64-apple-darwin";
                 nixCrossSystem = null;
+                extraPackageArgs.__darwinAllowLocalNetworking = true;
               };
 
               buildPhase = ''
