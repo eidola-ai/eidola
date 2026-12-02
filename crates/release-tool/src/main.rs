@@ -143,6 +143,15 @@ enum Command {
         /// The signed container a browser downloads.
         #[arg(long, requires_all = ["apple_unsigned_artifact", "apple_signature_bundle"])]
         apple_shipped_artifact: Option<PathBuf>,
+
+        /// Do everything but sign, upload and mark the release latest:
+        /// verify the manifest, compute the transition, render every claim
+        /// (without asking for affirmation) and write the attestation and
+        /// `release.json` it would publish under
+        /// `target/attest-dry-run/<tag>/`. The only way to attest a
+        /// pre-release tag, which is never published.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Detach, apply, or inspect a macOS app's code signatures.
@@ -328,6 +337,7 @@ fn main() -> Result<()> {
             apple_unsigned_artifact,
             apple_signature_bundle,
             apple_shipped_artifact,
+            dry_run,
         } => {
             let workspace_root = workspace_root()?;
             let repo = resolve_repo(cli.repo.as_deref(), &workspace_root)?;
@@ -357,6 +367,7 @@ fn main() -> Result<()> {
                 jurisdiction,
                 templates_override: templates,
                 apple,
+                dry_run,
             })
         }
     }

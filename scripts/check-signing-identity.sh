@@ -23,7 +23,8 @@
 # (crates/release-tool/src/previous.rs): the highest release version below
 # TAG among the tags in the checked-out commit's history, by semantic-version
 # precedence. Tags that are not releases (`vMAJOR.MINOR.PATCH[-PRE]`) are
-# ignored. With no such tag there is no installed client to satisfy, and the
+# ignored, and so are pre-releases: no client ever installs one, so none is
+# a previous release, though TAG itself may be one. With no such tag there is no installed client to satisfy, and the
 # check passes. The pattern is matched as the client matches it (`*` is any
 # run of characters, everything else literal, anchored at both ends).
 #
@@ -72,7 +73,9 @@ def key(tag):
 current = key(sys.argv[1])
 if current is None:
     sys.exit("error: %s is not a release tag (vMAJOR.MINOR.PATCH[-PRE])" % sys.argv[1])
-earlier = [t for t in sys.stdin.read().split() if key(t) is not None and key(t) < current]
+# A pre-release is never a previous release: no client installs one.
+finals = [t for t in sys.stdin.read().split() if key(t) is not None and "-" not in t]
+earlier = [t for t in finals if key(t) < current]
 print(max(earlier, key=key) if earlier else "")
 ' "$tag")"
 

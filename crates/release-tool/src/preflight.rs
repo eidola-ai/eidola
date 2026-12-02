@@ -78,9 +78,21 @@ fn assert_tag_names_workspace_version(workspace_root: &Path, tag: &str) -> Resul
     check_tag_version(tag, built)
 }
 
+/// A pre-release tag (`v0.1.0-rc.1`) names the release it is a candidate
+/// for, so it goes on a commit that already builds that release's version:
+/// a candidate's binaries are the final release's, byte for byte, and the
+/// final tag can go on the same commit.
 fn check_tag_version(tag: &str, built: &str) -> Result<()> {
     let tagged = tag.strip_prefix('v').unwrap_or(tag);
-    if tagged != built {
+    let candidate_for = tagged.split_once('-').map_or(tagged, |(core, _)| core);
+    if built.contains('-') {
+        bail!(
+            "the workspace version {built} is a pre-release. Release candidates are \
+             tagged on a commit building the final version, as `v{built_core}-rc.N`.",
+            built_core = built.split_once('-').map_or(built, |(core, _)| core)
+        );
+    }
+    if candidate_for != built {
         bail!(
             "tag `{tag}` names version {tagged}, but the binaries built from it report \
              {built} (`[workspace.package] version` in Cargo.toml).\n\
@@ -181,6 +193,13 @@ mod tests {
             .to_string();
         assert!(err.contains("report 0.1.0"), "got: {err}");
         check_tag_version("v0.1.1", "0.1.1").expect("a matching tag passes");
+    }
+
+    #[test]
+    fn a_release_candidate_is_tagged_on_the_final_version() {
+        check_tag_version("v0.1.1-rc.2", "0.1.1").expect("a candidate for the built version");
+        assert!(check_tag_version("v0.1.2-rc.1", "0.1.1").is_err());
+        assert!(check_tag_version("v0.1.1-rc.1", "0.1.1-rc.1").is_err());
     }
 
     #[test]

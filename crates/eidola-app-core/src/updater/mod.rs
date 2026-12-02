@@ -1330,6 +1330,14 @@ fn compare_versions(latest: &str, installed: &str) -> Result<VersionCompare, App
             message: "release versions may not carry build metadata".into(),
         });
     }
+    // Pre-releases are built and CI-signed but never attested or offered,
+    // so a release document naming one is never followed. An installed
+    // pre-release build may still compare against a final release.
+    if !latest_v.pre.is_empty() {
+        return Err(AppError::Update {
+            message: format!("release.json names a pre-release ({latest}), which is never offered"),
+        });
+    }
     Ok(if latest_v > installed_v {
         VersionCompare::Newer
     } else {
@@ -1915,6 +1923,13 @@ mod tests {
         let err = unwrap_err(parse_and_gate_release(&bytes, "1.0.0"));
         let msg = format!("{err}");
         assert!(msg.contains("semver"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_a_pre_release() {
+        let bytes = release_json("1.1.0-rc.1", None);
+        let err = unwrap_err(parse_and_gate_release(&bytes, "1.0.0"));
+        assert!(err.to_string().contains("pre-release"), "got: {err}");
     }
 
     #[test]

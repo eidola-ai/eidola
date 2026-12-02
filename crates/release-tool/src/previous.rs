@@ -11,7 +11,12 @@
 //! precedence. History rules out a release cut on another line; the version
 //! rules out every tag that is not a release (`git describe` would happily
 //! answer with any tag) and picks the right one of several tags on one
-//! commit. `scripts/check-signing-identity.sh` applies the same rule in CI.
+//! commit. A pre-release (`v1.0.0-rc.1`) is never a previous release: it is
+//! built and CI-signed like any tag, but no human attests it and no client
+//! installs it, so the chain runs from final release to final release. A
+//! pre-release still has a previous release, the last final one, which is
+//! what a dry run of `attest` checks it against.
+//! `scripts/check-signing-identity.sh` applies the same rule in CI.
 
 use std::path::Path;
 use std::process::Command;
@@ -38,7 +43,7 @@ pub fn previous_release_tag(workspace_root: &Path, tag: &str) -> Result<Option<S
     pick_previous(listed.lines(), tag)
 }
 
-/// The highest release tag in `tags` whose version is below `tag`'s.
+/// The highest final release tag in `tags` whose version is below `tag`'s.
 fn pick_previous<'a>(tags: impl IntoIterator<Item = &'a str>, tag: &str) -> Result<Option<String>> {
     let Some(current) = release_version(tag) else {
         bail!("`{tag}` is not a release tag (vMAJOR.MINOR.PATCH[-PRE])");
@@ -47,7 +52,7 @@ fn pick_previous<'a>(tags: impl IntoIterator<Item = &'a str>, tag: &str) -> Resu
         .into_iter()
         .map(str::trim)
         .filter_map(|t| release_version(t).map(|v| (v, t)))
-        .filter(|(v, _)| *v < current)
+        .filter(|(v, _)| v.pre.is_empty() && *v < current)
         .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, t)| t.to_string()))
 }
@@ -166,17 +171,22 @@ mod tests {
     }
 
     #[test]
-    fn pre_releases_compare_by_precedence() {
-        // Numeric identifiers compare as numbers: rc.10 follows rc.9.
+    fn a_pre_release_is_never_a_previous_release() {
         assert_eq!(
             previous(&["v1.0.0-rc.9", "v1.0.0-rc.10", "v0.9.0"], "v1.0.0").as_deref(),
-            Some("v1.0.0-rc.10")
+            Some("v0.9.0")
         );
-        // And a pre-release sorts below its release.
+        // A candidate's own previous release is the last final one, and a
+        // final release sorts above its candidates.
         assert_eq!(
             previous(&["v1.0.0-rc.9", "v0.9.0", "v1.0.0"], "v1.0.0-rc.10").as_deref(),
-            Some("v1.0.0-rc.9")
+            Some("v0.9.0")
         );
+        assert_eq!(
+            previous(&["v1.0.0-rc.1", "v1.0.0"], "v1.0.1-rc.1").as_deref(),
+            Some("v1.0.0")
+        );
+        assert_eq!(previous(&["v1.0.0-rc.1"], "v1.0.0"), None);
     }
 
     #[test]

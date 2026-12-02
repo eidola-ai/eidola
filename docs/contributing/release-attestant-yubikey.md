@@ -156,6 +156,7 @@ For a release tag that CI has already built and signed:
 ```bash
 just release-verify vX.Y.Z   # fetch & verify CI-signed manifest; inspect diff against prior release
 just release-attest vX.Y.Z   # render claims, prompt to affirm each, sign with the YubiKey
+just release-attest vX.Y.Z-rc.N --dry-run   # rehearse on a release candidate: no affirmation, signature or upload
 ```
 
 When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also checks the public-key algorithm, and refuses a key the previous release does not pin: those are the keys the clients updating to this release hold.)

@@ -94,14 +94,16 @@ expect pass "the previous release is the highest version, not the last in text o
 expect pass "a pre-release is checked by the release below it" \
   "$old@refs/tags/v0.1.10-rc1" v0.1.10-rc1
 
-# Pre-release identifiers compare by precedence, numbers as numbers:
-# rc.10 follows rc.9, so v1.0.0's clients-to-satisfy are rc.10's.
-release "$old@refs/tags/v*" v1.0.0-rc.9
-release "$new@refs/tags/v*" v1.0.0-rc.10
-expect pass "rc.10, not rc.9, precedes the release" \
+# A pre-release is never a previous release: no client installs one, so
+# v1.0.0's clients-to-satisfy are v0.1.10's, whatever candidates came
+# between, and so are a later candidate's.
+release "$old@refs/tags/v*" v1.0.0-rc.1
+expect pass "a release candidate's pin binds nothing" \
   "$new@refs/tags/v1.0.0" v1.0.0
-expect fail "so the workflow rc.9 pinned may not sign it" \
+expect fail "the previous release's pin still does" \
   "$old@refs/tags/v1.0.0" v1.0.0
+expect pass "a later candidate is checked by the previous release too" \
+  "$new@refs/tags/v1.0.0-rc.2" v1.0.0-rc.2
 
 # Tags that are not releases are not previous releases, wherever they sit.
 release "$old@refs/tags/v*" immut-test-1

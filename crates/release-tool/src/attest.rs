@@ -47,6 +47,11 @@ pub struct Args {
     /// none: the claim is about a relationship between them, and two of
     /// three is not a weaker claim, it is no claim.
     pub apple: Option<AppleInputs>,
+    /// Stop short of every act with an effect outside this machine:
+    /// affirming, signing, uploading and marking the release latest. What
+    /// would have been published is written under
+    /// `target/attest-dry-run/<tag>/` instead.
+    pub dry_run: bool,
 }
 
 /// Local paths to the three objects the Apple layer publishes. The signed
@@ -131,6 +136,23 @@ pub fn run(args: Args) -> Result<()> {
         .strip_prefix('v')
         .ok_or_else(|| anyhow::anyhow!("tag `{}` must start with `v`", args.tag))?
         .to_string();
+    // A pre-release is built and CI-signed like any tag, but no client ever
+    // installs one (`previous.rs`), so nothing about it is ever attested.
+    let pre_release = !semver::Version::parse(&release_version)
+        .with_context(|| format!("tag `{}` is not a release version", args.tag))?
+        .pre
+        .is_empty();
+    if pre_release && !args.dry_run {
+        bail!(
+            "`{}` is a pre-release: it is never attested or offered to clients. \
+             Use --dry-run to rehearse attesting it.",
+            args.tag
+        );
+    }
+    if args.dry_run {
+        println!();
+        println!("DRY RUN: nothing will be affirmed, signed, uploaded or marked latest.");
+    }
     let git_commit = git_rev_parse(&args.workspace_root, &args.tag)?;
     let prev_tag = crate::previous::previous_release_tag(&args.workspace_root, &args.tag)?
         .ok_or_else(|| {
@@ -410,7 +432,10 @@ pub fn run(args: Args) -> Result<()> {
     println!("=== Attestant statement ===");
     print_quoted(&preamble);
     println!();
-    affirm_or_abort("Type 'yes' to affirm the above preamble under penalty of perjury")?;
+    affirm(
+        args.dry_run,
+        "Type 'yes' to affirm the above preamble under penalty of perjury",
+    )?;
 
     let mut claims_json = serde_json::Map::new();
     for (claim_id, claim) in &templates.claims {
@@ -422,7 +447,7 @@ pub fn run(args: Args) -> Result<()> {
         println!("=== Claim: {claim_id} ===");
         print_quoted(&rendered);
         println!();
-        affirm_or_abort(&format!("Type 'yes' to affirm `{claim_id}`"))?;
+        affirm(args.dry_run, &format!("Type 'yes' to affirm `{claim_id}`"))?;
 
         let mut claim_obj = serde_json::Map::new();
         claim_obj.insert("statement".to_string(), serde_json::Value::String(rendered));
@@ -466,18 +491,20 @@ pub fn run(args: Args) -> Result<()> {
     fs::write(&attestation_path, serialized.as_bytes())
         .with_context(|| format!("writing {}", attestation_path.display()))?;
 
-    println!();
-    println!("=== Signing with cosign + uploading to Rekor ===");
-    cosign_sign_blob(&args.cosign_key, &attestation_path, &bundle_path)?;
-    let log_index = read_rekor_log_index(&bundle_path)?;
-    println!("  ✓ rekor log_index = {log_index}");
-    println!("      https://search.sigstore.dev/?logIndex={log_index}");
+    if !args.dry_run {
+        println!();
+        println!("=== Signing with cosign + uploading to Rekor ===");
+        cosign_sign_blob(&args.cosign_key, &attestation_path, &bundle_path)?;
+        let log_index = read_rekor_log_index(&bundle_path)?;
+        println!("  ✓ rekor log_index = {log_index}");
+        println!("      https://search.sigstore.dev/?logIndex={log_index}");
 
-    println!();
-    println!("=== Uploading attestation + bundle to release ===");
-    let attestation_str = attestation_path.to_str().unwrap();
-    let bundle_str = bundle_path.to_str().unwrap();
-    gh_upload(&args.repo, &args.tag, &[attestation_str, bundle_str])?;
+        println!();
+        println!("=== Uploading attestation + bundle to release ===");
+        let attestation_str = attestation_path.to_str().unwrap();
+        let bundle_str = bundle_path.to_str().unwrap();
+        gh_upload(&args.repo, &args.tag, &[attestation_str, bundle_str])?;
+    }
 
     // The Apple assets reach the release through this tool rather than
     // through `scripts/release-assets.sh`, which publishes what the
@@ -493,7 +520,7 @@ pub fn run(args: Args) -> Result<()> {
     // attestation does not describe. `AppleReconstruction` hands out only
     // what it staged out of the bytes it hashed, which is what makes that
     // mismatch unrepresentable rather than something to remember to check.
-    if let Some(apple) = &apple {
+    if let Some(apple) = apple.as_ref().filter(|_| !args.dry_run) {
         println!();
         println!("=== Uploading the macOS signing outputs ===");
         let shipped = tmp
@@ -518,8 +545,19 @@ pub fn run(args: Args) -> Result<()> {
     let assets = gh_list_assets(&args.repo, &args.tag)?;
     let manifest_url = asset_url(&assets, "artifact-manifest.json")?;
     let manifest_sigstore_url = asset_url(&assets, "artifact-manifest.json.sigstore")?;
-    let att_url = asset_url(&assets, &attestation_filename)?;
-    let att_bundle_url = asset_url(&assets, &bundle_filename)?;
+    // A dry run uploaded nothing, so name where each upload would land.
+    let planned_url = |name: &str| -> Result<String> {
+        if args.dry_run {
+            Ok(format!(
+                "https://github.com/{}/releases/download/{}/{name}",
+                args.repo, args.tag
+            ))
+        } else {
+            asset_url(&assets, name)
+        }
+    };
+    let att_url = planned_url(&attestation_filename)?;
+    let att_bundle_url = planned_url(&bundle_filename)?;
 
     // Keep the old shape for the first accepting release. Once its
     // predecessor supports schema 3, sign the security-relevant transition
@@ -552,7 +590,12 @@ pub fn run(args: Args) -> Result<()> {
         release_json["artifacts"] =
             serde_json::to_value(artifact_index(&manifest_bytes, &assets)?)?;
         let signature_name = format!("eidola-gui-{release_version}-macos-universal.sigbundle.zip");
-        if let Ok(url) = asset_url(&assets, &signature_name) {
+        let signature_url = if args.dry_run && apple.is_some() {
+            planned_url(&signature_name)
+        } else {
+            asset_url(&assets, &signature_name)
+        };
+        if let Ok(url) = signature_url {
             release_json["apple_signature_bundle"] = serde_json::json!({ "url": url });
         }
         let signature_name = format!("release-{}.bundle.json", args.attestant_id);
@@ -578,14 +621,41 @@ pub fn run(args: Args) -> Result<()> {
             "  checkpoint: {}",
             transition.required_policy_sha256 != transition.installed_policy_sha256
         );
-        affirm_or_abort("Type 'yes' to authorize this release transition")?;
-        cosign_sign_blob(&args.cosign_key, &statement_path, &signature_path)?;
-        gh_upload(&args.repo, &args.tag, &[signature_path.to_str().unwrap()])?;
+        affirm(
+            args.dry_run,
+            "Type 'yes' to authorize this release transition",
+        )?;
+        if !args.dry_run {
+            cosign_sign_blob(&args.cosign_key, &statement_path, &signature_path)?;
+            gh_upload(&args.repo, &args.tag, &[signature_path.to_str().unwrap()])?;
+        }
     }
 
     let release_json_path = tmp.path().join("release.json");
     let release_json_str = serde_json::to_string_pretty(&release_json)? + "\n";
     fs::write(&release_json_path, release_json_str.as_bytes())?;
+
+    if args.dry_run {
+        let out = args
+            .workspace_root
+            .join("target/attest-dry-run")
+            .join(&args.tag);
+        fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
+        for entry in fs::read_dir(tmp.path())? {
+            let path = entry?.path();
+            if path.is_file() {
+                fs::copy(&path, out.join(path.file_name().unwrap()))
+                    .with_context(|| format!("copying {}", path.display()))?;
+            }
+        }
+        println!();
+        println!(
+            "Dry run of {} complete: nothing was signed or published. What would have been is in {}.",
+            args.tag,
+            out.display()
+        );
+        return Ok(());
+    }
 
     gh_upload(
         &args.repo,
@@ -832,6 +902,15 @@ fn print_quoted(s: &str) {
     for line in s.lines() {
         println!("    {line}");
     }
+}
+
+/// Ask for affirmation, or in a dry run only say what would be asked.
+fn affirm(dry_run: bool, prompt: &str) -> Result<()> {
+    if dry_run {
+        println!("(dry run: not asked) {prompt}");
+        return Ok(());
+    }
+    affirm_or_abort(prompt)
 }
 
 fn affirm_or_abort(prompt: &str) -> Result<()> {
