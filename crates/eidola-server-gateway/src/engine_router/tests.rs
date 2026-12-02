@@ -350,7 +350,7 @@ async fn info(State(state): State<Arc<EngineState>>, headers: HeaderMap) -> Resp
         "model": state.model,
         "weights_sha256": state.weights,
         "weights_storage": state.storage,
-        "build": {"crate": "fake", "version": "0", "git_sha": null},
+        "build": {"crate": "fake", "git_sha": null},
         "executor": "cuda",
         "device": null,
     });

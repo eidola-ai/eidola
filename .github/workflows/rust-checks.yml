@@ -208,6 +208,13 @@ jobs:
           ./scripts/check-rust-toolchain.sh
           ./scripts/test-check-rust-toolchain.sh
 
+      - name: Check no server image links the release version
+        # Deliberately ungated: a crate's version is a Cargo.toml line the
+        # scope step may not call relevant, and a server crate inheriting
+        # the workspace version moves every server pin on each client
+        # release. `cargo metadata --no-deps` only reads the manifests.
+        run: ./scripts/check-server-crate-versions.py
+
       - name: Test the needs gate of required jobs
         # Deliberately ungated: the script decides whether a required
         # check may pass — this workflow's `Rust checks` and the `main`
