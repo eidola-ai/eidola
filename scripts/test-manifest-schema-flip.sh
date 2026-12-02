@@ -17,9 +17,10 @@
 #   * flipped, the mobile producer records the fixture bundle and APK
 #     (scripts/fixtures/manifest-flip/: a small bundle, stand-in APK bytes),
 #     and the script's own `verify-full` composes them with every other row
-#     the schema requires (fixture values, `rows.json`) and a fixture
-#     enclave, holds the result to the complete artifact set, and requires
-#     it to equal the committed `good-schema-6-emitted.json`, byte for byte;
+#     the schema requires (fixture values, `rows.json`), a fixture enclave
+#     and fixture release fields, holds the result to the complete artifact
+#     set, and requires it to equal the committed `good-schema-6-emitted.json`,
+#     byte for byte;
 #   * that manifest passes `scripts/check-manifest-determinism.sh`, and
 #     `scripts/release-assets.sh` publishes the bundle container the
 #     producer wrote, under the name its row has.
@@ -101,14 +102,17 @@ done
 # result to the artifact set the schema requires, and compare it with a
 # manifest. The enclave block is supplied rather than measured (measuring
 # downloads the platform's image), from a fixture, so a release that moves
-# the real enclave does not move this file.
+# the real enclave does not move this file; so are the release fields, so
+# neither a new tag nor an edit to the trust root or the privacy
+# guarantees does.
 enclave="$(jq -c 'del(.schema_version)' "$FIXTURES/server-enclave.json")"
+release_fields="$(jq -c . "$FIXTURES/release-fields.json")"
 target="$EMITTED"
 if [[ "$UPDATE" -eq 1 ]]; then
   target="$TMP_ROOT/emitted.json"
   : > "$target"
 fi
-if ! ENCLAVE_MEASUREMENTS="$enclave" "$FLIPPED" verify-full \
+if ! ENCLAVE_MEASUREMENTS="$enclave" MANIFEST_RELEASE_FIELDS="$release_fields" "$FLIPPED" verify-full \
   --partial "$FIXTURES/rows.json" \
   --partial "$TMP_ROOT/mobile.json" \
   --manifest "$target" \

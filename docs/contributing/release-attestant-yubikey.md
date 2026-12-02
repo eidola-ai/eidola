@@ -151,14 +151,17 @@ export EIDOLA_ATTESTANT_NAME='Your Name'
 export EIDOLA_ATTESTANT_JURISDICTION='the State of California, United States'
 ```
 
-For a release tag that CI has already built and signed:
+For a release tag that CI has already built and signed, check out the tag, regenerate its manifest (`just update-manifest`, which must leave the tree clean), then:
 
 ```bash
-just release-verify vX.Y.Z   # fetch & verify CI-signed manifest; inspect diff against prior release
+just release-verify vX.Y.Z   # check CI's signed manifest against the regenerated one; show the diff to review
 just release-attest vX.Y.Z   # render claims, prompt to affirm each, sign with the YubiKey
+just release-attest vX.Y.Z-rc.N --dry-run   # rehearse on a release candidate: no affirmation, signature or upload
 ```
 
-When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also checks the public-key algorithm and warns if the fingerprint is not yet pinned.)
+Both build `release-tool` from the release the tag's manifest names as `previous_release` (or from the tag itself for the first release), in a worktree under `target/release-tool/`: a release is attested with what its predecessor's clients embed (`releases/README.md`, "Who attests a release"). The first run for a predecessor takes a full build.
+
+When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also checks the public-key algorithm, and refuses a key the previous release does not pin: it is built from that release, and those are the keys the clients updating to this release hold.)
 
 All four values can also be passed per invocation instead of via environment variables:
 

@@ -1307,6 +1307,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history and every tag: verify-full composes the manifest's
+          # `previous_release` from them.
+          fetch-depth: 0
 
       - name: Require every needed job to have succeeded
         env:
