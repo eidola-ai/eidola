@@ -520,6 +520,19 @@
           '';
         };
 
+        # Nixpkgs removes iconv stubs from its processed SDK in favor of a
+        # host-architecture library. Shipping binaries must use macOS's own
+        # iconv, including when building the Intel slice on Apple Silicon.
+        # Keep only these pinned original-SDK stubs and their reexport; adding
+        # the whole original SDK to the search path would bypass other SDK
+        # processing. Neither stub introduces a Nix store runtime dependency.
+        darwinIconvStubs = pkgs.runCommand "darwin-system-iconv-stubs" { } ''
+          mkdir -p "$out/lib"
+          cp ${pkgs.apple-sdk.src}/usr/lib/libiconv.2.tbd "$out/lib/"
+          cp ${pkgs.apple-sdk.src}/usr/lib/libcharset.1.tbd "$out/lib/"
+          ln -s libiconv.2.tbd "$out/lib/libiconv.tbd"
+        '';
+
         # Target configuration helper
         # Takes explicit Rust target and optional Nix cross-system (pkgsCross attr name).
         # - rustTarget: Rust target triple (e.g., "aarch64-apple-darwin")
@@ -552,7 +565,7 @@
               baseRustFlags
               "-C linker-flavor=ld64.lld"
               "-C linker=${rustLld}"
-              "-C link-arg=-L${pkgs.libiconv}/lib"
+              "-C link-arg=-L${darwinIconvStubs}/lib"
             ];
 
             # Cross-compilation needs CARGO_BUILD_TARGET set.
