@@ -9,6 +9,7 @@ RUN find . -name Cargo.toml -not -path ./Cargo.toml | while read -r manifest; do
       dir="$(dirname "$manifest")/src"; mkdir -p "$dir"; \
       touch "$dir/lib.rs"; \
       if grep -q '^\[\[bin\]\]' "$manifest"; then echo 'fn main(){}' > "$dir/main.rs"; fi; \
+      if grep -Eq '^\[(.+\.)?build-dependencies[].]' "$manifest"; then echo 'fn main(){}' > "$(dirname "$manifest")/build.rs"; fi; \
     done
 RUN cargo fetch --locked
 

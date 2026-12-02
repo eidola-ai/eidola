@@ -520,6 +520,35 @@
           '';
         };
 
+        # Rust's `libc` crate asks for `-liconv` on Apple targets and the Nix
+        # apple-sdk carries no libiconv stub, so rust-lld needs one on its
+        # search path. Nixpkgs' own libiconv would make its store path the
+        # binary's install name, which exists on no user's Mac; this stub
+        # names the system's `/usr/lib/libiconv.2.dylib`, as Apple's SDK
+        # does. It exports nothing: no Eidola binary calls iconv, and a caller
+        # would fail to link rather than load a library that isn't there.
+        darwinLibiconvStub = pkgs.writeTextDir "lib/libiconv.tbd" ''
+          --- !tapi-tbd
+          tbd-version: 4
+          targets: [ x86_64-macos, arm64-macos ]
+          install-name: '/usr/lib/libiconv.2.dylib'
+          current-version: 7
+          compatibility-version: 7
+          ...
+        '';
+
+        # Fails the build if any Mach-O under `dir` loads a library by a Nix
+        # store path. The sandbox has every store path, so a test would never
+        # notice; a user's Mac has none of them.
+        refuseStoreDylibs = dir: ''
+          while IFS= read -r -d "" f; do
+            if otool -L "$f" 2>/dev/null | awk '/^\t/ { print $1 }' | grep -F "${builtins.storeDir}/"; then
+              echo "$f loads a library from the Nix store" >&2
+              exit 1
+            fi
+          done < <(find ${dir} -type f -print0)
+        '';
+
         # Target configuration helper
         # Takes explicit Rust target and optional Nix cross-system (pkgsCross attr name).
         # - rustTarget: Rust target triple (e.g., "aarch64-apple-darwin")
@@ -552,7 +581,7 @@
               baseRustFlags
               "-C linker-flavor=ld64.lld"
               "-C linker=${rustLld}"
-              "-C link-arg=-L${pkgs.libiconv}/lib"
+              "-C link-arg=-L${darwinLibiconvStub}/lib"
             ];
 
             # Cross-compilation needs CARGO_BUILD_TARGET set.
@@ -1099,15 +1128,22 @@
 
               dontUnpack = true;
 
+              # The CLI's process-boundary tests (`tests/profile_host.rs`)
+              # bind loopback TCP, which the Darwin sandbox denies unless the
+              # build asks for local networking. Loopback only: the sandbox
+              # still refuses every other connection, and the output does not
+              # depend on it.
               arm64 = mkPackage {
                 pname = "eidola-cli";
                 rustTarget = "aarch64-apple-darwin";
                 nixCrossSystem = null;
+                extraPackageArgs.__darwinAllowLocalNetworking = true;
               };
               x86_64 = mkPackage {
                 pname = "eidola-cli";
                 rustTarget = "x86_64-apple-darwin";
                 nixCrossSystem = null;
+                extraPackageArgs.__darwinAllowLocalNetworking = true;
               };
 
               buildPhase = ''
@@ -1169,6 +1205,7 @@ with open(path, "wb") as f:
               installPhase = ''
                 echo "Universal binary:"
                 lipo -info "$out/bin/eidola"
+                ${refuseStoreDylibs "$out"}
               '';
 
               meta = {
@@ -1335,6 +1372,7 @@ with open(path, "wb") as f:
               installPhase = ''
                 echo "Eidola.app universal binary:"
                 lipo -info "$out/Eidola.app/Contents/MacOS/Eidola"
+                ${refuseStoreDylibs "$out"}
               '';
 
               meta = {

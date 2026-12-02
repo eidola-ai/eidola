@@ -17,7 +17,8 @@ Usage:
   scripts/artifact-manifest.sh check-complete [--manifest PATH]
   scripts/artifact-manifest.sh verify-full [--partial PATH ...] [--manifest PATH] [--config PATH] [--server-enclave PATH] [--output PATH] [--server-enclave-output PATH] [--verify-attestations]
   scripts/artifact-manifest.sh stamp-config [--metadata-file PATH] [--config PATH]
-  scripts/artifact-manifest.sh update [--output PATH] [--metadata-file PATH] [--builder NAME] [--ensure-builder]
+  scripts/artifact-manifest.sh check-engine-configs [--push] [--metadata-file PATH]
+  scripts/artifact-manifest.sh update [--output PATH] [--metadata-file PATH] [--builder NAME] [--ensure-builder] [--verify-attestations]
 
 Options:
   --push                       Push images directly from BuildKit to the registry (uses ci
@@ -34,7 +35,8 @@ Options:
                                `engine-kernels` image it is built from, which must be
                                the image its Containerfile pins), `engine-kernels`
                                (the GPU kernel image alone), `billing` (the
-                               billing receiver/worker image). Both push
+                               billing receiver/worker image). Several selectors,
+                               space-separated, build in one bake. Both push
                                and non-push modes accept the split selectors so CI can
                                build and push each phase independently.
                                For `print`/`verify`: space-separated list of target names
@@ -278,6 +280,8 @@ METADATA_FILE="/tmp/bake-metadata.json"
 OUTPUT_FILE=""
 MANIFEST_FILE="$REPO_ROOT/artifact-manifest.json"
 SERVER_ENCLAVE_FILE="$REPO_ROOT/releases/trust/server-enclave.json"
+ENGINE_ENCLAVES_FILE="$REPO_ROOT/releases/trust/engine-enclaves.json"
+ENGINE_IMAGE_REF="ghcr.io/eidola-ai/eidola-server-engine@sha256:"
 SERVER_ENCLAVE_OUTPUT=""
 BUILDER_NAME="eidola"
 ENSURE_BUILDER=0
@@ -513,6 +517,84 @@ fetch_cvm_artifacts() {
 # externally, so eidola-postgres's digest doesn't feed the measurement.)
 # The gateway is built by the `server` bake target — see
 # print_oci_partial_for_targets for why that name stays.
+# The engine deployments' configs, `deploy/engine/<name>/<variant>/`, sorted.
+engine_configs() {
+  [[ -d "$REPO_ROOT/deploy/engine" ]] || return 0
+  find "$REPO_ROOT/deploy/engine" -mindepth 3 -maxdepth 3 -name tinfoil-config.yml | LC_ALL=C sort
+}
+
+# Point every engine deployment at the node image this tree builds. A pin is
+# the platform image's launch measurement bound to its config's hash, so the
+# pins are re-measured after this (`measure_engine_enclaves`), and only then
+# can the gateway that compiles them in be built.
+stamp_engine_configs() {
+  local digest config
+  digest="$(metadata_digest "$METADATA_FILE" "$(target_key server-engine)")"
+  while IFS= read -r config; do
+    if [[ "$(grep -c "${ENGINE_IMAGE_REF}" "$config")" -ne 1 ]]; then
+      echo "error: $config must name ${ENGINE_IMAGE_REF}<digest> on exactly one line" >&2
+      exit 1
+    fi
+    sed -i.bak -e "s|${ENGINE_IMAGE_REF}[a-f0-9]*|${ENGINE_IMAGE_REF%sha256:}${digest}|" "$config"
+    rm -f "${config}.bak"
+  done < <(engine_configs)
+}
+
+# Fail unless every engine deployment names the node image this tree builds:
+# a pin on any other image is a value no source here reproduces.
+check_engine_configs() {
+  local digest config named status=0
+  digest="$(metadata_digest "$METADATA_FILE" "$(target_key server-engine)")"
+  while IFS= read -r config; do
+    named="$(grep -oE "${ENGINE_IMAGE_REF}[a-f0-9]{64}" "$config" || true)"
+    if [[ "$named" != "${ENGINE_IMAGE_REF%sha256:}${digest}" ]]; then
+      echo "error: ${config#"$REPO_ROOT"/} names ${named:-no engine image}, but this tree builds ${ENGINE_IMAGE_REF%sha256:}${digest}" >&2
+      status=1
+    fi
+  done < <(engine_configs)
+  if [[ "$status" -ne 0 ]]; then
+    echo "  (\`just update-manifest\` stamps every deployment with the image this tree builds)" >&2
+    exit 1
+  fi
+  echo "Every engine deployment names ${digest}." >&2
+}
+
+# Fetch the platform images the engine deployments launch on, each held to
+# the hash its vendored release manifest records (which the deployment's
+# `cvm-version` pins by hash), into one directory for the measurer.
+fetch_engine_release_images() {
+  local listing tag manifest image sha256 file f
+  ENGINE_RELEASE_DIR="${CVM_CACHE_DIR}/engine-images"
+  listing="$(cargo run -q -p measure-enclave --bin measure-engine-enclaves -- --workspace "$REPO_ROOT" --images)"
+  while read -r tag manifest image sha256; do
+    [[ -n "$tag" ]] || continue
+    file="${ENGINE_RELEASE_DIR}/${image}"
+    verified_download "https://images.tinfoil.sh/cvm/${image//+/%2B}" "$file" "$sha256"
+    # As for the gateway's image: with --verify-attestations, also hold both
+    # files to the provider's release workflow at that release's tag.
+    if [[ "$VERIFY_ATTESTATIONS" -eq 1 ]]; then
+      for f in "$REPO_ROOT/$manifest" "$file"; do
+        echo "Verifying the provenance of $(basename "$f")..." >&2
+        if ! gh attestation verify "$f" -R tinfoilsh/cvmimage \
+          --signer-workflow tinfoilsh/cvmimage/.github/workflows/release.yml \
+          --source-ref "refs/tags/${tag}" \
+          --deny-self-hosted-runners >&2; then
+          echo "error: provenance of $(basename "$f") could not be verified" >&2
+          exit 1
+        fi
+      done
+    fi
+  done <<<"$listing"
+}
+
+measure_engine_enclaves() {
+  fetch_engine_release_images
+  cargo run -q -p measure-enclave --bin measure-engine-enclaves -- \
+    --workspace "$REPO_ROOT" \
+    --release-dir "$ENGINE_RELEASE_DIR" \
+    --output "$ENGINE_ENCLAVES_FILE"
+}
+
 stamp_config_digests() {
   local server_digest
 
@@ -614,45 +696,56 @@ build_metadata() {
     buildx_set_args+=(--set "$buildx_set_arg")
   done
 
-  # Pick the exact bake targets for this phase. Push mode uses the
-  # registry-push variants (`ci-*`) defined in docker-bake.hcl; non-push
-  # mode uses the dev variants. Both modes accept the split `server` /
-  # `cli` selectors so the two-phase build (server first, then cli after
-  # the enclave is recomputed) can run in either mode — CI's `oci` job
-  # uses this in push mode; the local `update_manifest` uses it without
-  # --push.
-  if [[ "$PUSH_MODE" -eq 1 ]]; then
-    case "$TARGETS" in
-      all)    bake_targets=(ci-server ci-cli ci-postgres ci-billing ci-engine-kernels ci-server-engine) ;;
-      server) bake_targets=(ci-server ci-postgres) ;;
-      cli)    bake_targets=(ci-cli) ;;
-      billing) bake_targets=(ci-billing) ;;
-      # Never pushed: the dev target, built as the non-push mode builds it.
-      cli-arm64)
-        bake_targets=(cli-arm64)
-        buildx_set_args+=(--set "cli-arm64.output=type=image,push=false,${REPRODUCIBLE_IMAGE_OPTS}")
-        ;;
-      server-engine) bake_targets=(ci-engine-kernels ci-server-engine) ;;
-      engine-kernels) bake_targets=(ci-engine-kernels) ;;
-      *)
-        echo "error: unknown --targets value: $TARGETS (expected: all, server, cli, cli-arm64, billing, server-engine, engine-kernels)" >&2
-        exit 1
-        ;;
-    esac
-  else
-    case "$TARGETS" in
-      all)    bake_targets=(server cli postgres billing engine-kernels server-engine) ;;
-      server) bake_targets=(server postgres) ;;
-      cli)    bake_targets=(cli) ;;
-      billing) bake_targets=(billing) ;;
-      cli-arm64) bake_targets=(cli-arm64) ;;
-      server-engine) bake_targets=(engine-kernels server-engine) ;;
-      engine-kernels) bake_targets=(engine-kernels) ;;
-      *)
-        echo "error: unknown --targets value: $TARGETS (expected: all, server, cli, cli-arm64, billing, server-engine, engine-kernels)" >&2
-        exit 1
-        ;;
-    esac
+  # Pick the exact bake targets for this phase: `$TARGETS` is one selector
+  # or several, space-separated, and every target they name builds in one
+  # bake, so BuildKit runs independent images side by side. Push mode uses the
+  # registry-push variants (`ci-*`) defined in docker-bake.hcl; non-push mode
+  # uses the dev variants. Both modes accept the same selectors, so CI's
+  # per-job builds and the local `update_manifest` phases name images alike.
+  bake_targets=()
+  local selector
+  local -a selectors
+  read -r -a selectors <<<"$TARGETS"
+  for selector in ${selectors[@]+"${selectors[@]}"}; do
+    if [[ "$PUSH_MODE" -eq 1 ]]; then
+      case "$selector" in
+        all)    bake_targets+=(ci-server ci-cli ci-postgres ci-billing ci-engine-kernels ci-server-engine) ;;
+        server) bake_targets+=(ci-server ci-postgres) ;;
+        cli)    bake_targets+=(ci-cli) ;;
+        billing) bake_targets+=(ci-billing) ;;
+        # Never pushed: the dev target, built as the non-push mode builds it.
+        cli-arm64)
+          bake_targets+=(cli-arm64)
+          buildx_set_args+=(--set "cli-arm64.output=type=image,push=false,${REPRODUCIBLE_IMAGE_OPTS}")
+          ;;
+        server-engine) bake_targets+=(ci-engine-kernels ci-server-engine) ;;
+        engine-kernels) bake_targets+=(ci-engine-kernels) ;;
+        *)
+          echo "error: unknown --targets value: $selector (expected: all, server, cli, cli-arm64, billing, server-engine, engine-kernels)" >&2
+          exit 1
+          ;;
+      esac
+    else
+      case "$selector" in
+        all)    bake_targets+=(server cli postgres billing engine-kernels server-engine) ;;
+        server) bake_targets+=(server postgres) ;;
+        cli)    bake_targets+=(cli) ;;
+        billing) bake_targets+=(billing) ;;
+        cli-arm64) bake_targets+=(cli-arm64) ;;
+        server-engine) bake_targets+=(engine-kernels server-engine) ;;
+        engine-kernels) bake_targets+=(engine-kernels) ;;
+        *)
+          echo "error: unknown --targets value: $selector (expected: all, server, cli, cli-arm64, billing, server-engine, engine-kernels)" >&2
+          exit 1
+          ;;
+      esac
+    fi
+  done
+  if [[ "${#bake_targets[@]}" -eq 0 ]]; then
+    echo "error: --targets named no selector" >&2
+    exit 1
+  fi
+  if [[ "$PUSH_MODE" -ne 1 ]]; then
     # Build OCI images locally for digest computation. No push, no daemon load.
     # Requires a docker-container driver (--ensure-builder or setup-buildx-action).
     buildx_set_args+=(--set '*.output=type=image,push=false,rewrite-timestamp=true,force-compression=true,compression=gzip,oci-mediatypes=true')
@@ -663,9 +756,14 @@ build_metadata() {
     ${buildx_set_args[@]+"${buildx_set_args[@]}"} \
     --metadata-file "$METADATA_FILE"
 
-  case "$TARGETS" in
-    all | server-engine) check_kernels_pin ;;
-  esac
+  for selector in ${selectors[@]+"${selectors[@]}"}; do
+    case "$selector" in
+      all | server-engine)
+        check_kernels_pin
+        break
+        ;;
+    esac
+  done
 }
 
 # The digest the node's Containerfile pins its kernel image at.
@@ -1899,10 +1997,19 @@ verify_oci_manifest() {
 # This breaks the previous self-reference (the cli build's OCI digest is
 # recorded in the very file the cli build was COPYing into its build context),
 # so `just update-manifest` converges in a single run.
+# Prints how long the phase just finished took, and restarts the clock, so a
+# run's log says where its time went.
+phase_timing() {
+  local elapsed=$((SECONDS - PHASE_STARTED))
+  printf 'timing: %-34s %3dm%02ds\n' "$1" $((elapsed / 60)) $((elapsed % 60)) >&2
+  PHASE_STARTED=$SECONDS
+}
+
 update_manifest() {
   local server_oci_partial cli_oci_partial static_cli_partial static_cli_arm64_partial macos_partial linux_gui_partial mobile_partial actual_manifest
   local server_oci_partial_file cli_oci_partial_file static_cli_partial_file static_cli_arm64_partial_file macos_partial_file linux_gui_partial_file mobile_partial_file
-  local server_metadata cli_metadata cli_arm64_metadata engine_metadata billing_metadata original_metadata original_targets original_arch host_os
+  local server_metadata cli_metadata engine_metadata original_metadata original_targets original_arch host_os
+  local engine_oci_partial engine_oci_partial_file
 
   if [[ -z "$OUTPUT_FILE" ]]; then
     OUTPUT_FILE="$REPO_ROOT/artifact-manifest.json"
@@ -1911,20 +2018,45 @@ update_manifest() {
   original_metadata="$METADATA_FILE"
   original_targets="$TARGETS"
   original_arch="$STATIC_CLI_ARCH"
+  engine_metadata="${TMPDIR:-/tmp}/bake-metadata-engine.json"
   server_metadata="${TMPDIR:-/tmp}/bake-metadata-server.json"
   cli_metadata="${TMPDIR:-/tmp}/bake-metadata-cli.json"
-  cli_arm64_metadata="${TMPDIR:-/tmp}/bake-metadata-cli-arm64.json"
 
-  # ── Phase 1: build server + postgres ────────────────────────────────────
+  local run_started=$SECONDS
+  PHASE_STARTED=$SECONDS
+
+  # The manifest describes the source beside it, so every value runs in trust
+  # order from that source: the node image, then the engine pins measured over
+  # configs naming it, then the gateway those pins are compiled into, then the
+  # clients that pin the gateway. Nothing upstream is taken as committed.
+
+  # ── Phase 1: engine + billing images; stamp and re-measure engine pins ──
+  # Billing depends on nothing this run builds, so it shares the bake.
+  METADATA_FILE="$engine_metadata"
+  TARGETS="server-engine"
+  if records_billing_image; then
+    TARGETS+=" billing"
+  fi
+  build_metadata
+  engine_oci_partial="$(print_oci_partial_for_targets server-engine billing)"
+  phase_timing "engine + billing images"
+  stamp_engine_configs
+  measure_engine_enclaves
+  echo "Updated $ENGINE_ENCLAVES_FILE"
+  phase_timing "engine pins"
+
+  # ── Phase 2: build server + postgres ────────────────────────────────────
   METADATA_FILE="$server_metadata"
   TARGETS="server"
   build_metadata
+  phase_timing "server + postgres images"
 
-  # ── Phase 2: stamp config, compute enclave, write server-enclave.json ───
+  # ── Phase 3: stamp config, compute enclave, write server-enclave.json ───
   stamp_config_digests
   ENCLAVE_MEASUREMENTS="$(compute_measurements)"
   write_server_enclave_envelope "$ENCLAVE_MEASUREMENTS" "$SERVER_ENCLAVE_FILE"
   echo "Updated $SERVER_ENCLAVE_FILE"
+  phase_timing "enclave measurement"
 
   # Nix flakes only see git-tracked paths under dirty working trees, so a
   # brand-new `server-enclave.json` would be invisible to the Nix builds
@@ -1934,36 +2066,39 @@ update_manifest() {
     git -C "$REPO_ROOT" add --intent-to-add releases/trust/server-enclave.json
   fi
 
-  # ── Phase 3: build cli OCI + native desktop artifacts ───────────────────
+  # ── Phase 4: build cli OCI + native desktop artifacts ───────────────────
+  # The cli image and the arm64 static CLI's, from the same
+  # server-enclave.json and in one bake. Every build stage of the arm64 image
+  # runs on linux/amd64, so any host that builds the `cli` image builds this
+  # one too, and neither static CLI is ever carried over from the committed
+  # manifest.
   METADATA_FILE="$cli_metadata"
-  TARGETS="cli"
+  TARGETS="cli cli-arm64"
   build_metadata
+  phase_timing "cli + cli-arm64 images"
   STATIC_CLI_ARCH="amd64"
   extract_static_cli
   static_cli_partial="$(print_static_cli_manifest)"
-  # The arm64 static CLI, from the same server-enclave.json. Every build
-  # stage of its image runs on linux/amd64, so any host that builds the
-  # `cli` image builds this one too, and neither static CLI is ever carried
-  # over from the committed manifest.
-  METADATA_FILE="$cli_arm64_metadata"
-  TARGETS="cli-arm64"
-  build_metadata
   STATIC_CLI_ARCH="arm64"
   extract_static_cli
   static_cli_arm64_partial="$(print_static_cli_manifest)"
+  phase_timing "static CLI extraction"
 
   host_os="$(uname -s)"
   if [[ "$host_os" == "Darwin" ]]; then
     build_macos_artifacts
     macos_partial="$(print_macos_manifest)"
+    phase_timing "macOS artifacts (Nix)"
     # The Linux GUI is built natively-for-linux inside a linux/amd64 Nix
     # container (build_linux_gui_via_docker), so Darwin now composes the full
     # manifest. Only the darwin artifacts remain host-exclusive.
     build_linux_gui_artifact
     linux_gui_partial="$(print_linux_gui_manifest)"
+    phase_timing "Linux GUI + debs (Nix in Docker)"
   else
     build_linux_gui_artifact
     linux_gui_partial="$(print_linux_gui_manifest)"
+    phase_timing "Linux GUI + deb (Nix)"
     # A Linux host builds only its own architecture, so the *other* arch's
     # `.deb` row is carried over the same way the darwin rows are. (The
     # Darwin path above needs no such carry-over: its containers cover both
@@ -1988,25 +2123,7 @@ update_manifest() {
   if records_mobile_app; then
     build_mobile_artifacts
     mobile_partial="$(print_mobile_manifest)"
-  fi
-
-  # ── Phase 4: the node's and billing images, once a schema records each ─
-  local engine_oci_partial engine_oci_partial_file billing_oci_partial billing_oci_partial_file
-  engine_oci_partial="$(jq -n --argjson schema "$MANIFEST_SCHEMA_VERSION" '{ schema_version: $schema, artifacts: {} }')"
-  if records_engine_image; then
-    engine_metadata="${TMPDIR:-/tmp}/bake-metadata-server-engine.json"
-    METADATA_FILE="$engine_metadata"
-    TARGETS="server-engine"
-    build_metadata
-    engine_oci_partial="$(print_oci_partial_for_targets server-engine)"
-  fi
-  billing_oci_partial="$(jq -n --argjson schema "$MANIFEST_SCHEMA_VERSION" '{ schema_version: $schema, artifacts: {} }')"
-  if records_billing_image; then
-    billing_metadata="${TMPDIR:-/tmp}/bake-metadata-billing.json"
-    METADATA_FILE="$billing_metadata"
-    TARGETS="billing"
-    build_metadata
-    billing_oci_partial="$(print_oci_partial_for_targets billing)"
+    phase_timing "mobile bundle + Android shell"
   fi
 
   # ── Phase 5: compose final artifact-manifest.json ───────────────────────
@@ -2020,14 +2137,13 @@ update_manifest() {
   static_cli_partial_file="$(write_temp_file "$static_cli_partial")"
   static_cli_arm64_partial_file="$(write_temp_file "$static_cli_arm64_partial")"
   engine_oci_partial_file="$(write_temp_file "$engine_oci_partial")"
-  billing_oci_partial_file="$(write_temp_file "$billing_oci_partial")"
   macos_partial_file="$(write_temp_file "$macos_partial")"
   linux_gui_partial_file="$(write_temp_file "$linux_gui_partial")"
   mobile_partial_file="$(write_temp_file "$mobile_partial")"
-  PARTIAL_FILES=("$server_oci_partial_file" "$cli_oci_partial_file" "$static_cli_partial_file" "$static_cli_arm64_partial_file" "$engine_oci_partial_file" "$billing_oci_partial_file" "$macos_partial_file" "$linux_gui_partial_file" "$mobile_partial_file")
+  PARTIAL_FILES=("$server_oci_partial_file" "$cli_oci_partial_file" "$static_cli_partial_file" "$static_cli_arm64_partial_file" "$engine_oci_partial_file" "$macos_partial_file" "$linux_gui_partial_file" "$mobile_partial_file")
 
   actual_manifest="$(merge_partials)"
-  rm -f "$server_oci_partial_file" "$cli_oci_partial_file" "$static_cli_partial_file" "$static_cli_arm64_partial_file" "$engine_oci_partial_file" "$billing_oci_partial_file" "$macos_partial_file" "$linux_gui_partial_file" "$mobile_partial_file"
+  rm -f "$server_oci_partial_file" "$cli_oci_partial_file" "$static_cli_partial_file" "$static_cli_arm64_partial_file" "$engine_oci_partial_file" "$macos_partial_file" "$linux_gui_partial_file" "$mobile_partial_file"
 
   # Nothing is written until the composition is whole. A short manifest is
   # not a smaller version of a good one — every installed client reads the
@@ -2038,6 +2154,8 @@ update_manifest() {
   if [[ -n "$OUTPUT_FILE" ]]; then
     echo "Updated $OUTPUT_FILE"
   fi
+  PHASE_STARTED=$run_started
+  phase_timing "total"
 
   # Restore globals so subsequent commands behave predictably.
   METADATA_FILE="$original_metadata"
@@ -2093,6 +2211,13 @@ case "$COMMAND" in
     # the gateway bake completes and before the enclave is recomputed.
     stamp_config_digests
     echo "Stamped $CONFIG_FILE with server digest from $METADATA_FILE"
+    ;;
+  check-engine-configs)
+    # Require every engine deployment to name the node image recorded in
+    # --metadata-file. Used by CI's engine job after its bake: the committed
+    # pins are only reproducible if the image they are measured over is the
+    # one this tree builds.
+    check_engine_configs
     ;;
   check-complete)
     # Drift guard for the committed manifest: it must carry exactly the
