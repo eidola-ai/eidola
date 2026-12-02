@@ -20,11 +20,11 @@ def digest(root: str) -> str:
             if not all(SEGMENT.fullmatch(s) and not s.startswith(".") for s in rel.split("/")):
                 raise SystemExit(f"{rel}: not a bundle path")
             paths.append(rel)
-    manifest = b"".join(
-        b"%s  %s\n" % (hashlib.sha256(open(os.path.join(root, p), "rb").read()).hexdigest().encode(), p.encode())
-        for p in sorted(paths, key=str.encode)
-    )
-    return hashlib.sha256(manifest).hexdigest()
+    lines = []
+    for p in sorted(paths, key=str.encode):
+        with open(os.path.join(root, p), "rb") as f:
+            lines.append(b"%s  %s\n" % (hashlib.sha256(f.read()).hexdigest().encode(), p.encode()))
+    return hashlib.sha256(b"".join(lines)).hexdigest()
 
 
 if __name__ == "__main__":
