@@ -4,7 +4,7 @@
   "schema_version": 2,
   "sev_snp": {
     "guest_policy": "0x30133",
-    "host_data": "581d3e6eb1219b235cec8a69a6f750e6463fa898e452952b75715a8e951b26f1",
+    "host_data": "0969ddccb6874e06c424c3eb5e3ab44d34b9f6b045bc4f92609c463304648e11",
     "measurement": "cea56f9f4f8440ae96e6e6528a7571f4179a062e7a0919b1021c98dd3bc9f44eeeda321568407130745f80057533c015"
   }
 }
