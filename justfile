@@ -347,6 +347,7 @@ check:
     ./scripts/artifact-manifest.sh check-complete
     ./scripts/test-release-assets.sh
     ./scripts/test-manifest-schema-flip.sh
+    python3 -I scripts/test-manifest-client-jobs.py
     ./scripts/test-check-signing-identity.sh
     ./scripts/test-weights-hash.sh
     ./scripts/test-platform-endorsements-drift.sh
@@ -480,16 +481,12 @@ test-manifest-schema-flip *args:
 measure:
     ./scripts/artifact-manifest.sh measure
 
-# Update artifact-manifest.json with current build digests and measurements.
-# Builds the OCI images plus the current host's Nix-built desktop payloads
-# and flake-built archives (macOS universal CLI + GUI .app on Darwin; the
-# Linux GUI on Linux), then records OCI digest / narHash / archiveSha256.
-# Also stamps image digests into deploy/gateway/tinfoil-config.yml and computes enclave
-# measurements. The *other* platform's desktop entries are carried over
-# from the committed manifest — no single host builds both; CI's apple +
-# linux-gui jobs verify the full set.
-update-manifest:
-    ./scripts/artifact-manifest.sh update --ensure-builder
+# Update artifact-manifest.json in trust order, then build clients concurrently.
+# One native Nix job overlaps up to two Docker jobs (--docker-jobs N to tune).
+# Darwin builds both Linux architectures too; Linux carries over the macOS
+# artifacts and the other architecture's deb, which CI verifies.
+update-manifest *args:
+    ./scripts/artifact-manifest.sh update --ensure-builder {{args}}
 
 # List attestant signing keys on a PKCS#11 token (YubiKey/SmartCard/HSM)
 # and print PIN-free cosign --key URIs (no pin-value, no slot-id). Reads
