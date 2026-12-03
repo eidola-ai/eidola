@@ -18,7 +18,7 @@
 //!   cross-check → resolved substitution values match release.x.y paths
 //!   bind        → every attestation names the sha256 of the manifest fetched
 //!   policy      → independent attestations and release signatures meet the installed threshold
-//!   checkpoint  → stop before adopting a different policy or verifier
+//!   checkpoint  → stop before adopting a different update policy
 //!   present     → return ReleaseSummary to the UI for user approval
 //!   install     → `install::stage` downloads and hashes; promotion is separate
 //! ```
@@ -325,7 +325,7 @@ pub struct ReleasePins {
     pub trusted_attestant_fingerprints: Vec<String>,
     /// How many independent attestations a release needs.
     pub min_human_attestations: u32,
-    /// Identity of this binary's update policy, including verifier generation.
+    /// Identity of this binary's update policy.
     pub update_policy_sha256: String,
     /// Additional log key for locally signed fixture evidence only.
     #[cfg(feature = "test-support")]
@@ -707,7 +707,7 @@ const MAX_CHAIN_BYTES: usize = 32 * 1024 * 1024;
 
 /// Find the installed version backwards through discovery hints, then verify
 /// each transition forwards. Skip a binary only when it embeds exactly this
-/// client's update policy and verifier generation. Never adopt remote policy.
+/// client's update policy. Never adopt remote policy.
 /// A checkpoint is offered before applying any later release's schema or
 /// verification policy; future schemas beyond it do not strand an old client.
 pub async fn discover_next_release(
@@ -1330,6 +1330,14 @@ fn compare_versions(latest: &str, installed: &str) -> Result<VersionCompare, App
             message: "release versions may not carry build metadata".into(),
         });
     }
+    // Pre-releases are built and CI-signed but never attested or offered,
+    // so a release document naming one is never followed. An installed
+    // pre-release build may still compare against a final release.
+    if !latest_v.pre.is_empty() {
+        return Err(AppError::Update {
+            message: format!("release.json names a pre-release ({latest}), which is never offered"),
+        });
+    }
     Ok(if latest_v > installed_v {
         VersionCompare::Newer
     } else {
@@ -1915,6 +1923,13 @@ mod tests {
         let err = unwrap_err(parse_and_gate_release(&bytes, "1.0.0"));
         let msg = format!("{err}");
         assert!(msg.contains("semver"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_a_pre_release() {
+        let bytes = release_json("1.1.0-rc.1", None);
+        let err = unwrap_err(parse_and_gate_release(&bytes, "1.0.0"));
+        assert!(err.to_string().contains("pre-release"), "got: {err}");
     }
 
     #[test]

@@ -44,5 +44,11 @@
       "measurement": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
   },
-  "schema_version": 6
+  "previous_release": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "version": "0.1.0"
+  },
+  "privacy_guarantees_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "schema_version": 6,
+  "update_policy_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 }

@@ -43,5 +43,11 @@
       "measurement": "d712705df47368b82a283ba74501c5cf807f5a099c67906a5e1d861037514b9efe382024d4eb6245bb8c9877c7fe6858"
     }
   },
-  "schema_version": 2.5
+  "previous_release": {
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "version": "0.1.0"
+  },
+  "privacy_guarantees_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "schema_version": 2.5,
+  "update_policy_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 }

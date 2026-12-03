@@ -274,7 +274,7 @@ async fn info_reports_the_node_identity() {
     // The key is always present; the CPU executor has no device.
     assert_eq!(v.get("device"), Some(&Value::Null));
     assert_eq!(v["build"]["crate"], "eidola-server-engine");
-    assert_eq!(v["build"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(v["build"].get("version").is_none());
     assert!(v["build"].get("git_sha").is_some());
 }
 

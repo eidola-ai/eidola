@@ -185,12 +185,18 @@ jobs:
             "$(jq -r '.enclave.sev_snp.host_data' artifact-manifest.json)" \
             "$(jq -r '.enclave.sev_snp.guest_policy' artifact-manifest.json)" \
             "$(jq -r '.enclave.cvm_version' artifact-manifest.json)" > "$RUNNER_TEMP/release-notes.md"
+          # A pre-release tag (`v1.0.0-rc.1`) is published as a GitHub
+          # pre-release, which GitHub never makes the latest release, so
+          # no client's discovery (`releases/latest`) can reach it.
+          prerelease=false
+          [[ "$TAG" == *-* ]] && prerelease=true
           gh release create "$TAG" \
             --verify-tag \
             --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest=false \
+            --prerelease="$prerelease" \
             deploy/gateway/tinfoil-config.yml \
             "$RUNNER_TEMP/tinfoil-config.sha256" \
             "$RUNNER_TEMP"/tinfoil-inference-v*-manifest.json

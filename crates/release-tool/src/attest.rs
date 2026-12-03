@@ -23,11 +23,15 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
+use eidola_app_core::trust_root;
+
 use crate::apple_verify;
-use crate::trust;
 
 pub struct Args {
-    pub workspace_root: PathBuf,
+    /// The attestant's checkout of the release's tag. The tool reads only
+    /// the `artifact-manifest.json` regenerated there, and writes a dry
+    /// run under its `target/`.
+    pub release_checkout: PathBuf,
     pub repo: String,
     pub tag: String,
     /// Cosign `--key` value: a local PEM path, a PKCS#11 URI
@@ -37,16 +41,15 @@ pub struct Args {
     pub attestant_id: String,
     pub attestant_name: String,
     pub jurisdiction: String,
-    /// Escape hatch: sign from this templates file instead of the ones
-    /// committed at the previous release tag. Only for deliberate
-    /// chain-breaking releases — attestations rendered from anything
-    /// other than the previous release's templates will be rejected by
-    /// every installed client.
-    pub templates_override: Option<PathBuf>,
     /// The macOS signing outputs, when this release has them. All three or
     /// none: the claim is about a relationship between them, and two of
     /// three is not a weaker claim, it is no claim.
     pub apple: Option<AppleInputs>,
+    /// Stop short of every act with an effect outside this machine:
+    /// affirming, signing, uploading and marking the release latest. What
+    /// would have been published is written under
+    /// `target/attest-dry-run/<tag>/` instead.
+    pub dry_run: bool,
 }
 
 /// Local paths to the three objects the Apple layer publishes. The signed
@@ -72,15 +75,6 @@ const APPLE_FIELDS_SCHEMA_VERSION: u32 = 2;
 pub fn run(args: Args) -> Result<()> {
     require_tool("gh")?;
     require_tool("cosign")?;
-    require_tool("git")?;
-
-    // Before reading anything — the trust root below is a workspace read —
-    // assert the release-checkout invariant: remote tag == local tag ==
-    // HEAD, tree clean. Signing must not proceed from a checkout that
-    // isn't byte-for-byte the commit the pushed tag names.
-    crate::preflight::assert_release_checkout(&args.workspace_root, &args.repo, &args.tag)?;
-
-    let trust = trust::load(&args.workspace_root)?;
 
     validate_attestant_id(&args.attestant_id)?;
     if args.attestant_name.trim().is_empty() {
@@ -131,89 +125,51 @@ pub fn run(args: Args) -> Result<()> {
         .strip_prefix('v')
         .ok_or_else(|| anyhow::anyhow!("tag `{}` must start with `v`", args.tag))?
         .to_string();
-    let git_commit = git_rev_parse(&args.workspace_root, &args.tag)?;
-    let prev_tag = crate::previous::previous_release_tag(&args.workspace_root, &args.tag)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no release precedes `{}` — `previous_release` in attestation cannot be \
-                 populated. (If this is the first release ever, manually edit the \
-                 attestation skeleton or change the templates.)",
-                args.tag
-            )
-        })?;
-    let previous_release_git_commit = git_rev_parse(&args.workspace_root, &prev_tag)?;
-
-    // Render from the templates the verifying clients actually pin: the
-    // ones embedded in the *previous* release. Installed clients
-    // re-render every claim from their own embedded copy and reject any
-    // mismatch, so signing from the working tree's templates would break
-    // the update chain whenever the templates change. In the steady
-    // state the two are identical; across a template change this makes
-    // the transition release verifiable automatically (the new templates
-    // take effect for the release after it).
-    let templates = match &args.templates_override {
-        Some(path) => {
-            println!();
-            println!(
-                "WARNING: signing from --templates {} instead of the previous \
-                 release's committed templates. Installed clients verify against \
-                 the templates embedded at {prev_tag}; a mismatch means they \
-                 will reject this release.",
-                path.display()
-            );
-            eidola_attestation::load_from_path(path)?
-        }
-        None => templates_at_tag(&args.workspace_root, &prev_tag)?,
-    };
-
-    // Print the resolved SHAs in the same format as `release-verify`'s
-    // diff header, before any prompts. The `diff_reviewed` claim later
-    // echoes these same SHAs inside the signed bytes; surfacing them up
-    // front gives the engineer an early visual cross-check against the
-    // verify scrollback so they can spot drift before affirming anything.
-    println!();
-    println!("== commits being attested ==");
-    println!("  previous: {prev_tag}  →  {previous_release_git_commit}");
-    println!("  this:     {tag}  →  {git_commit}", tag = args.tag);
+    // A pre-release is built and CI-signed like any tag, but no client ever
+    // installs one (`previous.rs`), so nothing about it is ever attested.
+    let pre_release = !semver::Version::parse(&release_version)
+        .with_context(|| format!("tag `{}` is not a release version", args.tag))?
+        .pre
+        .is_empty();
+    if pre_release && !args.dry_run {
+        bail!(
+            "`{}` is a pre-release: it is never attested or offered to clients. \
+             Use --dry-run to rehearse attesting it.",
+            args.tag
+        );
+    }
+    if args.dry_run {
+        println!();
+        println!("DRY RUN: nothing will be affirmed, signed, uploaded or marked latest.");
+    }
+    let release = crate::release::identify(
+        &args.repo,
+        &args.tag,
+        &args.release_checkout.join("artifact-manifest.json"),
+    )?;
+    let git_commit = release.git_commit.clone();
+    let previous = release.fields.previous_release.clone();
+    let manifest_bytes = release.manifest_bytes.clone();
+    let artifact_manifest_sha256 = release.manifest_sha256.clone();
+    let privacy_guarantees_doc_sha256 = release.fields.privacy_guarantees_sha256.clone();
     println!();
     println!(
-        "Confirm these SHAs match what `release-verify` showed. They will be\n\
+        "Confirm these commits are the ones `release-verify` showed. They are\n\
          recorded verbatim in the signed attestation."
     );
 
-    // The hash the attestant signs must be the hash of the bytes clients
-    // will fetch. Re-fetch, re-verify, and re-compare the release asset
-    // here rather than assuming `release-verify` ran and that the
-    // workspace manifest hasn't moved since: this is the same function
-    // the verify subcommand goes through, so a manifest that drifted
-    // after verification (or an attest run that skipped verify) stops
-    // here instead of publishing an attestation every client rejects.
-    let manifest_bytes =
-        crate::manifest::fetch_verified_manifest(&args.workspace_root, &args.repo, &args.tag)?;
-    let artifact_manifest_sha256 = sha256_hex(&manifest_bytes);
-
-    // The claim names the doc "at the time of this release", so the hash
-    // comes from the bytes committed at the tag, never the working tree: a
-    // dirty or stale checkout would otherwise sign a hash of a file the
-    // tag does not contain — and unlike the artifact manifest, nothing
-    // downstream cross-checks this hash (the doc is not a release asset),
-    // so the divergence would never be caught.
-    let privacy_guarantees_doc_sha256 = match crate::previous::git_show(
-        &args.workspace_root,
-        &args.tag,
-        "docs/privacy-guarantees.md",
-    ) {
-        Ok(bytes) => sha256_hex(&bytes),
-        Err(_) => bail!(
-            "`docs/privacy-guarantees.md` not committed at `{}`. \
-             The `privacy_guarantees_not_weakened` claim references its sha256; \
-             the document must exist in the tagged source.",
-            args.tag
-        ),
+    // The templates this build carries are the ones the clients checking
+    // this release embed: they re-render every claim from their own copy
+    // and reject any mismatch.
+    let templates = eidola_attestation::load_from_str(trust_root::ATTESTATION_TEMPLATES_JSON)
+        .context("loading the attestation templates this build carries")?;
+    // From the policy those clients hold to the one this release's own
+    // clients embed, as its manifest records it.
+    let transition = eidola_attestation::trust_shapes::ReleaseTransition {
+        artifact_manifest_sha256: artifact_manifest_sha256.clone(),
+        required_policy_sha256: trust_root::UPDATE_POLICY_SHA256.to_string(),
+        installed_policy_sha256: release.fields.update_policy_sha256.clone(),
     };
-
-    let transition =
-        crate::chain::transition(&args.workspace_root, &prev_tag, &artifact_manifest_sha256)?;
 
     // The engineer may not affirm what nothing checked. `manifest_reproduced`
     // is backed by the byte-equality above; this is the same posture for the
@@ -280,11 +236,11 @@ pub fn run(args: Args) -> Result<()> {
         apple_verify::AppleBinding::PublishedOnly => {
             println!();
             println!(
-                "Note: the templates at {prev_tag} do not declare `{APPLE_CLAIM_ID}`, so this \
-                 attestation records no Apple fields — they take effect with the next release, \
-                 whose binding templates are this one's. The reconstruction above was still \
-                 checked, and the assets are still published; nothing is claimed about them \
-                 yet."
+                "Note: the templates this release tool carries do not declare \
+                 `{APPLE_CLAIM_ID}`, so this attestation records no Apple fields. They take \
+                 effect with the first release attested by a tool whose templates declare it. \
+                 The reconstruction above was still checked, and the assets are still \
+                 published; nothing is claimed about them yet."
             );
             if manifest_unsigned_row.is_none() {
                 println!(
@@ -327,33 +283,41 @@ pub fn run(args: Args) -> Result<()> {
         attestant_algorithm.name()
     );
 
-    // Surface a loud warning if the signing key is not yet pinned. Expected
-    // for the very first release (the seed); harmful for subsequent ones.
-    let is_pinned = trust
-        .trusted_attestant_fingerprints
+    // The key must be one the clients checking this release hold, which
+    // are the keys this build carries. A key a release adds is trusted
+    // from the release after it on.
+    if !trust_root::TRUSTED_ATTESTANT_FINGERPRINTS
         .iter()
-        .any(|fp| fp.eq_ignore_ascii_case(&key_fingerprint_sha256));
-    if !is_pinned {
-        eprintln!();
-        eprintln!(
-            "WARNING: signing key fingerprint `{key_fingerprint_sha256}` is NOT yet in\n\
-             `trusted_attestant_fingerprints` in releases/trust/trust-constants.json. Clients\n\
-             will reject this attestation until you commit + ship a release that adds the\n\
-             fingerprint (signed by an already-trusted key). This is expected for the very\n\
-             first release; ignore if intentional."
+        .any(|fp| fp.eq_ignore_ascii_case(&key_fingerprint_sha256))
+    {
+        bail!(
+            "signing key fingerprint `{key_fingerprint_sha256}` is not among the attestant keys \
+             the clients checking {} hold, so they would reject this attestation. Sign with a \
+             key in releases/trust/trust-constants.json at v{}.",
+            args.tag,
+            crate::release::OWN_VERSION
         );
-        eprintln!();
     }
 
     let attested_at = rfc3339_seconds_utc(time::OffsetDateTime::now_utc())?;
 
     // Build the bare attestation skeleton. We splice in attestant_statement
     // + claims after the engineer affirms them.
+    let attestation_schema = if attested_apple.is_some() {
+        APPLE_FIELDS_SCHEMA_VERSION
+    } else {
+        1
+    };
+    if !trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS.contains(&attestation_schema) {
+        bail!(
+            "attestation schema {attestation_schema} is not one the clients checking {} accept",
+            args.tag
+        );
+    }
     let mut attestation = serde_json::json!({
-        "schema_version": if attested_apple.is_some() { APPLE_FIELDS_SCHEMA_VERSION } else { 1 },
+        "schema_version": attestation_schema,
         "release_version": release_version,
         "git_commit": git_commit,
-        "previous_release_git_commit": previous_release_git_commit,
         "artifact_manifest_sha256": artifact_manifest_sha256,
         "privacy_guarantees_doc_sha256": privacy_guarantees_doc_sha256,
         "attestant": {
@@ -364,6 +328,9 @@ pub fn run(args: Args) -> Result<()> {
         },
         "attested_at": attested_at,
     });
+    if let Some(previous) = &previous {
+        attestation["previous_release_git_commit"] = previous.git_commit.clone().into();
+    }
 
     // The verifier holds an attestation to the shape its own schema
     // declares, in both directions, so these keys are all present or all
@@ -407,10 +374,21 @@ pub fn run(args: Args) -> Result<()> {
     println!("=== Attestant statement ===");
     print_quoted(&preamble);
     println!();
-    affirm_or_abort("Type 'yes' to affirm the above preamble under penalty of perjury")?;
+    affirm(
+        args.dry_run,
+        "Type 'yes' to affirm the above preamble under penalty of perjury",
+    )?;
 
     let mut claims_json = serde_json::Map::new();
     for (claim_id, claim) in &templates.claims {
+        // The first release has no previous release, so it makes no claim
+        // that speaks of one.
+        if previous.is_none() && !makes_without_previous_release(claim_id)? {
+            println!();
+            println!("=== Claim: {claim_id} ===");
+            println!("    (not made: {} has no previous release)", args.tag);
+            continue;
+        }
         let (rendered, fields) =
             eidola_attestation::render(&claim.template, &claim.sources, &roots)
                 .with_context(|| format!("rendering claim `{claim_id}`"))?;
@@ -419,7 +397,7 @@ pub fn run(args: Args) -> Result<()> {
         println!("=== Claim: {claim_id} ===");
         print_quoted(&rendered);
         println!();
-        affirm_or_abort(&format!("Type 'yes' to affirm `{claim_id}`"))?;
+        affirm(args.dry_run, &format!("Type 'yes' to affirm `{claim_id}`"))?;
 
         let mut claim_obj = serde_json::Map::new();
         claim_obj.insert("statement".to_string(), serde_json::Value::String(rendered));
@@ -463,18 +441,20 @@ pub fn run(args: Args) -> Result<()> {
     fs::write(&attestation_path, serialized.as_bytes())
         .with_context(|| format!("writing {}", attestation_path.display()))?;
 
-    println!();
-    println!("=== Signing with cosign + uploading to Rekor ===");
-    cosign_sign_blob(&args.cosign_key, &attestation_path, &bundle_path)?;
-    let log_index = read_rekor_log_index(&bundle_path)?;
-    println!("  ✓ rekor log_index = {log_index}");
-    println!("      https://search.sigstore.dev/?logIndex={log_index}");
+    if !args.dry_run {
+        println!();
+        println!("=== Signing with cosign + uploading to Rekor ===");
+        cosign_sign_blob(&args.cosign_key, &attestation_path, &bundle_path)?;
+        let log_index = read_rekor_log_index(&bundle_path)?;
+        println!("  ✓ rekor log_index = {log_index}");
+        println!("      https://search.sigstore.dev/?logIndex={log_index}");
 
-    println!();
-    println!("=== Uploading attestation + bundle to release ===");
-    let attestation_str = attestation_path.to_str().unwrap();
-    let bundle_str = bundle_path.to_str().unwrap();
-    gh_upload(&args.repo, &args.tag, &[attestation_str, bundle_str])?;
+        println!();
+        println!("=== Uploading attestation + bundle to release ===");
+        let attestation_str = attestation_path.to_str().unwrap();
+        let bundle_str = bundle_path.to_str().unwrap();
+        gh_upload(&args.repo, &args.tag, &[attestation_str, bundle_str])?;
+    }
 
     // The Apple assets reach the release through this tool rather than
     // through `scripts/release-assets.sh`, which publishes what the
@@ -490,7 +470,7 @@ pub fn run(args: Args) -> Result<()> {
     // attestation does not describe. `AppleReconstruction` hands out only
     // what it staged out of the bytes it hashed, which is what makes that
     // mismatch unrepresentable rather than something to remember to check.
-    if let Some(apple) = &apple {
+    if let Some(apple) = apple.as_ref().filter(|_| !args.dry_run) {
         println!();
         println!("=== Uploading the macOS signing outputs ===");
         let shipped = tmp
@@ -515,24 +495,37 @@ pub fn run(args: Args) -> Result<()> {
     let assets = gh_list_assets(&args.repo, &args.tag)?;
     let manifest_url = asset_url(&assets, "artifact-manifest.json")?;
     let manifest_sigstore_url = asset_url(&assets, "artifact-manifest.json.sigstore")?;
-    let att_url = asset_url(&assets, &attestation_filename)?;
-    let att_bundle_url = asset_url(&assets, &bundle_filename)?;
+    // A dry run uploaded nothing, so name where each upload would land.
+    let planned_url = |name: &str| -> Result<String> {
+        if args.dry_run {
+            Ok(format!(
+                "https://github.com/{}/releases/download/{}/{name}",
+                args.repo, args.tag
+            ))
+        } else {
+            asset_url(&assets, name)
+        }
+    };
+    let att_url = planned_url(&attestation_filename)?;
+    let att_bundle_url = planned_url(&bundle_filename)?;
 
-    // Keep the old shape for the first accepting release. Once its
-    // predecessor supports schema 3, sign the security-relevant transition
-    // separately from the discovery URLs and human-readable attestation.
+    // What the clients checking this release read: their release schema,
+    // with the transition every release signer signs.
+    if !trust_root::SUPPORTED_RELEASE_SCHEMA_VERSIONS
+        .contains(&eidola_attestation::update_policy::RELEASE_SCHEMA)
+    {
+        bail!(
+            "release schema {} is not one the clients checking {} accept",
+            eidola_attestation::update_policy::RELEASE_SCHEMA,
+            args.tag
+        );
+    }
     let mut release_json = serde_json::json!({
-        "schema_version": 1,
+        "schema_version": eidola_attestation::update_policy::RELEASE_SCHEMA,
         "version": release_version,
         "git_commit": git_commit,
         "git_tag": args.tag,
         "released_at": attested_at,
-        "previous_release": {
-            "version": prev_tag
-                .strip_prefix('v')
-                .ok_or_else(|| anyhow::anyhow!("prior tag `{prev_tag}` does not start with `v`"))?,
-            "git_commit": previous_release_git_commit,
-        },
         "artifact_manifest": {
             "url": manifest_url,
             "sigstore_bundle_url": manifest_sigstore_url,
@@ -542,40 +535,52 @@ pub fn run(args: Args) -> Result<()> {
             "url": att_url,
             "bundle_url": att_bundle_url,
         }],
+        "transition": serde_json::to_value(&transition)?,
+        "artifacts": serde_json::to_value(artifact_index(&manifest_bytes, &assets)?)?,
     });
-    if let Some(transition) = transition {
-        release_json["schema_version"] = eidola_attestation::update_policy::RELEASE_SCHEMA.into();
-        release_json["transition"] = serde_json::to_value(&transition)?;
-        release_json["artifacts"] =
-            serde_json::to_value(artifact_index(&manifest_bytes, &assets)?)?;
-        let signature_name = format!("eidola-gui-{release_version}-macos-universal.sigbundle.zip");
-        if let Ok(url) = asset_url(&assets, &signature_name) {
-            release_json["apple_signature_bundle"] = serde_json::json!({ "url": url });
-        }
-        let signature_name = format!("release-{}.bundle.json", args.attestant_id);
-        release_json["release_signatures"] = serde_json::json!([{
-            "url": format!("https://github.com/{}/releases/download/{}/{}", args.repo, args.tag, signature_name)
-        }]);
-        let index: eidola_attestation::ReleaseIndex = serde_json::from_value(release_json.clone())?;
-        let statement = eidola_attestation::update_policy::release_statement(&index)?;
-        let statement_path = tmp.path().join("release-statement.json");
-        let signature_path = tmp.path().join(&signature_name);
-        fs::write(&statement_path, &statement)?;
-        println!("=== Release transition ===");
-        println!("  predecessor: {prev_tag}");
-        println!(
-            "  required update policy: {}",
-            transition.required_policy_sha256
-        );
-        println!(
-            "  installed update policy: {}",
-            transition.installed_policy_sha256
-        );
-        println!(
-            "  checkpoint: {}",
-            transition.required_policy_sha256 != transition.installed_policy_sha256
-        );
-        affirm_or_abort("Type 'yes' to authorize this release transition")?;
+    if let Some(previous) = &previous {
+        release_json["previous_release"] = serde_json::to_value(previous)?;
+    }
+    let signature_name = format!("eidola-gui-{release_version}-macos-universal.sigbundle.zip");
+    let signature_url = if args.dry_run && apple.is_some() {
+        planned_url(&signature_name)
+    } else {
+        asset_url(&assets, &signature_name)
+    };
+    if let Ok(url) = signature_url {
+        release_json["apple_signature_bundle"] = serde_json::json!({ "url": url });
+    }
+    let signature_name = format!("release-{}.bundle.json", args.attestant_id);
+    release_json["release_signatures"] = serde_json::json!([{
+        "url": format!("https://github.com/{}/releases/download/{}/{}", args.repo, args.tag, signature_name)
+    }]);
+    let index: eidola_attestation::ReleaseIndex = serde_json::from_value(release_json.clone())?;
+    let statement = eidola_attestation::update_policy::release_statement(&index)?;
+    let statement_path = tmp.path().join("release-statement.json");
+    let signature_path = tmp.path().join(&signature_name);
+    fs::write(&statement_path, &statement)?;
+    println!("=== Release transition ===");
+    match &previous {
+        Some(p) => println!("  predecessor: v{}", p.version),
+        None => println!("  predecessor: none"),
+    }
+    println!(
+        "  required update policy: {}",
+        transition.required_policy_sha256
+    );
+    println!(
+        "  installed update policy: {}",
+        transition.installed_policy_sha256
+    );
+    println!(
+        "  checkpoint: {}",
+        transition.required_policy_sha256 != transition.installed_policy_sha256
+    );
+    affirm(
+        args.dry_run,
+        "Type 'yes' to authorize this release transition",
+    )?;
+    if !args.dry_run {
         cosign_sign_blob(&args.cosign_key, &statement_path, &signature_path)?;
         gh_upload(&args.repo, &args.tag, &[signature_path.to_str().unwrap()])?;
     }
@@ -583,6 +588,28 @@ pub fn run(args: Args) -> Result<()> {
     let release_json_path = tmp.path().join("release.json");
     let release_json_str = serde_json::to_string_pretty(&release_json)? + "\n";
     fs::write(&release_json_path, release_json_str.as_bytes())?;
+
+    if args.dry_run {
+        let out = args
+            .release_checkout
+            .join("target/attest-dry-run")
+            .join(&args.tag);
+        fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
+        for entry in fs::read_dir(tmp.path())? {
+            let path = entry?.path();
+            if path.is_file() {
+                fs::copy(&path, out.join(path.file_name().unwrap()))
+                    .with_context(|| format!("copying {}", path.display()))?;
+            }
+        }
+        println!();
+        println!(
+            "Dry run of {} complete: nothing was signed or published. What would have been is in {}.",
+            args.tag,
+            out.display()
+        );
+        return Ok(());
+    }
 
     gh_upload(
         &args.repo,
@@ -781,54 +808,55 @@ fn read_rekor_log_index(bundle_path: &Path) -> Result<u64> {
         .with_context(|| format!("parsing bundle logIndex `{log_index_str}` as u64"))
 }
 
-fn git_rev_parse(workspace_root: &Path, refname: &str) -> Result<String> {
-    let out = Command::new("git")
-        .current_dir(workspace_root)
-        .args(["rev-parse", &format!("{refname}^{{commit}}")])
-        .output()
-        .context("running `git rev-parse <ref>^{commit}`")?;
-    if !out.status.success() {
-        bail!(
-            "`git rev-parse {refname}^{{commit}}` failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(String::from_utf8(out.stdout)?.trim().to_string())
-}
+/// Claims whose statement holds without a previous release.
+const STANDALONE_CLAIMS: &[&str] = &[
+    "apple_signature_reconstructs",
+    "manifest_reproduced",
+    "no_coercion",
+    "no_compelled_subversion",
+    "no_gag_preventing_attestation",
+    "signing_freely",
+];
 
-/// Load the attestation templates as committed at `tag` (via `git show`).
-/// Tries the current filename first, then the pre-rename `-v1` name so a
-/// release whose predecessor predates the rename still resolves.
-fn templates_at_tag(workspace_root: &Path, tag: &str) -> Result<eidola_attestation::Templates> {
-    const CANDIDATE_PATHS: [&str; 2] = [
-        "releases/schema/attestation-templates.json",
-        "releases/schema/attestation-templates-v1.json",
-    ];
-    for path in CANDIDATE_PATHS {
-        let out = Command::new("git")
-            .current_dir(workspace_root)
-            .args(["show", &format!("{tag}:{path}")])
-            .output()
-            .context("running `git show <tag>:<templates-path>`")?;
-        if !out.status.success() {
-            continue;
-        }
-        let json = String::from_utf8(out.stdout)
-            .with_context(|| format!("`{path}` at `{tag}` is not valid UTF-8"))?;
-        println!("  templates: {path} @ {tag}");
-        return eidola_attestation::load_from_str(&json)
-            .with_context(|| format!("loading `{path}` as committed at `{tag}`"));
+/// Claims that speak of the previous release, or rest on the review of the
+/// diff from it ("based on the review described above"). The first release
+/// of a chain does not make them.
+const PREVIOUS_RELEASE_CLAIMS: &[&str] = &[
+    "code_delivers_guarantees",
+    "diff_reviewed",
+    "no_known_backdoor",
+    "privacy_guarantees_not_weakened",
+];
+
+/// Whether the first release of a chain makes `claim_id`. Every claim in
+/// the templates is classified by reading its text, so a new claim fails
+/// here until someone decides.
+fn makes_without_previous_release(claim_id: &str) -> Result<bool> {
+    if STANDALONE_CLAIMS.contains(&claim_id) {
+        Ok(true)
+    } else if PREVIOUS_RELEASE_CLAIMS.contains(&claim_id) {
+        Ok(false)
+    } else {
+        bail!(
+            "claim `{claim_id}` is not classified as made with or without a previous release \
+             (STANDALONE_CLAIMS / PREVIOUS_RELEASE_CLAIMS in release-tool)"
+        )
     }
-    bail!(
-        "no attestation templates found at `{tag}` (tried {CANDIDATE_PATHS:?}). \
-         If this transition is deliberate, supply --templates explicitly."
-    )
 }
 
 fn print_quoted(s: &str) {
     for line in s.lines() {
         println!("    {line}");
     }
+}
+
+/// Ask for affirmation, or in a dry run only say what would be asked.
+fn affirm(dry_run: bool, prompt: &str) -> Result<()> {
+    if dry_run {
+        println!("(dry run: not asked) {prompt}");
+        return Ok(());
+    }
+    affirm_or_abort(prompt)
 }
 
 fn affirm_or_abort(prompt: &str) -> Result<()> {
@@ -906,6 +934,39 @@ fn rfc3339_seconds_utc(t: time::OffsetDateTime) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_claim_is_classified_for_the_first_release_once() {
+        let templates = eidola_attestation::load_from_str(
+            eidola_app_core::trust_root::ATTESTATION_TEMPLATES_JSON,
+        )
+        .unwrap();
+        let ids: std::collections::BTreeSet<&str> =
+            templates.claims.keys().map(String::as_str).collect();
+        let classified: std::collections::BTreeSet<&str> = super::STANDALONE_CLAIMS
+            .iter()
+            .chain(super::PREVIOUS_RELEASE_CLAIMS)
+            .copied()
+            .collect();
+        assert_eq!(
+            classified.len(),
+            super::STANDALONE_CLAIMS.len() + super::PREVIOUS_RELEASE_CLAIMS.len(),
+            "a claim is classified both ways"
+        );
+        assert_eq!(ids, classified);
+        // A claim that substitutes the previous release is never made
+        // without one.
+        for (id, claim) in &templates.claims {
+            if claim
+                .sources
+                .values()
+                .any(|p| p.contains("previous_release"))
+            {
+                assert!(!super::makes_without_previous_release(id).unwrap(), "{id}");
+            }
+        }
+        assert!(super::makes_without_previous_release("an_unknown_claim").is_err());
+    }
+
     #[test]
     fn artifact_index_uses_published_names_and_requires_every_download() {
         let manifest = serde_json::to_vec(&serde_json::json!({"artifacts": {

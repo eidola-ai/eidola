@@ -340,6 +340,7 @@ check:
     cargo-deny check licenses bans sources
     cargo-deny --manifest-path crates/devtools/Cargo.toml check licenses sources
     ./scripts/check-manifest-determinism.sh
+    ./scripts/check-server-crate-versions.py
     ./scripts/check-rust-toolchain.sh
     ./scripts/test-check-rust-toolchain.sh
     ./scripts/test-require-needs-success.sh
@@ -520,14 +521,77 @@ release-provenance-enrich *args:
 release-provenance-check *args:
     cargo run -q -p release-tool -- provenance check {{ args }}
 
-# Verify a tag that CI has already built+signed. Fetches the signed manifest
-# from the GitHub release, verifies the Sigstore bundle against the embedded
-# trust root, compares against the committed manifest, and shows the diff
-# against the prior release for human review. Run before `release-attest`.
-release-verify tag:
-    cargo run -q -p release-tool -- verify {{ tag }}
+# The release tool that attests `tag`, built from the release its manifest
+# names as `previous_release`, or from `tag` itself when it names none
+# (releases/README.md, "Who attests a release"). First asserts this
+# checkout is the tag GitHub has, with a clean tree, so the manifest
+# regenerated here is the tagged one. Builds in a detached worktree under
+# target/release-tool/ and prints the binary's path. EIDOLA_RELEASE_TOOL
+# names a build to use instead (a fix built from a branch off that tag);
+# the tool still refuses a build carrying another policy.
+[private]
+release-tool-for tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag='{{ tag }}'
+    root="$(git rev-parse --show-toplevel)"
+    commit="$(git rev-parse "$tag^{commit}")"
+    remote="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | sort -k2 | tail -n1 | cut -f1)"
+    if [ "$remote" != "$commit" ]; then
+      echo "error: tag $tag is ${remote:-missing} on origin but $commit here; fetch the pushed tag (git fetch origin --tags --force)" >&2
+      exit 1
+    fi
+    if [ "$(git rev-parse HEAD)" != "$commit" ]; then
+      echo "error: HEAD is not $tag; check it out (git checkout $tag) and regenerate its manifest here" >&2
+      exit 1
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+      echo "error: the working tree has changes; the regenerated manifest must be the tagged one (git status)" >&2
+      exit 1
+    fi
+    if [ -n "${EIDOLA_RELEASE_TOOL:-}" ]; then
+      echo "$EIDOLA_RELEASE_TOOL"
+      exit 0
+    fi
+    previous="$(git show "$tag:artifact-manifest.json" | python3 -I -c '
+    import json, sys
+    previous = json.load(sys.stdin)["previous_release"]
+    print("" if previous is None else "v" + previous["version"])
+    ')"
+    source="${previous:-$tag}"
+    dir="$root/target/release-tool/$source"
+    if [ ! -e "$dir/.git" ]; then
+      git worktree add --detach "$dir" "$source" >&2
+    fi
+    if [ "$(git -C "$dir" rev-parse HEAD)" != "$(git rev-parse "$source^{commit}")" ] \
+      || [ -n "$(git -C "$dir" status --porcelain)" ]; then
+      echo "error: $dir is not a clean checkout of $source; remove it (git worktree remove --force $dir) and retry" >&2
+      exit 1
+    fi
+    echo "building the release tool from $source" >&2
+    (cd "$dir" && cargo build -q -p release-tool >&2)
+    echo "$dir/target/debug/release-tool"
 
-# Interactive: render each claim, prompt to type 'yes' to affirm, sign
+# Check a tag CI has already built and signed, with the release tool that
+# will attest it: CI's signature on the manifest, the manifest regenerated
+# here against it byte for byte, and the release chain. Then the diff to
+# review against the previous release. Run before `release-attest`.
+release-verify tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tool="$({{ just_executable() }} release-tool-for '{{ tag }}')"
+    "$tool" verify '{{ tag }}' --release-checkout "$(git rev-parse --show-toplevel)"
+    previous="$(git show '{{ tag }}:artifact-manifest.json' | python3 -I -c '
+    import json, sys
+    previous = json.load(sys.stdin)["previous_release"]
+    print("" if previous is None else previous["git_commit"])
+    ')"
+    if [ -n "$previous" ]; then
+      git diff --stat "$previous" '{{ tag }}'
+    fi
+
+# Interactive, with the release tool that attests the tag (see
+# release-tool-for): render each claim, prompt to type 'yes' to affirm, sign
 # with cosign (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
 # cosign-supported KMS URI), upload attestation + release.json, mark
 # release as latest. Reads attestant identity from
@@ -541,7 +605,7 @@ release-verify tag:
 # release-tool supplies it via the env var for the cosign child processes).
 # Trailing args are forwarded to `release-tool
 # attest`, so per-invocation overrides also work, e.g.
-#   just release-attest v0.0.8 --cosign-key /path/to/cosign.key \
+#   just release-attest v0.1.1 --cosign-key /path/to/cosign.key \
 #       --attestant-id mike-marcacci \
 #       --attestant-name "Michael Marcacci" \
 #       --jurisdiction "the State of California, United States"
@@ -560,4 +624,7 @@ release-verify tag:
 # `gcpkms:`, `azurekms:`, `hashivault:`) work with the stock cosign binary.
 # Full provisioning runbook: docs/contributing/release-attestant-yubikey.md
 release-attest tag *args:
-    cargo run -q -p release-tool -- attest {{ tag }} {{ args }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tool="$({{ just_executable() }} release-tool-for '{{ tag }}')"
+    "$tool" attest '{{ tag }}' --release-checkout "$(git rev-parse --show-toplevel)" {{ args }}

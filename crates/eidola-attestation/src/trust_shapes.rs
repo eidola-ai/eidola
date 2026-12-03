@@ -39,10 +39,6 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct TrustConstants {
     pub schema_version: u32,
-    /// Bump for changes to update verification or installation behavior.
-    /// Absent only in releases predating authenticated release chains.
-    #[serde(default)]
-    pub update_verifier_generation: Option<u32>,
     pub trusted_attestant_fingerprints: Vec<String>,
     /// Minimum number of independently-verified human attestations a
     /// release must carry. Lives here (and in the verifier's embedded

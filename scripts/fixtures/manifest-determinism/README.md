@@ -37,6 +37,11 @@ None of these is a real manifest or a real workflow. The `.yml` files deliberate
 | `bad-mapping-environment.yml` | `environment:` in mapping form (`name: apple-signing`) on the job that computes a manifest partial — valid GitHub Actions that a scalar-only parser reads as "no environment". |
 | `bad-bundle-file-field.json` | A field added to one file of the mobile bundle's listing (`mtime`). The listing is nested, and held to an exact key set like every other level. |
 | `bad-bundle-digest.json` | A mobile bundle row whose `digest` is not the digest of its own listing (`mobile/shell-contract.md` → Bundle digest). Every client refuses such a row, so the gate does first. |
+| `bad-missing-previous-release.json` | A manifest without `previous_release`. The release after this one never checks this tree out and reads the previous release's commit from here, so the envelope's release fields are held to the same exact key set as the rest of it. |
+| `bad-previous-release-tag-name.json` | `previous_release.version` written as the tag (`v0.1.0`) rather than the version. Recorded values have one spelling. |
+| `bad-abbreviated-previous-commit.json` | `previous_release.git_commit` abbreviated. Only the full 40-hex commit names one commit for good. |
+| `bad-prepublic-previous-release.json` | `previous_release` naming a `v0.0.x` release. Those predate public releases and are recorded as `null`, so the chain cannot start below `v0.1.0`. |
+| `bad-uppercase-policy-digest.json` | `update_policy_sha256` in uppercase hex. Digests are compared as strings, so only lowercase is accepted. |
 
 `good-schema-6-emitted.json` is accepted rather than refused: the manifest `scripts/artifact-manifest.sh` composes once it emits schema 6, written by its own producers over the inputs in `../manifest-flip/` with the constant flipped in a copy (`scripts/test-manifest-schema-flip.sh`, which requires it byte for byte and rewrites it with `--update`). App-core's claims check and `release-tool` read it in their tests too.
 

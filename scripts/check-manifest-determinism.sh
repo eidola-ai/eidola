@@ -23,7 +23,10 @@
 #   1. The document's envelope and every artifact entry carry exactly the
 #      fields they are allowed. A new field cannot appear unnoticed — and
 #      determinism dies to any unvalidated field, not only to key-shaped
-#      ones.
+#      ones. The envelope's release fields, which the next release's tool
+#      reads instead of this tree, are held to their exact shapes:
+#      `previous_release` is null or exactly a final `version` and a
+#      40-hex `git_commit`, and the two digests are 64 lowercase hex.
 #   2. No key anywhere in the document names signing material.
 #   3. Over `.github/workflows/artifacts.yml`: no ancestor of the job that
 #      assembles the manifest is a signing job, and no job producing a
@@ -122,7 +125,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h | --help)
-      sed -n '2,58p' "${BASH_SOURCE[0]}"
+      sed -n '2,61p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *)
@@ -192,6 +195,9 @@ ALLOWED = {
 }
 BUNDLE_FILE = ["path", "sha256", "size"]
 HEX64 = re.compile("^sha256:[0-9a-f]{64}$")
+SHA256_HEX = re.compile("^[0-9a-f]{64}$")
+COMMIT_HEX = re.compile("^[0-9a-f]{40}$")
+FINAL_VERSION = re.compile("^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$")
 
 violations = []
 duplicates = []
@@ -304,7 +310,52 @@ if not isinstance(manifest, dict):
 # like signing material to break determinism — it only has to be a field
 # nobody validated. Key sets are equalities at every level, so an added
 # field and a dropped one are both violations.
-keyset("manifest", manifest, ["artifacts", "enclave", "schema_version"])
+keyset(
+    "manifest",
+    manifest,
+    [
+        "artifacts",
+        "enclave",
+        "previous_release",
+        "privacy_guarantees_sha256",
+        "schema_version",
+        "update_policy_sha256",
+    ],
+)
+
+# The release fields: source-derived (scripts/artifact-manifest.sh,
+# releases/README.md), and read by the tool of the release after this one,
+# which never checks this tree out. Exact shapes, so nothing else fits.
+for field in ("privacy_guarantees_sha256", "update_policy_sha256"):
+    value = manifest.get(field)
+    if not isinstance(value, str) or not SHA256_HEX.match(value):
+        violations.append(
+            "manifest.{}: {} is not 64 lowercase hex".format(field, json.dumps(value))
+        )
+previous = manifest.get("previous_release")
+if previous is not None:
+    if not isinstance(previous, dict):
+        violations.append("manifest.previous_release: neither null nor an object")
+    else:
+        keyset("previous_release", previous, ["git_commit", "version"])
+        version = previous.get("version")
+        if not isinstance(version, str) or not FINAL_VERSION.match(version):
+            violations.append(
+                "previous_release.version: {} is not a final release version "
+                "(MAJOR.MINOR.PATCH, no leading v)".format(json.dumps(version))
+            )
+        elif version.startswith("0.0."):
+            violations.append(
+                "previous_release.version: {} predates public releases, which "
+                "is recorded as null".format(version)
+            )
+        commit = previous.get("git_commit")
+        if not isinstance(commit, str) or not COMMIT_HEX.match(commit):
+            violations.append(
+                "previous_release.git_commit: {} is not 40 lowercase hex".format(
+                    json.dumps(commit)
+                )
+            )
 
 version = manifest.get("schema_version")
 if isinstance(version, bool) or not isinstance(version, int):

@@ -208,6 +208,13 @@ jobs:
           ./scripts/check-rust-toolchain.sh
           ./scripts/test-check-rust-toolchain.sh
 
+      - name: Check no server image links the release version
+        # Deliberately ungated: a crate's version is a Cargo.toml line the
+        # scope step may not call relevant, and a server crate inheriting
+        # the workspace version moves every server pin on each client
+        # release. `cargo metadata --no-deps` only reads the manifests.
+        run: ./scripts/check-server-crate-versions.py
+
       - name: Test the needs gate of required jobs
         # Deliberately ungated: the script decides whether a required
         # check may pass — this workflow's `Rust checks` and the `main`
@@ -259,6 +266,11 @@ jobs:
         # release's clients reject or stops a correct one. Bash, git and
         # python3, no toolchain.
         run: ./scripts/test-check-signing-identity.sh
+
+      - name: Test the release tag-version guard
+        # Deliberately ungated, like the signing-identity guard: it runs
+        # only on a real `v*` tag. Bash and python3, no toolchain.
+        run: ./scripts/test-check-tag-version.sh
 
       - name: Test the weights-hash recompute script
         # Deliberately ungated: scripts/weights-hash.py is what a user runs
