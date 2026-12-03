@@ -34,6 +34,13 @@ cd "$root"
 
 command -v docker >/dev/null || { echo "error: docker is required" >&2; exit 1; }
 
+# Each image still resolves its own fresh stub tree with its own Cargo, but
+# downloads are shared across the sequential fetches. A disposable volume
+# avoids re-fetching the same locked crates seven times, and needs no host
+# Cargo installation or credentials. It is never saved across CI jobs.
+download_cache="$(docker volume create)"
+trap 'docker volume rm "$download_cache" >/dev/null' EXIT
+
 status=0
 found=0
 for containerfile in oci/*/Containerfile; do
@@ -69,6 +76,7 @@ for containerfile in oci/*/Containerfile; do
   (cd "$work" && sh -c "${stub#RUN }")
 
   if docker run --rm --platform linux/amd64 --entrypoint cargo \
+      --mount "type=volume,source=$download_cache,target=/cargo" --env CARGO_HOME=/cargo \
       -v "$work:/src" -w /src "$image" fetch --locked >/dev/null 2>"$work.err"; then
     echo "ok: $containerfile resolves over stub sources ($image)"
   else

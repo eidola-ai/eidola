@@ -1189,14 +1189,16 @@ mod tests {
     #[test]
     fn the_sequences_are_the_health_checks() {
         let dir = released_dir();
-        let (v, golden) = tokens_phase(
-            &dir,
-            &texts(),
-            &deepseek_both::default_prompts_file(),
-            300,
-            5,
+        // The shared fixture is a compiler-tracked test input. Materialize it
+        // beside the tokenizer so this test needs no runtime access to the
+        // server crate (which is not a Cargo dependency of the CUDA crate).
+        let prompts_file = dir.join("prompts.json");
+        std::fs::write(
+            &prompts_file,
+            include_bytes!("../../eidola-server-engine/examples/deepseek_generate/prompts.json"),
         )
         .unwrap();
+        let (v, golden) = tokens_phase(&dir, &texts(), &prompts_file, 300, 5).unwrap();
         let h = health_of(&v).unwrap();
         let hello = &h[0];
         let bos = u32::try_from(v["bos"].as_u64().unwrap()).unwrap();
@@ -1217,8 +1219,7 @@ mod tests {
             .iter()
             .find(|p| p["name"] == "tool")
             .unwrap();
-        let (_, _, tokenizer, _) =
-            deepseek_both::prompts(&dir, &deepseek_both::default_prompts_file()).unwrap();
+        let (_, _, tokenizer, _) = deepseek_both::prompts(&dir, &prompts_file).unwrap();
         let input = eidola_engine_chat::ChatInput::from_json(
             r#"[{"role": "user", "content": "What is the weather in Paris right now?"}]"#,
             Some(

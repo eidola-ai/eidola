@@ -408,8 +408,7 @@ fn vectors_are_current() {
         std::fs::write(&path, generated).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         return;
     }
-    let committed =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let committed = include_str!("../../eidola-engine-kernels/tests/data/ds_attention.vectors");
     assert!(
         committed == generated,
         "{} is not what the reference emits; rerun with EIDOLA_UPDATE_DS_VECTORS=1 and re-run \

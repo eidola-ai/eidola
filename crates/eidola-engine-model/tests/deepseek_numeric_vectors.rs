@@ -939,14 +939,12 @@ fn data(file: &str) -> PathBuf {
         .join(file)
 }
 
-fn check_or_update(file: &str, generated: &str) {
+fn check_or_update(file: &str, committed: &str, generated: &str) {
     let path = data(file);
     if std::env::var_os("EIDOLA_UPDATE_DS_VECTORS").is_some() {
         std::fs::write(&path, generated).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         return;
     }
-    let committed =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert!(
         committed == generated,
         "{} is not what the reference emits; rerun with EIDOLA_UPDATE_DS_VECTORS=1 and re-run \
@@ -957,7 +955,11 @@ fn check_or_update(file: &str, generated: &str) {
 
 #[test]
 fn vectors_are_current() {
-    check_or_update("ds_numeric.vectors", &generate());
+    check_or_update(
+        "ds_numeric.vectors",
+        include_str!("../../eidola-engine-kernels/tests/data/ds_numeric.vectors"),
+        &generate(),
+    );
 }
 
 /// Every f32 through each one-argument function. Minutes of CPU time.
@@ -980,5 +982,9 @@ fn exhaustive_digests_are_current() {
             .reduce(|| 0u64, u64::wrapping_add);
         writeln!(out, "x {name} = {digest:x}").unwrap();
     }
-    check_or_update("ds_numeric.exhaustive", &out);
+    check_or_update(
+        "ds_numeric.exhaustive",
+        include_str!("../../eidola-engine-kernels/tests/data/ds_numeric.exhaustive"),
+        &out,
+    );
 }
