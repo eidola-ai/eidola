@@ -212,6 +212,10 @@ jobs:
         # nothing.
         run: ./scripts/test-manifest-schema-flip.sh
 
+      - name: Test manifest client concurrency
+        # Fake builds exercise ordering, failure propagation and cancellation.
+        run: python3 -I scripts/test-manifest-client-jobs.py
+
       - name: Test the release signing-identity guard
         # Deliberately ungated: the guard runs only on a real `v*` tag,
         # where a mistake in it either signs a release the previous
