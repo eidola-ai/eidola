@@ -42,7 +42,7 @@ DRY_RUN="${DRY_RUN:-0}"
 # python:3.12-slim (3.12.16, trixie), the multi-platform index.
 IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 UV=uv==0.11.6
-GPU_PINS="torch==2.14.0 transformers==5.26.0 kernels==0.19.1 numpy==2.3.4 tiktoken==0.12.0"
+GPU_PINS="torch==2.14.0 transformers==5.26.0 accelerate==1.16.0 kernels==0.19.1 numpy==2.3.4 tiktoken==0.12.0"
 REL=crates/eidola-engine-model/golden/qwen4
 export PATH="$HOME/.cargo/bin:$PATH"
 export HERE ROOT WORK CKPT OUT DEVICE TORCH_INDEX STEP_SECONDS DRY_RUN IMAGE UV GPU_PINS REL
