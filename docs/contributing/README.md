@@ -27,5 +27,5 @@ Before opening a pull request:
 - **[`README.md`](../../README.md#developing)** — Local dev prerequisites (`rustup`, `direnv`, `docker`), container vs. host-mode server loops, local client trust overrides (`just client-local`), GUI/CLI builds, and website builds.
 - **[`releases/README.md`](../../releases/README.md)** — Trust-root build inputs, attestant-key rotation, CI workflow rotation, template updates, and document schema rotations.
 - **[`deploy/engine/README.md`](../../deploy/engine/README.md)** — Committed inference-engine deployment configs, platform-endorsement vendoring, and launch-identity pinning.
-- **[`crates/eidola-billing-cli/README.md`](../../crates/eidola-billing-cli/README.md)** — Billing receiver/worker deployment and private support CLI playbook.
+- **[`crates/eidola-billing-worker/README.md`](../../crates/eidola-billing-worker/README.md)** — Billing worker deployment and private support CLI playbook.
 - **[`AGENTS.md`](../../AGENTS.md)** — Workspace architecture map and index of area-specific engineering docs (`crates/*/AGENTS.md`).
