@@ -7,6 +7,7 @@
 //! here stays target-independent.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use eidola_app_core::AppCore;
 use eidola_app_core::error::AppError;
@@ -24,7 +25,7 @@ use crate::update;
 /// release feed; a development bundle may be handed a fixture
 /// (`crate::dev`), and nothing else can.
 pub type CheckUpdate =
-    Rc<dyn Fn(Rc<AppCore>) -> LocalBoxFuture<'static, Result<BundleUpdate, ReleaseCheckError>>>;
+    Rc<dyn Fn(Arc<AppCore>) -> LocalBoxFuture<'static, Result<BundleUpdate, ReleaseCheckError>>>;
 
 /// The interface's host.
 pub trait Host: 'static {
@@ -37,12 +38,12 @@ pub trait Host: 'static {
     /// Find and verify the next release; stages nothing.
     fn check_update(
         &self,
-        core: Rc<AppCore>,
+        core: Arc<AppCore>,
     ) -> LocalBoxFuture<'static, Result<BundleUpdate, ReleaseCheckError>>;
     /// The user approved `pending`: download, check, stage and activate it.
     fn install(
         &self,
-        core: Rc<AppCore>,
+        core: Arc<AppCore>,
         pending: PendingBundleUpdate,
     ) -> LocalBoxFuture<'static, Result<ActivatedBundle, AppError>>;
     /// Make the embedded bundle the one the next load boots.
@@ -75,7 +76,9 @@ impl<T: Transport> ShellHost<T> {
             client,
             hello,
             page,
-            check: Rc::new(|core: Rc<AppCore>| Box::pin(async move { update::check(&core).await })),
+            check: Rc::new(|core: Arc<AppCore>| {
+                Box::pin(async move { update::check(&core).await })
+            }),
         }
     }
 
@@ -104,14 +107,14 @@ impl<T: Transport> Host for ShellHost<T> {
 
     fn check_update(
         &self,
-        core: Rc<AppCore>,
+        core: Arc<AppCore>,
     ) -> LocalBoxFuture<'static, Result<BundleUpdate, ReleaseCheckError>> {
         (self.check)(core)
     }
 
     fn install(
         &self,
-        core: Rc<AppCore>,
+        core: Arc<AppCore>,
         pending: PendingBundleUpdate,
     ) -> LocalBoxFuture<'static, Result<ActivatedBundle, AppError>> {
         let client = self.client.clone();

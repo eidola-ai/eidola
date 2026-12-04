@@ -1,5 +1,5 @@
 //! Probes — one annotation for assistive technology and for UI tests, as in
-//! the desktop app (`crates/eidola-gui/src/probe.rs`).
+//! the desktop app (`crates/eidola-gui-common/src/probe.rs`).
 //!
 //! `el.id(..).probe(name, role, label)` sets the element's role and accessible
 //! label (its accessible name is the localized `label`; the probe `name` is a
@@ -117,6 +117,19 @@ pub mod mirror {
                 h: f32::from(bounds.size.height),
             });
         });
+    }
+
+    /// Shared views keep their existing desktop probe names. Mirror those
+    /// same annotations into the mobile development page after the frame.
+    pub fn record_shared(window_id: u64) {
+        for (name, entry) in eidola_gui_common::probe::window_entries(window_id) {
+            record(
+                name.into(),
+                format!("{:?}", entry.role),
+                entry.label,
+                entry.bounds,
+            );
+        }
     }
 
     /// This frame's entries (also what the native tests read).

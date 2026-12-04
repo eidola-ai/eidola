@@ -20,8 +20,10 @@
 //! avoid.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use eidola_app_core::AppCore;
+use eidola_gui_common::window_input::WindowInput;
 use futures_util::future::LocalBoxFuture;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -32,7 +34,7 @@ use gpui_component::ActiveTheme as _;
 use super::about::{AboutView, LicencesView};
 use super::account_view::{AccountView, WalletView};
 use super::appearance::AppearanceView;
-use super::conversation_view::{ConversationView, ConversationViewEvent};
+use super::conversation_view::{ConversationSessions, ConversationView, ConversationViewEvent};
 use super::host::Host;
 use super::i18n::{self, msg};
 use super::library::{LibraryEvent, LibraryView};
@@ -97,10 +99,11 @@ enum AppState {
     Failed(SharedString),
     /// Booted; the first screen waits for the account check.
     Ready {
-        stores: Stores,
+        stores: Box<Stores>,
         /// The screen stack, the root first. Empty until the first screen
         /// is chosen.
         stack: Vec<Screen>,
+        sessions: Entity<ConversationSessions>,
     },
 }
 
@@ -116,6 +119,9 @@ pub struct AppView {
     _back: Option<Task<()>>,
     _foreground: Option<Task<()>>,
     _first_screen: Option<Subscription>,
+    external_task: Option<Task<()>>,
+    external_error: Option<String>,
+    window_input: Entity<WindowInput>,
 }
 
 impl AppView {
@@ -125,6 +131,24 @@ impl AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let weak = cx.entity().downgrade();
+        let external = weak.clone();
+        cx.set_global(eidola_gui_common::host::HostServices {
+            open_space: Rc::new(move |cx, _, id| {
+                weak.update(cx, |this, cx| {
+                    this.pending_navigation
+                        .push(Navigation::Open(LibraryEvent::Open(id)));
+                    cx.notify();
+                })
+                .ok();
+            }),
+            open_url: Rc::new(move |cx, url| {
+                external
+                    .update(cx, |this, cx| this.open_external(url, cx))
+                    .ok();
+            }),
+            ..Default::default()
+        });
         let boot_task = cx.spawn(async move |this, cx| {
             let result = boot.await;
             this.update(cx, |this, cx| this.booted(result, preferred_languages, cx))
@@ -136,6 +160,7 @@ impl AppView {
                 while events.recv().await.is_some() {
                     if this
                         .update(cx, |this, cx| {
+                            eidola_gui_common::host::abandon_pending_opens(cx);
                             this.pending_navigation.push(Navigation::SystemBack);
                             cx.notify();
                         })
@@ -173,7 +198,27 @@ impl AppView {
             _back: back,
             _foreground: foreground,
             _first_screen: None,
+            external_task: None,
+            external_error: None,
+            window_input: WindowInput::new(cx),
         }
+    }
+
+    fn open_external(&mut self, url: String, cx: &mut Context<Self>) {
+        let AppState::Ready { stores, .. } = &self.state else {
+            return;
+        };
+        let open = stores.host.open_external(url);
+        self.external_error = None;
+        self.external_task = Some(cx.spawn(async move |this, cx| {
+            let result = open.await;
+            this.update(cx, |this, cx| {
+                this.external_task = None;
+                this.external_error = result.err();
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn booted(
@@ -189,7 +234,7 @@ impl AppView {
                 self.state = AppState::Failed(reason.into());
             }
             Ok(booted) => {
-                let core = Rc::new(booted.core);
+                let core = Arc::new(booted.core);
                 let config = core.config_state();
                 theme::set_settings(theme::settings_of(&config), cx);
                 i18n::apply(
@@ -209,8 +254,9 @@ impl AppView {
                     this.choose_first_screen(cx);
                 }));
                 self.state = AppState::Ready {
-                    stores,
+                    stores: Box::new(stores),
                     stack: Vec::new(),
+                    sessions: cx.new(|_| ConversationSessions::default()),
                 };
                 self.choose_first_screen(cx);
             }
@@ -219,7 +265,7 @@ impl AppView {
     }
 
     fn choose_first_screen(&mut self, cx: &mut Context<Self>) {
-        let AppState::Ready { stores, stack } = &self.state else {
+        let AppState::Ready { stores, stack, .. } = &self.state else {
             return;
         };
         if !stack.is_empty() {
@@ -241,6 +287,9 @@ impl AppView {
 
     fn subscribe(&mut self, screen: &Screen, cx: &mut Context<Self>) -> Subscription {
         fn nav(this: &mut AppView, event: NavEvent, cx: &mut Context<AppView>) {
+            if matches!(event, NavEvent::Back | NavEvent::Home) {
+                eidola_gui_common::host::abandon_pending_opens(cx);
+            }
             this.pending_navigation.push(Navigation::Nav(event));
             cx.notify();
         }
@@ -325,29 +374,34 @@ impl AppView {
     /// Pop the top screen (never the root). A conversation left behind is
     /// handed to the store, which discards it if nothing was written.
     fn pop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let AppState::Ready { stores, stack } = &mut self.state else {
+        let AppState::Ready {
+            stack, sessions, ..
+        } = &mut self.state
+        else {
             return false;
         };
         if stack.len() <= 1 {
             return false;
         }
+        eidola_gui_common::host::abandon_pending_opens(cx);
         let top = stack.pop();
         self.subscriptions.pop();
         if let Some(Screen::Conversation(view)) = top {
-            let conversation = view.read(cx).conversation().clone();
-            stores
-                .spaces
-                .update(cx, |spaces, cx| spaces.left(&conversation, cx));
+            sessions.update(cx, |sessions, cx| sessions.keep(view, cx));
         }
         window.dismiss_virtual_keyboard();
+        window.blur(cx);
+        if let Some(Screen::Conversation(view)) = stack.last() {
+            view.update(cx, |view, cx| view.activate(window, cx));
+        }
         true
     }
 
     fn navigate(&mut self, navigation: Navigation, window: &mut Window, cx: &mut Context<Self>) {
-        let AppState::Ready { stores, stack } = &self.state else {
+        let AppState::Ready { stores, stack, .. } = &self.state else {
             return;
         };
-        let stores = stores.clone();
+        let stores = stores.as_ref().clone();
         let root_is_library = matches!(stack.first(), Some(Screen::Library(_)));
         match navigation {
             Navigation::First { first_run } => {
@@ -361,12 +415,49 @@ impl AppView {
                 self.push(screen, cx);
             }
             Navigation::Open(event) => {
-                let conversation = stores.spaces.update(cx, |spaces, cx| match event {
-                    LibraryEvent::Open(id) => spaces.open(&id, cx),
-                    _ => spaces.create(cx),
+                let id = match event {
+                    LibraryEvent::Open(id) => Some(id),
+                    _ => None,
+                };
+                // A cross-space reference may lead to a screen already in
+                // this stack. Return to that lens so one space has one set of
+                // drafts and quote offers in the app's one window.
+                let existing = id.as_ref().and_then(|id| match &self.state {
+                    AppState::Ready { stack, .. } => stack.iter().position(|screen| {
+                        matches!(screen, Screen::Conversation(view)
+                            if view.read(cx).conversation().read(cx).id() == id)
+                    }),
+                    _ => None,
                 });
-                let view =
-                    cx.new(|cx| ConversationView::new(stores.clone(), conversation, window, cx));
+                if let Some(index) = existing {
+                    while matches!(&self.state, AppState::Ready { stack, .. } if stack.len() > index + 1)
+                    {
+                        if self.pop(window, cx) {
+                            nav::history::popped();
+                        }
+                    }
+                    return;
+                }
+                let cached = match &mut self.state {
+                    AppState::Ready { sessions, .. } => id
+                        .as_ref()
+                        .and_then(|id| sessions.update(cx, |sessions, _| sessions.take(id))),
+                    _ => None,
+                };
+                let view = if let Some(view) = cached {
+                    view.update(cx, |view, cx| view.activate(window, cx));
+                    view
+                } else {
+                    cx.new(|cx| {
+                        ConversationView::new(
+                            stores.clone(),
+                            id,
+                            self.window_input.clone(),
+                            window,
+                            cx,
+                        )
+                    })
+                };
                 self.push(Screen::Conversation(view), cx);
             }
             Navigation::Nav(NavEvent::To(dest)) => {
@@ -405,7 +496,15 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         probe::begin_frame();
-        window.on_next_frame(|_, _| probe::flush());
+        #[cfg(feature = "dev")]
+        eidola_gui_common::probe::clear_window(window.window_handle().window_id().as_u64());
+        window.on_next_frame(|window, _| {
+            #[cfg(feature = "dev")]
+            probe::mirror::record_shared(window.window_handle().window_id().as_u64());
+            #[cfg(not(feature = "dev"))]
+            let _ = window;
+            probe::flush();
+        });
         for navigation in std::mem::take(&mut self.pending_navigation) {
             self.navigate(navigation, window, cx);
         }
@@ -458,8 +557,49 @@ impl Render for AppView {
             }
         };
 
+        let external_error = self.external_error.as_ref().map(|reason| {
+            use super::probe::Probe as _;
+            use gpui::{Role, StatefulInteractiveElement as _};
+            let label = msg::account_door_failed(cx, reason.clone());
+            div()
+                .id("external-link-error")
+                .probe("app/external-error", Role::Alert, label.clone())
+                .absolute()
+                .left(visible.left() + px(12.))
+                .top(visible.top() + super::HEADER_HEIGHT)
+                .w((visible.size.width - px(24.)).max(px(0.)))
+                .p_3()
+                .rounded_lg()
+                .bg(cx.theme().secondary)
+                .text_color(cx.theme().secondary_foreground)
+                .text_size(px(16.))
+                .child(label)
+                .child(
+                    div()
+                        .id("external-link-dismiss")
+                        .probe(
+                            "app/external-dismiss",
+                            Role::Button,
+                            msg::conversation_dismiss(cx),
+                        )
+                        .min_h(super::TOUCH)
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.external_error = None;
+                            cx.notify();
+                        }))
+                        .child(msg::conversation_dismiss(cx)),
+                )
+        });
         div()
             .id("app")
+            .on_modifiers_changed(cx.listener(|this, event, _, cx| {
+                this.window_input.update(cx, |input, cx| {
+                    input.update_modifiers(event, cx);
+                });
+            }))
             .size_full()
             .relative()
             .bg(background)
@@ -473,6 +613,7 @@ impl Render for AppView {
                     .h(visible.size.height)
                     .child(content),
             )
+            .children(external_error)
             .into_any_element()
     }
 }
@@ -505,4 +646,122 @@ fn status(
                 .text_center()
                 .child(d)
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    struct NoShell;
+
+    impl crate::client::Transport for NoShell {
+        fn call(
+            &self,
+            _: u64,
+            _: String,
+        ) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+            Box::pin(async { Err("no shell in the navigation test".into()) })
+        }
+    }
+
+    #[gpui::test]
+    fn resumed_spaces_receive_keyboard_actions_without_changing_the_draft(cx: &mut TestAppContext) {
+        // The shared stores receive changes from the core's real runtime.
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new(dir.path().into(), dir.path().join("data")).unwrap());
+        cx.update(super::super::init);
+        let host = Rc::new(super::super::host::ShellHost::new(
+            crate::client::ShellClient::new(NoShell),
+            crate::protocol::Hello {
+                contract: 2,
+                platform: "test".into(),
+                shell: "none".into(),
+                methods: vec![],
+            },
+            super::super::host::Page {
+                reload: Box::new(|| {}),
+                fetch_text: Box::new(|_| Box::pin(async { Err("no bundle".into()) })),
+            },
+        ));
+        let stores = cx.update(|cx| Stores::new(core, host, cx));
+        let mut app = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut app =
+                    AppView::new(Box::pin(std::future::pending()), Vec::new(), window, cx);
+                app.state = AppState::Ready {
+                    stores: Box::new(stores.clone()),
+                    stack: Vec::new(),
+                    sessions: cx.new(|_| ConversationSessions::default()),
+                };
+                app.navigate(Navigation::First { first_run: false }, window, cx);
+                app
+            });
+            app = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let app = app.unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let navigate = |navigation, vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                app.update(cx, |app, cx| app.navigate(navigation, window, cx));
+            });
+            vcx.run_until_parked();
+        };
+        navigate(Navigation::Open(LibraryEvent::New), &mut vcx);
+        let shared = app.read_with(&vcx, |app, cx| match &app.state {
+            AppState::Ready { stack, .. } => match stack.last().unwrap() {
+                Screen::Conversation(view) => view.read(cx).space_view().clone(),
+                _ => panic!("expected a space"),
+            },
+            _ => panic!("expected the booted app"),
+        });
+        let id = shared.read_with(&vcx, |view, cx| view.space().read(cx).id().to_string());
+        let editor = shared
+            .read_with(&vcx, |view, _| view.composer_state_for_test())
+            .unwrap();
+        editor.update(&mut vcx, |editor, cx| {
+            editor.set_value("Keep these words and this cursor", cx);
+            editor.begin_selection_for_test(5, 1, false, cx);
+        });
+        let selection = editor.read_with(&vcx, |editor, _| editor.selection());
+
+        // Ordinary Back, a cross-space reference to a stacked screen, and a
+        // cached draft opened from the Library all activate the same view.
+        let find_chord = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+        for route in 0..3 {
+            if route < 2 {
+                navigate(Navigation::Open(LibraryEvent::New), &mut vcx);
+            }
+            if route != 1 {
+                navigate(Navigation::Nav(NavEvent::Back), &mut vcx);
+            }
+            if route != 0 {
+                navigate(Navigation::Open(LibraryEvent::Open(id.clone())), &mut vcx);
+            }
+            vcx.simulate_keystrokes(find_chord);
+            vcx.run_until_parked();
+            assert!(
+                shared.read_with(&vcx, |view, _| view.find_open_for_test()),
+                "Find did not reach the resumed space on route {route}"
+            );
+            assert_eq!(
+                editor.read_with(&vcx, |editor, _| editor.value().to_string()),
+                "Keep these words and this cursor"
+            );
+            assert_eq!(
+                editor.read_with(&vcx, |editor, _| editor.selection()),
+                selection
+            );
+            vcx.update(|window, cx| {
+                shared.update(cx, |view, cx| view.close_find(window, cx));
+            });
+        }
+    }
 }

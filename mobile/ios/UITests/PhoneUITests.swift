@@ -61,7 +61,7 @@ final class PhoneUITests: XCTestCase {
     private func waitFor(_ name: String, timeout: TimeInterval = 30) -> XCUIElement {
         let element = probe(name)
         let deadline = Date().addingTimeInterval(timeout)
-        var found = element.waitForExistence(timeout: min(timeout, 2))
+        var found = element.exists || element.waitForExistence(timeout: min(timeout, 2))
         while !found && Date() < deadline {
             allowLocalNetwork()
             found = element.waitForExistence(timeout: 2)
@@ -82,50 +82,6 @@ final class PhoneUITests: XCTestCase {
     /// Tap a probe's centre: the mirror lets the touch through to the canvas.
     private func tap(_ name: String) {
         waitFor(name).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-    }
-
-    /// The transcript's visible band: below the header, above the composer.
-    private func visibleBand() -> ClosedRange<CGFloat> {
-        let top = probe("conversation/back").frame.maxY + 8
-        let field = probe("composer/field")
-        let bottom = field.exists ? field.frame.minY - 8 : app.frame.maxY - 120
-        return top...max(top + 1, bottom)
-    }
-
-    /// Drag the transcript by `dy` points (positive: content moves down, toward the start),
-    /// in strokes that stay inside the transcript (a stroke from the bottom edge is the home
-    /// gesture).
-    private func drag(_ dy: CGFloat) {
-        var left = dy
-        while abs(left) > 1 {
-            let band = visibleBand()
-            let stroke = max(-(band.upperBound - band.lowerBound) * 0.8,
-                             min((band.upperBound - band.lowerBound) * 0.8, left))
-            let midY = (band.lowerBound + band.upperBound) / 2
-            let window = app.windows.firstMatch
-            let origin = window.coordinate(withNormalizedOffset: .zero)
-            let start = origin.withOffset(CGVector(dx: window.frame.midX, dy: midY - stroke / 2))
-            let end = origin.withOffset(CGVector(dx: window.frame.midX, dy: midY + stroke / 2))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
-            left -= stroke
-        }
-    }
-
-    /// Scroll a transcript probe into the visible band, then tap it. A row the list has not
-    /// laid out yet is found by scrolling toward the start (or, with `towardEnd`, the end).
-    private func tapInTranscript(_ name: String, towardEnd: Bool = false) {
-        let element = probe(name)
-        for _ in 0..<15 where !element.exists {
-            drag(towardEnd ? -500 : 500)
-        }
-        XCTAssertTrue(element.waitForExistence(timeout: 5), "no \(name)")
-        for _ in 0..<12 {
-            let band = visibleBand()
-            let y = element.frame.midY
-            if band.contains(y) { break }
-            drag(y < band.lowerBound ? min(400, band.lowerBound - y + 80) : -min(400, y - band.upperBound + 80))
-        }
-        element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
     /// The mean luminance (0 dark … 1 light) of a strip of the screen just under the status bar's
@@ -200,110 +156,199 @@ final class PhoneUITests: XCTestCase {
         return up
     }
 
-    /// Put the keyboard away: a tap on the conversation does.
-    private func keyboardDown() {
-        let band = visibleBand()
-        let window = app.windows.firstMatch
-        window.coordinate(withNormalizedOffset: .zero)
-            .withOffset(CGVector(dx: window.frame.maxX - 12, dy: band.lowerBound + 4)).tap()
-        sleep(1)
-    }
-
-    /// Send `text` from the composer and wait for the answer to stream and land.
-    private func send(_ text: String, answer: Int) {
-        tap("composer/field")
-        XCTAssertTrue(keyboardUp(), "the keyboard did not come up")
-        app.typeText(text)
-        tap("composer/send")
-        waitFor("conversation/post/\(answer)", timeout: 120)
-    }
-
+    /// The shared SpaceView hosted by mobile, exercised through stable probes
+    /// with real keyboard input and touch gestures.
     func testConversation() throws {
         XCUIDevice.shared.appearance = .light
+        XCUIDevice.shared.orientation = .portrait
         app.launch()
-
-        // The Library (testOnboardingAccount set the account up on this install, and ran first).
+        if probe("onboarding/cta/understood").waitForExistence(timeout: 8) {
+            throughTheIntroduction(shots: nil)
+            tap("onboarding/cta/skip-account")
+        }
         waitFor("library/new", timeout: 60)
-        shot("01-library-empty")
-
-        // A new conversation, the keyboard up over an empty page.
         tap("library/new")
-        waitFor("composer/field")
-        tap("composer/field")
-        XCTAssertTrue(keyboardUp(), "the keyboard did not come up")
-        shot("02-empty-keyboard-up")
+        waitFor("space/composer")
+        shot("shared-01-empty")
+        focusSharedComposer()
+        app.typeText("The first shared thread")
+        shot("shared-02-keyboard")
+        tap("space/composer/post")
+        waitFor("space/post/1", timeout: 120)
+        XCTAssertFalse(probe("space/error").exists)
+        dismissSharedKeyboard()
+        scrollShared(1400)
+        shot("shared-03-answer")
 
-        // Typing, then a streaming answer with its reasoning open.
-        app.typeText("How do tides work, briefly?")
-        shot("03-typed")
-        tap("composer/send")
-        waitFor("conversation/post/0", timeout: 30)
-        waitFor("conversation/streaming/0", timeout: 30)
-        keyboardDown()
-        tapInTranscript("conversation/row/1/thinking")
-        shot("04-streaming-with-reasoning")
+        // The band's + belongs to the first post. Its sibling leaf also has a
+        // +, so address this band's position rather than an ambiguous name.
+        let first = waitFor("space/post/0")
+        let rootBandY = first.frame.maxY + 24
+        XCTAssertLessThan(rootBandY, app.frame.maxY - 100)
+        app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: first.frame.midX, dy: rootBandY)).tap()
+        tap("space/band/menu/reply")
+        focusSharedComposer()
+        app.typeText("A different shared thread")
+        tap("space/composer/post")
+        waitFor("space/post/3", timeout: 120)
+        dismissSharedKeyboard()
+        scrollShared(1400)
+        waitFor("space/band/dot/0")
+        waitFor("space/band/dot/1")
+        shot("shared-04-fork")
+        tap("space/band/dot/0")
+        sleep(1)
+        waitForSharedPost(1)
+        shot("shared-05-first-thread")
 
-        // The answer lands as a post: markdown (heading, list, code, table).
-        waitGone("conversation/streaming/0", timeout: 120)
-        waitFor("conversation/post/1")
-        XCTAssertFalse(probe("conversation/error").exists, "the turn failed")
-        drag(700)
-        shot("05-markdown-answer-top")
-        drag(-1400)
-        shot("05-markdown-answer-end")
+        // Horizontal input is handled by the shared branch scroller. The
+        // strokes stay below the fork and clear of the scrollbar strip.
+        let swipeY = min(app.frame.maxY - 150, probe("space/post/0").frame.maxY + 100)
+        swipeShared(y: swipeY, left: true)
+        waitForSharedPost(2)
+        shot("shared-06-swiped-left")
+        swipeShared(y: swipeY, left: false)
+        waitForSharedPost(1)
+        shot("shared-07-swiped-right")
+        tap("space/band/dot/1")
+        scrollShared(-1600)
+        focusSharedComposer()
+        app.typeText("Keep this shared draft\nLine two\nLine three\nLine four\nLast line visible")
+        shot("shared-08-long-draft-keyboard")
+        let postButton = waitFor("space/composer/post").frame
+        XCTAssertLessThanOrEqual(postButton.maxY, app.keyboards.firstMatch.frame.minY + 2)
+        dismissSharedKeyboard()
 
-        // A reply to the first post starts a branch: the answer shows "2 of 2".
-        tapInTranscript("conversation/post/0/reply")
-        XCTAssertTrue(keyboardUp())
-        waitFor("composer/cancel-reply")
-        shot("06-replying")
-        app.typeText("And why are there two a day?")
-        tap("composer/send")
-        waitFor("conversation/post/1/branch-previous", timeout: 30)
-        waitGone("conversation/streaming/1", timeout: 120)
-        keyboardDown()
-        tapInTranscript("conversation/post/1/branch-previous")
-        shot("07-branch-switched")
-        XCTAssertTrue(probe("conversation/post/1/branch-next").exists)
-        tapInTranscript("conversation/post/1/branch-next")
-        shot("08-branch-back")
+        // A retained draft floats while the page moves; See in context takes
+        // the same editor back to its place in the tree.
+        scrollShared(900)
+        waitFor("space/composer/home")
+        shot("shared-09-floating-draft")
+        let originalDraftHeight = waitFor("space/composer").frame.height
+        let resize = waitFor("space/composer/resize")
+            .coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        resize.press(forDuration: 0.05,
+                     thenDragTo: resize.withOffset(CGVector(dx: 0, dy: -80)),
+                     withVelocity: .slow, thenHoldForDuration: 0.2)
+        sleep(1)
+        XCTAssertGreaterThan(probe("space/composer").frame.height, originalDraftHeight + 40,
+                             "the floating draft did not grow with its touch resize handle")
+        shot("shared-09-resized-draft")
+        tap("space/composer/home")
+        sleep(1)
+        shot("shared-10-docked-draft")
+        XCTAssertFalse(probe("space/composer/home").exists, "the draft did not dock")
+        let map = waitFor("space/minimap")
+        map.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.75))
+            .press(forDuration: 0.05,
+                   thenDragTo: map.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.2)),
+                   withVelocity: .slow, thenHoldForDuration: 0.2)
+        shot("shared-11-minimap")
+        XCTAssertTrue(probe("space/composer/home").waitForExistence(timeout: 5),
+                      "dragging the map upward did not return to earlier posts and float the draft")
+        tap("conversation/inspector")
+        waitFor("space/inspector")
+        shot("shared-12-inspector")
+        tap("space/inspector/title")
+        XCTAssertTrue(keyboardUp(), "the inspector title did not open the keyboard")
+        app.typeText(" notes")
+        shot("shared-12-inspector-keyboard")
+        dismissSharedKeyboard()
+        tap("conversation/inspector")
+        waitGone("space/inspector")
 
-        // A long conversation, scrolled.
-        // Back while an answer streams, and straight back in: the same conversation, its answer
-        // still streaming, and landing.
-        tap("composer/field")
-        XCTAssertTrue(keyboardUp(), "the keyboard did not come up")
-        app.typeText("Tell me more.")
-        tap("composer/send")
-        waitFor("conversation/streaming/2", timeout: 30)
+        let tablet = app.frame.width >= 600
+        XCUIDevice.shared.orientation = .landscapeLeft
+        sleep(2)
+        if tablet { XCTAssertGreaterThan(app.frame.width, app.frame.height) }
+        shot(tablet ? "shared-13-ipad-landscape" : "shared-13-phone")
+        XCUIDevice.shared.orientation = .portrait
         tap("conversation/back")
         tap("library/row/0")
-        waitFor("conversation/streaming/2", timeout: 10)
-        shot("08a-rejoined-while-streaming")
-        waitGone("conversation/streaming/2", timeout: 120)
-        waitFor("conversation/post/4")
-        send("And the moon?", answer: 6)
-        keyboardDown()
-        drag(900)
-        drag(900)
-        shot("09-long-scrolled-up")
-        drag(-900)
-        drag(-900)
-        drag(-900)
-        shot("10-long-at-the-end")
-
-        // Back to the Library: the conversation is listed.
+        waitFor("space/composer")
+        waitFor("space/composer/post")
+        XCTAssertFalse(app.keyboards.firstMatch.exists,
+                       "reopening the retained draft should leave the software keyboard closed")
+        shot("shared-14-draft-restored")
         tap("conversation/back")
         waitFor("library/row/0")
-        shot("11-library-day")
+    }
 
-        // A new conversation left untouched is not kept.
-        tap("library/new")
-        waitFor("composer/field")
-        tap("conversation/back")
-        waitFor("library/row/0")
+    private func focusSharedComposer() {
+        let composer = probe("space/composer")
+        let inactive = probes(prefix: "space/draft/inactive/").first {
+            $0.frame.midX > 0 && $0.frame.midX < app.frame.width
+                && $0.frame.maxY > probe("conversation/back").frame.maxY
+                && $0.frame.minY < app.frame.maxY - 100
+        }
+        guard let frame = composer.exists ? composer.frame : inactive?.frame else {
+            XCTFail("no visible shared draft")
+            return
+        }
+        let visibleTop = probe("conversation/back").frame.maxY + 25
+        app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: min(frame.maxX - 70, frame.minX + 100),
+                                 dy: max(visibleTop, min(frame.maxY - 35, frame.minY + 95)))).tap()
+        XCTAssertTrue(keyboardUp(), "the shared composer did not open the keyboard")
+        waitFor("space/composer")
+    }
+
+    private func dismissSharedKeyboard() {
+        let done = app.buttons.matching(NSPredicate(format: "label == 'Done'")).firstMatch
+        if done.exists {
+            done.tap()
+        } else {
+            let top = waitFor("conversation/back").frame.maxY + 25
+            app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: app.frame.width - 55, dy: top)).tap()
+        }
         sleep(1)
-        XCTAssertFalse(probe("library/row/1").exists, "an untouched conversation was kept")
+    }
+
+    private func scrollShared(_ dy: CGFloat) {
+        let window = app.windows.firstMatch
+        let origin = window.coordinate(withNormalizedOffset: .zero)
+        var remaining = dy
+        while abs(remaining) > 1 {
+            let top = probe("conversation/back").frame.maxY + 30
+            let composer = probe("space/composer")
+            let keyboard = app.keyboards.firstMatch
+            let contentBottom = keyboard.exists ? keyboard.frame.minY - 80 : window.frame.maxY - 130
+            let bottom = composer.exists && composer.frame.minY > top + 100
+                ? min(composer.frame.minY - 20, contentBottom) : contentBottom
+            let stroke = max(-(bottom - top) * 0.7, min((bottom - top) * 0.7, remaining))
+            let middle = (top + bottom) / 2
+            origin.withOffset(CGVector(dx: window.frame.width * 0.45, dy: middle - stroke / 2))
+                .press(forDuration: 0.05,
+                       thenDragTo: origin.withOffset(CGVector(dx: window.frame.width * 0.45, dy: middle + stroke / 2)),
+                       withVelocity: .slow, thenHoldForDuration: 0.2)
+            remaining -= stroke
+        }
+    }
+
+    private func swipeShared(y: CGFloat, left: Bool) {
+        let origin = app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+        origin.withOffset(CGVector(dx: app.frame.width * (left ? 0.85 : 0.15), dy: y))
+            .press(forDuration: 0.05,
+                   thenDragTo: origin.withOffset(CGVector(dx: app.frame.width * (left ? 0.15 : 0.85), dy: y)),
+                   withVelocity: .slow, thenHoldForDuration: 0.2)
+        sleep(1)
+    }
+
+    private func waitForSharedPost(_ index: Int) {
+        let visible = NSPredicate { _, _ in
+            let post = self.probe("space/post/\(index)")
+            guard post.exists else { return false }
+            let frame = post.frame
+            return frame.midX > 0 && frame.midX < self.app.frame.width
+                && frame.maxY > self.probe("conversation/back").frame.maxY
+                && frame.minY < self.app.frame.maxY
+        }
+        let expectation = XCTNSPredicateExpectation(predicate: visible, object: nil)
+        let result = XCTWaiter().wait(for: [expectation], timeout: 5)
+        if result != .completed { shot("shared-failed-visible-post-\(index)") }
+        XCTAssertEqual(result, .completed, "shared post \(index) was not on the selected branch")
     }
 
     /// Chinese through the system's Pinyin keyboard, on a simulator whose language is Chinese
@@ -342,8 +387,7 @@ final class PhoneUITests: XCTestCase {
         tap("settings/back")
         waitFor("library/new")
         tap("library/new")
-        tap("composer/field")
-        XCTAssertTrue(keyboardUp(), "the keyboard did not come up")
+        focusSharedComposer()
         for key in ["n", "i", "h", "a", "o"] { app.keyboards.keys[key].tap() }
         sleep(1)
         shot("16-ime-composing")
@@ -352,10 +396,10 @@ final class PhoneUITests: XCTestCase {
         candidate.tap()
         sleep(1)
         shot("17-ime-committed")
-        tap("composer/send")
-        waitFor("conversation/post/1", timeout: 120)
-        keyboardDown()
-        drag(3000)
+        tap("space/composer/post")
+        waitFor("space/post/1", timeout: 120)
+        dismissSharedKeyboard()
+        scrollShared(3000)
         shot("18-chinese-answer")
         tap("conversation/back")
         waitFor("library/row/0")
@@ -370,11 +414,11 @@ final class PhoneUITests: XCTestCase {
         tap("library/row/0")
         // A conversation reopens at its newest post.
         let anyPost = app.webViews.firstMatch.descendants(matching: .any)
-            .matching(NSPredicate(format: "label BEGINSWITH 'conversation/post/'")).firstMatch
+            .matching(NSPredicate(format: "label BEGINSWITH 'space/post/'")).firstMatch
         XCTAssertTrue(anyPost.waitForExistence(timeout: 30), "the conversation did not reopen")
         sleep(1)
         shot("13-conversation-night-end")
-        drag(3000)
+        scrollShared(3000)
         shot("14-conversation-night-start")
         // The other screens at night.
         tap("conversation/back")

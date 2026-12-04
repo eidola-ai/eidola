@@ -91,6 +91,7 @@ impl Snapshots {
         cx.update(|cx| {
             gpui_component::init(cx);
             eidola_gui::theme::install(cx);
+            eidola_gui::install_host_services(cx);
         });
 
         let total = self.cases.len() * MODES.len();

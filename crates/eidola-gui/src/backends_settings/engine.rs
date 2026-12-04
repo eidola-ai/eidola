@@ -12,9 +12,7 @@
 //! found, kept by `ModelsStore`, and a check is a request the reader made.
 
 use eidola_app_core::error::AppError;
-use eidola_app_core::{
-    BackendInfo, EnginePinInfo, EngineRefusal, EngineTrust, MeasurementPlatform,
-};
+use eidola_app_core::{BackendInfo, EnginePinInfo, EngineTrust, MeasurementPlatform};
 use gpui::{
     App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -1078,34 +1076,7 @@ fn model_found(model: &eidola_app_core::ModelInfo) -> (String, String) {
 
 /// The token a refusal of a check or a turn is worded by, with the hash and
 /// the words it carries. `None` for an error no engine sentence covers.
-fn refusal_token(error: &AppError) -> Option<(&'static str, String, String)> {
-    let none = String::new;
-    Some(match error {
-        AppError::EngineRefused { refusal, .. } => match refusal {
-            EngineRefusal::NoToken => ("no-token", none(), none()),
-            EngineRefusal::InfoUnreadable => ("info-unreadable", none(), none()),
-            EngineRefusal::UnknownWeights { sha256 } => {
-                ("unknown-weights", short_hash(sha256), none())
-            }
-            EngineRefusal::UnpinnedModelName | EngineRefusal::UnverifiedWeights => {
-                ("unverified", none(), none())
-            }
-            EngineRefusal::UnboundPin { sha256 } => ("unbound-pin", short_hash(sha256), none()),
-            EngineRefusal::Misconfigured { status: 401, .. } => ("wrong-token", none(), none()),
-            EngineRefusal::Misconfigured {
-                status: 412 | 428, ..
-            } => ("weights-mismatch", none(), none()),
-            EngineRefusal::Misconfigured { .. } => ("no-model", none(), none()),
-            EngineRefusal::Overloaded => ("overloaded", none(), none()),
-            EngineRefusal::Failed { error_type } => ("failed", none(), error_type.clone()),
-            EngineRefusal::Unresponsive => ("unresponsive", none(), none()),
-        },
-        AppError::BackendDisabled { .. } => ("disabled", none(), none()),
-        AppError::Network { message } => ("unreachable", none(), message.clone()),
-        AppError::Attestation { message } => ("attestation", none(), message.clone()),
-        _ => return None,
-    })
-}
+use crate::network_copy::engine_refusal_token as refusal_token;
 
 /// Whether checking again, unchanged, may find a model: the engine was busy,
 /// slow or out of reach, or its transport could not carry the request yet.
@@ -1141,17 +1112,4 @@ fn write_refusal_text(error: &EngineWriteError, control: EngineControl, cx: &App
         }
         EngineWriteError::Refused(other) => super::refusal_text(other, cx),
     }
-}
-
-/// A conversation's notice for a turn a direct engine could not answer —
-/// refused by the engine, or not sent because it is off (`engine` says the
-/// backend a `BackendDisabled` names is one). `None` for any other error.
-pub(crate) fn space_error_copy(error: &AppError, engine: bool, cx: &App) -> Option<String> {
-    let backend = match error {
-        AppError::EngineRefused { backend, .. } => backend,
-        AppError::BackendDisabled { backend } if engine => backend,
-        _ => return None,
-    };
-    let (token, hash, words) = refusal_token(error)?;
-    Some(msg::space_error_engine(cx, token, backend.clone(), hash, words).to_string())
 }

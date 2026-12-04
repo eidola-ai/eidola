@@ -8,14 +8,14 @@
 //! holding it.
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use eidola_app_core::AppCore;
 use eidola_mobile::dev::{DevConfig, seed};
-use eidola_mobile::ui::conversation::{Conversation, Rejected};
-use eidola_mobile::ui::conversation_view::ConversationView;
+use eidola_mobile::ui::conversation_view::{ConversationSessions, ConversationView};
 use eidola_mobile::ui::stores::Stores;
-use gpui::{Entity, TestAppContext};
+use gpui::{AppContext as _, Entity, TestAppContext};
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -126,7 +126,7 @@ impl eidola_mobile::ui::host::Host for NoShell {
     }
     fn check_update(
         &self,
-        _: Rc<AppCore>,
+        _: Arc<AppCore>,
     ) -> futures_util::future::LocalBoxFuture<
         'static,
         Result<
@@ -142,7 +142,7 @@ impl eidola_mobile::ui::host::Host for NoShell {
     }
     fn install(
         &self,
-        _: Rc<AppCore>,
+        _: Arc<AppCore>,
         _: eidola_app_core::updater::mobile::PendingBundleUpdate,
     ) -> futures_util::future::LocalBoxFuture<
         'static,
@@ -182,7 +182,7 @@ fn stores(cx: &mut TestAppContext, model: &Model) -> (Stores, tempfile::TempDir)
         eidola: None,
     };
     core.runtime().block_on(seed(&core, &config)).unwrap();
-    let stores = cx.update(|cx| Stores::new(Rc::new(core), Rc::new(NoShell::new()), cx));
+    let stores = cx.update(|cx| Stores::new(Arc::new(core), Rc::new(NoShell::new()), cx));
     (stores, dir)
 }
 
@@ -201,223 +201,250 @@ fn wait_until(
     panic!("timed out waiting until {what}");
 }
 
-fn posts(conversation: &Entity<Conversation>, cx: &mut TestAppContext) -> usize {
-    conversation.read_with(cx, |c, _| c.transcript().value().map_or(0, Vec::len))
+/// A screen can unmount while the app's one window stays alive. This harness
+/// exercises the same ConversationSessions cache that AppView uses on Back.
+struct Screen {
+    visible: Option<Entity<ConversationView>>,
+}
+impl gpui::Render for Screen {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+        gpui::div().size_full().children(self.visible.clone())
+    }
 }
 
-/// A new conversation, committed.
-fn created(stores: &Stores, cx: &mut TestAppContext) -> Entity<Conversation> {
-    let conversation = stores.spaces.update(cx, |s, cx| s.create(cx));
-    wait_until(cx, "the space is created", |cx| {
-        conversation.read_with(cx, |c, _| !c.is_deciding())
-    });
-    conversation
+struct Session {
+    window: gpui::AnyWindowHandle,
+    screen: Entity<Screen>,
+    cache: Entity<ConversationSessions>,
+    view: Option<Entity<ConversationView>>,
+    id: String,
+    window_input: Entity<eidola_gui_common::window_input::WindowInput>,
 }
 
-/// Back while the post is still saving: the save's plan is followed and the
-/// answer comes, though no view shows the conversation any more.
+impl Session {
+    fn new(stores: &Stores, cx: &mut TestAppContext) -> Self {
+        cx.update(eidola_mobile::ui::init);
+        let mut opened = None;
+        let window_input = cx.update(eidola_gui_common::window_input::WindowInput::new);
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                ConversationView::new(stores.clone(), None, window_input.clone(), window, cx)
+            });
+            let screen = cx.new(|_| Screen {
+                visible: Some(view.clone()),
+            });
+            opened = Some((view, screen.clone()));
+            gpui_component::Root::new(screen, window, cx)
+        });
+        let (view, screen) = opened.unwrap();
+        let space = view.read_with(cx, |v, _| v.conversation().clone());
+        wait_until(cx, "the space is created", |cx| {
+            !space.read_with(cx, |s, _| s.row_undecided_for_test())
+        });
+        let id = space.read_with(cx, |s, _| s.id().to_string());
+        let cache = cx.new(|_| ConversationSessions::default());
+        cx.run_until_parked();
+        Self {
+            window: window.into(),
+            screen,
+            cache,
+            view: Some(view),
+            id,
+            window_input,
+        }
+    }
+
+    fn shared(&self, cx: &mut TestAppContext) -> Entity<eidola_gui_common::space_view::SpaceView> {
+        self.view
+            .as_ref()
+            .unwrap()
+            .read_with(cx, |v, _| v.space_view().clone())
+    }
+
+    fn space(&self, cx: &mut TestAppContext) -> Entity<eidola_gui_common::space::Space> {
+        self.view
+            .as_ref()
+            .unwrap()
+            .read_with(cx, |v, _| v.conversation().clone())
+    }
+
+    fn set_text(&self, text: &str, cx: &mut TestAppContext) {
+        let shared = self.shared(cx);
+        let editor = shared
+            .read_with(cx, |v, _| v.composer_state_for_test())
+            .unwrap();
+        editor.update(cx, |e, cx| e.set_value(text, cx));
+        cx.run_until_parked();
+    }
+
+    fn send(&self, cx: &mut TestAppContext) {
+        let shared = self.shared(cx);
+        let focus = shared.read_with(cx, |v, _| v.focus_handle());
+        cx.update_window(self.window, |_, window, cx| {
+            focus.dispatch_action(&eidola_gui_common::actions::Send, window, cx);
+        })
+        .unwrap();
+    }
+
+    fn leave(&mut self, cx: &mut TestAppContext) {
+        let view = self.view.take().unwrap();
+        self.cache.update(cx, |cache, cx| cache.keep(view, cx));
+        self.screen.update(cx, |screen, cx| {
+            screen.visible = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn return_to(&mut self, stores: &Stores, cx: &mut TestAppContext) {
+        let cached = self.cache.update(cx, |cache, _| cache.take(&self.id));
+        let view = cached.unwrap_or_else(|| {
+            cx.update_window(self.window, |_, window, cx| {
+                cx.new(|cx| {
+                    ConversationView::new(
+                        stores.clone(),
+                        Some(self.id.clone()),
+                        self.window_input.clone(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        self.screen.update(cx, |screen, cx| {
+            screen.visible = Some(view.clone());
+            cx.notify();
+        });
+        self.view = Some(view);
+        cx.run_until_parked();
+    }
+}
+
 #[gpui::test]
 fn leaving_while_a_post_saves_still_gets_it_answered(cx: &mut TestAppContext) {
-    let model = Model::start(Duration::from_millis(200));
+    let model = Model::start(Duration::from_millis(300));
     let (stores, _dir) = stores(cx, &model);
-    let conversation = created(&stores, cx);
-    let id = conversation.read_with(cx, |c, _| c.id().to_string());
-
-    // Send, and leave in the same breath: the save is in flight.
-    stores.spaces.update(cx, |spaces, cx| {
-        conversation.update(cx, |c, cx| assert!(c.submit("Hello".into(), None, cx)));
-        assert!(conversation.read(cx).is_saving());
-        spaces.left(&conversation, cx);
+    let mut session = Session::new(&stores, cx);
+    session.set_text("Hello", cx);
+    session.send(cx);
+    session.leave(cx);
+    wait_until(cx, "the suspended session settles", |cx| {
+        !session
+            .cache
+            .read_with(cx, |cache, _| cache.contains(&session.id))
     });
-    drop(conversation);
-
-    // Its work settles and the store lets it go.
-    wait_until(cx, "the left conversation settles", |cx| {
-        stores.spaces.read_with(cx, |s, _| !s.is_held(&id))
+    session.return_to(&stores, cx);
+    let space = session.space(cx);
+    wait_until(cx, "the saved answer is read", |cx| {
+        space.read_with(cx, |s, _| s.messages().len() == 2)
     });
-    // Reopened, it holds the post and its answer.
-    let reopened = stores.spaces.update(cx, |s, cx| s.open(&id, cx));
-    wait_until(cx, "the answer is read", |cx| posts(&reopened, cx) == 2);
 }
 
-/// Back while an answer streams, then back again: the reader joins the same
-/// entity, its turn still running, and the answer lands there.
 #[gpui::test]
-fn coming_back_joins_the_answer_still_streaming(cx: &mut TestAppContext) {
+fn coming_back_joins_the_shared_view_and_answer_still_streaming(cx: &mut TestAppContext) {
     let model = Model::start(Duration::from_millis(1500));
     let (stores, _dir) = stores(cx, &model);
-    let conversation = created(&stores, cx);
-    let id = conversation.read_with(cx, |c, _| c.id().to_string());
-    let entity = conversation.entity_id();
-
-    conversation.update(cx, |c, cx| assert!(c.submit("Hello".into(), None, cx)));
+    let mut session = Session::new(&stores, cx);
+    let original = session.shared(cx).entity_id();
+    session.set_text("Hello", cx);
+    session.send(cx);
+    let space = session.space(cx);
     wait_until(cx, "the answer is streaming", |cx| {
-        conversation.read_with(cx, |c, _| !c.turns().is_empty())
+        space.read_with(cx, |s, _| s.is_streaming())
     });
-    stores.spaces.update(cx, |s, cx| s.left(&conversation, cx));
-    drop(conversation);
-    cx.run_until_parked();
-    assert!(stores.spaces.read_with(cx, |s, _| s.is_held(&id)));
-
-    let again = stores.spaces.update(cx, |s, cx| s.open(&id, cx));
-    assert_eq!(again.entity_id(), entity, "a second entity for one space");
-    assert!(
-        again.read_with(cx, |c, _| !c.turns().is_empty()),
-        "the running turn was lost"
-    );
+    session.leave(cx);
+    session.return_to(&stores, cx);
+    assert_eq!(session.shared(cx).entity_id(), original);
+    assert!(space.read_with(cx, |s, _| s.is_streaming()));
     wait_until(cx, "the answer lands", |cx| {
-        posts(&again, cx) == 2 && again.read_with(cx, |c, _| c.turns().is_empty())
-    });
-    wait_until(cx, "the hold is released", |cx| {
-        stores.spaces.read_with(cx, |s, _| !s.is_held(&id))
+        space.read_with(cx, |s, _| s.messages().len() == 2 && !s.is_busy())
     });
 }
 
-/// Back while an answer streams, and the turn then fails: the failure and its
-/// Retry wait for the reader, who finds them on coming back, and the
-/// conversation is let go only once the recovery ends (here, dismissed).
 #[gpui::test]
-fn a_turn_that_fails_after_the_reader_left_keeps_its_retry(cx: &mut TestAppContext) {
+fn failed_turn_and_draft_survive_mobile_navigation(cx: &mut TestAppContext) {
     let model = Model::answering(Duration::from_millis(500), 503);
     let (stores, _dir) = stores(cx, &model);
-    let conversation = created(&stores, cx);
-    let id = conversation.read_with(cx, |c, _| c.id().to_string());
-    let entity = conversation.entity_id();
-
-    conversation.update(cx, |c, cx| assert!(c.submit("Hello".into(), None, cx)));
+    let mut session = Session::new(&stores, cx);
+    let original = session.shared(cx).entity_id();
+    session.set_text("Hello", cx);
+    session.send(cx);
+    let space = session.space(cx);
     wait_until(cx, "the answer is streaming", |cx| {
-        conversation.read_with(cx, |c, _| !c.turns().is_empty())
+        space.read_with(cx, |s, _| s.is_streaming())
     });
-    stores.spaces.update(cx, |s, cx| s.left(&conversation, cx));
-    drop(conversation);
-
-    // The turn fails with no view to show it (watched through a weak handle,
-    // which keeps nothing alive); the store keeps the conversation for the
-    // reader.
-    assert!(
-        stores.spaces.read_with(cx, |s, _| s.is_held(&id)),
-        "a streaming conversation was not held"
-    );
-    let watched = stores
-        .spaces
-        .update(cx, |s, cx| s.open(&id, cx))
-        .downgrade();
-    wait_until(
-        cx,
-        "the turn has failed or the conversation is gone",
-        |cx| {
-            watched
-                .upgrade()
-                .is_none_or(|c| c.read_with(cx, |c, _| !c.is_busy() && c.error().is_some()))
-        },
-    );
-    cx.run_until_parked();
-    assert!(
-        watched.upgrade().is_some() && stores.spaces.read_with(cx, |s, _| s.is_held(&id)),
-        "a failed turn's conversation was let go before the reader saw it"
-    );
-
-    let again = stores.spaces.update(cx, |s, cx| s.open(&id, cx));
-    assert_eq!(again.entity_id(), entity, "a second entity for one space");
-    assert!(
-        again.read_with(cx, |c, _| c.error().is_some() && c.can_retry()),
-        "the failure notice or its Retry was lost"
-    );
-
-    // Dismissed, the recovery ends and nothing holds it any more.
-    again.update(cx, |c, cx| c.dismiss_error(cx));
-    stores.spaces.update(cx, |s, cx| s.left(&again, cx));
-    wait_until(cx, "the hold is released", |cx| {
-        stores.spaces.read_with(cx, |s, _| !s.is_held(&id))
+    session.leave(cx);
+    wait_until(cx, "the turn fails", |cx| {
+        space.read_with(cx, |s, _| !s.is_busy() && s.failed_turn().is_some())
     });
+    assert!(
+        session
+            .cache
+            .read_with(cx, |cache, _| cache.contains(&session.id))
+    );
+    session.return_to(&stores, cx);
+    assert_eq!(session.shared(cx).entity_id(), original);
+    assert!(space.read_with(cx, |s, _| s.can_retry()));
+    let shared = session.shared(cx);
+    cx.update_window(session.window, |_, window, cx| {
+        shared.update(cx, |v, cx| {
+            v.dismiss_error(window, cx);
+            v.create_draft_for_test(None, window, cx);
+        });
+    })
+    .unwrap();
+    session.set_text("Unsent words", cx);
+    session.leave(cx);
+    session.return_to(&stores, cx);
+    let editor = session
+        .shared(cx)
+        .read_with(cx, |v, _| v.composer_state_for_test())
+        .unwrap();
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.value().to_string()),
+        "Unsent words"
+    );
+    editor.update(cx, |e, cx| e.set_value("", cx));
+    session.leave(cx);
+    assert!(
+        !session
+            .cache
+            .read_with(cx, |cache, _| cache.contains(&session.id))
+    );
 }
 
-/// Back while a post saves, and the save is then refused: its words and the
-/// notice wait for the reader, and the conversation is let go only once a
-/// view has taken the words back into its composer.
 #[gpui::test]
-fn a_post_refused_after_the_reader_left_keeps_its_words(cx: &mut TestAppContext) {
+fn shared_draft_identity_survives_phone_tablet_and_keyboard_resizes(cx: &mut TestAppContext) {
     let model = Model::start(Duration::ZERO);
     let (stores, _dir) = stores(cx, &model);
-    let conversation = created(&stores, cx);
-    let id = conversation.read_with(cx, |c, _| c.id().to_string());
-    let entity = conversation.entity_id();
-
-    // A reply to a post that does not exist: the save is refused. Sent, and
-    // left in the same breath, so the refusal lands with no view to show it.
-    let reply_to = Some("no-such-post".to_string());
-    stores.spaces.update(cx, |spaces, cx| {
-        conversation.update(cx, |c, cx| {
-            assert!(c.submit("My words".into(), reply_to.clone(), cx))
-        });
-        assert!(conversation.read(cx).is_saving());
-        spaces.left(&conversation, cx);
-    });
-    drop(conversation);
-
-    let watched = stores
-        .spaces
-        .update(cx, |s, cx| s.open(&id, cx))
-        .downgrade();
-    wait_until(
-        cx,
-        "the save is refused or the conversation is gone",
-        |cx| {
-            watched
-                .upgrade()
-                .is_none_or(|c| c.read_with(cx, |c, _| !c.is_saving()))
-        },
-    );
-    cx.run_until_parked();
-    assert!(
-        watched.upgrade().is_some() && stores.spaces.read_with(cx, |s, _| s.is_held(&id)),
-        "a refused post's conversation was let go before the reader saw it"
-    );
-
-    let again = stores.spaces.update(cx, |s, cx| s.open(&id, cx));
-    assert_eq!(again.entity_id(), entity, "a second entity for one space");
-    assert!(
-        again.read_with(cx, |c, _| c.error().is_some()),
-        "the refusal's notice was lost"
-    );
-    assert_eq!(
-        again.read_with(cx, |c, _| c.rejected().cloned()),
-        Some(Rejected {
-            text: "My words".into(),
-            reply_to,
-        }),
-        "the refused post's words were lost"
-    );
-
-    // A view takes the words back; nothing holds the conversation any more.
-    again.update(cx, |c, cx| assert!(c.take_rejected(cx).is_some()));
-    stores.spaces.update(cx, |s, cx| s.left(&again, cx));
-    wait_until(cx, "the hold is released", |cx| {
-        stores.spaces.read_with(cx, |s, _| !s.is_held(&id))
-    });
-}
-
-/// Reopened while the disposal of its last visit is still deciding, a space
-/// with posts is read once the disposal keeps it.
-#[gpui::test]
-fn a_conversation_reopened_during_its_disposal_is_read_when_kept(cx: &mut TestAppContext) {
-    let model = Model::start(Duration::from_millis(0));
-    let (stores, _dir) = stores(cx, &model);
-    let conversation = created(&stores, cx);
-    let id = conversation.read_with(cx, |c, _| c.id().to_string());
-    conversation.update(cx, |c, cx| assert!(c.submit("Hello".into(), None, cx)));
-    wait_until(cx, "the exchange settles", |cx| {
-        posts(&conversation, cx) == 2 && conversation.read_with(cx, |c, _| !c.is_busy())
-    });
-
-    // Leave (the disposal starts deciding) and come straight back.
-    stores.spaces.update(cx, |s, cx| s.left(&conversation, cx));
-    drop(conversation);
-    let reopened = stores.spaces.update(cx, |s, cx| s.open(&id, cx));
-    assert!(reopened.read_with(cx, |c, _| c.is_deciding()));
-    wait_until(cx, "the kept conversation is read", |cx| {
-        !reopened.read_with(cx, |c, _| c.is_deciding()) && posts(&reopened, cx) == 2
-    });
+    let session = Session::new(&stores, cx);
+    session.set_text("A draft kept through rotation and the keyboard", cx);
+    let shared = session.shared(cx);
+    let editor = shared
+        .read_with(cx, |v, _| v.composer_state_for_test())
+        .unwrap();
+    let vcx = gpui::VisualTestContext::from_window(session.window, cx);
+    for (w, h) in [(390., 700.), (768., 900.), (1024., 600.), (390., 320.)] {
+        vcx.simulate_resize(gpui::size(gpui::px(w), gpui::px(h)));
+        vcx.run_until_parked();
+        assert_eq!(
+            shared
+                .read_with(&vcx, |v, _| v.composer_state_for_test())
+                .unwrap()
+                .entity_id(),
+            editor.entity_id()
+        );
+        assert_eq!(
+            editor.read_with(&vcx, |e, _| e.value().to_string()),
+            "A draft kept through rotation and the keyboard"
+        );
+    }
 }
 
 /// **The account steps turn a disabled Eidola backend on for themselves, and
@@ -564,40 +591,130 @@ fn a_refused_link_leaves_nothing_with_no_screen_holding_it(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn a_post_refused_while_the_reader_writes_waits_for_the_field(cx: &mut TestAppContext) {
+fn a_post_refused_after_navigation_keeps_its_draft(cx: &mut TestAppContext) {
     let model = Model::start(Duration::ZERO);
     let (stores, _dir) = stores(cx, &model);
-    let conversation = created(&stores, cx);
-    cx.update(eidola_mobile::ui::init);
-    let window = cx.add_window(|window, cx| {
-        ConversationView::new(stores.clone(), conversation.clone(), window, cx)
-    });
-    let view = window.root(cx).unwrap();
-    let composer = view.read_with(cx, |v, _| v.composer().clone());
-
-    // A reply to a post that does not exist is refused; by the time the
-    // refusal lands, the reader has started writing the next message.
-    conversation.update(cx, |c, cx| {
-        assert!(c.submit("My words".into(), Some("no-such-post".into()), cx))
-    });
-    composer.update(cx, |c, cx| c.restore("Next words", None, cx));
-    wait_until(cx, "the save is refused", |cx| {
-        conversation.read_with(cx, |c, _| !c.is_saving())
-    });
+    let mut session = Session::new(&stores, cx);
+    let shared = session.shared(cx);
+    // A quoted source is no longer available when the post reaches the core.
+    // The view can accept the gesture; the transaction refuses its stale edge.
+    cx.update_window(session.window, |_, window, cx| {
+        shared.update(cx, |view, cx| {
+            view.seed_draft_quote_for_test(
+                None,
+                "Words that must come back {{ embed 1 }}",
+                vec![(1, "Source", "unavailable quote")],
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
     cx.run_until_parked();
-    assert_eq!(
-        composer.read_with(cx, |c, cx| c.text(cx)),
-        "Next words",
-        "the refused words replaced what the reader was writing"
-    );
+    session.send(cx);
+    session.leave(cx);
+    wait_until(cx, "the post is refused", |cx| {
+        shared.read_with(cx, |view, cx| view.error_for_test(cx).is_some())
+    });
     assert!(
-        conversation.read_with(cx, |c, _| c.rejected().is_some()),
-        "the refused words were dropped while the field was in use"
+        session
+            .cache
+            .read_with(cx, |cache, _| cache.contains(&session.id))
     );
+    session.return_to(&stores, cx);
+    let restored = shared
+        .read_with(cx, |view, _| view.composer_state_for_test())
+        .unwrap();
+    assert_eq!(
+        restored.read_with(cx, |editor, _| editor.value().to_string()),
+        "Words that must come back {{ embed 1 }}"
+    );
+}
 
-    // The field empties (the reader's message was sent): the words come back.
-    composer.update(cx, |c, cx| c.sent(cx));
+#[gpui::test]
+fn inline_edits_and_paused_conversations_survive_back(cx: &mut TestAppContext) {
+    let model = Model::start(Duration::ZERO);
+    let (stores, _dir) = stores(cx, &model);
+    let mut session = Session::new(&stores, cx);
+    session.set_text("Original words", cx);
+    session.send(cx);
+    let space = session.space(cx);
+    wait_until(cx, "the exchange settles", |cx| {
+        space.read_with(cx, |s, _| s.messages().len() == 2 && !s.is_busy())
+    });
+    let action = space.read_with(cx, |s, _| s.messages()[0].action_id.clone().unwrap());
+    let shared = session.shared(cx);
+    cx.update_window(session.window, |_, window, cx| {
+        shared.update(cx, |view, cx| {
+            view.begin_edit(action.clone().into(), window, cx)
+        });
+    })
+    .unwrap();
+    let editor = shared
+        .read_with(cx, |v, _| v.post_body_editor_for_test(&action))
+        .unwrap();
+    editor.update(cx, |e, cx| e.set_value("An unfinished revision", cx));
+    session.leave(cx);
+    session.return_to(&stores, cx);
+    assert_eq!(session.shared(cx).entity_id(), shared.entity_id());
+    assert_eq!(
+        shared.read_with(cx, |v, _| v.editing_action_id_for_test()),
+        Some(action.clone())
+    );
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.value().to_string()),
+        "An unfinished revision"
+    );
+    cx.update_window(session.window, |_, window, cx| {
+        shared.update(cx, |view, cx| view.cancel_edit(window, cx));
+        space.update(cx, |space, cx| {
+            space.emit_cascade_paused_for_test(4, 4, action.clone(), cx)
+        });
+    })
+    .unwrap();
     cx.run_until_parked();
-    assert_eq!(composer.read_with(cx, |c, cx| c.text(cx)), "My words");
-    assert!(conversation.read_with(cx, |c, _| c.rejected().is_none()));
+    session.leave(cx);
+    assert!(
+        session
+            .cache
+            .read_with(cx, |cache, _| cache.contains(&session.id))
+    );
+    session.return_to(&stores, cx);
+    assert_eq!(
+        shared.read_with(cx, |v, _| v.cascade_notice_for_test()),
+        Some((4, 4, action))
+    );
+    cx.update_window(session.window, |_, window, cx| {
+        shared.update(cx, |view, cx| view.dismiss_cascade(window, cx));
+    })
+    .unwrap();
+    session.leave(cx);
+    assert!(
+        !session
+            .cache
+            .read_with(cx, |cache, _| cache.contains(&session.id))
+    );
+}
+
+#[gpui::test]
+fn leaving_an_empty_shared_space_discards_it_with_the_window_still_open(cx: &mut TestAppContext) {
+    let model = Model::start(Duration::ZERO);
+    let (stores, _dir) = stores(cx, &model);
+    let mut session = Session::new(&stores, cx);
+    session.leave(cx);
+    assert!(
+        !session
+            .cache
+            .read_with(cx, |cache, _| cache.contains(&session.id))
+    );
+    wait_until(cx, "the pristine space is discarded", |_| {
+        stores
+            .core
+            .runtime()
+            .block_on(stores.core.list_spaces(false))
+            .unwrap()
+            .is_empty()
+    });
+    cx.update_window(session.window, |_, window, _| window.refresh())
+        .unwrap();
 }

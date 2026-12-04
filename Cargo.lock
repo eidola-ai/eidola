@@ -3377,9 +3377,9 @@ version = "0.1.0"
 dependencies = [
  "eidola-app-core",
  "eidola-common",
+ "eidola-gui-common",
  "eidola-i18n",
  "eidola-theme",
- "fluent-bundle",
  "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
@@ -3392,15 +3392,33 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-service-management",
- "rand_core 0.6.4",
  "rustls",
  "rustls-rustcrypto",
  "serde",
  "serde_json",
- "sys-locale",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "eidola-gui-common"
+version = "0.1.0"
+dependencies = [
+ "eidola-app-core",
+ "eidola-i18n",
+ "eidola-theme",
+ "fluent-bundle",
+ "gpui-component",
+ "gpui-markdown-editor",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "rand_core 0.6.4",
+ "serde_json",
+ "sys-locale",
+ "tokio",
  "unic-langid",
+ "wasm-bindgen-futures",
+ "web-time",
 ]
 
 [[package]]
@@ -3418,6 +3436,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "eidola-app-core",
+ "eidola-gui-common",
  "eidola-i18n",
  "eidola-mobile",
  "eidola-theme",

@@ -1,6 +1,6 @@
 //! The account and the wallet, as the phone shows them: the same reads and
 //! writes as the desktop app's account and wallet stores
-//! (`crates/eidola-gui/src/stores/account.rs`, `wallet.rs`), cut to what the
+//! (`crates/eidola-gui-common/src/stores/account.rs`, `wallet.rs`), cut to what the
 //! phone offers.
 //!
 //! - **The configured account** is a snapshot of the default Eidola
@@ -30,7 +30,7 @@
 //!   on `Change::Wallet` and `Change::Account` naming the default Eidola
 //!   backend (another gateway's event is not the phone's to answer).
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
@@ -45,7 +45,7 @@ use super::loadable::Loadable;
 pub const EIDOLA_BACKEND: &str = eidola_app_core::EIDOLA_BACKEND_ID;
 
 pub struct AccountStore {
-    core: Rc<AppCore>,
+    core: Arc<AppCore>,
     config: ConfigState,
     balances: Loadable<BalancesResult>,
     balances_task: Option<Task<()>>,
@@ -87,7 +87,7 @@ pub struct CreatedAccount {
 }
 
 impl AccountStore {
-    pub fn new(core: Rc<AppCore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(core: Arc<AppCore>, cx: &mut Context<Self>) -> Self {
         let config = core.config_state();
         let mut store = Self {
             core,
@@ -548,13 +548,13 @@ impl AccountStore {
 
 /// The wallet's credentials and where each stands (read-only).
 pub struct WalletStore {
-    core: Rc<AppCore>,
+    core: Arc<AppCore>,
     lifecycle: Loadable<Vec<CredentialLifecycleInfo>>,
     task: Option<Task<()>>,
 }
 
 impl WalletStore {
-    pub fn new(core: Rc<AppCore>) -> Self {
+    pub fn new(core: Arc<AppCore>) -> Self {
         Self {
             core,
             lifecycle: Loadable::NotLoaded,

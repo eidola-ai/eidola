@@ -54,8 +54,6 @@ mod removal;
 
 pub use removal::{ExportState, RemovalState};
 
-pub(crate) use engine::space_error_copy as engine_space_error_copy;
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 

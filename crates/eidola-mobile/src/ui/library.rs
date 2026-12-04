@@ -12,10 +12,10 @@ use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
 use super::i18n::msg;
-use super::loadable::Loadable;
 use super::probe::Probe as _;
 use super::stores::Stores;
 use super::{GUTTER, HEADER_HEIGHT, TOUCH, fmt_when};
+use eidola_gui_common::loadable::Loadable;
 
 #[derive(Clone, Debug)]
 pub enum LibraryEvent {

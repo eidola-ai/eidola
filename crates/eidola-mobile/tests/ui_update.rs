@@ -11,6 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use eidola_app_core::AppCore;
 use eidola_app_core::error::AppError;
@@ -132,7 +133,7 @@ impl Host for CountingHost {
     }
     fn check_update(
         &self,
-        _: Rc<AppCore>,
+        _: Arc<AppCore>,
     ) -> LocalBoxFuture<'static, Result<BundleUpdate, ReleaseCheckError>> {
         self.checks.set(self.checks.get() + 1);
         let outcome = self.check.borrow().clone().unwrap_or(Ok(()));
@@ -150,7 +151,7 @@ impl Host for CountingHost {
     }
     fn install(
         &self,
-        _: Rc<AppCore>,
+        _: Arc<AppCore>,
         pending: PendingBundleUpdate,
     ) -> LocalBoxFuture<'static, Result<ActivatedBundle, AppError>> {
         self.installs.set(self.installs.get() + 1);
@@ -194,7 +195,7 @@ struct Fixture {
 fn fixture(cx: &mut TestAppContext, check: Result<(), ReleaseCheckError>) -> Fixture {
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
-    let core = Rc::new(AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).unwrap());
+    let core = Arc::new(AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).unwrap());
     let installs = Rc::new(Cell::new(0));
     let reloads = Rc::new(Cell::new(0));
     let host = Rc::new(CountingHost {

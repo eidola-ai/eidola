@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from functools import cache
 
 SERIAL, PKG, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
 
@@ -31,8 +32,8 @@ def adb(*args, capture=False):
     return None
 
 
-def dump():
-    """Every node with a content description: name -> (cx, cy)."""
+def dump(rectangles=False):
+    """Probe centres, or all accessibility rectangles per name."""
     for _ in range(3):
         try:
             adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
@@ -50,10 +51,13 @@ def dump():
             keyboard = True
         # A mirrored text field reports its name as its hint.
         name = node.get("content-desc") or node.get("text") or node.get("hint") or ""
-        bounds = re.findall(r"\d+", node.get("bounds", ""))
+        bounds = re.findall(r"-?\d+", node.get("bounds", ""))
         if name and len(bounds) == 4:
             x1, y1, x2, y2 = map(int, bounds)
-            found[name] = ((x1 + x2) // 2, (y1 + y2) // 2)
+            if rectangles:
+                found.setdefault(name, []).append((x1, y1, x2, y2))
+            else:
+                found[name] = ((x1 + x2) // 2, (y1 + y2) // 2)
     return found, keyboard
 
 
@@ -88,31 +92,84 @@ def tap(name, timeout=30):
     time.sleep(0.6)
 
 
-def band(nodes):
-    """The transcript's visible band: below the header, above the composer."""
-    top = nodes.get("conversation/back", (0, 150))[1] + 90
-    bottom = nodes.get("composer/field", (0, 1900))[1] - 110
-    return top, max(top + 100, bottom)
+@cache
+def screen_size():
+    size = adb("shell", "wm", "size", capture=True).decode()
+    return tuple(map(int, re.findall(r"(\d+)x(\d+)", size)[-1]))
+
+
+@cache
+def screen_scale():
+    density = adb("shell", "wm", "density", capture=True).decode()
+    return int(re.findall(r"density:\s*(\d+)", density)[-1]) / 160
+
+
+def band(rects):
+    """The shared page's visible band, clear of the header and floating editor."""
+    if "conversation/back" not in rects:
+        fail("the shared space is no longer visible while scrolling")
+    width, height = screen_size()
+    top = rects["conversation/back"][0][3] + width * 0.06
+    bottom = height - width * 0.16
+    for rect in rects.get("space/composer", []):
+        if rect[1] > top + width * 0.25:
+            bottom = min(bottom, rect[1] - width * 0.04)
+    return int(top), int(max(top + width * 0.25, bottom))
+
+
+def visible_rect(name, rects):
+    """A probe can remain laid out on an offscreen sibling page."""
+    width, height = screen_size()
+    top = rects.get("conversation/back", [(0, 0, 0, 0)])[0][3]
+    return next((r for r in rects.get(name, [])
+                 if 0 < (r[0] + r[2]) / 2 < width and r[3] > top
+                 and r[1] < height - width * 0.1 and r[2] > r[0] and r[3] > r[1]), None)
+
+
+def wait_rect(name, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rects, _ = dump(rectangles=True)
+        rect = visible_rect(name, rects)
+        if rect:
+            return rect
+        if "space/error" in rects:
+            fail("the shared space reported an error")
+        time.sleep(1)
+    fail(f"no visible {name}")
 
 
 def drag_transcript(dy):
-    """Drag the transcript by dy pixels (positive: toward the start), inside the band."""
-    nodes, _ = dump()
-    top, bottom = band(nodes)
-    mid = (top + bottom) // 2
-    step = max(-(bottom - top) * 4 // 5, min((bottom - top) * 4 // 5, dy))
-    adb("shell", "input", "swipe", "540", str(mid - step // 2), "540", str(mid + step // 2), "600")
-    time.sleep(1.0)
+    """Scroll by dy physical pixels (positive: toward the start), clear of the map."""
+    width, _ = screen_size()
+    while abs(dy) > 1:
+        rects, _ = dump(rectangles=True)
+        top, bottom = band(rects)
+        mid = (top + bottom) // 2
+        step = max(-(bottom - top) * 7 // 10, min((bottom - top) * 7 // 10, dy))
+        x = str(int(width * 0.45))
+        adb("shell", "input", "swipe", x, str(mid - step // 2), x, str(mid + step // 2), "600")
+        time.sleep(0.6)
+        dy -= step
 
 
 def tap_in_transcript(name, toward_end=False, tries=14):
     """Scroll a transcript probe into the visible band, then tap it."""
+    width, _ = screen_size()
     for _ in range(tries):
-        nodes, _ = dump()
-        top, bottom = band(nodes)
-        if name in nodes:
-            x, y = nodes[name]
-            if top <= y <= bottom:
+        rects, _ = dump(rectangles=True)
+        top, bottom = band(rects)
+        rect = visible_rect(name, rects)
+        if rect is None:
+            # Android clips offscreen nodes to zero height at the viewport
+            # edge. Their vertical position still tells us which way to
+            # scroll; following only the initial hint can pass a short target
+            # and then keep scrolling away from it.
+            rect = next((r for r in rects.get(name, [])
+                         if 0 < (r[0] + r[2]) / 2 < width and r[2] > r[0]), None)
+        if rect:
+            x, y = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+            if top <= y <= bottom and rect[3] > rect[1]:
                 adb("shell", "input", "tap", str(x), str(y))
                 time.sleep(0.6)
                 return
@@ -126,7 +183,10 @@ def keyboard_up(timeout=10):
     deadline = time.time() + timeout
     while time.time() < deadline:
         out = adb("shell", "dumpsys", "input_method", capture=True).decode()
-        if "mInputShown=true" in out or "mIsInputViewShown=true" in out:
+        # The IME's own view can stay attached after it is hidden; Android
+        # still reports mIsInputViewShown=true then. Only the manager's shown
+        # state says whether Back would dismiss a keyboard or leave the page.
+        if "mInputShown=true" in out:
             return True
         time.sleep(0.5)
     return False
@@ -151,13 +211,38 @@ def fail(message):
     sys.exit(1)
 
 
-def send(text, answer):
-    tap("composer/field")
+def focus_composer():
+    """An idle leaf is a draft placeholder; tapping it activates the same shared editor."""
+    width, _ = screen_size()
+    rects, _ = dump(rectangles=True)
+    rect = visible_rect("space/composer", rects)
+    if rect is None:
+        rect = next((r for name in rects if name.startswith("space/draft/inactive/")
+                     if (r := visible_rect(name, rects))), None)
+    if rect is None:
+        fail("no visible shared draft")
+    top = rects["conversation/back"][0][3] + width * 0.06
+    x = min(rect[2] - width * 0.17, rect[0] + width * 0.24)
+    y = max(top, min(rect[3] - width * 0.08, rect[1] + width * 0.23))
+    adb("shell", "input", "tap", str(int(x)), str(int(y)))
     if not keyboard_up():
-        fail("the keyboard did not come up")
-    type_text(text)
-    tap("composer/send")
-    wait_for(f"conversation/post/{answer}", 90)
+        fail("the shared composer did not open the keyboard")
+    wait_for("space/composer")
+
+
+def dismiss_keyboard():
+    if keyboard_up(timeout=1):
+        back()
+
+
+def swipe_thread(left):
+    width, height = screen_size()
+    first = wait_rect("space/post/0")
+    y = int(min(height - width * 0.35, first[3] + width * 0.24))
+    start, end = (0.85, 0.15) if left else (0.15, 0.85)
+    adb("shell", "input", "swipe", str(int(width * start)), str(y),
+        str(int(width * end)), str(y), "600")
+    time.sleep(1)
 
 
 def launch():
@@ -400,61 +485,83 @@ def update():
     wait_for("library/new")
 
 
-def main():
-    adb("shell", "cmd", "uimode", "night", "no")
-    launch()
-
-    first_run()
-    shot("01-library-empty")
-
+def conversation():
+    """The desktop SpaceView hosted by mobile, addressed through its shared probes."""
+    width, _ = screen_size()
     tap("library/new")
-    wait_for("composer/field")
-    tap("composer/field")
-    if not keyboard_up():
-        fail("the keyboard did not come up")
+    wait_for("space/composer")
+    focus_composer()
     shot("02-empty-keyboard-up")
-
     type_text("How do tides work, briefly?")
     shot("03-typed")
-    tap("composer/send")
-    wait_for("conversation/post/0")
-    wait_for("conversation/streaming/0")
-    adb("shell", "input", "keyevent", "KEYCODE_BACK")  # the keyboard down
-    tap_in_transcript("conversation/row/1/thinking")
-    shot("04-streaming-with-reasoning")
-
-    wait_gone("conversation/streaming/0")
-    wait_for("conversation/post/1")
-    if exists("conversation/error"):
-        fail("the turn failed")
-    drag_transcript(900)
+    tap("space/composer/post")
+    shot("04-posting")
+    wait_rect("space/post/1", 120)
+    dismiss_keyboard()
+    drag_transcript(width * 3)
+    tap_in_transcript("space/post/1/reasoning", toward_end=True)
+    shot("04b-answer-reasoning")
+    tap_in_transcript("space/post/1/reasoning")
+    drag_transcript(width * 3)
     shot("05-markdown-answer-top")
-    drag_transcript(-2000)
-    shot("05-markdown-answer-end")
 
-    tap_in_transcript("conversation/post/0/reply")
-    if not keyboard_up():
-        fail("the keyboard did not come up")
-    wait_for("composer/cancel-reply")
+    # Shared bands reuse a probe name, so its registry entry may describe
+    # the leaf's Ask-only menu. Address the 48 CSS-pixel band below post 0
+    # directly, as the iOS harness does, converting to physical tap pixels.
+    first = wait_rect("space/post/0")
+    rects, _ = dump(rectangles=True)
+    root_band_y = int(first[3] + 24 * screen_scale())
+    if root_band_y > band(rects)[1]:
+        fail("the first shared post's reply band is not visible")
+    adb("shell", "input", "tap", str((first[0] + first[2]) // 2), str(root_band_y))
+    tap("space/band/menu/reply")
+    focus_composer()
     shot("06-replying")
     type_text("And why are there two a day?")
-    tap("composer/send")
-    wait_for("conversation/streaming/1", 60)
-    wait_gone("conversation/streaming/1")
-    adb("shell", "input", "keyevent", "KEYCODE_BACK")
-    tap_in_transcript("conversation/post/1/branch-previous")
+    tap("space/composer/post")
+    wait_rect("space/post/3", 120)
+    dismiss_keyboard()
+    drag_transcript(width * 3)
+    wait_rect("space/band/dot/0")
+    wait_rect("space/band/dot/1")
+    tap_in_transcript("space/band/dot/0")
+    wait_rect("space/post/1")
     shot("07-branch-switched")
-    tap_in_transcript("conversation/post/1/branch-next")
-    shot("08-branch-back")
-    send("Tell me more.", 4)
-    send("And the moon?", 6)
-    adb("shell", "input", "keyevent", "KEYCODE_BACK")
-    drag_transcript(900)
-    drag_transcript(900)
-    shot("09-long-scrolled-up")
-    for _ in range(4):
-        drag_transcript(-900)
-    shot("10-long-at-the-end")
+    swipe_thread(left=True)
+    wait_rect("space/post/2")
+    shot("08a-swiped-left")
+    swipe_thread(left=False)
+    wait_rect("space/post/1")
+    shot("08b-swiped-right")
+    tap_in_transcript("space/band/dot/1")
+
+    drag_transcript(-width * 4)
+    focus_composer()
+    for i, line in enumerate(["Keep this shared draft", "Line two", "Line three",
+                              "Line four", "Last line visible"]):
+        if i:
+            adb("shell", "input", "keyevent", "KEYCODE_ENTER")
+        type_text(line)
+    wait_rect("space/composer/post")
+    shot("09-long-draft-keyboard")
+    dismiss_keyboard()
+    drag_transcript(width * 2)
+    wait_rect("space/composer/home")
+    shot("10a-floating-draft")
+    tap("space/composer/home")
+    shot("10b-docked-draft")
+
+    minimap = wait_rect("space/minimap")
+    x = str(int(minimap[0] + (minimap[2] - minimap[0]) * 0.6))
+    map_height = minimap[3] - minimap[1]
+    adb("shell", "input", "swipe", x, str(int(minimap[1] + map_height * 0.75)),
+        x, str(int(minimap[1] + map_height * 0.2)), "600")
+    shot("10c-minimap")
+    tap("conversation/inspector")
+    wait_for("space/inspector")
+    shot("10d-inspector")
+    tap("conversation/inspector")
+    wait_gone("space/inspector")
 
     adb("shell", "cmd", "uimode", "night", "yes")
     time.sleep(2)
@@ -467,27 +574,40 @@ def main():
     time.sleep(2)
     shot("13-library-day")
 
+    tap("library/row/0")
+    wait_for("space/composer")
+    wait_for("space/composer/post")
+    shot("13b-draft-restored")
+    tap("conversation/back")
+    wait_for("library/new")
     tap("library/new")
-    wait_for("composer/field")
+    wait_for("space/composer")
     tap("conversation/back")
     wait_for("library/row/0")
     time.sleep(1)
     if exists("library/row/1"):
         fail("an untouched conversation was kept")
 
-    # A cold relaunch: the conversation reopens at its newest post.
+    # A cold relaunch starts with the shared view's first branch. Verify that
+    # both saved threads remain navigable.
     adb("shell", "am", "force-stop", PKG)
     adb("shell", "am", "start", "-W", "-n", f"{PKG}/ai.eidola.shell.MainActivity")
     wait_for("library/row/0", 90)
     tap("library/row/0")
-    deadline = time.time() + 30
-    while not any(n.startswith("conversation/post/") for n in dump()[0]):
-        if time.time() > deadline:
-            fail("the conversation did not reopen")
-        time.sleep(1)
+    wait_rect("space/post/1")
+    tap_in_transcript("space/band/dot/1")
+    wait_rect("space/post/3")
     shot("14-relaunched")
     back()
     wait_for("library/new")
+
+
+def main():
+    adb("shell", "cmd", "uimode", "night", "no")
+    launch()
+    first_run()
+    shot("01-library-empty")
+    conversation()
 
     # The other screens at night.
     adb("shell", "cmd", "uimode", "night", "yes")

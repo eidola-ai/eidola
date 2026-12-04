@@ -28,6 +28,7 @@ self-test = ["dep:sha2"]
 dev = ["dep:sha2"]
 
 [dependencies]
+eidola-gui-common = { path = "../eidola-gui-common" }
 base64 = "0.23"
 eidola-app-core = { path = "../eidola-app-core", default-features = false }
 # The interface: gpui through the workspace's own pins (one gpui in the lock;

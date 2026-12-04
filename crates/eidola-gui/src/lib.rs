@@ -3,16 +3,16 @@
 
 pub mod about;
 pub mod account;
-pub mod actions;
+pub use eidola_gui_common::actions;
 pub mod agents_settings;
 pub mod backends_settings;
-pub mod bridge;
+pub use eidola_gui_common::bridge;
 pub mod chrome;
 pub mod cli_link;
-pub mod focus;
+pub use eidola_gui_common::focus;
 pub mod gateway_switch;
 pub mod general;
-pub mod i18n;
+pub use eidola_gui_common::i18n;
 /// The local control socket. Unix-only: the transport is a Unix domain socket,
 /// and the platforms this app ships on are macOS and Linux (a Windows port
 /// would answer on a named pipe with a DACL, which is a different door).
@@ -20,35 +20,35 @@ pub mod i18n;
 pub mod ipc;
 pub mod library;
 pub mod lifecycle;
-pub mod loadable;
+pub use eidola_gui_common::loadable;
 pub mod login_item;
-pub mod network_copy;
+pub use eidola_gui_common::network_copy;
 pub mod network_settings;
 pub mod onboarding;
-pub mod overlay;
-pub mod participants;
+pub use eidola_gui_common::overlay;
+pub use eidola_gui_common::participants;
 mod plans;
-pub mod probe;
+pub use eidola_gui_common::probe;
 /// The local inference proxy's listener — the second door this process opens.
 /// TCP rather than a Unix socket, because the point is that another tool
 /// reaches it the way it reaches any OpenAI-compatible server.
-pub mod proxy;
+pub use eidola_gui_common::proxy;
 pub mod proxy_settings;
 pub mod record;
-pub mod scrollbar;
+pub use eidola_gui_common::scrollbar;
 pub mod settings;
 pub mod solar;
-pub mod space;
-pub mod space_view;
+pub use eidola_gui_common::space;
+pub use eidola_gui_common::space_view;
 pub mod startup;
 pub mod status_item;
-pub mod stores;
+pub use eidola_gui_common::stores;
 pub mod templates_settings;
 pub mod theme;
-pub mod titlebar;
+pub use eidola_gui_common::titlebar;
 pub mod updates;
 pub mod wallet;
-pub mod window_input;
+pub use eidola_gui_common::window_input;
 
 use gpui::{
     App, AppContext, Bounds, KeyBinding, Menu, MenuItem, OsAction, TitlebarOptions, Unbind,
@@ -158,6 +158,7 @@ pub fn run_with(opts: LaunchOptions) {
 
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
+        install_host_services(cx);
         // `chrome.rs` draws this app's client-side decorations; gpui-component's
         // window border would stack a second set under them. On a
         // server-decorated window (every macOS window) that border is a
@@ -1229,4 +1230,21 @@ fn open_settings_window(cx: &mut App) {
     if let Ok(handle) = handle {
         cx.global_mut::<AppGlobal>().settings_window = Some(handle);
     }
+}
+
+/// Install desktop navigation for the shared space UI (also used by UI harnesses).
+pub fn install_host_services(cx: &mut App) {
+    cx.set_global(eidola_gui_common::host::HostServices {
+        open_space: std::rc::Rc::new(open_space_window),
+        raise_space: std::rc::Rc::new(raise_space_window),
+        open_record: std::rc::Rc::new(open_record_request),
+        open_url: std::rc::Rc::new(|cx, url| cx.open_url(&url)),
+        relaunch_args: std::rc::Rc::new(|| {
+            if lifecycle::LaunchOptions::from_env().windowless {
+                vec!["--windowless".into()]
+            } else {
+                vec![]
+            }
+        }),
+    });
 }

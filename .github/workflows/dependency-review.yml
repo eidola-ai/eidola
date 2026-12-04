@@ -83,5 +83,6 @@ jobs:
             pkg:cargo/eidola-app-core,
             pkg:cargo/eidola-cli,
             pkg:cargo/eidola-gui,
+            pkg:cargo/eidola-gui-common,
             pkg:pypi/regex,
             pkg:pypi/typing-extensions
