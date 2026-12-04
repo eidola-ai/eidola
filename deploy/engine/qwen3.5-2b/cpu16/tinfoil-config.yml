@@ -33,10 +33,10 @@
 # request slots' pools and headroom (`engine_deployment::host_memory_bytes`),
 # the KV and state pool, and the 4.5 GB of mapped weights.
 #
-# Platform release 0.15.6 has not yet been rebuilt from source
-# (docs/contributing/rebuilding-platform-images.md). Rebuild it, and update
-# this note, before a release pins it, and again when the version below
-# changes.
+# Platform release 0.15.6 was rebuilt from source on 2026-12-04 and every
+# published file was byte-identical (docs/contributing/
+# rebuilding-platform-images.md). Rebuild again, and update this note, when
+# the version below changes.
 cvm-version: 0.15.6@sha256:4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d
 cpus: 16
 memory: 32768

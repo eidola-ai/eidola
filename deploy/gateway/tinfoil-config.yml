@@ -29,10 +29,10 @@
 # After building, run `just update-manifest` to stamp in the current digests
 # and recompute the enclave record.
 
-# Platform release 0.15.6 has not yet been rebuilt from source
-# (docs/contributing/rebuilding-platform-images.md). Rebuild it, and update
-# this note, before a release pins it, and again when the version below
-# changes.
+# Platform release 0.15.6 was rebuilt from source on 2026-12-04 and every
+# published file was byte-identical (docs/contributing/
+# rebuilding-platform-images.md). Rebuild again, and update this note, when
+# the version below changes.
 cvm-version: 0.15.6@sha256:4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d
 cpus: 2
 memory: 8192

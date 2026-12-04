@@ -17,6 +17,7 @@ Every `cvmimage` release rebuilt so far, with the SHA-256 of its CPU release man
 
 | Release | Rebuilt | CPU manifest SHA-256 | GPU manifest SHA-256 | Result |
 | --- | --- | --- | --- | --- |
+| v0.15.6 | 2026-12-04 | `4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d` | `7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11` | every file byte-identical |
 | v0.15.4-rc.2 | 2026-11-20 | `689c945f62d8f8507d5051dfdc97abc019e7ea5c9cc153557fe8b6850db45dc2` | `de67844398b970d5bbddd9ab42f7cded933b49d268ca0b7f8e86861b2e1f2094` | every file byte-identical |
 | v0.15.3-rc.1 | 2026-11-11 | `ddd2e76a629df1bd4ec507441a387ac5db010ebc1bda3e372756e095df8692eb` | `1421cbb45dc428f6270d106d8eb68faab3ce7ca02ff2fbb2dc0968605004579f` | every file byte-identical |
 
@@ -141,28 +142,28 @@ docker volume rm cvmrepro-nix cvmrepro-home && docker image rm cvmrepro-builder:
 
 **Checked separately:** Sigstore build-provenance attestations on the release files are verified by `scripts/artifact-manifest.sh --verify-attestations`, and `measure-enclave`'s known-answer tests verify that Eidola's independent measurement calculation reproduces all four launch digests from the IGVM images.
 
-## Last rebuild log: v0.15.4-rc.2 (2026-11-20)
+## Last rebuild log: v0.15.6 (2026-12-04)
 
-**Result:** All 17 entries in `tinfoil-inference-v0.15.4-rc.2-checksums.sha256` — both variants' kernel, initrd, raw disk, SEV-SNP and TDX IGVM images and their `cvmc` manifests, both release manifests, and `cvmc` — plus the checksums file itself rebuilt **byte-identical** (`cmp`).
+**Result:** All 17 entries in `tinfoil-inference-v0.15.6-checksums.sha256` — both variants' kernel, initrd, raw disk, SEV-SNP and TDX IGVM images and their `cvmc` manifests, both release manifests, and `cvmc` — plus the checksums file itself rebuilt **byte-identical** (`cmp`).
 
-- **Source:** `https://github.com/tinfoilsh/cvmimage`, annotated tag `v0.15.4-rc.2` (tag object `cb1e3df5fec99e7d362f8e109e9e3ace6c556be1`, commit `0663ad9e0e72dd675a9846fd2e1d831109b3637b`, 2026-11-18; tag is unsigned so the commit hash is the pin).
-- **Upstream pins:** Nix 2.35.1 (tarball SHA-256 `c3fe2977…9db3`, store path `/nix/store/q6yfdws28aj556jlz5yayaggiddmb0b5-nix-2.35.1`); nixpkgs `f49e816f5626998d0b70d713bd2cdc70d2207c56` (`sha256-MrPIcRrted6hW4zEgBLTM2iZBy6yjKU3FTW6YBX+XLw=`); Ubuntu snapshot `20261027` (93 CPU / 97 GPU lock entries); `docker-29.6.2.tgz`; `linux-source-7.0.0`; NVIDIA CUDA apt `595.71.05`; 481 Hydra cache paths.
-- **Host:** Apple Silicon Mac, Docker Desktop 29.9.3 (16 GB Linux VM, Rosetta `x86_64` emulation enabled).
-- **Wall-clock time (~1 h 2 min total):** `cvm-compiler` (cold store) 3m 31s · CPU `shipping-image` 13m 53s · GPU `shipping-image` (`JOBS=1`) 42m 14s · `release-igvm.sh` 47s. Disk: 14.8 GB Nix store volume, 0.2 GB builder home, ~8.5 GB scratch directory.
-- **Changes from `v0.15.3-rc.1`:** Boot-processor VMSA enables Secure TSC (`SEV_FEATURES 0x201`), `cvmc` appends `no-kvmclock` beside `no5lvl`, two kernel patches refuse host-supplied or host-adjusted time (`kernel-ignore-host-paravirtual-features.patch`, `kernel-require-protected-time.patch`), and guest Go programs add a boot-time anchor and bounded connection drain. SEV-SNP guest policy (`0x30133`), Nix/nixpkgs pins, package locks, and kernel source are unchanged.
-- **Launch values (matched published & `measure-enclave`):** CPU SEV-SNP `cea56f9f…c015`, CPU TDX MRTD `e3d165d3…017d`, GPU SEV-SNP `49ed764e…5df0`, GPU TDX MRTD `5d4ccd0d…4de5`, CPU dm-verity root `3fcb9f57…970e`.
+- **Source:** `https://github.com/tinfoilsh/cvmimage`, annotated tag `v0.15.6` (tag object `bf291e35cc7ae48e358d5efe14286693e37102a3`, commit `dcdd74d3872c9dda6e6b59054c705839634260d0`, 2026-12-01; tag is unsigned so the commit hash is the pin).
+- **Upstream pins:** unchanged from `v0.15.4-rc.2`: Nix 2.35.1; nixpkgs `f49e816f5626998d0b70d713bd2cdc70d2207c56`; Ubuntu snapshot `20261027`; `docker-29.6.2.tgz`; `linux-source-7.0.0`; NVIDIA CUDA apt `595.71.05`; 477 Hydra cache paths.
+- **Host:** Apple Silicon Mac, Docker Desktop 29.10.1 (32 GB Linux VM, Rosetta `x86_64` emulation enabled).
+- **Wall-clock time (~1 h 14 min total):** fetch and check 3m 27s · `cvm-compiler` (cold store) 7m 30s · CPU `shipping-image` 16m 11s · GPU `shipping-image` (`JOBS=1`) 46m 24s · `release-igvm.sh` 37s. Scratch directory ~8.2 GB.
+- **Changes from `v0.15.4-rc.2`:** The guest boots only from a JSON config, and the measured config is its canonical JSON form (tinfoil-config v0.3.x `yamlconfig`; from `v0.15.5-rc.1`), so HOST_DATA / MRCONFIGID are the SHA-256 of that form, not of the YAML file. Debug mode is now read from the measured config (the host's debug toolbox is part of the config, so it changes the config hash and no pin accepts it). Both kernels are byte-identical to `v0.15.4-rc.2`'s; the initrd changed and is identical for both variants. SEV-SNP guest policy (`0x30133`) and every pin above are unchanged.
+- **Launch values (matched published & `measure-enclave`):** CPU SEV-SNP `34980d38…02a7`, CPU TDX MRTD `f95f7ad6…1942`, GPU SEV-SNP `e0fd1723…9927`, GPU TDX MRTD `788d62bf…0c17`, CPU dm-verity root `566fb19e…1086`.
 
 | Artifact | SHA-256 (published = rebuilt) |
 | --- | --- |
-| `tinfoil-snp-v0.15.4-rc.2.igvm` (pinned `igvm_sha256`) | `112501c5b3fa891cf05c96841903b000bd012bfa13cdc780692ce8f625470216` |
-| `tinfoil-inference-v0.15.4-rc.2-manifest.json` (gateway `cvm-version` pin) | `689c945f62d8f8507d5051dfdc97abc019e7ea5c9cc153557fe8b6850db45dc2` |
-| `tinfoil-inference-v0.15.4-rc.2+gpu-manifest.json` (engines `cvm-version` pin) | `de67844398b970d5bbddd9ab42f7cded933b49d268ca0b7f8e86861b2e1f2094` |
-| `tinfoil-tdx-v0.15.4-rc.2.igvm` | `460aae05ee9d877d6a0a21e17520085fbb44e048d08dd905058081761362bfc5` |
-| `tinfoil-snp-v0.15.4-rc.2+gpu.igvm` | `c29b3fa99cea7d6fa03a6e757a371363b31a5487bb23059189d9c1f5a5699a6b` |
-| `tinfoil-tdx-v0.15.4-rc.2+gpu.igvm` | `9286ab924473ed6cad59bd7e22dd7833adb93034bb0e8886c1318c66ba8a61f2` |
-| `tinfoil-inference-v0.15.4-rc.2.vmlinuz` | `e71c23ddd20d70972dd215bb188b35bce907c291c10ae5070683818832b57915` |
-| `tinfoil-inference-v0.15.4-rc.2+gpu.vmlinuz` | `3819a7d90aa695fc70c54c10716c038f637990192eb3b6693a73a4b060705c82` |
-| `initrd` (identical for both variants and to `v0.15.3-rc.1`) | `c12763b2875338ddcc542cc9144408be0c8124792141465dec5c2e52aaeeeffa` |
-| `tinfoil-inference-v0.15.4-rc.2.raw` | `baff9c8040bd4fd647f35bbaae114ee3ddefe77bbccbc86dfe0928a58f6fc564` |
-| `tinfoil-inference-v0.15.4-rc.2+gpu.raw` | `99e2945cfd16e78ea19eae2a2856170f797305b98ca0021fab4c650faf6d04e4` |
-| `cvmc-v0.15.4-rc.2` | `00e439af8d52d8ae303ac917f852044acb316344061c511f085a2c15c4ba05a0` |
+| `tinfoil-snp-v0.15.6.igvm` (pinned `igvm_sha256`) | `42fff5214bf3efb3916d79eb7d4aaa6dc0fb29d66c756329b3f8244d553d78d6` |
+| `tinfoil-inference-v0.15.6-manifest.json` (gateway and CPU engine `cvm-version` pin) | `4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d` |
+| `tinfoil-inference-v0.15.6+gpu-manifest.json` (GPU engines' `cvm-version` pin) | `7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11` |
+| `tinfoil-tdx-v0.15.6.igvm` | `6b40329695a153cdc1f341accdd651637b1d5d208a00aa3baedf8cc891f2aebe` |
+| `tinfoil-snp-v0.15.6+gpu.igvm` | `a08d4c77b9ab2e275c5a0aded444793c6c35d5b1d64a245a6e55d1d4bb00c49a` |
+| `tinfoil-tdx-v0.15.6+gpu.igvm` | `43f7f92ff0c2b1956c9b47acd6bb69dc639b814a8ee6f95974ff22b4044b7483` |
+| `tinfoil-inference-v0.15.6.vmlinuz` (identical to `v0.15.4-rc.2`) | `e71c23ddd20d70972dd215bb188b35bce907c291c10ae5070683818832b57915` |
+| `tinfoil-inference-v0.15.6+gpu.vmlinuz` (identical to `v0.15.4-rc.2`) | `3819a7d90aa695fc70c54c10716c038f637990192eb3b6693a73a4b060705c82` |
+| `initrd` (identical for both variants) | `5e353bf4a2d96811e8b0a4e50a6645cdbc1c5b6d02db659f94af9b473b878cdb` |
+| `tinfoil-inference-v0.15.6.raw` | `4b127a9ff5954f797f6a2ab9ee278a4afb0dec712d1e0943acea37da44312a85` |
+| `tinfoil-inference-v0.15.6+gpu.raw` | `4b0fb56f1bfded137ed6cedc0b4e4c581aec51cb381c2e29fe7b02d02bfc8e4d` |
+| `cvmc-v0.15.6` | `c9ab3cfe13a2337c6851905bef81ada641d547a443bee13b3e8602f2ab4c2375` |
