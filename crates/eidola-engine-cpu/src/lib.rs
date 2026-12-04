@@ -13,6 +13,11 @@
 //!   [`eidola_engine_model::qwen::QwenModel`]: full-attention KV paged per group beside a
 //!   recurrent state kept as buffers at block boundaries and a per-slot tail of inputs,
 //!   with MTP drafting, and its own dense oracle.
+//! * [`qwen4`] — [`qwen4::Qwen4CpuExecutor`], the executor for Qwen4 over
+//!   [`eidola_engine_model::qwen4::Qwen4Model`]: Qwen3.8's layout with a state of two
+//!   parts (the DeltaNet layers' and the n-gram injections' convolution history), the
+//!   sparse attention's indexer keys beside its KV, a mixture of experts, and MTP
+//!   drafting over four residual streams.
 //!
 //! Shared: `page`, the page-owned memory every pool is built from; `pool`, the per-layer
 //! K|V block pool MiMo-V2.6, Qwen3.8 and Qwen4 page their KV in; and `state`, the state
@@ -25,4 +30,5 @@ pub mod mimo;
 mod page;
 mod pool;
 pub mod qwen;
+pub mod qwen4;
 mod state;

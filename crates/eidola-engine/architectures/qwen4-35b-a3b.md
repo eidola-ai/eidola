@@ -2,7 +2,7 @@
 
 `Qwen/Qwen4-35B-A3B-FP8`, text only, on one Blackwell GPU. The architecture is `eidola_common::architecture::Architecture::Qwen4Moe35BA3B`.
 
-**Status: the reference forward is written and exact against the pinned released modelling code on a synthetic fixture; not yet run on the released checkpoint.** The variant is a stub: `Architecture::shape` panics for it, and no catalog row or deployment may name it.
+**Status: the reference forward is exact against the pinned released modelling code on a synthetic fixture, and the CPU executor equals it bit for bit through the real scheduler; neither has run the released checkpoint.** The variant is a stub: `Architecture::shape` panics for it, and no catalog row or deployment may name it.
 
 ## The model
 
@@ -28,15 +28,25 @@ As for the other architectures, each level is held to the one before it:
 2. **The CPU executor** (`eidola-engine-cpu`) equal to that forward bit for bit through the real scheduler: chunkings, interleavings, prefix hits at state snapshots, contexts past the indexer's 2,048-token budget, and drafts accepted and rejected.
 3. **The CUDA executor** (`eidola-engine-cuda`): an exact profile equal to the CPU executor, and a fast serving profile held to measured bounds and reproducible whatever the batch, the chunking, a cache hit or the draft width.
 
+## The state in the serving core
+
+Qwen4 runs on Qwen3.8's seam (`qwen3.8-27b.md` → The recurrent state in the serving core) with nothing added to the engine: its `StateSpec` has two groups, `deltanet` and `ngram`, whose parts share one buffer image, so the n-gram convolution's nine positions are stored, snapshotted, zeroed, encrypted and demoted with the DeltaNet state by the same code. The n-gram hash's context (the two ids before a row) is the seam's `token_history`: the host passes it with every row, so no buffer or slot holds it. The indexer's state lives in the attention layers' KV blocks: each row keeps its raw indexer key after its V, and the row of a group's last position its group's compressed key, so a block's indexer bytes are a function of the tokens it covers and those before, and a query's open group is read back from the pages. `mock::qwen4_like_spec` is the shape the serving core's tests run (`tests/qwen4_state.rs`, and pinned in `tests/seam_transcripts.rs`).
+
+## The CPU executor
+
+`eidola-engine-cpu`'s `qwen4` module runs every step through the model crate's blocks: the row-wise operations over all of a step's rows at once, the recurrences, the injection's convolution and the attention over each sequence's own state and pages. The mixture of experts takes every row of the pass at once; each row's experts are quantised per row and its weighted outputs summed in router-rank order, so its bits do not depend on the rows beside it. The drafter's row at position `s` consumes the token at `s` and the target's four streams at `s - 1`; the draft chain recurses on the layer's own output streams in a copy of its state, and accepted drafts' rows are rewritten from the target's streams in the same step. A drafter block keeps the target's four streams at its last position as its boundary tap.
+
+Verified (`tests/qwen4_engine.rs`, `tests/qwen4_memory.rs`), on the synthetic fixture and bit for bit against the dense oracle: every row's target, drafter and chain logits, every draft draw and produced token, and every stored state (both parts), across chunk sizes, step budgets, interleavings, a request alone and beside others, prefix hits at every snapshot point, contexts many times past the indexer's budget, the n-gram reset token at block boundaries, preemption, the host tier, and drafts accepted in every pattern; and in memory, every freed block (indexer keys included) and state buffer zero, and every idle snapshot ciphertext in both its parts.
+
 ## Where the code will live
 
 | Crate | Qwen4 code |
 |---|---|
 | `eidola-common` | `architecture.rs` (`Qwen4Moe35BA3B`, a stub); then its `Shape`, `engine_deployment` (one device) and `weights_manifest` (required files) |
-| `eidola-engine` | the seam's state for this architecture (the DeltaNet and n-gram convolution states, the indexer's compressed keys) beside Qwen3.8's `StateSpec`; its mock shape and `tests/qwen4_*` |
+| `eidola-engine` | no code of its own: Qwen3.8's `StateSpec` with two groups and `token_history`; `mock::qwen4_like_spec`; `tests/qwen4_state.rs` |
 | `eidola-engine-model` | `src/qwen4/`; `tests/qwen4_*`; `tests/fixtures/qwen4_tiny/`; `tests/data/qwen4-35b-a3b.config.json`; `golden/qwen4/` (pinned reference tooling, upstream hashes, health check) |
 | `eidola-engine-chat` | `src/qwen4/` (the encoding, reasoning efforts, parsers); `tests/qwen4_*`; `tests/fixtures/qwen4/`; `dev/qwen4_*` |
-| `eidola-engine-cpu` | `src/qwen4/`; `tests/qwen4_*` |
+| `eidola-engine-cpu` | `src/qwen4/` (`Qwen4CpuExecutor`, its state layout, `Qwen4DenseOracle`); with Qwen3.8, the shared `src/state.rs` (state buffers and slot tails) and the indexer width in `src/pool.rs`; `tests/qwen4_engine.rs`, `tests/qwen4_memory.rs`, `tests/qwen4_common/` |
 | `eidola-engine-kernels` | `csrc/qwen4_*` and their `kernels.json` entries; `tests/qwen4_*` |
 | `eidola-engine-cuda` | `src/qwen4/`; `oracle/qwen4_*`; `tests/qwen4_*`; `examples/qwen4_*`; `scripts/qwen4_*` |
 | `eidola-server-engine` | the Qwen4 arms in `lib.rs`, `cuda.rs`, `model.rs`, `pipeline.rs`; `tests/qwen4*.rs` |
@@ -52,4 +62,4 @@ Verified (`golden/qwen4/README.md`): on a synthetic fixture in the checkpoint's 
 
 ## Outstanding work
 
-The reference forward's run on the released checkpoint (goldens, health, the GPU comparison), the chat format, the serving core's state for this architecture, the CPU and CUDA executors and their kernels, the node, a catalog row and a deployment, and speed measured against a reference serving stack on the same GPU.
+The reference forward's run on the released checkpoint (goldens, health, the GPU comparison), the chat format, the CUDA executor and its kernels, the variant's `Shape`, the node, a catalog row and a deployment, and speed measured against a reference serving stack on the same GPU.
