@@ -40,7 +40,9 @@ Options:
                                `engine-kernels` image it is built from, which must be
                                the image its Containerfile pins), `engine-kernels`
                                (the GPU kernel image alone), `billing` (the
-                               billing receiver/worker image). Several selectors,
+                               billing images: the billing server's and the
+                               worker's, and the combined image while the
+                               emitted schema records it). Several selectors,
                                space-separated, build in one bake. Both push
                                and non-push modes accept the split selectors so CI can
                                build and push each phase independently.
@@ -174,6 +176,16 @@ CLI_ARTIFACT_SET_SCHEMA=5
 # an operator deploys to a reproducible build of the release's source.
 BILLING_IMAGE_SCHEMA=5
 
+# The schema at which the billing image splits in two, one image per binary
+# (the same boundary `BILLING_SPLIT_SCHEMA` names on the client side): the
+# billing server's (`eidola-server-billing`, the `server-billing` bake
+# target) and the billing worker's (`eidola-billing-worker`, the
+# `billing-worker` target), and the combined `eidola-billing` row retires.
+# Below it both images are still built on every CI run and pushed on push
+# events, and recorded by no row; from it the combined image is no longer
+# built.
+BILLING_SPLIT_SCHEMA=7
+
 # The schema at which the mobile app is recorded (the same boundary
 # `MOBILE_ARTIFACT_SET_SCHEMA` names on the client side): the app bundle the
 # shells boot, as a `bundle` row (`eidola-mobile-bundle`: its container's
@@ -217,6 +229,9 @@ required_artifact_keys() {
   fi
   if records_billing_image; then
     keys+=(eidola-billing)
+  fi
+  if records_split_billing_images; then
+    keys+=(eidola-billing-worker eidola-server-billing)
   fi
   if records_static_cli; then
     keys+=("$(static_cli_key amd64)" "$(static_cli_key arm64)")
@@ -730,15 +745,22 @@ build_metadata() {
   # per-job builds and the local `update_manifest` phases name images alike.
   bake_targets=()
   local selector
-  local -a selectors
+  local -a selectors billing
   read -r -a selectors <<<"$TARGETS"
   for selector in ${selectors[@]+"${selectors[@]}"}; do
     if [[ "$PUSH_MODE" -eq 1 ]]; then
       case "$selector" in
-        all)    bake_targets+=(ci-server ci-cli ci-postgres ci-billing ci-engine-kernels ci-server-engine) ;;
+        all)
+          bake_targets+=(ci-server ci-cli ci-postgres ci-engine-kernels ci-server-engine)
+          read -r -a billing <<<"$(billing_targets ci-)"
+          bake_targets+=("${billing[@]}")
+          ;;
         server) bake_targets+=(ci-server ci-postgres) ;;
         cli)    bake_targets+=(ci-cli) ;;
-        billing) bake_targets+=(ci-billing) ;;
+        billing)
+          read -r -a billing <<<"$(billing_targets ci-)"
+          bake_targets+=("${billing[@]}")
+          ;;
         # Never pushed: the dev target, built as the non-push mode builds it.
         cli-arm64)
           bake_targets+=(cli-arm64)
@@ -753,10 +775,17 @@ build_metadata() {
       esac
     else
       case "$selector" in
-        all)    bake_targets+=(server cli postgres billing engine-kernels server-engine) ;;
+        all)
+          bake_targets+=(server cli postgres engine-kernels server-engine)
+          read -r -a billing <<<"$(billing_targets "")"
+          bake_targets+=("${billing[@]}")
+          ;;
         server) bake_targets+=(server postgres) ;;
         cli)    bake_targets+=(cli) ;;
-        billing) bake_targets+=(billing) ;;
+        billing)
+          read -r -a billing <<<"$(billing_targets "")"
+          bake_targets+=("${billing[@]}")
+          ;;
         cli-arm64) bake_targets+=(cli-arm64) ;;
         server-engine) bake_targets+=(engine-kernels server-engine) ;;
         engine-kernels) bake_targets+=(engine-kernels) ;;
@@ -1262,9 +1291,25 @@ records_engine_image() {
   ((MANIFEST_SCHEMA_VERSION >= ENGINE_IMAGE_SCHEMA))
 }
 
-# Does the emitted schema record the billing image?
+# Does the emitted schema record the combined billing image?
 records_billing_image() {
-  ((MANIFEST_SCHEMA_VERSION >= BILLING_IMAGE_SCHEMA))
+  ((MANIFEST_SCHEMA_VERSION >= BILLING_IMAGE_SCHEMA && MANIFEST_SCHEMA_VERSION < BILLING_SPLIT_SCHEMA))
+}
+
+# Does the emitted schema record the billing server's and the billing
+# worker's images?
+records_split_billing_images() {
+  ((MANIFEST_SCHEMA_VERSION >= BILLING_SPLIT_SCHEMA))
+}
+
+# The bake targets the `billing` selector builds: both split images on every
+# run, and the combined image only while the emitted schema records it.
+billing_targets() {
+  local prefix="$1"
+  printf '%s ' "${prefix}server-billing" "${prefix}billing-worker"
+  if records_billing_image; then
+    printf '%s ' "${prefix}billing"
+  fi
 }
 
 # Does the emitted schema record the static Linux CLI as a file of its own —
@@ -1301,12 +1346,13 @@ static_cli_target() {
 }
 
 # Does the emitted schema record this OCI bake target's image? Every target
-# but the engine's and billing's is recorded by every schema this script
-# emits.
+# but the engine's and the billing images is recorded by every schema this
+# script emits.
 records_oci_target() {
   case "$1" in
     server-engine) records_engine_image ;;
     billing) records_billing_image ;;
+    server-billing | billing-worker) records_split_billing_images ;;
     *) return 0 ;;
   esac
 }
@@ -2142,11 +2188,12 @@ update_manifest() {
 
   METADATA_FILE="$run_dir/engine.metadata.json"
   TARGETS="server-engine"
-  if records_billing_image; then
+  if records_billing_image || records_split_billing_images; then
     TARGETS+=" billing"
   fi
   build_metadata
-  print_oci_partial_for_targets server-engine billing > "$run_dir/engine.json"
+  print_oci_partial_for_targets server-engine billing server-billing billing-worker \
+    > "$run_dir/engine.json"
   phase_timing "engine + billing images"
   stamp_engine_configs
   measure_engine_enclaves

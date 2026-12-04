@@ -74,6 +74,16 @@ target "_cache_billing" {
   cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:billing,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
 }
 
+target "_cache_server_billing" {
+  cache-from = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:server-billing"] : []
+  cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:server-billing,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
+}
+
+target "_cache_billing_worker" {
+  cache-from = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:billing-worker"] : []
+  cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:billing-worker,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
+}
+
 target "_cache_postgres" {
   cache-from = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:postgres"] : []
   cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:postgres,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
@@ -150,13 +160,33 @@ target "cli-arm64" {
   tags       = ["eidola-cli-arm64:dev"]
 }
 
-# The billing image (`eidola-billing`): one static binary, run as the Stripe
-# webhook receiver, a billing worker, or the private support CLI. Built and
-# pushed like the gateway's image and recorded under the manifest key
-# `eidola-billing` from the manifest schema that records it
-# (scripts/artifact-manifest.sh, BILLING_IMAGE_SCHEMA). It runs outside the
-# attested boundary and nothing here deploys it: its deployment configuration
-# lives with the operator.
+# The billing images, one static binary each, built and pushed like the
+# gateway's image. They run outside the attested boundary and nothing here
+# deploys them: their deployment configuration lives with the operator.
+#
+# `server-billing` (`eidola-server-billing`): the account API and the Stripe
+# webhook receiver. `billing-worker` (`eidola-billing-worker`): the billing
+# worker, and the private support commands. Recorded under the manifest keys
+# `eidola-server-billing` and `eidola-billing-worker` from the manifest schema
+# that records them (scripts/artifact-manifest.sh, BILLING_SPLIT_SCHEMA).
+target "server-billing" {
+  inherits   = ["_common", "_cache_server_billing"]
+  context    = "."
+  dockerfile = "oci/eidola-server-billing/Containerfile"
+  tags       = ["eidola-server-billing:dev"]
+}
+
+target "billing-worker" {
+  inherits   = ["_common", "_cache_billing_worker"]
+  context    = "."
+  dockerfile = "oci/eidola-billing-worker/Containerfile"
+  tags       = ["eidola-billing-worker:dev"]
+}
+
+# `billing` (`eidola-billing`): both billing binaries in one image, recorded
+# under the manifest key `eidola-billing` by the schemas before the split
+# (BILLING_IMAGE_SCHEMA up to BILLING_SPLIT_SCHEMA), and built only while the
+# emitted schema records it.
 target "billing" {
   inherits   = ["_common", "_cache_billing"]
   context    = "."
@@ -264,6 +294,20 @@ target "ci-billing" {
   context    = "."
   dockerfile = "oci/eidola-billing/Containerfile"
   tags       = [for t in split(",", TAGS) : "${REGISTRY}/eidola-billing:${t}"]
+}
+
+target "ci-server-billing" {
+  inherits   = ["_ci", "_cache_server_billing"]
+  context    = "."
+  dockerfile = "oci/eidola-server-billing/Containerfile"
+  tags       = [for t in split(",", TAGS) : "${REGISTRY}/eidola-server-billing:${t}"]
+}
+
+target "ci-billing-worker" {
+  inherits   = ["_ci", "_cache_billing_worker"]
+  context    = "."
+  dockerfile = "oci/eidola-billing-worker/Containerfile"
+  tags       = [for t in split(",", TAGS) : "${REGISTRY}/eidola-billing-worker:${t}"]
 }
 
 target "ci-postgres" {

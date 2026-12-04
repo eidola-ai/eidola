@@ -64,7 +64,7 @@
 //!
 //! | Claim key | Expected value | Derivation |
 //! |---|---|---|
-//! | `manifest.schema_version` | `2 or 3 or 4 or 5 or 6` | [`SUPPORTED_MANIFEST_SCHEMA_VERSIONS`] — the manifest shapes this module's parser understands; a jump outside the set is a release-gated trust event (`docs/trust-root.md`) |
+//! | `manifest.schema_version` | `2 or 3 or 4 or 5 or 6 or 7` | [`SUPPORTED_MANIFEST_SCHEMA_VERSIONS`] — the manifest shapes this module's parser understands; a jump outside the set is a release-gated trust event (`docs/trust-root.md`) |
 //! | `enclave.cvm_version` | `platform release with its manifest pinned (VERSION@sha256)` | the embedded trust root pins the paired server's launch identity in the IGVM launch model (`trust_root::server_pin`), which is the launch of one release image |
 //! | `enclave.igvm_sha256` | `IGVM image hash (32-byte hex)` | ditto: the image the launch measurement is computed over |
 //! | `enclave.platform` | `sev_snp or tdx` | the TEE the server runs in: exactly one of the `sev_snp` and `tdx` blocks, either of which a release may state (the IGVM releases publish every image for both). Derived from which blocks the manifest carries, never from a member of its own |
@@ -87,9 +87,11 @@
 //! | `artifacts.eidola-server-engine` | `oci (linux/amd64) or absent` | [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_4`] — the inference node's image, the one every Eidola-hosted engine deployment pins by digest |
 //! | `artifacts.eidola-cli-linux-static-amd64` | `file (linux/amd64) or absent` | [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_5`] — the static Linux CLI binary, the one file of the `eidola-cli` image, published on its own so a host binary needs no container runtime |
 //! | `artifacts.eidola-cli-linux-static-arm64` | `file (linux/arm64) or absent` | ditto, 64-bit ARM: the same client cross-compiled for `aarch64-unknown-linux-musl` by StageX's toolchain, taken out of the image that build produces |
-//! | `artifacts.eidola-billing` | `oci (linux/amd64) or absent` | [`EXPECTED_BILLING_IMAGE_SINCE_SCHEMA_5`] — the billing receiver/worker image, outside the attested boundary and recorded so its digest is tied to a reproducible build of the release's source |
+//! | `artifacts.eidola-billing` | `oci (linux/amd64) or absent` | [`EXPECTED_BILLING_IMAGE_SINCE_SCHEMA_5`] — the billing image of schemas 5 and 6, which carried the billing server and worker together; outside the attested boundary and recorded so its digest is tied to a reproducible build of the release's source. Bounded on both sides: schema 7 records the two images it splits into instead |
 //! | `artifacts.eidola-mobile-android-apk` | `file (android/universal) or absent` | [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_6`] — the Android shell's APK, unsigned: a function of source, which a published signed APK reduces to once its signature is stripped. The signed APK's hash and identity belong in the human attestation |
 //! | `artifacts.eidola-mobile-bundle` | `bundle (webview/wasm32) or absent` | ditto — the mobile app bundle: its container's `sha256`, its bundle `digest` (what the shell shows), and every file's path, `size` and `sha256`, read by the one reader the mobile updater uses ([`crate::updater::mobile::row`]) |
+//! | `artifacts.eidola-billing-worker` | `oci (linux/amd64) or absent` | [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_7`] — the billing worker's image (with the private support commands), one image per billing binary |
+//! | `artifacts.eidola-server-billing` | `oci (linux/amd64) or absent` | ditto — the billing server's image: the account API and the Stripe webhook receiver |
 //!
 //! The `or absent` rows are the schema-conditional half: absent from the
 //! older manifests this build also accepts, required of any manifest
@@ -126,6 +128,9 @@
 //! image arrives at schema 5 too, as a slice of its own. Schema 6 adds the
 //! mobile app's two rows, one of them of a type of its own (`bundle`), whose
 //! nested file listing is held to an exact shape like every row's fields.
+//! Schema 7 splits the billing image in two, one image per binary: its row
+//! retires and two arrive. The retiring row also arrived at a schema this
+//! build accepts, so it is held to both bounds at once.
 //!
 //! That two-sided tolerance is the shape of every manifest schema rotation:
 //! a build **accepts** the new schema one release before any release
@@ -150,7 +155,7 @@ use crate::updater;
 /// manifest shape [`attested_claims`] walks. A version outside this set is a
 /// *claims change* (authentic but unintelligible to this build), not a
 /// verification failure.
-pub const SUPPORTED_MANIFEST_SCHEMA_VERSIONS: &[u32] = &[2, 3, 4, 5, 6];
+pub const SUPPORTED_MANIFEST_SCHEMA_VERSIONS: &[u32] = &[2, 3, 4, 5, 6, 7];
 
 /// The schema the current artifact set was introduced at:
 /// [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_3`] rows become required at it, and
@@ -172,6 +177,11 @@ const CLI_ARTIFACT_SET_SCHEMA: u64 = 5;
 /// Its own name although it equals [`CLI_ARTIFACT_SET_SCHEMA`]: the two
 /// slices share a schema, not a reason.
 const BILLING_IMAGE_SCHEMA: u64 = 5;
+
+/// The schema the billing image splits at, one image per binary:
+/// [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_7`] rows become required at it, and
+/// [`EXPECTED_BILLING_IMAGE_SINCE_SCHEMA_5`] rows retire at it.
+const BILLING_SPLIT_SCHEMA: u64 = 7;
 
 /// The schema the mobile app's artifacts arrive at:
 /// [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_6`] rows become required at it. The
@@ -279,14 +289,16 @@ pub const EXPECTED_ARTIFACTS_THROUGH_SCHEMA_4: &[(&str, &str, &str)] =
     &[("eidola-cli-macos-universal", "nix", "darwin/universal")];
 
 /// The other slice schema 5 adds: the billing image
-/// (`ghcr.io/eidola-ai/eidola-billing`), which runs the Stripe webhook
-/// receiver and the billing workers. It runs outside the attested boundary
-/// and no client talks to it, so nothing pins it; the row is what ties a
-/// published digest to a reproducible build of the release's source, the
-/// way `eidola-server` does for the gateway.
+/// (`ghcr.io/eidola-ai/eidola-billing`), which carries the billing server and
+/// the billing worker together. It runs outside the attested boundary and
+/// nothing pins it; the row is what ties a published digest to a
+/// reproducible build of the release's source, the way `eidola-server` does
+/// for the gateway.
 ///
 /// The same tolerance as [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_5`], at the same
-/// schema.
+/// schema, and the retirement [`EXPECTED_ARTIFACTS_THROUGH_SCHEMA_4`] has, at
+/// [`BILLING_SPLIT_SCHEMA`]: recorded by schemas 5 and 6 only, so it sits in
+/// both [`ARRIVING_ARTIFACTS`] and [`RETIRING_ARTIFACTS`].
 pub const EXPECTED_BILLING_IMAGE_SINCE_SCHEMA_5: &[(&str, &str, &str)] =
     &[("eidola-billing", "oci", "linux/amd64")];
 
@@ -319,6 +331,21 @@ pub const EXPECTED_ARTIFACTS_SINCE_SCHEMA_6: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Artifact entries schema 7 adds: the billing image split in two, one image
+/// per binary, as the gateway and the engine node each have their own. The
+/// billing server's (`ghcr.io/eidola-ai/eidola-server-billing`: the account
+/// API and the Stripe webhook receiver) and the billing worker's
+/// (`ghcr.io/eidola-ai/eidola-billing-worker`, which also carries the private
+/// support commands). Like the image they replace, both run outside the
+/// attested boundary and nothing pins them.
+///
+/// The same tolerance as [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_3`], four schemas
+/// later.
+pub const EXPECTED_ARTIFACTS_SINCE_SCHEMA_7: &[(&str, &str, &str)] = &[
+    ("eidola-billing-worker", "oci", "linux/amd64"),
+    ("eidola-server-billing", "oci", "linux/amd64"),
+];
+
 /// One slice of the artifact set, as `(name, type, platform)` rows.
 type ArtifactRows = &'static [(&'static str, &'static str, &'static str)];
 
@@ -334,13 +361,42 @@ const ARRIVING_ARTIFACTS: &[(u64, ArtifactRows)] = &[
         MOBILE_ARTIFACT_SET_SCHEMA,
         EXPECTED_ARTIFACTS_SINCE_SCHEMA_6,
     ),
+    (BILLING_SPLIT_SCHEMA, EXPECTED_ARTIFACTS_SINCE_SCHEMA_7),
 ];
 
 /// Every retiring slice, with the first schema that no longer records it.
+/// A slice that also arrives ([`ARRIVING_ARTIFACTS`]) is recorded from its
+/// arrival up to its retirement ([`recorded_range`]).
 const RETIRING_ARTIFACTS: &[(u64, ArtifactRows)] = &[
     (ARTIFACT_SET_SCHEMA, EXPECTED_ARTIFACTS_THROUGH_SCHEMA_2),
     (CLI_ARTIFACT_SET_SCHEMA, EXPECTED_ARTIFACTS_THROUGH_SCHEMA_4),
+    (BILLING_SPLIT_SCHEMA, EXPECTED_BILLING_IMAGE_SINCE_SCHEMA_5),
 ];
+
+/// The schema a conditional row arrives at, if it arrives in
+/// [`ARRIVING_ARTIFACTS`].
+fn arrival(name: &str) -> Option<u64> {
+    boundary(ARRIVING_ARTIFACTS, name)
+}
+
+/// The first schema that no longer records a conditional row, if it retires
+/// in [`RETIRING_ARTIFACTS`].
+fn retirement(name: &str) -> Option<u64> {
+    boundary(RETIRING_ARTIFACTS, name)
+}
+
+fn boundary(table: &[(u64, ArtifactRows)], name: &str) -> Option<u64> {
+    table
+        .iter()
+        .find(|(_, rows)| rows.iter().any(|(n, _, _)| *n == name))
+        .map(|(schema, _)| *schema)
+}
+
+/// Whether schema `v` records the conditional row `name`: from its arrival
+/// (if any) up to, not including, its retirement (if any).
+fn recorded_range(name: &str, v: u64) -> bool {
+    arrival(name).is_none_or(|since| v >= since) && retirement(name).is_none_or(|until| v < until)
+}
 
 /// How often, on average, the background poll re-checks while the app is
 /// running.
@@ -1000,23 +1056,27 @@ fn expected_claims_for(supported: &[u32]) -> Vec<Claim> {
             });
         }
     };
-    // Retiring rows: recorded only by the older schemas, so they leave the
-    // expected set outright once no accepted schema records them.
-    for (retired_at, rows) in RETIRING_ARTIFACTS {
+    // Each conditional row once: expected while some accepted schema records
+    // it, tolerated absent while some does not. Retiring rows leave the
+    // expected set outright once no accepted schema records them; arriving
+    // rows, the mirror, are tolerated absent while an older accepted schema
+    // still lacks them. A row that does both is pushed with the arriving
+    // rows and held to both bounds.
+    let mut push_row = |row: &(&str, &str, &str)| {
+        let name = row.0;
         push_conditional(
-            rows,
-            accepts_schema(supported, |v| v < *retired_at),
-            accepts_schema(supported, |v| v >= *retired_at),
+            std::slice::from_ref(row),
+            accepts_schema(supported, |v| recorded_range(name, v)),
+            accepts_schema(supported, |v| !recorded_range(name, v)),
         );
+    };
+    for (_, rows) in RETIRING_ARTIFACTS {
+        for row in rows.iter().filter(|(name, _, _)| arrival(name).is_none()) {
+            push_row(row);
+        }
     }
-    // Arriving rows, the mirror: tolerated absent while an older accepted
-    // schema still lacks them.
-    for (since, rows) in ARRIVING_ARTIFACTS {
-        push_conditional(
-            rows,
-            accepts_schema(supported, |v| v >= *since),
-            accepts_schema(supported, |v| v < *since),
-        );
+    for (_, rows) in ARRIVING_ARTIFACTS {
+        rows.iter().for_each(&mut push_row);
     }
     claims
 }
@@ -1167,14 +1227,8 @@ pub fn attested_claims(manifest: &serde_json::Value) -> Vec<Claim> {
             let declared =
                 || schema_version.map_or_else(|| "«missing»".into(), |v: u64| v.to_string());
             for (name, entry) in artifacts_obj {
-                let boundary = |table: &[(u64, ArtifactRows)]| {
-                    table
-                        .iter()
-                        .find(|(_, rows)| rows.iter().any(|(n, _, _)| n == name))
-                        .map(|(schema, _)| *schema)
-                };
-                let arrives = boundary(ARRIVING_ARTIFACTS);
-                let retires = boundary(RETIRING_ARTIFACTS);
+                let arrives = arrival(name);
+                let retires = retirement(name);
                 claims.push(Claim {
                     key: format!("artifacts.{name}"),
                     // A row the declared schema does not record is a claim
@@ -1227,19 +1281,32 @@ pub fn attested_claims(manifest: &serde_json::Value) -> Vec<Claim> {
                     }
                 }
             };
+            // A row that arrives and later retires is required only between
+            // the two, and noted once, under the bound it is missing within.
             for (since, rows) in ARRIVING_ARTIFACTS {
-                note_missing(
-                    rows,
-                    records_from(*since),
-                    format!("missing (recorded from schema {since} on)"),
-                );
+                for row @ (name, _, _) in *rows {
+                    let recorded = match retirement(name) {
+                        Some(until) => records_from(*since) && records_through(until),
+                        None => records_from(*since),
+                    };
+                    let note = match retirement(name) {
+                        Some(until) => format!(
+                            "missing (recorded from schema {since} through schema {})",
+                            until - 1
+                        ),
+                        None => format!("missing (recorded from schema {since} on)"),
+                    };
+                    note_missing(std::slice::from_ref(row), recorded, note);
+                }
             }
             for (retired_at, rows) in RETIRING_ARTIFACTS {
-                note_missing(
-                    rows,
-                    records_through(*retired_at),
-                    format!("missing (recorded through schema {})", retired_at - 1),
-                );
+                for row in rows.iter().filter(|(name, _, _)| arrival(name).is_none()) {
+                    note_missing(
+                        std::slice::from_ref(row),
+                        records_through(*retired_at),
+                        format!("missing (recorded through schema {})", retired_at - 1),
+                    );
+                }
             }
         } else {
             claims.push(Claim {
@@ -1624,6 +1691,8 @@ mod tests {
                 "artifacts.eidola-billing",
                 "artifacts.eidola-mobile-android-apk",
                 "artifacts.eidola-mobile-bundle",
+                "artifacts.eidola-billing-worker",
+                "artifacts.eidola-server-billing",
             ]
         );
     }
@@ -1889,11 +1958,9 @@ mod tests {
         assert!(deltas.is_empty(), "unexpected deltas: {deltas:#?}");
     }
 
-    /// The manifest the emitter composes once `MANIFEST_SCHEMA_VERSION` is
-    /// 6, from its real producers over fixture inputs
-    /// (`scripts/test-manifest-schema-flip.sh`, which holds this file to
-    /// the bytes they write): the release that first emits schema 6 meets a
-    /// client that has already read it.
+    /// The manifest the emitter composed at `MANIFEST_SCHEMA_VERSION` 6,
+    /// from its real producers over fixture inputs: the shape every release
+    /// emitting schema 6 has.
     #[test]
     fn the_emitter_s_schema_6_manifest_is_not_a_claims_change() {
         let bytes = include_bytes!(
@@ -1907,6 +1974,21 @@ mod tests {
             &manifest["artifacts"]["eidola-mobile-bundle"],
         )
         .expect("the emitted bundle row is one the mobile updater reads");
+    }
+
+    /// The manifest the emitter composes once `MANIFEST_SCHEMA_VERSION` is
+    /// 7 (`scripts/test-manifest-schema-flip.sh` holds this file to the
+    /// bytes its producers write): the release that first emits schema 7
+    /// meets a client that has already read it.
+    #[test]
+    fn the_emitter_s_schema_7_manifest_is_not_a_claims_change() {
+        let bytes = include_bytes!(
+            "../../../scripts/fixtures/manifest-determinism/good-schema-7-emitted.json"
+        );
+        let manifest: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(manifest["schema_version"], 7);
+        let deltas = compare_claims(&expected_claims(), &attested_claims(&manifest));
+        assert!(deltas.is_empty(), "unexpected deltas: {deltas:#?}");
     }
 
     #[test]
@@ -1970,7 +2052,6 @@ mod tests {
             (3, EXPECTED_ARTIFACTS_SINCE_SCHEMA_3),
             (4, EXPECTED_ARTIFACTS_SINCE_SCHEMA_4),
             (5, EXPECTED_ARTIFACTS_SINCE_SCHEMA_5),
-            (5, EXPECTED_BILLING_IMAGE_SINCE_SCHEMA_5),
         ] {
             for (row, _, _) in rows {
                 let mut manifest = schema_6_manifest();
@@ -1984,6 +2065,143 @@ mod tests {
                 );
             }
         }
+        // The billing image arrived at 5 and retires at 7: missing from a
+        // schema it is recorded in, it is noted once, under both bounds.
+        let mut manifest = schema_6_manifest();
+        manifest["artifacts"]
+            .as_object_mut()
+            .unwrap()
+            .remove("eidola-billing");
+        let deltas = compare_claims(&expected_claims(), &attested_claims(&manifest));
+        assert_eq!(deltas.len(), 1, "unexpected deltas: {deltas:#?}");
+        assert_eq!(
+            deltas[0].attested.as_deref(),
+            Some("missing (recorded from schema 5 through schema 6)")
+        );
+    }
+
+    /// A schema-7 manifest: schema 6's shape with the billing image split
+    /// into the billing server's and the billing worker's.
+    fn schema_7_manifest() -> serde_json::Value {
+        let mut manifest = schema_6_manifest();
+        manifest["schema_version"] = serde_json::json!(7);
+        let artifacts = manifest["artifacts"].as_object_mut().unwrap();
+        artifacts.remove("eidola-billing");
+        for (key, digest) in [
+            ("eidola-billing-worker", "sha256:e1"),
+            ("eidola-server-billing", "sha256:e2"),
+        ] {
+            artifacts.insert(
+                key.into(),
+                serde_json::json!({"digest": digest, "platform": "linux/amd64", "type": "oci"}),
+            );
+        }
+        manifest
+    }
+
+    fn split_billing_keys() -> impl Iterator<Item = &'static str> {
+        EXPECTED_ARTIFACTS_SINCE_SCHEMA_7
+            .iter()
+            .map(|(key, _, _)| *key)
+    }
+
+    #[test]
+    fn schema_7_splits_the_billing_image() {
+        assert_eq!(
+            EXPECTED_ARTIFACTS_SINCE_SCHEMA_7,
+            [
+                ("eidola-billing-worker", "oci", "linux/amd64"),
+                ("eidola-server-billing", "oci", "linux/amd64"),
+            ]
+        );
+        assert_eq!(arrival("eidola-billing"), Some(5));
+        assert_eq!(retirement("eidola-billing"), Some(7));
+    }
+
+    #[test]
+    fn every_accepted_schema_s_own_manifest_is_not_a_claims_change() {
+        for (manifest, declared) in [
+            (current_manifest(), 2),
+            (schema_3_manifest(), 3),
+            (schema_4_manifest(), 4),
+            (schema_5_manifest(), 5),
+            (schema_6_manifest(), 6),
+            (schema_7_manifest(), 7),
+        ] {
+            let deltas = compare_claims(&expected_claims(), &attested_claims(&manifest));
+            assert!(deltas.is_empty(), "schema {declared}: {deltas:#?}");
+        }
+    }
+
+    #[test]
+    fn schema_7_manifest_missing_a_split_billing_row_is_a_delta() {
+        for key in split_billing_keys() {
+            let mut manifest = schema_7_manifest();
+            manifest["artifacts"].as_object_mut().unwrap().remove(key);
+            let deltas = compare_claims(&expected_claims(), &attested_claims(&manifest));
+            assert_eq!(deltas.len(), 1, "{key}: unexpected deltas: {deltas:#?}");
+            assert_eq!(
+                deltas[0].attested.as_deref(),
+                Some("missing (recorded from schema 7 on)"),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_split_billing_row_before_schema_7_is_a_delta() {
+        for key in split_billing_keys() {
+            let mut manifest = schema_6_manifest();
+            manifest["artifacts"][key] = schema_7_manifest()["artifacts"][key].clone();
+            let deltas = compare_claims(&expected_claims(), &attested_claims(&manifest));
+            assert_eq!(deltas.len(), 1, "{key}: {deltas:#?}");
+            assert_eq!(
+                deltas[0].attested.as_deref(),
+                Some("present, but schema 6 records it only from schema 7 on"),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_combined_billing_image_is_recorded_only_by_schemas_5_and_6() {
+        // Kept past its retirement, it is a claim the declared schema does
+        // not have.
+        let mut manifest = schema_7_manifest();
+        manifest["artifacts"]["eidola-billing"] =
+            schema_6_manifest()["artifacts"]["eidola-billing"].clone();
+        let deltas = compare_claims(&expected_claims(), &attested_claims(&manifest));
+        assert_eq!(deltas.len(), 1, "{deltas:#?}");
+        assert_eq!(deltas[0].key, "artifacts.eidola-billing");
+        assert_eq!(
+            deltas[0].attested.as_deref(),
+            Some("present, but schema 7 records it only through schema 6")
+        );
+        // Below its arrival, a schema that never recorded it is not asked
+        // for it.
+        let deltas = compare_claims(&expected_claims(), &attested_claims(&schema_4_manifest()));
+        assert!(deltas.is_empty(), "{deltas:#?}");
+        // The expected side follows the accepted set at both bounds.
+        let value = |claims: &[Claim]| {
+            claims
+                .iter()
+                .find(|c| c.key == "artifacts.eidola-billing")
+                .map(|c| c.value.clone())
+        };
+        assert_eq!(value(&expected_claims_for(&[4])), None);
+        assert_eq!(value(&expected_claims_for(&[7])), None);
+        assert_eq!(
+            value(&expected_claims_for(&[5, 6])).as_deref(),
+            Some("oci (linux/amd64)")
+        );
+        assert_eq!(
+            value(&expected_claims_for(&[6, 7])).as_deref(),
+            Some("oci (linux/amd64) or absent")
+        );
+        assert_eq!(
+            value(&expected_claims_for(&[4, 5])).as_deref(),
+            Some("oci (linux/amd64) or absent")
+        );
     }
 
     type Mutation = (&'static str, Box<dyn Fn(&mut serde_json::Value)>);
@@ -2235,7 +2453,7 @@ mod tests {
         assert_eq!(deltas[0].key, "artifacts.eidola-billing");
         assert_eq!(
             deltas[0].attested.as_deref(),
-            Some("missing (recorded from schema 5 on)")
+            Some("missing (recorded from schema 5 through schema 6)")
         );
     }
 
@@ -2522,12 +2740,15 @@ mod tests {
     fn schema_version_jump_is_a_delta() {
         // Built on the newest shape this build knows, so the schema row is
         // the only thing that can differ.
-        let mut manifest = schema_6_manifest();
+        let mut manifest = schema_7_manifest();
         manifest["schema_version"] = serde_json::json!(99);
         let deltas = compare_claims(&expected_claims(), &attested_claims(&manifest));
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].key, "manifest.schema_version");
-        assert_eq!(deltas[0].expected.as_deref(), Some("2 or 3 or 4 or 5 or 6"));
+        assert_eq!(
+            deltas[0].expected.as_deref(),
+            Some("2 or 3 or 4 or 5 or 6 or 7")
+        );
         assert_eq!(deltas[0].attested.as_deref(), Some("99"));
     }
 
