@@ -21,10 +21,10 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 - Is no new value made to outlive the key it was issued under?
 - Is every issuance still either ahead of need at a time no request decides, or the just-in-time fallback, and is its amount still the standard size rule? Does a request sent again after a refused declaration still convert nothing?
 - Is the ceiling the client asks for still a function of the request and public numbers alone?
-- Does every debit for an issuance still happen in the account service's transaction that stores its authorization, after the stored lookup, under the account lock?
-- Does the gateway still sign an issuance only under an authorization made under a configured authorization key, over this exact request's digest, amount and key, for a key it holds that still accepts spends, and still persist and log nothing per issuance?
+- Does every debit for an issuance still happen in the account service's transaction that records it, after the stored lookup and a check of the request's proof, under the account lock?
+- Does the gateway still sign an issuance only under an authorization made under a configured authorization key, over this exact request's digest, amount and key, for a key it holds that still accepts spends, whose issue window has opened and that is its epoch's only key, and still persist and log nothing per issuance?
 - Does the gateway still take no account identifier, and the account service still see no credential, nullifier, spend or issuance response, and keep a blinded request only as its digest?
-- Does no idempotency key, request digest or stored authorization ever reach the inference surface or a log?
+- Does no idempotency key, request digest or authorization ever reach the inference surface or a log?
 - Is a hold released without recovery only for a request that certainly never left (failed before any byte of it was written)?
 
 ## Core invariants

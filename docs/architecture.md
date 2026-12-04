@@ -269,7 +269,7 @@ The gateway records each anonymous credit spend in Postgres so no token can be s
 The account service reads and writes account balances, credit conversions, terms acceptances, and queued billing requests in Postgres. The gateway keeps its encrypted issuer keys and the list of reachable engines there, and never reads or writes an account record.
 
 - **Who can see it:** The same parties as Spends.
-- **What they see:** Random account IDs, hashed secrets, Stripe customer references, terms records, conversion ledger rows (amounts and times) with the authorizations issued for them, queued repair requests, and encrypted issuer keys — plus the list of reachable engine addresses.
+- **What they see:** Random account IDs, hashed secrets, Stripe customer references, terms records, conversion ledger rows (amounts and times) with a digest of the blinded request each paid for, queued repair requests, and encrypted issuer keys — plus the list of reachable engine addresses.
 - **What protects it:** No personal contact information is collected, issuer private keys are encrypted with their validity windows authenticated inside the enclave, and account records share no join key with spend records.
 
 #### Telemetry

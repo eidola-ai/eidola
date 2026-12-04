@@ -17451,9 +17451,11 @@ fn a_signature_refused_for_a_retired_key_is_abandoned() {
     });
 }
 
-/// **A signature the gateway refuses at the authorization (`401`) or for
-/// now (`503`) is kept**, and signed once the gateway accepts it, with no
-/// second debit.
+/// **A signature the gateway refuses at the authorization (`401`), for a
+/// request or authorization it cannot read (`400`, a disagreement with the
+/// account service that read and made them before it debited), or for now
+/// (`503`) is kept**, and signed once the gateway accepts it, with no second
+/// debit.
 #[test]
 fn a_signature_refused_for_now_is_kept_until_it_is_signed() {
     run(|| {
@@ -17461,7 +17463,7 @@ fn a_signature_refused_for_now_is_kept_until_it_is_signed() {
         with_account(&core);
         let rt = core.runtime();
         core.test_set_issuance_settle_age(std::time::Duration::ZERO);
-        for status in [401, 503] {
+        for status in [400, 401, 503] {
             mock.issuance_knobs().refuse_signing_with(Some(status));
             let _ = rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS));
             let _ = rt.block_on(core.recover_pending_issuances("eidola"));

@@ -7,13 +7,18 @@
 //! the client relays with its blinded request to the gateway's
 //! `POST /v1/credentials/issue`. The authorization covers the request's digest,
 //! so it signs nothing but the commitment the client sent here.
+//!
+//! What is stored is what was debited for (the digest, the issuer key and the
+//! amount), never the authorization: every answer, the first and each retry,
+//! is authorized afresh from it under the key this server holds then, so a
+//! rotated authorization key strands no issuance already paid for.
 
-use anonymous_credit_tokens::{IssuanceRequest, credit_to_scalar};
+use anonymous_credit_tokens::{IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar};
 use axum::Json;
 use axum::extract::State;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use eidola_common::issuance_authorization::{IssuanceAuthorization, issuance_request_digest};
+use eidola_common::issuance_authorization::{
+    AuthorizationKey, decode_hex_32, decode_issuance_request, issuance_request_digest,
+};
 use eidola_common::spend_credentials::ACT_L;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -49,6 +54,8 @@ pub struct IssueCredentialsRequest {
 pub struct IssueCredentialsResponse {
     /// The issuance authorization (unpadded base64url): relay it with the
     /// same `issuance_request` to the gateway's `POST /v1/credentials/issue`.
+    /// A retry may be answered with a different one (made under a rotated
+    /// key); each covers the same request, key and amount.
     pub authorization: String,
     /// Issuer key identifier: hex-encoded SHA-256(pkI_serialized).
     pub issuer_key_id: String,
@@ -91,47 +98,81 @@ fn key_pending() -> ServerError {
 /// [`answer_stored`], setting `outcome` to `replayed`, or to `mismatch` when
 /// the idempotency key was used for another request.
 fn replay(
+    key: &AuthorizationKey,
     stored: StoredIssuance,
     digest: &[u8; 32],
     outcome: &mut &'static str,
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
-    let answer = answer_stored(stored, digest);
-    *outcome = if answer.is_ok() {
-        "replayed"
-    } else {
-        "mismatch"
-    };
-    answer
-}
-
-/// The authorization stored under the request's idempotency key, or the
-/// refusal when it answered a different request.
-fn answer_stored(
-    stored: StoredIssuance,
-    digest: &[u8; 32],
-) -> Result<Json<IssueCredentialsResponse>, ServerError> {
     if stored.request_digest.as_slice() != digest.as_slice() {
+        *outcome = "mismatch";
         return Err(ServerError::Conflict {
             message: "this idempotency key was already used for a different issuance request"
                 .to_string(),
         });
     }
-    let authorization = IssuanceAuthorization::from_bytes(&stored.issuance_authorization)
-        .map_err(|_| ServerError::Internal("stored issuance authorization is malformed".into()))?;
+    *outcome = "replayed";
+    answer(
+        key,
+        digest,
+        stored.issuer_key_id,
+        stored.credits,
+        stored.issuance_id,
+    )
+}
+
+/// The answer for an issuance debited for: an authorization under `key` of
+/// the request whose digest is `digest`, for `credits` under the issuer key
+/// `issuer_key_id`.
+fn answer(
+    key: &AuthorizationKey,
+    digest: &[u8; 32],
+    issuer_key_id: String,
+    credits: i64,
+    issuance_id: Uuid,
+) -> Result<Json<IssueCredentialsResponse>, ServerError> {
+    // An issuer key's id is the hex SHA-256 the schema holds it to.
+    let issuer_key = decode_hex_32(&issuer_key_id)
+        .ok_or_else(|| ServerError::Internal("issuer key id is not 32 bytes of hex".into()))?;
+    let authorization = key
+        .authorize(issuer_key, credits, *digest)
+        .map_err(|_| ServerError::Internal("issuance authorization failed".into()))?;
     Ok(Json(IssueCredentialsResponse {
         authorization: authorization.encode(),
-        issuer_key_id: stored.issuer_key_id,
-        credits: stored.credits,
-        issuance_id: stored.issuance_id.to_string(),
+        issuer_key_id,
+        credits,
+        issuance_id: issuance_id.to_string(),
     }))
+}
+
+/// Whether the gateway would sign `request` for `credits` under the issuer
+/// key whose domain separator is `domain_separator`: the request's proof of
+/// its commitment verifies against the key's public parameters. Checked with
+/// a throwaway key, since signing checks the proof first and the proof does
+/// not depend on the issuer's key; the throwaway signature is discarded.
+fn gateway_would_sign(request: &IssuanceRequest, credits: Scalar, domain_separator: &str) -> bool {
+    let mut parts = domain_separator.split(':');
+    let (Some("ACT-v1"), Some(org), Some(service), Some(deployment), Some(version), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let params = Params::new(org, service, deployment, version);
+    PrivateKey::random(rand_core::OsRng)
+        .issue::<ACT_L>(&params, request, credits, Scalar::ZERO, rand_core::OsRng)
+        .is_ok()
 }
 
 /// `POST /v1/account/credentials` — debit for and authorize an issuance.
 ///
 /// Idempotent per `(account, idempotency_key)`: the first request debits and
-/// stores the authorization in one transaction, and a retry with the same key
-/// and request is answered from what was stored, so a response lost on the
-/// way back costs nothing. A stored issuance is answered before the terms gate
+/// stores the issuance in one transaction, and a retry with the same key and
+/// request is authorized again from what was stored, so a response lost on
+/// the way back costs nothing. A stored issuance is answered before the terms gate
 /// and the key check, because it was already paid for. A named key that has
 /// stopped issuing is refused with `409`, and one that does not issue yet with
 /// `503`, both decided under the account lock on the database clock.
@@ -142,8 +183,8 @@ fn answer_stored(
     request_body = IssueCredentialsRequest,
     security(("basic" = [])),
     responses(
-        (status = 200, description = "Issuance authorized, or the stored authorization of an earlier attempt under the same idempotency key", body = IssueCredentialsResponse),
-        (status = 400, description = "Invalid request", body = ErrorResponse),
+        (status = 200, description = "Issuance authorized, or an earlier attempt under the same idempotency key authorized again", body = IssueCredentialsResponse),
+        (status = 400, description = "Invalid request, including an issuance request the gateway would not sign", body = ErrorResponse),
         (status = 401, description = "Invalid credentials", body = ErrorResponse),
         (status = 402, description = "Insufficient credit balance", body = ErrorResponse),
         (status = 409, description = "The idempotency key was used for a different request, the named issuer key has stopped issuing, or the account is closing or closed; no new debit can occur under this key", body = ErrorResponse),
@@ -187,29 +228,40 @@ async fn issue(
             ),
         }
     })?;
-    let issuance_cbor = URL_SAFE_NO_PAD
-        .decode(&request.issuance_request)
-        .map_err(|_| ServerError::BadRequest {
-            message: "invalid base64 in issuance_request".to_string(),
+    // The same bound and decoding the gateway applies.
+    let issuance_cbor = decode_issuance_request(&request.issuance_request).ok_or_else(|| {
+        ServerError::BadRequest {
+            message: "issuance_request is not a bounded base64url string".to_string(),
+        }
+    })?;
+    let issuance_request =
+        IssuanceRequest::from_cbor(&issuance_cbor).map_err(|_| ServerError::BadRequest {
+            message: "invalid CBOR issuance request".to_string(),
         })?;
-    // What the gateway will parse and sign: a request it would refuse is
-    // never debited for.
-    IssuanceRequest::from_cbor(&issuance_cbor).map_err(|_| ServerError::BadRequest {
-        message: "invalid CBOR issuance request".to_string(),
+    let credit_scalar = credit_to_scalar::<ACT_L>(request.credits as u128).map_err(|_| {
+        ServerError::BadRequest {
+            message: "invalid credit amount".to_string(),
+        }
     })?;
-    credit_to_scalar::<ACT_L>(request.credits as u128).map_err(|_| ServerError::BadRequest {
-        message: "invalid credit amount".to_string(),
-    })?;
+
+    // Every answer, a retry's too, carries an authorization made now.
+    let Some(authorization_key) = state.issuance_key.as_ref() else {
+        *outcome = "unconfigured";
+        return Err(ServerError::ServiceUnavailable(
+            "credential issuance is not configured".to_string(),
+        ));
+    };
 
     let digest = issuance_request_digest(&issuance_cbor, request.credits, &request.issuer_key_id);
     *outcome = "failed";
 
-    // A retry of an issuance already paid for is answered from what was
-    // stored, whatever has changed since: the terms in force, the current key.
+    // A retry of an issuance already paid for is authorized again from what
+    // was stored, whatever has changed since: the terms in force, the current
+    // key.
     if let Some(stored) =
         db::find_credential_issuance(&state.db_pool, account_id, &idempotency_key).await?
     {
-        return replay(stored, &digest, outcome);
+        return replay(authorization_key, stored, &digest, outcome);
     }
 
     // The client verifies the credential against the key it named and refuses
@@ -227,7 +279,9 @@ async fn issue(
     )
     .await?
     {
-        IssuanceKeyState::Stored(stored) => return replay(stored, &digest, outcome),
+        IssuanceKeyState::Stored(stored) => {
+            return replay(authorization_key, stored, &digest, outcome);
+        }
         IssuanceKeyState::Retired => {
             *outcome = "key_retired";
             return Err(key_retired());
@@ -237,6 +291,18 @@ async fn issue(
             return Err(key_pending());
         }
         IssuanceKeyState::Issuing => {}
+    }
+
+    // A request the gateway would refuse to sign is never debited for: its
+    // refusal comes after the debit, and nothing could then complete it.
+    let domain_separator = db::issuer_key_domain_separator(&state.db_pool, &request.issuer_key_id)
+        .await?
+        .ok_or_else(|| ServerError::Internal("an issuing key has no row".into()))?;
+    if !gateway_would_sign(&issuance_request, credit_scalar, &domain_separator) {
+        *outcome = "invalid";
+        return Err(ServerError::BadRequest {
+            message: "the issuance request's proof does not verify".to_string(),
+        });
     }
 
     // Conversion is a gated operation: the account must have accepted the
@@ -251,22 +317,9 @@ async fn issue(
             }
         })?;
 
-    let Some(authorization_key) = state.issuance_key.as_ref() else {
-        *outcome = "unconfigured";
-        return Err(ServerError::ServiceUnavailable(
-            "credential issuance is not configured".to_string(),
-        ));
-    };
-    // An issuing key's id is the hex SHA-256 the schema holds it to.
-    let key_id = eidola_common::issuance_authorization::decode_hex_32(&request.issuer_key_id)
-        .ok_or_else(|| ServerError::Internal("issuer key id is not 32 bytes of hex".into()))?;
-    let authorization = authorization_key
-        .authorize(key_id, request.credits, digest)
-        .map_err(|_| ServerError::Internal("issuance authorization failed".into()))?;
-
     // The decision that debits, under the account lock: an attempt under the
-    // same key that committed meanwhile is found here, and its authorization
-    // returned instead of a second debit.
+    // same idempotency key that committed meanwhile is found here, and
+    // authorized again instead of debited a second time.
     let issuance_id = match db::record_credential_issuance(
         &state.db_pool,
         account_id,
@@ -274,12 +327,13 @@ async fn issue(
         &digest,
         &request.issuer_key_id,
         request.credits,
-        &authorization.to_bytes(),
     )
     .await?
     {
         IssuanceRecord::Issued { issuance_id } => issuance_id,
-        IssuanceRecord::Stored(stored) => return replay(stored, &digest, outcome),
+        IssuanceRecord::Stored(stored) => {
+            return replay(authorization_key, stored, &digest, outcome);
+        }
         IssuanceRecord::Retired => {
             *outcome = "key_retired";
             return Err(key_retired());
@@ -303,12 +357,13 @@ async fn issue(
     };
 
     *outcome = "issued";
-    Ok(Json(IssueCredentialsResponse {
-        authorization: authorization.encode(),
-        issuer_key_id: request.issuer_key_id,
-        credits: request.credits,
-        issuance_id: issuance_id.to_string(),
-    }))
+    answer(
+        authorization_key,
+        &digest,
+        request.issuer_key_id,
+        request.credits,
+        issuance_id,
+    )
 }
 
 /// Periodic pruning check interval: 1 hour, plus up to five minutes of jitter.

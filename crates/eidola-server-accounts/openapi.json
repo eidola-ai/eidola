@@ -213,7 +213,7 @@
           "Linked"
         ],
         "summary": "`POST /v1/account/credentials` — debit for and authorize an issuance.",
-        "description": "Idempotent per `(account, idempotency_key)`: the first request debits and\nstores the authorization in one transaction, and a retry with the same key\nand request is answered from what was stored, so a response lost on the\nway back costs nothing. A stored issuance is answered before the terms gate\nand the key check, because it was already paid for. A named key that has\nstopped issuing is refused with `409`, and one that does not issue yet with\n`503`, both decided under the account lock on the database clock.",
+        "description": "Idempotent per `(account, idempotency_key)`: the first request debits and\nstores the issuance in one transaction, and a retry with the same key and\nrequest is authorized again from what was stored, so a response lost on\nthe way back costs nothing. A stored issuance is answered before the terms gate\nand the key check, because it was already paid for. A named key that has\nstopped issuing is refused with `409`, and one that does not issue yet with\n`503`, both decided under the account lock on the database clock.",
         "operationId": "issue_credentials",
         "requestBody": {
           "content": {
@@ -227,7 +227,7 @@
         },
         "responses": {
           "200": {
-            "description": "Issuance authorized, or the stored authorization of an earlier attempt under the same idempotency key",
+            "description": "Issuance authorized, or an earlier attempt under the same idempotency key authorized again",
             "content": {
               "application/json": {
                 "schema": {
@@ -237,7 +237,7 @@
             }
           },
           "400": {
-            "description": "Invalid request",
+            "description": "Invalid request, including an issuance request the gateway would not sign",
             "content": {
               "application/json": {
                 "schema": {
@@ -933,7 +933,7 @@
         "properties": {
           "authorization": {
             "type": "string",
-            "description": "The issuance authorization (unpadded base64url): relay it with the\nsame `issuance_request` to the gateway's `POST /v1/credentials/issue`."
+            "description": "The issuance authorization (unpadded base64url): relay it with the\nsame `issuance_request` to the gateway's `POST /v1/credentials/issue`.\nA retry may be answered with a different one (made under a rotated\nkey); each covers the same request, key and amount."
           },
           "credits": {
             "type": "integer",

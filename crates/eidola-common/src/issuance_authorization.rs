@@ -23,8 +23,9 @@
 //! signing that request again under the same issuer key yields a credential
 //! with the same nullifier: whoever presents it twice holds two credentials of
 //! which only one can ever be spent. So the gateway keeps no record of which
-//! authorizations it has honoured, and the account service can return a
-//! stored authorization to every retry of a paid issuance.
+//! authorizations it has honoured, and the account service answers every
+//! retry of a paid issuance with an authorization made afresh, under the key
+//! it holds then, from what it stored when it debited.
 //!
 //! Both servers link this module (behind the `issuance-authorization`
 //! feature), so the digest and the authenticated message are one
@@ -37,12 +38,14 @@
 //!
 //! ```text
 //! version (1) ‖ authorization key id (8) ‖ issuer key id (32)
-//!   ‖ credits (8, big-endian, positive) ‖ request digest (32) ‖ tag (32)
+//!   ‖ credits (8, big-endian, positive) ‖ tag (32)
 //! ```
 //!
 //! The tag is HMAC-SHA256, under the key the key id names, over a domain
-//! label followed by every byte before the tag. A key id is the head of a
-//! hash of its key ([`AuthorizationKey::id`]): it says which configured key
+//! label, every byte before the tag, and the request digest. The digest is
+//! not sent: the gateway computes it from the request it is asked to sign, so
+//! a tag made for any other request does not verify. A key id is the head of
+//! a hash of its key ([`AuthorizationKey::id`]): it says which configured key
 //! to check under, and nothing about the key.
 
 use base64::Engine;
@@ -59,7 +62,7 @@ pub const VERSION: u8 = 1;
 pub const KEY_ID_LEN: usize = 8;
 
 /// Length of the decoded wire form, in bytes.
-pub const ENCODED_LEN: usize = 1 + KEY_ID_LEN + 32 + 8 + 32 + 32;
+pub const ENCODED_LEN: usize = 1 + KEY_ID_LEN + 32 + 8 + 32;
 
 /// Where the tag starts in the decoded wire form.
 const TAG_AT: usize = ENCODED_LEN - 32;
@@ -72,6 +75,26 @@ const KEY_ID_LABEL: &[u8] = b"eidola/issuance-authorization-key-id/v1";
 
 /// Domain label at the head of every request digest.
 const DIGEST_LABEL: &[u8] = b"eidola-issuance-request-v1";
+
+/// The longest CBOR issuance request either server reads, in bytes. A
+/// well-formed one is a point and three scalars, under 150 bytes; the bound
+/// keeps a request from making either server hash or parse more than that
+/// before anything else is checked.
+pub const MAX_ISSUANCE_REQUEST_LEN: usize = 256;
+
+/// The CBOR issuance request from its wire form (unpadded base64url), or
+/// `None` when it is not base64url or decodes to more than
+/// [`MAX_ISSUANCE_REQUEST_LEN`] bytes. The length is checked before
+/// decoding.
+pub fn decode_issuance_request(text: &str) -> Option<Vec<u8>> {
+    if text.len() > MAX_ISSUANCE_REQUEST_LEN.div_ceil(3) * 4 {
+        return None;
+    }
+    URL_SAFE_NO_PAD
+        .decode(text)
+        .ok()
+        .filter(|bytes| bytes.len() <= MAX_ISSUANCE_REQUEST_LEN)
+}
 
 /// The digest an issuance is identified by: SHA-256 over a version tag, the
 /// CBOR issuance request (length-prefixed), the credit amount and the issuer
@@ -124,7 +147,6 @@ pub struct IssuanceAuthorization {
     key_id: [u8; KEY_ID_LEN],
     issuer_key_id: [u8; 32],
     credits: i64,
-    request_digest: [u8; 32],
     tag: [u8; 32],
 }
 
@@ -151,19 +173,13 @@ impl IssuanceAuthorization {
             key_id: bytes[1..at].try_into().expect("key id"),
             issuer_key_id: bytes[at..at + 32].try_into().expect("32 bytes"),
             credits,
-            request_digest: bytes[at + 40..TAG_AT].try_into().expect("32 bytes"),
             tag: bytes[TAG_AT..].try_into().expect("32 bytes"),
         })
     }
 
     /// The decoded wire form.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = authenticated_fields(
-            &self.key_id,
-            &self.issuer_key_id,
-            self.credits,
-            &self.request_digest,
-        );
+        let mut out = header(&self.key_id, &self.issuer_key_id, self.credits);
         out.extend_from_slice(&self.tag);
         out
     }
@@ -185,9 +201,9 @@ impl IssuanceAuthorization {
     }
 
     /// Check this authorization for `issuance_cbor`: its tag must verify
-    /// under the one of `keys` it names, and it must cover exactly this
-    /// request (its digest is recomputed here from the request, the credits
-    /// and the issuer key). The tag is compared in constant time.
+    /// under the one of `keys` it names over exactly this request (whose
+    /// digest is computed here from the request, the credits and the issuer
+    /// key). The tag is compared in constant time.
     pub fn verify(
         &self,
         keys: &AuthorizationKeys,
@@ -200,33 +216,22 @@ impl IssuanceAuthorization {
             .ok_or(AuthorizationError::UnknownKey)?;
         let digest =
             issuance_request_digest(issuance_cbor, self.credits, &hex_lower(&self.issuer_key_id));
-        if digest != self.request_digest {
-            return Err(AuthorizationError::BadTag);
-        }
-        key.mac(&authenticated_fields(
-            &self.key_id,
-            &self.issuer_key_id,
-            self.credits,
-            &self.request_digest,
-        ))
+        key.mac(
+            &header(&self.key_id, &self.issuer_key_id, self.credits),
+            &digest,
+        )
         .verify_slice(&self.tag)
         .map_err(|_| AuthorizationError::BadTag)
     }
 }
 
-/// The wire form up to the tag: every field the tag covers.
-fn authenticated_fields(
-    key_id: &[u8; KEY_ID_LEN],
-    issuer_key_id: &[u8; 32],
-    credits: i64,
-    request_digest: &[u8; 32],
-) -> Vec<u8> {
+/// The wire form up to the tag.
+fn header(key_id: &[u8; KEY_ID_LEN], issuer_key_id: &[u8; 32], credits: i64) -> Vec<u8> {
     let mut out = Vec::with_capacity(ENCODED_LEN);
     out.push(VERSION);
     out.extend_from_slice(key_id);
     out.extend_from_slice(issuer_key_id);
     out.extend_from_slice(&credits.to_be_bytes());
-    out.extend_from_slice(request_digest);
     out
 }
 
@@ -275,12 +280,7 @@ impl AuthorizationKey {
         }
         let key_id = self.id();
         let tag = self
-            .mac(&authenticated_fields(
-                &key_id,
-                &issuer_key_id,
-                credits,
-                &request_digest,
-            ))
+            .mac(&header(&key_id, &issuer_key_id, credits), &request_digest)
             .finalize()
             .into_bytes()
             .into();
@@ -288,18 +288,18 @@ impl AuthorizationKey {
             key_id,
             issuer_key_id,
             credits,
-            request_digest,
             tag,
         })
     }
 
-    /// The MAC over the domain label and `fields`, ready to finalize or
-    /// verify.
-    fn mac(&self, fields: &[u8]) -> HmacSha256 {
+    /// The MAC over the domain label, the wire form's `header` and
+    /// `request_digest`, ready to finalize or verify.
+    fn mac(&self, header: &[u8], request_digest: &[u8; 32]) -> HmacSha256 {
         let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC takes a key of any length");
         mac.update(MAC_LABEL);
-        mac.update(fields);
+        mac.update(header);
+        mac.update(request_digest);
         mac
     }
 }
@@ -443,12 +443,17 @@ mod tests {
     }
 
     #[test]
-    fn the_tag_is_hmac_sha256_over_the_label_and_the_fields() {
+    fn the_tag_is_hmac_sha256_over_the_label_the_fields_and_the_digest() {
         let k = key(1);
         let bytes = authorize(&k, b"request", 5_000).to_bytes();
         let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&[1; 32]).unwrap();
         mac.update(MAC_LABEL);
         mac.update(&bytes[..TAG_AT]);
+        mac.update(&issuance_request_digest(
+            b"request",
+            5_000,
+            &hex_lower(&KEY_ID),
+        ));
         assert_eq!(&mac.finalize().into_bytes()[..], &bytes[TAG_AT..]);
     }
 
@@ -563,6 +568,22 @@ mod tests {
             issuance_request_digest(b"ab", 1, "c"),
             issuance_request_digest(b"a", 1, "bc")
         );
+    }
+
+    #[test]
+    fn an_issuance_request_is_read_only_up_to_its_bound() {
+        let largest = vec![7u8; MAX_ISSUANCE_REQUEST_LEN];
+        assert_eq!(
+            decode_issuance_request(&URL_SAFE_NO_PAD.encode(&largest)),
+            Some(largest.clone())
+        );
+        let over = vec![7u8; MAX_ISSUANCE_REQUEST_LEN + 1];
+        assert_eq!(
+            decode_issuance_request(&URL_SAFE_NO_PAD.encode(&over)),
+            None
+        );
+        assert_eq!(decode_issuance_request(&"A".repeat(1 << 20)), None);
+        assert_eq!(decode_issuance_request("not base64url!"), None);
     }
 
     #[test]

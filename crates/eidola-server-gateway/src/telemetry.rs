@@ -587,7 +587,8 @@ pub mod metrics {
     /// Credential issuance requests, by `outcome`: `issued`, `unauthorized`
     /// (an authorization not made under an accepted key for the request
     /// presented), `key_retired` (the named key no longer accepts
-    /// spends), `key_pending` (the named key is not held), `unconfigured` (no
+    /// spends, or is not held), `key_pending` (the named key's issue window
+    /// has not opened), `unconfigured` (no
     /// authorization keys), `invalid` (a malformed request), or `failed`
     /// (anything else).
     pub static CREDENTIAL_ISSUANCE: LazyLock<Counter<u64>> = LazyLock::new(|| {

@@ -282,7 +282,6 @@ pub struct StoredIssuance {
     pub request_digest: Vec<u8>,
     pub issuer_key_id: String,
     pub credits: i64,
-    pub issuance_authorization: Vec<u8>,
     pub issuance_id: Uuid,
 }
 
@@ -291,7 +290,6 @@ fn map_stored_issuance(r: &tokio_postgres::Row) -> StoredIssuance {
         request_digest: r.get("request_digest"),
         issuer_key_id: r.get("issuer_key_id"),
         credits: r.get("credits"),
-        issuance_authorization: r.get("issuance_authorization"),
         issuance_id: r.get("issuance_id"),
     }
 }
@@ -307,7 +305,7 @@ pub async fn find_credential_issuance(
     Ok(client(pool)
         .await?
         .query_opt(
-            "SELECT request_digest, issuer_key_id, credits, issuance_authorization, issuance_id \
+            "SELECT request_digest, issuer_key_id, credits, issuance_id \
              FROM credential_issuance WHERE account_id = $1 AND idempotency_key = $2",
             &[&account_id, &idempotency_key],
         )
@@ -330,8 +328,8 @@ pub async fn resolve_issuance_key(
     let row = client(pool)
         .await?
         .query_one(
-            "SELECT outcome, request_digest, issuer_key_id, credits, issuance_authorization, \
-             issuance_id FROM resolve_issuance_key($1, $2, $3)",
+            "SELECT outcome, request_digest, issuer_key_id, credits, issuance_id \
+             FROM resolve_issuance_key($1, $2, $3)",
             &[&account_id, &idempotency_key, &issuer_key_id],
         )
         .await
@@ -350,8 +348,8 @@ pub async fn resolve_issuance_key(
     })
 }
 
-/// Debit an account for a credential issuance and store its authorization,
-/// once per idempotency key: one transaction, serialized per account by the
+/// Debit an account for a credential issuance and store it, once per
+/// idempotency key: one transaction, serialized per account by the
 /// account row lock (see the schema's `record_credential_issuance`).
 pub async fn record_credential_issuance(
     pool: &Pool,
@@ -360,20 +358,18 @@ pub async fn record_credential_issuance(
     request_digest: &[u8],
     issuer_key_id: &str,
     credits: i64,
-    authorization: &[u8],
 ) -> Result<IssuanceRecord, ServerError> {
     let row = client(pool)
         .await?
         .query_one(
-            "SELECT outcome, request_digest, issuer_key_id, credits, issuance_authorization, \
-             issuance_id FROM record_credential_issuance($1, $2, $3, $4, $5, $6)",
+            "SELECT outcome, request_digest, issuer_key_id, credits, issuance_id \
+             FROM record_credential_issuance($1, $2, $3, $4, $5)",
             &[
                 &account_id,
                 &idempotency_key,
                 &request_digest,
                 &issuer_key_id,
                 &credits,
-                &authorization,
             ],
         )
         .await
@@ -394,6 +390,23 @@ pub async fn record_credential_issuance(
             )));
         }
     })
+}
+
+/// The domain separator of the issuer key `issuer_key_id` (`ACT-v1:` and the
+/// four parts of its parameters), if the key is held.
+pub async fn issuer_key_domain_separator(
+    pool: &Pool,
+    issuer_key_id: &str,
+) -> Result<Option<String>, ServerError> {
+    Ok(client(pool)
+        .await?
+        .query_opt(
+            "SELECT domain_separator FROM issuer_key WHERE id = $1",
+            &[&issuer_key_id],
+        )
+        .await
+        .map_err(failed("issuer key lookup"))?
+        .map(|row| row.get("domain_separator")))
 }
 
 /// Delete the stored issuances of every key retired at least

@@ -5507,8 +5507,10 @@ impl Inner {
     /// Act on the server's answer to an issuance request: build and store the
     /// credential from a response, or abandon the pre-credential when the
     /// answer means nothing was debited for it. A response that was debited
-    /// but does not verify is abandoned too — a retry would only be answered
-    /// with the same stored response.
+    /// but does not verify is abandoned too: the gateway signed what was
+    /// authorized, so a response that does not verify is a gateway at fault,
+    /// and asking it again would hold this issuance pending, barring every
+    /// other conversion, for as long as the fault lasts.
     async fn settle_issuance(
         &self,
         db_conn: &turso::Connection,
@@ -24017,8 +24019,8 @@ enum IssuanceAttempt {
 ///   verdict on this key. Kept.
 ///
 /// A kept issuance still ends: once its key stops issuing, the next retry is
-/// answered with the stored authorization (which the gateway then refuses
-/// with `409` once the key stops accepting spends) or the final `409`, and
+/// authorized again from what was stored (which the gateway then refuses
+/// with `409` once the key stops accepting spends) or refused with `409`, and
 /// once the key's spend window has passed the issuance is no longer asked
 /// for (`db::list_pending_issuances`).
 fn retry_refusal_is_final(status: http::StatusCode) -> bool {
@@ -24040,17 +24042,27 @@ fn first_refusal_is_final(status: http::StatusCode) -> bool {
 /// The debit has happened by then, and the gateway persists nothing, so the
 /// question is only whether asking again could ever be signed:
 ///
-/// * `400` / `422`: the request or the authorization is malformed. Decided
-///   by bytes a retry sends again unchanged. Final.
+/// * `422`: the body is not the endpoint's JSON shape. Decided by what this
+///   client sends, which a retry sends again unchanged. Final.
 /// * `409`: the issuer key no longer accepts spends, so a credential under it
 ///   would be worth nothing. Final.
+/// * `400`: the gateway cannot read the request or the authorization. Kept:
+///   the account service read the same request, checked its proof, and made
+///   the authorization before it debited, so a gateway that cannot read them
+///   disagrees with it (an authorization format the account service adopted
+///   first), and is signed once the two agree again.
 /// * `401`: the gateway does not accept the authorization. Kept: the account
 ///   service and the gateway are configured apart, and an authorization one
 ///   of them refuses for a configuration that is then corrected is signed
-///   when asked again.
+///   when asked again (a retry is authorized afresh, under the account
+///   service's key then).
 /// * `503` and any other: kept.
+///
+/// A kept issuance still ends: once its key stops accepting spends the
+/// gateway answers `409`, and once the key's spend window has passed it is
+/// no longer asked for (`db::list_pending_issuances`).
 fn signing_refusal_is_final(status: http::StatusCode) -> bool {
-    matches!(status.as_u16(), 400 | 409 | 422)
+    matches!(status.as_u16(), 409 | 422)
 }
 
 /// Send one issuance: the account service debits the account and authorizes
@@ -24100,7 +24112,7 @@ async fn send_issuance(
     let authorization = match serde_json::from_str::<IssuanceAuthorizationResponse>(&body) {
         Ok(authorization) => authorization,
         // A 200 whose body did not parse was debited; asking again under the
-        // same key gets the same stored authorization, which may parse then.
+        // same key is authorized again without a debit, and may parse then.
         Err(e) => {
             return IssuanceAnswer::Unknown(AppError::Network {
                 message: format!("failed to parse issuance authorization: {e}"),

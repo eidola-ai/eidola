@@ -28,7 +28,9 @@ use crate::db;
 use crate::error::ServerError;
 use crate::helpers::system_time_to_iso_lossy;
 use crate::response::RefundInfo;
-use eidola_common::issuance_authorization::{AuthorizationError, IssuanceAuthorization};
+use eidola_common::issuance_authorization::{
+    AuthorizationError, IssuanceAuthorization, decode_issuance_request,
+};
 use eidola_common::issuer_calendar::{
     EpochWindows, ISSUER_CALENDAR, RETENTION_PAST_ACCEPT_SECS, rfc3339_utc,
 };
@@ -1561,7 +1563,7 @@ pub async fn list_keys(
         (status = 400, description = "Malformed request or authorization", body = crate::types::ErrorResponse),
         (status = 401, description = "The authorization is not made under an accepted key for this request", body = crate::types::ErrorResponse),
         (status = 409, description = "The named issuer key no longer accepts spends", body = crate::types::ErrorResponse),
-        (status = 503, description = "Issuance is not configured, or the named issuer key is not held yet; try again", body = crate::types::ErrorResponse),
+        (status = 503, description = "Issuance is not configured, or the named issuer key does not issue yet; try again", body = crate::types::ErrorResponse),
     )
 )]
 pub async fn issue_credentials(
@@ -1591,18 +1593,16 @@ async fn issue(
         ));
     };
 
-    // Decode errors are discarded, not interpolated: their Display quotes
-    // the offending byte, its offset and the input length, all derived from
-    // the client-supplied blob.
-    let issuance_cbor = URL_SAFE_NO_PAD
-        .decode(&request.issuance_request)
-        .map_err(|_| ServerError::BadRequest {
-            message: "invalid base64 in issuance_request".to_string(),
-        })?;
-    let issuance_request =
-        IssuanceRequest::from_cbor(&issuance_cbor).map_err(|_| ServerError::BadRequest {
-            message: "invalid CBOR issuance request".to_string(),
-        })?;
+    // Bounded before it is decoded, and authorized before it is parsed: a
+    // request nobody paid for costs one HMAC over at most
+    // `MAX_ISSUANCE_REQUEST_LEN` bytes. Decode errors are discarded, not
+    // interpolated: their Display quotes the offending byte, its offset and
+    // the input length, all derived from the client-supplied blob.
+    let issuance_cbor = decode_issuance_request(&request.issuance_request).ok_or_else(|| {
+        ServerError::BadRequest {
+            message: "issuance_request is not a bounded base64url string".to_string(),
+        }
+    })?;
     let authorization = IssuanceAuthorization::decode(&request.authorization).map_err(|_| {
         ServerError::BadRequest {
             message: "malformed issuance authorization".to_string(),
@@ -1622,6 +1622,10 @@ async fn issue(
                 }
             }
         })?;
+    let issuance_request =
+        IssuanceRequest::from_cbor(&issuance_cbor).map_err(|_| ServerError::BadRequest {
+            message: "invalid CBOR issuance request".to_string(),
+        })?;
 
     let credits = authorization.credits();
     let credit_scalar =
@@ -1634,12 +1638,31 @@ async fn issue(
     hold_issuing_key(state, &key_hash, outcome).await?;
 
     let issuance_response = {
+        let now = SystemTime::now();
         let cache = state.credential_key_cache.read().await;
-        let key =
-            usable_key(&cache, &key_hash, KeyUse::Spend, SystemTime::now()).map_err(|_| {
-                *outcome = "key_retired";
-                key_no_longer_accepts_spends()
-            })?;
+        let key = usable_key(&cache, &key_hash, KeyUse::Spend, now).map_err(|_| {
+            *outcome = "key_retired";
+            key_no_longer_accepts_spends()
+        })?;
+        // Only a key whose issue window has opened: the account service checks
+        // that on the database clock before it debits, and the gateway holds
+        // the next epoch's key, listed a whole epoch early, which signing under
+        // would give a credential spendable for that much longer. Past the
+        // window is allowed, so a retry that crosses into the next epoch still
+        // completes what was paid for.
+        if now + db::MAX_CLOCK_SKEW < key.issue_from {
+            *outcome = "key_pending";
+            return Err(ServerError::ServiceUnavailable(
+                "the named issuer key does not issue yet".to_string(),
+            ));
+        }
+        // Never a key that shares its epoch with another: see
+        // `sole_key_for_epoch`.
+        if sole_key_for_epoch(&cache, key.epoch)? != Some(key_hash) {
+            return Err(ServerError::Internal(
+                "the named issuer key is not its epoch's only key".to_string(),
+            ));
+        }
         key.secret_key
             .issue::<ACT_L>(
                 &key.params,
@@ -1675,7 +1698,10 @@ fn key_no_longer_accepts_spends() -> ServerError {
 
 /// Make sure the key an authorization names is cached here and still accepts
 /// spends: from the cache, or else read from the database and authenticated
-/// ([`cache_key`]) before its deadline is read.
+/// ([`cache_key`]) before its deadline is read. A key the database does not
+/// hold has been pruned (the account service authorizes only keys it reads
+/// there, and pruning comes only after a key stops accepting spends), so it is
+/// refused as retired.
 async fn hold_issuing_key(
     state: &AppState,
     key_hash: &[u8; 32],
@@ -1692,10 +1718,8 @@ async fn hold_issuing_key(
             let Some(row) =
                 db::get_issuer_key_by_hash(&state.db_pool, key_hash, RETENTION_PAST_ACCEPT).await?
             else {
-                *outcome = "key_pending";
-                return Err(ServerError::ServiceUnavailable(
-                    "the named issuer key is not held".to_string(),
-                ));
+                *outcome = "key_retired";
+                return Err(key_no_longer_accepts_spends());
             };
             let mut cache = state.credential_key_cache.write().await;
             let hash = cache_key(&mut cache, &state.credential_master_key, &row)?;
@@ -4382,7 +4406,7 @@ pub(crate) mod tests {
     // --- Issuance relayed with an authorization ---
 
     use eidola_common::issuance_authorization::{
-        AuthorizationKey, AuthorizationKeys, issuance_request_digest,
+        AuthorizationKey, AuthorizationKeys, MAX_ISSUANCE_REQUEST_LEN, issuance_request_digest,
     };
 
     /// A gateway state holding `keys` that accepts authorizations made under
@@ -4586,6 +4610,107 @@ pub(crate) mod tests {
             let (result, outcome) = relayed(
                 &state,
                 relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::Conflict { .. })));
+            assert_eq!(outcome, "key_retired");
+        });
+    }
+
+    #[test]
+    fn a_key_whose_issue_window_has_not_opened_issues_nothing() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            // The next epoch's key, listed and held a whole epoch early.
+            let key_hash = add_key(&mut keys, SystemTime::now() + 21 * DAY);
+            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, Some(&authorization_key));
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::ServiceUnavailable(_))));
+            assert_eq!(outcome, "key_pending");
+        });
+    }
+
+    #[test]
+    fn a_key_sharing_its_epoch_with_another_issues_nothing() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            // A second key for the same epoch: a database that hid one key
+            // from some instance until it minted another.
+            add_key(&mut keys, SystemTime::now() + DAY);
+            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, Some(&authorization_key));
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::Internal(_))));
+            assert_eq!(outcome, "failed");
+        });
+    }
+
+    #[test]
+    fn an_oversized_request_is_refused_before_it_is_read() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            let state = issuing_state(keys, Some(&authorization_key));
+            // Authorized, even: the bound comes first.
+            let oversized = vec![0u8; MAX_ISSUANCE_REQUEST_LEN + 1];
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(
+                    &oversized,
+                    authorize(&authorization_key, key_hash, 100, &oversized),
+                ),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::BadRequest { .. })));
+            assert_eq!(outcome, "invalid");
+        });
+    }
+
+    /// A key the database does not hold has been pruned (or never existed):
+    /// the gateway answers that it no longer accepts spends, which settles
+    /// the issuance, rather than leaving it pending until its client gives
+    /// up. Needs `DATABASE_URL` with `schema.sql` applied.
+    #[test]
+    #[ignore]
+    fn a_key_the_database_does_not_hold_is_retired() {
+        run_on_large_stack(|| async {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+            let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut held = Cache::new();
+            let params_key = add_key(&mut held, SystemTime::now() + DAY);
+            let (_, _, cbor) = blinded_request(&held[&params_key]);
+            let state = AppState::new(
+                crate::backend::Catalog::new(None).unwrap(),
+                None,
+                pool,
+                [0u8; 32],
+                Arc::new(RwLock::new(Cache::new())),
+                None,
+                Some(AuthorizationKeys::from(authorization_key.clone())),
+            );
+            let mut unheld = [0u8; 32];
+            OsRng.fill_bytes(&mut unheld);
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, unheld, 100, &cbor)),
             )
             .await;
             assert!(matches!(result, Err(ServerError::Conflict { .. })));

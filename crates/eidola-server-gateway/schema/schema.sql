@@ -321,10 +321,14 @@ CREATE INDEX idx_ledger_payment_intent ON credit_ledger (stripe_payment_intent)
 -- Credential Issuance
 -- ---------------------------------------------------------------------------
 --
--- One row per idempotent issuance: the issuance authorization the account
--- service signed, kept so a client whose response was lost can ask again under
--- the same idempotency key and receive the same authorization instead of
--- being debited a second time. Account-surface data only, beside the ledger
+-- One row per idempotent issuance: what the account service debited for (the
+-- request's digest, the issuer key and the amount), kept so a client whose
+-- response was lost can ask again under the same idempotency key and be
+-- authorized again for the same request instead of being debited a second
+-- time. The authorization itself is not stored: the account service makes it
+-- afresh from this row for every answer, under the authorization key it holds
+-- then, so rotating that key never strands an issuance already paid for.
+-- Account-surface data only, beside the ledger
 -- rows it was debited by (which already record the account, amount, key and
 -- time). No timestamp of its own: the ledger rows have them, and nothing here
 -- needs another.
@@ -335,7 +339,6 @@ CREATE TABLE credential_issuance (
     request_digest    BYTEA  NOT NULL CHECK (octet_length(request_digest) = 32),
     issuer_key_id     TEXT   NOT NULL REFERENCES issuer_key(id),
     credits           BIGINT NOT NULL CHECK (credits > 0),
-    issuance_authorization BYTEA NOT NULL,
     issuance_id       UUID   NOT NULL UNIQUE DEFAULT gen_random_uuid(),
     UNIQUE (issuance_id, account_id, issuer_key_id),
     PRIMARY KEY (account_id, idempotency_key)
@@ -362,14 +365,14 @@ CREATE INDEX idx_issuance_allocation_issuance ON credential_issuance_allocation 
 
 COMMENT ON TABLE credential_issuance_allocation IS
     'All ledger debits funding one identified issuance, written atomically '
-    'with its authorization. Each debit funds only one issuance. Pruned with '
-    'that authorization; the append-only credit ledger remains. Contains no '
+    'with it. Each debit funds only one issuance. Pruned with that issuance; '
+    'the append-only credit ledger remains. Contains no '
     'spend data.';
 
 COMMENT ON TABLE credential_issuance IS
-    'Stored authorizations of idempotent credential issuances, keyed by the '
-    'account and the client-chosen idempotency key. A retry with the same key '
-    'and the same request is answered from here without a second debit; one '
+    'Idempotent credential issuances, keyed by the account and the '
+    'client-chosen idempotency key. A retry with the same key and the same '
+    'request is authorized again from here without a second debit; one '
     'with the same key and a different request is refused. Written in the same '
     'transaction as the debit (record_credential_issuance), so a row exists '
     'exactly when the account was debited for it. Pruned on the deadline of the '
@@ -383,16 +386,11 @@ COMMENT ON COLUMN credential_issuance.idempotency_key IS
 COMMENT ON COLUMN credential_issuance.request_digest IS
     'SHA-256 over the request the authorization covers (the CBOR issuance '
     'request, the credit amount and the issuer key id), so a retry naming this '
-    'idempotency key with any other request is refused rather than answered '
-    'with an authorization for a different commitment.';
-
-COMMENT ON COLUMN credential_issuance.issuance_authorization IS
-    'The issuance authorization as returned (eidola_common::'
-    'issuance_authorization, decoded wire form): the account service''s '
-    'signature over the issuer key id, the credits and request_digest, which '
-    'the gateway checks before it signs the blinded request. It covers the '
-    'blinded request only, so it carries nothing that recognises the '
-    'credential when it is later spent.';
+    'idempotency key with any other request is refused rather than authorized '
+    'for a different commitment. The authorization covers it and the gateway '
+    'recomputes it from the blinded request it signs; it covers the blinded '
+    'request only, so it carries nothing that recognises the credential when '
+    'it is later spent.';
 
 -- ---------------------------------------------------------------------------
 -- Nullifier
@@ -553,11 +551,9 @@ COMMENT ON FUNCTION prune_expired_nullifiers(INTERVAL) IS
 -- (resolve_issuance_key) and then stalled past the key's issue_until debits
 -- nothing, so a retry refused for that key is never followed by a debit under
 -- it. Returns the stored row's columns:
---   outcome 'issued'  — debited now, row written, the authorization is
---                       p_authorization;
+--   outcome 'issued'  — debited now, row written;
 --   outcome 'stored'  — an earlier attempt under this key was debited; its
---                       stored authorization, digest, key and amount are
---                       returned and nothing is debited (the caller compares
+--                       stored digest, key and amount are returned and nothing is debited (the caller compares
 --                       digests);
 --   outcome 'retired' — the named key has stopped issuing (or is unknown);
 --                       nothing debited or written;
@@ -570,15 +566,13 @@ CREATE OR REPLACE FUNCTION record_credential_issuance(
     p_idempotency_key BYTEA,
     p_request_digest  BYTEA,
     p_issuer_key_id   TEXT,
-    p_credits         BIGINT,
-    p_authorization   BYTEA
+    p_credits         BIGINT
 )
 RETURNS TABLE (
     outcome           TEXT,
     request_digest    BYTEA,
     issuer_key_id     TEXT,
     credits           BIGINT,
-    issuance_authorization BYTEA,
     issuance_id       UUID
 )
 LANGUAGE plpgsql
@@ -592,7 +586,7 @@ BEGIN
 
     RETURN QUERY
         SELECT 'stored'::TEXT, ci.request_digest, ci.issuer_key_id, ci.credits,
-               ci.issuance_authorization, ci.issuance_id
+               ci.issuance_id
         FROM credential_issuance ci
         WHERE ci.account_id = p_account_id
           AND ci.idempotency_key = p_idempotency_key;
@@ -604,7 +598,7 @@ BEGIN
                    WHERE ik.id = p_issuer_key_id
                      AND ik.issue_until > clock_timestamp()) THEN
         RETURN QUERY SELECT 'retired'::TEXT, NULL::BYTEA, NULL::TEXT,
-                            NULL::BIGINT, NULL::BYTEA, NULL::UUID;
+                            NULL::BIGINT, NULL::UUID;
         RETURN;
     END IF;
 
@@ -612,14 +606,14 @@ BEGIN
                WHERE ik.id = p_issuer_key_id
                  AND ik.issue_from > clock_timestamp()) THEN
         RETURN QUERY SELECT 'pending'::TEXT, NULL::BYTEA, NULL::TEXT,
-                            NULL::BIGINT, NULL::BYTEA, NULL::UUID;
+                            NULL::BIGINT, NULL::UUID;
         RETURN;
     END IF;
 
     IF EXISTS (SELECT 1 FROM account a WHERE a.id = p_account_id
                AND a.billing_state <> 'open') THEN
         RETURN QUERY SELECT 'closed'::TEXT, NULL::BYTEA, NULL::TEXT,
-                            NULL::BIGINT, NULL::BYTEA, NULL::UUID;
+                            NULL::BIGINT, NULL::UUID;
         RETURN;
     END IF;
 
@@ -627,14 +621,14 @@ BEGIN
                            NULL, p_issuer_key_id, TRUE);
     IF v_ids IS NULL OR cardinality(v_ids) = 0 THEN
         RETURN QUERY SELECT 'insufficient'::TEXT, NULL::BYTEA, NULL::TEXT,
-                            NULL::BIGINT, NULL::BYTEA, NULL::UUID;
+                            NULL::BIGINT, NULL::UUID;
         RETURN;
     END IF;
 
     INSERT INTO credential_issuance (account_id, idempotency_key, request_digest,
-                                     issuer_key_id, credits, issuance_authorization)
+                                     issuer_key_id, credits)
     VALUES (p_account_id, p_idempotency_key, p_request_digest, p_issuer_key_id,
-            p_credits, p_authorization)
+            p_credits)
     RETURNING credential_issuance.issuance_id INTO v_issuance_id;
 
     INSERT INTO credential_issuance_allocation (issuance_id, account_id, issuer_key_id, ledger_entry_id)
@@ -642,7 +636,7 @@ BEGIN
     FROM unnest(v_ids) AS entries(entry);
 
     RETURN QUERY SELECT 'issued'::TEXT, p_request_digest, p_issuer_key_id,
-                        p_credits, p_authorization, v_issuance_id;
+                        p_credits, v_issuance_id;
 END;
 $$;
 
@@ -652,7 +646,7 @@ COMMENT ON FUNCTION record_credential_issuance IS
     'debits nothing; refuses a key whose issue window has closed, or not yet '
     'opened, by the database clock read under the lock; returns closed for a '
     'new issuance on a closing or closed account, after the stored lookup; '
-    'otherwise debits and stores the authorization in one transaction.';
+    'otherwise debits and stores the issuance in one transaction.';
 
 -- Decide where an issuance stands before the terms gate, under the same
 -- account lock record_credential_issuance takes, so the verdict is ordered
@@ -679,7 +673,6 @@ RETURNS TABLE (
     request_digest    BYTEA,
     issuer_key_id     TEXT,
     credits           BIGINT,
-    issuance_authorization BYTEA,
     issuance_id       UUID
 )
 LANGUAGE plpgsql
@@ -694,7 +687,7 @@ BEGIN
 
     RETURN QUERY
         SELECT 'stored'::TEXT, ci.request_digest, ci.issuer_key_id, ci.credits,
-               ci.issuance_authorization, ci.issuance_id
+               ci.issuance_id
         FROM credential_issuance ci
         WHERE ci.account_id = p_account_id
           AND ci.idempotency_key = p_idempotency_key;
@@ -711,7 +704,7 @@ BEGIN
             WHEN v_issue_from > v_now THEN 'pending'
             ELSE 'issuing'
         END::TEXT,
-        NULL::BYTEA, NULL::TEXT, NULL::BIGINT, NULL::BYTEA, NULL::UUID;
+        NULL::BYTEA, NULL::TEXT, NULL::BIGINT, NULL::UUID;
 END;
 $$;
 
@@ -743,9 +736,9 @@ END;
 $$;
 
 COMMENT ON FUNCTION prune_expired_issuances(INTERVAL) IS
-    'Removes stored issuance authorizations for keys retired at least '
-    'p_retain_past_accept ago, on the same deadline as their nullifiers. A '
-    'credential signed from a pruned authorization could no longer be spent, '
+    'Removes stored issuances for keys retired at least p_retain_past_accept '
+    'ago, on the same deadline as their nullifiers. A credential signed for a '
+    'pruned issuance could no longer be spent, '
     'and the issuance endpoint refuses any key that has stopped issuing before '
     'it debits, so a retry arriving after pruning is refused rather than '
     'debited again. The account service calls it with the retention the '

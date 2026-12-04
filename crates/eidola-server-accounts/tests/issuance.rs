@@ -25,6 +25,14 @@ use uuid::Uuid;
 
 const ACCOUNT_SECRET: &str = "issuance-test-secret";
 
+/// The domain separator of every test issuer key, and the parameters a
+/// client derives from it.
+const DOMAIN_SEPARATOR: &str = "ACT-v1:eidola:test:issuance:1";
+
+fn params() -> Params {
+    Params::new("eidola", "test", "issuance", "1")
+}
+
 struct TestDb {
     pool: Pool,
     admin: tokio_postgres::Client,
@@ -108,7 +116,7 @@ impl TestDb {
             .unwrap()
             .execute(
                 "INSERT INTO issuer_key (id, private_key_enc, public_key, domain_separator, \
-                 issue_from, issue_until, accept_until) VALUES ($1, '\\x00', $2, 'test', \
+                 issue_from, issue_until, accept_until) VALUES ($1, '\\x00', $2, $6, \
                  clock_timestamp() + make_interval(secs => $3), \
                  clock_timestamp() + make_interval(secs => $4), \
                  clock_timestamp() + make_interval(secs => $5))",
@@ -118,6 +126,7 @@ impl TestDb {
                     &issue_from,
                     &issue_until,
                     &accept_until,
+                    &DOMAIN_SEPARATOR,
                 ],
             )
             .await
@@ -214,10 +223,12 @@ async fn post_issuance(
 /// Issuance through the endpoint: the authorization verifies under the
 /// gateway's authorization keys for exactly the request and amount the client
 /// sent, under the issuer key it named, and for no other request or key; a
-/// retry under the same idempotency key is answered with the stored
-/// authorization and not debited again; a mismatched retry, a key that has
-/// stopped issuing and one that does not issue yet are refused before any
-/// debit; and a fresh idempotency key is a fresh issuance.
+/// retry under the same idempotency key is authorized again and not debited
+/// again, under whichever authorization key the service holds by then; a
+/// mismatched retry, a request whose proof does not verify, one over the
+/// size bound, a key that has stopped issuing and one that does not issue
+/// yet are refused before any debit; and a fresh idempotency key is a fresh
+/// issuance.
 #[test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 fn an_issuance_is_authorized_once_debited_once_and_verifies_only_for_its_request() {
@@ -228,7 +239,7 @@ fn an_issuance_is_authorized_once_debited_once_and_verifies_only_for_its_request
         let state = AppState::new(db.pool.clone(), None, Some(key), None).unwrap();
         let account = db.funded_account(5_000).await;
         let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
-        let params = Params::new("eidola", "test", "issuance", "1");
+        let params = params();
         let cbor = blinded_request(&params);
         let idem = "5a".repeat(32);
 
@@ -262,6 +273,38 @@ fn an_issuance_is_authorized_once_debited_once_and_verifies_only_for_its_request
         assert_eq!(status, StatusCode::OK);
         assert_eq!(again["authorization"], first["authorization"]);
         assert_eq!(again["issuance_id"], first["issuance_id"]);
+        assert_eq!(db.balance(account).await, 4_000);
+
+        // After the authorization key is rotated, the retry is authorized
+        // under the new key, and still not debited.
+        let rotated = AuthorizationKey::from_bytes([0x33; 32]);
+        let rotated_state =
+            AppState::new(db.pool.clone(), None, Some(rotated.clone()), None).unwrap();
+        let (status, after) =
+            post_issuance(&rotated_state, account, &cbor, 1_000, &idem, &key_id).await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after["issuance_id"], first["issuance_id"]);
+        let reauthorized =
+            IssuanceAuthorization::decode(after["authorization"].as_str().unwrap()).unwrap();
+        reauthorized
+            .verify(&AuthorizationKeys::from(rotated), &cbor)
+            .unwrap();
+        assert_eq!(
+            reauthorized.verify(&accepted, &cbor),
+            Err(AuthorizationError::UnknownKey)
+        );
+        assert_eq!(db.balance(account).await, 4_000);
+
+        // A request whose proof does not verify against the key's parameters
+        // (made for another deployment's) would be refused by the gateway, so
+        // it is refused here, undebited; so is one over the size bound.
+        let foreign = blinded_request(&Params::new("someone", "else", "x", "y"));
+        let oversized = vec![0u8; 4_096];
+        for request in [&foreign, &oversized] {
+            let (status, _) =
+                post_issuance(&state, account, request, 1_000, &"4c".repeat(32), &key_id).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
         assert_eq!(db.balance(account).await, 4_000);
 
         // The same idempotency key with another amount or request: refused.
@@ -306,7 +349,7 @@ fn issuance_without_an_authorization_key_debits_nothing() {
         let state = AppState::new(db.pool.clone(), None, None, None).unwrap();
         let account = db.funded_account(5_000).await;
         let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
-        let cbor = blinded_request(&Params::new("eidola", "test", "issuance", "1"));
+        let cbor = blinded_request(&params());
         let (status, _) =
             post_issuance(&state, account, &cbor, 1_000, &"5a".repeat(32), &key_id).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -344,16 +387,8 @@ async fn concurrent_issuances_cannot_spend_one_balance_twice() {
         let pool = db.pool.clone();
         let key_id = key_id.clone();
         tokio::spawn(async move {
-            db::record_credential_issuance(
-                &pool,
-                account,
-                &[3u8; 32],
-                &[0u8; 32],
-                &key_id,
-                1_000,
-                b"authorization",
-            )
-            .await
+            db::record_credential_issuance(&pool, account, &[3u8; 32], &[0u8; 32], &key_id, 1_000)
+                .await
         })
     };
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -373,8 +408,7 @@ async fn concurrent_issuances_cannot_spend_one_balance_twice() {
 }
 
 /// A retry racing its own original: two attempts under one idempotency key,
-/// released together, debit once and both answer with the one stored
-/// authorization.
+/// released together, debit once and both find the one stored issuance.
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn an_issuance_racing_its_own_retry_is_debited_once() {
@@ -391,24 +425,16 @@ async fn an_issuance_racing_its_own_retry_is_debited_once() {
     )
     .await
     .unwrap();
-    let attempt = |authorization: &'static [u8]| {
+    let attempt = || {
         let pool = db.pool.clone();
         let key_id = key_id.clone();
         tokio::spawn(async move {
-            db::record_credential_issuance(
-                &pool,
-                account,
-                &[9u8; 32],
-                &[1u8; 32],
-                &key_id,
-                1_000,
-                authorization,
-            )
-            .await
+            db::record_credential_issuance(&pool, account, &[9u8; 32], &[1u8; 32], &key_id, 1_000)
+                .await
         })
     };
-    let a = attempt(b"first");
-    let b = attempt(b"second");
+    let a = attempt();
+    let b = attempt();
     tokio::time::sleep(Duration::from_millis(300)).await;
     tx.commit().await.unwrap();
     let outcomes = [a.await.unwrap().unwrap(), b.await.unwrap().unwrap()];
@@ -439,7 +465,7 @@ async fn an_issuance_racing_its_own_retry_is_debited_once() {
     db.finish().await;
 }
 
-/// Stored authorizations go with their key's nullifiers, and not before.
+/// Stored issuances go with their key's nullifiers, and not before.
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn stored_issuances_are_pruned_on_their_keys_deadline() {
@@ -450,17 +476,10 @@ async fn stored_issuances_are_pruned_on_their_keys_deadline() {
     let live = db.key(-7_200.0, 86_400.0, 172_800.0).await;
     let account = db.funded_account(5_000).await;
     for (idem, key) in [([1u8; 32], &retired), ([2u8; 32], &live)] {
-        let outcome = db::record_credential_issuance(
-            &db.pool,
-            account,
-            &idem,
-            &[0u8; 32],
-            key,
-            100,
-            b"authorization",
-        )
-        .await
-        .unwrap();
+        let outcome =
+            db::record_credential_issuance(&db.pool, account, &idem, &[0u8; 32], key, 100)
+                .await
+                .unwrap();
         assert!(matches!(outcome, IssuanceRecord::Issued { .. }));
     }
     db.pool
@@ -531,17 +550,9 @@ async fn an_attempt_stalled_past_its_keys_window_never_debits_after_a_retry_is_r
     );
     // The original, arriving at the debit only now, debits nothing.
     assert_eq!(
-        db::record_credential_issuance(
-            &db.pool,
-            account,
-            &idem,
-            &[1u8; 32],
-            &key_id,
-            1_000,
-            b"authorization",
-        )
-        .await
-        .unwrap(),
+        db::record_credential_issuance(&db.pool, account, &idem, &[1u8; 32], &key_id, 1_000,)
+            .await
+            .unwrap(),
         IssuanceRecord::Retired
     );
     assert_eq!(db.balance(account).await, 5_000);

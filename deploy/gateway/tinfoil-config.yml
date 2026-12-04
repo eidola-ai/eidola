@@ -12,12 +12,14 @@
 # What this file says is what a client can hold the gateway to without
 # trusting the operator: the code it runs and how that code is set up.
 # Everything that only says which of the operator's services the gateway
-# uses (the database, telemetry, the account service whose authorizations it
-# issues credentials against), and the key that encrypts issuer keys at
-# rest, is a secret: named here, its value supplied at deployment and never committed.
-# Those services are trusted as their operator is, whatever they are
-# configured with, so no value of theirs is measured, and one release can
-# be deployed against another set of them, a staging one, unchanged.
+# uses (the database, telemetry, the keys it checks the account service's
+# authorizations under), and the key that encrypts issuer keys at rest, is
+# a secret: named here, its value supplied at deployment and never
+# committed. Those services are trusted as their operator is, whatever they
+# are configured with, so no value of theirs is measured, and one release
+# can be deployed against another set of them, a staging one, unchanged.
+# The one exception is where clients find the account service
+# (`GATEWAY_ACCOUNTS_BASE_URL`), measured because clients are sent there.
 # Secrets are organisation-scoped and reach a container by their own names,
 # so each component's carry its prefix: `EIDOLA_ENV_PREFIX` names it, and the
 # gateway reads every variable under it.
