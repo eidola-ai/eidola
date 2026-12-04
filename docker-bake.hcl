@@ -296,7 +296,7 @@ target "ci-billing" {
   tags       = [for t in split(",", TAGS) : "${REGISTRY}/eidola-billing:${t}"]
 }
 
-target "ci-server-billing" {
+target "ci-server-accounts" {
   inherits   = ["_ci", "_cache_server_accounts"]
   context    = "."
   dockerfile = "oci/eidola-server-accounts/Containerfile"
