@@ -1,12 +1,19 @@
-//! The step streams the engine hands the MiMo- and DeepSeek-shaped mocks, pinned.
+//! The step streams the engine hands the MiMo-, DeepSeek- and Qwen-shaped mocks, pinned.
 //!
 //! Each workload (chunked and whole prefill, preemption under small pools, branch,
 //! regeneration and continuation hits, required prefixes, the host tier, drafting,
 //! expiry and cancellation) runs through a recording executor that hashes a canonical
 //! rendering of every `StepInput` it is given and every output it returns, and every
-//! event the engine emits. The rendering names each field explicitly, so a field added to
-//! the seam leaves the digest alone unless it carries something; a change to what these
-//! models are asked to do, in any step, changes the digest.
+//! event the engine emits. For a model with recurrent state the rendering adds the
+//! state's shape, every row's base, every state write and every saved state, so its
+//! snapshot points and the state pool's maintenance are pinned with the rest. The
+//! rendering names each field explicitly, so a field added to the seam leaves the digest
+//! alone unless it carries something; a change to what these models are asked to do, in
+//! any step, changes the digest.
+//!
+//! Qwen3.8 and Qwen3.5 share one seam shape and differ in how they are served: Qwen3.8
+//! on a GPU with a bucket ladder and a host tier, Qwen3.5 on the CPU executor with one
+//! bucket and no host tier.
 //!
 //! Every request is keyed under a fixed boot key, so salts, nonces and keys are the same
 //! on every run; each workload is run twice and must agree with itself before it is
@@ -20,9 +27,11 @@ use common::*;
 use eidola_engine::engine::{CacheScope, Engine, Event, Request, SchedulerConfig};
 use eidola_engine::executor::{Executor, ExecutorError, Maintenance, StepInput, StepOutput};
 use eidola_engine::kv::CachePolicy;
-use eidola_engine::mock::{MockConfig, MockExecutor, deepseek_like_spec, with_host_tier};
+use eidola_engine::mock::{
+    MockConfig, MockExecutor, deepseek_like_spec, qwen_like_spec, with_host_tier,
+};
 use eidola_engine::sampling::SamplingParams;
-use eidola_engine::spec::ModelSpec;
+use eidola_engine::spec::{Bucket, ModelSpec};
 use sha2::{Digest, Sha256};
 
 /// Hashes everything a step carries in and out.
@@ -32,10 +41,6 @@ struct Recorder {
 }
 
 fn render_step(step: &StepInput) -> String {
-    assert!(
-        step.aux.state_rows.is_empty() && step.aux.state_writes.is_empty(),
-        "state rows for a model without state"
-    );
     let mut s = String::new();
     let b = step.bucket;
     write!(s, "bucket {} {};", b.max_seqs, b.max_tokens).unwrap();
@@ -63,8 +68,8 @@ fn render_step(step: &StepInput) -> String {
                 write!(s, "promote {group} {host} {block};")
             }
             Maintenance::ZeroHost { group, host } => write!(s, "zerohost {group} {host};"),
-            Maintenance::SaveState { .. } => {
-                panic!("a state saved for a model without state: {m:?}")
+            Maintenance::SaveState { slot, len, buffer } => {
+                write!(s, "save {slot} {len} {buffer};")
             }
         }
         .unwrap();
@@ -93,6 +98,35 @@ fn render_step(step: &StepInput) -> String {
         step.return_logits,
         step.aux.chain_start,
         step.aux.history_ids
+    )
+    .unwrap();
+    for r in &step.aux.state_rows {
+        write!(s, "base {} {};", r.base, r.base_len).unwrap();
+    }
+    for w in &step.aux.state_writes {
+        write!(s, "state {} {} {};", w.row, w.len, w.buffer).unwrap();
+    }
+    s
+}
+
+/// The state's shape, for a model with one (nothing otherwise).
+fn render_state_spec(spec: &ModelSpec) -> String {
+    let Some(st) = &spec.state else {
+        return String::new();
+    };
+    let mut s = String::new();
+    for g in &st.groups {
+        write!(
+            s,
+            "state group {} {} {} {};",
+            g.name, g.num_layers, g.device, g.image_bytes
+        )
+        .unwrap();
+    }
+    writeln!(
+        s,
+        "buffers {} {}; tail {}; history {};",
+        st.num_buffers, st.host_buffers, st.tail_positions, spec.token_history
     )
     .unwrap();
     s
@@ -178,11 +212,13 @@ impl Run {
 /// greedy), then continuations, regenerations and divergent turns of the first wave with
 /// required prefixes, a cancellation mid-run, and a wave past the idle TTL.
 fn workload(spec: ModelSpec, sched: SchedulerConfig, seed: u64) -> (String, Coverage) {
+    let mut hash = Sha256::new();
+    hash.update(render_state_spec(&spec).as_bytes());
     let mut run = Run {
         eng: Engine::new(
             Recorder {
                 inner: MockExecutor::new(spec.clone(), MockConfig::default()),
-                hash: Sha256::new(),
+                hash,
             },
             sched,
         )
@@ -192,6 +228,7 @@ fn workload(spec: ModelSpec, sched: SchedulerConfig, seed: u64) -> (String, Cove
         outputs: Default::default(),
         hits: 0,
     };
+
     let vocab = spec.sampleable_vocab_size;
     let mut rng = TestRng(seed);
     let shared = rng.tokens(23, vocab);
@@ -267,6 +304,8 @@ fn workload(spec: ModelSpec, sched: SchedulerConfig, seed: u64) -> (String, Cove
     let stats = run.eng.stats();
     let tier = run.eng.kv().tier_stats();
     let coverage = Coverage {
+        saved: run.eng.kv().saved_states(),
+        stripped: run.eng.kv().stripped_states(),
         preemptions: stats.preemptions,
         drafted: stats.drafted,
         refusals: stats.prefix_refusals,
@@ -280,6 +319,9 @@ fn workload(spec: ModelSpec, sched: SchedulerConfig, seed: u64) -> (String, Cove
 /// What a workload exercised, so a pinned digest is known to cover it.
 #[derive(Debug, PartialEq, Eq)]
 struct Coverage {
+    /// States saved from a released slot, and snapshots taken back under pressure.
+    saved: u64,
+    stripped: u64,
     preemptions: u64,
     drafted: u64,
     refusals: u64,
@@ -388,6 +430,84 @@ fn deepseek_step_streams_are_pinned() {
     check(&cases, 23);
 }
 
+/// vocab 32, block 4, `blocks` per KV group, `buffers` state buffers, 32 slots, k = 3.
+fn qwen38(blocks: u32, buffers: u32) -> ModelSpec {
+    qwen_like_spec(32, 4, blocks, buffers, 32, 3)
+}
+
+/// Qwen3.8's shape served as the CPU executor serves Qwen3.5: one bucket of every seat.
+fn qwen35(blocks: u32, buffers: u32) -> ModelSpec {
+    ModelSpec {
+        buckets: vec![Bucket {
+            max_seqs: 32,
+            max_tokens: 256,
+        }],
+        ..qwen38(blocks, buffers)
+    }
+}
+
+#[test]
+fn qwen38_step_streams_are_pinned() {
+    let cases: [(&str, ModelSpec, SchedulerConfig, &str); 5] = [
+        (
+            "roomy whole",
+            qwen38(512, 128),
+            config(256, 256, false),
+            "e8829bf68073ce992d949256e4085857",
+        ),
+        (
+            "roomy drafted",
+            qwen38(512, 128),
+            config(256, 256, true),
+            "82dfac4423030204470ed9b478361774",
+        ),
+        (
+            "chunked drafted",
+            qwen38(512, 128),
+            config(5, 64, true),
+            "10e877afdbf0ec033c2cf5be084ecafd",
+        ),
+        (
+            "tight drafted",
+            qwen38(48, 12),
+            config(7, 64, true),
+            "9b0ac16af19651c010b5b19974826489",
+        ),
+        (
+            "tiered drafted",
+            with_host_tier(qwen38(48, 24), 96),
+            config(11, 64, true),
+            "ebeed1a40d58a71c6e30ca9f12e4e7b7",
+        ),
+    ];
+    check(&cases, 31);
+}
+
+#[test]
+fn qwen35_step_streams_are_pinned() {
+    let cases: [(&str, ModelSpec, SchedulerConfig, &str); 3] = [
+        (
+            "roomy whole",
+            qwen35(512, 128),
+            config(256, 256, false),
+            "4e0a716c95c46c6e0b7af94e4b8f8063",
+        ),
+        (
+            "chunked drafted",
+            qwen35(512, 128),
+            config(5, 64, true),
+            "be5ca371cce0c4e51e30ed8b982a1149",
+        ),
+        (
+            "tight drafted",
+            qwen35(48, 12),
+            config(7, 64, true),
+            "414e8f66741d1017070fea001fe30b43",
+        ),
+    ];
+    check(&cases, 37);
+}
+
 fn check(cases: &[(&str, ModelSpec, SchedulerConfig, &str)], seed: u64) {
     let mut wrong = Vec::new();
     for (name, spec, sched, want) in cases {
@@ -399,6 +519,14 @@ fn check(cases: &[(&str, ModelSpec, SchedulerConfig, &str)], seed: u64) {
         }
         if name.starts_with("tight") {
             assert!(coverage.preemptions > 0, "{name}: nothing preempted");
+        }
+        if spec.state.is_some() {
+            if sched.speculative {
+                assert!(coverage.saved > 0, "{name}: no state saved from a slot");
+            }
+            if name.starts_with("tight") {
+                assert!(coverage.stripped > 0, "{name}: no snapshot taken back");
+            }
         }
         if name.starts_with("tiered") {
             assert!(
