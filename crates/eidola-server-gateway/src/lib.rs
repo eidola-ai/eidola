@@ -82,9 +82,9 @@ pub struct AppStateInner {
     /// The account service's origin, published at `GET /v1/accounts`; `None`
     /// answers `503`.
     pub accounts_base_url: Option<String>,
-    /// The keys an issuance authorization must be signed by; `None` answers
+    /// The keys an issuance authorization must be made under; `None` answers
     /// every issuance `503`.
-    pub issuance_authorities: Option<eidola_common::issuance_authorization::AuthorityKeys>,
+    pub issuance_keys: Option<eidola_common::issuance_authorization::AuthorizationKeys>,
     /// The spends this process is serving right now (`credentials::LiveSpends`).
     pub live_spends: Arc<credentials::LiveSpends>,
 }
@@ -97,7 +97,7 @@ impl AppState {
         credential_master_key: [u8; 32],
         credential_key_cache: credentials::KeyCache,
         accounts_base_url: Option<String>,
-        issuance_authorities: Option<eidola_common::issuance_authorization::AuthorityKeys>,
+        issuance_keys: Option<eidola_common::issuance_authorization::AuthorizationKeys>,
     ) -> Self {
         Self {
             inner: Arc::new(AppStateInner {
@@ -107,7 +107,7 @@ impl AppState {
                 credential_master_key,
                 credential_key_cache,
                 accounts_base_url,
-                issuance_authorities,
+                issuance_keys,
                 live_spends: Arc::default(),
             }),
         }

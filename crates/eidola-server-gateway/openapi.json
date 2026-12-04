@@ -193,7 +193,7 @@
           "Linked"
         ],
         "summary": "`POST /v1/credentials/issue` — sign a blinded issuance request the\naccount service authorized.",
-        "description": "The account service authenticates the account, applies its checks and\ndebits it, then signs an authorization over the issuer key, the credits\nand the digest of the blinded request (`eidola_common::issuance_authorization`).\nThis endpoint checks that signature against `ISSUANCE_AUTHORITY_KEYS`,\nrecomputes the digest from the request presented, and signs under the\nnamed key while it still accepts spends. Nothing is stored: a replay of\none authorization can only be answered for the same commitment, so it\nyields a credential with the same nullifier, which spends once.",
+        "description": "The account service authenticates the account, applies its checks and\ndebits it, then authenticates an authorization over the issuer key, the\ncredits and the digest of the blinded request with HMAC-SHA256\n(`eidola_common::issuance_authorization`). This endpoint checks the tag\nunder the one of `ISSUANCE_AUTHORIZATION_KEYS` the authorization names,\nrecomputes the digest from the request presented, and signs under the\nnamed key while it still accepts spends. Nothing is stored: a replay of\none authorization can only be answered for the same commitment, so it\nyields a credential with the same nullifier, which spends once.",
         "operationId": "issue_credentials",
         "requestBody": {
           "content": {
@@ -227,7 +227,7 @@
             }
           },
           "401": {
-            "description": "The authorization is not signed by an accepted authority over this request",
+            "description": "The authorization is not made under an accepted key for this request",
             "content": {
               "application/json": {
                 "schema": {

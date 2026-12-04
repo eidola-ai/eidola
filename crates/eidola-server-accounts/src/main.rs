@@ -9,9 +9,9 @@
 //! - `STRIPE_API_KEY`: prices, checkout, subscription and portal (absent: `503`)
 //! - `STRIPE_WEBHOOK_SECRET`: the webhook destination's signing secret
 //!   (absent: the webhook route answers `503`)
-//! - `ISSUANCE_SIGNING_KEY`: the 32-byte ed25519 seed issuance
-//!   authorizations are signed with, as 64 hex digits (absent: issuance
-//!   answers `503`); its public key is the gateway's `ISSUANCE_AUTHORITY_KEYS`
+//! - `ISSUANCE_AUTHORIZATION_KEY`: the 32-byte key issuance authorizations
+//!   are made under (HMAC-SHA256), as 64 hex digits (absent: issuance
+//!   answers `503`); the gateway's `ISSUANCE_AUTHORIZATION_KEYS` must hold it
 //! - `TERMS_FEED_BASE_URL`, `TERMS_REFRESH_SECS`, and the static pins
 //!   `TERMS_OF_SERVICE_SHA256` / `PRIVACY_POLICY_SHA256` (`terms`)
 //! - `OTEL_*` and `RUST_LOG` (`telemetry`)
@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 
 use eidola_billing::stripe::StripeClient;
 use eidola_common::env::Env;
-use eidola_common::issuance_authorization::IssuanceSigner;
+use eidola_common::issuance_authorization::AuthorizationKey;
 use eidola_server_accounts::db::{self, RecordRequiredOutcome};
 use eidola_server_accounts::{AppState, credentials, telemetry, terms};
 use tracing::{error, info, warn};
@@ -60,10 +60,10 @@ async fn run(env: &Env) -> Result<(), String> {
         .map_err(|e| format!("invalid {}: {e}", env.name("BIND_ADDR")))?;
     let database_url = optional(env, "DATABASE_URL")
         .ok_or_else(|| format!("{} is required", env.name("DATABASE_URL")))?;
-    let issuance_signer = optional(env, "ISSUANCE_SIGNING_KEY")
+    let issuance_key = optional(env, "ISSUANCE_AUTHORIZATION_KEY")
         .map(|hex| {
-            IssuanceSigner::from_hex(&hex)
-                .map_err(|e| format!("{}: {e}", env.name("ISSUANCE_SIGNING_KEY")))
+            AuthorizationKey::from_hex(&hex)
+                .map_err(|e| format!("{}: {e}", env.name("ISSUANCE_AUTHORIZATION_KEY")))
         })
         .transpose()?;
     let terms_seed = terms::seed_from_env(env)?;
@@ -92,14 +92,14 @@ async fn run(env: &Env) -> Result<(), String> {
             env.name("STRIPE_WEBHOOK_SECRET")
         );
     }
-    match &issuance_signer {
-        Some(signer) => info!(
-            "issuance authorizations are signed by authority key {}",
-            signer.public_key_hex()
+    match &issuance_key {
+        Some(key) => info!(
+            "issuance authorizations are made under key id {}",
+            key.id_hex()
         ),
         None => warn!(
             "{} not set: credential issuance answers 503",
-            env.name("ISSUANCE_SIGNING_KEY")
+            env.name("ISSUANCE_AUTHORIZATION_KEY")
         ),
     }
 
@@ -147,7 +147,7 @@ async fn run(env: &Env) -> Result<(), String> {
     db::spawn_keepalive(pool.clone(), std::time::Duration::from_secs(60));
 
     let state =
-        AppState::new(pool, stripe, issuance_signer, webhook_secret).map_err(|e| e.to_string())?;
+        AppState::new(pool, stripe, issuance_key, webhook_secret).map_err(|e| e.to_string())?;
     let shutdown = eidola_billing::runtime::shutdown_signal().map_err(|e| e.to_string())?;
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await

@@ -37,7 +37,7 @@
 //! > set is `serde_json`, plus `serde_yaml`, `serde` (derive) and
 //! > `unsafe-libyaml` behind the optional `deployment` feature, `base64`
 //! > and `serde` behind the optional `spend-credentials` feature, and
-//! > `ed25519-dalek`, `sha2` and `base64` behind the optional
+//! > `hmac`, `sha2` and `base64` behind the optional
 //! > `issuance-authorization` feature. Any addition needs the same argument
 //! > written down.
 //!
@@ -58,11 +58,11 @@
 //! directly, so one function writes the padded base64url a Token travels as,
 //! and one strict element type and one function refuse every other spelling.
 //! `issuance-authorization` is enabled by the two sides of an issuance
-//! authorization, the account service that signs one and the gateway that
+//! authorization, the account service that makes one and the gateway that
 //! honours it: one function computes the request digest both compare, and one
-//! the message both sign and verify. The gateway already carries
-//! `ed25519-dalek 2` (through `tinfoil-verifier`), `sha2 0.11` and
-//! `base64 0.23`; the account service depends on each itself.
+//! the message both authenticate. Both already carry `hmac 0.13` (the
+//! gateway through `hkdf`, the account service through `eidola-billing`),
+//! `sha2 0.11` and `base64 0.23`.
 //!
 //! `serde_json` qualifies on both counts: every consumer (app-core, gateway,
 //! inference node, gui; cli via app-core) already carries it, so admitting it

@@ -22,7 +22,7 @@ use eidola_billing::BillingError;
 use eidola_billing::runtime::DatabaseHealth;
 use eidola_billing::store::Store;
 use eidola_billing::stripe::StripeClient;
-use eidola_common::issuance_authorization::IssuanceSigner;
+use eidola_common::issuance_authorization::AuthorizationKey;
 use tokio::net::TcpListener;
 use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -53,7 +53,7 @@ pub struct AppStateInner {
     pub stripe: Option<StripeClient>,
     /// Absent: issuance answers `503` (stored authorizations are still
     /// returned to retries).
-    pub issuance_signer: Option<IssuanceSigner>,
+    pub issuance_key: Option<AuthorizationKey>,
     /// Absent: the webhook route answers `503`.
     pub webhooks: Option<webhooks::Receiver>,
     /// The database's state as this process last found it, shared by the
@@ -65,7 +65,7 @@ impl AppState {
     pub fn new(
         db_pool: deadpool_postgres::Pool,
         stripe: Option<StripeClient>,
-        issuance_signer: Option<IssuanceSigner>,
+        issuance_key: Option<AuthorizationKey>,
         webhook_secret: Option<String>,
     ) -> Result<Self, BillingError> {
         let database = Arc::new(DatabaseHealth::new());
@@ -78,7 +78,7 @@ impl AppState {
             inner: Arc::new(AppStateInner {
                 db_pool,
                 stripe,
-                issuance_signer,
+                issuance_key,
                 webhooks,
                 database,
             }),

@@ -86,7 +86,7 @@ sha2 = { version = "0.11", features = ["zeroize"] }
 
 # Shared client/server contract logic (pricing formula; `spend-credentials`: the
 # one spelling of a request's `credentials` member, and the ACT parameter `L`;
-# `issuance-authorization`: the account service's signed issuance grant)
+# `issuance-authorization`: the account service's issuance authorization)
 eidola-common = { path = "../eidola-common", features = ["spend-credentials", "issuance-authorization"] }
 
 # Attestation verification of the engine deployments, on every handshake

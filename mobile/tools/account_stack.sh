@@ -34,10 +34,9 @@ SHIM_PORT=18446
 BILLING_FRONT_PORT=18447
 MEASUREMENT="$(printf '5e%.0s' $(seq 48))"
 HOST_DATA="$(printf '0%.0s' $(seq 64))"
-# Development only, not secrets: the account service's issuance-authorization seed and its public
-# half, the key the gateway accepts authorizations under.
-ISSUANCE_SIGNING_KEY="$(printf '11%.0s' $(seq 32))"
-ISSUANCE_AUTHORITY_KEYS=d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737
+# Development only, not a secret: the issuance authorization key the account service makes
+# authorizations under and the gateway accepts them under.
+ISSUANCE_AUTHORIZATION_KEY="$(printf '11%.0s' $(seq 32))"
 
 if [[ "$CMD" == down ]]; then
   [[ -f "$DIR/pids" ]] && while read -r pid; do kill "$pid" 2>/dev/null || true; done <"$DIR/pids"
@@ -80,7 +79,7 @@ case ",localhost,127.0.0.1,$NAMES," in *",$ADDRESS,"*) ;; *) NAMES="$NAMES,$ADDR
 env -i PATH="$PATH" HOME="$HOME" \
   DATABASE_URL="$DATABASE_URL" DATABASE_SSL_CERT="$DATABASE_SSL_CERT" \
   BIND_ADDR="127.0.0.1:$BILLING_PORT" \
-  ISSUANCE_SIGNING_KEY="$ISSUANCE_SIGNING_KEY" \
+  ISSUANCE_AUTHORIZATION_KEY="$ISSUANCE_AUTHORIZATION_KEY" \
   TERMS_OF_SERVICE_SHA256="$(sha256 "$ROOT/www/pages/terms.md" | cut -d' ' -f1)" \
   TERMS_OF_SERVICE_URL=https://www.eidola.ai/terms/ \
   PRIVACY_POLICY_SHA256="$(sha256 "$ROOT/www/pages/privacy.md" | cut -d' ' -f1)" \
@@ -106,7 +105,7 @@ env -i PATH="$PATH" HOME="$HOME" \
   BIND_ADDR="127.0.0.1:$GATEWAY_PORT" \
   ENGINE_TOKEN=dev-engine-token-not-a-secret \
   ACCOUNTS_BASE_URL="https://$ADDRESS:$BILLING_FRONT_PORT" \
-  ISSUANCE_AUTHORITY_KEYS="$ISSUANCE_AUTHORITY_KEYS" \
+  ISSUANCE_AUTHORIZATION_KEYS="$ISSUANCE_AUTHORIZATION_KEY" \
   "$BIN/eidola-server-gateway" >"$DIR/gateway.log" 2>&1 &
 echo $! >>"$DIR/pids"
 wait_port "$GATEWAY_PORT"

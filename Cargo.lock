@@ -3259,7 +3259,7 @@ name = "eidola-common"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
- "ed25519-dalek 2.2.0",
+ "hmac 0.13.0",
  "serde",
  "serde_json",
  "serde_yaml",

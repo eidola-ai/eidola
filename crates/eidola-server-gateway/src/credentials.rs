@@ -1543,9 +1543,10 @@ pub async fn list_keys(
 /// account service authorized.
 ///
 /// The account service authenticates the account, applies its checks and
-/// debits it, then signs an authorization over the issuer key, the credits
-/// and the digest of the blinded request (`eidola_common::issuance_authorization`).
-/// This endpoint checks that signature against `ISSUANCE_AUTHORITY_KEYS`,
+/// debits it, then authenticates an authorization over the issuer key, the
+/// credits and the digest of the blinded request with HMAC-SHA256
+/// (`eidola_common::issuance_authorization`). This endpoint checks the tag
+/// under the one of `ISSUANCE_AUTHORIZATION_KEYS` the authorization names,
 /// recomputes the digest from the request presented, and signs under the
 /// named key while it still accepts spends. Nothing is stored: a replay of
 /// one authorization can only be answered for the same commitment, so it
@@ -1558,7 +1559,7 @@ pub async fn list_keys(
     responses(
         (status = 200, description = "Credential issued", body = IssueCredentialsResponse),
         (status = 400, description = "Malformed request or authorization", body = crate::types::ErrorResponse),
-        (status = 401, description = "The authorization is not signed by an accepted authority over this request", body = crate::types::ErrorResponse),
+        (status = 401, description = "The authorization is not made under an accepted key for this request", body = crate::types::ErrorResponse),
         (status = 409, description = "The named issuer key no longer accepts spends", body = crate::types::ErrorResponse),
         (status = 503, description = "Issuance is not configured, or the named issuer key is not held yet; try again", body = crate::types::ErrorResponse),
     )
@@ -1583,7 +1584,7 @@ async fn issue(
     request: IssueCredentialsRequest,
     outcome: &mut &'static str,
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
-    let Some(authorities) = state.issuance_authorities.as_ref() else {
+    let Some(keys) = state.issuance_keys.as_ref() else {
         *outcome = "unconfigured";
         return Err(ServerError::ServiceUnavailable(
             "credential issuance is not configured".to_string(),
@@ -1609,12 +1610,12 @@ async fn issue(
     })?;
 
     authorization
-        .verify(authorities, &issuance_cbor)
+        .verify(keys, &issuance_cbor)
         .map_err(|e| match e {
             AuthorizationError::Malformed => ServerError::BadRequest {
                 message: "malformed issuance authorization".to_string(),
             },
-            AuthorizationError::UnknownAuthority | AuthorizationError::BadSignature => {
+            AuthorizationError::UnknownKey | AuthorizationError::BadTag => {
                 *outcome = "unauthorized";
                 ServerError::Unauthorized {
                     message: "issuance authorization does not cover this request".to_string(),
@@ -4381,13 +4382,13 @@ pub(crate) mod tests {
     // --- Issuance relayed with an authorization ---
 
     use eidola_common::issuance_authorization::{
-        AuthorityKeys, IssuanceSigner, issuance_request_digest,
+        AuthorizationKey, AuthorizationKeys, issuance_request_digest,
     };
 
-    /// A gateway state holding `keys` that accepts authorizations from
-    /// `authorities`, whose database is unreachable: issuance under a cached
+    /// A gateway state holding `keys` that accepts authorizations made under
+    /// `accepted`, whose database is unreachable: issuance under a cached
     /// key must not need it.
-    fn issuing_state(keys: Cache, authorities: Option<&IssuanceSigner>) -> AppState {
+    fn issuing_state(keys: Cache, accepted: Option<&AuthorizationKey>) -> AppState {
         let pool = db::create_pool(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
@@ -4401,7 +4402,7 @@ pub(crate) mod tests {
             [0u8; 32],
             Arc::new(RwLock::new(keys)),
             None,
-            authorities.map(|signer| AuthorityKeys::parse(&signer.public_key_hex()).unwrap()),
+            accepted.map(|key| AuthorizationKeys::from(key.clone())),
         )
     }
 
@@ -4413,11 +4414,19 @@ pub(crate) mod tests {
         (pre, request, cbor)
     }
 
-    /// What the account service returns for `cbor`: `signer`'s authorization
+    /// What the account service returns for `cbor`: `authorization_key`'s authorization
     /// of `credits` under `key_hash`.
-    fn authorize(signer: &IssuanceSigner, key_hash: [u8; 32], credits: i64, cbor: &[u8]) -> String {
+    fn authorize(
+        authorization_key: &AuthorizationKey,
+        key_hash: [u8; 32],
+        credits: i64,
+        cbor: &[u8],
+    ) -> String {
         let digest = issuance_request_digest(cbor, credits, &hex::encode(key_hash));
-        signer.sign(key_hash, credits, digest).unwrap().encode()
+        authorization_key
+            .authorize(key_hash, credits, digest)
+            .unwrap()
+            .encode()
     }
 
     /// Run `test` on a thread whose stack holds the issuer key's `Params`.
@@ -4459,17 +4468,17 @@ pub(crate) mod tests {
     #[test]
     fn an_authorized_request_completes_to_the_credential_the_client_asked_for() {
         run_on_large_stack(|| async {
-            let signer = IssuanceSigner::from_seed(&[7; 32]);
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
             let (pre, request, cbor) = blinded_request(&keys[&key_hash]);
             let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
             let public = PublicKey::from_cbor(&keys[&key_hash].public_key).unwrap();
-            let state = issuing_state(keys, Some(&signer));
+            let state = issuing_state(keys, Some(&authorization_key));
 
             let (result, outcome) = relayed(
                 &state,
-                relay(&cbor, authorize(&signer, key_hash, 250, &cbor)),
+                relay(&cbor, authorize(&authorization_key, key_hash, 250, &cbor)),
             )
             .await;
             let response = result.unwrap();
@@ -4491,14 +4500,14 @@ pub(crate) mod tests {
     #[test]
     fn a_replayed_authorization_yields_a_credential_with_the_same_nullifier() {
         run_on_large_stack(|| async {
-            let signer = IssuanceSigner::from_seed(&[7; 32]);
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
             let (pre, request, cbor) = blinded_request(&keys[&key_hash]);
             let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
             let public = PublicKey::from_cbor(&keys[&key_hash].public_key).unwrap();
-            let state = issuing_state(keys, Some(&signer));
-            let authorization = authorize(&signer, key_hash, 100, &cbor);
+            let state = issuing_state(keys, Some(&authorization_key));
+            let authorization = authorize(&authorization_key, key_hash, 100, &cbor);
 
             let mut nullifiers = Vec::new();
             for _ in 0..2 {
@@ -4523,16 +4532,19 @@ pub(crate) mod tests {
     #[test]
     fn an_authorization_for_another_request_is_refused() {
         run_on_large_stack(|| async {
-            let signer = IssuanceSigner::from_seed(&[7; 32]);
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
             let (_, _, paid_for) = blinded_request(&keys[&key_hash]);
             let (_, _, presented) = blinded_request(&keys[&key_hash]);
-            let state = issuing_state(keys, Some(&signer));
+            let state = issuing_state(keys, Some(&authorization_key));
 
             let (result, outcome) = relayed(
                 &state,
-                relay(&presented, authorize(&signer, key_hash, 100, &paid_for)),
+                relay(
+                    &presented,
+                    authorize(&authorization_key, key_hash, 100, &paid_for),
+                ),
             )
             .await;
             assert!(matches!(result, Err(ServerError::Unauthorized { .. })));
@@ -4541,18 +4553,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_authorization_from_an_unknown_authority_is_refused() {
+    fn an_authorization_under_an_unknown_key_is_refused() {
         run_on_large_stack(|| async {
-            let trusted = IssuanceSigner::from_seed(&[7; 32]);
-            let stranger = IssuanceSigner::from_seed(&[8; 32]);
+            let accepted_key = AuthorizationKey::from_bytes([7; 32]);
+            let unknown_key = AuthorizationKey::from_bytes([8; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
             let (_, _, cbor) = blinded_request(&keys[&key_hash]);
-            let state = issuing_state(keys, Some(&trusted));
+            let state = issuing_state(keys, Some(&accepted_key));
 
             let (result, outcome) = relayed(
                 &state,
-                relay(&cbor, authorize(&stranger, key_hash, 100, &cbor)),
+                relay(&cbor, authorize(&unknown_key, key_hash, 100, &cbor)),
             )
             .await;
             assert!(matches!(result, Err(ServerError::Unauthorized { .. })));
@@ -4563,17 +4575,17 @@ pub(crate) mod tests {
     #[test]
     fn a_key_that_no_longer_accepts_spends_issues_nothing() {
         run_on_large_stack(|| async {
-            let signer = IssuanceSigner::from_seed(&[7; 32]);
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             // Past accept_until, still inside retention: held, but a
             // credential signed under it could never be spent.
             let key_hash = add_key(&mut keys, SystemTime::now() - Duration::from_secs(60));
             let (_, _, cbor) = blinded_request(&keys[&key_hash]);
-            let state = issuing_state(keys, Some(&signer));
+            let state = issuing_state(keys, Some(&authorization_key));
 
             let (result, outcome) = relayed(
                 &state,
-                relay(&cbor, authorize(&signer, key_hash, 100, &cbor)),
+                relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
             )
             .await;
             assert!(matches!(result, Err(ServerError::Conflict { .. })));
@@ -4582,9 +4594,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn issuance_without_authorities_is_unavailable() {
+    fn issuance_without_authorization_keys_is_unavailable() {
         run_on_large_stack(|| async {
-            let signer = IssuanceSigner::from_seed(&[7; 32]);
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
             let (_, _, cbor) = blinded_request(&keys[&key_hash]);
@@ -4592,7 +4604,7 @@ pub(crate) mod tests {
 
             let (result, outcome) = relayed(
                 &state,
-                relay(&cbor, authorize(&signer, key_hash, 100, &cbor)),
+                relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
             )
             .await;
             assert!(matches!(result, Err(ServerError::ServiceUnavailable(_))));

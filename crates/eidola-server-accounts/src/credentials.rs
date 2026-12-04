@@ -251,7 +251,7 @@ async fn issue(
             }
         })?;
 
-    let Some(signer) = state.issuance_signer.as_ref() else {
+    let Some(authorization_key) = state.issuance_key.as_ref() else {
         *outcome = "unconfigured";
         return Err(ServerError::ServiceUnavailable(
             "credential issuance is not configured".to_string(),
@@ -260,8 +260,8 @@ async fn issue(
     // An issuing key's id is the hex SHA-256 the schema holds it to.
     let key_id = eidola_common::issuance_authorization::decode_hex_32(&request.issuer_key_id)
         .ok_or_else(|| ServerError::Internal("issuer key id is not 32 bytes of hex".into()))?;
-    let authorization = signer
-        .sign(key_id, request.credits, digest)
+    let authorization = authorization_key
+        .authorize(key_id, request.credits, digest)
         .map_err(|_| ServerError::Internal("issuance authorization failed".into()))?;
 
     // The decision that debits, under the account lock: an attempt under the

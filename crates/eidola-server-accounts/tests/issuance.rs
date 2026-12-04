@@ -12,7 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::{Manager, Pool};
 use eidola_common::issuance_authorization::{
-    AuthorityKeys, AuthorizationError, IssuanceAuthorization, IssuanceSigner,
+    AuthorizationError, AuthorizationKey, AuthorizationKeys, IssuanceAuthorization,
 };
 use eidola_server_accounts::AppState;
 use eidola_server_accounts::credentials::RETENTION_PAST_ACCEPT;
@@ -211,9 +211,9 @@ async fn post_issuance(
     )
 }
 
-/// Issuance through the endpoint: the authorization verifies for the
-/// gateway's authority keys over exactly the request and amount the client
-/// sent, under the key it named, and for no other request or authority; a
+/// Issuance through the endpoint: the authorization verifies under the
+/// gateway's authorization keys for exactly the request and amount the client
+/// sent, under the issuer key it named, and for no other request or key; a
 /// retry under the same idempotency key is answered with the stored
 /// authorization and not debited again; a mismatched retry, a key that has
 /// stopped issuing and one that does not issue yet are refused before any
@@ -223,9 +223,9 @@ async fn post_issuance(
 fn an_issuance_is_authorized_once_debited_once_and_verifies_only_for_its_request() {
     on_large_stack(|| async {
         let db = TestDb::new().await;
-        let signer = IssuanceSigner::from_seed(&[0x11; 32]);
-        let authorities = AuthorityKeys::parse(&signer.public_key_hex()).unwrap();
-        let state = AppState::new(db.pool.clone(), None, Some(signer), None).unwrap();
+        let key = AuthorizationKey::from_bytes([0x11; 32]);
+        let accepted = AuthorizationKeys::from(key.clone());
+        let state = AppState::new(db.pool.clone(), None, Some(key), None).unwrap();
         let account = db.funded_account(5_000).await;
         let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
         let params = Params::new("eidola", "test", "issuance", "1");
@@ -238,24 +238,23 @@ fn an_issuance_is_authorized_once_debited_once_and_verifies_only_for_its_request
         assert_eq!(first["credits"], 1_000);
         assert_eq!(db.balance(account).await, 4_000);
 
-        // What the gateway checks: this authority, this request, this amount,
-        // this key.
+        // What the gateway checks: this authorization key, this request, this
+        // amount, this issuer key.
         let authorization =
             IssuanceAuthorization::decode(first["authorization"].as_str().unwrap()).unwrap();
-        authorization.verify(&authorities, &cbor).unwrap();
+        authorization.verify(&accepted, &cbor).unwrap();
         assert_eq!(hex::encode(authorization.issuer_key_id()), key_id);
         assert_eq!(authorization.credits(), 1_000);
-        // Not for another client's request, and not for another authority.
+        // Not for another client's request, and not under another key.
         let other = blinded_request(&params);
         assert_eq!(
-            authorization.verify(&authorities, &other),
-            Err(AuthorizationError::BadSignature)
+            authorization.verify(&accepted, &other),
+            Err(AuthorizationError::BadTag)
         );
-        let stranger =
-            AuthorityKeys::parse(&IssuanceSigner::from_seed(&[0x22; 32]).public_key_hex()).unwrap();
+        let stranger = AuthorizationKeys::from(AuthorizationKey::from_bytes([0x22; 32]));
         assert_eq!(
             authorization.verify(&stranger, &cbor),
-            Err(AuthorizationError::UnknownAuthority)
+            Err(AuthorizationError::UnknownKey)
         );
 
         // The same request again: the same authorization, no second debit.
@@ -298,10 +297,10 @@ fn an_issuance_is_authorized_once_debited_once_and_verifies_only_for_its_request
     });
 }
 
-/// Without a signing key nothing is debited: issuance answers `503`.
+/// Without an authorization key nothing is debited: issuance answers `503`.
 #[test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
-fn issuance_without_a_signing_key_debits_nothing() {
+fn issuance_without_an_authorization_key_debits_nothing() {
     on_large_stack(|| async {
         let db = TestDb::new().await;
         let state = AppState::new(db.pool.clone(), None, None, None).unwrap();

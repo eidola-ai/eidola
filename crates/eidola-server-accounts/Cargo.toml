@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 eidola-billing = { path = "../eidola-billing" }
 # `env`: the environment read under `EIDOLA_ENV_PREFIX`;
-# `issuance-authorization`: the authorization this server signs and the
+# `issuance-authorization`: the authorization this server makes and the
 # gateway honours; `spend-credentials`: the ACT parameter `L` an issuance
 # amount must fit.
 eidola-common = { path = "../eidola-common", features = ["issuance-authorization", "spend-credentials"] }

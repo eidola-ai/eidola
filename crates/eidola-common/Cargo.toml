@@ -43,16 +43,16 @@ base64 = { version = "0.23", optional = true }
 # `measure-enclave`, its only readers, depend on `sha2 0.11` themselves.
 toml = { version = "1", optional = true }
 sha2 = { version = "0.11", optional = true }
-# `issuance_authorization`: the signed authorization an account service gives
-# a client for one issuance, and the request digest it covers. Optional,
-# enabled only by the gateway and the account service, the two sides of that
-# authorization; the gateway already carries `ed25519-dalek 2` (through
-# `tinfoil-verifier`), `sha2 0.11` and `base64 0.23`, and the account service
-# depends on all three itself.
-ed25519-dalek = { version = "2", optional = true }
+# `issuance_authorization`: the authorization an account service gives a
+# client for one issuance (HMAC-SHA256), and the request digest it covers.
+# Optional, enabled only by the gateway and the account service, the two
+# sides of that authorization; both already carry `hmac 0.13` (the gateway
+# through `hkdf`, the account service through `eidola-billing`),
+# `sha2 0.11` and `base64 0.23`.
+hmac = { version = "0.13", optional = true }
 
 [features]
 deployment = ["dep:serde_yaml", "dep:serde", "dep:unsafe-libyaml", "dep:sha2"]
 spend-credentials = ["dep:base64", "dep:serde"]
 catalog = ["dep:toml", "dep:sha2", "dep:serde"]
-issuance-authorization = ["dep:ed25519-dalek", "dep:sha2", "dep:base64"]
+issuance-authorization = ["dep:hmac", "dep:sha2", "dep:base64"]

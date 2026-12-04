@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
 use eidola_common::env::Env;
-use eidola_common::issuance_authorization::AuthorityKeys;
+use eidola_common::issuance_authorization::AuthorizationKeys;
 use eidola_server_gateway::AppState;
 use eidola_server_gateway::backend::Catalog;
 use eidola_server_gateway::credentials;
@@ -29,8 +29,8 @@ struct Config {
     /// (`ACCOUNTS_BASE_URL`).
     accounts_base_url: Option<String>,
     /// The keys issuance authorizations are checked against
-    /// (`ISSUANCE_AUTHORITY_KEYS`).
-    issuance_authorities: Option<AuthorityKeys>,
+    /// (`ISSUANCE_AUTHORIZATION_KEYS`).
+    issuance_keys: Option<AuthorizationKeys>,
     /// The bearer token Eidola's inference nodes verify (`ENGINE_TOKEN`).
     /// Required when this build pins an engine deployment.
     engine_token: Option<String>,
@@ -66,12 +66,12 @@ impl Config {
             })
             .transpose()?;
 
-        let issuance_authorities = env
-            .var("ISSUANCE_AUTHORITY_KEYS")
+        let issuance_keys = env
+            .var("ISSUANCE_AUTHORIZATION_KEYS")
             .filter(|s| !s.is_empty())
             .map(|raw| {
-                AuthorityKeys::parse(&raw)
-                    .map_err(|e| format!("{}: {e}", env.name("ISSUANCE_AUTHORITY_KEYS")))
+                AuthorizationKeys::parse(&raw)
+                    .map_err(|e| format!("{}: {e}", env.name("ISSUANCE_AUTHORIZATION_KEYS")))
             })
             .transpose()?;
 
@@ -107,7 +107,7 @@ impl Config {
             database_ssl_cert,
             credential_master_key,
             accounts_base_url,
-            issuance_authorities,
+            issuance_keys,
             engine_token,
             engine_placement_refresh,
         })
@@ -168,13 +168,13 @@ pub async fn run(
             env.name("ACCOUNTS_BASE_URL")
         );
     }
-    match &config.issuance_authorities {
+    match &config.issuance_keys {
         Some(keys) => info!(target: "eidola_server_gateway",
-            "credential issuance accepts {} authority key(s)", keys.len()
+            "credential issuance accepts authorization key id(s) {}", keys.ids_hex().join(", ")
         ),
         None => warn!(target: "eidola_server_gateway",
             "{} not set: credential issuance answers 503",
-            env.name("ISSUANCE_AUTHORITY_KEYS")
+            env.name("ISSUANCE_AUTHORIZATION_KEYS")
         ),
     }
 
@@ -272,7 +272,7 @@ pub async fn run(
         config.credential_master_key,
         credential_key_cache,
         config.accounts_base_url,
-        config.issuance_authorities,
+        config.issuance_keys,
     );
 
     // Verify that this server's clock agrees with the database clock

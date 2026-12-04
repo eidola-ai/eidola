@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Exercise development orchestration without a daemon, model or real account."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -144,19 +143,16 @@ class ComposeContract(unittest.TestCase):
         self.assertIn('"' + shim["environment"]["DEV_HOST_DATA"] + '"', local)
         self.assertEqual(gateway["command"], ["local-gateway"])
 
-    @unittest.skipUnless(importlib.util.find_spec("cryptography"), "needs the cryptography package")
-    def test_account_service_signs_for_the_authority_the_gateway_trusts(self):
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    def test_the_gateway_accepts_the_account_services_authorization_key(self):
         config = json.loads(subprocess.check_output(
             ["docker", "compose", "--profile", "*", "config", "--format", "json"], cwd=ROOT,
-            env={k: v for k, v in os.environ.items() if k not in ("ISSUANCE_SIGNING_KEY", "ISSUANCE_AUTHORITY_KEYS", "ACCOUNTS_BASE_URL")},
+            env={k: v for k, v in os.environ.items() if k not in ("ISSUANCE_AUTHORIZATION_KEY", "ISSUANCE_AUTHORIZATION_KEYS", "ACCOUNTS_BASE_URL")},
         ))
         accounts = config["services"]["accounts"]
         gateway = config["services"]["gateway"]
-        seed = bytes.fromhex(accounts["environment"]["ISSUANCE_SIGNING_KEY"])
-        public = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-        self.assertEqual(gateway["environment"]["ISSUANCE_AUTHORITY_KEYS"], public.hex())
+        key = accounts["environment"]["ISSUANCE_AUTHORIZATION_KEY"]
+        self.assertEqual(len(bytes.fromhex(key)), 32)
+        self.assertEqual(gateway["environment"]["ISSUANCE_AUTHORIZATION_KEYS"], key)
         published = accounts["ports"][0]
         self.assertEqual(gateway["environment"]["ACCOUNTS_BASE_URL"], f"http://localhost:{published['published']}")
         self.assertNotIn("STRIPE_API_KEY", gateway["environment"])

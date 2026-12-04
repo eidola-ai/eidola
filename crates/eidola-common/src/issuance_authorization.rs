@@ -3,24 +3,32 @@
 //!
 //! Issuance is split across two servers. The account service authenticates
 //! the account, applies its rules (terms, closure, balance), debits it, and
-//! signs an **issuance authorization**: an ed25519 signature over the issuer
-//! key, the credit amount and a digest of the client's exact issuance request.
-//! The client relays it, with that request, to the gateway, which checks the
-//! signature against the authority keys it is configured with, recomputes the
-//! digest from the request it was given, and signs the credential. The issuer
-//! key never leaves the gateway, and the gateway never sees the account.
+//! issues an **issuance authorization**: an HMAC-SHA256 tag over the issuer
+//! key, the credit amount and a digest of the client's exact issuance
+//! request. The client relays it, with that request, to the gateway, which
+//! checks the tag under the authorization keys it is configured with,
+//! recomputes the digest from the request it was given, and signs the
+//! credential. The issuer key never leaves the gateway, and the gateway never
+//! sees the account.
+//!
+//! **Why a MAC and not a signature.** The gateway, the only verifier, already
+//! holds every issuer key and could mint credit without any authorization, so
+//! keeping the authorizing key from it would protect nothing. A shared key
+//! makes the authorization as strong as SHA-256, which a quantum computer
+//! does not break, rather than adding a dependence on elliptic curves.
 //!
 //! **A replayed authorization is harmless.** The digest pins the client's
 //! commitment ([`issuance_request_digest`] covers the whole CBOR request), so
-//! the only request an authorization admits is the one it was signed for, and
-//! signing that request again under the same key yields a credential with the
-//! same nullifier: whoever presents it twice holds two credentials of which
-//! only one can ever be spent. So the gateway keeps no record of which
+//! the only request an authorization admits is the one it was made for, and
+//! signing that request again under the same issuer key yields a credential
+//! with the same nullifier: whoever presents it twice holds two credentials of
+//! which only one can ever be spent. So the gateway keeps no record of which
 //! authorizations it has honoured, and the account service can return a
 //! stored authorization to every retry of a paid issuance.
 //!
 //! Both servers link this module (behind the `issuance-authorization`
-//! feature), so the digest and the signed message are one implementation.
+//! feature), so the digest and the authenticated message are one
+//! implementation.
 //!
 //! # Wire form
 //!
@@ -28,26 +36,39 @@
 //! of [`ENCODED_LEN`] bytes:
 //!
 //! ```text
-//! version (1) ‖ authority public key (32) ‖ issuer key id (32)
-//!   ‖ credits (8, big-endian, positive) ‖ request digest (32) ‖ signature (64)
+//! version (1) ‖ authorization key id (8) ‖ issuer key id (32)
+//!   ‖ credits (8, big-endian, positive) ‖ request digest (32) ‖ tag (32)
 //! ```
 //!
-//! The signature is over [`signed_message`]: a domain label followed by the
-//! issuer key id, the credits and the request digest, exactly as encoded.
+//! The tag is HMAC-SHA256, under the key the key id names, over a domain
+//! label followed by every byte before the tag. A key id is the head of a
+//! hash of its key ([`AuthorizationKey::id`]): it says which configured key
+//! to check under, and nothing about the key.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use hmac::{KeyInit, Mac};
 use sha2::{Digest, Sha256};
+
+type HmacSha256 = hmac::Hmac<Sha256>;
 
 /// The wire form's version byte.
 pub const VERSION: u8 = 1;
 
-/// Length of the decoded wire form, in bytes.
-pub const ENCODED_LEN: usize = 1 + 32 + 32 + 8 + 32 + 64;
+/// Length of an authorization key id, in bytes.
+pub const KEY_ID_LEN: usize = 8;
 
-/// Domain label at the head of every signed message.
-const SIGNED_LABEL: &[u8] = b"eidola/issuance-authorization/v1";
+/// Length of the decoded wire form, in bytes.
+pub const ENCODED_LEN: usize = 1 + KEY_ID_LEN + 32 + 8 + 32 + 32;
+
+/// Where the tag starts in the decoded wire form.
+const TAG_AT: usize = ENCODED_LEN - 32;
+
+/// Domain label at the head of every authenticated message.
+const MAC_LABEL: &[u8] = b"eidola/issuance-authorization/v1";
+
+/// Domain label at the head of every key id's hash.
+const KEY_ID_LABEL: &[u8] = b"eidola/issuance-authorization-key-id/v1";
 
 /// Domain label at the head of every request digest.
 const DIGEST_LABEL: &[u8] = b"eidola-issuance-request-v1";
@@ -55,8 +76,8 @@ const DIGEST_LABEL: &[u8] = b"eidola-issuance-request-v1";
 /// The digest an issuance is identified by: SHA-256 over a version tag, the
 /// CBOR issuance request (length-prefixed), the credit amount and the issuer
 /// key id (hex, as the client names it). The account service matches an
-/// idempotent retry on it and signs it into the authorization; the gateway
-/// recomputes it from the request it is asked to sign.
+/// idempotent retry on it and authenticates it in the authorization; the
+/// gateway recomputes it from the request it is asked to sign.
 pub fn issuance_request_digest(
     issuance_cbor: &[u8],
     credits: i64,
@@ -71,39 +92,25 @@ pub fn issuance_request_digest(
     h.finalize().into()
 }
 
-/// The bytes an authorization's signature covers.
-pub fn signed_message(
-    issuer_key_id: &[u8; 32],
-    credits: i64,
-    request_digest: &[u8; 32],
-) -> Vec<u8> {
-    let mut message = Vec::with_capacity(SIGNED_LABEL.len() + 32 + 8 + 32);
-    message.extend_from_slice(SIGNED_LABEL);
-    message.extend_from_slice(issuer_key_id);
-    message.extend_from_slice(&credits.to_be_bytes());
-    message.extend_from_slice(request_digest);
-    message
-}
-
 /// Why an authorization was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthorizationError {
     /// Not the wire form: bad base64url, wrong length or version, or a
     /// credit amount that is not positive.
     Malformed,
-    /// Signed by a key that is not one of the configured authorities.
-    UnknownAuthority,
-    /// The signature does not verify, or it does not cover the request it
-    /// was presented with.
-    BadSignature,
+    /// Made under a key that is not one of the configured authorization keys.
+    UnknownKey,
+    /// The tag does not verify, or it does not cover the request it was
+    /// presented with.
+    BadTag,
 }
 
 impl std::fmt::Display for AuthorizationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Malformed => "malformed issuance authorization",
-            Self::UnknownAuthority => "issuance authorization from an unknown authority",
-            Self::BadSignature => "issuance authorization does not verify for this request",
+            Self::UnknownKey => "issuance authorization under an unknown key",
+            Self::BadTag => "issuance authorization does not verify for this request",
         })
     }
 }
@@ -114,11 +121,11 @@ impl std::error::Error for AuthorizationError {}
 /// [`IssuanceAuthorization::verify`] checks what it says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuanceAuthorization {
-    authority: [u8; 32],
+    key_id: [u8; KEY_ID_LEN],
     issuer_key_id: [u8; 32],
     credits: i64,
     request_digest: [u8; 32],
-    signature: [u8; 64],
+    tag: [u8; 32],
 }
 
 impl IssuanceAuthorization {
@@ -135,29 +142,29 @@ impl IssuanceAuthorization {
         if bytes.len() != ENCODED_LEN || bytes[0] != VERSION {
             return Err(AuthorizationError::Malformed);
         }
-        let take = |at: usize| -> [u8; 32] { bytes[at..at + 32].try_into().expect("32 bytes") };
-        let credits = i64::from_be_bytes(bytes[65..73].try_into().expect("8 bytes"));
+        let at = 1 + KEY_ID_LEN;
+        let credits = i64::from_be_bytes(bytes[at + 32..at + 40].try_into().expect("8 bytes"));
         if credits <= 0 {
             return Err(AuthorizationError::Malformed);
         }
         Ok(Self {
-            authority: take(1),
-            issuer_key_id: take(33),
+            key_id: bytes[1..at].try_into().expect("key id"),
+            issuer_key_id: bytes[at..at + 32].try_into().expect("32 bytes"),
             credits,
-            request_digest: take(73),
-            signature: bytes[105..].try_into().expect("64 bytes"),
+            request_digest: bytes[at + 40..TAG_AT].try_into().expect("32 bytes"),
+            tag: bytes[TAG_AT..].try_into().expect("32 bytes"),
         })
     }
 
     /// The decoded wire form.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(ENCODED_LEN);
-        out.push(VERSION);
-        out.extend_from_slice(&self.authority);
-        out.extend_from_slice(&self.issuer_key_id);
-        out.extend_from_slice(&self.credits.to_be_bytes());
-        out.extend_from_slice(&self.request_digest);
-        out.extend_from_slice(&self.signature);
+        let mut out = authenticated_fields(
+            &self.key_id,
+            &self.issuer_key_id,
+            self.credits,
+            &self.request_digest,
+        );
+        out.extend_from_slice(&self.tag);
         out
     }
 
@@ -177,59 +184,87 @@ impl IssuanceAuthorization {
         self.credits
     }
 
-    /// Check this authorization for `issuance_cbor`: it must be signed by one
-    /// of `authorities`, and cover exactly this request (its digest is
-    /// recomputed here from the request, the credits and the issuer key).
+    /// Check this authorization for `issuance_cbor`: its tag must verify
+    /// under the one of `keys` it names, and it must cover exactly this
+    /// request (its digest is recomputed here from the request, the credits
+    /// and the issuer key). The tag is compared in constant time.
     pub fn verify(
         &self,
-        authorities: &AuthorityKeys,
+        keys: &AuthorizationKeys,
         issuance_cbor: &[u8],
     ) -> Result<(), AuthorizationError> {
-        let authority = authorities
+        let key = keys
             .0
             .iter()
-            .find(|key| key.as_bytes() == &self.authority)
-            .ok_or(AuthorizationError::UnknownAuthority)?;
+            .find(|key| key.id() == self.key_id)
+            .ok_or(AuthorizationError::UnknownKey)?;
         let digest =
             issuance_request_digest(issuance_cbor, self.credits, &hex_lower(&self.issuer_key_id));
         if digest != self.request_digest {
-            return Err(AuthorizationError::BadSignature);
+            return Err(AuthorizationError::BadTag);
         }
-        authority
-            .verify_strict(
-                &signed_message(&self.issuer_key_id, self.credits, &self.request_digest),
-                &Signature::from_bytes(&self.signature),
-            )
-            .map_err(|_| AuthorizationError::BadSignature)
+        key.mac(&authenticated_fields(
+            &self.key_id,
+            &self.issuer_key_id,
+            self.credits,
+            &self.request_digest,
+        ))
+        .verify_slice(&self.tag)
+        .map_err(|_| AuthorizationError::BadTag)
     }
 }
 
-/// The account service's signing key.
-pub struct IssuanceSigner(SigningKey);
+/// The wire form up to the tag: every field the tag covers.
+fn authenticated_fields(
+    key_id: &[u8; KEY_ID_LEN],
+    issuer_key_id: &[u8; 32],
+    credits: i64,
+    request_digest: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ENCODED_LEN);
+    out.push(VERSION);
+    out.extend_from_slice(key_id);
+    out.extend_from_slice(issuer_key_id);
+    out.extend_from_slice(&credits.to_be_bytes());
+    out.extend_from_slice(request_digest);
+    out
+}
 
-impl IssuanceSigner {
-    /// The key whose 32-byte seed is `seed`.
-    pub fn from_seed(seed: &[u8; 32]) -> Self {
-        Self(SigningKey::from_bytes(seed))
+/// A 32-byte authorization key, shared by the account service (which makes
+/// authorizations under it) and the gateway (which checks them).
+#[derive(Clone)]
+pub struct AuthorizationKey([u8; 32]);
+
+impl AuthorizationKey {
+    /// The key whose bytes are `key`.
+    pub fn from_bytes(key: [u8; 32]) -> Self {
+        Self(key)
     }
 
-    /// The key whose seed is written as 64 hex digits.
+    /// The key written as 64 hex digits.
     pub fn from_hex(text: &str) -> Result<Self, InvalidKey> {
-        Ok(Self::from_seed(
-            &decode_hex_32(text.trim()).ok_or(InvalidKey)?,
-        ))
+        decode_hex_32(text.trim()).map(Self).ok_or(InvalidKey)
     }
 
-    /// The public key, as 64 lowercase hex digits: the value the gateway's
-    /// authority list names this signer by.
-    pub fn public_key_hex(&self) -> String {
-        hex_lower(self.0.verifying_key().as_bytes())
+    /// This key's id: the first [`KEY_ID_LEN`] bytes of SHA-256 over a domain
+    /// label and the key. Safe to log; it says nothing about the key.
+    pub fn id(&self) -> [u8; KEY_ID_LEN] {
+        let mut h = Sha256::new();
+        h.update(KEY_ID_LABEL);
+        h.update(self.0);
+        let digest: [u8; 32] = h.finalize().into();
+        digest[..KEY_ID_LEN].try_into().expect("key id")
+    }
+
+    /// This key's id as lowercase hex, as both servers log it.
+    pub fn id_hex(&self) -> String {
+        hex_lower(&self.id())
     }
 
     /// Authorize signing the request whose digest is `request_digest`
     /// ([`issuance_request_digest`]) under `issuer_key_id` for `credits`.
     /// Deterministic: the same inputs always give the same authorization.
-    pub fn sign(
+    pub fn authorize(
         &self,
         issuer_key_id: [u8; 32],
         credits: i64,
@@ -238,47 +273,66 @@ impl IssuanceSigner {
         if credits <= 0 {
             return Err(AuthorizationError::Malformed);
         }
-        let signature = self
-            .0
-            .sign(&signed_message(&issuer_key_id, credits, &request_digest));
+        let key_id = self.id();
+        let tag = self
+            .mac(&authenticated_fields(
+                &key_id,
+                &issuer_key_id,
+                credits,
+                &request_digest,
+            ))
+            .finalize()
+            .into_bytes()
+            .into();
         Ok(IssuanceAuthorization {
-            authority: self.0.verifying_key().to_bytes(),
+            key_id,
             issuer_key_id,
             credits,
             request_digest,
-            signature: signature.to_bytes(),
+            tag,
         })
     }
-}
 
-impl std::fmt::Debug for IssuanceSigner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("IssuanceSigner(<redacted>)")
+    /// The MAC over the domain label and `fields`, ready to finalize or
+    /// verify.
+    fn mac(&self, fields: &[u8]) -> HmacSha256 {
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.0)
+            .expect("HMAC takes a key of any length");
+        mac.update(MAC_LABEL);
+        mac.update(fields);
+        mac
     }
 }
 
-/// The authority public keys a gateway honours. More than one only while a
-/// signing key is rotated.
-#[derive(Clone, Debug)]
-pub struct AuthorityKeys(Vec<VerifyingKey>);
+impl std::fmt::Debug for AuthorizationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AuthorizationKey({})", self.id_hex())
+    }
+}
 
-impl AuthorityKeys {
-    /// Parse a comma-separated list of public keys, each 64 hex digits.
-    /// Whitespace around an entry is ignored; an empty list is refused.
+/// The authorization keys a gateway honours. More than one only while the
+/// key is rotated.
+pub struct AuthorizationKeys(Vec<AuthorizationKey>);
+
+impl AuthorizationKeys {
+    /// Parse a comma-separated list of keys, each 64 hex digits. Whitespace
+    /// around an entry is ignored; an empty list is refused.
     pub fn parse(text: &str) -> Result<Self, InvalidKey> {
         let keys = text
             .split(',')
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
-            .map(|entry| {
-                VerifyingKey::from_bytes(&decode_hex_32(entry).ok_or(InvalidKey)?)
-                    .map_err(|_| InvalidKey)
-            })
+            .map(AuthorizationKey::from_hex)
             .collect::<Result<Vec<_>, _>>()?;
         if keys.is_empty() {
             return Err(InvalidKey);
         }
         Ok(Self(keys))
+    }
+
+    /// The configured keys' ids, as lowercase hex.
+    pub fn ids_hex(&self) -> Vec<String> {
+        self.0.iter().map(AuthorizationKey::id_hex).collect()
     }
 
     /// How many keys are configured.
@@ -292,14 +346,26 @@ impl AuthorityKeys {
     }
 }
 
-/// A key that is not 64 hex digits, or not a valid ed25519 public key. Says
-/// nothing about the value.
+impl From<AuthorizationKey> for AuthorizationKeys {
+    /// The list holding only `key`.
+    fn from(key: AuthorizationKey) -> Self {
+        Self(vec![key])
+    }
+}
+
+impl std::fmt::Debug for AuthorizationKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter()).finish()
+    }
+}
+
+/// A key that is not 64 hex digits. Says nothing about the value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidKey;
 
 impl std::fmt::Display for InvalidKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("expected an ed25519 key as 64 hex digits")
+        f.write_str("expected a 32-byte key as 64 hex digits")
     }
 }
 
@@ -343,119 +409,147 @@ mod tests {
 
     const KEY_ID: [u8; 32] = [7; 32];
 
-    fn signer(fill: u8) -> IssuanceSigner {
-        IssuanceSigner::from_seed(&[fill; 32])
+    fn key(fill: u8) -> AuthorizationKey {
+        AuthorizationKey::from_bytes([fill; 32])
     }
 
-    fn authorities(signers: &[&IssuanceSigner]) -> AuthorityKeys {
-        AuthorityKeys::parse(
-            &signers
+    fn keys(fills: &[u8]) -> AuthorizationKeys {
+        AuthorizationKeys::parse(
+            &fills
                 .iter()
-                .map(|s| s.public_key_hex())
+                .map(|fill| hex_lower(&[*fill; 32]))
                 .collect::<Vec<_>>()
                 .join(","),
         )
         .unwrap()
     }
 
-    fn authorize(signer: &IssuanceSigner, cbor: &[u8], credits: i64) -> IssuanceAuthorization {
+    fn authorize(key: &AuthorizationKey, cbor: &[u8], credits: i64) -> IssuanceAuthorization {
         let digest = issuance_request_digest(cbor, credits, &hex_lower(&KEY_ID));
-        signer.sign(KEY_ID, credits, digest).unwrap()
+        key.authorize(KEY_ID, credits, digest).unwrap()
     }
 
     #[test]
     fn an_authorization_round_trips_its_wire_form_and_verifies() {
-        let s = signer(1);
-        let auth = authorize(&s, b"request", 5_000);
+        let k = key(1);
+        let auth = authorize(&k, b"request", 5_000);
         let wire = auth.encode();
         assert_eq!(URL_SAFE_NO_PAD.decode(&wire).unwrap().len(), ENCODED_LEN);
         let parsed = IssuanceAuthorization::decode(&wire).unwrap();
         assert_eq!(parsed, auth);
         assert_eq!(parsed.credits(), 5_000);
         assert_eq!(parsed.issuer_key_id(), KEY_ID);
-        parsed.verify(&authorities(&[&s]), b"request").unwrap();
+        parsed.verify(&keys(&[1]), b"request").unwrap();
     }
 
     #[test]
-    fn signing_is_deterministic() {
-        let s = signer(1);
-        assert_eq!(authorize(&s, b"r", 1), authorize(&s, b"r", 1));
+    fn the_tag_is_hmac_sha256_over_the_label_and_the_fields() {
+        let k = key(1);
+        let bytes = authorize(&k, b"request", 5_000).to_bytes();
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&[1; 32]).unwrap();
+        mac.update(MAC_LABEL);
+        mac.update(&bytes[..TAG_AT]);
+        assert_eq!(&mac.finalize().into_bytes()[..], &bytes[TAG_AT..]);
+    }
+
+    #[test]
+    fn authorizing_is_deterministic() {
+        let k = key(1);
+        assert_eq!(authorize(&k, b"r", 1), authorize(&k, b"r", 1));
     }
 
     #[test]
     fn an_authorization_covers_only_its_own_request() {
-        let s = signer(1);
-        let auth = authorize(&s, b"request", 5_000);
+        let auth = authorize(&key(1), b"request", 5_000);
         assert_eq!(
-            auth.verify(&authorities(&[&s]), b"another request"),
-            Err(AuthorizationError::BadSignature)
+            auth.verify(&keys(&[1]), b"another request"),
+            Err(AuthorizationError::BadTag)
         );
     }
 
     #[test]
-    fn an_unknown_authority_is_refused_and_rotation_accepts_either() {
-        let (old, new) = (signer(1), signer(2));
-        let auth = authorize(&old, b"r", 1);
+    fn an_unknown_key_is_refused_and_rotation_accepts_either() {
+        let auth = authorize(&key(1), b"r", 1);
         assert_eq!(
-            auth.verify(&authorities(&[&new]), b"r"),
-            Err(AuthorizationError::UnknownAuthority)
+            auth.verify(&keys(&[2]), b"r"),
+            Err(AuthorizationError::UnknownKey)
         );
-        auth.verify(&authorities(&[&new, &old]), b"r").unwrap();
+        auth.verify(&keys(&[2, 1]), b"r").unwrap();
     }
 
     #[test]
-    fn an_edited_amount_key_or_signature_does_not_verify() {
-        let s = signer(1);
-        let keys = authorities(&[&s]);
-        let auth = authorize(&s, b"r", 10);
+    fn an_edited_key_id_amount_issuer_key_or_tag_does_not_verify() {
+        let k = key(1);
+        let auth = authorize(&k, b"r", 10);
         let bytes = auth.to_bytes();
-        // credits (last byte of the amount), the key id, the signature.
-        for at in [72, 40, ENCODED_LEN - 1] {
+        // The key id, the issuer key id, the amount's last byte, the tag.
+        for (at, refusal) in [
+            (1, AuthorizationError::UnknownKey),
+            (20, AuthorizationError::BadTag),
+            (48, AuthorizationError::BadTag),
+            (ENCODED_LEN - 1, AuthorizationError::BadTag),
+        ] {
             let mut edited = bytes.clone();
             edited[at] ^= 1;
             let edited = IssuanceAuthorization::from_bytes(&edited).unwrap();
-            assert_eq!(
-                edited.verify(&keys, b"r"),
-                Err(AuthorizationError::BadSignature),
-                "byte {at}"
-            );
+            assert_eq!(edited.verify(&keys(&[1]), b"r"), Err(refusal), "byte {at}");
         }
     }
 
     #[test]
+    fn a_tag_made_under_another_key_with_its_id_does_not_verify() {
+        // Someone who knows only a key's id cannot make its tags.
+        let mut bytes = authorize(&key(2), b"r", 10).to_bytes();
+        bytes[1..1 + KEY_ID_LEN].copy_from_slice(&key(1).id());
+        let forged = IssuanceAuthorization::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            forged.verify(&keys(&[1]), b"r"),
+            Err(AuthorizationError::BadTag)
+        );
+    }
+
+    #[test]
     fn only_the_wire_form_parses() {
-        let s = signer(1);
-        let bytes = authorize(&s, b"r", 10).to_bytes();
+        let k = key(1);
+        let bytes = authorize(&k, b"r", 10).to_bytes();
         assert!(IssuanceAuthorization::from_bytes(&bytes[1..]).is_err());
         let mut versioned = bytes.clone();
         versioned[0] = 2;
         assert!(IssuanceAuthorization::from_bytes(&versioned).is_err());
         let mut zero = bytes.clone();
-        zero[65..73].copy_from_slice(&0i64.to_be_bytes());
+        let at = 1 + KEY_ID_LEN + 32;
+        zero[at..at + 8].copy_from_slice(&0i64.to_be_bytes());
         assert!(IssuanceAuthorization::from_bytes(&zero).is_err());
         assert!(IssuanceAuthorization::decode("not base64url!").is_err());
         assert!(IssuanceAuthorization::decode(&(URL_SAFE_NO_PAD.encode(&bytes) + "=")).is_err());
-        assert!(s.sign(KEY_ID, 0, [0; 32]).is_err());
+        assert!(k.authorize(KEY_ID, 0, [0; 32]).is_err());
     }
 
     #[test]
-    fn authority_lists_parse_strictly() {
-        let s = signer(3);
+    fn key_lists_parse_strictly_and_ids_name_keys() {
         assert_eq!(
-            AuthorityKeys::parse(&format!(" {} ,", s.public_key_hex()))
+            AuthorizationKeys::parse(&format!(" {} ,", hex_lower(&[3; 32])))
                 .unwrap()
                 .len(),
             1
         );
-        assert!(AuthorityKeys::parse("").is_err());
-        assert!(AuthorityKeys::parse("abcd").is_err());
-        assert!(IssuanceSigner::from_hex(&"0".repeat(63)).is_err());
+        assert!(AuthorizationKeys::parse("").is_err());
+        assert!(AuthorizationKeys::parse("abcd").is_err());
+        assert!(AuthorizationKey::from_hex(&"0".repeat(63)).is_err());
         assert_eq!(
-            IssuanceSigner::from_hex(&hex_lower(&[3; 32]))
+            AuthorizationKey::from_hex(&hex_lower(&[3; 32]))
                 .unwrap()
-                .public_key_hex(),
-            s.public_key_hex()
+                .id(),
+            key(3).id()
         );
+        assert_ne!(key(3).id(), key(4).id());
+        assert_eq!(
+            keys(&[3, 4]).ids_hex(),
+            vec![key(3).id_hex(), key(4).id_hex()]
+        );
+        // Neither the key nor its hex ever reaches a debug line.
+        let shown = format!("{:?}", keys(&[3]));
+        assert!(!shown.contains(&hex_lower(&[3; 32])), "{shown}");
     }
 
     #[test]
