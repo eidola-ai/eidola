@@ -11,6 +11,8 @@
 //! alone unless it carries something; a change to what these models are asked to do, in
 //! any step, changes the digest.
 //!
+//! Qwen4's shape adds a second part to the state and two ids of token history.
+//!
 //! Qwen3.8 and Qwen3.5 share one seam shape and differ in how they are served: Qwen3.8
 //! on a GPU with a bucket ladder and a host tier, Qwen3.5 on the CPU executor with one
 //! bucket and no host tier.
@@ -28,7 +30,7 @@ use eidola_engine::engine::{CacheScope, Engine, Event, Request, SchedulerConfig}
 use eidola_engine::executor::{Executor, ExecutorError, Maintenance, StepInput, StepOutput};
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::mock::{
-    MockConfig, MockExecutor, deepseek_like_spec, qwen_like_spec, with_host_tier,
+    MockConfig, MockExecutor, deepseek_like_spec, qwen_like_spec, qwen4_like_spec, with_host_tier,
 };
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{Bucket, ModelSpec};
@@ -506,6 +508,32 @@ fn qwen35_step_streams_are_pinned() {
         ),
     ];
     check(&cases, 37);
+}
+
+#[test]
+fn qwen4_step_streams_are_pinned() {
+    let spec = |blocks, buffers| qwen4_like_spec(32, 4, blocks, buffers, 32, 3);
+    let cases: [(&str, ModelSpec, SchedulerConfig, &str); 3] = [
+        (
+            "chunked drafted",
+            spec(512, 128),
+            config(5, 64, true),
+            "c0bb18a480d080b826f25cb37f8061fe",
+        ),
+        (
+            "tight drafted",
+            spec(48, 12),
+            config(7, 64, true),
+            "2c62c922c7b3a0644f9f9c9604a7907d",
+        ),
+        (
+            "tiered drafted",
+            with_host_tier(spec(48, 24), 96),
+            config(11, 64, true),
+            "14a9d7ce56650b72fd3fb76a1a8be20d",
+        ),
+    ];
+    check(&cases, 41);
 }
 
 fn check(cases: &[(&str, ModelSpec, SchedulerConfig, &str)], seed: u64) {

@@ -26,7 +26,9 @@
 //! scrubs. So a plaintext block can never reach the host tier through a passing step.
 //!
 //! A spec with a recurrent state ([`qwen_like_spec`]) adds the state model of
-//! [`recurrent`]: its pool takes the same maintenance, under the state pool's index.
+//! [`recurrent`]: its pool takes the same maintenance, under the state pool's index. A
+//! spec with a token history and no window chain ([`qwen4_like_spec`]) mixes the ids
+//! before each query into its logits, from the row's history, host tokens and drafts.
 
 use std::collections::HashMap;
 
@@ -256,6 +258,29 @@ pub fn qwen_like_spec(
     }
 }
 
+/// A small Qwen4-shaped spec: Qwen3.8's ([`qwen_like_spec`]) with a state of two parts
+/// (the recurrence, and an injection's convolution history beside it) and the two token
+/// ids before each row (the n-gram hash's context). The mock's logits read the history.
+pub fn qwen4_like_spec(
+    vocab: u32,
+    block_size: u32,
+    num_blocks: u32,
+    state_buffers: u32,
+    slots: u32,
+    k: u32,
+) -> ModelSpec {
+    let mut spec = qwen_like_spec(vocab, block_size, num_blocks, state_buffers, slots, k);
+    let state = spec.state.as_mut().expect("a state");
+    state.groups.push(StateGroupSpec {
+        name: "ngram".into(),
+        num_layers: 1,
+        device: 0,
+        image_bytes: 9 * 8,
+    });
+    spec.token_history = 2;
+    spec
+}
+
 /// `spec` with a host tier of `host_blocks` blocks (the null block included) in every
 /// group, and as many buffers for its state pool if it has one.
 pub fn with_host_tier(mut spec: ModelSpec, host_blocks: u32) -> ModelSpec {
@@ -318,7 +343,27 @@ pub fn reference_logits(spec: &ModelSpec, cfg: &MockConfig, tokens: &[u32], q: u
         Some(_) => recurrent_state(cfg, &tokens[..=q as usize]).output(),
         None => 0,
     };
-    logits_from_state(cfg, spec.vocab_size, state ^ recurrent)
+    let h = spec.token_history as usize;
+    let before: Vec<u32> = (q as usize..q as usize + h)
+        .map(|i| i.checked_sub(h).map_or(0, |p| tokens[p]))
+        .collect();
+    logits_from_state(
+        cfg,
+        spec.vocab_size,
+        state ^ recurrent ^ history_word(cfg, &before),
+    )
+}
+
+/// What the token ids before a query contribute to its logits, for a model with a token
+/// history and no window chain (whose history feeds its chain instead): 0 for none.
+fn history_word(cfg: &MockConfig, before: &[u32]) -> u64 {
+    if before.is_empty() {
+        return 0;
+    }
+    let fold = before
+        .iter()
+        .fold(0x4849_5354u64, |a, &t| mix64(a ^ u64::from(t)));
+    mix64(cfg.model_seed ^ fold)
 }
 
 /// Non-speculative generation straight from [`reference_logits`]: what every engine run must
@@ -1136,6 +1181,21 @@ impl Executor for MockExecutor {
             }
             let toks =
                 &step.token_ids[e.token_start as usize..(e.token_start + e.num_tokens) as usize];
+            // The row's tokens from `context_len - h` on: its history, its host tokens,
+            // then its drafts as they are drawn; `hist(q)` is what the ids before `q` add.
+            let h = self.spec.token_history as usize;
+            let mut known = step
+                .aux
+                .history_ids
+                .get(row * h..(row + 1) * h)
+                .ok_or_else(|| ExecutorError("a row without its token history".into()))?
+                .to_vec();
+            known.extend_from_slice(toks);
+            let (cfg, context_len) = (self.cfg, e.context_len);
+            let hist = move |known: &[u32], q: u32| {
+                let i = (q - context_len) as usize;
+                history_word(&cfg, &known[i..i + h])
+            };
             let mut rec = self.begin_state_row(step, row, e)?;
             for (i, &t) in toks.iter().enumerate() {
                 let pos = e.context_len + i as u32;
@@ -1173,7 +1233,8 @@ impl Executor for MockExecutor {
             let params = e.sampling;
             let mut drafts = Vec::new();
             let produced = if e.num_drafts == 0 {
-                let (logits, _) = self.target_probs(e.slot, last, recurrent, &params)?;
+                let (logits, _) =
+                    self.target_probs(e.slot, last, recurrent ^ hist(&known, last), &params)?;
                 let t = sampling::sample(self.spec.logits(&logits), &params, last as u64 + 1);
                 row_logits.push(logits);
                 vec![t]
@@ -1185,7 +1246,8 @@ impl Executor for MockExecutor {
                 let mut recurrents = vec![recurrent];
                 for j in 0..k {
                     let q = last + j as u32;
-                    let (_, p) = self.target_probs(e.slot, q, recurrents[j], &params)?;
+                    let (_, p) =
+                        self.target_probs(e.slot, q, recurrents[j] ^ hist(&known, q), &params)?;
                     let qd = self.draft_probs(e.slot, q, &p, &params)?;
                     let d = if params.is_greedy() {
                         qd.iter().position(|&v| v == 1.0).expect("one-hot") as u32
@@ -1200,13 +1262,15 @@ impl Executor for MockExecutor {
                         *st = st.step(&self.cfg, d, q + 1);
                     }
                     recurrents.push(spec_state.map_or(0, |st| st.output()));
+                    known.push(d);
                     drafts.push(d);
                     q_rows.push(qd);
                 }
                 let mut p_rows = Vec::with_capacity(k + 1);
                 for (j, &recurrent) in recurrents.iter().enumerate() {
+                    let q = last + j as u32;
                     let (logits, p) =
-                        self.target_probs(e.slot, last + j as u32, recurrent, &params)?;
+                        self.target_probs(e.slot, q, recurrent ^ hist(&known, q), &params)?;
                     row_logits.push(logits);
                     p_rows.push(p);
                 }
