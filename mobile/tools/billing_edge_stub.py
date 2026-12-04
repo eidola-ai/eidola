@@ -5,8 +5,9 @@ key, forwards every request to the gateway unchanged, and answers the three
 requests that need Stripe itself:
 
 - GET /v1/prices: three plans (two one-time top-ups and a monthly subscription);
-- POST /v1/account/checkout: a checkout link, https://example.com/?eidola-dev-checkout=<price>,
-  which the app hands to the system browser; and it remembers the purchase;
+- POST /v1/account/checkout: a checkout link on Stripe's hosted checkout origin (the only one the
+  app opens), https://checkout.stripe.com/c/pay/eidola-dev-checkout-<price>, which the app hands to
+  the system browser; and it remembers the purchase;
 - GET /v1/account/subscription: no subscription ("none").
 
 With `--refuse-terms N` it also refuses the first N acceptance submissions
@@ -117,7 +118,7 @@ class Edge(BaseHTTPRequestHandler):
                 return
             with LOCK:
                 BOUGHT.setdefault(who, []).append(price)
-            self.reply(200, {"checkout_url": f"https://example.com/?eidola-dev-checkout={price}"})
+            self.reply(200, {"checkout_url": f"https://checkout.stripe.com/c/pay/eidola-dev-checkout-{price}"})
             return
         if self.command == "GET" and path == "/v1/account/subscription":
             self.reply(200, {"state": "none"})

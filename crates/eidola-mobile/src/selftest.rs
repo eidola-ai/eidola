@@ -358,7 +358,9 @@ async fn first_launch<T: Transport>(
     client.start_trace();
     let created = core.create_space(Some(title.clone())).await;
     let started = (env.now_ms)();
-    let terms = core.current_terms(eidola_app_core::EIDOLA_BACKEND_ID).await;
+    let named = core
+        .account_service_url(eidola_app_core::EIDOLA_BACKEND_ID)
+        .await;
     let attested_ms = (env.now_ms)() - started;
     let trace = client.take_trace();
     let syncs = if shell_log {
@@ -378,16 +380,18 @@ async fn first_launch<T: Transport>(
     report.check(
         env,
         "attested",
-        terms.is_ok(),
+        named.is_ok(),
         json!({
-            "request": result_text(&terms.map(|t| format!("{} terms documents", t.len()))),
+            "request": result_text(&named.map(|t| format!("account service {t}"))),
             "ms": attested_ms,
         }),
     );
     let refused = async {
         core.set_base_url(eidola_app_core::EIDOLA_BACKEND_ID, config.bad_url.clone())
             .await?;
-        let refused = core.current_terms(eidola_app_core::EIDOLA_BACKEND_ID).await;
+        let refused = core
+            .account_service_url(eidola_app_core::EIDOLA_BACKEND_ID)
+            .await;
         core.set_base_url(eidola_app_core::EIDOLA_BACKEND_ID, config.good_url.clone())
             .await?;
         Ok::<_, AppError>(refused)
@@ -463,14 +467,14 @@ async fn relaunch<T: Transport>(
         }),
     );
     // The trust settings survived too: attested again, configuring nothing.
-    let terms = core.current_terms(eidola_app_core::EIDOLA_BACKEND_ID).await;
+    let named = core
+        .account_service_url(eidola_app_core::EIDOLA_BACKEND_ID)
+        .await;
     report.check(
         env,
         "trust settings survived the relaunch",
-        terms.is_ok(),
-        json!(result_text(
-            &terms.map(|t| format!("{} terms documents", t.len()))
-        )),
+        named.is_ok(),
+        json!(result_text(&named.map(|t| format!("account service {t}")))),
     );
     // Nothing of the app's lives in the webview's own storage: every store
     // the page could see is absent or empty after the relaunch.
