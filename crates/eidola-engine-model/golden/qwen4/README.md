@@ -70,7 +70,8 @@ CKPT=<dir> DEVICE=cuda ./full_session.sh all
 
 | Step | What it does |
 |---|---|
-| `setup` | The image, the locked CPU project, the GPU venv; rustup if there is no `cargo` |
+| `setup` | The image, the locked CPU project; rustup if there is no `cargo` |
+| `setup-gpu` | The GPU venv (GPU only) |
 | `fetch` | The whole checkpoint, each file checked before it is named |
 | `tokens` | The health check's token sequences |
 | `pinned-prefix`, `pinned` | The pinned reference at 4 and 40 layers |

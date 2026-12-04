@@ -2,7 +2,7 @@
 # The released checkpoint: the pinned reference, the reference as released on
 # a GPU over two paths, the health check, and our forward against them.
 #
-#   full_session.sh <step> [...]     steps: setup fetch tokens pinned-prefix pinned health released released-steps health-released compare rust summary
+#   full_session.sh <step> [...]     steps: setup setup-gpu fetch tokens pinned-prefix pinned health released released-steps health-released compare rust summary
 #   full_session.sh all              every step this machine can run, in that order
 #   DRY_RUN=1 full_session.sh all    print what each step would run, run nothing
 #
@@ -100,17 +100,20 @@ setup() {
     command -v docker >/dev/null || die "Docker is not installed"
     run dk pull "$IMAGE"
     container -- sh -c "pip -q install $UV && uv sync --frozen && /venv/bin/python -c 'import torch, transformers; print(torch.__version__, transformers.__version__)'"
-    if [ "$DEVICE" = cuda ]; then
-        [ "$DRY_RUN" = 1 ] || command -v nvidia-smi >/dev/null || die "nvidia-smi not found: no NVIDIA driver"
-        run nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
-        container --gpus all -- sh -c "pip -q install $UV && ( [ -x /venv-gpu/bin/python ] || uv venv /venv-gpu --python 3.12 ) \
-            && uv pip install --python /venv-gpu/bin/python --index-url $TORCH_INDEX torch==2.14.0 \
-            && uv pip install --python /venv-gpu/bin/python $GPU_PINS \
-            && /venv-gpu/bin/python -c 'import torch; assert torch.cuda.is_available(), \"PyTorch sees no CUDA device\"; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'"
-    fi
     command -v cargo >/dev/null || run sh -c 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none'
     command -v cc >/dev/null || die "no C compiler (the Rust build links with cc)"
     [ -x /usr/bin/time ] || die "no /usr/bin/time (the rust step records peak memory with it)"
+}
+
+# The GPU tooling's venv: a step of its own, so a session resumed on a GPU
+# after a CPU-only run still builds it.
+setup_gpu() {
+    [ "$DRY_RUN" = 1 ] || command -v nvidia-smi >/dev/null || die "nvidia-smi not found: no NVIDIA driver"
+    run nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+    container --gpus all -- sh -c "pip -q install $UV && ( [ -x /venv-gpu/bin/python ] || uv venv /venv-gpu --python 3.12 ) \
+        && uv pip install --python /venv-gpu/bin/python --index-url $TORCH_INDEX torch==2.14.0 \
+        && uv pip install --python /venv-gpu/bin/python $GPU_PINS \
+        && /venv-gpu/bin/python -c 'import torch; assert torch.cuda.is_available(), \"PyTorch sees no CUDA device\"; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'"
 }
 
 fetch() { cpu_py fetch_checkpoint.py --dir /ckpt --truncation full; }
@@ -173,8 +176,8 @@ summary() {
     done
 }
 
-STEPS=(setup fetch tokens pinned-prefix pinned health released released-steps health-released compare rust summary)
-gpu_only() { case "$1" in released|released-steps|health-released|compare) return 0 ;; *) return 1 ;; esac; }
+STEPS=(setup setup-gpu fetch tokens pinned-prefix pinned health released released-steps health-released compare rust summary)
+gpu_only() { case "$1" in setup-gpu|released|released-steps|health-released|compare) return 0 ;; *) return 1 ;; esac; }
 [ $# -gt 0 ] || { sed -n '2,30p' "$0"; exit 2; }
 for arg in "$@"; do
     if [ "$arg" = all ]; then
