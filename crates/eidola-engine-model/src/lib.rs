@@ -2,7 +2,7 @@
 //! dense reference forward pass, one module per architecture.
 //!
 //! - [`mimo`] is MiMo-V2.6; [`deepseek`] is DeepSeek-V4.1; [`qwen`] is
-//!   Qwen3.8. None knows the others exist.
+//!   Qwen3.8; [`qwen4`] is Qwen4. None knows the others exist.
 //!
 //! What they share stays at the crate root:
 //!
@@ -27,6 +27,7 @@ pub mod linear;
 pub mod mimo;
 pub mod numeric;
 pub mod qwen;
+pub mod qwen4;
 pub mod rounding;
 pub mod safetensors;
 pub mod tensor;
