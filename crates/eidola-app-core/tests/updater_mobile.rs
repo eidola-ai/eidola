@@ -848,7 +848,7 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
     assert!(err.contains("does not have it"), "{err}");
     // A schema this build does not accept: refused, never read, whether or
     // not a row that looks right is there; and one with no schema at all.
-    for schema in [1, 7, 99] {
+    for schema in [1, 8, 99] {
         let err = from_evidence(
             &release(&server, true),
             evidence(manifest(schema, Some(row.clone()))),
