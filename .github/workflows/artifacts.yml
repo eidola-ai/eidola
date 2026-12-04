@@ -1355,9 +1355,12 @@ jobs:
           fetch-depth: 0
 
       - name: Require every needed job to have succeeded
+        # The provider cross-check fails while the committed pins are stale,
+        # which is exactly when the manifest update below must be posted, so
+        # its verdict is required in this job's last step instead.
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: python3 -I scripts/require-needs-success.py
+        run: python3 -I scripts/require-needs-success.py --defer provider-cross-check
 
       - name: Install Rust toolchain
         run: rustup show
@@ -1499,3 +1502,13 @@ jobs:
       - name: Fail on manifest mismatch
         if: steps.verify.outputs.match == 'false' || steps.materialize.outputs.committed == 'false'
         run: exit 1
+
+      - name: Require the provider cross-check to have succeeded
+        if: ${{ !cancelled() }}
+        env:
+          RESULT: ${{ needs.provider-cross-check.result }}
+        run: |
+          if [ "$RESULT" != success ]; then
+            echo "::error::the provider cross-check did not succeed (result: ${RESULT:-none}); this check cannot pass"
+            exit 1
+          fi
