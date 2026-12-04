@@ -272,6 +272,7 @@ fn layout_of(spec: &AttentionSpec, num_layers: usize, tap_width: usize) -> Group
         head_dim_qk: spec.head_dim_qk,
         head_dim_v: spec.head_dim_v,
         tap_width,
+        index_width: 0,
     }
 }
 
