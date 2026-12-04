@@ -11,6 +11,9 @@ dependencies = [
 
 [tool.uv]
 package = false
+# Transformers depends on the hub `kernels` package, which can replace the
+# model code's own PyTorch paths; the pinned reference runs without it.
+override-dependencies = ["kernels; sys_platform == 'never'"]
 
 # The generator runs torch on CPU only: PyTorch's CPU-only index carries no
 # CUDA runtime, so no `nvidia-*` or `triton` package enters the lock.
