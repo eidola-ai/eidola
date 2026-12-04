@@ -16149,11 +16149,12 @@ fn a_model_without_a_prefix_cache_attests_a_connection_per_turn() {
     });
 }
 
-/// **The chores, stranded-spend recovery, issuance and account calls each
-/// attest a connection of their own**, never riding the lineage's pooled ones,
-/// which carry the lineage's next turn as before.
+/// **The chores, stranded-spend recovery and issuance each attest a
+/// connection of their own**, never riding the lineage's pooled ones, which
+/// carry the lineage's next turn as before; an account call reaches the
+/// account service and attests nothing at the gateway.
 #[test]
-fn chores_recovery_issuance_and_account_calls_attest_connections_of_their_own() {
+fn chores_recovery_and_issuance_attest_connections_of_their_own() {
     run(|| {
         let (mock, shim, core, _dir) = shim_cache_setup(MockConfig {
             chat: ChatBehavior::OkBlockingNoInlineRefund,
@@ -16177,11 +16178,20 @@ fn chores_recovery_issuance_and_account_calls_attest_connections_of_their_own() 
                 "{what} attested a connection of its own"
             );
         };
-        opens("the account call", &|| {
-            core.runtime()
-                .block_on(core.account_balances("eidola"))
-                .expect("an account call");
-        });
+        let (attested, billed) = (shim.attestations(), mock.billing_requests());
+        core.runtime()
+            .block_on(core.account_balances("eidola"))
+            .expect("an account call");
+        assert_eq!(
+            shim.attestations(),
+            attested,
+            "the account call left the gateway alone"
+        );
+        assert_eq!(
+            mock.billing_requests(),
+            billed + 1,
+            "it reached the account service"
+        );
         opens("the recovery", &|| {
             let recovered = core
                 .runtime()
@@ -17233,5 +17243,284 @@ fn a_summary_header_timeout_keeps_a_recoverable_spend() {
             );
         });
         assert_settled(&core);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The account service, apart from the gateway
+// ---------------------------------------------------------------------------
+
+/// **Account requests reach only the account service the gateway names, and
+/// spends only the gateway**: an account call, an explicit conversion (debited
+/// at the account service, signed at the gateway) and a paid turn leave no
+/// account credentials at the gateway, no spend at the account service and
+/// nothing at the wrong host; and the gateway is asked where its account
+/// service is once, then the answer is kept.
+#[test]
+fn account_requests_reach_only_the_account_service_and_spends_only_the_gateway() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        rt.block_on(core.account_balances("eidola"))
+            .expect("an account call");
+        rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect("a conversion");
+        assert_eq!(mock.issuance_debits(), 1, "debited at the account service");
+        assert_eq!(mock.signature_requests(), 1, "signed at the gateway");
+        assert_eq!(
+            active_credentials(&core),
+            vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
+        );
+        rt.block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+            .expect("a paid turn");
+        assert!(mock.chat_spends().iter().any(Option::is_some), "it spent");
+        rt.block_on(core.account_portal("eidola"))
+            .expect("a portal link");
+        assert_eq!(
+            rt.block_on(core.account_service_url("eidola"))
+                .expect("named"),
+            mock.billing_base_url
+        );
+        assert_eq!(mock.billing_lookups(), 1, "asked once, then kept");
+        assert!(mock.billing_requests() >= 3);
+        mock.assert_hosts_kept_apart();
+    });
+}
+
+/// **An account service the gateway names at an address this app will not
+/// use is refused before anything is sent to it**: plain `http` off this
+/// machine. Nothing is kept of the refusal: once the gateway names a usable
+/// one, it is used.
+#[test]
+fn an_account_service_named_at_an_unusable_address_is_refused() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        mock.advertise_billing("http://billing.example");
+        match rt.block_on(core.account_balances("eidola")) {
+            Err(AppError::Network { message }) => {
+                assert!(message.contains("will not use"), "{message}")
+            }
+            other => panic!("expected the address refused, got {other:?}"),
+        }
+        assert_eq!(
+            rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+                .map(|_| ())
+                .map_err(|e| matches!(e, AppError::Network { .. })),
+            Err(true),
+            "no conversion either"
+        );
+        assert_eq!(mock.billing_requests(), 0, "nothing was sent to it");
+        assert_eq!(mock.issuance_requests(), 0);
+        assert!(credential_states(&core).is_empty(), "nothing was written");
+
+        mock.advertise_billing(&mock.billing_base_url.clone());
+        rt.block_on(core.account_balances("eidola"))
+            .expect("the usable one is used");
+        assert_eq!(mock.billing_lookups(), 3);
+    });
+}
+
+/// **A gateway with no account service (`GET /v1/billing` answers `503`)
+/// stops account calls and conversions before anything is written or sent
+/// to an account service**, and once it names one, it is asked again.
+#[test]
+fn a_gateway_without_an_account_service_stops_conversion_before_anything_is_written() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        mock.set_billing_down(true);
+        assert!(matches!(
+            rt.block_on(core.account_balances("eidola")),
+            Err(AppError::Server { status: 503, .. })
+        ));
+        assert!(matches!(
+            rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS)),
+            Err(AppError::Server { status: 503, .. })
+        ));
+        assert_eq!(mock.billing_requests(), 0);
+        assert!(credential_states(&core).is_empty(), "no pre-credential");
+
+        mock.set_billing_down(false);
+        rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect("named now, the conversion goes through");
+        assert_eq!(mock.issuance_debits(), 1);
+    });
+}
+
+/// **A kept account service is forgotten when a request to it fails**, and
+/// the gateway is asked again before the next one.
+#[test]
+fn a_kept_account_service_is_asked_for_again_after_a_failure() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            format!("http://{}", listener.local_addr().expect("addr"))
+        };
+        mock.advertise_billing(&dead);
+        rt.block_on(core.account_balances("eidola"))
+            .expect_err("nothing listens there");
+        assert_eq!(mock.billing_lookups(), 1);
+
+        mock.advertise_billing(&mock.billing_base_url.clone());
+        rt.block_on(core.account_balances("eidola"))
+            .expect("asked again, and answered");
+        assert_eq!(mock.billing_lookups(), 2, "the failed one was forgotten");
+        rt.block_on(core.account_balances("eidola"))
+            .expect("and kept");
+        assert_eq!(mock.billing_lookups(), 2);
+    });
+}
+
+/// **The gateway's signature lost after the account was debited is recovered
+/// without a second debit**: the issuance stays pending, nothing new is
+/// converted beside it, and recovery asks both again under the same
+/// idempotency key, the account service answering from what it stored.
+#[test]
+fn a_lost_signature_is_recovered_without_a_second_debit() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        mock.issuance_knobs().lose_signature_next(1);
+        rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect_err("the signature never arrived");
+        assert_eq!(mock.issuance_debits(), 1);
+        assert_eq!(mock.signature_requests(), 1);
+        assert!(credential_states(&core).is_empty());
+
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+        let recovered = rt
+            .block_on(core.recover_pending_issuances("eidola"))
+            .expect("recovery")
+            .recovered;
+        assert_eq!(recovered.len(), 1, "the lost issuance came back");
+        assert_eq!(mock.issuance_requests(), 2, "authorized again");
+        assert_eq!(mock.issuance_debits(), 1, "and not debited again");
+        assert_eq!(mock.signature_requests(), 2, "signed again");
+        assert_eq!(
+            active_credentials(&core),
+            vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
+        );
+        mock.assert_hosts_kept_apart();
+    });
+}
+
+/// **A signature the gateway refuses because the key no longer accepts
+/// spends (`409`) settles the issuance**: abandoned, never asked for again,
+/// and no bar to the next conversion.
+#[test]
+fn a_signature_refused_for_a_retired_key_is_abandoned() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+        mock.issuance_knobs().refuse_signing_with(Some(409));
+        assert!(matches!(
+            rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS)),
+            Err(AppError::Server { status: 409, .. })
+        ));
+        assert_eq!(mock.issuance_debits(), 1, "the debit had happened");
+        assert!(
+            rt.block_on(core.recover_pending_issuances("eidola"))
+                .expect("recovery")
+                .recovered
+                .is_empty()
+        );
+        assert_eq!(mock.issuance_requests(), 1, "never asked for again");
+
+        mock.issuance_knobs().refuse_signing_with(None);
+        rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect("the next conversion");
+        assert_eq!(mock.issuance_debits(), 2);
+        assert_eq!(
+            active_credentials(&core),
+            vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
+        );
+    });
+}
+
+/// **A signature the gateway refuses at the authorization (`401`) or for
+/// now (`503`) is kept**, and signed once the gateway accepts it, with no
+/// second debit.
+#[test]
+fn a_signature_refused_for_now_is_kept_until_it_is_signed() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+        for status in [401, 503] {
+            mock.issuance_knobs().refuse_signing_with(Some(status));
+            let _ = rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS));
+            let _ = rt.block_on(core.recover_pending_issuances("eidola"));
+        }
+        assert_eq!(mock.issuance_debits(), 1, "one conversion, kept pending");
+        assert!(credential_states(&core).is_empty());
+
+        mock.issuance_knobs().refuse_signing_with(None);
+        let recovered = rt
+            .block_on(core.recover_pending_issuances("eidola"))
+            .expect("recovery")
+            .recovered;
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(mock.issuance_debits(), 1);
+        assert_eq!(
+            active_credentials(&core),
+            vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
+        );
+    });
+}
+
+/// **Only Stripe's hosted checkout and billing pages are handed back to
+/// open**: a link to anywhere else, or to those hosts but not over plain
+/// `https` on its default port, is refused.
+#[test]
+fn only_stripes_hosted_payment_pages_are_handed_back() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        for refused in [
+            "https://evil.example/c/pay/cs_test",
+            "http://checkout.stripe.com/c/pay/cs_test",
+            "https://checkout.stripe.com.evil.example/c/pay",
+            "https://checkout.stripe.com:8443/c/pay",
+        ] {
+            mock.set_payment_url(refused);
+            assert!(
+                matches!(
+                    rt.block_on(core.account_checkout("eidola", "price_1".into())),
+                    Err(AppError::Network { .. })
+                ),
+                "checkout {refused}"
+            );
+            assert!(
+                matches!(
+                    rt.block_on(core.account_portal("eidola")),
+                    Err(AppError::Network { .. })
+                ),
+                "portal {refused}"
+            );
+        }
+        for allowed in [
+            "https://checkout.stripe.com/c/pay/cs_test_a1#fid=x",
+            "https://billing.stripe.com/p/session/test_1",
+        ] {
+            mock.set_payment_url(allowed);
+            let checkout = rt
+                .block_on(core.account_checkout("eidola", "price_1".into()))
+                .expect("checkout");
+            assert_eq!(checkout.url, allowed);
+            let portal = rt.block_on(core.account_portal("eidola")).expect("portal");
+            assert_eq!(portal.url, allowed);
+        }
     });
 }

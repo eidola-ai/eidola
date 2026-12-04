@@ -144,6 +144,19 @@ struct TermsServer {
     recorded: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
+/// The gateway's `GET /v1/billing`, naming `server` itself as the account
+/// service: one mock plays both.
+async fn names_itself_the_account_service(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/v1/billing"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "base_url": server.uri() })),
+        )
+        .mount(server)
+        .await;
+}
+
 /// A server whose gate requires exactly `required`, on `core`'s runtime.
 fn terms_server(core: &AppCore, required: &[(&str, i64)]) -> TermsServer {
     let required: Required = Arc::new(std::sync::Mutex::new(
@@ -164,6 +177,7 @@ fn terms_server(core: &AppCore, required: &[(&str, i64)]) -> TermsServer {
         let recorded = recorded.clone();
         async move {
             let server = MockServer::start().await;
+            names_itself_the_account_service(&server).await;
             Mock::given(method("GET"))
                 .and(path("/v1/terms"))
                 .respond_with(CurrentTerms {
@@ -361,6 +375,7 @@ fn a_creation_landing_after_its_setup_was_left() {
         .expect("open core");
         let server = core.runtime().block_on(async {
             let server = MockServer::start().await;
+            names_itself_the_account_service(&server).await;
             let answer = if created {
                 ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "account_id": ACCOUNT_ID,

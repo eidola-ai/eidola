@@ -388,6 +388,7 @@ fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
             Behaviour::default(),
         );
         let shim = t.shim.local_addr.port();
+        let billing = t.mock.advertised_billing_port();
         let to_the_gateway = |what: &str, asked: &[Asked]| {
             assert!(!asked.is_empty(), "{what} went through the pool");
             for a in asked {
@@ -398,11 +399,24 @@ fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
                 );
             }
         };
+        let to_the_account_service = |what: &str, asked: &[Asked]| {
+            assert!(!asked.is_empty(), "{what} went through the pool");
+            for a in asked {
+                assert_eq!(
+                    (a.atyp, a.host.as_str(), a.port),
+                    (3, "localhost", billing),
+                    "{what} asked for the account service by name: {a:?}"
+                );
+            }
+        };
         let asked = t.asked_during(|| {
             t.block_on(t.core.account_allocate("eidola", 100_000))
                 .expect("an issuance");
         });
-        to_the_gateway("an issuance", &asked);
+        let (account, gateway): (Vec<Asked>, Vec<Asked>) =
+            asked.into_iter().partition(|a| a.port == billing);
+        to_the_gateway("an issuance's keys and signature", &gateway);
+        to_the_account_service("an issuance's debit", &account);
         let asked = t.asked_during(|| {
             t.block_on(t.core.chat("How do tides work?".into(), MODEL.into(), None))
                 .expect("a turn through the pool");
@@ -412,7 +426,7 @@ fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
             t.block_on(t.core.account_balances("eidola"))
                 .expect("balances");
         });
-        to_the_gateway("an account call", &asked);
+        to_the_account_service("an account call", &asked);
         let asked = t.asked_during(|| {
             let recovered = t
                 .block_on(t.core.recover_spending_credentials("eidola"))
@@ -638,6 +652,12 @@ fn a_failed_socks_dial_fails_with_its_reason_and_sends_nothing() {
         let working = t.add_proxy(Behaviour::default());
         let mut failed = 0;
         for _ in 0..16 {
+            // The account service's address, asked of the gateway and kept,
+            // so the call below is one request; a failed request forgets it.
+            assert!(
+                (0..32).any(|_| t.block_on(t.core.account_service_url("eidola")).is_ok()),
+                "the gateway named its account service through the working proxy"
+            );
             let mut result = None;
             let asked = t.asked_during(|| {
                 result = Some(t.block_on(t.core.account_balances("eidola")));

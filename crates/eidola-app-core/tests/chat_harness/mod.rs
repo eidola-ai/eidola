@@ -6,7 +6,8 @@
 //!
 //! `chat` / `chat_stream` need a live upstream: the attesting HTTP client,
 //! OpenAI-compatible `/v1/models` + `/v1/chat/completions`, anonymous-credit
-//! issuance (`/v1/keys`, `/v1/account/credentials`), and refund recovery
+//! issuance (`/v1/keys`, then `/v1/account/credentials` at the account
+//! service and `/v1/credentials/issue` at the gateway), and refund recovery
 //! (`/v1/credentials/refund`). Two things made these paths untestable in
 //! process: (1) the real client performs per-handshake SEV-SNP/TDX enclave
 //! attestation over TLS, which no in-process mock can satisfy cheaply; and
@@ -27,12 +28,18 @@
 //! * **Real issuance crypto.** The mock holds a freshly generated ACT issuer
 //!   `PrivateKey` and reuses the *same* `anonymous-credit-tokens` primitives
 //!   the production server (`crates/eidola-server-gateway/src/credentials.rs`) uses —
-//!   `issue` for `/v1/account/credentials`, `refund` for the inline chat refund
+//!   `issue` for `/v1/credentials/issue`, `refund` for the inline chat refund
 //!   and `/v1/credentials/refund`. The server's issuance handler is glued to
 //!   postgres and can't be called as a library, so this reimplements only the
 //!   crypto (key gen, request-context derivation, issue/refund), byte-for-byte
 //!   matching `credentials.rs`. Credentials minted here decode and spend in the
 //!   real client path.
+//!
+//! * **Two hosts.** The gateway and the account service listen apart: the
+//!   gateway names the account service at `GET /v1/billing`, each answers
+//!   only its own paths, and each counts what reaches it that belongs to the
+//!   other (an account's credentials at the gateway, a spend at the account
+//!   service), so a test can say neither ever did.
 //!
 //! * **Raw HTTP/1.1 server.** A bare `tokio::net::TcpListener` (no axum) frames
 //!   one request/response per connection so SSE streaming and mid-stream
@@ -799,7 +806,9 @@ pub struct MockConfig {
     /// Stop listing the previous epoch's key: a listing that leaves out the
     /// one entry a key reused from it would otherwise collide with.
     pub omit_previous_key: Arc<std::sync::atomic::AtomicBool>,
-    /// How `POST /v1/account/credentials` misbehaves, switchable mid-test
+    /// How issuance misbehaves (the account service's
+    /// `POST /v1/account/credentials`, the gateway's signature), switchable
+    /// mid-test
     /// (see [`IssuanceKnobs`]). The default answers every request.
     pub issuance: IssuanceKnobs,
     /// Answer a spending request that asked for a stream with whatever the
@@ -934,8 +943,13 @@ struct IssuanceKnobState {
     /// Accept every issuance request and never answer it.
     stall: std::sync::atomic::AtomicBool,
     /// Refuse every issuance request with `401` before anything else, as the
-    /// gateway's `BasicAuth` does for a wrong secret.
+    /// account service's `BasicAuth` does for a wrong secret.
     unauthorized: std::sync::atomic::AtomicBool,
+    /// How many upcoming signatures the gateway makes and then answers with
+    /// nothing: a lost response after the account was debited.
+    lose_signature: std::sync::atomic::AtomicU32,
+    /// When non-zero, the gateway refuses every signature with this status.
+    refuse_signing_with: std::sync::atomic::AtomicU32,
 }
 
 impl IssuanceKnobs {
@@ -965,6 +979,29 @@ impl IssuanceKnobs {
     /// Stall every issuance request (see [`IssuanceKnobState`]).
     pub fn stall(&self, on: bool) {
         self.0.stall.store(on, Ordering::SeqCst);
+    }
+    /// Lose the gateway's answers to the next `n` signatures.
+    pub fn lose_signature_next(&self, n: u32) {
+        self.0.lose_signature.store(n, Ordering::SeqCst);
+    }
+    /// Refuse every signature at the gateway with `status`; `None` signs
+    /// again.
+    pub fn refuse_signing_with(&self, status: Option<u16>) {
+        self.0
+            .refuse_signing_with
+            .store(status.map(u32::from).unwrap_or(0), Ordering::SeqCst);
+    }
+    fn take_signature_loss(&self) -> bool {
+        self.0
+            .lose_signature
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+    fn signing_refusal(&self) -> Option<u16> {
+        match self.0.refuse_signing_with.load(Ordering::SeqCst) {
+            0 => None,
+            status => Some(status as u16),
+        }
     }
     fn take_hold(&self) -> bool {
         self.0
@@ -1203,7 +1240,12 @@ pub struct MockServer {
     issuance: IssuanceKnobs,
     /// The one-shot declared-request refusal the server was started with.
     refuse_next_declared: RefuseNextDeclared,
+    /// The account service's own `http://127.0.0.1:PORT` origin.
+    pub billing_base_url: String,
+    /// TLS fronts kept for as long as the mock runs ([`MockServer::keep`]).
+    fronts: std::sync::Mutex<Vec<tinfoil_shim_mock::RunningShim>>,
     _task: tokio::task::JoinHandle<()>,
+    _billing_task: tokio::task::JoinHandle<()>,
 }
 
 impl MockServer {
@@ -1270,6 +1312,88 @@ impl MockServer {
     /// debited: what the account surface saw of each.
     pub fn issued_amounts(&self) -> Vec<i64> {
         self.issuer.issued_amounts.lock().unwrap().clone()
+    }
+    /// Signatures the gateway was asked for (`POST /v1/credentials/issue`),
+    /// retries included.
+    pub fn signature_requests(&self) -> u64 {
+        self.issuer.signature_requests.load(Ordering::SeqCst)
+    }
+    /// `GET /v1/billing` requests the gateway received.
+    pub fn billing_lookups(&self) -> u64 {
+        self.issuer.billing_lookups.load(Ordering::SeqCst)
+    }
+    /// Answer `GET /v1/billing` `503` (a gateway with no account service)
+    /// while `down`.
+    pub fn set_billing_down(&self, down: bool) {
+        self.issuer.billing_down.store(down, Ordering::SeqCst);
+    }
+    /// Name `url` as the account service from now on.
+    pub fn advertise_billing(&self, url: &str) {
+        *self.issuer.advertised_billing.lock().unwrap() = url.to_string();
+    }
+    /// The account service `GET /v1/billing` names.
+    pub fn advertised_billing(&self) -> String {
+        self.issuer.advertised_billing.lock().unwrap().clone()
+    }
+    /// The port of the account service `GET /v1/billing` names.
+    pub fn advertised_billing_port(&self) -> u16 {
+        self.advertised_billing()
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.trim_end_matches('/').parse().ok())
+            .expect("the named account service carries a port")
+    }
+    /// Requests the account service received.
+    pub fn billing_requests(&self) -> u64 {
+        self.issuer.billing_requests.load(Ordering::SeqCst)
+    }
+    /// Requests that reached the gateway carrying `Authorization: Basic`.
+    pub fn gateway_basic_auths(&self) -> u64 {
+        self.issuer.gateway_basic_auths.load(Ordering::SeqCst)
+    }
+    /// Requests that reached the account service carrying a spend.
+    pub fn billing_spends(&self) -> u64 {
+        self.issuer.billing_spends.load(Ordering::SeqCst)
+    }
+    /// Every request that reached the host that does not serve it.
+    pub fn misrouted(&self) -> Vec<String> {
+        self.issuer.misrouted.lock().unwrap().clone()
+    }
+    /// Answer checkout and portal requests with `url`.
+    pub fn set_payment_url(&self, url: &str) {
+        *self.issuer.payment_url.lock().unwrap() = url.to_string();
+    }
+    /// The account service's loopback port.
+    pub fn billing_port(&self) -> u16 {
+        self.billing_base_url
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("the account service's base_url carries a port")
+    }
+    /// Keep `front` running for as long as the mock does.
+    pub fn keep(&self, front: tinfoil_shim_mock::RunningShim) {
+        self.fronts.lock().unwrap().push(front);
+    }
+    /// The account service's mock and the gateway's each saw only their own
+    /// requests: no account credentials at the gateway, no spend at the
+    /// account service, nothing sent to the wrong host.
+    pub fn assert_hosts_kept_apart(&self) {
+        assert_eq!(
+            self.gateway_basic_auths(),
+            0,
+            "Basic auth reached the gateway"
+        );
+        assert_eq!(
+            self.billing_spends(),
+            0,
+            "a spend reached the account service"
+        );
+        assert!(
+            self.misrouted().is_empty(),
+            "misrouted: {:?}",
+            self.misrouted()
+        );
     }
     /// Debit and store every issuance [`IssuanceKnobs::hold_next`] held, as
     /// a stalled original reaching its debit late would.
@@ -1668,7 +1792,15 @@ struct SignedIssuance {
     request_digest: String,
     body: String,
     credits: i64,
+    /// The authorization the body carries, and what it authorizes: the
+    /// issuance request, the credits and the key.
+    authorization: String,
+    authorized: Authorized,
 }
+
+/// What an authorization lets the gateway sign: (issuance request, credits,
+/// issuer key id).
+type Authorized = (String, i64, String);
 
 /// The mock issuer: an ACT keypair plus the params/context the server derives.
 struct Issuer {
@@ -1687,6 +1819,29 @@ struct Issuer {
     held: std::sync::Mutex<Vec<SignedIssuance>>,
     /// Every `POST /v1/account/credentials` received.
     issuance_requests: AtomicU64,
+    /// Every authorization the account service has stored, as the gateway
+    /// checks one it is presented.
+    authorizations: std::sync::Mutex<std::collections::HashMap<String, Authorized>>,
+    /// Every `POST /v1/credentials/issue` received.
+    signature_requests: AtomicU64,
+    /// Every `GET /v1/billing` received.
+    billing_lookups: AtomicU64,
+    /// Answer `GET /v1/billing` `503`, as a gateway with no account service.
+    billing_down: std::sync::atomic::AtomicBool,
+    /// The account service `GET /v1/billing` names.
+    advertised_billing: std::sync::Mutex<String>,
+    /// Requests the account service received.
+    billing_requests: AtomicU64,
+    /// Requests that reached the gateway carrying `Authorization: Basic`.
+    gateway_basic_auths: AtomicU64,
+    /// Requests that reached the account service carrying a spend (a
+    /// `credentials` member, a refund key, or any authorization but Basic).
+    billing_spends: AtomicU64,
+    /// `<host> <method> <path>` of every request that reached the host that
+    /// does not serve it.
+    misrouted: std::sync::Mutex<Vec<String>>,
+    /// The link checkout and portal requests are answered with.
+    payment_url: std::sync::Mutex<String>,
     /// Every issuance that debited (a fresh one, not a stored answer).
     issuance_debits: AtomicU64,
     /// The credits all those debits converted.
@@ -1719,13 +1874,17 @@ struct Issuer {
 }
 
 impl Issuer {
-    /// Debit for a signed issuance and store its response, once per
-    /// idempotency key, as the real server's `record_credential_issuance`.
+    /// Debit for an authorized issuance and store its authorization, once
+    /// per idempotency key, as the account service does.
     fn record_issuance(&self, signed: SignedIssuance) {
         let mut issuances = self.issuances.lock().unwrap();
         if issuances.contains_key(&signed.idem) {
             return;
         }
+        self.authorizations
+            .lock()
+            .unwrap()
+            .insert(signed.authorization, signed.authorized);
         self.issuance_debits.fetch_add(1, Ordering::SeqCst);
         self.issuance_debited_credits
             .fetch_add(signed.credits.max(0) as u64, Ordering::SeqCst);
@@ -1756,6 +1915,18 @@ impl Issuer {
             issuances: std::sync::Mutex::new(std::collections::HashMap::new()),
             held: std::sync::Mutex::new(Vec::new()),
             issuance_requests: AtomicU64::new(0),
+            authorizations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            signature_requests: AtomicU64::new(0),
+            billing_lookups: AtomicU64::new(0),
+            billing_down: std::sync::atomic::AtomicBool::new(false),
+            advertised_billing: std::sync::Mutex::new(String::new()),
+            billing_requests: AtomicU64::new(0),
+            gateway_basic_auths: AtomicU64::new(0),
+            billing_spends: AtomicU64::new(0),
+            misrouted: std::sync::Mutex::new(Vec::new()),
+            payment_url: std::sync::Mutex::new(
+                "https://checkout.stripe.com/c/pay/cs_test_mock".into(),
+            ),
             issuance_debits: AtomicU64::new(0),
             issuance_debited_credits: AtomicU64::new(0),
             issued_amounts: std::sync::Mutex::new(Vec::new()),
@@ -1928,6 +2099,14 @@ pub async fn start(config: MockConfig) -> MockServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
     let base_url = format!("http://{addr}");
+    let billing_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the account service");
+    let billing_base_url = format!(
+        "http://{}",
+        billing_listener.local_addr().expect("local addr")
+    );
+    *issuer.advertised_billing.lock().unwrap() = billing_base_url.clone();
 
     let chat_hits = Arc::new(AtomicU64::new(0));
     let chat_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
@@ -1943,6 +2122,7 @@ pub async fn start(config: MockConfig) -> MockServer {
     let models_hits = Arc::new(AtomicU64::new(0));
     let connections = Arc::new(AtomicU64::new(0));
 
+    let billing_config = config.clone();
     let task = {
         let connections = connections.clone();
         let issuer = issuer.clone();
@@ -1985,6 +2165,61 @@ pub async fn start(config: MockConfig) -> MockServer {
                     ENGINE_USAGE.scope(std::cell::Cell::new(EngineUsage::default()), async move {
                         let _ = handle_conn(
                             stream,
+                            Role::Gateway,
+                            issuer,
+                            config,
+                            chat_hits,
+                            chat_bodies,
+                            chat_raw_bodies,
+                            chat_auths,
+                            chat_auth_values,
+                            chat_spends,
+                            refund_hits,
+                            models_hits,
+                        )
+                        .await;
+                    }),
+                ));
+            }
+        })
+    };
+
+    // The account service: its own listener, sharing the mock's state.
+    let billing_task = {
+        let issuer = issuer.clone();
+        let config = billing_config;
+        let (chat_hits, chat_bodies, chat_raw_bodies) = (
+            chat_hits.clone(),
+            chat_bodies.clone(),
+            chat_raw_bodies.clone(),
+        );
+        let (chat_auths, chat_auth_values, chat_spends) = (
+            chat_auths.clone(),
+            chat_auth_values.clone(),
+            chat_spends.clone(),
+        );
+        let (refund_hits, models_hits) = (refund_hits.clone(), models_hits.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = billing_listener.accept().await {
+                let issuer = issuer.clone();
+                let config = config.clone();
+                let (chat_hits, chat_bodies, chat_raw_bodies) = (
+                    chat_hits.clone(),
+                    chat_bodies.clone(),
+                    chat_raw_bodies.clone(),
+                );
+                let (chat_auths, chat_auth_values, chat_spends) = (
+                    chat_auths.clone(),
+                    chat_auth_values.clone(),
+                    chat_spends.clone(),
+                );
+                let (refund_hits, models_hits) = (refund_hits.clone(), models_hits.clone());
+                tokio::spawn(GATEWAY_STREAM.scope(
+                    std::cell::Cell::new(None),
+                    ENGINE_USAGE.scope(std::cell::Cell::new(EngineUsage::default()), async move {
+                        let _ = handle_conn(
+                            stream,
+                            Role::Billing,
                             issuer,
                             config,
                             chat_hits,
@@ -2005,6 +2240,9 @@ pub async fn start(config: MockConfig) -> MockServer {
 
     MockServer {
         base_url,
+        billing_base_url,
+        fronts: std::sync::Mutex::new(Vec::new()),
+        _billing_task: billing_task,
         chat_hits,
         chat_bodies,
         chat_raw_bodies,
@@ -2162,9 +2400,22 @@ async fn read_request(stream: &mut TcpStream) -> Option<Req> {
     })
 }
 
+/// Which host a connection reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Gateway,
+    Billing,
+}
+
+/// Whether `path` is the account service's.
+fn is_account_path(path: &str) -> bool {
+    matches!(path, "/v1/terms" | "/v1/prices" | "/v1/account") || path.starts_with("/v1/account/")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_conn(
     mut stream: TcpStream,
+    role: Role,
     issuer: Arc<Issuer>,
     config: MockConfig,
     chat_hits: Arc<AtomicU64>,
@@ -2185,8 +2436,62 @@ async fn handle_conn(
 
     let path = req.path.as_str();
 
+    // Each host serves its own paths only, and notes what reached it that
+    // must never: an account's credentials at the gateway, a spend at the
+    // account service.
+    let basic = req.auth.as_deref().is_some_and(|a| a.starts_with("Basic "));
+    match role {
+        Role::Gateway => {
+            if basic {
+                issuer.gateway_basic_auths.fetch_add(1, Ordering::SeqCst);
+            }
+            if is_account_path(path) {
+                issuer
+                    .misrouted
+                    .lock()
+                    .unwrap()
+                    .push(format!("gateway {} {path}", req.method));
+                return write_json(&mut stream, 404, &error_body("not found")).await;
+            }
+        }
+        Role::Billing => {
+            issuer.billing_requests.fetch_add(1, Ordering::SeqCst);
+            if req.has_credentials || req.refund_key_header || (req.auth.is_some() && !basic) {
+                issuer.billing_spends.fetch_add(1, Ordering::SeqCst);
+            }
+            if !is_account_path(path) {
+                issuer
+                    .misrouted
+                    .lock()
+                    .unwrap()
+                    .push(format!("billing {} {path}", req.method));
+                return write_json(&mut stream, 404, &error_body("not found")).await;
+            }
+        }
+    }
+
     // Route. Paths are matched without the `?...` query (none used here).
     match (req.method.as_str(), path) {
+        ("GET", "/v1/billing") => {
+            issuer.billing_lookups.fetch_add(1, Ordering::SeqCst);
+            if issuer.billing_down.load(Ordering::SeqCst) {
+                return write_json(&mut stream, 503, &error_body("no account service")).await;
+            }
+            let body = serde_json::json!({
+                "base_url": issuer.advertised_billing.lock().unwrap().clone(),
+            });
+            write_json(&mut stream, 200, &body.to_string()).await?;
+        }
+        ("POST", "/v1/account/checkout") => {
+            let url = issuer.payment_url.lock().unwrap().clone();
+            let body = serde_json::json!({ "checkout_url": url });
+            write_json(&mut stream, 200, &body.to_string()).await?;
+        }
+        ("POST", "/v1/account/portal") => {
+            let url = issuer.payment_url.lock().unwrap().clone();
+            let body = serde_json::json!({ "portal_url": url });
+            write_json(&mut stream, 200, &body.to_string()).await?;
+        }
         ("GET", "/v1/models") => {
             models_hits.fetch_add(1, Ordering::SeqCst);
             config.close_switch.trip_if_armed().await;
@@ -2216,7 +2521,16 @@ async fn handle_conn(
         ("POST", "/v1/account/credentials") => {
             // Its own boxed future: every route's locals share this one, which
             // runs on the core's worker threads beside the turn it answers.
-            Box::pin(handle_issuance(&mut stream, &issuer, &config, &req.body)).await?;
+            Box::pin(handle_authorization(
+                &mut stream,
+                &issuer,
+                &config,
+                &req.body,
+            ))
+            .await?;
+        }
+        ("POST", "/v1/credentials/issue") => {
+            Box::pin(handle_signing(&mut stream, &issuer, &config, &req.body)).await?;
         }
         ("POST", "/v1/credentials/refund") => {
             let attempt = refund_hits.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2485,9 +2799,10 @@ async fn handle_conn(
     Ok(())
 }
 
-/// `POST /v1/account/credentials`: idempotent issuance, as the real server
-/// answers it (see [`IssuanceKnobs`] for the misbehaviours a test can ask for).
-async fn handle_issuance(
+/// `POST /v1/account/credentials` at the account service: idempotent
+/// authorization, debiting the account once per idempotency key (see
+/// [`IssuanceKnobs`] for the misbehaviours a test can ask for).
+async fn handle_authorization(
     stream: &mut TcpStream,
     issuer: &Issuer,
     config: &MockConfig,
@@ -2533,47 +2848,91 @@ async fn handle_issuance(
     if named_key != Some(issuing.key_id_hex.as_str()) {
         return write_json(stream, 409, &error_body("issuer key is not current")).await;
     }
-    match ir.and_then(|ir| {
-        issuing.issue(
-            ir,
-            credits + config.issuance_extra_credits,
-            config.issuance_context,
-        )
-    }) {
-        Some(issuance_response) => {
-            let body = serde_json::json!({
-                "issuance_response": issuance_response,
-                "issuer_key_id": config
-                    .issued_key_id
-                    .clone()
-                    .unwrap_or_else(|| issuing.key_id_hex.clone()),
-                "credits": credits,
-                "issuance_id": uuid_like(),
-            })
-            .to_string();
-            let signed = SignedIssuance {
-                idem,
-                request_digest,
-                body: body.clone(),
-                credits,
-            };
-            if config.issuance.take_hold() {
-                // Signed, not yet debited; the client hears nothing.
-                issuer.held.lock().unwrap().push(signed);
-                return Ok(());
-            }
-            issuer.record_issuance(signed);
-            if config.issuance.take_loss() {
-                // Debited and stored; the client hears nothing.
-                return Ok(());
-            }
-            write_json(stream, 200, &body).await?;
-        }
-        None => {
-            write_json(stream, 400, &error_body("issuance failed")).await?;
-        }
+    // A request the key could not sign is refused before the debit.
+    let Some(ir) = ir.filter(|ir| issuing.issue(ir, credits.max(1), None).is_some()) else {
+        return write_json(stream, 400, &error_body("issuance request invalid")).await;
+    };
+    let authorization = format!("authz-{}", uuid_like());
+    let body = serde_json::json!({
+        "authorization": authorization,
+        "issuer_key_id": issuing.key_id_hex,
+        "credits": credits,
+        "issuance_id": uuid_like(),
+    })
+    .to_string();
+    let signed = SignedIssuance {
+        idem,
+        request_digest,
+        body: body.clone(),
+        credits,
+        authorization,
+        authorized: (ir.to_string(), credits, issuing.key_id_hex.clone()),
+    };
+    if config.issuance.take_hold() {
+        // Authorized, not yet debited; the client hears nothing.
+        issuer.held.lock().unwrap().push(signed);
+        return Ok(());
     }
-    Ok(())
+    issuer.record_issuance(signed);
+    if config.issuance.take_loss() {
+        // Debited and stored; the client hears nothing.
+        return Ok(());
+    }
+    write_json(stream, 200, &body).await
+}
+
+/// `POST /v1/credentials/issue` at the gateway: sign what a stored
+/// authorization names, for the issuance request it was given for. Persists
+/// nothing: the same authorization is signed again whenever presented.
+async fn handle_signing(
+    stream: &mut TcpStream,
+    issuer: &Issuer,
+    config: &MockConfig,
+    body: &[u8],
+) -> std::io::Result<()> {
+    issuer.signature_requests.fetch_add(1, Ordering::SeqCst);
+    let parsed: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+    let (Some(ir), Some(authorization)) = (
+        parsed.get("issuance_request").and_then(|v| v.as_str()),
+        parsed.get("authorization").and_then(|v| v.as_str()),
+    ) else {
+        return write_json(stream, 400, &error_body("malformed")).await;
+    };
+    let authorized = issuer
+        .authorizations
+        .lock()
+        .unwrap()
+        .get(authorization)
+        .cloned();
+    let Some((authorized_ir, credits, key_id)) = authorized else {
+        return write_json(stream, 401, &error_body("authorization refused")).await;
+    };
+    if authorized_ir != ir {
+        return write_json(stream, 401, &error_body("authorization refused")).await;
+    }
+    if let Some(status) = config.issuance.signing_refusal() {
+        return write_json(stream, status, &error_body("signing refused")).await;
+    }
+    let Some(signer) = config.key_swap.issuer_for(issuer, &key_id) else {
+        return write_json(stream, 409, &error_body("issuer key retired")).await;
+    };
+    let Some(issuance_response) = signer.issue(
+        ir,
+        credits + config.issuance_extra_credits,
+        config.issuance_context,
+    ) else {
+        return write_json(stream, 400, &error_body("issuance failed")).await;
+    };
+    if config.issuance.take_signature_loss() {
+        // Signed; the client hears nothing.
+        return Ok(());
+    }
+    let body = serde_json::json!({
+        "issuance_response": issuance_response,
+        "issuer_key_id": config.issued_key_id.clone().unwrap_or(key_id),
+        "credits": credits,
+    });
+    write_json(stream, 200, &body.to_string()).await
 }
 
 async fn handle_refund(
@@ -5167,6 +5526,11 @@ pub fn core_behind_shim(
     core.runtime()
         .block_on(core.set_hardware_intermediate_ca("eidola", pem_certificate(&shim.ask_der)))
         .expect("trust the mock ASK");
+    // The account service behind ordinary TLS from the same test root, as a
+    // relayed route sends nothing but `https`.
+    let front = tls_front_over(&core, &mock.billing_base_url, &[]);
+    mock.advertise_billing(&format!("https://localhost:{}", front.local_addr.port()));
+    mock.keep(front);
     seat_default_agent_on_mock(&core);
     (mock, shim, core, dir)
 }
