@@ -139,6 +139,8 @@ pub mod issuer_calendar;
 #[cfg(feature = "catalog")]
 pub mod model_catalog;
 pub mod model_reference;
+#[cfg(feature = "deployment")]
+pub mod platform_config;
 pub mod platform_release;
 pub mod pricing;
 pub mod refund_key;

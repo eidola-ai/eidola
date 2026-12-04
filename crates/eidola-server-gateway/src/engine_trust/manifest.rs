@@ -6,7 +6,7 @@
 //! build on any disagreement, and by the crate's tests, which run the same
 //! function over fixtures. It therefore uses nothing from the crate and only
 //! dependencies that are both build- and dev-dependencies (`serde_json`,
-//! `sha2`, `eidola-common` with its `deployment` feature, and
+//! `eidola-common` with its `deployment` feature, and
 //! `tinfoil-verifier` with its `platform-endorsements` feature, whose pin
 //! compiler is the one the attesting client runs).
 //!
@@ -17,7 +17,8 @@
 //! - Each model is listed under its weights hash, and each deployment's
 //!   `config` names `deploy/engine/<name>/<variant>/tinfoil-config.yml` (the
 //!   `<name>` a label for people, the identity the hash), and that file
-//!   exists and hashes to `config_sha256`.
+//!   exists and its measured form (`eidola_common::platform_config`) hashes to
+//!   `config_sha256`.
 //! - **The deployment itself** — its config and its sidecar — by
 //!   `eidola_common::engine_deployment::deployment::check_deployment`, the one
 //!   check `measure-enclave` runs before it emits a pin. Every rule about
@@ -70,7 +71,6 @@ use std::collections::BTreeMap;
 use eidola_common::engine_deployment::{
     Architecture, CacheConfig, Tee, deployment, is_safe_component,
 };
-use sha2::{Digest, Sha256};
 
 /// The schema version this gateway reads.
 pub const SCHEMA_VERSION: u64 = 1;
@@ -382,18 +382,6 @@ fn check_deployment(
             )
         })?;
     let config_bytes = read(config_path)?;
-    let config_sha256 = sha256_hex(&config_bytes);
-    let pinned_sha256 = hex_string(
-        &deployment["config_sha256"],
-        32,
-        &format!("{at}: config_sha256"),
-    )?;
-    if pinned_sha256 != config_sha256 {
-        return Err(format!(
-            "{at}: config_sha256 is {pinned_sha256}, but {config_path} hashes to {config_sha256}"
-        ));
-    }
-
     // The deployment itself, by the one check the measurer also runs: every
     // rule about the config and the sidecar lives there.
     let sidecar_path = format!("{directory}/deployment.json");
@@ -402,7 +390,21 @@ fn check_deployment(
         deployment::check_deployment(config_path, &config_bytes, &sidecar_path, &sidecar_bytes)
             .map_err(|e| format!("{at}: {e}"))?;
 
-    // What follows compares the pin with that deployment.
+    // What follows compares the pin with that deployment, starting with the
+    // config as the platform measures it: its canonical JSON form from the
+    // release that introduced it, its own bytes before.
+    let config_sha256 =
+        eidola_common::platform_config::measured_sha256_hex(&config_bytes, config_path)?;
+    let pinned_sha256 = hex_string(
+        &deployment["config_sha256"],
+        32,
+        &format!("{at}: config_sha256"),
+    )?;
+    if pinned_sha256 != config_sha256 {
+        return Err(format!(
+            "{at}: config_sha256 is {pinned_sha256}, but {config_path} measures as {config_sha256}"
+        ));
+    }
     let cvm_version = string(&deployment["cvm_version"], &format!("{at}: cvm_version"))?;
     if cvm_version != checked.cvm_version {
         return Err(format!(
@@ -730,11 +732,4 @@ fn exact_keys(
 
 fn is_lower_hex(s: &str, bytes: usize) -> bool {
     s.len() == bytes * 2 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }

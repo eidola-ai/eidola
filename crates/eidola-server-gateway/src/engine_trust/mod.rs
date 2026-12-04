@@ -133,7 +133,8 @@ pub struct AcceptedDeployment {
     /// (`deploy/engine/<name>/<variant>/tinfoil-config.yml`, which the build
     /// holds pins to).
     pub config: String,
-    /// SHA-256 of the deployment's committed `tinfoil-config.yml` (lowercase
+    /// SHA-256 of the measured form of the deployment's committed
+    /// `tinfoil-config.yml` (`eidola_common::platform_config`; lowercase
     /// hex): what placement data names a deployment by, and the hash its
     /// launch carries (MRCONFIGID on TDX, HOST_DATA on SEV-SNP).
     pub config_sha256: String,

@@ -15,7 +15,8 @@
 //! - **HOST_DATA**, 32 bytes the host passes at launch, which the firmware
 //!   copies into every report and which the guest reads back and checks
 //!   against its config before it boots: the SHA-256 of the deployment's
-//!   `tinfoil-config.yml` ([`host_data`]). This, not the digest, is what
+//!   `tinfoil-config.yml` in its measured form, the canonical JSON the
+//!   platform translates it to from release 0.15.5-rc.1 on ([`host_data`]). This, not the digest, is what
 //!   distinguishes one deployment of an image from another.
 //! - **POLICY**, the guest policy the host passed at launch. It is not part of
 //!   the digest; the image states the one it is built for in its IGVM
@@ -258,9 +259,11 @@ pub fn launch_digest_from_igvm(bytes: &[u8]) -> Result<SnpImage> {
     })
 }
 
-/// HOST_DATA for a deployment config: the SHA-256 of the exact config bytes.
-pub fn host_data(config: &[u8]) -> [u8; 32] {
-    Sha256::digest(config).into()
+/// HOST_DATA for a deployment config: the SHA-256 of the config's measured
+/// form (`eidola_common::platform_config`).
+pub fn host_data(config: &[u8]) -> Result<[u8; 32]> {
+    eidola_common::platform_config::measured_sha256(config, "tinfoil-config.yml")
+        .map_err(anyhow::Error::msg)
 }
 
 /// The canonical spelling of a guest policy: lowercase hex, `0x`-prefixed,
@@ -302,7 +305,7 @@ pub struct SevSnpLaunch {
 /// pin must be the manifest's hash, the manifest must describe that release,
 /// the image must be the one the manifest records, and the recomputed digest
 /// must equal the one the manifest states. HOST_DATA is computed from the
-/// config bytes.
+/// config's measured form.
 pub fn release_pin(manifest: &[u8], igvm: &[u8], config: &[u8]) -> Result<SnpLaunchPin> {
     let selected = config_release(config)?;
     let pinned = selected.manifest_sha256.as_deref().context(
@@ -344,7 +347,7 @@ pub fn release_pin(manifest: &[u8], igvm: &[u8], config: &[u8]) -> Result<SnpLau
         igvm_sha256,
         sev_snp: SevSnpLaunch {
             measurement,
-            host_data: hex::encode(host_data(config)),
+            host_data: hex::encode(host_data(config)?),
             guest_policy: guest_policy_hex(image.guest_policy),
         },
     })
@@ -746,10 +749,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn host_data_is_the_config_sha256_and_the_policy_has_one_spelling() {
+    fn host_data_is_the_measured_config_sha256_and_the_policy_has_one_spelling() {
+        // A release before the JSON form measures the file's bytes.
+        let yaml = b"cvm-version: 0.15.4-rc.2\ncpus: 2\n";
         assert_eq!(
-            hex::encode(host_data(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            host_data(yaml).unwrap(),
+            <[u8; 32]>::from(Sha256::digest(yaml))
+        );
+        // From 0.15.5-rc.1 on, its canonical JSON.
+        let yaml = b"cpus: 2 # comment\ncvm-version: \"0.15.6\"\n";
+        let json = br#"{"cpus":2,"cvm-version":"0.15.6"}"#;
+        assert_eq!(
+            host_data(yaml).unwrap(),
+            <[u8; 32]>::from(Sha256::digest(json))
         );
         assert_eq!(guest_policy_hex(0x30133), "0x30133");
         assert_eq!(guest_policy_hex(0x1), "0x1");
@@ -784,6 +796,18 @@ pub(crate) mod tests {
             "c29b3fa99cea7d6fa03a6e757a371363b31a5487bb23059189d9c1f5a5699a6b",
             "49ed764e8e395b236936837fe5244553806d552afb74f75ccee145d42aa7f2f0\
              0b87d336e7bd0dd036afd854abc35df0",
+        ),
+        (
+            "tinfoil-snp-v0.15.6.igvm",
+            "42fff5214bf3efb3916d79eb7d4aaa6dc0fb29d66c756329b3f8244d553d78d6",
+            "34980d382ad1235b0d5a6a2da6c99d384c787445e9436f46dc348ce4f62a001e\
+             551c073acd691c6926da0b70c20202a7",
+        ),
+        (
+            "tinfoil-snp-v0.15.6+gpu.igvm",
+            "a08d4c77b9ab2e275c5a0aded444793c6c35d5b1d64a245a6e55d1d4bb00c49a",
+            "e0fd172394014bbb69b0ba4f547ac30e155559bfed0cb5b3672351f2f0177fd7\
+             a840e9c662b56590e7ac09c2488c9927",
         ),
     ];
 

@@ -23,11 +23,12 @@
 #     and a container that changed after it was measured is rejected.
 #
 # It also drives `wait-budget`, the other half of the same release path:
-# the publisher waits on the artifact workflow with no clock of its own, so
-# its `timeout-minutes` is the only bound, and that number lives in a
-# different file from the timeouts it has to cover. Checked here against
-# the real committed workflows, plus the two ways the relationship can
-# break.
+# each waiting job (the publisher on the whole artifact run, the release on
+# its provider cross-check, the signer on the release) waits with no clock
+# of its own, so its `timeout-minutes` is the only bound, and that number
+# lives in a different file from the timeouts it has to cover. Checked here
+# against the real committed workflows, plus the two ways the relationship
+# can break.
 #
 # Bash + python3 only.
 
@@ -341,17 +342,44 @@ fi
 
 echo "── the publisher outlasts the workflow it waits on ──"
 ARTIFACTS_WORKFLOW="$REPO_ROOT/.github/workflows/artifacts.yml"
-RELEASE_WORKFLOW="$REPO_ROOT/.github/workflows/tinfoil-build.yml"
+RELEASE_WORKFLOW="$REPO_ROOT/.github/workflows/release.yml"
+SIGN_WORKFLOW="$REPO_ROOT/.github/workflows/sign-release.yml"
 
 budget() {
+  local producer="$1" publisher="$2" out="$3"
+  shift 3
   "$VERIFY" wait-budget \
-    --artifacts-workflow "$1" --release-workflow "$2" > "$3" 2>&1
+    --artifacts-workflow "$producer" --release-workflow "$publisher" "$@" > "$out" 2>&1
 }
 
 if budget "$ARTIFACTS_WORKFLOW" "$RELEASE_WORKFLOW" "$TMP_ROOT/budget"; then
   note "$(grep 'longest declared path' "$TMP_ROOT/budget")"
 else
   fail "the committed workflows do not satisfy the wait budget:"$'\n'"$(cat "$TMP_ROOT/budget")"
+fi
+
+echo "── the release outlasts the provider cross-check it waits on ──"
+if budget "$ARTIFACTS_WORKFLOW" "$RELEASE_WORKFLOW" "$TMP_ROOT/budget-release" \
+  --job release --until provider-cross-check; then
+  note "$(grep 'longest declared path' "$TMP_ROOT/budget-release")"
+else
+  fail "the release job does not outlast the provider cross-check:"$'\n'"$(cat "$TMP_ROOT/budget-release")"
+fi
+
+echo "── the signer outlasts the release it waits on ──"
+if budget "$RELEASE_WORKFLOW" "$SIGN_WORKFLOW" "$TMP_ROOT/budget-sign" \
+  --job release-created --until release; then
+  note "$(grep 'longest declared path' "$TMP_ROOT/budget-sign")"
+else
+  fail "the signer does not outlast the release job:"$'\n'"$(cat "$TMP_ROOT/budget-sign")"
+fi
+
+echo "── a job the waiter names that the producer lacks is rejected ──"
+if budget "$ARTIFACTS_WORKFLOW" "$RELEASE_WORKFLOW" "$TMP_ROOT/budget-missing" \
+  --job release --until no-such-job; then
+  fail "a wait on a job the producer does not have was accepted"
+else
+  note "rejected"
 fi
 
 echo "── a producer timeout bump the publisher cannot cover is rejected ──"

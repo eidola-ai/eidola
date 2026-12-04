@@ -20,6 +20,10 @@ name = "measure-engine-enclaves"
 path = "src/bin/measure-engine-enclaves.rs"
 
 [[bin]]
+name = "measured-config"
+path = "src/bin/measured-config.rs"
+
+[[bin]]
 name = "vendor-platform-endorsements"
 path = "src/bin/vendor-platform-endorsements.rs"
 

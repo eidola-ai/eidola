@@ -39,7 +39,6 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use eidola_common::engine_deployment::deployment::{
     DeploymentPlatform, ModelIdentity, check_deployment, check_model_agreement,
@@ -197,7 +196,11 @@ pub fn deployment_entry(inputs: &DeploymentInputs<'_>) -> Result<Entry> {
     let cache = checked.measured.cache;
     let json = json!({
         "config": inputs.config_path,
-        "config_sha256": hex::encode(Sha256::digest(inputs.config)),
+        "config_sha256": eidola_common::platform_config::measured_sha256_hex(
+            inputs.config,
+            inputs.config_path,
+        )
+        .map_err(anyhow::Error::msg)?,
         "cvm_version": checked.cvm_version,
         "pin": pin,
         "weights": {
@@ -307,6 +310,7 @@ impl serde::Serialize for SortedKeys<'_> {
 #[cfg(test)]
 mod tests {
     use igvm_defs::IgvmPageDataFlags;
+    use sha2::{Digest, Sha256};
 
     use super::*;
     use crate::tdx_igvm::tests::{image, manifest, page};

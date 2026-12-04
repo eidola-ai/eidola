@@ -6,7 +6,7 @@
 # `docs/verification.md` promises that hash is checkable with nothing but
 # `sha256sum`. That promise is only real if the file is published *and* is
 # the file the hash covers. The two are produced by different workflows —
-# `artifacts.yml` builds and measures, `tinfoil-build.yml` attaches to the
+# `artifacts.yml` builds and measures, `release.yml` attaches to the
 # tagged release — so identity across that seam is checked here rather than
 # assumed. Whatever this prints is what gets uploaded; anything it cannot
 # account for fails the release.
@@ -57,20 +57,24 @@
 # writes, which is what makes this comparison a real check rather than a
 # rename.
 #
-# The second command guards the other end of the same path: the publisher
-# has to still be waiting when the workflow that builds these files
+# The second command guards the other end of the same path: a job that
+# waits on another workflow has to still be waiting when what it waits for
 # finishes. See `wait-budget` below for why that is derived rather than
 # declared.
 #
 # Usage:
 #   scripts/release-assets.sh verify --manifest PATH --dir DIR [--list PATH]
 #   scripts/release-assets.sh wait-budget --artifacts-workflow PATH \
-#       --release-workflow PATH [--job NAME]
+#       --release-workflow PATH [--job NAME] [--until NAME]
 #
 #   --list PATH   Write the verified files' paths, one per line, to PATH
 #                 (they are printed to stdout regardless).
-#   --job NAME    The waiting job in the release workflow
+#   --artifacts-workflow PATH  The workflow waited on (the producer).
+#   --release-workflow PATH    The workflow that waits (the publisher).
+#   --job NAME    The waiting job in the publisher
 #                 (default: publish-assets).
+#   --until NAME  The producer's job the waiting job waits for, when it
+#                 waits for that job rather than the whole run.
 
 set -euo pipefail
 
@@ -80,9 +84,10 @@ LIST=""
 ARTIFACTS_WORKFLOW=""
 RELEASE_WORKFLOW=""
 PUBLISH_JOB="publish-assets"
+UNTIL_JOB=""
 
 usage() {
-  sed -n '2,58p' "${BASH_SOURCE[0]}"
+  sed -n '2,78p' "${BASH_SOURCE[0]}"
 }
 
 COMMAND="${1:-}"
@@ -123,6 +128,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --job)
       PUBLISH_JOB="$2"
+      shift 2
+      ;;
+    --until)
+      UNTIL_JOB="$2"
       shift 2
       ;;
     *)
@@ -166,7 +175,7 @@ if [[ "$COMMAND" == "wait-budget" ]]; then
 import re
 import sys
 
-producer_path, publisher_path, publisher_job = sys.argv[1:4]
+producer_path, publisher_path, publisher_job, until_job = sys.argv[1:5]
 
 # Queue time is real and no `timeout-minutes` covers it: a runner may not be
 # free the moment a job becomes eligible. This is the margin for that.
@@ -247,8 +256,9 @@ def read_jobs(path):
     return {name: (timeout, needs) for name, (timeout, needs) in jobs.items()}
 
 
-def longest_path(jobs):
-    """Minutes until the whole run can still legitimately be running."""
+def longest_path(jobs, until=""):
+    """Minutes until the whole run (or the job `until`) can still
+    legitimately be running."""
     memo = {}
 
     def cost(name, seen):
@@ -265,6 +275,10 @@ def longest_path(jobs):
         memo[name] = (timeout or DEFAULT_JOB_TIMEOUT_MINUTES) + upstream
         return memo[name]
 
+    if until:
+        if until not in jobs:
+            die("{}: no job {!r}".format(producer_path, until))
+        return cost(until, frozenset())
     return max(cost(name, frozenset()) for name in jobs)
 
 
@@ -275,10 +289,11 @@ publisher_jobs = read_jobs(publisher_path)
 if publisher_job not in publisher_jobs:
     die("{}: no job {!r}".format(publisher_path, publisher_job))
 
-needed = longest_path(producer_jobs) + QUEUE_SLACK_MINUTES
+needed = longest_path(producer_jobs, until_job) + QUEUE_SLACK_MINUTES
 declared = publisher_jobs[publisher_job][0] or DEFAULT_JOB_TIMEOUT_MINUTES
 
-print("producer longest declared path: {} min (+{} queue slack = {})".format(
+print("producer longest declared path{}: {} min (+{} queue slack = {})".format(
+    " to {!r}".format(until_job) if until_job else "",
     needed - QUEUE_SLACK_MINUTES, QUEUE_SLACK_MINUTES, needed))
 print("publisher {!r} timeout-minutes: {}".format(publisher_job, declared))
 
@@ -299,7 +314,7 @@ if declared > HOSTED_JOB_LIMIT_MINUTES:
         )
     )
 print("OK: the publisher outlasts the workflow it waits on.")
-' "$ARTIFACTS_WORKFLOW" "$RELEASE_WORKFLOW" "$PUBLISH_JOB"
+' "$ARTIFACTS_WORKFLOW" "$RELEASE_WORKFLOW" "$PUBLISH_JOB" "$UNTIL_JOB"
   exit $?
 fi
 

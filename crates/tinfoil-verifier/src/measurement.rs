@@ -56,7 +56,9 @@ pub enum PlatformMeasurement {
 /// it is the same for every deployment of that image. What distinguishes a
 /// deployment is HOST_DATA, which the host passes at launch, the firmware
 /// copies into every report, and the guest checks against its config before
-/// booting: the SHA-256 of the deployment's config. The guest policy is
+/// booting: the SHA-256 of the deployment's config in its measured form (the
+/// canonical JSON the platform translates it to, from platform release
+/// 0.15.5-rc.1 on; before that, the file itself). The guest policy is
 /// chosen by the host at launch and is not in the digest either: a relaunch
 /// of the pinned image with DEBUG set keeps the same digest while handing
 /// the hypervisor `SNP_DBG_DECRYPT`, so the policy is pinned too. All three
@@ -79,7 +81,8 @@ pub struct SevSnpPin {
 
 impl SevSnpPin {
     /// The HOST_DATA a guest launched with `config` reports: the SHA-256 of
-    /// the exact config bytes, hex-encoded.
+    /// the exact bytes, hex-encoded. `config` is the config's measured form
+    /// (see [`SevSnpPin`]), not necessarily the file a deployer writes.
     pub fn host_data_for_config(config: &[u8]) -> String {
         hex::encode(Sha256::digest(config))
     }
@@ -89,8 +92,9 @@ impl SevSnpPin {
 ///
 /// The launch is identified by MRTD, which the TDX module measures over every
 /// page of the IGVM image and which is therefore fixed per image release, and
-/// by MRCONFIGID, which carries the SHA-256 of the deployment's config
-/// followed by sixteen zero bytes and which the guest refuses to boot without.
+/// by MRCONFIGID, which carries the SHA-256 of the deployment's config in its
+/// measured form (as for [`SevSnpPin`]'s HOST_DATA) followed by sixteen zero
+/// bytes, and which the guest refuses to boot without.
 /// The image extends no runtime register, so RTMR0–RTMR3 must all be zero —
 /// a non-zero RTMR means something extended it after launch. Every other
 /// report field describes the machine rather than the image and is pinned by
@@ -108,7 +112,8 @@ pub struct TdxPin {
 
 impl TdxPin {
     /// The MRCONFIGID a guest launched with `config` reports: the SHA-256 of
-    /// the exact config bytes followed by sixteen zero bytes, hex-encoded.
+    /// the exact bytes followed by sixteen zero bytes, hex-encoded. `config`
+    /// is the config's measured form (see [`TdxPin`]).
     pub fn mrconfigid_for_config(config: &[u8]) -> String {
         let mut field = [0u8; 48];
         field[..32].copy_from_slice(&Sha256::digest(config));

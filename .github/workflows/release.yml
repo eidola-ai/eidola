@@ -1,30 +1,27 @@
-# Tag-triggered release pipeline.
+# Tag-triggered release: create the tag's GitHub release, then attach the
+# files the signed manifest measures.
 #
-# Two responsibilities, each in jobs holding only what it needs:
+# 1. **The release** (`release`), created only once the tag's own
+#    `artifacts.yml` run has passed its provider cross-check: the enclave
+#    block of `artifact-manifest.json`, and every engine pin, checked against
+#    the platform provider's own measurer and statements
+#    (`.github/scripts/provider-cross-check.sh`). `sign-release.yml` signs
+#    only once the release exists, so a tag whose enclaves disagree with the
+#    provider is neither released nor signed. The release carries the
+#    gateway's config, its measured form (`tinfoil-config.json`, whose SHA-256
+#    is the gateway's HOST_DATA) and the platform release manifest the config
+#    pins. Deploying is not part of a release: an operator deploys the
+#    released config with the platform's CLI, and the attested HOST_DATA binds
+#    what runs to it.
 #
-# 1. **The gateway enclave, cross-checked** (`cross-check`). The gateway
-#    runs on the platform provider's IGVM launch model: its config,
-#    `deploy/gateway/tinfoil-config.yml`, pins a cvmimage release manifest
-#    inline, that manifest names one SEV-SNP IGVM image, and the gateway's
-#    identity is that image's launch digest plus HOST_DATA, the config's
-#    SHA-256. Before anything is released, the enclave block of
-#    `artifact-manifest.json` (computed by our Rust `measure-enclave`) is
-#    checked against the provider's own measurer, `cvmc measure`, run over
-#    the same provenance-verified image, and against the provider's
-#    statements of the digest and guest policy. That runs a binary of the
-#    provider's, so the job holds a read-only token and no OIDC token.
-#
-# 2. **The GitHub release** (`release`, then `publish-assets`), created with
-#    the config and the release manifest it names, and then the measured
-#    files. Deploying is not part of a release: an operator deploys the
-#    released config's exact bytes with the platform's CLI, and the attested
-#    HOST_DATA binds what runs to them.
+# 2. **The measured files** (`publish-assets`), fetched from the same
+#    `artifacts.yml` run and re-hashed against the manifest before upload.
 #
 # Nothing here signs, and no job here holds `id-token: write`. Clients pin
 # the identity of `sign-release.yml`, which waits for this workflow's
 # release and signs `artifact-manifest.json`.
 
-name: Tinfoil Build
+name: Release
 
 on:
   push:
@@ -39,127 +36,107 @@ concurrency:
 permissions: {}
 
 jobs:
-  cross-check:
-    name: Cross-check the enclave against the platform's own measurer
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read # check out the tagged tree
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # The last step of this job: the provider's binary can write to the
-      # environment of the steps after it, so there are none.
-      - name: Cross-check the enclave against the platform's own measurer
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          # The release this config launches, and the manifest it pins.
-          raw="$(sed -n 's/^cvm-version:[[:space:]]*//p' deploy/gateway/tinfoil-config.yml)"
-          version="${raw%%@sha256:*}"
-          pin="${raw#*@sha256:}"
-          if [[ "$raw" != *@sha256:* || ! "$pin" =~ ^[0-9a-f]{64}$ || ! "$version" =~ ^[0-9][0-9A-Za-z.-]*$ ]]; then
-            echo "::error::deploy/gateway/tinfoil-config.yml must pin a CPU-image release manifest inline: $raw"
-            exit 1
-          fi
-          cvm_dir="$RUNNER_TEMP/cvm"
-          mkdir -p "$cvm_dir"
-          base="https://github.com/tinfoilsh/cvmimage/releases/download/v${version}"
-          manifest="$cvm_dir/tinfoil-inference-v${version}-manifest.json"
-          checksums="$cvm_dir/tinfoil-inference-v${version}-checksums.sha256"
-          igvm="$cvm_dir/tinfoil-snp-v${version}.igvm"
-          igvm_manifest="$cvm_dir/tinfoil-snp-v${version}.igvm.manifest.json"
-          cvmc="$cvm_dir/cvmc-v${version}"
-          curl -fsSL --retry 3 -o "$manifest" "$base/$(basename "$manifest")"
-          curl -fsSL --retry 3 -o "$checksums" "$base/$(basename "$checksums")"
-          for file in "$igvm" "$igvm_manifest" "$cvmc"; do
-            curl -fsSL --retry 3 -o "$file" "https://images.tinfoil.sh/cvm/$(basename "$file")"
-          done
-
-          # Every file is the provider's: hash-pinned where a pin exists,
-          # and built by its release workflow at this release's tag.
-          [ "$(sha256sum "$manifest" | cut -d' ' -f1)" = "$pin" ] || {
-            echo "::error::the release manifest does not hash to the config's pin"; exit 1; }
-          [ "$(sha256sum "$igvm" | cut -d' ' -f1)" = "$(jq -er '.igvm.snp' "$manifest")" ] || {
-            echo "::error::the SEV-SNP image is not the one the release manifest records"; exit 1; }
-          for file in "$igvm_manifest" "$cvmc"; do
-            expected="$(awk -v name="./$(basename "$file")" '$2 == name { print $1 }' "$checksums")"
-            [ -n "$expected" ] && [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$expected" ] || {
-              echo "::error::$(basename "$file") is not the file the release's checksums record"; exit 1; }
-          done
-          for file in "$manifest" "$checksums" "$igvm" "$cvmc"; do
-            gh attestation verify "$file" -R tinfoilsh/cvmimage \
-              --signer-workflow tinfoilsh/cvmimage/.github/workflows/release.yml \
-              --source-ref "refs/tags/v${version}" \
-              --deny-self-hosted-runners
-          done
-
-          # The provider's measurer over the same image: its compiler's
-          # own digest code, independent of measure-enclave's.
-          chmod +x "$cvmc"
-          measured="$("$cvmc" measure "$igvm" | sed -n 's/^expected_snp_measurement: //p')"
-
-          fail=0
-          check() {
-            local what="$1" expected="$2" actual="$3"
-            # An absent field reads as "null" on both sides; every expected
-            # value must exist, or the comparison asserts nothing.
-            if [ -z "$expected" ] || [ "$expected" = "null" ] || [ "$expected" != "$actual" ]; then
-              echo "::error::$what: artifact-manifest.json records '$expected', the platform says '$actual'"
-              fail=1
-            fi
-          }
-          enclave() { jq -r ".enclave.$1" artifact-manifest.json; }
-          check "launch digest (cvmc measure)" "$(enclave sev_snp.measurement)" "$measured"
-          check "launch digest (release manifest)" "$(enclave sev_snp.measurement)" \
-            "$(jq -r '.igvm.snp_launch.measurement' "$manifest")"
-          check "guest policy (image manifest)" "$(enclave sev_snp.guest_policy)" \
-            "$(jq -r '.launch.policy' "$igvm_manifest")"
-          check "HOST_DATA (config SHA-256)" "$(enclave sev_snp.host_data)" \
-            "$(sha256sum deploy/gateway/tinfoil-config.yml | cut -d' ' -f1)"
-          check "IGVM image" "$(enclave igvm_sha256)" "$(sha256sum "$igvm" | cut -d' ' -f1)"
-          check "release" "$(enclave cvm_version)" "$raw"
-          # The image is launched without an ID block, which the client
-          # refuses: the provider must state none.
-          check "ID key digest (image manifest)" "$(printf '0%.0s' $(seq 96))" \
-            "$(jq -r '.launch.id_key_digest' "$igvm_manifest")"
-          if [ "$fail" -ne 0 ]; then
-            echo "::error::The server enclave in artifact-manifest.json does not match the platform's measurement of the image deploy/gateway/tinfoil-config.yml launches."
-            exit 1
-          fi
-          echo "The server enclave matches the platform's own measurement: $measured"
-
   release:
     name: Create the release
-    needs: cross-check
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Most of this is waiting for the tag's `artifacts.yml` run to reach its
+    # provider cross-check, then a cold build of `measured-config`. The wait
+    # declares no deadline of its own; `scripts/release-assets.sh wait-budget`
+    # holds this number above the cross-check's longest declared path, on
+    # every PR.
+    timeout-minutes: 100
     permissions:
       contents: write # create the GitHub release for the tag
+      actions: read # read the artifact workflow's run for this tag
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Wait for this tag's provider cross-check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          # The job's `name:` in artifacts.yml.
+          JOB: Provider cross-check
+        run: |
+          set -euo pipefail
+          # The tag's own run, as `publish-assets` finds it.
+          find_run() {
+            gh api -X GET "repos/$REPO/actions/workflows/artifacts.yml/runs" \
+              -f head_sha="$SHA" -f event=push -f per_page=100 \
+              --jq "[.workflow_runs[] | select(.head_branch == \"$TAG\")]
+                    | sort_by(.run_number) | last
+                    | select(. != null) | \"\(.id) \(.status)\""
+          }
+          find_job() {
+            gh api -X GET "repos/$REPO/actions/runs/$1/jobs" -f per_page=100 \
+              --jq ".jobs[] | select(.name == \"$JOB\") | \"\(.status) \(.conclusion)\""
+          }
+          started=$(date +%s)
+          while :; do
+            elapsed="[$(( ($(date +%s) - started) / 60 ))m]"
+            # `|| true`: a transient API failure is one poll lost.
+            run="$(find_run || true)"
+            if [ -z "$run" ]; then
+              echo "$elapsed no artifacts.yml run for $TAG yet"
+            else
+              # shellcheck disable=SC2086
+              set -- $run
+              run_id="$1"; run_status="$2"
+              job="$(find_job "$run_id" || true)"
+              if [ -n "$job" ]; then
+                # shellcheck disable=SC2086
+                set -- $job
+                echo "$elapsed artifacts.yml run $run_id, $JOB: status=$1 conclusion=${2:-}"
+                if [ "$1" = "completed" ]; then
+                  if [ "${2:-}" != "success" ]; then
+                    echo "::error::The provider cross-check for $TAG concluded '${2:-}'. A tag whose enclaves disagree with the platform provider is not released, and so not signed."
+                    exit 1
+                  fi
+                  break
+                fi
+              elif [ "$run_status" = "completed" ]; then
+                echo "::error::artifacts.yml run $run_id for $TAG completed without a '$JOB' job."
+                exit 1
+              else
+                echo "$elapsed artifacts.yml run $run_id has not started '$JOB' yet"
+              fi
+            fi
+            sleep 30
+          done
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Write the gateway config's measured form
+        run: |
+          set -euo pipefail
+          # The bytes HOST_DATA is the SHA-256 of, published so that a
+          # verifier can check it with `sha256sum` alone. The cross-check
+          # held the recorded HOST_DATA to the provider's own CLI; these
+          # bytes must hash to it.
+          cargo run --locked -q -p measure-enclave --bin measured-config -- \
+            deploy/gateway/tinfoil-config.yml > "$RUNNER_TEMP/tinfoil-config.json"
+          host_data="$(jq -er '.enclave.sev_snp.host_data' artifact-manifest.json)"
+          [ "$(sha256sum "$RUNNER_TEMP/tinfoil-config.json" | cut -d' ' -f1)" = "$host_data" ] || {
+            echo "::error::the measured config does not hash to the manifest's HOST_DATA"; exit 1; }
 
       - name: Fetch the release manifest the config pins
         run: |
           set -euo pipefail
-          # Fetched again rather than handed over by `cross-check`: that job
-          # ran the provider's binary, which could have rewritten anything
-          # it passed on. Only bytes that hash to the config's pin are
-          # attached.
-          raw="$(sed -n 's/^cvm-version:[[:space:]]*//p' deploy/gateway/tinfoil-config.yml)"
+          # Named by the manifest's enclave block, which the cross-check held
+          # to the provider's reading of the config. Only bytes that hash to
+          # its pin are attached.
+          raw="$(jq -er '.enclave.cvm_version' artifact-manifest.json)"
           version="${raw%%@sha256:*}"
           pin="${raw#*@sha256:}"
           if [[ "$raw" != *@sha256:* || ! "$pin" =~ ^[0-9a-f]{64}$ || ! "$version" =~ ^[0-9][0-9A-Za-z.-]*$ ]]; then
-            echo "::error::deploy/gateway/tinfoil-config.yml must pin a CPU-image release manifest inline: $raw"
+            echo "::error::the gateway must pin a CPU-image release manifest inline: $raw"
             exit 1
           fi
           manifest="$RUNNER_TEMP/tinfoil-inference-v${version}-manifest.json"
@@ -178,9 +155,11 @@ jobs:
             echo "::error::Release $TAG already exists; refusing to re-publish."
             exit 1
           fi
-          # Published under its file name alone, as its checksum line names it.
-          (cd deploy/gateway && sha256sum tinfoil-config.yml) > "$RUNNER_TEMP/tinfoil-config.sha256"
-          printf 'Server enclave: SEV-SNP launch digest `%s`, HOST_DATA `%s` (the SHA-256 of `tinfoil-config.yml`), guest policy `%s`, on cvmimage `%s`.\n' \
+          cp deploy/gateway/tinfoil-config.yml "$RUNNER_TEMP/tinfoil-config.yml"
+          # Published under their file names alone, as the checksum lines
+          # name them.
+          (cd "$RUNNER_TEMP" && sha256sum tinfoil-config.yml tinfoil-config.json) > "$RUNNER_TEMP/tinfoil-config.sha256"
+          printf 'Server enclave: SEV-SNP launch digest `%s`, HOST_DATA `%s` (the SHA-256 of `tinfoil-config.json`, the measured form of `tinfoil-config.yml`), guest policy `%s`, on cvmimage `%s`.\n' \
             "$(jq -r '.enclave.sev_snp.measurement' artifact-manifest.json)" \
             "$(jq -r '.enclave.sev_snp.host_data' artifact-manifest.json)" \
             "$(jq -r '.enclave.sev_snp.guest_policy' artifact-manifest.json)" \
@@ -197,7 +176,8 @@ jobs:
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest=false \
             --prerelease="$prerelease" \
-            deploy/gateway/tinfoil-config.yml \
+            "$RUNNER_TEMP/tinfoil-config.yml" \
+            "$RUNNER_TEMP/tinfoil-config.json" \
             "$RUNNER_TEMP/tinfoil-config.sha256" \
             "$RUNNER_TEMP"/tinfoil-inference-v*-manifest.json
 

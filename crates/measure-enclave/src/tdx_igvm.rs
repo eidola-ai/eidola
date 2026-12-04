@@ -10,7 +10,10 @@
 //!   has exactly one. [`mrtd_from_igvm`] recomputes it from the image bytes.
 //! - **MRCONFIGID**, which the host passes at launch and the guest checks
 //!   against its own config before booting: the SHA-256 of the deployment's
-//!   `tinfoil-config.yml` followed by sixteen zero bytes ([`mrconfigid`]).
+//!   `tinfoil-config.yml` in its measured form (the canonical JSON the
+//!   platform translates it to, from release 0.15.5-rc.1 on;
+//!   `eidola_common::platform_config`), followed by sixteen zero bytes
+//!   ([`mrconfigid`]).
 //!
 //! RTMR0–RTMR3 are zero at launch and the image extends none of them.
 //!
@@ -160,12 +163,15 @@ pub fn mrtd_from_igvm(bytes: &[u8]) -> Result<[u8; 48]> {
     Ok(mrtd.0.finalize().into())
 }
 
-/// MRCONFIGID for a deployment config: SHA-256 of the exact config bytes,
-/// followed by sixteen zero bytes.
-pub fn mrconfigid(config: &[u8]) -> [u8; 48] {
+/// MRCONFIGID for a deployment config: the SHA-256 of the config's measured
+/// form (`eidola_common::platform_config`), followed by sixteen zero bytes.
+pub fn mrconfigid(config: &[u8]) -> Result<[u8; 48]> {
     let mut field = [0u8; 48];
-    field[..32].copy_from_slice(&Sha256::digest(config));
-    field
+    field[..32].copy_from_slice(
+        &eidola_common::platform_config::measured_sha256(config, "tinfoil-config.yml")
+            .map_err(anyhow::Error::msg)?,
+    );
+    Ok(field)
 }
 
 /// The TDX launch identity of one deployment of one release.
@@ -268,7 +274,7 @@ pub fn release_pin(
         cvm_version: launch.version,
         igvm_sha256,
         mrtd,
-        mrconfigid: hex::encode(mrconfigid(config)),
+        mrconfigid: hex::encode(mrconfigid(config)?),
     })
 }
 
@@ -466,11 +472,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mrconfigid_pads_the_config_hash() {
+    fn mrconfigid_pads_the_measured_config_hash() {
+        // A release before the JSON form measures the file's bytes.
+        let yaml = b"cvm-version: 0.15.4-rc.2+gpu\ncpus: 2\n";
         assert_eq!(
-            hex::encode(mrconfigid(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\
-             00000000000000000000000000000000"
+            hex::encode(mrconfigid(yaml).unwrap()),
+            format!("{}{}", hex::encode(Sha256::digest(yaml)), "00".repeat(16))
+        );
+        // From 0.15.5-rc.1 on, its canonical JSON.
+        let yaml = b"# comment\ncvm-version: 0.15.6+gpu\ncpus: 2\n";
+        let json = br#"{"cpus":2,"cvm-version":"0.15.6+gpu"}"#;
+        assert_eq!(
+            hex::encode(mrconfigid(yaml).unwrap()),
+            format!("{}{}", hex::encode(Sha256::digest(json)), "00".repeat(16))
         );
     }
 
@@ -505,7 +519,7 @@ pub(crate) mod tests {
 
         let pin = release_pin(&good, &good_sha, &igvm, CONFIG).unwrap();
         assert_eq!(pin.mrtd, mrtd);
-        assert_eq!(pin.mrconfigid, hex::encode(mrconfigid(CONFIG)));
+        assert_eq!(pin.mrconfigid, hex::encode(mrconfigid(CONFIG).unwrap()));
         assert_eq!(pin.cvm_version, "v0.0.0-test+gpu");
 
         let err = |manifest: &[u8], sha: &str, igvm: &[u8]| {
@@ -624,6 +638,18 @@ pub(crate) mod tests {
             "9286ab924473ed6cad59bd7e22dd7833adb93034bb0e8886c1318c66ba8a61f2",
             "5d4ccd0da195adf465c058a101a9c1330550a6b0bb18461a4dd3d124bfcb0732\
              6a7217bb2957f07c9b0f3641eb784de5",
+        ),
+        (
+            "tinfoil-tdx-v0.15.6.igvm",
+            "6b40329695a153cdc1f341accdd651637b1d5d208a00aa3baedf8cc891f2aebe",
+            "f95f7ad6b9f7eb33c9d16398fda82fbdd079ca6fa331a747f47e3fb9725eea0c\
+             6915a6e98d69fd9f953740b859121942",
+        ),
+        (
+            "tinfoil-tdx-v0.15.6+gpu.igvm",
+            "43f7f92ff0c2b1956c9b47acd6bb69dc639b814a8ee6f95974ff22b4044b7483",
+            "788d62bfa4e9c5e5091a1d9113523d008eb867c649f38497785b0289f3ea0235\
+             fb96ebe091c85d792d017a62acc80c17",
         ),
     ];
 

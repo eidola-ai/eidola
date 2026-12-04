@@ -4,7 +4,7 @@ The gateway and every inference engine boot confidential-VM images built by our 
 
 This runbook documents how to independently rebuild a pinned `cvmimage` release from its public source, confirm byte-for-byte parity with the published files, and record the result.
 
-**When to run this:** Before attesting a release and whenever any `cvm-version` pin changes. After verifying a new release, update the rebuild comment above `cvm-version` in every `tinfoil-config.yml` that pins it (note that editing a config file changes its SHA-256 and therefore its measured `HOST_DATA` / `MRCONFIGID`), prepend a row to **Rebuilt releases** below, and replace the **Last rebuild log** section at the bottom.
+**When to run this:** Before attesting a release and whenever any `cvm-version` pin changes. After verifying a new release, update the rebuild comment above `cvm-version` in every `tinfoil-config.yml` that pins it (a comment is not part of a config's measured form, so this leaves `HOST_DATA` / `MRCONFIGID` unchanged on releases from 0.15.5-rc.1 on; on earlier releases the file's own bytes are measured, so it changes them), prepend a row to **Rebuilt releases** below, and replace the **Last rebuild log** section at the bottom.
 
 Helper scripts live in [`scripts/rebuild-platform-image/`](../../scripts/rebuild-platform-image/) (`Dockerfile`, `install-nix.sh`, `build.sh`, `compile-igvm.sh`, and `release.sh`). When bumping to a new `cvmimage` release, update its tag, commit hash, and Nix pins in those scripts first.
 
@@ -34,7 +34,7 @@ Set `V` to the `cvmimage` release tag, `R` to an empty working directory outside
 ### 0. Fetch the published release and check it against our pins
 
 ```sh
-V=v0.15.4-rc.2
+V=v0.15.6
 mkdir -p "$R/published" && cd "$R/published"
 
 for f in \

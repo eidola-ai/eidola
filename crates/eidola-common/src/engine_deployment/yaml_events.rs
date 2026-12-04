@@ -40,6 +40,154 @@ impl Drop for Parser {
     }
 }
 
+/// How a scalar is written. `yaml.v3` resolves only a plain scalar to a type;
+/// every other style is a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarStyle {
+    Plain,
+    SingleQuoted,
+    DoubleQuoted,
+    Literal,
+    Folded,
+}
+
+impl ScalarStyle {
+    /// A quoted scalar, single or double.
+    pub(crate) fn is_quoted(self) -> bool {
+        matches!(self, ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted)
+    }
+}
+
+/// One parser event, read out of libyaml's C-shaped union.
+pub(crate) enum Event<'a> {
+    /// A document starts; `directives` when it carries `%YAML` or `%TAG`.
+    DocumentStart {
+        directives: bool,
+    },
+    Alias,
+    Scalar {
+        value: &'a [u8],
+        anchored: bool,
+        tagged: bool,
+        style: ScalarStyle,
+    },
+    SequenceStart {
+        anchored: bool,
+        tagged: bool,
+    },
+    SequenceEnd,
+    MappingStart {
+        anchored: bool,
+        tagged: bool,
+        flow: bool,
+    },
+    MappingEnd,
+    /// The stream's start, a document's end.
+    Other,
+}
+
+/// Run `visit` over every event of `bytes` up to the end of the stream, with
+/// each event's 1-based line. `visit` returns `Err` to stop with that error.
+/// A document libyaml cannot parse is refused.
+pub(crate) fn visit_events(
+    bytes: &[u8],
+    path: &str,
+    mut visit: impl FnMut(Event<'_>, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut boxed = Box::new(MaybeUninit::<libyaml_unsafe::yaml_parser_t>::uninit());
+    // SAFETY: the parser is initialized in place on the heap and never moved;
+    // `bytes` outlives it (the `Parser` guard is dropped before this function
+    // returns), as `yaml_parser_set_input_string` requires.
+    let mut parser = unsafe {
+        if libyaml_unsafe::yaml_parser_initialize(boxed.as_mut_ptr()).fail {
+            return Err(format!("{path}: cannot start the YAML parser"));
+        }
+        libyaml_unsafe::yaml_parser_set_encoding(
+            boxed.as_mut_ptr(),
+            libyaml_unsafe::YAML_UTF8_ENCODING,
+        );
+        libyaml_unsafe::yaml_parser_set_input_string(
+            boxed.as_mut_ptr(),
+            bytes.as_ptr(),
+            bytes.len() as u64,
+        );
+        Parser(boxed)
+    };
+    loop {
+        let mut event = MaybeUninit::<libyaml_unsafe::yaml_event_t>::uninit();
+        // SAFETY: the parser is initialized; `event` is written by a
+        // successful `yaml_parser_parse` before it is read, only the union
+        // member its type names is read, and it is deleted after `visit`
+        // returns, so the scalar slice handed to `visit` outlives its use.
+        let (verdict, end) = unsafe {
+            if libyaml_unsafe::yaml_parser_parse(parser.0.as_mut_ptr(), event.as_mut_ptr()).fail {
+                return Err(format!("{path}: not valid YAML"));
+            }
+            let e = &*event.as_ptr();
+            let line = e.start_mark.line + 1;
+            let mut end = false;
+            let read = match e.type_ {
+                libyaml_unsafe::YAML_STREAM_END_EVENT => {
+                    end = true;
+                    Event::Other
+                }
+                libyaml_unsafe::YAML_DOCUMENT_START_EVENT => {
+                    let d = e.data.document_start;
+                    Event::DocumentStart {
+                        directives: !d.version_directive.is_null()
+                            || d.tag_directives.start != d.tag_directives.end,
+                    }
+                }
+                libyaml_unsafe::YAML_ALIAS_EVENT => Event::Alias,
+                libyaml_unsafe::YAML_SCALAR_EVENT => {
+                    let s = e.data.scalar;
+                    Event::Scalar {
+                        value: std::slice::from_raw_parts(s.value, s.length as usize),
+                        anchored: !s.anchor.is_null(),
+                        tagged: !s.tag.is_null(),
+                        style: match s.style {
+                            libyaml_unsafe::YAML_SINGLE_QUOTED_SCALAR_STYLE => {
+                                ScalarStyle::SingleQuoted
+                            }
+                            libyaml_unsafe::YAML_DOUBLE_QUOTED_SCALAR_STYLE => {
+                                ScalarStyle::DoubleQuoted
+                            }
+                            libyaml_unsafe::YAML_LITERAL_SCALAR_STYLE => ScalarStyle::Literal,
+                            libyaml_unsafe::YAML_FOLDED_SCALAR_STYLE => ScalarStyle::Folded,
+                            _ => ScalarStyle::Plain,
+                        },
+                    }
+                }
+                libyaml_unsafe::YAML_SEQUENCE_START_EVENT => {
+                    let s = e.data.sequence_start;
+                    Event::SequenceStart {
+                        anchored: !s.anchor.is_null(),
+                        tagged: !s.tag.is_null(),
+                    }
+                }
+                libyaml_unsafe::YAML_MAPPING_START_EVENT => {
+                    let m = e.data.mapping_start;
+                    Event::MappingStart {
+                        anchored: !m.anchor.is_null(),
+                        tagged: !m.tag.is_null(),
+                        flow: m.style == libyaml_unsafe::YAML_FLOW_MAPPING_STYLE,
+                    }
+                }
+                libyaml_unsafe::YAML_SEQUENCE_END_EVENT => Event::SequenceEnd,
+                libyaml_unsafe::YAML_MAPPING_END_EVENT => Event::MappingEnd,
+                _ => Event::Other,
+            };
+            let verdict = visit(read, line);
+            libyaml_unsafe::yaml_event_delete(event.as_mut_ptr());
+            (verdict, end)
+        };
+        verdict?;
+        if end {
+            return Ok(());
+        }
+    }
+}
+
 /// Where a node sits: the next node of a mapping alternates key and value.
 enum Frame {
     Mapping {
@@ -65,149 +213,93 @@ const ENV_KEY: &[u8] = b"env";
 /// A document libyaml cannot parse is refused too; the typed parse that
 /// follows would refuse it with more detail.
 pub(super) fn refuse_divergent_constructs(bytes: &[u8], path: &str) -> Result<(), String> {
-    let mut boxed = Box::new(MaybeUninit::<libyaml_unsafe::yaml_parser_t>::uninit());
-    // SAFETY: the parser is initialized in place on the heap and never moved;
-    // `bytes` outlives it (the `Parser` guard is dropped before this function
-    // returns), as `yaml_parser_set_input_string` requires.
-    let parser = unsafe {
-        if libyaml_unsafe::yaml_parser_initialize(boxed.as_mut_ptr()).fail {
-            return Err(format!("{path}: cannot start the YAML parser"));
-        }
-        libyaml_unsafe::yaml_parser_set_encoding(
-            boxed.as_mut_ptr(),
-            libyaml_unsafe::YAML_UTF8_ENCODING,
-        );
-        libyaml_unsafe::yaml_parser_set_input_string(
-            boxed.as_mut_ptr(),
-            bytes.as_ptr(),
-            bytes.len() as u64,
-        );
-        Parser(boxed)
-    };
-    let mut parser = parser;
     let mut stack: Vec<Frame> = Vec::new();
-    loop {
-        let mut event = MaybeUninit::<libyaml_unsafe::yaml_event_t>::uninit();
-        // SAFETY: the parser is initialized; `event` is written by a
-        // successful `yaml_parser_parse` before it is read, and deleted after.
-        let verdict = unsafe {
-            if libyaml_unsafe::yaml_parser_parse(parser.0.as_mut_ptr(), event.as_mut_ptr()).fail {
-                return Err(format!("{path}: not valid YAML"));
-            }
-            let e = &*event.as_ptr();
-            let line = e.start_mark.line + 1;
-            let refuse = |what: &str| Err(format!("{path}: line {line}: {what}"));
-            let verdict = match e.type_ {
-                libyaml_unsafe::YAML_STREAM_END_EVENT => Ok(true),
-                libyaml_unsafe::YAML_DOCUMENT_START_EVENT => {
-                    let d = e.data.document_start;
-                    if !d.version_directive.is_null()
-                        || d.tag_directives.start != d.tag_directives.end
-                    {
-                        refuse("YAML directives are refused")
-                    } else {
-                        Ok(false)
-                    }
-                }
-                libyaml_unsafe::YAML_ALIAS_EVENT => refuse("YAML anchors and aliases are refused"),
-                libyaml_unsafe::YAML_SCALAR_EVENT => {
-                    let s = e.data.scalar;
-                    let (is_key, env_value) = match stack.last() {
-                        Some(Frame::Mapping {
-                            expecting_key,
-                            env_entry,
-                            ..
-                        }) => (*expecting_key, *env_entry && !*expecting_key),
-                        _ => (false, false),
-                    };
-                    let value = std::slice::from_raw_parts(s.value, s.length as usize);
-                    let quoted = matches!(
-                        s.style,
-                        libyaml_unsafe::YAML_SINGLE_QUOTED_SCALAR_STYLE
-                            | libyaml_unsafe::YAML_DOUBLE_QUOTED_SCALAR_STYLE
-                    );
-                    if !s.anchor.is_null() {
-                        refuse("YAML anchors and aliases are refused")
-                    } else if !s.tag.is_null() {
-                        refuse("explicit YAML tags are refused")
-                    } else if is_key && s.style != libyaml_unsafe::YAML_PLAIN_SCALAR_STYLE {
-                        refuse("mapping keys must be plain scalars")
-                    } else if is_key && value == b"<<" {
-                        refuse("YAML merge keys are refused")
-                    } else if is_key && !new_key(&mut stack, value) {
-                        refuse(&format!(
-                            "duplicate mapping key {:?}",
-                            String::from_utf8_lossy(value)
-                        ))
-                    } else if env_value && !quoted {
-                        refuse(
-                            "each env entry must be one NAME: \"value\" pair with a quoted \
-                             string value",
-                        )
-                    } else {
-                        node_done(&mut stack);
-                        Ok(false)
-                    }
-                }
-                libyaml_unsafe::YAML_SEQUENCE_START_EVENT
-                | libyaml_unsafe::YAML_MAPPING_START_EVENT => {
-                    let (anchor, tag) = if e.type_ == libyaml_unsafe::YAML_SEQUENCE_START_EVENT {
-                        (e.data.sequence_start.anchor, e.data.sequence_start.tag)
-                    } else {
-                        (e.data.mapping_start.anchor, e.data.mapping_start.tag)
-                    };
-                    if !anchor.is_null() {
-                        refuse("YAML anchors and aliases are refused")
-                    } else if !tag.is_null() {
-                        refuse("explicit YAML tags are refused")
-                    } else if matches!(
-                        stack.last(),
-                        Some(Frame::Mapping {
-                            expecting_key: true,
-                            ..
-                        })
-                    ) {
-                        refuse("mapping keys must be plain scalars")
-                    } else {
-                        let frame = if e.type_ == libyaml_unsafe::YAML_SEQUENCE_START_EVENT {
-                            Frame::Sequence {
-                                env: matches!(
-                                    stack.last(),
-                                    Some(Frame::Mapping { at_env: true, .. })
-                                ),
-                            }
-                        } else {
-                            Frame::Mapping {
-                                expecting_key: true,
-                                keys: BTreeSet::new(),
-                                at_env: false,
-                                env_entry: matches!(
-                                    stack.last(),
-                                    Some(Frame::Sequence { env: true })
-                                ),
-                            }
-                        };
-                        stack.push(frame);
-                        Ok(false)
-                    }
-                }
-                libyaml_unsafe::YAML_SEQUENCE_END_EVENT
-                | libyaml_unsafe::YAML_MAPPING_END_EVENT => {
-                    stack.pop();
+    visit_events(bytes, path, |event, line| {
+        let refuse = |what: &str| Err(format!("{path}: line {line}: {what}"));
+        match event {
+            Event::DocumentStart { directives: true } => refuse("YAML directives are refused"),
+            Event::Alias => refuse("YAML anchors and aliases are refused"),
+            Event::Scalar {
+                value,
+                anchored,
+                tagged,
+                style,
+            } => {
+                let (is_key, env_value) = match stack.last() {
+                    Some(Frame::Mapping {
+                        expecting_key,
+                        env_entry,
+                        ..
+                    }) => (*expecting_key, *env_entry && !*expecting_key),
+                    _ => (false, false),
+                };
+                if anchored {
+                    refuse("YAML anchors and aliases are refused")
+                } else if tagged {
+                    refuse("explicit YAML tags are refused")
+                } else if is_key && style != ScalarStyle::Plain {
+                    refuse("mapping keys must be plain scalars")
+                } else if is_key && value == b"<<" {
+                    refuse("YAML merge keys are refused")
+                } else if is_key && !new_key(&mut stack, value) {
+                    refuse(&format!(
+                        "duplicate mapping key {:?}",
+                        String::from_utf8_lossy(value)
+                    ))
+                } else if env_value && !style.is_quoted() {
+                    refuse(
+                        "each env entry must be one NAME: \"value\" pair with a quoted \
+                         string value",
+                    )
+                } else {
                     node_done(&mut stack);
-                    Ok(false)
+                    Ok(())
                 }
-                _ => Ok(false),
-            };
-            libyaml_unsafe::yaml_event_delete(event.as_mut_ptr());
-            verdict
-        };
-        match verdict {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(e) => return Err(e),
+            }
+            Event::SequenceStart {
+                anchored, tagged, ..
+            }
+            | Event::MappingStart {
+                anchored, tagged, ..
+            } => {
+                let sequence = matches!(event, Event::SequenceStart { .. });
+                if anchored {
+                    refuse("YAML anchors and aliases are refused")
+                } else if tagged {
+                    refuse("explicit YAML tags are refused")
+                } else if matches!(
+                    stack.last(),
+                    Some(Frame::Mapping {
+                        expecting_key: true,
+                        ..
+                    })
+                ) {
+                    refuse("mapping keys must be plain scalars")
+                } else {
+                    let frame = if sequence {
+                        Frame::Sequence {
+                            env: matches!(stack.last(), Some(Frame::Mapping { at_env: true, .. })),
+                        }
+                    } else {
+                        Frame::Mapping {
+                            expecting_key: true,
+                            keys: BTreeSet::new(),
+                            at_env: false,
+                            env_entry: matches!(stack.last(), Some(Frame::Sequence { env: true })),
+                        }
+                    };
+                    stack.push(frame);
+                    Ok(())
+                }
+            }
+            Event::SequenceEnd | Event::MappingEnd => {
+                stack.pop();
+                node_done(&mut stack);
+                Ok(())
+            }
+            Event::DocumentStart { directives: false } | Event::Other => Ok(()),
         }
-    }
+    })
 }
 
 /// A node finished: in a mapping, the next node is the other half of a pair.

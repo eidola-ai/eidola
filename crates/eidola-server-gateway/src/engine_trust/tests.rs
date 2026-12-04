@@ -556,7 +556,7 @@ fn the_config_must_be_this_models_committed_file() {
     tree.files.insert(CONFIG.to_string(), text.into_bytes());
     refused(
         &tree,
-        "but deploy/engine/fixture-model/tdx-a/tinfoil-config.yml hashes to",
+        "but deploy/engine/fixture-model/tdx-a/tinfoil-config.yml measures as",
     );
 }
 
