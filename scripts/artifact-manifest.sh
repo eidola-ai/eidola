@@ -19,9 +19,13 @@ Usage:
   scripts/artifact-manifest.sh verify-full [--partial PATH ...] [--manifest PATH] [--config PATH] [--server-enclave PATH] [--output PATH] [--server-enclave-output PATH] [--verify-attestations]
   scripts/artifact-manifest.sh stamp-config [--metadata-file PATH] [--config PATH]
   scripts/artifact-manifest.sh check-engine-configs [--push] [--metadata-file PATH]
-  scripts/artifact-manifest.sh update [--output PATH] [--metadata-file PATH] [--builder NAME] [--ensure-builder] [--verify-attestations]
+  scripts/artifact-manifest.sh update [--output PATH] [--metadata-file PATH] [--builder NAME] [--ensure-builder] [--docker-jobs N] [--verify-attestations]
 
 Options:
+  --docker-jobs N              For `update`: maximum concurrent Docker client jobs
+                               (default: 2), alongside one native Nix job. Each Linux
+                               architecture is a separate job. Logs, partials and
+                               per-job timings are kept in a printed temporary directory.
   --push                       Push images directly from BuildKit to the registry (uses ci
                                bake group with type=image,push=true). Requires REGISTRY and
                                TAGS env vars. Without this flag, images are built in BuildKit
@@ -298,6 +302,8 @@ ENGINE_IMAGE_REF="ghcr.io/eidola-ai/eidola-server-engine@sha256:"
 SERVER_ENCLAVE_OUTPUT=""
 BUILDER_NAME="eidola"
 ENSURE_BUILDER=0
+BUILDER_SELECTED=0
+DOCKER_JOBS=2
 CLI_PATH=""
 GUI_PATH=""
 CONFIG_FILE="$REPO_ROOT/deploy/gateway/tinfoil-config.yml"
@@ -355,7 +361,12 @@ while [[ $# -gt 0 ]]; do
       MANIFEST_FILE="$2"
       shift 2
       ;;
+    --docker-jobs)
+      DOCKER_JOBS="$2"
+      shift 2
+      ;;
     --builder)
+      BUILDER_SELECTED=1
       BUILDER_NAME="$2"
       shift 2
       ;;
@@ -702,6 +713,8 @@ build_metadata() {
 
   if [[ "$ENSURE_BUILDER" -eq 1 ]]; then
     ensure_builder
+  fi
+  if [[ "$ENSURE_BUILDER" -eq 1 || "$BUILDER_SELECTED" -eq 1 ]]; then
     builder_args=(--builder "$BUILDER_NAME")
   fi
 
@@ -920,6 +933,8 @@ extract_static_cli() {
   fi
   if [[ "$ENSURE_BUILDER" -eq 1 ]]; then
     ensure_builder
+  fi
+  if [[ "$ENSURE_BUILDER" -eq 1 || "$BUILDER_SELECTED" -eq 1 ]]; then
     builder_args=(--builder "$BUILDER_NAME")
   fi
   for buildx_set_arg in ${BUILDX_SET_ARGS[@]+"${BUILDX_SET_ARGS[@]}"}; do
@@ -1120,6 +1135,8 @@ build_mobile_artifacts() {
   done
   if [[ "$ENSURE_BUILDER" -eq 1 ]]; then
     ensure_builder
+  fi
+  if [[ "$ENSURE_BUILDER" -eq 1 || "$BUILDER_SELECTED" -eq 1 ]]; then
     bundle_args=(--builder "$BUILDER_NAME")
   fi
   work="$(mktemp -d "${TMPDIR:-/tmp}/eidola-mobile.XXXXXX")"
@@ -1440,7 +1457,12 @@ build_linux_gui_via_docker() {
 run_linux_nix_container() {
   local arch="$1" what="$2"
   local nix_store_volume digest hashes platform build_script
-  local -a repo_mounts=(-v "$REPO_ROOT:/repo")
+  local -a repo_mounts=(-v "$REPO_ROOT:/repo") container_args=()
+  # The update supervisor owns this container and can remove it if a sibling
+  # fails or the run is interrupted, even if docker run has already exited.
+  if [[ -n "${EIDOLA_MANIFEST_JOB_DIR:-}" ]]; then
+    container_args=(--cidfile "$EIDOLA_MANIFEST_JOB_DIR/linux-${arch}.cid")
+  fi
 
   # Linked worktrees keep their Git metadata outside the checkout. Preserve
   # both .git's path and the metadata's backlink to the checkout: Nix's Git
@@ -1508,6 +1530,7 @@ filter-syscalls = false"
   # the kind of thing a later flake build trips over.
   if ! hashes="$(
     docker run --rm --platform "$platform" \
+      ${container_args[@]+"${container_args[@]}"} \
       --privileged \
       "${repo_mounts[@]}" \
       -v "${nix_store_volume}:/nix" \
@@ -2029,34 +2052,10 @@ verify_oci_manifest() {
   return 1
 }
 
-# Two-phase build:
-#
-#   Phase 1: build {server, postgres}. Neither image consumes the enclave
-#            measurement, so they can be built first.
-#   Phase 2: stamp the new gateway digest into
-#            `deploy/gateway/tinfoil-config.yml`, recompute the enclave
-#            block, and write `releases/trust/server-enclave.json`.
-#   Phase 3: build the cli OCI image, take the static Linux CLI out of it,
-#            and build the current host's native desktop artifacts — the
-#            macOS GUI .app (and, below CLI_ARTIFACT_SET_SCHEMA, the macOS
-#            universal CLI) on Darwin, the Linux GUI on Linux. All of these consume the freshly-written
-#            `server-enclave.json` via `eidola-app-core/build.rs`, so they
-#            have to come after phase 2. The *other* platform's desktop
-#            entries are carried over from the committed manifest (no single
-#            host can build both; CI's linux-gui + apple jobs are the
-#            cross-platform authority and verify the full set). From
-#            MOBILE_ARTIFACT_SET_SCHEMA, the mobile app too: the release
-#            bundle (it compiles in the same `server-enclave.json`) and the
-#            unsigned APK over it, built on either host.
-#   Phase 4: from the schema that records each, build the inference node's
-#            image and the billing image. Neither consumes the enclave
-#            measurement and nothing above consumes their digests, so their
-#            place in the order is free.
-#   Phase 5: compose `artifact-manifest.json` from all of the above.
-#
-# This breaks the previous self-reference (the cli build's OCI digest is
-# recorded in the very file the cli build was COPYing into its build context),
-# so `just update-manifest` converges in a single run.
+# Trust order is serial: engine image -> engine pins -> gateway -> gateway
+# pins. Once those files are written, independent clients build concurrently.
+# Native Nix has its own slot; Docker jobs share a bounded pool. Workers write
+# separate partials, and only a successful join may compose the final manifest.
 # Prints how long the phase just finished took, and restarts the clock, so a
 # run's log says where its time went.
 phase_timing() {
@@ -2065,109 +2064,123 @@ phase_timing() {
   PHASE_STARTED=$SECONDS
 }
 
-update_manifest() {
-  local server_oci_partial cli_oci_partial static_cli_partial static_cli_arm64_partial macos_partial linux_gui_partial mobile_partial actual_manifest
-  local server_oci_partial_file cli_oci_partial_file static_cli_partial_file static_cli_arm64_partial_file macos_partial_file linux_gui_partial_file mobile_partial_file
-  local server_metadata cli_metadata engine_metadata original_metadata original_targets original_arch host_os
-  local engine_oci_partial engine_oci_partial_file
+# Internal subprocess entry point for manifest-client-jobs.py. Each worker has
+# its own shell globals, metadata, temporary files and partial. The parent has
+# already initialized the builder and finished writing every trust input.
+build_update_client() {
+  local cli_partial static_partial arm64_partial
+  case "$TARGETS" in
+    cli)
+      TARGETS="cli cli-arm64"
+      build_metadata
+      cli_partial="$(print_oci_partial_for_targets cli)"
+      STATIC_CLI_ARCH="amd64"
+      extract_static_cli
+      static_partial="$(print_static_cli_manifest)"
+      STATIC_CLI_ARCH="arm64"
+      extract_static_cli
+      arm64_partial="$(print_static_cli_manifest)"
+      write_output "$(printf '%s\n' "$cli_partial" "$static_partial" "$arm64_partial" |
+        jq -s '{schema_version: .[0].schema_version, artifacts: (map(.artifacts) | add)}')"
+      ;;
+    macos)
+      build_macos_artifacts
+      write_output "$(print_macos_manifest)"
+      ;;
+    linux)
+      build_linux_gui_artifact
+      write_output "$(print_linux_gui_manifest)"
+      ;;
+    linux-amd64)
+      run_linux_nix_container amd64 gui
+      write_output "$(print_linux_gui_manifest)"
+      ;;
+    linux-arm64)
+      run_linux_nix_container arm64 deb
+      write_output "$(print_linux_deb_manifest)"
+      ;;
+    mobile)
+      build_mobile_artifacts
+      write_output "$(print_mobile_manifest)"
+      ;;
+    *) echo "error: unknown update client: $TARGETS" >&2; exit 1 ;;
+  esac
+}
 
+update_manifest() {
+  local run_dir host_os actual_manifest original_metadata original_targets
+  local original_ensure original_selected
+  local -a client_args worker_args=()
+
+  if [[ ! "$DOCKER_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: --docker-jobs must be a positive integer" >&2
+    exit 1
+  fi
   if [[ -z "$OUTPUT_FILE" ]]; then
     OUTPUT_FILE="$REPO_ROOT/artifact-manifest.json"
   fi
 
   original_metadata="$METADATA_FILE"
   original_targets="$TARGETS"
-  original_arch="$STATIC_CLI_ARCH"
-  engine_metadata="${TMPDIR:-/tmp}/bake-metadata-engine.json"
-  server_metadata="${TMPDIR:-/tmp}/bake-metadata-server.json"
-  cli_metadata="${TMPDIR:-/tmp}/bake-metadata-cli.json"
-
-  # The release fields are composed last, but they need nothing built: a
-  # checkout that cannot compute them (no tags, a shallow clone) fails
-  # here rather than after every build.
+  original_ensure="$ENSURE_BUILDER"
+  original_selected="$BUILDER_SELECTED"
+  # The release fields need nothing built. Fail before expensive work when
+  # the checkout has no tags or is shallow.
   release_fields > /dev/null || exit 1
-
+  run_dir="$(mktemp -d "${TMPDIR:-/tmp}/eidola-manifest.XXXXXX")"
+  echo "Manifest build logs and partials: $run_dir" >&2
   local run_started=$SECONDS
   PHASE_STARTED=$SECONDS
 
-  # The manifest describes the source beside it, so every value runs in trust
-  # order from that source: the node image, then the engine pins measured over
-  # configs naming it, then the gateway those pins are compiled into, then the
-  # clients that pin the gateway. Nothing upstream is taken as committed.
+  # Initialize exactly once, before any workers can inspect/recreate a shared
+  # builder. --builder selects it without mutating it in child processes.
+  if [[ "$ENSURE_BUILDER" -eq 1 ]]; then
+    ensure_builder
+    ENSURE_BUILDER=0
+    BUILDER_SELECTED=1
+  fi
 
-  # ── Phase 1: engine + billing images; stamp and re-measure engine pins ──
-  # Billing depends on nothing this run builds, so it shares the bake.
-  METADATA_FILE="$engine_metadata"
+  METADATA_FILE="$run_dir/engine.metadata.json"
   TARGETS="server-engine"
   if records_billing_image; then
     TARGETS+=" billing"
   fi
   build_metadata
-  engine_oci_partial="$(print_oci_partial_for_targets server-engine billing)"
+  print_oci_partial_for_targets server-engine billing > "$run_dir/engine.json"
   phase_timing "engine + billing images"
   stamp_engine_configs
   measure_engine_enclaves
   echo "Updated $ENGINE_ENCLAVES_FILE"
   phase_timing "engine pins"
 
-  # ── Phase 2: build server + postgres ────────────────────────────────────
-  METADATA_FILE="$server_metadata"
+  METADATA_FILE="$run_dir/server.metadata.json"
   TARGETS="server"
   build_metadata
+  print_oci_partial_for_targets server postgres > "$run_dir/server.json"
   phase_timing "server + postgres images"
 
-  # ── Phase 3: stamp config, compute enclave, write server-enclave.json ───
   stamp_config_digests
   ENCLAVE_MEASUREMENTS="$(compute_measurements)"
   write_server_enclave_envelope "$ENCLAVE_MEASUREMENTS" "$SERVER_ENCLAVE_FILE"
   echo "Updated $SERVER_ENCLAVE_FILE"
   phase_timing "enclave measurement"
 
-  # Nix flakes only see git-tracked paths under dirty working trees, so a
-  # brand-new `server-enclave.json` would be invisible to the Nix builds
-  # below. Mark it intent-to-add (no content staged) so flakes pick it up
-  # via the working tree without staging anything for the developer.
-  if [[ -d "$REPO_ROOT/.git" ]] && ! git -C "$REPO_ROOT" ls-files --error-unmatch releases/trust/server-enclave.json >/dev/null 2>&1; then
+  # Nix flakes only see tracked paths, including in linked worktrees.
+  if ! git -C "$REPO_ROOT" ls-files --error-unmatch releases/trust/server-enclave.json >/dev/null 2>&1; then
     git -C "$REPO_ROOT" add --intent-to-add releases/trust/server-enclave.json
   fi
 
-  # ── Phase 4: build cli OCI + native desktop artifacts ───────────────────
-  # The cli image and the arm64 static CLI's, from the same
-  # server-enclave.json and in one bake. Every build stage of the arm64 image
-  # runs on linux/amd64, so any host that builds the `cli` image builds this
-  # one too, and neither static CLI is ever carried over from the committed
-  # manifest.
-  METADATA_FILE="$cli_metadata"
-  TARGETS="cli cli-arm64"
-  build_metadata
-  phase_timing "cli + cli-arm64 images"
-  STATIC_CLI_ARCH="amd64"
-  extract_static_cli
-  static_cli_partial="$(print_static_cli_manifest)"
-  STATIC_CLI_ARCH="arm64"
-  extract_static_cli
-  static_cli_arm64_partial="$(print_static_cli_manifest)"
-  phase_timing "static CLI extraction"
-
   host_os="$(uname -s)"
+  client_args=(--work-dir "$run_dir" --docker-jobs "$DOCKER_JOBS" --host-os "$host_os")
+  PARTIAL_FILES=("$run_dir/engine.json" "$run_dir/server.json" "$run_dir/cli.json")
   if [[ "$host_os" == "Darwin" ]]; then
-    build_macos_artifacts
-    macos_partial="$(print_macos_manifest)"
-    phase_timing "macOS artifacts (Nix)"
-    # The Linux GUI is built natively-for-linux inside a linux/amd64 Nix
-    # container (build_linux_gui_via_docker), so Darwin now composes the full
-    # manifest. Only the darwin artifacts remain host-exclusive.
-    build_linux_gui_artifact
-    linux_gui_partial="$(print_linux_gui_manifest)"
-    phase_timing "Linux GUI + debs (Nix in Docker)"
+    PARTIAL_FILES+=("$run_dir/macos.json" "$run_dir/linux-amd64.json")
+    if records_current_linux_shape; then
+      client_args+=(--linux-arm64)
+      PARTIAL_FILES+=("$run_dir/linux-arm64.json")
+    fi
   else
-    build_linux_gui_artifact
-    linux_gui_partial="$(print_linux_gui_manifest)"
-    phase_timing "Linux GUI + deb (Nix)"
-    # A Linux host builds only its own architecture, so the *other* arch's
-    # `.deb` row is carried over the same way the darwin rows are. (The
-    # Darwin path above needs no such carry-over: its containers cover both
-    # Linux architectures.)
+    PARTIAL_FILES+=("$run_dir/linux.json" "$run_dir/carried.json")
     local other_arch="amd64"
     if [[ "$(manifest_arch)" == "amd64" ]]; then
       other_arch="arm64"
@@ -2176,59 +2189,59 @@ update_manifest() {
     if ! records_static_cli; then
       carried+=("eidola-cli-macos-")
     fi
-    macos_partial="$(carry_over_partial "${carried[@]}")"
-    echo "note: darwin narHash/archiveSha256 and the ${other_arch} .deb carried over from committed manifest (not buildable on this host); CI verifies them" >&2
+    carry_over_partial "${carried[@]}" > "$run_dir/carried.json"
+    echo "note: darwin artifacts and the ${other_arch} .deb carried over from committed manifest; CI verifies them" >&2
   fi
-
-  # The mobile app, once a schema records it: the bundle compiles in the
-  # server-enclave.json written above, and the APK embeds that bundle. Both
-  # are built on Linux and macOS alike (the bundle in its container), so
-  # neither is ever carried over from the committed manifest.
-  mobile_partial="$(jq -n --argjson schema "$MANIFEST_SCHEMA_VERSION" '{ schema_version: $schema, artifacts: {} }')"
   if records_mobile_app; then
-    build_mobile_artifacts
-    mobile_partial="$(print_mobile_manifest)"
-    phase_timing "mobile bundle + Android shell"
+    client_args+=(--mobile)
+    PARTIAL_FILES+=("$run_dir/mobile.json")
   fi
-
-  # ── Phase 5: compose final artifact-manifest.json ───────────────────────
-  METADATA_FILE="$server_metadata"
-  server_oci_partial="$(print_oci_partial_for_targets server postgres)"
-  METADATA_FILE="$cli_metadata"
-  cli_oci_partial="$(print_oci_partial_for_targets cli)"
-
-  server_oci_partial_file="$(write_temp_file "$server_oci_partial")"
-  cli_oci_partial_file="$(write_temp_file "$cli_oci_partial")"
-  static_cli_partial_file="$(write_temp_file "$static_cli_partial")"
-  static_cli_arm64_partial_file="$(write_temp_file "$static_cli_arm64_partial")"
-  engine_oci_partial_file="$(write_temp_file "$engine_oci_partial")"
-  macos_partial_file="$(write_temp_file "$macos_partial")"
-  linux_gui_partial_file="$(write_temp_file "$linux_gui_partial")"
-  mobile_partial_file="$(write_temp_file "$mobile_partial")"
-  PARTIAL_FILES=("$server_oci_partial_file" "$cli_oci_partial_file" "$static_cli_partial_file" "$static_cli_arm64_partial_file" "$engine_oci_partial_file" "$macos_partial_file" "$linux_gui_partial_file" "$mobile_partial_file")
+  if [[ "$BUILDER_SELECTED" -eq 1 ]]; then
+    worker_args+=(--builder "$BUILDER_NAME")
+  fi
+  if [[ "$PUSH_MODE" -eq 1 ]]; then
+    worker_args+=(--push)
+  fi
+  local setting
+  for setting in ${BUILDX_SET_ARGS[@]+"${BUILDX_SET_ARGS[@]}"}; do
+    worker_args+=(--set "$setting")
+  done
+  if [[ -n "$ARTIFACT_DIR" ]]; then
+    worker_args+=(--artifact-dir "$ARTIFACT_DIR")
+  fi
+  if [[ -n "$UNSIGNED_DIR" ]]; then
+    worker_args+=(--unsigned-dir "$UNSIGNED_DIR")
+  fi
+  # Waiting on a background supervisor lets Bash handle TERM/INT promptly
+  # and forward cancellation; a foreground command would defer its traps.
+  local client_pid
+  python3 -I "$REPO_ROOT/scripts/manifest-client-jobs.py" "${client_args[@]}" -- \
+    ${worker_args[@]+"${worker_args[@]}"} &
+  client_pid=$!
+  trap 'kill -TERM "$client_pid" 2>/dev/null || true; wait "$client_pid" 2>/dev/null || true; exit 130' INT
+  trap 'kill -TERM "$client_pid" 2>/dev/null || true; wait "$client_pid" 2>/dev/null || true; exit 143' TERM
+  wait "$client_pid"
+  trap - INT TERM
+  phase_timing "all client artifacts"
 
   actual_manifest="$(merge_partials)"
-  rm -f "$server_oci_partial_file" "$cli_oci_partial_file" "$static_cli_partial_file" "$static_cli_arm64_partial_file" "$engine_oci_partial_file" "$macos_partial_file" "$linux_gui_partial_file" "$mobile_partial_file"
-
-  # Nothing is written until the composition is whole. A short manifest is
-  # not a smaller version of a good one — every installed client reads the
-  # gap as a claims change.
+  # Failed workers never reach this point; incomplete compositions cannot
+  # overwrite the manifest either.
   assert_manifest_complete "$actual_manifest" || exit 1
-
   write_output "$actual_manifest"
-  if [[ -n "$OUTPUT_FILE" ]]; then
-    echo "Updated $OUTPUT_FILE"
-  fi
+  echo "Updated $OUTPUT_FILE"
   PHASE_STARTED=$run_started
   phase_timing "total"
-
-  # Restore globals so subsequent commands behave predictably.
   METADATA_FILE="$original_metadata"
   TARGETS="$original_targets"
-  STATIC_CLI_ARCH="$original_arch"
+  ENSURE_BUILDER="$original_ensure"
+  BUILDER_SELECTED="$original_selected"
 }
 
 case "$COMMAND" in
+  _update-client)
+    build_update_client
+    ;;
   build)
     build_metadata
     ;;
