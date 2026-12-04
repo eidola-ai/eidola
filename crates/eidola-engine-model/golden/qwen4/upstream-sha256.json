@@ -174,7 +174,8 @@
     },
     "model.safetensors.index.json": {
       "size": 7340981,
-      "git_sha1": "4e1fa250a8d8620c7883d28f880c31abb3eec2e6"
+      "git_sha1": "4e1fa250a8d8620c7883d28f880c31abb3eec2e6",
+      "sha256": "2b2c439ee21216b63d9fb49fe214c37f527077f4b40454a34c6e87ced12c0d28"
     },
     "preprocessor_config.json": {
       "size": 476,

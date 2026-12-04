@@ -284,8 +284,8 @@ class Recorder:
                 )
 
     def take(self):
-        streams = [torch.cat(s, dim=1)[0] for s in self.streams]
-        routes = [(torch.cat([i for i, _ in r]), torch.cat([w for _, w in r])) for r in self.routes]
+        streams = [torch.cat(s, dim=1)[0].cpu() for s in self.streams]
+        routes = [(torch.cat([i for i, _ in r]).cpu(), torch.cat([w for _, w in r]).cpu()) for r in self.routes]
         selections = {k: selections_of(v) for k, v in self.selections.items()}
         for s in self.streams + self.routes + list(self.selections.values()):
             s.clear()
@@ -299,20 +299,21 @@ class Recorder:
 def selections_of(calls: list[torch.Tensor]) -> torch.Tensor:
     """Per query, the positions it attends to, ascending, padded with -1:
     `[positions, width]` int32."""
-    rows = [sorted(set(r for r in row.tolist() if r >= 0)) for call in calls for row in call[0]]
+    rows = [sorted(set(r for r in row.tolist() if r >= 0)) for call in calls for row in call[0].cpu()]
     width = max(len(r) for r in rows)
     return torch.tensor([r + [-1] * (width - len(r)) for r in rows], dtype=torch.int32)
 
 
 @torch.no_grad()
-def prefill(model, tokens: list[int]):
+def prefill(model, tokens: list[int], device: str = "cpu"):
     """The whole sequence as one call with a cache: logits, the head's input,
     the streams after the last layer, every layer's streams, routes and
     selections, and the cache."""
     rec = Recorder(model)
-    out = model.model(input_ids=torch.tensor([tokens]), use_cache=True)
+    out = model.model(input_ids=torch.tensor([tokens], device=device), use_cache=True)
     mixed = out.last_hidden_state
-    logits = model.lm_head(mixed)
+    logits = model.lm_head(mixed).cpu()
+    mixed = mixed.cpu()
     streams, routes, selections = rec.take()
     rec.close()
     return {
@@ -326,17 +327,17 @@ def prefill(model, tokens: list[int]):
 
 
 @torch.no_grad()
-def stepwise(model, tokens: list[int], first: int):
+def stepwise(model, tokens: list[int], first: int, device: str = "cpu"):
     """A call of the first `first` tokens, then one token per call with the
     cache: the logits, layer streams, routes and selections of every position."""
     rec = Recorder(model)
-    out = model.model(input_ids=torch.tensor([tokens[:first]]), use_cache=True)
-    rows = [model.lm_head(out.last_hidden_state)[0]]
+    out = model.model(input_ids=torch.tensor([tokens[:first]], device=device), use_cache=True)
+    rows = [model.lm_head(out.last_hidden_state)[0].cpu()]
     cache = out.past_key_values
     for t in tokens[first:]:
-        out = model.model(input_ids=torch.tensor([[t]]), cache=cache, use_cache=True)
+        out = model.model(input_ids=torch.tensor([[t]], device=device), cache=cache, use_cache=True)
         cache = out.past_key_values
-        rows.append(model.lm_head(out.last_hidden_state)[0])
+        rows.append(model.lm_head(out.last_hidden_state)[0].cpu())
     streams, routes, selections = rec.take()
     rec.close()
     return {"logits": torch.cat(rows), "streams": streams, "routes": routes, "selections": selections, "cache": cache}
@@ -402,3 +403,19 @@ def attention_states(model, cache, length: int) -> dict[int, dict[str, torch.Ten
             "open_group": layer.compression_tails["indexer"][0, :open_rows, : model.config.indexer_head_dim].contiguous(),
         }
     return out
+
+
+def load_released(directory: Path, device: str = "cuda"):
+    """The model as released on a GPU, nothing pinned or emulated: Transformers'
+    own loader, its FP8 quantiser and kernel dispatch, `sdpa` attention. The
+    text model and the head, in the shape the helpers above read."""
+    from types import SimpleNamespace
+
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as mq
+
+    full = mq.Qwen4MoeForConditionalGeneration.from_pretrained(
+        str(directory), dtype=torch.bfloat16, device_map=device, attn_implementation="sdpa"
+    )
+    full.eval()
+    text = full.model.language_model
+    return SimpleNamespace(model=text, lm_head=full.lm_head, config=text.config)

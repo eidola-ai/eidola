@@ -4,8 +4,8 @@ Config parsing, mmapped safetensors loader with SHA-256 manifest, exact dequanti
 
 ## Layout and numerics contract
 
-- **Shared root:** `safetensors.rs` (`WeightSet` hashes semantic files once, rejects non-UTF-8 names), `numeric.rs`, `tensor.rs`, `compare.rs` (`NonFinite` on NaN/Inf).
-- **Sibling architectures:** `src/mimo/`, `src/deepseek/`, `src/qwen/` (independent).
+- **Shared root:** `safetensors.rs` (`WeightSet` hashes semantic files once, rejects non-UTF-8 names), `numeric.rs`, `tensor.rs`, `compare.rs` (`NonFinite` on NaN/Inf); `rounding.rs`, `linear.rs`, `deltanet.rs`, `attention.rs` (Qwen3.8's kernels, shared with Qwen4; changes must leave both suites unchanged).
+- **Sibling architectures:** `src/mimo/`, `src/deepseek/`, `src/qwen/`, `src/qwen4/` (independent).
 - Fixed reduction order (`tensor::dot` 16-lane → halving tree → tail; ascending position/expert sums) and deterministic f64 transcendentals (`det_exp`, `det_ln`, `det_sin_cos` — never libm).
 - CPU executors call public kernels directly; MiMo is f32, DeepSeek/Qwen match BF16/FP8/FP4 rounding (nearest-even, saturating; NaN → `+0` on cast, `-inf` in top-k).
 
@@ -45,6 +45,13 @@ Config parsing, mmapped safetensors loader with SHA-256 manifest, exact dequanti
 - FP8 activation scale is `amax / 448`; MTP input is `[normed embed || normed hidden]`; vision placeholders embed their own rows (no vision path); ids past the vocabulary are refused.
 - **Qwen3.5:** BF16 weights, tied `lm_head`, F32 `A_log`/gated-norm weights round to BF16 at load.
 
+### Qwen4 (`src/qwen4/`)
+
+- Four residual streams: the HC/PLE norms run per 2,048-wide stream, the MTP hidden norm over all 8,192 at once.
+- n-gram `ple_layer_index` is the position in the listed `ple_layer_ids`; the context resets after `<|endoftext|>`.
+- Routed-expert outputs: `bf16(y · w)` summed in f32 in router-rank order, one rounding (not Transformers' expert-id loop).
+- Indexer: group key from the BF16 mean of four raw keys, rotated at the group's first position; dense while complete groups ≤ budget; the open group always attends.
+
 ## Verification and goldens
 
 ```sh
@@ -53,6 +60,8 @@ cargo test --release -p eidola-engine-model --test mimo_real_flash -- --ignored
 cargo test --release -p eidola-engine-model --test deepseek_real_full -- --ignored
 cargo test --release -p eidola-engine-model --test qwen_real -- --ignored
 cargo test --release -p eidola-engine-model --test qwen_health -- --ignored
+cargo test --release -p eidola-engine-model --test qwen4_real -- --ignored
+cargo test --release -p eidola-engine-model --test qwen4_health -- --ignored
 ```
 
-- **Agreement is not health:** real-weights tests check `golden/*/upstream*-sha256.json` first and enforce health floors; regenerate goldens via dev-only Python under `golden/{mimo,deepseek,qwen}/`.
+- **Agreement is not health:** real-weights tests check `golden/*/upstream*-sha256.json` first and enforce health floors; regenerate goldens via dev-only Python under `golden/{mimo,deepseek,qwen,qwen4}/`.
