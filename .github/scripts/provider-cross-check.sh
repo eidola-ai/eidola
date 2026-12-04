@@ -28,9 +28,10 @@
 #
 #   provider-cross-check.sh fetch DIR    download and verify into DIR
 #                                        (needs GH_TOKEN; runs nothing fetched)
-#   provider-cross-check.sh compare DIR  re-hash, run the provider's tools,
-#                                        compare (needs no token; it must be
-#                                        the last step of its job)
+#   provider-cross-check.sh compare DIR  re-hash, run the provider's tools
+#                                        (with an emptied environment),
+#                                        compare (give it no token; it must
+#                                        be the last step of its job)
 #
 # Run from the repository root, with `jq`, `curl`, `sha256sum` and `gh`.
 
@@ -51,7 +52,7 @@ ZERO48="$(printf '0%.0s' $(seq 96))"
 ZERO16="$(printf '0%.0s' $(seq 32))"
 
 usage() {
-  sed -n '2,37p' "${BASH_SOURCE[0]}"
+  sed -n '2,36p' "${BASH_SOURCE[0]}"
 }
 
 command="${1:-}"
@@ -148,6 +149,13 @@ verify_hashes() {
   done < <(deployments)
 }
 
+# Run a provider binary with nothing of ours in its environment: no token,
+# whatever the caller exported, and a home of its own.
+provider() {
+  mkdir -p "$dir/home"
+  env -i PATH=/usr/bin:/bin HOME="$dir/home" "$@"
+}
+
 attest() {
   local file="$1" repo="$2" ref="$3"
   gh attestation verify "$file" -R "$repo" \
@@ -236,7 +244,7 @@ compare() {
 
     # The config as the platform measures it.
     json="$dir/measured/$n.json"
-    "$cli" container config "$config" > "$json" 2> "$dir/measured/$n.digest" ||
+    provider "$cli" container config "$config" > "$json" 2> "$dir/measured/$n.digest" ||
       die "the provider's CLI refuses $config: $(cat "$dir/measured/$n.digest")"
     digest="$(sha256 "$json")"
     check "the CLI's digest is the SHA-256 of the JSON it prints" \
@@ -248,7 +256,7 @@ compare() {
     image="$(image_path "$tee")"
     manifest="$(manifest_path)"
     image_manifest="$image.manifest.json"
-    measured="$("$(cvmc_path)" measure "$image")" || die "cvmc measure refuses $(basename "$image")"
+    measured="$(provider "$(cvmc_path)" measure "$image")" || die "cvmc measure refuses $(basename "$image")"
     platform="$(sed -n 's/^platform: //p' <<<"$measured")"
     check "image platform (cvmc measure)" "${tee/sev_snp/sev-snp}" "$platform"
     case "$tee" in

@@ -45,10 +45,17 @@
 //! tags, directives, merge keys, quoted or complex keys, keys set twice,
 //! multiple documents, a flow-style root (a config written as JSON, which the
 //! provider reads by another path) and the shim's `drain_timeout`, whose
-//! duration spellings it does not reproduce. A refusal is never a different
-//! digest: the provider's own tool is the cross-check (`artifacts.yml`'s
-//! provider cross-check runs it over every committed config, and this crate's
-//! tests compare with its output for each fixture).
+//! duration spellings it does not reproduce, and it holds a config to the
+//! provider's size limits. A refusal is never a different digest: the
+//! provider's own tool is the cross-check (`artifacts.yml`'s provider
+//! cross-check runs it over every committed config, and this crate's tests
+//! compare with its output for each fixture).
+//!
+//! It does not reproduce the provider's validation of what a config says
+//! (that an environment entry has one name, that a pin is present, that a
+//! network's settings are known). A config the provider would refuse can
+//! therefore still be given measured bytes here; no platform launches it, so
+//! no report carries that digest, and the cross-check refuses it.
 //!
 //! The YAML is read with `unsafe-libyaml`, a port of libyaml, the same parser
 //! `yaml.v3` is a port of, so scalar text (folding, escapes) is read alike.
@@ -116,6 +123,11 @@ pub fn measured(config: &[u8], path: &str) -> Result<Measured, String> {
         .ok_or_else(|| format!("{path}: the config is empty"))?;
     let mut bytes = Vec::new();
     json.write_canonical(&mut bytes);
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "{path}: the config's JSON form exceeds the platform's {MAX_CONFIG_BYTES}-byte limit"
+        ));
+    }
     Ok(Measured {
         form: Form::Json,
         bytes,
@@ -273,14 +285,42 @@ enum Open {
     },
 }
 
+/// The provider's limits on a config's YAML tree (`yamlconfig`): nodes,
+/// counting the document node, and nesting depth, the document being level 1.
+const MAX_NODES: usize = 16384;
+const MAX_DEPTH: usize = 64;
+
 /// Read `bytes` into one document's tree, refusing every construct the
 /// translation does not reproduce.
 fn parse(bytes: &[u8], path: &str) -> Result<Node, String> {
     let mut stack: Vec<Open> = Vec::new();
     let mut root: Option<Node> = None;
     let mut documents = 0;
+    let (mut nodes, mut scalar_bytes) = (0usize, 0usize);
     visit_events(bytes, path, |event, line| {
         let refuse = |what: &str| Err(format!("{path}: line {line}: {what}"));
+        // The provider's reader limits a config's shape. Counted as it
+        // counts, with its document node: one more than the root's nodes,
+        // and one more level than the root's nesting.
+        if let Event::Scalar { .. } | Event::SequenceStart { .. } | Event::MappingStart { .. } =
+            &event
+        {
+            nodes += 1;
+            if nodes + 1 > MAX_NODES {
+                return refuse(&format!("a config has at most {MAX_NODES} YAML nodes"));
+            }
+            if stack.len() + 2 > MAX_DEPTH {
+                return refuse(&format!("a config nests at most {MAX_DEPTH} levels"));
+            }
+        }
+        if let Event::Scalar { value, .. } = &event {
+            scalar_bytes += value.len();
+            if scalar_bytes > MAX_CONFIG_BYTES {
+                return refuse(&format!(
+                    "a config's values total at most {MAX_CONFIG_BYTES} bytes"
+                ));
+            }
+        }
         let node = match event {
             Event::DocumentStart { directives } => {
                 documents += 1;
@@ -1075,5 +1115,30 @@ mod tests {
         }
         assert!(measured(b"", "config").is_err());
         assert!(measured(&vec![b' '; MAX_CONFIG_BYTES + 1], "config").is_err());
+    }
+
+    /// The provider's limits, at their edges (each edge checked against
+    /// tinfoil-cli v0.19.28): 16,384 YAML nodes counting the document, and a
+    /// JSON form of at most 1 MiB.
+    #[test]
+    fn the_providers_limits_hold() {
+        // Document, root, `cvm-version` and its value, `shim`, its mapping,
+        // `paths` and its sequence: eight nodes before the paths.
+        let paths = |n: usize| {
+            let items: String = (0..n).map(|i| format!("    - /p{i}\n")).collect();
+            format!("{HEAD}shim:\n  paths:\n{items}")
+        };
+        assert!(json(&paths(MAX_NODES - 8)).is_ok());
+        let err = json(&paths(MAX_NODES - 7)).unwrap_err();
+        assert!(err.contains("YAML nodes"), "{err}");
+
+        // Each tab is two bytes of JSON (`\t`); the rest of the form,
+        // `{"cvm-version":"…","keyserver-url":""}`, is 115, so the largest
+        // form this config reaches is one byte short of the limit.
+        let tabs = |n: usize| format!("{HEAD}keyserver-url: '{}'\n", "\t".repeat(n));
+        let edge = (MAX_CONFIG_BYTES - 115) / 2;
+        assert_eq!(json(&tabs(edge)).unwrap().len(), MAX_CONFIG_BYTES - 1);
+        let err = json(&tabs(edge + 1)).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
     }
 }
