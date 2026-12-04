@@ -1576,6 +1576,9 @@ pub async fn issue_credentials(
     let result = issue(&state, request, &mut outcome).await;
     crate::telemetry::metrics::CREDENTIAL_ISSUANCE
         .add(1, &[opentelemetry::KeyValue::new("outcome", outcome)]);
+    if let Ok(Json(issued)) = &result {
+        crate::telemetry::metrics::CREDENTIAL_ISSUED_CREDITS.add(issued.credits as u64, &[]);
+    }
     result
 }
 

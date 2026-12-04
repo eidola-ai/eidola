@@ -202,6 +202,10 @@ pub async fn issue_credentials(
     let mut outcome = "invalid";
     let result = issue(&state, account_id, request, &mut outcome).await;
     crate::telemetry::metrics::credential_issuance(outcome);
+    // Only the attempt that debited; a replay debits nothing.
+    if let (Ok(Json(issued)), "issued") = (&result, outcome) {
+        crate::telemetry::metrics::credential_debited(issued.credits);
+    }
     result
 }
 

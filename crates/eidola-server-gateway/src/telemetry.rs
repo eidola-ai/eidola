@@ -588,13 +588,25 @@ pub mod metrics {
     /// (an authorization not made under an accepted key for the request
     /// presented), `key_retired` (the named key no longer accepts
     /// spends, or is not held), `key_pending` (the named key's issue window
-    /// has not opened), `unconfigured` (no
-    /// authorization keys), `invalid` (a malformed request), or `failed`
-    /// (anything else).
+    /// has not opened), `unconfigured` (no authorization keys), `invalid` (a
+    /// malformed request), or `failed` (anything else).
     pub static CREDENTIAL_ISSUANCE: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("credentials.issuance")
             .with_description("Credential issuance requests, by outcome")
+            .build()
+    });
+
+    /// The credits of every credential signed, with no attribute: compared
+    /// against the account service's `credentials.debited_credits`, a total
+    /// well above what was debited is credit minted outside the ledger (a
+    /// leaked authorization key). A signature asked for again counts again,
+    /// so the two differ by retries even when nothing is wrong.
+    pub static CREDENTIAL_ISSUED_CREDITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        meter()
+            .u64_counter("credentials.issued_credits")
+            .with_description("Credits of every credential signed")
+            .with_unit("{credit}")
             .build()
     });
 

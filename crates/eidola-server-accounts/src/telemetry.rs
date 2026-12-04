@@ -191,7 +191,7 @@ pub mod metrics {
     ];
 
     /// Issuance authorization requests, by `outcome` ([`ISSUANCE_OUTCOMES`]):
-    /// `issued`, `replayed` (answered from the stored authorization),
+    /// `issued`, `replayed` (a stored issuance authorized again),
     /// `mismatch` (an idempotency key reused for another request),
     /// `insufficient`, `terms_required`, `key_retired`, `key_pending`,
     /// `closed`, `unconfigured` (no authorization key), `invalid` (a malformed
@@ -206,6 +206,23 @@ pub mod metrics {
     pub fn credential_issuance(outcome: &'static str) {
         debug_assert!(ISSUANCE_OUTCOMES.contains(&outcome), "{outcome}");
         CREDENTIAL_ISSUANCE.add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
+    /// The credits of every issuance debited, with no attribute: a retry
+    /// authorized again from what was stored debits nothing and is not
+    /// counted. Compared against the gateway's `credentials.issued_credits`
+    /// to catch credit signed but never debited, and credit debited but
+    /// never signed.
+    static CREDENTIAL_DEBITED_CREDITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        meter()
+            .u64_counter("credentials.debited_credits")
+            .with_description("Credits of every issuance debited")
+            .with_unit("{credit}")
+            .build()
+    });
+
+    pub fn credential_debited(credits: i64) {
+        CREDENTIAL_DEBITED_CREDITS.add(credits.unsigned_abs(), &[]);
     }
 
     /// Terms-feed polls, by `document` (the fixed list in `terms`) and
