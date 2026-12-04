@@ -67,4 +67,3 @@ docker run --rm -v <model files>:/model:ro -v "$PWD":/crate -w /crate \
 ```
 
 The revision, the reference files' SHA-256 and the package versions are recorded in each fixture file's `meta`. Regenerating at the recorded revision reproduces the committed files byte for byte. A new revision whose `tiktoken.model` or `tokenizer_config.json` differs also needs its hash pinned in `src/qwen4/tokenizer.rs`.
-
