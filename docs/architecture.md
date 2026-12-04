@@ -39,14 +39,14 @@ flowchart TB
   gateway -. spends .-> pg
   account -- account records --> pg
   account -- checkout --> stripe
-  grafana <-. telemetry .- gateway
+  gateway -. telemetry .-> grafana
   browser -- payment --> stripe
   stripe -- events --> account
   worker -- billing work --> pg
   worker -- payment facts --> stripe
-  grafana <-. telemetry .- account
-  grafana <-. telemetry .- worker
-  grafana <-. telemetry .- engines
+  account -. telemetry .-> grafana
+  worker -. telemetry .-> grafana
+  engines -. telemetry .-> grafana
 
   class client,gateway,engines content
   classDef content stroke-width:3px
@@ -64,7 +64,7 @@ flowchart TB
 ### Reading the diagram
 
 - **Boxes are trust boundaries.**
-  - *Eidola, attested* components run inside confidential-compute enclaves. Whoever connects to them verifies their hardware measurement on every new connection before sending any data.
+  - *Eidola, attested* components run inside confidential-compute enclaves. Whoever connects to them verifies their hardware measurement on every new connection before sending any data. A released client and the attested components it reaches form the **attested path**: the only path your prompts, your answers and the anonymous credit that pays for them ever take, and the one the [privacy guarantees](privacy-guarantees.md) describe.
   - *Eidola, unattested* components are supporting services run by Eidola or on its behalf outside enclaves. The app cannot pin or verify them, so the system treats them as untrusted and never sends them prompt content or linkable spend records.
   - *Third parties* are external services Eidola relies on (currently Stripe for payment processing).
 - **Dotted vs. solid lines.** A dotted line carries nothing that can be tied to an account or person; a solid line carries data tied to a conversation, an account, or a payment.
