@@ -41,6 +41,22 @@ wheels = [
 ]
 
 [[package]]
+name = "apache-tvm-ffi"
+version = "0.1.16"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2f/73/a7b59c9a7a4cc4ff232dbdf1d0faf923196eb0ccaaf8bb03dbcd978b84bb/apache_tvm_ffi-0.1.16.tar.gz", hash = "sha256:2e8926324a69779d1447f1b04d5b0268caefe7353bfa67a9aa56989d45e5aab3", size = 2365511, upload-time = "2026-11-11T11:04:37.176Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4a/60/fde7c4627b7106c43c8ee77c8515673f4e6ba55e73550512673b33dbc7bc/apache_tvm_ffi-0.1.16-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:3bbb38d47c5194ff001f6bebbded718cbd3ebbe1d2b2290554950a56c911a744", size = 5259998, upload-time = "2026-11-11T11:03:29.734Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/76/0f9909b75f9bca6493f85ec4dec613b91232708ba2a6433d64469df73878/apache_tvm_ffi-0.1.16-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:911e1626fc37193f5cb0e1b56d17f69aca146a7b5ccf0e93793565cdb52a970e", size = 3292073, upload-time = "2026-11-11T11:03:31.649Z" },
+    { url = "https://files.pythonhosted.org/packages/11/96/75b880600840a528d1e7b0fc19627198fb2cafd876495849723fdd889406/apache_tvm_ffi-0.1.16-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:30e63c6fee0028fb0458253752ffe31a7b27f123589edaabdc9132e8b6cb6285", size = 3532950, upload-time = "2026-11-11T11:03:33.316Z" },
+    { url = "https://files.pythonhosted.org/packages/28/2e/669ce9e91b4ce9f7a1c955ec3fb5ab8a2270d79baae44263bb7743798546/apache_tvm_ffi-0.1.16-cp312-cp312-win_amd64.whl", hash = "sha256:9b04f3ab43154d984a12655ee82df45d36341c5a9194167c80ce83853bd211da", size = 3148610, upload-time = "2026-11-11T11:03:34.984Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/1d/e5f47ca352facb96a0d0965c9ae215c4749f1badee3cab7baa416f3db841/apache_tvm_ffi-0.1.16-cp312-cp312-win_arm64.whl", hash = "sha256:fb1d1e8e5e5bdd43bc5a92284ae898e0c82cf88612a1d3d42c5e916a7cd6b6d3", size = 3309045, upload-time = "2026-11-11T11:03:36.663Z" },
+]
+
+[[package]]
 name = "certifi"
 version = "2026.11.20"
 source = { registry = "https://pypi.org/simple" }
@@ -118,6 +134,7 @@ dependencies = [
     { name = "torch", version = "2.14.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin'" },
     { name = "torch", version = "2.14.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'darwin'" },
     { name = "transformers" },
+    { name = "xgrammar" },
 ]
 
 [package.metadata]
@@ -126,6 +143,7 @@ requires-dist = [
     { name = "tiktoken", specifier = "==0.12.0" },
     { name = "torch", specifier = "==2.14.0", index = "https://download.pytorch.org/whl/cpu" },
     { name = "transformers", specifier = "==5.26.0" },
+    { name = "xgrammar", specifier = "==0.2.9" },
 ]
 
 [[package]]
@@ -664,6 +682,14 @@ wheels = [
 ]
 
 [[package]]
+name = "triton"
+version = "3.9.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3f/c9/af85b25e0d98bd921a7646ad1db1c8746250ee04b8f1595982d29b6283cf/triton-3.9.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5e52ab4e2f1d64f0ac494c9aa723697b793f81a91c4cae4c36608ca0bc4267bf", size = 285674620, upload-time = "2026-10-27T18:28:11.992Z" },
+]
+
+[[package]]
 name = "truststore"
 version = "0.10.5"
 source = { registry = "https://pypi.org/simple" }
@@ -716,4 +742,28 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909b5e40b1b90a496d987258916dbbf88e842c729f510e/urllib3-2.8.0.tar.gz", hash = "sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63", size = 458972, upload-time = "2026-09-15T19:29:36.253Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3", size = 135717, upload-time = "2026-09-15T19:29:34.577Z" },
+]
+
+[[package]]
+name = "xgrammar"
+version = "0.2.9"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "apache-tvm-ffi" },
+    { name = "numpy" },
+    { name = "pydantic" },
+    { name = "torch", version = "2.14.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin'" },
+    { name = "torch", version = "2.14.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'darwin'" },
+    { name = "transformers" },
+    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/3a/2f/5bf8e8fa6619cff534932f79b0abc81a417d354bc5093252c1a6081d0a93/xgrammar-0.2.9.tar.gz", hash = "sha256:87b466bca2475e29bb0323abc62c6c33cbcbcff47e5fb800a3e2099ac9620b90", size = 2763853, upload-time = "2026-11-09T16:09:24.187Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6f/fb/0d6bd031efc48efd46e044d5424d803edbc456be75c74969c6ff951e18ca/xgrammar-0.2.9-cp312-cp312-macosx_10_14_x86_64.whl", hash = "sha256:5f22f38a41c9f016d5ed06b8b23232da3e5ec18159dff1acb2eec1fc994ee0d2", size = 1539057, upload-time = "2026-11-09T16:08:39.193Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/90/5f2bff2602813a031c4d94e6f9b4c925a0562a2607f16363337d3f3249b2/xgrammar-0.2.9-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:55de7670fa483bfcbe161df966e0e60198d22be7187f61ce8294f5296ad2ca3b", size = 1312484, upload-time = "2026-11-09T16:08:40.491Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/91/1b0a598f1c48e3683d154a22562baa614244fef8db863fa5a833414dfa79/xgrammar-0.2.9-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:7f7c49a8805c2fcef0198764e2acf8f0544cf6a7dcdebbaaacd9ecb3b65c15e4", size = 1195239, upload-time = "2026-11-09T16:08:41.91Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/c4/92e38d6a1282331e22ca55135a5c8ecd177c877d46be1a12cbb792817ad0/xgrammar-0.2.9-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3326c9fb5864922fde7b52efea9c7e83b91a8f5bf81dbb5f5164d23410dfdae4", size = 1349113, upload-time = "2026-11-09T16:08:43.318Z" },
+    { url = "https://files.pythonhosted.org/packages/55/d8/ce2794b8ca0e13a523276d1e2b0ea1cb2e6716cc2bff71df693c41304d71/xgrammar-0.2.9-cp312-cp312-win_amd64.whl", hash = "sha256:df91fcebd26c1851f1c7678e5f188ecbc0bbee6149e7b64ae61adc8bb5310e45", size = 1152556, upload-time = "2026-11-09T16:08:44.666Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/2f/8bf88d966c0c8e3e9d5d0466952dcdc9cefc7e536a1a30e6ffdadbf0e6b0/xgrammar-0.2.9-cp312-cp312-win_arm64.whl", hash = "sha256:cc50dd79f34b80b80741af2ddbe3b49ee6a64d5e05cb6d433e07afe4db7617d4", size = 1117757, upload-time = "2026-11-09T16:08:45.999Z" },
 ]
