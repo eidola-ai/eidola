@@ -52,3 +52,19 @@ Both execute code they are pointed at (the template, vLLM's parser): run them on
 uv run --script dev/qwen_gen_template_fixtures.py --format qwen3.5 \
     --model-dir <dir> --revision <commit sha>
 ```
+
+## Qwen4
+
+`qwen4_gen_fixtures.py` runs the reference prompt encoder and response parser (`encoding_qwen4.py`) and tokenizer (`tokenization_qwen4.py`, on `tiktoken`) that [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (Apache-2.0) ships, and writes `tests/fixtures/qwen4/`: `encoding_cases.json` (conversations with the reference's prompt text and ids, or that it raised), `token_cases.json` (strings with their ids as text and as scaffolding), `output_cases.json` (response ids with what `parse_assistant_response_ids` reads, or that it raised), and copies of `tiktoken.model` (gzip with a zero timestamp), `tokenizer_config.json` and `generation_config.json`. The reference is imported from a directory you supply holding those five files at the revision to pin; it is not vendored.
+
+The reference executes `tiktoken` and `transformers`; run it in a disposable container, never on the host. From the crate directory, with the packages pinned in the script's header:
+
+```sh
+docker run --rm -v <model files>:/model:ro -v "$PWD":/crate -w /crate \
+    python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 \
+    sh -c 'pip install -q tiktoken==0.14.0 transformers==5.26.0 tokenizers==0.23.3 &&
+           python -I dev/qwen4_gen_fixtures.py --model-dir /model --revision <commit sha>'
+```
+
+The revision, the reference files' SHA-256 and the package versions are recorded in each fixture file's `meta`. Regenerating at the recorded revision reproduces the committed files byte for byte. A new revision whose `tiktoken.model` or `tokenizer_config.json` differs also needs its hash pinned in `src/qwen4/tokenizer.rs`.
+
