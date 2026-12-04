@@ -28,12 +28,14 @@ on:
     branches:
       - next
       - main
+      - qwen4-35b
     tags:
       - "v*"
   pull_request:
     branches:
       - main
       - next
+      - qwen4-35b
 
 # Cancel superseded PR runs; let pushes to main and tag releases finish.
 concurrency:
@@ -113,7 +115,9 @@ jobs:
     # alone about 55). Only a run that finishes saves the cache, so this
     # limit must leave a cold run room to reach the save. A run that
     # restores an older key's cache rebuilds only what the change touched.
-    timeout-minutes: 180
+    # The `qwen4-35b` integration branch carries a fifth engine
+    # architecture's suites, so its runs get 240.
+    timeout-minutes: ${{ (github.ref == 'refs/heads/qwen4-35b' || github.base_ref == 'qwen4-35b') && 240 || 180 }}
     env:
       # Nothing here is debugged interactively, and full debuginfo for every
       # gpui-linked test binary overflows the runner's disk at link time.
@@ -328,7 +332,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qwen4-35b' || github.base_ref == 'qwen4-35b' }}
           cache-on-failure: true
           # Both workspaces, so the registry keeps the dev tools' crates too.
           workspaces: |
@@ -659,7 +663,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qwen4-35b' || github.base_ref == 'qwen4-35b' }}
           cache-on-failure: true
 
       - name: Restore the cargo build cache
