@@ -9,7 +9,7 @@
 //! holds our forward, on files checked against the recorded upstream hashes,
 //! to facts outside the tooling: next-token accuracy of at least 0.99 over the
 //! first 1,024 tokens of the checkpoint's own `LICENSE`, and over a
-//! 2,600-token passage (the licence, `<|endoftext|>`, the licence again)
+//! 2,600-token passage (those 1,024 tokens, `<|endoftext|>`, the licence again)
 //! overall and from position 2,052 on, where sparse-attention queries select;
 //! and "Paris" as the greedy reply to "What is the capital of France? Answer
 //! with one word." (thinking off). Where the health check's own runs are

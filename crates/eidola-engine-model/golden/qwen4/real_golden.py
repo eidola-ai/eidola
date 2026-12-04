@@ -5,8 +5,8 @@
 
 Writes `<dir>/golden/reference-<mode>-<path>-L<layers>.safetensors`:
 
-- `tokens`: the 2,600-token passage of `health_check.py` (the licence,
-  `<|endoftext|>`, the licence again), so queries past position 2,052 select
+- `tokens`: the 2,600-token passage of `health_check.py` (the licence's first
+  1,024 tokens, `<|endoftext|>`, the licence again), so queries past position 2,052 select
   and the n-gram context resets once;
 - `top1`: the most likely next token at every position; `logits`: the last
   `TAIL` positions' logits; `streams`: those positions' streams after every

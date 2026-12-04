@@ -44,8 +44,9 @@ def sequences(directory: Path) -> dict[str, list[int]]:
     """Token sequences of the checks.
 
     - `license`: the first 1,024 tokens of the checkpoint's `LICENSE`;
-    - `long`: the whole licence, an `<|endoftext|>` (the n-gram reset), then
-      the licence again, cut at 2,600 tokens, so later queries select;
+    - `long`: the licence's first 1,024 tokens, an `<|endoftext|>` (the n-gram
+      reset), then the whole licence again, cut at 2,600 tokens, so queries
+      past the reset select and attend across it;
     - `capital`: the question as one user turn, thinking off, with the
       generation prompt, rendered by the checkpoint's own encoder.
     """
@@ -53,8 +54,8 @@ def sequences(directory: Path) -> dict[str, list[int]]:
     text = (directory / "LICENSE").read_text()
     lic = tok.tokenize_segment(text, allow_special=False)
     eos = tok.special_tokens["<|endoftext|>"]
-    long = (lic + [eos] + lic)[:LONG_TOKENS]
-    assert len(lic) >= LICENSE_TOKENS and len(long) == LONG_TOKENS and len(lic) < SPARSE_FROM < LONG_TOKENS
+    long = (lic[:LICENSE_TOKENS] + [eos] + lic)[:LONG_TOKENS]
+    assert len(lic) >= LICENSE_TOKENS and len(long) == LONG_TOKENS and LICENSE_TOKENS < SPARSE_FROM < LONG_TOKENS
     prompt = _ids(
         tok.apply_chat_template(
             [{"role": "user", "content": QUESTION}], add_generation_prompt=True, tokenize=True, enable_thinking=False
@@ -64,7 +65,7 @@ def sequences(directory: Path) -> dict[str, list[int]]:
     return {
         "license.tokens": lic[:LICENSE_TOKENS],
         "long.tokens": long,
-        "long.reset": [len(lic)],
+        "long.reset": [LICENSE_TOKENS],
         "capital.prompt": prompt,
         "capital.stop": stops,
         "capital.answer": tok.tokenize_segment(ANSWER, allow_special=False),

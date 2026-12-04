@@ -6,8 +6,8 @@ Checks every file against `upstream-sha256.json`, then (`qwen4_golden/health.py`
 
 - next-token accuracy over the first 1,024 tokens of the checkpoint's `LICENSE`
   of at least 0.99 (vLLM serving the released model measured 0.998);
-- the same floor over a 2,600-token passage (the licence, `<|endoftext|>`, the
-  licence again), overall and from position 2,052 on, where sparse-attention
+- the same floor over a 2,600-token passage (the licence's first 1,024 tokens, `<|endoftext|>`,
+  the licence again), overall and from position 2,052 on, where sparse-attention
   queries select;
 - a greedy reply to "What is the capital of France? Answer with one word."
   with thinking off, containing "Paris".
