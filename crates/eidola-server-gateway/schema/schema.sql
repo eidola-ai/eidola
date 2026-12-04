@@ -1,7 +1,7 @@
 -- Eidola Billing Schema
 -- Targeting PostgreSQL 17+
 --
--- One database, two servers. The billing server owns the "identified" side:
+-- One database, two servers. The account service owns the "identified" side:
 -- accounts, payments, credit balances and issuance records; of issuer_key it
 -- reads only the public columns. The gateway owns issuer keys, nullifiers and
 -- engine placement, and reads nothing of the identified side.
@@ -40,7 +40,7 @@ COMMENT ON COLUMN account.id IS
 
 COMMENT ON COLUMN account.secret_hash IS
     'SHA-256 of the account secret, as 64 lowercase hex digits. The secret is '
-    '32 random bytes the billing server generated, returned exactly once at '
+    '32 random bytes the account service generated, returned exactly once at '
     'account creation and never stored.';
 
 COMMENT ON COLUMN account.stripe_customer_id IS
@@ -321,8 +321,8 @@ CREATE INDEX idx_ledger_payment_intent ON credit_ledger (stripe_payment_intent)
 -- Credential Issuance
 -- ---------------------------------------------------------------------------
 --
--- One row per idempotent issuance: the issuance authorization the billing
--- server signed, kept so a client whose response was lost can ask again under
+-- One row per idempotent issuance: the issuance authorization the account
+-- service signed, kept so a client whose response was lost can ask again under
 -- the same idempotency key and receive the same authorization instead of
 -- being debited a second time. Account-surface data only, beside the ledger
 -- rows it was debited by (which already record the account, amount, key and
@@ -388,7 +388,7 @@ COMMENT ON COLUMN credential_issuance.request_digest IS
 
 COMMENT ON COLUMN credential_issuance.issuance_authorization IS
     'The issuance authorization as returned (eidola_common::'
-    'issuance_authorization, decoded wire form): the billing server''s '
+    'issuance_authorization, decoded wire form): the account service''s '
     'signature over the issuer key id, the credits and request_digest, which '
     'the gateway checks before it signs the blinded request. It covers the '
     'blinded request only, so it carries nothing that recognises the '
@@ -748,14 +748,14 @@ COMMENT ON FUNCTION prune_expired_issuances(INTERVAL) IS
     'credential signed from a pruned authorization could no longer be spent, '
     'and the issuance endpoint refuses any key that has stopped issuing before '
     'it debits, so a retry arriving after pruning is refused rather than '
-    'debited again. The billing server calls it with the retention the '
+    'debited again. The account service calls it with the retention the '
     'gateway prunes nullifiers by (RETENTION_PAST_ACCEPT_SECS). Returns the '
     'number of rows pruned.';
 
 -- ---------------------------------------------------------------------------
 -- Billing operations
 -- ---------------------------------------------------------------------------
--- Called by eidola-billing (store.rs), which the billing server, the billing
+-- Called by eidola-billing (store.rs), which the account service, the billing
 -- worker and the support CLI link; the gateway does not. All state here
 -- belongs to the linked account surface, never to ACT spends.
 -- Producers can remain on their stable ingress contract while billing executors

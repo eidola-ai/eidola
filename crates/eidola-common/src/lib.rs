@@ -58,11 +58,11 @@
 //! directly, so one function writes the padded base64url a Token travels as,
 //! and one strict element type and one function refuse every other spelling.
 //! `issuance-authorization` is enabled by the two sides of an issuance
-//! authorization, the billing server that signs one and the gateway that
+//! authorization, the account service that signs one and the gateway that
 //! honours it: one function computes the request digest both compare, and one
 //! the message both sign and verify. The gateway already carries
 //! `ed25519-dalek 2` (through `tinfoil-verifier`), `sha2 0.11` and
-//! `base64 0.23`; the billing server depends on each itself.
+//! `base64 0.23`; the account service depends on each itself.
 //!
 //! `serde_json` qualifies on both counts: every consumer (app-core, gateway,
 //! inference node, gui; cli via app-core) already carries it, so admitting it

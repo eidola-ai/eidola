@@ -12,7 +12,7 @@
 # What this file says is what a client can hold the gateway to without
 # trusting the operator: the code it runs and how that code is set up.
 # Everything that only says which of the operator's services the gateway
-# uses (the database, telemetry, the billing server whose authorizations it
+# uses (the database, telemetry, the account service whose authorizations it
 # issues credentials against), and the key that encrypts issuer keys at
 # rest, is a secret: named here, its value supplied at deployment and never committed.
 # Those services are trusted as their operator is, whatever they are
@@ -59,9 +59,9 @@ containers:
     env:
       - EIDOLA_ENV_PREFIX: "GATEWAY_"
       - GATEWAY_BIND_ADDR: "0.0.0.0:8080"
-      # Where clients find the billing server (`GET /v1/billing`). Measured,
+      # Where clients find the account service (`GET /v1/accounts`). Measured,
       # so a client reaches the account service the attested gateway names.
-      - GATEWAY_BILLING_BASE_URL: "https://billing.eidola.ai"
+      - GATEWAY_ACCOUNTS_BASE_URL: "https://accounts.eidola.ai"
 
 shim:
   upstream-port: 8080

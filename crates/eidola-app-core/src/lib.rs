@@ -2762,7 +2762,7 @@ struct Inner {
     http_override: Option<crate::transport::Client>,
     /// The account service each Eidola backend's gateway named
     /// ([`account_service`]).
-    billing_origins: Arc<account_service::BillingOrigins>,
+    account_service_origins: Arc<account_service::AccountServiceOrigins>,
     /// How this core's requests reach the network: natively, or through the
     /// embedding app's dialer ([`AppCore::with_host_network`]).
     transport: transport::Transport,
@@ -3863,18 +3863,18 @@ impl Inner {
         .map(|(client, _)| client)
     }
 
-    /// The account service `eidola`'s gateway names (`GET /v1/billing`), and
+    /// The account service `eidola`'s gateway names (`GET /v1/accounts`), and
     /// the key it is kept under: asked once per backend and configuration and
     /// kept for the process, until a request to it fails
-    /// ([`account_service::BillingOrigins`]). `gateway` is a client to the
+    /// ([`account_service::AccountServiceOrigins`]). `gateway` is a client to the
     /// gateway this operation already holds, if any.
-    async fn billing_origin(
+    async fn account_service_origin(
         &self,
         eidola: &EidolaResolved,
         gateway: Option<&crate::transport::Client>,
-    ) -> Result<(String, account_service::BillingOrigin), AppError> {
+    ) -> Result<(String, account_service::AccountServiceOrigin), AppError> {
         let key = format!("{}\n{}", eidola.backend_id, eidola.cache_trust_domain());
-        if let Some(origin) = self.billing_origins.get(&key) {
+        if let Some(origin) = self.account_service_origins.get(&key) {
             return Ok((key, origin));
         }
         let built;
@@ -3886,19 +3886,20 @@ impl Inner {
             }
         };
         let resp = client
-            .get(format!("{}/v1/billing", eidola.base_url))
+            .get(format!("{}/v1/accounts", eidola.base_url))
             .timeout(self.issuance_request_timeout())
             .send()
             .await
             .map_err(AppError::from_request)?;
         let (status, body) = read_response(resp).await?;
         check_status(status, &body)?;
-        let named: BillingResponse =
+        let named: AccountsResponse =
             serde_json::from_str(&body).map_err(|e| AppError::Network {
                 message: format!("failed to parse the account service's address: {e}"),
             })?;
-        let origin = account_service::BillingOrigin::parse(&named.base_url)?;
-        self.billing_origins.put(key.clone(), origin.clone());
+        let origin = account_service::AccountServiceOrigin::parse(&named.base_url)?;
+        self.account_service_origins
+            .put(key.clone(), origin.clone());
         Ok((key, origin))
     }
 
@@ -3916,7 +3917,7 @@ impl Inner {
                 backend: eidola.backend_id.clone(),
             });
         }
-        let (key, origin) = self.billing_origin(eidola, gateway).await?;
+        let (key, origin) = self.account_service_origin(eidola, gateway).await?;
         #[cfg(feature = "test-support")]
         self.client_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3925,7 +3926,7 @@ impl Inner {
             return Ok(account_service::AccountService::new(
                 client.clone(),
                 origin,
-                Arc::clone(&self.billing_origins),
+                Arc::clone(&self.account_service_origins),
                 key,
             ));
         }
@@ -3936,7 +3937,7 @@ impl Inner {
         Ok(account_service::AccountService::new(
             client,
             origin,
-            Arc::clone(&self.billing_origins),
+            Arc::clone(&self.account_service_origins),
             key,
         ))
     }
@@ -3944,7 +3945,7 @@ impl Inner {
     /// See [`AppCore::account_service_url`].
     async fn account_service_url(&self, backend: &str) -> Result<String, AppError> {
         let eidola = self.eidola_resolved(backend).await?;
-        let (_, origin) = self.billing_origin(&eidola, None).await?;
+        let (_, origin) = self.account_service_origin(&eidola, None).await?;
         Ok(origin.as_str().to_string())
     }
 
@@ -13867,7 +13868,7 @@ impl AppCore {
                 tool_incapable_models: std::sync::RwLock::new(std::collections::HashSet::new()),
                 #[cfg(feature = "test-support")]
                 http_override,
-                billing_origins: Arc::default(),
+                account_service_origins: Arc::default(),
                 transport,
                 #[cfg(not(target_family = "wasm"))]
                 tor,
@@ -17762,7 +17763,7 @@ struct RecurringResponse {
 }
 
 #[derive(Deserialize)]
-struct BillingResponse {
+struct AccountsResponse {
     base_url: String,
 }
 

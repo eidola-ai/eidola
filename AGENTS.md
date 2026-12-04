@@ -8,7 +8,7 @@ Eidola is a privacy-preserving AI chat system: an OpenAI-compatible gateway and 
 |---|---|
 | App core (chat path, sub-spaces, wallet, local DB, local models, proxy, IPC, Tor/SOCKS) | `crates/eidola-app-core/AGENTS.md` |
 | Gateway (endpoints, issuance, TEE pins, routing, **anonymous-credits review checklist**) | `crates/eidola-server-gateway/AGENTS.md` |
-| Billing server (accounts, issuance authorizations, webhooks), billing library & worker/support CLI | `crates/eidola-server-billing/AGENTS.md`, `crates/eidola-billing/AGENTS.md`, `crates/eidola-billing-worker/AGENTS.md` |
+| Account service (accounts, issuance authorizations, webhooks), billing library & worker/support CLI | `crates/eidola-server-accounts/AGENTS.md`, `crates/eidola-billing/AGENTS.md`, `crates/eidola-billing-worker/AGENTS.md` |
 | Desktop GUI (`gpui`, state doctrine, a11y, localization) | `crates/eidola-gui/AGENTS.md`, `crates/eidola-gui/STATE.md` |
 | Markdown editor & standalone notepad | `crates/gpui-markdown-editor/AGENTS.md`, `crates/eidola-notepad/AGENTS.md` |
 | CLI (IPC client mode, commands, Linux systemd service) | `crates/eidola-cli/AGENTS.md` |
@@ -28,11 +28,11 @@ Eidola is a privacy-preserving AI chat system: an OpenAI-compatible gateway and 
 
 Prerequisites: `rustup`, `direnv`, `docker`. Run `just` (`just --list`) for all recipes (`just`, `rumdl`, and `cargo-deny` are pinned in `crates/devtools/` via `.envrc`).
 
-- `just build {gateway,billing,cli,gui,notepad,www,engine-server}` / `just run ...` — local builds (`gui`/`notepad` also build macOS `.app` bundles).
+- `just build {gateway,accounts,billing,cli,gui,notepad,www,engine-server}` / `just run ...` — local builds (`gui`/`notepad` also build macOS `.app` bundles).
 - `just test` — workspace `cargo test`. `just test-billing` runs Postgres-backed billing tests against a disposable `BILLING_TEST_DATABASE_URL`.
 - `just check` — clippy, rustfmt, `rumdl check`, `cargo-deny`, toolchain sync, and manifest-determinism checks (`just lint-md-fix` auto-fixes markdown).
 - `just dev` / `just services` + `just dev-gateway` / `just down` — container vs. host gateway over the local Qwen3.5-2B CPU stack. `just dev-credit <account-uuid>` funds local accounts; `just dev-test` checks a paid turn. `just client-local` / `just client-reset` switch client trust to the dev shim (quit any GUI first). See README → Server.
-- `just update-openapi` — regenerate the gateway's and billing server's `openapi.json` after changing their endpoints.
+- `just update-openapi` — regenerate the gateway's and account service's `openapi.json` after changing their endpoints.
 - `just update-brand` — regenerate committed icons/favicons from `brand/generate.py` (macOS + full Xcode only).
 - `just update-manifest` — regenerate `artifact-manifest.json` + `releases/trust/server-enclave.json`. **Release-time only; never run in feature PRs.**
 
@@ -45,7 +45,7 @@ Prerequisites: `rustup`, `direnv`, `docker`. Run `just` (`just --list`) for all 
 - **Chat-path harness:** Any change to `eidola-app-core`'s chat path MUST extend `tests/chat_path.rs` and the exit-point table in `tests/bus.rs`.
 - **One Rust version everywhere:** `rust-toolchain.toml` tracks `oci/pallet-rust` (enforced by `scripts/check-rust-toolchain.sh`); move it only with a StageX release.
 - **Crate layout:** Keep pure Rust crates and utilities under `crates/` (dev tools in `crates/devtools/`); do not create a top-level `tools/` directory. Prefer pure Rust dependencies.
-- **Server OpenAPI:** Annotate gateway and billing server endpoints with `#[utoipa::path]` + `ToSchema`, register in `OpenApiRouter`, and run `just update-openapi`.
+- **Server OpenAPI:** Annotate gateway and account service endpoints with `#[utoipa::path]` + `ToSchema`, register in `OpenApiRouter`, and run `just update-openapi`.
 - **Desktop sidecar (`llama-server`):** Always resolved as a sibling of the running executable — never scan `$PATH`. Shipped binaries are copied into Nix payloads (never store-path references).
 - **Deterministic release manifests:** `artifact-manifest.json` contains only source-derived values (`scripts/check-manifest-determinism.sh`); signing outputs belong only in `attestation.json`. Rotate schemas accept-side one release before emit-side (`releases/README.md`).
 - **Brand & localization:** Never hand-edit derived brand assets or use Apple SF Symbols as icons/logos/trademarks (`brand/AGENTS.md`). GUI and mobile Fluent translations are compile-time build inputs; keep `eidola-app-core` locale-free.

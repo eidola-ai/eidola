@@ -1,10 +1,10 @@
 //! An Eidola backend's account service: the account, its terms acceptance,
 //! prices, checkout, subscription, billing portal and balance, and the debit
 //! half of a credential issuance. It is served apart from the attested
-//! gateway, at the origin the gateway names (`GET /v1/billing`), which the
+//! gateway, at the origin the gateway names (`GET /v1/accounts`), which the
 //! core asks for once per backend and configuration and keeps for the life
 //! of the process, forgetting it when a request to it fails
-//! ([`BillingOrigins`]).
+//! ([`AccountServiceOrigins`]).
 //!
 //! **Reached over the backend's own route, with ordinary TLS**
 //! (`transport::account_service_client`): the same dialer the backend's
@@ -12,7 +12,7 @@
 //! per client, never a connection shared with anything else), its
 //! certificate checked against the platform's roots rather than attested.
 //! Only `https` origins are used, except plain `http` to this machine for a
-//! development stack ([`BillingOrigin::parse`]).
+//! development stack ([`AccountServiceOrigin::parse`]).
 //!
 //! **Nothing here can carry a spend, and nothing else can carry an
 //! account's credentials.** A request names one of the fixed [`Endpoint`]s
@@ -34,9 +34,9 @@ use crate::transport::{Client, RequestBuilder};
 /// The origin an account service is reached at: `https`, or `http` to a
 /// loopback host; no credentials, query or fragment; without a trailing `/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BillingOrigin(String);
+pub(crate) struct AccountServiceOrigin(String);
 
-impl BillingOrigin {
+impl AccountServiceOrigin {
     /// `raw`, as the gateway named it, if it is an origin this client will
     /// send an account's requests to.
     pub(crate) fn parse(raw: &str) -> Result<Self, AppError> {
@@ -59,7 +59,7 @@ impl BillingOrigin {
         if url.query().is_some() || url.fragment().is_some() {
             return Err(refuse("it carries a query or fragment"));
         }
-        Ok(BillingOrigin(
+        Ok(AccountServiceOrigin(
             url.as_str().trim_end_matches('/').to_string(),
         ))
     }
@@ -82,14 +82,14 @@ fn host_is_loopback(host: &url::Host<&str>) -> bool {
 /// and the configuration it was asked under: a changed URL, trust bundle or
 /// transport asks again.
 #[derive(Default)]
-pub(crate) struct BillingOrigins(Mutex<HashMap<String, BillingOrigin>>);
+pub(crate) struct AccountServiceOrigins(Mutex<HashMap<String, AccountServiceOrigin>>);
 
-impl BillingOrigins {
-    pub(crate) fn get(&self, key: &str) -> Option<BillingOrigin> {
+impl AccountServiceOrigins {
+    pub(crate) fn get(&self, key: &str) -> Option<AccountServiceOrigin> {
         self.lock().get(key).cloned()
     }
 
-    pub(crate) fn put(&self, key: String, origin: BillingOrigin) {
+    pub(crate) fn put(&self, key: String, origin: AccountServiceOrigin) {
         self.lock().insert(key, origin);
     }
 
@@ -97,7 +97,7 @@ impl BillingOrigins {
         self.lock().remove(key);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, BillingOrigin>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, AccountServiceOrigin>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -208,8 +208,8 @@ impl AccountBody for IssuanceAuthorizationRequest<'_> {}
 /// A client to one backend's account service, built for one operation.
 pub(crate) struct AccountService {
     client: Client,
-    origin: BillingOrigin,
-    origins: Arc<BillingOrigins>,
+    origin: AccountServiceOrigin,
+    origins: Arc<AccountServiceOrigins>,
     key: String,
 }
 
@@ -217,8 +217,8 @@ impl AccountService {
     /// `client` to `origin`, which `origins` holds under `key`.
     pub(crate) fn new(
         client: Client,
-        origin: BillingOrigin,
-        origins: Arc<BillingOrigins>,
+        origin: AccountServiceOrigin,
+        origins: Arc<AccountServiceOrigins>,
         key: String,
     ) -> Self {
         AccountService {
@@ -324,41 +324,41 @@ mod tests {
     #[test]
     fn an_account_service_is_https_or_this_machine() {
         for ok in [
-            "https://billing.eidola.ai",
-            "https://billing.eidola.ai/",
-            "https://billing.eidola.ai:8443",
+            "https://accounts.eidola.ai",
+            "https://accounts.eidola.ai/",
+            "https://accounts.eidola.ai:8443",
             "https://example.com/prefix/",
             "http://127.0.0.1:8080",
             "http://localhost:8080/",
             "http://[::1]:9",
         ] {
-            assert!(BillingOrigin::parse(ok).is_ok(), "{ok}");
+            assert!(AccountServiceOrigin::parse(ok).is_ok(), "{ok}");
         }
         assert_eq!(
-            BillingOrigin::parse("https://billing.eidola.ai/")
+            AccountServiceOrigin::parse("https://accounts.eidola.ai/")
                 .unwrap()
                 .as_str(),
-            "https://billing.eidola.ai"
+            "https://accounts.eidola.ai"
         );
         assert_eq!(
-            BillingOrigin::parse("https://example.com/prefix/")
+            AccountServiceOrigin::parse("https://example.com/prefix/")
                 .unwrap()
                 .as_str(),
             "https://example.com/prefix"
         );
         for refused in [
-            "http://billing.eidola.ai",
+            "http://accounts.eidola.ai",
             "http://10.0.2.2:8080",
             "http://192.168.1.2",
             "http://localhost.example",
-            "ftp://billing.eidola.ai",
-            "https://user:pass@billing.eidola.ai",
-            "https://billing.eidola.ai/?x=1",
-            "https://billing.eidola.ai/#x",
-            "billing.eidola.ai",
+            "ftp://accounts.eidola.ai",
+            "https://user:pass@accounts.eidola.ai",
+            "https://accounts.eidola.ai/?x=1",
+            "https://accounts.eidola.ai/#x",
+            "accounts.eidola.ai",
             "",
         ] {
-            assert!(BillingOrigin::parse(refused).is_err(), "{refused}");
+            assert!(AccountServiceOrigin::parse(refused).is_err(), "{refused}");
         }
     }
 

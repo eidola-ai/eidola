@@ -1,10 +1,10 @@
-//! The billing server's Stripe webhook route and health check against
+//! The account service's Stripe webhook route and health check against
 //! disposable PostgreSQL.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::{Manager, Pool};
-use eidola_server_billing::{AppState, serve};
+use eidola_server_accounts::{AppState, serve};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{Client, StatusCode};
 use serde_json::json;

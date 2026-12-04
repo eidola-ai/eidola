@@ -589,7 +589,7 @@ jobs:
             || echo "::warning::the committed manifest does not record this engine image; the artifact-manifest job will fail"
 
   # ── The billing images (cheap ubuntu runner) ──────────────────────────────
-  # The billing server's image (the account API and the Stripe webhook
+  # The account service's image (the account API and the Stripe webhook
   # receiver) and the billing worker's (with the private support commands),
   # one static binary each, built side by side in one bake and pushed exactly
   # as the gateway's is; and, while the emitted manifest schema records it,
@@ -709,7 +709,7 @@ jobs:
             echo 'actual<<__EIDOLA_EOF__'
             ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
               --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
-              --targets "billing server-billing billing-worker"
+              --targets "billing server-accounts billing-worker"
             echo '__EIDOLA_EOF__'
           } >> "$GITHUB_OUTPUT"
 
@@ -726,7 +726,7 @@ jobs:
           fi
           ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
             --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
-            --targets "billing server-billing billing-worker" \
+            --targets "billing server-accounts billing-worker" \
             --manifest artifact-manifest.json \
             || echo "::warning::the committed manifest does not record these billing images; the artifact-manifest job will fail"
 
@@ -904,10 +904,10 @@ jobs:
         run: cargo test --locked -p eidola-server-engine --features cuda
 
       - name: Test billing (the billing images' crates)
-        # The images build `eidola-server-billing` and `eidola-billing-worker`,
+        # The images build `eidola-server-accounts` and `eidola-billing-worker`,
         # and their billing logic lives in `eidola-billing`, so the three are
         # tested, together and with nothing else.
-        run: cargo test --locked -p eidola-server-billing -p eidola-billing-worker -p eidola-billing
+        run: cargo test --locked -p eidola-server-accounts -p eidola-billing-worker -p eidola-billing
 
   # ── Apple (expensive macOS runner) ───────────────────────────────────────────
   # This uses https://github.com/khoi/sand to provision a runner from a known image:

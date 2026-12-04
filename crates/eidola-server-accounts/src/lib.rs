@@ -190,7 +190,7 @@ pub async fn serve(
         })
         .into_future();
     tokio::pin!(server);
-    let failed = |_| BillingError::Network("billing server listener failed".into());
+    let failed = |_| BillingError::Network("account service listener failed".into());
     tokio::select! {
         result = &mut server => result.map_err(failed),
         () = &mut shutdown => {

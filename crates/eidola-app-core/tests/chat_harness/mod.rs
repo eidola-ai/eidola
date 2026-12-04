@@ -36,7 +36,7 @@
 //!   real client path.
 //!
 //! * **Two hosts.** The gateway and the account service listen apart: the
-//!   gateway names the account service at `GET /v1/billing`, each answers
+//!   gateway names the account service at `GET /v1/accounts`, each answers
 //!   only its own paths, and each counts what reaches it that belongs to the
 //!   other (an account's credentials at the gateway, a spend at the account
 //!   service), so a test can say neither ever did.
@@ -1241,7 +1241,7 @@ pub struct MockServer {
     /// The one-shot declared-request refusal the server was started with.
     refuse_next_declared: RefuseNextDeclared,
     /// The account service's own `http://127.0.0.1:PORT` origin.
-    pub billing_base_url: String,
+    pub accounts_base_url: String,
     /// TLS fronts kept for as long as the mock runs ([`MockServer::keep`]).
     fronts: std::sync::Mutex<Vec<tinfoil_shim_mock::RunningShim>>,
     _task: tokio::task::JoinHandle<()>,
@@ -1318,42 +1318,48 @@ impl MockServer {
     pub fn signature_requests(&self) -> u64 {
         self.issuer.signature_requests.load(Ordering::SeqCst)
     }
-    /// `GET /v1/billing` requests the gateway received.
-    pub fn billing_lookups(&self) -> u64 {
-        self.issuer.billing_lookups.load(Ordering::SeqCst)
+    /// `GET /v1/accounts` requests the gateway received.
+    pub fn account_service_lookups(&self) -> u64 {
+        self.issuer.account_service_lookups.load(Ordering::SeqCst)
     }
-    /// Answer `GET /v1/billing` `503` (a gateway with no account service)
+    /// Answer `GET /v1/accounts` `503` (a gateway with no account service)
     /// while `down`.
-    pub fn set_billing_down(&self, down: bool) {
-        self.issuer.billing_down.store(down, Ordering::SeqCst);
+    pub fn set_account_service_down(&self, down: bool) {
+        self.issuer
+            .account_service_down
+            .store(down, Ordering::SeqCst);
     }
     /// Name `url` as the account service from now on.
-    pub fn advertise_billing(&self, url: &str) {
-        *self.issuer.advertised_billing.lock().unwrap() = url.to_string();
+    pub fn advertise_account_service(&self, url: &str) {
+        *self.issuer.advertised_account_service.lock().unwrap() = url.to_string();
     }
-    /// The account service `GET /v1/billing` names.
-    pub fn advertised_billing(&self) -> String {
-        self.issuer.advertised_billing.lock().unwrap().clone()
+    /// The account service `GET /v1/accounts` names.
+    pub fn advertised_account_service(&self) -> String {
+        self.issuer
+            .advertised_account_service
+            .lock()
+            .unwrap()
+            .clone()
     }
-    /// The port of the account service `GET /v1/billing` names.
-    pub fn advertised_billing_port(&self) -> u16 {
-        self.advertised_billing()
+    /// The port of the account service `GET /v1/accounts` names.
+    pub fn advertised_account_service_port(&self) -> u16 {
+        self.advertised_account_service()
             .rsplit(':')
             .next()
             .and_then(|p| p.trim_end_matches('/').parse().ok())
             .expect("the named account service carries a port")
     }
     /// Requests the account service received.
-    pub fn billing_requests(&self) -> u64 {
-        self.issuer.billing_requests.load(Ordering::SeqCst)
+    pub fn account_service_requests(&self) -> u64 {
+        self.issuer.account_service_requests.load(Ordering::SeqCst)
     }
     /// Requests that reached the gateway carrying `Authorization: Basic`.
     pub fn gateway_basic_auths(&self) -> u64 {
         self.issuer.gateway_basic_auths.load(Ordering::SeqCst)
     }
     /// Requests that reached the account service carrying a spend.
-    pub fn billing_spends(&self) -> u64 {
-        self.issuer.billing_spends.load(Ordering::SeqCst)
+    pub fn account_service_spends(&self) -> u64 {
+        self.issuer.account_service_spends.load(Ordering::SeqCst)
     }
     /// Every request that reached the host that does not serve it.
     pub fn misrouted(&self) -> Vec<String> {
@@ -1364,8 +1370,8 @@ impl MockServer {
         *self.issuer.payment_url.lock().unwrap() = url.to_string();
     }
     /// The account service's loopback port.
-    pub fn billing_port(&self) -> u16 {
-        self.billing_base_url
+    pub fn account_service_port(&self) -> u16 {
+        self.accounts_base_url
             .rsplit(':')
             .next()
             .and_then(|p| p.parse().ok())
@@ -1385,7 +1391,7 @@ impl MockServer {
             "Basic auth reached the gateway"
         );
         assert_eq!(
-            self.billing_spends(),
+            self.account_service_spends(),
             0,
             "a spend reached the account service"
         );
@@ -1824,19 +1830,19 @@ struct Issuer {
     authorizations: std::sync::Mutex<std::collections::HashMap<String, Authorized>>,
     /// Every `POST /v1/credentials/issue` received.
     signature_requests: AtomicU64,
-    /// Every `GET /v1/billing` received.
-    billing_lookups: AtomicU64,
-    /// Answer `GET /v1/billing` `503`, as a gateway with no account service.
-    billing_down: std::sync::atomic::AtomicBool,
-    /// The account service `GET /v1/billing` names.
-    advertised_billing: std::sync::Mutex<String>,
+    /// Every `GET /v1/accounts` received.
+    account_service_lookups: AtomicU64,
+    /// Answer `GET /v1/accounts` `503`, as a gateway with no account service.
+    account_service_down: std::sync::atomic::AtomicBool,
+    /// The account service `GET /v1/accounts` names.
+    advertised_account_service: std::sync::Mutex<String>,
     /// Requests the account service received.
-    billing_requests: AtomicU64,
+    account_service_requests: AtomicU64,
     /// Requests that reached the gateway carrying `Authorization: Basic`.
     gateway_basic_auths: AtomicU64,
     /// Requests that reached the account service carrying a spend (a
     /// `credentials` member, a refund key, or any authorization but Basic).
-    billing_spends: AtomicU64,
+    account_service_spends: AtomicU64,
     /// `<host> <method> <path>` of every request that reached the host that
     /// does not serve it.
     misrouted: std::sync::Mutex<Vec<String>>,
@@ -1917,12 +1923,12 @@ impl Issuer {
             issuance_requests: AtomicU64::new(0),
             authorizations: std::sync::Mutex::new(std::collections::HashMap::new()),
             signature_requests: AtomicU64::new(0),
-            billing_lookups: AtomicU64::new(0),
-            billing_down: std::sync::atomic::AtomicBool::new(false),
-            advertised_billing: std::sync::Mutex::new(String::new()),
-            billing_requests: AtomicU64::new(0),
+            account_service_lookups: AtomicU64::new(0),
+            account_service_down: std::sync::atomic::AtomicBool::new(false),
+            advertised_account_service: std::sync::Mutex::new(String::new()),
+            account_service_requests: AtomicU64::new(0),
             gateway_basic_auths: AtomicU64::new(0),
-            billing_spends: AtomicU64::new(0),
+            account_service_spends: AtomicU64::new(0),
             misrouted: std::sync::Mutex::new(Vec::new()),
             payment_url: std::sync::Mutex::new(
                 "https://checkout.stripe.com/c/pay/cs_test_mock".into(),
@@ -2102,11 +2108,11 @@ pub async fn start(config: MockConfig) -> MockServer {
     let billing_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind the account service");
-    let billing_base_url = format!(
+    let accounts_base_url = format!(
         "http://{}",
         billing_listener.local_addr().expect("local addr")
     );
-    *issuer.advertised_billing.lock().unwrap() = billing_base_url.clone();
+    *issuer.advertised_account_service.lock().unwrap() = accounts_base_url.clone();
 
     let chat_hits = Arc::new(AtomicU64::new(0));
     let chat_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
@@ -2219,7 +2225,7 @@ pub async fn start(config: MockConfig) -> MockServer {
                     ENGINE_USAGE.scope(std::cell::Cell::new(EngineUsage::default()), async move {
                         let _ = handle_conn(
                             stream,
-                            Role::Billing,
+                            Role::AccountService,
                             issuer,
                             config,
                             chat_hits,
@@ -2240,7 +2246,7 @@ pub async fn start(config: MockConfig) -> MockServer {
 
     MockServer {
         base_url,
-        billing_base_url,
+        accounts_base_url,
         fronts: std::sync::Mutex::new(Vec::new()),
         _billing_task: billing_task,
         chat_hits,
@@ -2404,7 +2410,7 @@ async fn read_request(stream: &mut TcpStream) -> Option<Req> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
     Gateway,
-    Billing,
+    AccountService,
 }
 
 /// Whether `path` is the account service's.
@@ -2454,17 +2460,19 @@ async fn handle_conn(
                 return write_json(&mut stream, 404, &error_body("not found")).await;
             }
         }
-        Role::Billing => {
-            issuer.billing_requests.fetch_add(1, Ordering::SeqCst);
+        Role::AccountService => {
+            issuer
+                .account_service_requests
+                .fetch_add(1, Ordering::SeqCst);
             if req.has_credentials || req.refund_key_header || (req.auth.is_some() && !basic) {
-                issuer.billing_spends.fetch_add(1, Ordering::SeqCst);
+                issuer.account_service_spends.fetch_add(1, Ordering::SeqCst);
             }
             if !is_account_path(path) {
                 issuer
                     .misrouted
                     .lock()
                     .unwrap()
-                    .push(format!("billing {} {path}", req.method));
+                    .push(format!("account service {} {path}", req.method));
                 return write_json(&mut stream, 404, &error_body("not found")).await;
             }
         }
@@ -2472,13 +2480,15 @@ async fn handle_conn(
 
     // Route. Paths are matched without the `?...` query (none used here).
     match (req.method.as_str(), path) {
-        ("GET", "/v1/billing") => {
-            issuer.billing_lookups.fetch_add(1, Ordering::SeqCst);
-            if issuer.billing_down.load(Ordering::SeqCst) {
+        ("GET", "/v1/accounts") => {
+            issuer
+                .account_service_lookups
+                .fetch_add(1, Ordering::SeqCst);
+            if issuer.account_service_down.load(Ordering::SeqCst) {
                 return write_json(&mut stream, 503, &error_body("no account service")).await;
             }
             let body = serde_json::json!({
-                "base_url": issuer.advertised_billing.lock().unwrap().clone(),
+                "base_url": issuer.advertised_account_service.lock().unwrap().clone(),
             });
             write_json(&mut stream, 200, &body.to_string()).await?;
         }
@@ -5528,8 +5538,8 @@ pub fn core_behind_shim(
         .expect("trust the mock ASK");
     // The account service behind ordinary TLS from the same test root, as a
     // relayed route sends nothing but `https`.
-    let front = tls_front_over(&core, &mock.billing_base_url, &[]);
-    mock.advertise_billing(&format!("https://localhost:{}", front.local_addr.port()));
+    let front = tls_front_over(&core, &mock.accounts_base_url, &[]);
+    mock.advertise_account_service(&format!("https://localhost:{}", front.local_addr.port()));
     mock.keep(front);
     seat_default_agent_on_mock(&core);
     (mock, shim, core, dir)

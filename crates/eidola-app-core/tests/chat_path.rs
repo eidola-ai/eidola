@@ -16178,7 +16178,7 @@ fn chores_recovery_and_issuance_attest_connections_of_their_own() {
                 "{what} attested a connection of its own"
             );
         };
-        let (attested, billed) = (shim.attestations(), mock.billing_requests());
+        let (attested, billed) = (shim.attestations(), mock.account_service_requests());
         core.runtime()
             .block_on(core.account_balances("eidola"))
             .expect("an account call");
@@ -16188,7 +16188,7 @@ fn chores_recovery_and_issuance_attest_connections_of_their_own() {
             "the account call left the gateway alone"
         );
         assert_eq!(
-            mock.billing_requests(),
+            mock.account_service_requests(),
             billed + 1,
             "it reached the account service"
         );
@@ -17280,10 +17280,10 @@ fn account_requests_reach_only_the_account_service_and_spends_only_the_gateway()
         assert_eq!(
             rt.block_on(core.account_service_url("eidola"))
                 .expect("named"),
-            mock.billing_base_url
+            mock.accounts_base_url
         );
-        assert_eq!(mock.billing_lookups(), 1, "asked once, then kept");
-        assert!(mock.billing_requests() >= 3);
+        assert_eq!(mock.account_service_lookups(), 1, "asked once, then kept");
+        assert!(mock.account_service_requests() >= 3);
         mock.assert_hosts_kept_apart();
     });
 }
@@ -17298,7 +17298,7 @@ fn an_account_service_named_at_an_unusable_address_is_refused() {
         let (mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
         let rt = core.runtime();
-        mock.advertise_billing("http://billing.example");
+        mock.advertise_account_service("http://accounts.example");
         match rt.block_on(core.account_balances("eidola")) {
             Err(AppError::Network { message }) => {
                 assert!(message.contains("will not use"), "{message}")
@@ -17312,18 +17312,18 @@ fn an_account_service_named_at_an_unusable_address_is_refused() {
             Err(true),
             "no conversion either"
         );
-        assert_eq!(mock.billing_requests(), 0, "nothing was sent to it");
+        assert_eq!(mock.account_service_requests(), 0, "nothing was sent to it");
         assert_eq!(mock.issuance_requests(), 0);
         assert!(credential_states(&core).is_empty(), "nothing was written");
 
-        mock.advertise_billing(&mock.billing_base_url.clone());
+        mock.advertise_account_service(&mock.accounts_base_url.clone());
         rt.block_on(core.account_balances("eidola"))
             .expect("the usable one is used");
-        assert_eq!(mock.billing_lookups(), 3);
+        assert_eq!(mock.account_service_lookups(), 3);
     });
 }
 
-/// **A gateway with no account service (`GET /v1/billing` answers `503`)
+/// **A gateway with no account service (`GET /v1/accounts` answers `503`)
 /// stops account calls and conversions before anything is written or sent
 /// to an account service**, and once it names one, it is asked again.
 #[test]
@@ -17332,7 +17332,7 @@ fn a_gateway_without_an_account_service_stops_conversion_before_anything_is_writ
         let (mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
         let rt = core.runtime();
-        mock.set_billing_down(true);
+        mock.set_account_service_down(true);
         assert!(matches!(
             rt.block_on(core.account_balances("eidola")),
             Err(AppError::Server { status: 503, .. })
@@ -17341,10 +17341,10 @@ fn a_gateway_without_an_account_service_stops_conversion_before_anything_is_writ
             rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS)),
             Err(AppError::Server { status: 503, .. })
         ));
-        assert_eq!(mock.billing_requests(), 0);
+        assert_eq!(mock.account_service_requests(), 0);
         assert!(credential_states(&core).is_empty(), "no pre-credential");
 
-        mock.set_billing_down(false);
+        mock.set_account_service_down(false);
         rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
             .expect("named now, the conversion goes through");
         assert_eq!(mock.issuance_debits(), 1);
@@ -17363,18 +17363,22 @@ fn a_kept_account_service_is_asked_for_again_after_a_failure() {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             format!("http://{}", listener.local_addr().expect("addr"))
         };
-        mock.advertise_billing(&dead);
+        mock.advertise_account_service(&dead);
         rt.block_on(core.account_balances("eidola"))
             .expect_err("nothing listens there");
-        assert_eq!(mock.billing_lookups(), 1);
+        assert_eq!(mock.account_service_lookups(), 1);
 
-        mock.advertise_billing(&mock.billing_base_url.clone());
+        mock.advertise_account_service(&mock.accounts_base_url.clone());
         rt.block_on(core.account_balances("eidola"))
             .expect("asked again, and answered");
-        assert_eq!(mock.billing_lookups(), 2, "the failed one was forgotten");
+        assert_eq!(
+            mock.account_service_lookups(),
+            2,
+            "the failed one was forgotten"
+        );
         rt.block_on(core.account_balances("eidola"))
             .expect("and kept");
-        assert_eq!(mock.billing_lookups(), 2);
+        assert_eq!(mock.account_service_lookups(), 2);
     });
 }
 

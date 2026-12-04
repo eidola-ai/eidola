@@ -22,7 +22,7 @@ SPDX-License-Identifier = "MIT OR Apache-2.0"
 path = [
     "crates/eidola-server-gateway/**",
     "crates/eidola-billing/**",
-    "crates/eidola-server-billing/**",
+    "crates/eidola-server-accounts/**",
     "crates/eidola-billing-worker/**",
     "crates/eidola-server-engine/**",
     "crates/eidola-engine/**",

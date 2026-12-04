@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # E2E webhook smoke tests.
 #
-# Validates Stripe CLI → billing server → durable inbox → independent worker.
+# Validates Stripe CLI → account service → durable inbox → independent worker.
 #
-# stripe-cli forwards the thin (v1.*) versions of the billing server's supported
+# stripe-cli forwards the thin (v1.*) versions of the account service's supported
 # event types, so each trigger below is recorded under its `v1.` name.
 #
 # All triggers create fixture objects with Stripe-generated customer IDs that
 # don't exist in our DB, so jobs remain visible for review. Assertions inspect
-# durable inbox state and billing server health. Local fixture-driven integration
+# durable inbox state and account service health. Local fixture-driven integration
 # tests cover ledger mutations without contacting Stripe.
 #
 # Requires: STRIPE_API_KEY (sk_test_...) set in environment or .env.
@@ -86,22 +86,22 @@ fi
 export STRIPE_WEBHOOK_SECRET
 echo "    webhook signing secret captured"
 
-# ── Start the billing server, worker and stripe-cli ──────────────────────────
+# ── Start the account service, worker and stripe-cli ──────────────────────────
 
 echo "==> Starting billing processes and stripe-cli..."
-docker compose --profile billing --profile stripe up -d billing-server billing-worker stripe-cli
+docker compose --profile billing --profile stripe up -d accounts billing-worker stripe-cli
 
-# ── Poll billing server health ──────────────────────────────────────────────
+# ── Poll account service health ──────────────────────────────────────────────
 
-echo "==> Waiting for billing server /healthz..."
+echo "==> Waiting for account service /healthz..."
 for i in $(seq 1 30); do
     if curl -sf http://localhost:8081/healthz >/dev/null 2>&1; then
-        echo "    billing server healthy"
+        echo "    account service healthy"
         break
     fi
     if [ "$i" -eq 30 ]; then
-        echo "ERROR: billing server did not become healthy in 30s" >&2
-        docker compose --profile billing --profile stripe logs billing-server
+        echo "ERROR: account service did not become healthy in 30s" >&2
+        docker compose --profile billing --profile stripe logs accounts
         exit 1
     fi
     sleep 1
@@ -126,7 +126,7 @@ done
 # ── Trigger events ───────────────────────────────────────────────────────────
 
 # `stripe trigger` fixture names. The objects each fixture creates also emit
-# the event's thin version, which is what the billing server records.
+# the event's thin version, which is what the account service records.
 EVENTS=(
     "checkout.session.completed"
     "invoice.paid"
@@ -150,11 +150,11 @@ sleep 5
 
 echo "==> Running assertions..."
 FAILED=0
-BILLING_LOGS=$(docker compose --profile billing --profile stripe logs billing-server billing-worker 2>&1)
+BILLING_LOGS=$(docker compose --profile billing --profile stripe logs accounts billing-worker 2>&1)
 
-# The billing server is still running
+# The account service is still running
 if ! curl -sf http://localhost:8081/healthz >/dev/null 2>&1; then
-    echo "FAIL: billing server is no longer healthy"
+    echo "FAIL: account service is no longer healthy"
     FAILED=1
 fi
 

@@ -24,7 +24,7 @@ use crate::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta};
     ),
     tags(
         (name = "Public", description = "Unauthenticated endpoints available to anyone."),
-        (name = "Linked", description = "Endpoints that carry an account's authorization: credential issuance, relayed from the account service (see GET /v1/billing). Nothing in them identifies the account."),
+        (name = "Linked", description = "Endpoints that carry an account's authorization: credential issuance, relayed from the account service (see GET /v1/accounts). Nothing in them identifies the account."),
         (name = "Unlinked", description = "Endpoints authenticated with anonymous credentials — usage cannot be linked back to an account."),
     ),
     components(schemas(

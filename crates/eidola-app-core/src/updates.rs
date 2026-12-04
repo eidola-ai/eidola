@@ -87,11 +87,11 @@
 //! | `artifacts.eidola-server-engine` | `oci (linux/amd64) or absent` | [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_4`] — the inference node's image, the one every Eidola-hosted engine deployment pins by digest |
 //! | `artifacts.eidola-cli-linux-static-amd64` | `file (linux/amd64) or absent` | [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_5`] — the static Linux CLI binary, the one file of the `eidola-cli` image, published on its own so a host binary needs no container runtime |
 //! | `artifacts.eidola-cli-linux-static-arm64` | `file (linux/arm64) or absent` | ditto, 64-bit ARM: the same client cross-compiled for `aarch64-unknown-linux-musl` by StageX's toolchain, taken out of the image that build produces |
-//! | `artifacts.eidola-billing` | `oci (linux/amd64) or absent` | [`EXPECTED_BILLING_IMAGE_SINCE_SCHEMA_5`] — the billing image of schemas 5 and 6, which carried the billing server and worker together; outside the attested boundary and recorded so its digest is tied to a reproducible build of the release's source. Bounded on both sides: schema 7 records the two images it splits into instead |
+//! | `artifacts.eidola-billing` | `oci (linux/amd64) or absent` | [`EXPECTED_BILLING_IMAGE_SINCE_SCHEMA_5`] — the billing image of schemas 5 and 6, which carried the account service and worker together; outside the attested boundary and recorded so its digest is tied to a reproducible build of the release's source. Bounded on both sides: schema 7 records the two images it splits into instead |
 //! | `artifacts.eidola-mobile-android-apk` | `file (android/universal) or absent` | [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_6`] — the Android shell's APK, unsigned: a function of source, which a published signed APK reduces to once its signature is stripped. The signed APK's hash and identity belong in the human attestation |
 //! | `artifacts.eidola-mobile-bundle` | `bundle (webview/wasm32) or absent` | ditto — the mobile app bundle: its container's `sha256`, its bundle `digest` (what the shell shows), and every file's path, `size` and `sha256`, read by the one reader the mobile updater uses ([`crate::updater::mobile::row`]) |
 //! | `artifacts.eidola-billing-worker` | `oci (linux/amd64) or absent` | [`EXPECTED_ARTIFACTS_SINCE_SCHEMA_7`] — the billing worker's image (with the private support commands), one image per billing binary |
-//! | `artifacts.eidola-server-billing` | `oci (linux/amd64) or absent` | ditto — the billing server's image: the account API and the Stripe webhook receiver |
+//! | `artifacts.eidola-server-accounts` | `oci (linux/amd64) or absent` | ditto — the account service's image: the account API and the Stripe webhook receiver |
 //!
 //! The `or absent` rows are the schema-conditional half: absent from the
 //! older manifests this build also accepts, required of any manifest
@@ -289,7 +289,7 @@ pub const EXPECTED_ARTIFACTS_THROUGH_SCHEMA_4: &[(&str, &str, &str)] =
     &[("eidola-cli-macos-universal", "nix", "darwin/universal")];
 
 /// The other slice schema 5 adds: the billing image
-/// (`ghcr.io/eidola-ai/eidola-billing`), which carries the billing server and
+/// (`ghcr.io/eidola-ai/eidola-billing`), which carries the account service and
 /// the billing worker together. It runs outside the attested boundary and
 /// nothing pins it; the row is what ties a published digest to a
 /// reproducible build of the release's source, the way `eidola-server` does
@@ -333,7 +333,7 @@ pub const EXPECTED_ARTIFACTS_SINCE_SCHEMA_6: &[(&str, &str, &str)] = &[
 
 /// Artifact entries schema 7 adds: the billing image split in two, one image
 /// per binary, as the gateway and the engine node each have their own. The
-/// billing server's (`ghcr.io/eidola-ai/eidola-server-billing`: the account
+/// account service's (`ghcr.io/eidola-ai/eidola-server-accounts`: the account
 /// API and the Stripe webhook receiver) and the billing worker's
 /// (`ghcr.io/eidola-ai/eidola-billing-worker`, which also carries the private
 /// support commands). Like the image they replace, both run outside the
@@ -343,7 +343,7 @@ pub const EXPECTED_ARTIFACTS_SINCE_SCHEMA_6: &[(&str, &str, &str)] = &[
 /// later.
 pub const EXPECTED_ARTIFACTS_SINCE_SCHEMA_7: &[(&str, &str, &str)] = &[
     ("eidola-billing-worker", "oci", "linux/amd64"),
-    ("eidola-server-billing", "oci", "linux/amd64"),
+    ("eidola-server-accounts", "oci", "linux/amd64"),
 ];
 
 /// One slice of the artifact set, as `(name, type, platform)` rows.
@@ -1692,7 +1692,7 @@ mod tests {
                 "artifacts.eidola-mobile-android-apk",
                 "artifacts.eidola-mobile-bundle",
                 "artifacts.eidola-billing-worker",
-                "artifacts.eidola-server-billing",
+                "artifacts.eidola-server-accounts",
             ]
         );
     }
@@ -2081,7 +2081,7 @@ mod tests {
     }
 
     /// A schema-7 manifest: schema 6's shape with the billing image split
-    /// into the billing server's and the billing worker's.
+    /// into the account service's and the billing worker's.
     fn schema_7_manifest() -> serde_json::Value {
         let mut manifest = schema_6_manifest();
         manifest["schema_version"] = serde_json::json!(7);
@@ -2089,7 +2089,7 @@ mod tests {
         artifacts.remove("eidola-billing");
         for (key, digest) in [
             ("eidola-billing-worker", "sha256:e1"),
-            ("eidola-server-billing", "sha256:e2"),
+            ("eidola-server-accounts", "sha256:e2"),
         ] {
             artifacts.insert(
                 key.into(),
@@ -2111,7 +2111,7 @@ mod tests {
             EXPECTED_ARTIFACTS_SINCE_SCHEMA_7,
             [
                 ("eidola-billing-worker", "oci", "linux/amd64"),
-                ("eidola-server-billing", "oci", "linux/amd64"),
+                ("eidola-server-accounts", "oci", "linux/amd64"),
             ]
         );
         assert_eq!(arrival("eidola-billing"), Some(5));

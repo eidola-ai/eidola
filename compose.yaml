@@ -35,10 +35,10 @@ services:
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
       CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
-      # Where clients find the billing server: the host's port below, since
+      # Where clients find the account service: the host's port below, since
       # the client, not the gateway, calls it.
-      BILLING_BASE_URL: ${BILLING_BASE_URL:-http://localhost:8081}
-      # Development only: the public half of billing-server's
+      ACCOUNTS_BASE_URL: ${ACCOUNTS_BASE_URL:-http://localhost:8081}
+      # Development only: the public half of the account service's
       # ISSUANCE_SIGNING_KEY default below.
       ISSUANCE_AUTHORITY_KEYS: ${ISSUANCE_AUTHORITY_KEYS:-d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
@@ -160,7 +160,7 @@ services:
     profiles: ["stripe"]
     environment:
       STRIPE_API_KEY: ${STRIPE_API_KEY:-}
-    # The billing server accepts thin events only, and these are the types it
+    # The account service accepts thin events only, and these are the types it
     # supports (`BILLING_EVENT_TYPES` in crates/eidola-billing/src/service.rs).
     command:
       [
@@ -168,18 +168,18 @@ services:
         "--events",
         "v1.checkout.session.completed,v1.checkout.session.async_payment_succeeded,v1.checkout.session.async_payment_failed,v1.invoice.paid,v1.invoice.payment_succeeded,v1.charge.refunded,v1.charge.succeeded,v1.refund.created,v1.refund.updated,v1.refund.failed,v1.charge.dispute.created,v1.charge.dispute.updated,v1.charge.dispute.closed,v1.charge.dispute.funds_withdrawn,v1.charge.dispute.funds_reinstated",
         "--forward-to",
-        "http://billing-server:8080/v1/webhooks/stripe",
+        "http://accounts:8080/v1/webhooks/stripe",
       ]
     depends_on:
-      - billing-server
+      - accounts
 
   # Development wiring only; production placement and TLS termination are
-  # operator configuration. The billing server runs with every stack: the
+  # operator configuration. The account service runs with every stack: the
   # client creates accounts and buys credentials through it. Without a Stripe
   # key its Stripe-backed endpoints and webhook route answer 503.
-  billing-server:
+  accounts:
     image: eidola-local:dev
-    command: ["eidola-server-billing"]
+    command: ["eidola-server-accounts"]
     environment:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.

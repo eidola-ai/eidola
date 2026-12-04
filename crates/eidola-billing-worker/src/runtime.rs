@@ -1,5 +1,5 @@
 //! The worker executes the shared billing workflow over durable database work;
-//! it opens no listener and needs neither the billing server nor a gateway.
+//! it opens no listener and needs neither the account service nor a gateway.
 
 use std::future::Future;
 use std::time::Duration;

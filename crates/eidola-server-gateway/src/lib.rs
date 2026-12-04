@@ -79,9 +79,9 @@ pub struct AppStateInner {
     pub db_pool: deadpool_postgres::Pool,
     pub credential_master_key: [u8; 32],
     pub credential_key_cache: credentials::KeyCache,
-    /// The account service's origin, published at `GET /v1/billing`; `None`
+    /// The account service's origin, published at `GET /v1/accounts`; `None`
     /// answers `503`.
-    pub billing_base_url: Option<String>,
+    pub accounts_base_url: Option<String>,
     /// The keys an issuance authorization must be signed by; `None` answers
     /// every issuance `503`.
     pub issuance_authorities: Option<eidola_common::issuance_authorization::AuthorityKeys>,
@@ -96,7 +96,7 @@ impl AppState {
         db_pool: deadpool_postgres::Pool,
         credential_master_key: [u8; 32],
         credential_key_cache: credentials::KeyCache,
-        billing_base_url: Option<String>,
+        accounts_base_url: Option<String>,
         issuance_authorities: Option<eidola_common::issuance_authorization::AuthorityKeys>,
     ) -> Self {
         Self {
@@ -106,7 +106,7 @@ impl AppState {
                 db_pool,
                 credential_master_key,
                 credential_key_cache,
-                billing_base_url,
+                accounts_base_url,
                 issuance_authorities,
                 live_spends: Arc::default(),
             }),
@@ -129,7 +129,7 @@ pub fn build_router() -> OpenApiRouter<AppState> {
         .routes(routes!(handlers::health))
         .routes(routes!(handlers::list_models))
         .routes(routes!(handlers::chat_completions))
-        .routes(routes!(handlers::billing))
+        .routes(routes!(handlers::accounts))
         .routes(routes!(credentials::list_keys))
         .routes(routes!(credentials::issue_credentials))
         .routes(routes!(credentials::recover_refund))

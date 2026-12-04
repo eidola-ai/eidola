@@ -2,9 +2,9 @@
 # The account side of the local dev stack, for the phone interface's UI tests, over the compose
 # stack's TLS-only PostgreSQL, everything else cargo-built on this machine:
 #   - the real gateway, behind an attesting tinfoil-shim-mock;
-#   - the real billing server, the account service the gateway names (`GET /v1/billing`), with
-#     tools/billing_edge_stub.py in front of it standing in for the payment processor (the billing
-#     server runs without a Stripe key), behind a second tinfoil-shim-mock serving only as its TLS
+#   - the real account service, the one the gateway names (`GET /v1/accounts`), with
+#     tools/billing_edge_stub.py in front of it standing in for the payment processor (the account
+#     service runs without a Stripe key), behind a second tinfoil-shim-mock serving only as its TLS
 #     front (the app reaches the account service over plain TLS and never asks it to attest).
 # Both fronts' certificates chain to the one TLS root in DIR/certs. The terms gate is on, pinned
 # to this checkout's www/pages/terms.md and privacy.md, so the first run's consent page has
@@ -34,7 +34,7 @@ SHIM_PORT=18446
 BILLING_FRONT_PORT=18447
 MEASUREMENT="$(printf '5e%.0s' $(seq 48))"
 HOST_DATA="$(printf '0%.0s' $(seq 64))"
-# Development only, not secrets: the billing server's issuance-authorization seed and its public
+# Development only, not secrets: the account service's issuance-authorization seed and its public
 # half, the key the gateway accepts authorizations under.
 ISSUANCE_SIGNING_KEY="$(printf '11%.0s' $(seq 32))"
 ISSUANCE_AUTHORITY_KEYS=d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737
@@ -49,7 +49,7 @@ fi
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 wait_port() { for _ in $(seq 120); do nc -z 127.0.0.1 "$1" 2>/dev/null && return 0; sleep 0.5; done; echo "nothing on $1" >&2; return 1; }
 
-# The database: TLS only, its root trusted by the gateway and the billing server.
+# The database: TLS only, its root trusted by the gateway and the account service.
 (cd "$ROOT" && ./scripts/dev-postgres-tls.sh >/dev/null && docker compose up -d postgres >/dev/null)
 # Ready means the server the image ends on, the one with TLS on: on a new volume the image first
 # runs a server without it to apply its init scripts, then stops it, so a plain readiness check can
@@ -66,7 +66,7 @@ if [[ -z "$PRESENT" ]]; then
     -f /docker-entrypoint-initdb.d/schema.sql -q)
 fi
 
-(cd "$ROOT" && cargo build -q -p eidola-server-gateway -p eidola-server-billing -p tinfoil-shim-mock)
+(cd "$ROOT" && cargo build -q -p eidola-server-gateway -p eidola-server-accounts -p tinfoil-shim-mock)
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
 DATABASE_URL="postgres://eidola@localhost/eidola?sslmode=verify-full"
 DATABASE_SSL_CERT="$(cat "$ROOT/.dev-certs/postgres/ca.pem")"
@@ -85,7 +85,7 @@ env -i PATH="$PATH" HOME="$HOME" \
   TERMS_OF_SERVICE_URL=https://www.eidola.ai/terms/ \
   PRIVACY_POLICY_SHA256="$(sha256 "$ROOT/www/pages/privacy.md" | cut -d' ' -f1)" \
   PRIVACY_POLICY_URL=https://www.eidola.ai/privacy/ \
-  "$BIN/eidola-server-billing" >"$DIR/billing.log" 2>&1 &
+  "$BIN/eidola-server-accounts" >"$DIR/billing.log" 2>&1 &
 echo $! >>"$DIR/pids"
 wait_port "$BILLING_PORT"
 # The first acceptance submission is refused, so the first run meets an account created with its
@@ -105,7 +105,7 @@ env -i PATH="$PATH" HOME="$HOME" \
   CREDENTIAL_MASTER_KEY="$(printf '0%.0s' $(seq 64))" \
   BIND_ADDR="127.0.0.1:$GATEWAY_PORT" \
   ENGINE_TOKEN=dev-engine-token-not-a-secret \
-  BILLING_BASE_URL="https://$ADDRESS:$BILLING_FRONT_PORT" \
+  ACCOUNTS_BASE_URL="https://$ADDRESS:$BILLING_FRONT_PORT" \
   ISSUANCE_AUTHORITY_KEYS="$ISSUANCE_AUTHORITY_KEYS" \
   "$BIN/eidola-server-gateway" >"$DIR/gateway.log" 2>&1 &
 echo $! >>"$DIR/pids"
@@ -126,4 +126,4 @@ print(json.dumps({
 }, indent=1))
 PY
 echo "account stack: shim https://127.0.0.1:$SHIM_PORT -> gateway :$GATEWAY_PORT, which names" \
-  "https://$ADDRESS:$BILLING_FRONT_PORT -> edge :$EDGE_PORT -> billing server :$BILLING_PORT; $DIR/eidola.json"
+  "https://$ADDRESS:$BILLING_FRONT_PORT -> edge :$EDGE_PORT -> account service :$BILLING_PORT; $DIR/eidola.json"

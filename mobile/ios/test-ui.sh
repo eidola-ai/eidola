@@ -2,7 +2,7 @@
 # The phone interface's UI tests (UITests/PhoneUITests.swift) in the iOS Simulator: a development
 # bundle whose default agent answers from tools/openai_stub.py on this machine, which trusts the
 # local dev stack's gateway behind its attesting shim (tools/account_stack.sh: the real gateway, and
-# the real billing server it names with a stand-in for the payment processor at its edge) and
+# the real account service it names with a stand-in for the payment processor at its edge) and
 # takes its update from a fixture release (tools/update_fixtures.py), driven by real taps and
 # typing:
 #   - the first run on a fresh install: an account created under the terms the consent page

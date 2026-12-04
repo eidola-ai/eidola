@@ -80,7 +80,7 @@ jobs:
             pkg:cargo/eidola-server-gateway,
             pkg:cargo/eidola-billing,
             pkg:cargo/eidola-billing-worker,
-            pkg:cargo/eidola-server-billing,
+            pkg:cargo/eidola-server-accounts,
             pkg:cargo/eidola-app-core,
             pkg:cargo/eidola-cli,
             pkg:cargo/eidola-gui,

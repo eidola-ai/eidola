@@ -460,7 +460,7 @@ jobs:
           # Each package's test executables, as "<package dir><TAB><executable>".
           tests="$RUNNER_TEMP/billing-tests.tsv"
           : > "$tests"
-          for package in eidola-billing eidola-billing-worker eidola-server-billing eidola-server-gateway; do
+          for package in eidola-billing eidola-billing-worker eidola-server-accounts eidola-server-gateway; do
             id="$(cargo metadata --no-deps --format-version 1 \
               | jq -r --arg name "$package" '.packages[] | select(.name == $name) | .id')"
             jq -r --arg id "$id" \
@@ -524,7 +524,7 @@ jobs:
           cargo build -q -p generate-openapi --message-format=json-render-diagnostics \
             > "$RUNNER_TEMP/cargo-units/generate-openapi.json"
           stale=0
-          for server in gateway billing; do
+          for server in gateway accounts; do
             cargo run -q -p generate-openapi -- "$server" > "/tmp/openapi-$server.json"
             if ! diff "/tmp/openapi-$server.json" "crates/eidola-server-$server/openapi.json"; then
               echo ""

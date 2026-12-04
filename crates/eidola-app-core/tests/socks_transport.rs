@@ -388,7 +388,7 @@ fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
             Behaviour::default(),
         );
         let shim = t.shim.local_addr.port();
-        let billing = t.mock.advertised_billing_port();
+        let accounts = t.mock.advertised_account_service_port();
         let to_the_gateway = |what: &str, asked: &[Asked]| {
             assert!(!asked.is_empty(), "{what} went through the pool");
             for a in asked {
@@ -404,7 +404,7 @@ fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
             for a in asked {
                 assert_eq!(
                     (a.atyp, a.host.as_str(), a.port),
-                    (3, "localhost", billing),
+                    (3, "localhost", accounts),
                     "{what} asked for the account service by name: {a:?}"
                 );
             }
@@ -414,7 +414,7 @@ fn every_request_to_a_socks_backend_goes_through_the_pool_by_name() {
                 .expect("an issuance");
         });
         let (account, gateway): (Vec<Asked>, Vec<Asked>) =
-            asked.into_iter().partition(|a| a.port == billing);
+            asked.into_iter().partition(|a| a.port == accounts);
         to_the_gateway("an issuance's keys and signature", &gateway);
         to_the_account_service("an issuance's debit", &account);
         let asked = t.asked_during(|| {

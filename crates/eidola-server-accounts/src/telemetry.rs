@@ -1,4 +1,4 @@
-//! OpenTelemetry for the billing server: metrics and logs over OTLP, enabled
+//! OpenTelemetry for the account service: metrics and logs over OTLP, enabled
 //! when `OTEL_EXPORTER_OTLP_ENDPOINT` is set and not empty, read under the
 //! process's prefix like every other variable (`eidola_telemetry::OtlpConfig`
 //! lists the rest).
@@ -19,7 +19,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// The service name telemetry carries unless `OTEL_SERVICE_NAME` says
 /// otherwise.
-pub const SERVICE_NAME: &str = "eidola-server-billing";
+pub const SERVICE_NAME: &str = "eidola-server-accounts";
 
 /// Holds the OTel providers so they can be flushed and shut down.
 pub struct OtelGuard {
@@ -86,7 +86,7 @@ fn log_filter(rust_log: &str) -> EnvFilter {
         rust_log,
         &[
             "eidola_billing=info",
-            "eidola_server_billing=info",
+            "eidola_server_accounts=info",
             "hyper=warn",
         ],
     )
@@ -102,7 +102,7 @@ pub mod metrics {
     use opentelemetry::metrics::{Counter, Histogram};
 
     fn meter() -> opentelemetry::metrics::Meter {
-        opentelemetry::global::meter("eidola-server-billing")
+        opentelemetry::global::meter("eidola-server-accounts")
     }
 
     /// Second-scale buckets: a request is a few database round trips, or one

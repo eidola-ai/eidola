@@ -40,7 +40,7 @@ Options:
                                `engine-kernels` image it is built from, which must be
                                the image its Containerfile pins), `engine-kernels`
                                (the GPU kernel image alone), `billing` (the
-                               billing images: the billing server's and the
+                               billing images: the account service's and the
                                worker's, and the combined image while the
                                emitted schema records it). Several selectors,
                                space-separated, build in one bake. Both push
@@ -178,7 +178,7 @@ BILLING_IMAGE_SCHEMA=5
 
 # The schema at which the billing image splits in two, one image per binary
 # (the same boundary `BILLING_SPLIT_SCHEMA` names on the client side): the
-# billing server's (`eidola-server-billing`, the `server-billing` bake
+# account service's (`eidola-server-accounts`, the `server-accounts` bake
 # target) and the billing worker's (`eidola-billing-worker`, the
 # `billing-worker` target), and the combined `eidola-billing` row retires.
 # Below it both images are still built on every CI run and pushed on push
@@ -231,7 +231,7 @@ required_artifact_keys() {
     keys+=(eidola-billing)
   fi
   if records_split_billing_images; then
-    keys+=(eidola-billing-worker eidola-server-billing)
+    keys+=(eidola-billing-worker eidola-server-accounts)
   fi
   if records_static_cli; then
     keys+=("$(static_cli_key amd64)" "$(static_cli_key arm64)")
@@ -1296,7 +1296,7 @@ records_billing_image() {
   ((MANIFEST_SCHEMA_VERSION >= BILLING_IMAGE_SCHEMA && MANIFEST_SCHEMA_VERSION < BILLING_SPLIT_SCHEMA))
 }
 
-# Does the emitted schema record the billing server's and the billing
+# Does the emitted schema record the account service's and the billing
 # worker's images?
 records_split_billing_images() {
   ((MANIFEST_SCHEMA_VERSION >= BILLING_SPLIT_SCHEMA))
@@ -1306,7 +1306,7 @@ records_split_billing_images() {
 # run, and the combined image only while the emitted schema records it.
 billing_targets() {
   local prefix="$1"
-  printf '%s ' "${prefix}server-billing" "${prefix}billing-worker"
+  printf '%s ' "${prefix}server-accounts" "${prefix}billing-worker"
   if records_billing_image; then
     printf '%s ' "${prefix}billing"
   fi
@@ -1352,7 +1352,7 @@ records_oci_target() {
   case "$1" in
     server-engine) records_engine_image ;;
     billing) records_billing_image ;;
-    server-billing | billing-worker) records_split_billing_images ;;
+    server-accounts | billing-worker) records_split_billing_images ;;
     *) return 0 ;;
   esac
 }
@@ -2192,7 +2192,7 @@ update_manifest() {
     TARGETS+=" billing"
   fi
   build_metadata
-  print_oci_partial_for_targets server-engine billing server-billing billing-worker \
+  print_oci_partial_for_targets server-engine billing server-accounts billing-worker \
     > "$run_dir/engine.json"
   phase_timing "engine + billing images"
   stamp_engine_configs

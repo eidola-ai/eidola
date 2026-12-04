@@ -144,11 +144,11 @@ struct TermsServer {
     recorded: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
-/// The gateway's `GET /v1/billing`, naming `server` itself as the account
+/// The gateway's `GET /v1/accounts`, naming `server` itself as the account
 /// service: one mock plays both.
 async fn names_itself_the_account_service(server: &MockServer) {
     Mock::given(method("GET"))
-        .and(path("/v1/billing"))
+        .and(path("/v1/accounts"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({ "base_url": server.uri() })),

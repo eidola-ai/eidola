@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start the local CPU stack, detached: scripts/dev.sh [--container|--host].
 # Both modes run a catalog Qwen3.5-2B node, two mock attestation shims, the
-# billing server and TLS Postgres. --host leaves the gateway to
+# account service and TLS Postgres. --host leaves the gateway to
 # `just dev-gateway`.
 # Downloads ~4.6 GB of pinned weights once (Python 3.11+); set
 # EIDOLA_DEV_WEIGHTS_DIR to reuse an existing catalog-exact checkpoint.
@@ -31,7 +31,7 @@ docker compose --profile '*' config --format json > "$config"
 config_env() {
     python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][sys.argv[2]]["environment"].get(sys.argv[3]) or "", end="")' "$config" "$1" "$2"
 }
-STRIPE_API_KEY=$(config_env billing-server STRIPE_API_KEY)
+STRIPE_API_KEY=$(config_env accounts STRIPE_API_KEY)
 export STRIPE_API_KEY
 weights=$(python3 -c 'import json,sys; print(next(v["source"] for v in json.load(open(sys.argv[1]))["services"]["engine"]["volumes"] if v["target"] == "/weights"))' "$config")
 if [ -d "$weights" ] && [ -n "$(ls -A "$weights")" ]; then
@@ -99,7 +99,7 @@ SQL
 # when its TLS endpoint can reach the node. Roots are separate from the
 # client-facing shim, so its first boot never races certificate generation.
 docker compose up -d --wait --wait-timeout 600 engine engine-shim
-services=(shim billing-server)
+services=(shim accounts)
 profiles=()
 [ "$MODE" != container ] || { services+=(gateway); profiles+=(--profile gateway); }
 export STRIPE_WEBHOOK_SECRET=""
@@ -133,7 +133,7 @@ cat <<EOT
 ==> Local CPU stack is running ($MODE mode).
     Gateway shim:   https://localhost:8443 -> $SHIM_UPSTREAM_URL
     CPU engine:     https://localhost:8453 (mock attestation, Qwen3.5-2B)
-    Billing server: http://localhost:8081
+    Account service: http://localhost:8081
     PostgreSQL:     localhost:5432 (verified TLS)
 EOT
 [ "$MODE" != host ] || echo '    Start the host gateway: just dev-gateway'

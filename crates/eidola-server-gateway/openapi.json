@@ -43,21 +43,21 @@
         }
       }
     },
-    "/v1/billing": {
+    "/v1/accounts": {
       "get": {
         "tags": [
           "Public"
         ],
         "summary": "Where the account service is.",
         "description": "The gateway serves nothing tied to an account. A client reaches the\naccount service at the origin published here, under the same attested\nconnection it trusts this gateway's answers over.",
-        "operationId": "billing",
+        "operationId": "accounts",
         "responses": {
           "200": {
             "description": "The account service's origin",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BillingResponse"
+                  "$ref": "#/components/schemas/AccountsResponse"
                 }
               }
             }
@@ -377,6 +377,20 @@
   },
   "components": {
     "schemas": {
+      "AccountsResponse": {
+        "type": "object",
+        "description": "Response for `GET /v1/accounts`.",
+        "required": [
+          "base_url"
+        ],
+        "properties": {
+          "base_url": {
+            "type": "string",
+            "description": "The account service's origin (no trailing slash): accounts, terms,\npurchases, balances, and the authorization a credential issuance is\nrelayed with.",
+            "example": "https://accounts.eidola.ai"
+          }
+        }
+      },
       "AttestationStatus": {
         "type": "string",
         "description": "Attestation status.",
@@ -441,20 +455,6 @@
           "signing_algorithm": {
             "type": "string",
             "description": "The signing algorithm (e.g., \"ecdsa\")."
-          }
-        }
-      },
-      "BillingResponse": {
-        "type": "object",
-        "description": "Response for `GET /v1/billing`.",
-        "required": [
-          "base_url"
-        ],
-        "properties": {
-          "base_url": {
-            "type": "string",
-            "description": "The account service's origin (no trailing slash): accounts, terms,\npurchases, balances, and the authorization a credential issuance is\nrelayed with.",
-            "example": "https://billing.eidola.ai"
           }
         }
       },
@@ -1732,7 +1732,7 @@
     },
     {
       "name": "Linked",
-      "description": "Endpoints that carry an account's authorization: credential issuance, relayed from the account service (see GET /v1/billing). Nothing in them identifies the account."
+      "description": "Endpoints that carry an account's authorization: credential issuance, relayed from the account service (see GET /v1/accounts). Nothing in them identifies the account."
     },
     {
       "name": "Unlinked",

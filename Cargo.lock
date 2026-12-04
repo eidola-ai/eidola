@@ -3461,7 +3461,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "eidola-server-billing"
+name = "eidola-server-accounts"
 version = "0.0.0"
 dependencies = [
  "anonymous-credit-tokens",
@@ -4506,7 +4506,7 @@ checksum = "0b32dfe1fdfc0bbde1f22a5da25355514b5e450c33a6af6770884c8750aedfbc"
 name = "generate-openapi"
 version = "0.1.0"
 dependencies = [
- "eidola-server-billing",
+ "eidola-server-accounts",
  "eidola-server-gateway",
  "rustls",
  "rustls-rustcrypto",

@@ -85,7 +85,7 @@
       "platform": "linux/amd64",
       "type": "oci"
     },
-    "eidola-server-billing": {
+    "eidola-server-accounts": {
       "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
       "platform": "linux/amd64",
       "type": "oci"

@@ -14,9 +14,9 @@ use deadpool_postgres::{Manager, Pool};
 use eidola_common::issuance_authorization::{
     AuthorityKeys, AuthorizationError, IssuanceAuthorization, IssuanceSigner,
 };
-use eidola_server_billing::AppState;
-use eidola_server_billing::credentials::RETENTION_PAST_ACCEPT;
-use eidola_server_billing::db::{self, IssuanceKeyState, IssuanceRecord};
+use eidola_server_accounts::AppState;
+use eidola_server_accounts::credentials::RETENTION_PAST_ACCEPT;
+use eidola_server_accounts::db::{self, IssuanceKeyState, IssuanceRecord};
 use rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -79,7 +79,7 @@ impl TestDb {
     /// An open account funded with `credits`.
     async fn funded_account(&self, credits: i64) -> Uuid {
         let id = Uuid::new_v4();
-        let hash = eidola_server_billing::auth::hash_secret(ACCOUNT_SECRET);
+        let hash = eidola_server_accounts::auth::hash_secret(ACCOUNT_SECRET);
         db::insert_account(&self.pool, id, &hash).await.unwrap();
         self.pool
             .get()
@@ -96,7 +96,7 @@ impl TestDb {
     }
 
     /// An issuer key row whose windows are the given offsets in seconds from
-    /// the database clock. The billing server reads only its public columns,
+    /// the database clock. The account service reads only its public columns,
     /// so its private half is a placeholder. Returns its id.
     async fn key(&self, issue_from: f64, issue_until: f64, accept_until: f64) -> String {
         let mut public_key = [0u8; 32];
@@ -179,7 +179,7 @@ async fn post_issuance(
     idempotency_key: &str,
     issuer_key_id: &str,
 ) -> (StatusCode, Value) {
-    let router = eidola_server_billing::build_router()
+    let router = eidola_server_accounts::build_router()
         .with_state(state.clone())
         .split_for_parts()
         .0;

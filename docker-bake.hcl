@@ -74,9 +74,9 @@ target "_cache_billing" {
   cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:billing,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
 }
 
-target "_cache_server_billing" {
-  cache-from = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:server-billing"] : []
-  cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:server-billing,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
+target "_cache_server_accounts" {
+  cache-from = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:server-accounts"] : []
+  cache-to   = CACHE_REGISTRY != "" ? ["type=registry,ref=${CACHE_REGISTRY}/eidola-buildcache:server-accounts,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"] : []
 }
 
 target "_cache_billing_worker" {
@@ -164,16 +164,16 @@ target "cli-arm64" {
 # gateway's image. They run outside the attested boundary and nothing here
 # deploys them: their deployment configuration lives with the operator.
 #
-# `server-billing` (`eidola-server-billing`): the account API and the Stripe
+# `server-accounts` (`eidola-server-accounts`): the account API and the Stripe
 # webhook receiver. `billing-worker` (`eidola-billing-worker`): the billing
 # worker, and the private support commands. Recorded under the manifest keys
-# `eidola-server-billing` and `eidola-billing-worker` from the manifest schema
+# `eidola-server-accounts` and `eidola-billing-worker` from the manifest schema
 # that records them (scripts/artifact-manifest.sh, BILLING_SPLIT_SCHEMA).
-target "server-billing" {
-  inherits   = ["_common", "_cache_server_billing"]
+target "server-accounts" {
+  inherits   = ["_common", "_cache_server_accounts"]
   context    = "."
-  dockerfile = "oci/eidola-server-billing/Containerfile"
-  tags       = ["eidola-server-billing:dev"]
+  dockerfile = "oci/eidola-server-accounts/Containerfile"
+  tags       = ["eidola-server-accounts:dev"]
 }
 
 target "billing-worker" {
@@ -297,10 +297,10 @@ target "ci-billing" {
 }
 
 target "ci-server-billing" {
-  inherits   = ["_ci", "_cache_server_billing"]
+  inherits   = ["_ci", "_cache_server_accounts"]
   context    = "."
-  dockerfile = "oci/eidola-server-billing/Containerfile"
-  tags       = [for t in split(",", TAGS) : "${REGISTRY}/eidola-server-billing:${t}"]
+  dockerfile = "oci/eidola-server-accounts/Containerfile"
+  tags       = [for t in split(",", TAGS) : "${REGISTRY}/eidola-server-accounts:${t}"]
 }
 
 target "ci-billing-worker" {

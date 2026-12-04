@@ -1,5 +1,5 @@
 [package]
-name = "eidola-server-billing"
+name = "eidola-server-accounts"
 # Never the release version: a server image links this crate, and its
 # bytes must not move with a client-only release
 # (scripts/check-server-crate-versions.py).
@@ -11,7 +11,7 @@ publish.workspace = true
 license = "AGPL-3.0-only"
 
 [[bin]]
-name = "eidola-server-billing"
+name = "eidola-server-accounts"
 path = "src/main.rs"
 
 [dependencies]

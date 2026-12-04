@@ -1,5 +1,5 @@
-//! Process plumbing shared by the long-running billing roles: the billing
-//! server and the worker.
+//! Process plumbing shared by the long-running processes that link billing:
+//! the account service and the billing worker.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU8, Ordering};

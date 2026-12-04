@@ -25,7 +25,7 @@ RUN find . -name Cargo.toml -not -path ./Cargo.toml | while read -r manifest; do
 ARG CARGO_PROFILE=release
 RUN cargo fetch --locked --target ${TARGET}
 RUN --network=none \
-    cargo build --frozen --profile ${CARGO_PROFILE} --target ${TARGET} -p eidola-server-billing
+    cargo build --frozen --profile ${CARGO_PROFILE} --target ${TARGET} -p eidola-server-accounts
 
 FROM fetch AS build
 ARG CARGO_PROFILE=release
@@ -35,11 +35,11 @@ COPY crates/ ./crates/
 # timestamps were clamped to SOURCE_DATE_EPOCH.
 RUN find crates/ -name '*.rs' -exec touch {} +
 RUN --network=none \
-    cargo build --frozen --profile ${CARGO_PROFILE} --target ${TARGET} -p eidola-server-billing \
-    && install -D target/${TARGET}/${CARGO_PROFILE}/eidola-server-billing /out/eidola-server-billing
+    cargo build --frozen --profile ${CARGO_PROFILE} --target ${TARGET} -p eidola-server-accounts \
+    && install -D target/${TARGET}/${CARGO_PROFILE}/eidola-server-accounts /out/eidola-server-accounts
 
 FROM scratch AS package
-COPY --from=build /out/eidola-server-billing /eidola-server-billing
+COPY --from=build /out/eidola-server-accounts /eidola-server-accounts
 EXPOSE 8080
 USER 65534:65534
-ENTRYPOINT ["/eidola-server-billing"]
+ENTRYPOINT ["/eidola-server-accounts"]

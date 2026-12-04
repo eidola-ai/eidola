@@ -13,6 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 eidola-server-gateway = { path = "../eidola-server-gateway" }
-eidola-server-billing = { path = "../eidola-server-billing" }
+eidola-server-accounts = { path = "../eidola-server-accounts" }
 rustls = { version = "0.23", default-features = false }
 rustls-rustcrypto = "0.1.0-pre.0"

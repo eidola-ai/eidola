@@ -388,7 +388,7 @@ fn create_while(meanwhile: Meanwhile) -> CreateOutcome {
         let server = wiremock::MockServer::start().await;
         // The gateway names this same mock as its account service.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/v1/billing"))
+            .and(wiremock::matchers::path("/v1/accounts"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "base_url": server.uri() })),

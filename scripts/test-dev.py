@@ -34,7 +34,7 @@ class Development(unittest.TestCase):
                 "BIND_ADDR": "0.0.0.0:8080",
                 "OTEL_EXPORTER_OTLP_HEADERS": "literal'$(touch injected);$foo",
             }},
-            "billing-server": {"environment": {
+            "accounts": {"environment": {
                 "STRIPE_API_KEY": "",
             }},
             "engine": {"volumes": [{"source": str(self.root / "weights"), "target": "/weights"}]},
@@ -53,7 +53,7 @@ if "--print-secret" in args and not all(
     ["--profile", profile] in [args[i:i+2] for i in range(len(args)-1)]
     for profile in ("billing", "stripe")
 ):
-    sys.exit("no such service: billing-server")
+    sys.exit("no such service: accounts")
 if os.environ.get("FAIL_ENGINE") and "up" in args and "engine-shim" in args:
     sys.exit(1)
 ''')
@@ -86,7 +86,7 @@ if os.environ.get("FAIL_ENGINE") and "up" in args and "engine-shim" in args:
                 self.assertEqual(starts[-1]["upstream"], upstream)
                 self.assertTrue(all("--wait" in c["args"] for c in starts))
                 self.assertEqual("gateway" in starts[-1]["args"], mode == "--container")
-                self.assertIn("billing-server", starts[-1]["args"])
+                self.assertIn("accounts", starts[-1]["args"])
                 self.assertTrue(any("stop" in c["args"] and "billing-worker" in c["args"] for c in calls))
                 if mode == "--host":
                     self.assertTrue(any(c["args"][-2:] == ["stop", "gateway"] for c in calls))
@@ -96,7 +96,7 @@ if os.environ.get("FAIL_ENGINE") and "up" in args and "engine-shim" in args:
                 self.assertFalse((self.root / "injected").exists())
 
     def test_stripe_is_read_from_resolved_dotenv(self):
-        self.config["services"]["billing-server"]["environment"]["STRIPE_API_KEY"] = "sk_test_fixture"
+        self.config["services"]["accounts"]["environment"]["STRIPE_API_KEY"] = "sk_test_fixture"
         result, calls = self.start("--container")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any("--print-secret" in c["args"] for c in calls))
@@ -145,22 +145,22 @@ class ComposeContract(unittest.TestCase):
         self.assertEqual(gateway["command"], ["local-gateway"])
 
     @unittest.skipUnless(importlib.util.find_spec("cryptography"), "needs the cryptography package")
-    def test_billing_server_signs_for_the_authority_the_gateway_trusts(self):
+    def test_account_service_signs_for_the_authority_the_gateway_trusts(self):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
         config = json.loads(subprocess.check_output(
             ["docker", "compose", "--profile", "*", "config", "--format", "json"], cwd=ROOT,
-            env={k: v for k, v in os.environ.items() if k not in ("ISSUANCE_SIGNING_KEY", "ISSUANCE_AUTHORITY_KEYS", "BILLING_BASE_URL")},
+            env={k: v for k, v in os.environ.items() if k not in ("ISSUANCE_SIGNING_KEY", "ISSUANCE_AUTHORITY_KEYS", "ACCOUNTS_BASE_URL")},
         ))
-        billing = config["services"]["billing-server"]
+        accounts = config["services"]["accounts"]
         gateway = config["services"]["gateway"]
-        seed = bytes.fromhex(billing["environment"]["ISSUANCE_SIGNING_KEY"])
+        seed = bytes.fromhex(accounts["environment"]["ISSUANCE_SIGNING_KEY"])
         public = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         self.assertEqual(gateway["environment"]["ISSUANCE_AUTHORITY_KEYS"], public.hex())
-        published = billing["ports"][0]
-        self.assertEqual(gateway["environment"]["BILLING_BASE_URL"], f"http://localhost:{published['published']}")
+        published = accounts["ports"][0]
+        self.assertEqual(gateway["environment"]["ACCOUNTS_BASE_URL"], f"http://localhost:{published['published']}")
         self.assertNotIn("STRIPE_API_KEY", gateway["environment"])
-        self.assertNotIn("profiles", billing)
+        self.assertNotIn("profiles", accounts)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-//! Account billing operations shared by the billing server, the billing worker
+//! Account billing operations shared by the account service, the billing worker
 //! and the private support CLI.
 //!
 //! No account credentials, ACT proofs, nullifiers or inference data belong here.

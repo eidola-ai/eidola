@@ -1,6 +1,6 @@
-# eidola-server-billing — Agent Development Guide
+# eidola-server-accounts — Agent Development Guide
 
-The linked account service: accounts, terms acceptance, prices, checkout and the portal, balances and the ledger, repair requests, the debit for a credential issuance, and the Stripe webhook receiver. Ordinary Axum server outside the attested boundary; static StageX `FROM scratch` image (`oci/eidola-server-billing/Containerfile`, manifest schema 7+). Every change must satisfy the anonymous-credits checklist in `crates/eidola-server-gateway/AGENTS.md` and keep [docs/anonymous-credits.md](../../docs/anonymous-credits.md) accurate.
+The linked account service: accounts, terms acceptance, prices, checkout and the portal, balances and the ledger, repair requests, the debit for a credential issuance, and the Stripe webhook receiver. Ordinary Axum server outside the attested boundary; static StageX `FROM scratch` image (`oci/eidola-server-accounts/Containerfile`, manifest schema 7+). Every change must satisfy the anonymous-credits checklist in `crates/eidola-server-gateway/AGENTS.md` and keep [docs/anonymous-credits.md](../../docs/anonymous-credits.md) accurate.
 
 ## Invariants
 
@@ -12,4 +12,4 @@ The linked account service: accounts, terms acceptance, prices, checkout and the
 
 ## Environment & commands
 
-Read every variable via `eidola_common::env` under `EIDOLA_ENV_PREFIX` (`BILLING_SERVER_` in deployment); `main.rs` lists them. `just update-openapi` regenerates `openapi.json`; `just test-billing` runs the database tests against `BILLING_TEST_DATABASE_URL`.
+Read every variable via `eidola_common::env` under `EIDOLA_ENV_PREFIX` (`ACCOUNTS_` in deployment); `main.rs` lists them. `just update-openapi` regenerates `openapi.json`; `just test-billing` runs the database tests against `BILLING_TEST_DATABASE_URL`.

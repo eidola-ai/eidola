@@ -17,7 +17,7 @@
 //!   can only pause its advancement. CI enforces that a document's bytes
 //!   never change without a version increment, which is what makes the
 //!   integer ordering trustworthy.
-//! - Because the table is shared by every billing server instance, one instance
+//! - Because the table is shared by every account service instance, one instance
 //!   observing a new version converges the whole cluster's acceptance
 //!   gates immediately; per-instance polling lag only delays *discovery*,
 //!   never consistency.

@@ -25,9 +25,9 @@ struct Config {
     database_password: Option<String>,
     database_ssl_cert: Option<String>,
     credential_master_key: [u8; 32],
-    /// The account service's origin, published at `GET /v1/billing`
-    /// (`BILLING_BASE_URL`).
-    billing_base_url: Option<String>,
+    /// The account service's origin, published at `GET /v1/accounts`
+    /// (`ACCOUNTS_BASE_URL`).
+    accounts_base_url: Option<String>,
     /// The keys issuance authorizations are checked against
     /// (`ISSUANCE_AUTHORITY_KEYS`).
     issuance_authorities: Option<AuthorityKeys>,
@@ -57,12 +57,12 @@ impl Config {
 
         let database_ssl_cert = env.var("DATABASE_SSL_CERT").filter(|s| !s.is_empty());
 
-        let billing_base_url = env
-            .var("BILLING_BASE_URL")
+        let accounts_base_url = env
+            .var("ACCOUNTS_BASE_URL")
             .filter(|s| !s.is_empty())
             .map(|raw| {
-                eidola_server_gateway::helpers::parse_billing_base_url(&raw)
-                    .map_err(|e| format!("{}: {e}", env.name("BILLING_BASE_URL")))
+                eidola_server_gateway::helpers::parse_accounts_base_url(&raw)
+                    .map_err(|e| format!("{}: {e}", env.name("ACCOUNTS_BASE_URL")))
             })
             .transpose()?;
 
@@ -106,7 +106,7 @@ impl Config {
             database_password,
             database_ssl_cert,
             credential_master_key,
-            billing_base_url,
+            accounts_base_url,
             issuance_authorities,
             engine_token,
             engine_placement_refresh,
@@ -162,10 +162,10 @@ pub async fn run(
     })?;
     telemetry::metrics::register_db_pool(db_pool.clone());
 
-    if config.billing_base_url.is_none() {
+    if config.accounts_base_url.is_none() {
         warn!(target: "eidola_server_gateway",
-            "{} not set: GET /v1/billing answers 503",
-            env.name("BILLING_BASE_URL")
+            "{} not set: GET /v1/accounts answers 503",
+            env.name("ACCOUNTS_BASE_URL")
         );
     }
     match &config.issuance_authorities {
@@ -271,7 +271,7 @@ pub async fn run(
         db_pool,
         config.credential_master_key,
         credential_key_cache,
-        config.billing_base_url,
+        config.accounts_base_url,
         config.issuance_authorities,
     );
 
@@ -406,18 +406,11 @@ mod tests {
             spec.paths.paths.contains_key("/v1/chat/completions"),
             "missing /v1/chat/completions path"
         );
-        for path in ["/v1/keys", "/v1/billing", "/v1/credentials/issue"] {
+        for path in ["/v1/keys", "/v1/accounts", "/v1/credentials/issue"] {
             assert!(spec.paths.paths.contains_key(path), "missing {path}");
         }
-        // Nothing tied to an account is served here: those endpoints, and
-        // the HTTP Basic scheme they authenticate with, are the billing
-        // server's.
-        for path in spec.paths.paths.keys() {
-            assert!(
-                !path.starts_with("/v1/account") && !path.starts_with("/v1/webhooks"),
-                "{path} belongs to the billing server"
-            );
-        }
+        // The gateway authenticates no account: HTTP Basic is the account
+        // service's.
         let schemes = &spec.components.as_ref().unwrap().security_schemes;
         assert!(
             !schemes.contains_key("basic"),

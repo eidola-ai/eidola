@@ -4,8 +4,8 @@ The billing worker and the private support commands, linking `eidola-billing` an
 
 ## Boundaries & credentials
 
-- **Presentation layer only:** Thin wrapper over `eidola-billing`; never add balance mutation paths, an HTTP listener or account endpoints (those are `eidola-server-billing`'s).
-- **Role separation:** `work` runs in its own image (`oci/eidola-billing-worker/Containerfile`, manifest schema 7+) and deploys apart from the billing server, which receives the webhooks; neither starts the other. The worker takes DB + `STRIPE_API_KEY`, never the webhook secret.
+- **Presentation layer only:** Thin wrapper over `eidola-billing`; never add balance mutation paths, an HTTP listener or account endpoints (those are `eidola-server-accounts`'s).
+- **Role separation:** `work` runs in its own image (`oci/eidola-billing-worker/Containerfile`, manifest schema 7+) and deploys apart from the account service, which receives the webhooks; neither starts the other. The worker takes DB + `STRIPE_API_KEY`, never the webhook secret.
 - **Env-only secrets:** Read vars via `eidola_common::env::Env` under `EIDOLA_ENV_PREFIX` (`BILLING_WORKER_`; unprefixed for support commands) — never `std::env::var`, CLI args, logs, or output.
 - **Playbook:** Keep `README.md` aligned with service failure states (uncertain submissions, expired holds).
 

@@ -45,13 +45,13 @@ pub async fn health() -> impl IntoResponse {
     Json(serde_json::json!({"status": "ok"}))
 }
 
-/// Response for `GET /v1/billing`.
+/// Response for `GET /v1/accounts`.
 #[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct BillingResponse {
+pub struct AccountsResponse {
     /// The account service's origin (no trailing slash): accounts, terms,
     /// purchases, balances, and the authorization a credential issuance is
     /// relayed with.
-    #[schema(example = "https://billing.eidola.ai")]
+    #[schema(example = "https://accounts.eidola.ai")]
     pub base_url: String,
 }
 
@@ -62,18 +62,20 @@ pub struct BillingResponse {
 /// connection it trusts this gateway's answers over.
 #[utoipa::path(
     get,
-    path = "/v1/billing",
+    path = "/v1/accounts",
     tag = "Public",
     responses(
-        (status = 200, description = "The account service's origin", body = BillingResponse),
+        (status = 200, description = "The account service's origin", body = AccountsResponse),
         (status = 503, description = "This deployment names no account service", body = ErrorResponse)
     )
 )]
-pub async fn billing(State(state): State<AppState>) -> Result<Json<BillingResponse>, ServerError> {
+pub async fn accounts(
+    State(state): State<AppState>,
+) -> Result<Json<AccountsResponse>, ServerError> {
     state
-        .billing_base_url
+        .accounts_base_url
         .clone()
-        .map(|base_url| Json(BillingResponse { base_url }))
+        .map(|base_url| Json(AccountsResponse { base_url }))
         .ok_or_else(|| ServerError::ServiceUnavailable("no account service is configured".into()))
 }
 

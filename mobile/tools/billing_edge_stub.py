@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """A development stand-in for the payment processor, at the account service's
 edge: it sits between the account service's TLS front and a locally run
-billing server that has no Stripe key, forwards every request to the billing
-server unchanged, and answers the three requests that need Stripe itself:
+account service that has no Stripe key, forwards every request to the account
+service unchanged, and answers the three requests that need Stripe itself:
 
 - GET /v1/prices: three plans (two one-time top-ups and a monthly subscription);
 - POST /v1/account/checkout: a checkout link on Stripe's hosted checkout origin (the only one the
@@ -11,7 +11,7 @@ server unchanged, and answers the three requests that need Stripe itself:
 - GET /v1/account/subscription: no subscription ("none").
 
 With `--refuse-terms N` it also refuses the first N acceptance submissions
-(POST /v1/account/terms) with 503, as a billing server that failed
+(POST /v1/account/terms) with 503, as an account service that failed
 mid-creation would, and then refuses a checkout for an account whose
 acceptance it refused with 428 (the terms gate) until a later submission for
 it goes through: how the UI tests reach an account created with its agreement
@@ -24,7 +24,7 @@ after copying that secret while it is masked on screen.
 A balance read for an account that "bought" here (by its Basic credentials)
 then carries the plan's credits as a pool of their own, so the app's re-read
 on coming back from the browser shows the purchase. Development and the UI
-tests only; it is never in front of a real billing server.
+tests only; it is never in front of a real account service.
 
     billing_edge_stub.py --port 18081 --upstream http://127.0.0.1:18082
 

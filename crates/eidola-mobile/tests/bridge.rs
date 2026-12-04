@@ -401,19 +401,19 @@ fn pem(der: &[u8]) -> String {
 }
 
 /// An upstream playing the gateway and its account service: `GET
-/// /v1/billing` names `billing`, and every other request is answered with an
+/// /v1/accounts` names `accounts`, and every other request is answered with an
 /// empty terms list.
-async fn terms_upstream(billing: Arc<Mutex<String>>) -> String {
+async fn terms_upstream(accounts: Arc<Mutex<String>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let billing = billing.clone();
+            let accounts = accounts.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
-                let body = if buf[..n].starts_with(b"GET /v1/billing ") {
-                    serde_json::json!({ "base_url": *billing.lock().unwrap() }).to_string()
+                let body = if buf[..n].starts_with(b"GET /v1/accounts ") {
+                    serde_json::json!({ "base_url": *accounts.lock().unwrap() }).to_string()
                 } else {
                     r#"{"documents":[]}"#.to_string()
                 };
@@ -439,13 +439,13 @@ fn attestation_runs_over_the_shells_pipe_and_refuses_another_measurement() {
     let cert_dir = dir.path().join("certs");
     tinfoil_shim_mock::ensure_persistent_material(&cert_dir).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let billing = Arc::new(Mutex::new(String::new()));
+    let accounts = Arc::new(Mutex::new(String::new()));
     let shim = |measurement: [u8; 48]| {
         let cert_dir = cert_dir.clone();
-        let billing = billing.clone();
+        let accounts = accounts.clone();
         rt.block_on(async move {
             tinfoil_shim_mock::start(tinfoil_shim_mock::ShimConfig {
-                upstream_url: terms_upstream(billing).await,
+                upstream_url: terms_upstream(accounts).await,
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 measurement: measurement.to_vec(),
                 host_data: [0; 32],
@@ -462,7 +462,7 @@ fn attestation_runs_over_the_shells_pipe_and_refuses_another_measurement() {
     let untrusted = shim([0x11; 48]);
     // The account service: ordinary TLS from the same root, never attested.
     let account_service = shim([0x22; 48]);
-    *billing.lock().unwrap() = format!("https://localhost:{}", account_service.local_addr.port());
+    *accounts.lock().unwrap() = format!("https://localhost:{}", account_service.local_addr.port());
 
     let tls_ca = std::fs::read_to_string(cert_dir.join("tls-ca.pem")).unwrap();
     let tls_ca_der = base64::engine::general_purpose::STANDARD

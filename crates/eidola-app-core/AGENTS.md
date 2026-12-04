@@ -66,7 +66,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 ## Accounts, wallet, and provisioning
 
 - Check billing/credential changes against `docs/anonymous-credits.md` and `crates/eidola-server-gateway/AGENTS.md`.
-- Account calls go only to the account service the gateway names (`GET /v1/billing`, `account_service`): `https` (loopback `http` for dev), WebPKI TLS on the backend's route; Basic auth only there, spends only to the gateway; open only Stripe-hosted payment links.
+- Account calls go only to the account service the gateway names (`GET /v1/accounts`, `account_service`): `https` (loopback `http` for dev), WebPKI TLS on the backend's route; Basic auth only there, spends only to the gateway; open only Stripe-hosted payment links.
 - Wallet tables and gates (`spend_gate`, `issuance_gate`, `spend_recovery_gate`) are per backend; lock `spend_gate` first.
 - Fixed-denomination issuance (`DEFAULT_ALLOCATION_CREDITS`); oversized holds fail `HoldExceedsDenomination`.
 - Issue in two steps (account service debits, gateway `/v1/credentials/issue` signs); verify context/amount/key id; seal refund keys; recover both steps via one `idempotency_key`.

@@ -97,10 +97,10 @@ pub fn system_time_to_iso_lossy(t: SystemTime) -> String {
 // Configuration parsing
 // ---------------------------------------------------------------------------
 
-/// Validate `BILLING_BASE_URL`: an absolute `https` origin, or `http` only
+/// Validate `ACCOUNTS_BASE_URL`: an absolute `https` origin, or `http` only
 /// to a loopback host (local development), with no query or fragment.
 /// Returned without a trailing slash.
-pub fn parse_billing_base_url(raw: &str) -> Result<String, String> {
+pub fn parse_accounts_base_url(raw: &str) -> Result<String, String> {
     let url = reqwest::Url::parse(raw.trim()).map_err(|_| "not an absolute URL".to_string())?;
     let host = url.host_str().ok_or_else(|| "names no host".to_string())?;
     let loopback = host.eq_ignore_ascii_case("localhost")
@@ -169,10 +169,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn billing_base_url_is_https_or_loopback_http() {
+    fn accounts_base_url_is_https_or_loopback_http() {
         for (raw, expected) in [
-            ("https://billing.eidola.ai", "https://billing.eidola.ai"),
-            ("https://billing.eidola.ai/", "https://billing.eidola.ai"),
+            ("https://accounts.eidola.ai", "https://accounts.eidola.ai"),
+            ("https://accounts.eidola.ai/", "https://accounts.eidola.ai"),
             (
                 "https://example.com/billing/",
                 "https://example.com/billing",
@@ -182,22 +182,22 @@ mod tests {
             ("http://[::1]:8081", "http://[::1]:8081"),
         ] {
             assert_eq!(
-                parse_billing_base_url(raw).as_deref(),
+                parse_accounts_base_url(raw).as_deref(),
                 Ok(expected),
                 "{raw}"
             );
         }
         for raw in [
-            "http://billing.eidola.ai",
+            "http://accounts.eidola.ai",
             "http://10.0.0.1:8081",
-            "ftp://billing.eidola.ai",
-            "billing.eidola.ai",
-            "https://user:pw@billing.eidola.ai",
-            "https://billing.eidola.ai/?x=1",
-            "https://billing.eidola.ai/#f",
+            "ftp://accounts.eidola.ai",
+            "accounts.eidola.ai",
+            "https://user:pw@accounts.eidola.ai",
+            "https://accounts.eidola.ai/?x=1",
+            "https://accounts.eidola.ai/#f",
         ] {
             assert!(
-                parse_billing_base_url(raw).is_err(),
+                parse_accounts_base_url(raw).is_err(),
                 "{raw} should be refused"
             );
         }

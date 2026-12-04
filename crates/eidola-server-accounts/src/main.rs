@@ -1,7 +1,7 @@
-//! The billing server: the account API and the Stripe webhook receiver.
+//! The account service: the account API and the Stripe webhook receiver.
 //!
 //! Every variable is read under `EIDOLA_ENV_PREFIX` (`eidola_common::env`;
-//! deployments use `BILLING_SERVER_`), never by a bare name once a prefix is
+//! deployments use `ACCOUNTS_`), never by a bare name once a prefix is
 //! set:
 //!
 //! - `DATABASE_URL` (required), `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`
@@ -21,8 +21,8 @@ use std::net::SocketAddr;
 use eidola_billing::stripe::StripeClient;
 use eidola_common::env::Env;
 use eidola_common::issuance_authorization::IssuanceSigner;
-use eidola_server_billing::db::{self, RecordRequiredOutcome};
-use eidola_server_billing::{AppState, credentials, telemetry, terms};
+use eidola_server_accounts::db::{self, RecordRequiredOutcome};
+use eidola_server_accounts::{AppState, credentials, telemetry, terms};
 use tracing::{error, info, warn};
 
 #[tokio::main]
@@ -39,7 +39,7 @@ async fn main() {
     info!("environment variable prefix: {:?}", env.prefix());
     let result = run(&env).await;
     if let Err(e) = &result {
-        error!("billing server stopped: {e}");
+        error!("account service stopped: {e}");
     }
     if let Some(otel) = otel {
         otel.shutdown();
@@ -70,7 +70,7 @@ async fn run(env: &Env) -> Result<(), String> {
     let terms_feed_base_url =
         optional(env, "TERMS_FEED_BASE_URL").map(|s| s.trim_end_matches('/').to_string());
     let terms_refresh =
-        eidola_server_billing::helpers::refresh_secs_from_env(env, "TERMS_REFRESH_SECS", 600)?;
+        eidola_server_accounts::helpers::refresh_secs_from_env(env, "TERMS_REFRESH_SECS", 600)?;
 
     let pool = eidola_billing::connection::create_pool(
         &database_url,
@@ -153,7 +153,7 @@ async fn run(env: &Env) -> Result<(), String> {
         .await
         .map_err(|e| format!("could not bind {bind_addr}: {e}"))?;
     info!("listening on http://{bind_addr}");
-    eidola_server_billing::serve(listener, state, shutdown)
+    eidola_server_accounts::serve(listener, state, shutdown)
         .await
         .map_err(|e| e.to_string())
 }

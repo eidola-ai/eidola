@@ -156,7 +156,7 @@ impl TorCore {
         [
             self.shim.local_addr.port(),
             self.mock.port(),
-            self.mock.advertised_billing_port(),
+            self.mock.advertised_account_service_port(),
         ]
     }
 }
@@ -544,7 +544,7 @@ fn a_failed_tor_dial_fails_with_its_reason_and_sends_nothing() {
 fn the_account_service_and_the_gateway_never_share_a_circuit() {
     run(|| {
         let t = tor_core(MockConfig::default());
-        let billing = t.mock.advertised_billing_port();
+        let accounts = t.mock.advertised_account_service_port();
         let shim = t.shim.local_addr.port();
         let dials = t.dials_during(|| {
             t.block_on(t.core.account_allocate("eidola", 100_000))
@@ -557,7 +557,7 @@ fn the_account_service_and_the_gateway_never_share_a_circuit() {
                 .map(|(group, _)| *group)
                 .collect()
         };
-        let (account, gateway) = (groups_to(billing), groups_to(shim));
+        let (account, gateway) = (groups_to(accounts), groups_to(shim));
         assert!(!account.is_empty() && !gateway.is_empty(), "{dials:?}");
         assert!(account.is_disjoint(&gateway), "{dials:?}");
 
@@ -567,7 +567,7 @@ fn the_account_service_and_the_gateway_never_share_a_circuit() {
         });
         assert!(!dials.is_empty());
         assert!(
-            dials.iter().all(|(group, port)| *port == billing
+            dials.iter().all(|(group, port)| *port == accounts
                 && !account.contains(group)
                 && !gateway.contains(group)),
             "an account call dials only the account service, on a group of its own: {dials:?}"
