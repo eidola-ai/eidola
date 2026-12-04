@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Regenerate the committed OpenAPI specifications: the gateway's, from
+# SOURCE_SPEC when one is given (the flake's build of it) or generated here,
+# and the billing server's, always generated here.
 set -euo pipefail
 
 if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
@@ -8,29 +11,28 @@ fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 SOURCE_SPEC="${1:-}"
+mkdir -p "$REPO_ROOT/target"
 
 if [[ -z "$SOURCE_SPEC" ]]; then
   echo "No input provided. Generating locally..."
-  
-  # Ensure target directory exists
-  mkdir -p "$REPO_ROOT/target"
-  
-  TARGET_FILE="$REPO_ROOT/target/openapi_gen.json"
-  
-  # Run the generator from the repo root
-  (cd "$REPO_ROOT" && cargo run -q -p generate-openapi > "$TARGET_FILE")
-  
-  SOURCE_SPEC="$TARGET_FILE"
+  SOURCE_SPEC="$REPO_ROOT/target/openapi_gen.json"
+  (cd "$REPO_ROOT" && cargo run -q -p generate-openapi > "$SOURCE_SPEC")
 fi
 
-DEST="$REPO_ROOT/crates/eidola-server-gateway/openapi.json"
+copy_spec() {
+  local source="$1" dest="$2"
+  echo "Copying OpenAPI spec..."
+  echo "  Source: $source"
+  echo "  Dest:   $dest"
+  cp "$source" "$dest"
+  chmod +w "$dest"
+}
 
-echo "Copying OpenAPI spec..."
-echo "  Source: $SOURCE_SPEC"
-echo "  Dest:   $DEST"
+copy_spec "$SOURCE_SPEC" "$REPO_ROOT/crates/eidola-server-gateway/openapi.json"
 
-cp "$SOURCE_SPEC" "$DEST"
-chmod +w "$DEST"
+BILLING_SPEC="$REPO_ROOT/target/openapi_billing_gen.json"
+(cd "$REPO_ROOT" && cargo run -q -p generate-openapi -- billing > "$BILLING_SPEC")
+copy_spec "$BILLING_SPEC" "$REPO_ROOT/crates/eidola-server-billing/openapi.json"
 
 echo "Done. Review changes and commit:"
 echo "  git status"

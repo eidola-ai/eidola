@@ -1,6 +1,6 @@
 # eidola-server-gateway — Agent Development Guide
 
-OpenAI-compatible Axum proxy for accounts, billing, anonymous credentials, and routing to Eidola's pinned engines (`eidola-server-engine`, sole upstream). Plain HTTP behind the Tinfoil shim; static musl StageX `FROM scratch` image.
+OpenAI-compatible Axum proxy for anonymous credentials and routing to Eidola's pinned engines (`eidola-server-engine`, sole upstream). Plain HTTP behind the Tinfoil shim; static musl StageX `FROM scratch` image. It knows no account: the linked account surface is the billing server (`crates/eidola-server-billing/AGENTS.md`), outside the attested boundary.
 
 ## Anonymous-credits review checklist
 
@@ -21,17 +21,19 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 - Is no new value made to outlive the key it was issued under?
 - Is every issuance still either ahead of need at a time no request decides, or the just-in-time fallback, and is its amount still the standard size rule? Does a request sent again after a refused declaration still convert nothing?
 - Is the ceiling the client asks for still a function of the request and public numbers alone?
-- Does every debit for an issuance still happen in the transaction that stores its response, after the stored lookup, under the account lock?
-- Does no idempotency key, request digest or stored response ever reach the inference surface or a log?
+- Does every debit for an issuance still happen in the billing server's transaction that stores its authorization, after the stored lookup, under the account lock?
+- Does the gateway still sign an issuance only under an authorization from a configured authority, over this exact request's digest, amount and key, for a key it holds that still accepts spends, and still persist and log nothing per issuance?
+- Does the gateway still take no account identifier, and the billing server still see no credential, nullifier, spend or issuance response, and keep a blinded request only as its digest?
+- Does no idempotency key, request digest or stored authorization ever reach the inference surface or a log?
 - Is a hold released without recovery only for a request that certainly never left (failed before any byte of it was written)?
 
 ## Core invariants
 
 - **Chat wire & bounds:** Require `stream: true` (`400` pre-spend); tool calling is pass-through with `deny_unknown_fields` on outer types. Cap JSON at 24 MiB (`GATEWAY_MAX_REQUEST_BODY_BYTES`), depth ≤ 64 / values ≤ 2^18, and > 2 MiB bodies by permits (`503`).
-- **Pricing & sealed refunds (`src/credentials.rs`):** Price via `eidola_common::{pricing, prompt_charge}` from request/declared `cached_prefix` (never engine `cached_tokens`); charge `REQUEST_FEE_CREDITS` on every recorded nullifier (refusals/recoveries included) and settle early endings in a detached task. Require a 32-byte `refund_key` pre-record; seal refunds under that key alone (HKDF+AES-256-GCM, never `CREDENTIAL_MASTER_KEY`). Prune nullifiers/`credential_issuance` only after `accept_until + RETENTION_PAST_ACCEPT`.
-- **DB, billing & Stripe:** PostgreSQL 17+ (`schema/schema.sql`, fresh-start) over verified TLS (`sslmode=disable` refused; use `sslmode=verify-full`). `eidola-billing` owns all billing (`crates/eidola-billing/AGENTS.md`); gateway has **no** webhook route, secret, or worker (`/v1/account/reconcile` enqueues/reads only; checkout contention is `503`). Thin `reqwest` Stripe client pins `STRIPE_API_VERSION`, pages subscriptions (`503` if incomplete), mints portals at `POST /v1/account/portal`, and redirects to flat `www/pages/` routes.
+- **Pricing & sealed refunds (`src/credentials.rs`):** Price via `eidola_common::{pricing, prompt_charge}` from request/declared `cached_prefix` (never engine `cached_tokens`); charge `REQUEST_FEE_CREDITS` on every recorded nullifier (refusals/recoveries included) and settle early endings in a detached task. Require a 32-byte `refund_key` pre-record; seal refunds under that key alone (HKDF+AES-256-GCM, never `CREDENTIAL_MASTER_KEY`). Prune nullifiers only after `accept_until + RETENTION_PAST_ACCEPT`.
+- **DB & issuance:** PostgreSQL 17+ (`schema/schema.sql`, fresh-start, shared with the billing server) over verified TLS (`sslmode=disable` refused; use `sslmode=verify-full`). The gateway reads and writes issuer keys, nullifiers and recovery only; no account, ledger, terms or Stripe code or dependency. `POST /v1/credentials/issue` verifies an `eidola_common::issuance_authorization` against `ISSUANCE_AUTHORITY_KEYS` (absent: `503`); `GET /v1/billing` returns `BILLING_BASE_URL` (https, or http to loopback; absent: `503`).
 - **Shaping (`src/padding.rs`):** Stream 2048 B / 50 ms frames (`eidola_common::stream_shape`, `no-transform`, no compression); pad non-stream responses to ≥ 4 KiB buckets with fixed messages. Canonicalize/pad engine bodies to `request_bucket`; read node streams via `StreamReader`.
-- **Terms & OTLP (`src/terms_feed.rs`, `src/telemetry.rs`):** Append-only `required_document_version`; submit displayed `(document, sha256)`. OTLP exports metrics/logs via bundled-roots clients (`FROM scratch`); no `TextMapPropagator`, no trace IDs on logs, `#[instrument(skip_all)]` without `err`, redacted `ServerError::Display`, per-request events as counters.
+- **OTLP (`src/telemetry.rs`):** OTLP exports metrics/logs via bundled-roots clients (`FROM scratch`); no `TextMapPropagator`, no trace IDs on logs, `#[instrument(skip_all)]` without `err`, redacted `ServerError::Display`, per-request events as counters.
 
 ## Catalog, routing & naming
 
@@ -41,15 +43,16 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 
 ## Environment & commands
 
-Read all vars (`RUST_LOG`, `OTEL_*`, terms pins) via `eidola_common::env` under `EIDOLA_ENV_PREFIX` (`GATEWAY_` in `deploy/gateway/tinfoil-config.yml`), no bare fallback; parse intervals via `helpers::parse_refresh_secs` (refuses `0`).
+Read all vars (`RUST_LOG`, `OTEL_*`) via `eidola_common::env` under `EIDOLA_ENV_PREFIX` (`GATEWAY_` in `deploy/gateway/tinfoil-config.yml`), no bare fallback; parse intervals via `helpers::parse_refresh_secs` (refuses `0`).
 
 - **Required:** `DATABASE_URL`, `CREDENTIAL_MASTER_KEY` (32-byte hex; keep stable).
-- **Optional:** `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`, `BIND_ADDR`, `STRIPE_API_KEY`, `PRICING_OVERRIDES` (weights-hash JSON; invalid fails boot), `TERMS_FEED_BASE_URL`, `TERMS_REFRESH_SECS`, `TERMS_OF_SERVICE_SHA256`/`PRIVACY_POLICY_SHA256`, `OTEL_EXPORTER_OTLP_*`, `ENGINE_TOKEN`, `ENGINE_PLACEMENT_REFRESH_SECS`.
-- **Commands:** `just update-openapi` (`openapi.json`), `just dev`/`services`/`down` (`compose.yaml`), `cargo test -p eidola-server-gateway`, `just test-billing`, `just test-integration`.
+- **Optional:** `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`, `BIND_ADDR`, `BILLING_BASE_URL`, `ISSUANCE_AUTHORITY_KEYS` (comma-separated ed25519 public keys, hex), `PRICING_OVERRIDES` (weights-hash JSON; invalid fails boot), `OTEL_EXPORTER_OTLP_*`, `ENGINE_TOKEN`, `ENGINE_PLACEMENT_REFRESH_SECS`.
+- **Commands:** `just update-openapi` (`openapi.json`), `just dev`/`services`/`down` (`compose.yaml`), `cargo test -p eidola-server-gateway`, `just test-integration`.
 
 ## Local CPU stack
 
 - `just dev` runs the gateway in Docker; `just services` writes mode-0600 `.env.local` for `just dev-gateway`. Stop the host gateway before switching back. Both use the exact catalog Qwen3.5-2B weights, two independent mock shim roots and TLS Postgres (README → Server).
 - Production `main.rs` always uses compiled pins and `verified-readonly`, even with `local-dev`. Only `examples/local_gateway.rs` supplies `engine_router::local` to shared `serve.rs`: mock deployment, local roots, exact `dev-writable` contract, attested probe required before listening.
 - `dev-credit` must use only Compose's local Postgres, never `DATABASE_URL`; lock the open account and record `manual_adjustment`. Issuance/spend/refund paths remain real. `dev-test` uses a temporary client profile; its server account remains until `db-reset`.
+- The billing server runs in a container in both modes; its development `ISSUANCE_SIGNING_KEY` pairs with the gateway's default `ISSUANCE_AUTHORITY_KEYS` (checked by `test-dev`).
 - `test-dev` checks orchestration without starting services. Stripe secret capture needs both `billing` and `stripe` profiles even with `--no-deps`. Never source user `.env` as shell; only the generated, quoted `.env.local`.

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use argon2::{Argon2, PasswordHasher};
 use axum::{
     body::{Body, Bytes, to_bytes},
     extract::State,
@@ -14,9 +13,8 @@ use axum::{
 };
 use base64::Engine;
 use deadpool_postgres::{Manager, Pool};
-use eidola_server_gateway::{
-    AppState, backend::Catalog, credentials::KeyCache, stripe::StripeClient,
-};
+use eidola_billing::stripe::StripeClient;
+use eidola_server_billing::AppState;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -62,7 +60,9 @@ impl TestDb {
         pool.get()
             .await
             .unwrap()
-            .batch_execute(include_str!("../schema/schema.sql"))
+            .batch_execute(include_str!(
+                "../../eidola-server-gateway/schema/schema.sql"
+            ))
             .await
             .unwrap();
         Self {
@@ -73,22 +73,12 @@ impl TestDb {
     }
 
     fn state(&self, stripe: Option<StripeClient>) -> AppState {
-        AppState::new(
-            Catalog::new(None).unwrap(),
-            None,
-            self.pool.clone(),
-            stripe,
-            [0; 32],
-            KeyCache::default(),
-        )
+        AppState::new(self.pool.clone(), stripe, None, None).unwrap()
     }
 
     async fn account(&self, customer: &str, state: &str) -> Uuid {
         let id = Uuid::new_v4();
-        let hash = Argon2::default()
-            .hash_password(ACCOUNT_SECRET.as_bytes())
-            .unwrap()
-            .to_string();
+        let hash = eidola_server_billing::auth::hash_secret(ACCOUNT_SECRET);
         self.pool.get().await.unwrap().execute(
             "INSERT INTO account (id, secret_hash, stripe_customer_id, billing_state, billing_close_requested_at) VALUES ($1,$2,$3,$4,CASE WHEN $4 = 'open' THEN NULL ELSE clock_timestamp() END)",
             &[&id,&hash,&customer,&state],
@@ -106,7 +96,7 @@ impl TestDb {
 }
 
 fn router(state: AppState) -> axum::Router {
-    eidola_server_gateway::build_router()
+    eidola_server_billing::build_router()
         .with_state(state)
         .split_for_parts()
         .0
@@ -122,7 +112,7 @@ fn auth(account: Uuid) -> String {
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
-    use eidola_server_gateway::db::{self, RequiredDocumentRow};
+    use eidola_server_billing::db::{self, RequiredDocumentRow};
 
     let fixture = TestDb::new().await;
     let account = fixture.account("cus_terms", "open").await;

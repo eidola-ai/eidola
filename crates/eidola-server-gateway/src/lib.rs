@@ -7,7 +7,6 @@ use std::sync::Arc;
 use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-pub mod account;
 pub mod api_doc;
 pub mod auth;
 pub mod backend;
@@ -22,9 +21,7 @@ pub mod middleware;
 pub mod models;
 pub mod padding;
 pub mod response;
-pub mod stripe;
 pub mod telemetry;
-pub mod terms_feed;
 pub mod types;
 
 /// Build a `rustls::ClientConfig` with Mozilla root CA certificates.
@@ -80,9 +77,14 @@ pub struct AppStateInner {
     /// The router to Eidola-hosted engines; `None` when this build pins none.
     pub engines: Option<engine_router::EngineRouter>,
     pub db_pool: deadpool_postgres::Pool,
-    pub stripe: Option<stripe::StripeClient>,
     pub credential_master_key: [u8; 32],
     pub credential_key_cache: credentials::KeyCache,
+    /// The account service's origin, published at `GET /v1/billing`; `None`
+    /// answers `503`.
+    pub billing_base_url: Option<String>,
+    /// The keys an issuance authorization must be signed by; `None` answers
+    /// every issuance `503`.
+    pub issuance_authorities: Option<eidola_common::issuance_authorization::AuthorityKeys>,
     /// The spends this process is serving right now (`credentials::LiveSpends`).
     pub live_spends: Arc<credentials::LiveSpends>,
 }
@@ -92,18 +94,20 @@ impl AppState {
         catalog: backend::Catalog,
         engines: Option<engine_router::EngineRouter>,
         db_pool: deadpool_postgres::Pool,
-        stripe: Option<stripe::StripeClient>,
         credential_master_key: [u8; 32],
         credential_key_cache: credentials::KeyCache,
+        billing_base_url: Option<String>,
+        issuance_authorities: Option<eidola_common::issuance_authorization::AuthorityKeys>,
     ) -> Self {
         Self {
             inner: Arc::new(AppStateInner {
                 catalog,
                 engines,
                 db_pool,
-                stripe,
                 credential_master_key,
                 credential_key_cache,
+                billing_base_url,
+                issuance_authorities,
                 live_spends: Arc::default(),
             }),
         }
@@ -125,19 +129,7 @@ pub fn build_router() -> OpenApiRouter<AppState> {
         .routes(routes!(handlers::health))
         .routes(routes!(handlers::list_models))
         .routes(routes!(handlers::chat_completions))
-        .routes(routes!(account::list_prices))
-        .routes(routes!(account::create_account, account::get_account))
-        .routes(routes!(account::get_terms))
-        .routes(routes!(account::accept_terms))
-        .routes(routes!(account::get_subscription))
-        .routes(routes!(account::create_portal_session))
-        .routes(routes!(account::create_checkout))
-        .routes(routes!(
-            account::reconcile_billing,
-            account::get_reconciliation
-        ))
-        .routes(routes!(account::get_balances))
-        .routes(routes!(account::get_ledger))
+        .routes(routes!(handlers::billing))
         .routes(routes!(credentials::list_keys))
         .routes(routes!(credentials::issue_credentials))
         .routes(routes!(credentials::recover_refund))

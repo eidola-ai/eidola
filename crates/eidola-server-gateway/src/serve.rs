@@ -12,10 +12,10 @@ use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
 use eidola_common::env::Env;
+use eidola_common::issuance_authorization::AuthorityKeys;
 use eidola_server_gateway::AppState;
 use eidola_server_gateway::backend::Catalog;
 use eidola_server_gateway::credentials;
-use eidola_server_gateway::stripe::StripeClient;
 use eidola_server_gateway::telemetry;
 
 /// Server configuration.
@@ -24,17 +24,13 @@ struct Config {
     database_url: String,
     database_password: Option<String>,
     database_ssl_cert: Option<String>,
-    stripe_api_key: Option<String>,
     credential_master_key: [u8; 32],
-    /// Static seed for the required-terms gate (dev/test pin; see
-    /// `terms_seed` parsing). Applied via the same monotonic upsert the
-    /// terms-feed poller uses.
-    terms_seed: Vec<eidola_server_gateway::db::RequiredDocumentRow>,
-    /// Base URL of the published website to poll for the current legal
-    /// document versions (e.g. `https://www.eidola.ai`). None = no polling.
-    terms_feed_base_url: Option<String>,
-    /// How often the terms feed re-polls.
-    terms_refresh: std::time::Duration,
+    /// The account service's origin, published at `GET /v1/billing`
+    /// (`BILLING_BASE_URL`).
+    billing_base_url: Option<String>,
+    /// The keys issuance authorizations are checked against
+    /// (`ISSUANCE_AUTHORITY_KEYS`).
+    issuance_authorities: Option<AuthorityKeys>,
     /// The bearer token Eidola's inference nodes verify (`ENGINE_TOKEN`).
     /// Required when this build pins an engine deployment.
     engine_token: Option<String>,
@@ -61,7 +57,23 @@ impl Config {
 
         let database_ssl_cert = env.var("DATABASE_SSL_CERT").filter(|s| !s.is_empty());
 
-        let stripe_api_key = env.var("STRIPE_API_KEY").filter(|s| !s.is_empty());
+        let billing_base_url = env
+            .var("BILLING_BASE_URL")
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                eidola_server_gateway::helpers::parse_billing_base_url(&raw)
+                    .map_err(|e| format!("{}: {e}", env.name("BILLING_BASE_URL")))
+            })
+            .transpose()?;
+
+        let issuance_authorities = env
+            .var("ISSUANCE_AUTHORITY_KEYS")
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                AuthorityKeys::parse(&raw)
+                    .map_err(|e| format!("{}: {e}", env.name("ISSUANCE_AUTHORITY_KEYS")))
+            })
+            .transpose()?;
 
         // The gateway's token for Eidola's inference nodes: a secret, like the
         // others. Absent, the gateway starts without an engine router (see
@@ -80,100 +92,22 @@ impl Config {
             .try_into()
             .map_err(|_| format!("{master_key_var} must be exactly 32 bytes (64 hex chars)"))?;
 
-        // Terms-acceptance gate. Two independent sources feed the shared
-        // `required_document_version` table (both through the same monotonic
-        // upsert — version may only increase):
-        //
-        //  - TERMS_FEED_BASE_URL: the published website to poll for each
-        //    document's exact source (`/terms/source.md`,
-        //    `/privacy/source.md`). This is the production source of
-        //    truth — legal documents outlive any client/server release,
-        //    so their required versions must never be baked into the
-        //    measured server config (which would make a terms update
-        //    require a coordinated client update).
-        //  - TERMS_OF_SERVICE_SHA256 / PRIVACY_POLICY_SHA256 (+ optional
-        //    `_VERSION`, default 1, and `_URL`): a static dev/test pin,
-        //    seeded once at startup.
-        //
-        // Neither set = gate disabled.
-        let terms_feed_base_url = env
-            .var("TERMS_FEED_BASE_URL")
-            .filter(|s| !s.is_empty())
-            .map(|s| s.trim_end_matches('/').to_string());
-
-        // Every refresh period goes through the same guard: each drives a
-        // detached loop where zero is a live-process failure (a panicked
-        // ticker, or a poll with no sleep between passes), so it is refused
-        // here instead.
-        let terms_refresh =
-            eidola_server_gateway::helpers::refresh_secs_from_env(env, "TERMS_REFRESH_SECS", 600)?;
+        // A refresh period drives a detached loop where zero is a
+        // live-process failure (a panicked ticker), so it is refused here.
         let engine_placement_refresh = eidola_server_gateway::helpers::refresh_secs_from_env(
             env,
             "ENGINE_PLACEMENT_REFRESH_SECS",
             30,
         )?;
 
-        let mut terms_seed = Vec::new();
-        for (document, hash_var, version_var, url_var, default_url) in [
-            (
-                "terms_of_service",
-                "TERMS_OF_SERVICE_SHA256",
-                "TERMS_OF_SERVICE_VERSION",
-                "TERMS_OF_SERVICE_URL",
-                "https://www.eidola.ai/terms/",
-            ),
-            (
-                "privacy_policy",
-                "PRIVACY_POLICY_SHA256",
-                "PRIVACY_POLICY_VERSION",
-                "PRIVACY_POLICY_URL",
-                "https://www.eidola.ai/privacy/",
-            ),
-        ] {
-            let Some(sha256) = env.var(hash_var).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Err(format!(
-                    "{} must be 64 hex chars (a SHA-256)",
-                    env.name(hash_var)
-                ));
-            }
-            let version = env
-                .var(version_var)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    s.parse::<i64>().map_err(|_| {
-                        format!("{} must be a positive integer", env.name(version_var))
-                    })
-                })
-                .transpose()?
-                .unwrap_or(1);
-            if version < 1 {
-                return Err(format!("{} must be >= 1", env.name(version_var)));
-            }
-            let url = env
-                .var(url_var)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| default_url.to_string());
-            terms_seed.push(eidola_server_gateway::db::RequiredDocumentRow {
-                document: document.to_string(),
-                version,
-                sha256: sha256.to_lowercase(),
-                url,
-            });
-        }
-
         Ok(Config {
             bind_addr,
             database_url,
             database_password,
             database_ssl_cert,
-            stripe_api_key,
             credential_master_key,
-            terms_seed,
-            terms_feed_base_url,
-            terms_refresh,
+            billing_base_url,
+            issuance_authorities,
             engine_token,
             engine_placement_refresh,
         })
@@ -228,13 +162,20 @@ pub async fn run(
     })?;
     telemetry::metrics::register_db_pool(db_pool.clone());
 
-    // Create Stripe client (optional)
-    let stripe = config.stripe_api_key.map(StripeClient::new);
-    if stripe.is_none() {
+    if config.billing_base_url.is_none() {
         warn!(target: "eidola_server_gateway",
-            "{} not set — Stripe checkout, subscription and portal endpoints will return 503",
-            env.name("STRIPE_API_KEY")
+            "{} not set: GET /v1/billing answers 503",
+            env.name("BILLING_BASE_URL")
         );
+    }
+    match &config.issuance_authorities {
+        Some(keys) => info!(target: "eidola_server_gateway",
+            "credential issuance accepts {} authority key(s)", keys.len()
+        ),
+        None => warn!(target: "eidola_server_gateway",
+            "{} not set: credential issuance answers 503",
+            env.name("ISSUANCE_AUTHORITY_KEYS")
+        ),
     }
 
     // Credential key cache. Key windows come from the public calendar
@@ -249,7 +190,7 @@ pub async fn run(
     // keeps trying, and requests for those models are refused meanwhile).
     //
     // Without `ENGINE_TOKEN` there is no router: no node would accept this
-    // gateway, so it serves accounts, billing and the catalog, and refuses
+    // gateway, so it serves the catalog, keys and issuance, and refuses
     // every inference request as unavailable, with its charge refunded.
     if config.engine_token.is_none()
         && !eidola_server_gateway::engine_trust::PINNED_MODELS.is_empty()
@@ -328,9 +269,10 @@ pub async fn run(
         catalog,
         engines,
         db_pool,
-        stripe,
         config.credential_master_key,
         credential_key_cache,
+        config.billing_base_url,
+        config.issuance_authorities,
     );
 
     // Verify that this server's clock agrees with the database clock
@@ -347,68 +289,6 @@ pub async fn run(
         error!(target: "eidola_server_gateway", "Database clock skew check failed: {}", e);
         e.to_string()
     })?;
-
-    // Terms-acceptance gate: seed any static env pins into the shared
-    // required_document_version table (monotonic — a stale pin can't regress a
-    // newer polled version), then start the terms-feed poller if a feed
-    // URL is configured. Seed failures are fatal (an explicitly pinned
-    // gate that silently doesn't apply would be worse than not starting);
-    // poller failures are per-tick and logged.
-    for doc in &config.terms_seed {
-        use eidola_server_gateway::db::RecordRequiredOutcome;
-        match eidola_server_gateway::db::record_required_document(&state.db_pool, doc).await {
-            Ok(RecordRequiredOutcome::Recorded) => info!(target: "eidola_server_gateway",
-                "terms gate: {} seeded at version {} ({})",
-                doc.document, doc.version, doc.sha256
-            ),
-            Ok(RecordRequiredOutcome::AlreadyRecorded) => info!(target: "eidola_server_gateway",
-                "terms gate: {} version {} already on record, seed unchanged",
-                doc.document, doc.version
-            ),
-            Ok(RecordRequiredOutcome::HashConflict { stored_sha256 }) => {
-                // An explicit pin that contradicts the recorded history is
-                // an operator error worth refusing to start over: either
-                // the pin is wrong, or someone changed a document's bytes
-                // without a version bump.
-                error!(target: "eidola_server_gateway",
-                    "terms gate: seed for {} version {} has hash {} but that version is \
-                     recorded with hash {} — fix the pin or publish a new version",
-                    doc.document, doc.version, doc.sha256, stored_sha256
-                );
-                return Err("terms seed conflicts with recorded document history".into());
-            }
-            Err(e) => {
-                error!(target: "eidola_server_gateway", "terms gate: seeding {} failed: {}", doc.document, e);
-                return Err(e.to_string().into());
-            }
-        }
-    }
-    if let Some(base_url) = config.terms_feed_base_url.clone() {
-        info!(target: "eidola_server_gateway",
-            "terms feed: polling {} every {:?}",
-            base_url, config.terms_refresh
-        );
-        eidola_server_gateway::terms_feed::spawn_terms_feed_task(
-            state.db_pool.clone(),
-            base_url,
-            config.terms_refresh,
-        );
-    } else if config.terms_seed.is_empty() {
-        // Nothing will ever turn the gate on in this process. Off is a
-        // deployment's choice, but an unset secret looks the same, so it is
-        // said once, at startup.
-        match eidola_server_gateway::db::get_required_documents(&state.db_pool).await {
-            Ok(required) if required.is_empty() => warn!(target: "eidola_server_gateway",
-                "terms gate is off: neither {} nor a terms seed is set, and no required \
-                 document is on record, so accounts are never asked to accept terms",
-                env.name("TERMS_FEED_BASE_URL")
-            ),
-            Ok(_) => {}
-            Err(e) => {
-                warn!(target: "eidola_server_gateway", "terms gate: reading the required documents failed: {e}")
-            }
-        }
-    }
 
     // Provision issuer keys on boot and start periodic rotation task.
     match credentials::ensure_keys(
@@ -502,42 +382,6 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    /// Written by argon2 0.5.3 (`Argon2::default()`, random salt) for the
-    /// secret below. Every stored account hash was produced by that version,
-    /// so an argon2 upgrade must keep verifying them, or every account stops
-    /// authenticating.
-    const ARGON2_0_5_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$6pErOZUqn/EOSXWM1TCvWQ$iGAfGeBFsWcYRHUv3H6CSSISW1RVT8L3V2DeGpWw14Y";
-    const ARGON2_0_5_SECRET: &[u8] = b"argon2-0.5-fixture-secret";
-
-    #[test]
-    fn hashes_written_by_argon2_0_5_still_verify() {
-        use argon2::PasswordVerifier;
-        let parsed = argon2::PasswordHash::new(ARGON2_0_5_HASH).expect("parse 0.5 hash");
-        argon2::Argon2::default()
-            .verify_password(ARGON2_0_5_SECRET, &parsed)
-            .expect("a 0.5-written hash must verify");
-        assert!(
-            argon2::Argon2::default()
-                .verify_password(b"not-the-secret", &parsed)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn new_hashes_keep_the_default_parameters() {
-        use argon2::PasswordHasher;
-        // Account creation relies on the default parameters; a change here
-        // would silently change what new hashes cost.
-        let hash = argon2::Argon2::default()
-            .hash_password(ARGON2_0_5_SECRET)
-            .expect("hash")
-            .to_string();
-        assert!(
-            hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
-            "unexpected parameters: {hash}"
-        );
-    }
-
     #[test]
     fn test_openapi_spec_generation() {
         let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -562,34 +406,22 @@ mod tests {
             spec.paths.paths.contains_key("/v1/chat/completions"),
             "missing /v1/chat/completions path"
         );
+        for path in ["/v1/keys", "/v1/billing", "/v1/credentials/issue"] {
+            assert!(spec.paths.paths.contains_key(path), "missing {path}");
+        }
+        // Nothing tied to an account is served here: those endpoints, and
+        // the HTTP Basic scheme they authenticate with, are the billing
+        // server's.
+        for path in spec.paths.paths.keys() {
+            assert!(
+                !path.starts_with("/v1/account") && !path.starts_with("/v1/webhooks"),
+                "{path} belongs to the billing server"
+            );
+        }
+        let schemes = &spec.components.as_ref().unwrap().security_schemes;
         assert!(
-            spec.paths.paths.contains_key("/v1/account/balances"),
-            "missing /v1/account/balances path"
-        );
-        assert!(
-            spec.paths.paths.contains_key("/v1/account/ledger"),
-            "missing /v1/account/ledger path"
-        );
-        assert!(
-            !spec.paths.paths.contains_key("/v1/webhooks/stripe"),
-            "webhooks belong to the independently deployed billing receiver"
-        );
-        let repair = spec
-            .paths
-            .paths
-            .get("/v1/account/reconcile")
-            .expect("missing account repair path");
-        assert!(repair.post.is_some(), "missing queued repair request");
-        assert!(repair.get.is_some(), "missing durable repair status");
-        assert!(
-            repair
-                .post
-                .as_ref()
-                .unwrap()
-                .responses
-                .responses
-                .contains_key("202"),
-            "repair must acknowledge its durable request without claiming completion"
+            !schemes.contains_key("basic"),
+            "the gateway authenticates no account"
         );
 
         // Verify schemas exist

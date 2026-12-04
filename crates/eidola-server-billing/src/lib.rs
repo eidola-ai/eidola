@@ -1,0 +1,207 @@
+//! Eidola's account service: the linked account API and the Stripe webhook
+//! receiver.
+//!
+//! Everything tied to a known account lives here, outside the attested
+//! gateway: accounts, terms acceptance, prices, checkout and the billing
+//! portal, balances and the ledger, billing repair, and the debit for a
+//! credential issuance. The issuer key does not: an issuance is debited here
+//! and returned as an authorization (`eidola_common::issuance_authorization`)
+//! that the client relays to the gateway, which signs. Balance mutations go
+//! through `eidola-billing` and the schema's functions only.
+
+use std::future::{Future, IntoFuture};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::Response;
+use axum::routing::{get, post};
+use eidola_billing::BillingError;
+use eidola_billing::runtime::DatabaseHealth;
+use eidola_billing::store::Store;
+use eidola_billing::stripe::StripeClient;
+use eidola_common::issuance_authorization::IssuanceSigner;
+use tokio::net::TcpListener;
+use utoipa::OpenApi;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+pub mod account;
+pub mod api_doc;
+pub mod auth;
+pub mod credentials;
+pub mod db;
+pub mod error;
+pub mod helpers;
+pub mod telemetry;
+pub mod terms;
+pub mod webhooks;
+
+/// How long active requests may run after a shutdown signal.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+/// Shared application state (Clone via inner Arc).
+#[derive(Clone)]
+pub struct AppState {
+    inner: Arc<AppStateInner>,
+}
+
+pub struct AppStateInner {
+    pub db_pool: deadpool_postgres::Pool,
+    /// Absent: the Stripe-backed endpoints answer `503`.
+    pub stripe: Option<StripeClient>,
+    /// Absent: issuance answers `503` (stored authorizations are still
+    /// returned to retries).
+    pub issuance_signer: Option<IssuanceSigner>,
+    /// Absent: the webhook route answers `503`.
+    pub webhooks: Option<webhooks::Receiver>,
+    /// The database's state as this process last found it, shared by the
+    /// health check and the webhook route.
+    pub database: Arc<DatabaseHealth>,
+}
+
+impl AppState {
+    pub fn new(
+        db_pool: deadpool_postgres::Pool,
+        stripe: Option<StripeClient>,
+        issuance_signer: Option<IssuanceSigner>,
+        webhook_secret: Option<String>,
+    ) -> Result<Self, BillingError> {
+        let database = Arc::new(DatabaseHealth::new());
+        let webhooks = webhook_secret
+            .map(|secret| {
+                webhooks::Receiver::new(Store::new(db_pool.clone()), secret, database.clone())
+            })
+            .transpose()?;
+        Ok(Self {
+            inner: Arc::new(AppStateInner {
+                db_pool,
+                stripe,
+                issuance_signer,
+                webhooks,
+                database,
+            }),
+        })
+    }
+}
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+/// The account API with its OpenAPI document: what `generate-openapi`
+/// publishes.
+pub fn build_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::with_openapi(api_doc::ApiDoc::openapi())
+        .routes(routes!(account::list_prices))
+        .routes(routes!(account::create_account, account::get_account))
+        .routes(routes!(account::get_terms))
+        .routes(routes!(account::accept_terms))
+        .routes(routes!(account::get_subscription))
+        .routes(routes!(account::create_portal_session))
+        .routes(routes!(account::create_checkout))
+        .routes(routes!(
+            account::reconcile_billing,
+            account::get_reconciliation
+        ))
+        .routes(routes!(account::get_balances))
+        .routes(routes!(account::get_ledger))
+        .routes(routes!(credentials::issue_credentials))
+}
+
+/// Every route this server serves: the account API, its OpenAPI document,
+/// the Stripe webhook and the health check.
+pub fn app(state: AppState) -> axum::Router {
+    let (router, api) = build_router().split_for_parts();
+    let spec = api.to_json().expect("OpenAPI spec serialization failed");
+    router
+        .route(
+            "/openapi.json",
+            get(move || {
+                let spec = spec.clone();
+                async move { ([("content-type", "application/json")], spec) }
+            }),
+        )
+        .route("/v1/webhooks/stripe", post(webhooks::stripe_webhook))
+        .route("/healthz", get(health))
+        .route_layer(axum::middleware::from_fn(measure))
+        .layer(DefaultBodyLimit::max(webhooks::MAX_WEBHOOK_BYTES))
+        .with_state(state)
+}
+
+/// `GET /healthz`: the database answers and admits this build's ingress
+/// protocol.
+async fn health(State(state): State<AppState>) -> StatusCode {
+    let result = Store::new(state.db_pool.clone())
+        .check_ingress_protocol()
+        .await;
+    state
+        .database
+        .observe("server", result.as_ref().map(|_| ()));
+    match result {
+        Ok(()) => StatusCode::OK,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// Time each routed request under its matched route template, which is fixed
+/// in code.
+async fn measure(request: Request, next: Next) -> Response {
+    let method = match *request.method() {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        _ => "other",
+    };
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|path| path.as_str().to_string())
+        .unwrap_or_else(|| "unmatched".to_string());
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    telemetry::metrics::http_request(method, route, response.status().as_u16(), started.elapsed());
+    response
+}
+
+/// Check the database admits this build, then serve until `shutdown`,
+/// allowing active requests [`SHUTDOWN_GRACE`] to finish. A shutdown during
+/// the startup check ends it at once. Unacknowledged webhook deliveries
+/// remain Stripe's to retry.
+pub async fn serve(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), BillingError> {
+    tokio::pin!(shutdown);
+    let store = Store::new(state.db_pool.clone());
+    tokio::select! {
+        biased;
+        () = &mut shutdown => return Ok(()),
+        result = store.check_ingress_protocol() => result?,
+    }
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app(state))
+        .with_graceful_shutdown(async move {
+            let _ = stopped.await;
+        })
+        .into_future();
+    tokio::pin!(server);
+    let failed = |_| BillingError::Network("billing server listener failed".into());
+    tokio::select! {
+        result = &mut server => result.map_err(failed),
+        () = &mut shutdown => {
+            let _ = stop.send(());
+            match tokio::time::timeout(SHUTDOWN_GRACE, &mut server).await {
+                Ok(result) => result.map_err(failed),
+                Err(_) => {
+                    tracing::warn!("shutdown grace elapsed; unfinished requests were dropped");
+                    Ok(())
+                }
+            }
+        }
+    }
+}

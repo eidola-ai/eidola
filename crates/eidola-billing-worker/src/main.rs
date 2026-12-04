@@ -5,15 +5,17 @@ use eidola_billing::BillingError;
 use eidola_billing::service::BillingService;
 use eidola_billing::store::{RefundOperation, RefundRequest, Store};
 use eidola_billing::stripe::StripeClient;
-use eidola_billing_cli::telemetry::{self, Role};
+use eidola_billing_worker::telemetry;
 use eidola_common::env::Env;
 use serde_json::{Value, json};
-use std::net::SocketAddr;
 use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Parser)]
-#[command(name = "eidola-billing", about = "Private Eidola billing operations")]
+#[command(
+    name = "eidola-billing-worker",
+    about = "Eidola billing worker and private support operations"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -21,12 +23,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run only the stable webhook receiver; needs no Stripe API key.
-    ServeWebhooks {
-        #[arg(long, default_value = "0.0.0.0:8080")]
-        bind: SocketAddr,
-    },
-    /// Run only the durable billing work loop; opens no HTTP listener.
+    /// Run the durable billing work loop; opens no HTTP listener.
     Work {
         #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(i64).range(1..=100))]
         batch_size: i64,
@@ -149,25 +146,19 @@ async fn main() {
         }
     };
     let _ = rustls_rustcrypto::provider().install_default();
-    // Only the long-running roles log and export telemetry; a support
-    // command prints its JSON and exports nothing.
-    let role = match cli.command {
-        Command::ServeWebhooks { .. } => Some(Role::Receiver),
-        Command::Work { .. } => Some(Role::Worker),
-        _ => None,
-    };
-    let otel = role.and_then(|role| {
-        let otel = telemetry::init(&env, role);
+    // Only the worker logs and exports telemetry; a support command prints
+    // its JSON and exports nothing.
+    let worker = matches!(cli.command, Command::Work { .. });
+    let otel = if worker {
+        let otel = telemetry::init(&env);
         tracing::info!("environment variable prefix: {:?}", env.prefix());
         otel
-    });
+    } else {
+        None
+    };
     let result = run(cli, &env).await;
-    if let (Some(role), Err(error)) = (role, &result) {
-        tracing::error!(
-            role = role.name(),
-            "billing {} stopped: {error}",
-            role.name()
-        );
+    if let (true, Err(error)) = (worker, &result) {
+        tracing::error!(role = "worker", "billing worker stopped: {error}");
     }
     if let Some(otel) = otel {
         otel.shutdown();
@@ -175,7 +166,7 @@ async fn main() {
     match result {
         Ok(value) => println!("{}", serde_json::to_string_pretty(&value).unwrap()),
         Err(error) => {
-            if role.is_none() {
+            if !worker {
                 eprintln!("{error}");
             }
             std::process::exit(1);
@@ -199,15 +190,6 @@ async fn run(cli: Cli, env: &Env) -> Result<Value, BillingError> {
     .map_err(BillingError::Database)?;
     let store = Store::new(pool.clone());
     match &cli.command {
-        Command::ServeWebhooks { bind } => {
-            let secret = required_env(env, "STRIPE_WEBHOOK_SECRET")?;
-            let shutdown = eidola_billing_cli::runtime::shutdown_signal()?;
-            let listener = tokio::net::TcpListener::bind(bind)
-                .await
-                .map_err(|_| BillingError::Network("could not bind webhook listener".into()))?;
-            eidola_billing_cli::runtime::serve_webhooks(listener, store, secret, shutdown).await?;
-            return Ok(json!({"stopped": "webhooks"}));
-        }
         Command::Inspect(args) => return inspect(&store, args.account).await,
         Command::Close {
             account,
@@ -229,8 +211,8 @@ async fn run(cli: Cli, env: &Env) -> Result<Value, BillingError> {
             batch_size,
             retry_interval_secs,
         } => {
-            let shutdown = eidola_billing_cli::runtime::shutdown_signal()?;
-            eidola_billing_cli::runtime::work(
+            let shutdown = eidola_billing::runtime::shutdown_signal()?;
+            eidola_billing_worker::runtime::work(
                 service,
                 batch_size,
                 Duration::from_secs(retry_interval_secs),
@@ -276,7 +258,7 @@ async fn run(cli: Cli, env: &Env) -> Result<Value, BillingError> {
             account, reason, ..
         } => serde_json::to_value(service.close_account(account, &reason).await?)
             .map_err(|_| BillingError::Parse("report serialization failed".into())),
-        Command::Inspect(_) | Command::NewOperation | Command::ServeWebhooks { .. } => {
+        Command::Inspect(_) | Command::NewOperation => {
             unreachable!("handled before provider access")
         }
     }
@@ -336,7 +318,7 @@ mod tests {
 
     fn refund_args() -> Vec<&'static str> {
         vec![
-            "eidola-billing",
+            "eidola-billing-worker",
             "refund",
             "--account",
             "11111111-1111-4111-8111-111111111111",
@@ -381,7 +363,7 @@ mod tests {
     fn repair_accepts_no_cash_or_credit_instructions() {
         assert!(
             Cli::try_parse_from([
-                "eidola-billing",
+                "eidola-billing-worker",
                 "reconcile",
                 "--account",
                 "11111111-1111-4111-8111-111111111111",
@@ -394,20 +376,10 @@ mod tests {
 
     #[test]
     fn runtime_roles_are_explicit_and_worker_options_are_bounded() {
-        assert!(Cli::try_parse_from(["eidola-billing"]).is_err());
+        assert!(Cli::try_parse_from(["eidola-billing-worker"]).is_err());
+        assert!(Cli::try_parse_from(["eidola-billing-worker", "serve-webhooks"]).is_err());
         assert!(matches!(
-            Cli::try_parse_from([
-                "eidola-billing",
-                "serve-webhooks",
-                "--bind",
-                "127.0.0.1:8080"
-            ])
-            .unwrap()
-            .command,
-            Command::ServeWebhooks { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["eidola-billing", "work"])
+            Cli::try_parse_from(["eidola-billing-worker", "work"])
                 .unwrap()
                 .command,
             Command::Work { .. }
@@ -418,7 +390,7 @@ mod tests {
             ("--retry-interval-secs", "0"),
             ("--retry-interval-secs", "3601"),
         ] {
-            assert!(Cli::try_parse_from(["eidola-billing", "work", option, value]).is_err());
+            assert!(Cli::try_parse_from(["eidola-billing-worker", "work", option, value]).is_err());
         }
     }
 }

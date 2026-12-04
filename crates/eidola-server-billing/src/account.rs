@@ -4,8 +4,6 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -15,7 +13,7 @@ use crate::auth::BasicAuth;
 use crate::db;
 use crate::error::ServerError;
 use crate::helpers::{system_time_to_iso, unix_to_iso};
-use crate::stripe::{CheckoutParams, StripeClient};
+use eidola_billing::stripe::{CheckoutParams, StripeClient};
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -368,9 +366,6 @@ pub(crate) async fn ensure_terms_accepted(
     }
 }
 
-// Bring the trait into scope for fill_bytes.
-use rand_core::RngCore;
-
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -382,27 +377,20 @@ use rand_core::RngCore;
     tag = "Linked",
     responses(
         (status = 201, description = "Account created", body = CreateAccountResponse),
-        (status = 500, description = "Internal error", body = crate::types::ErrorResponse)
+        (status = 500, description = "Internal error", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn create_account(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ServerError> {
-    use argon2::Argon2;
-    use argon2::PasswordHasher;
-
     let account_id = Uuid::new_v4();
-
-    let mut secret_bytes = [0u8; 32];
-    rand_core::OsRng.fill_bytes(&mut secret_bytes);
-    let secret = URL_SAFE_NO_PAD.encode(secret_bytes);
-
-    let hash = Argon2::default()
-        .hash_password(secret.as_bytes())
-        .map_err(|e| ServerError::Internal(format!("hash error: {}", e)))?
-        .to_string();
-
-    let created_at = db::insert_account(&state.db_pool, account_id, &hash).await?;
+    let secret = crate::auth::new_secret();
+    let created_at = db::insert_account(
+        &state.db_pool,
+        account_id,
+        &crate::auth::hash_secret(&secret),
+    )
+    .await?;
 
     let resp = CreateAccountResponse {
         account_id,
@@ -451,8 +439,8 @@ pub async fn get_terms(State(state): State<AppState>) -> Result<Json<TermsRespon
     security(("basic" = [])),
     responses(
         (status = 204, description = "Acceptance recorded"),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse),
-        (status = 409, description = "Not the currently required version", body = crate::types::ErrorResponse)
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse),
+        (status = 409, description = "Not the currently required version", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn accept_terms(
@@ -496,7 +484,7 @@ pub async fn accept_terms(
     security(("basic" = [])),
     responses(
         (status = 200, description = "Account info", body = GetAccountResponse),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse)
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn get_account(
@@ -527,8 +515,8 @@ pub async fn get_account(
     security(("basic" = [])),
     responses(
         (status = 200, description = "Subscription standing", body = SubscriptionResponse),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse),
-        (status = 503, description = "Stripe not configured", body = crate::types::ErrorResponse)
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse),
+        (status = 503, description = "Stripe not configured", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn get_subscription(
@@ -585,9 +573,9 @@ pub async fn get_subscription(
     security(("basic" = [])),
     responses(
         (status = 200, description = "A billing-portal session", body = PortalResponse),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse),
-        (status = 404, description = "No payment relationship to manage", body = crate::types::ErrorResponse),
-        (status = 503, description = "Stripe not configured", body = crate::types::ErrorResponse)
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse),
+        (status = 404, description = "No payment relationship to manage", body = crate::error::ErrorResponse),
+        (status = 503, description = "Stripe not configured", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn create_portal_session(
@@ -636,7 +624,7 @@ pub async fn create_portal_session(
 /// documented ("has never transacted") by being decided on money that
 /// actually moved.
 fn subscription_standing(
-    in_force: Option<crate::stripe::Subscription>,
+    in_force: Option<eidola_billing::stripe::Subscription>,
     has_payment_history: bool,
 ) -> SubscriptionResponse {
     let Some(sub) = in_force else {
@@ -669,7 +657,7 @@ fn subscription_standing(
     tag = "Public",
     responses(
         (status = 200, description = "List of available prices", body = ListPricesResponse),
-        (status = 503, description = "Stripe not configured", body = crate::types::ErrorResponse)
+        (status = 503, description = "Stripe not configured", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn list_prices(
@@ -715,11 +703,11 @@ pub async fn list_prices(
     security(("basic" = [])),
     responses(
         (status = 200, description = "Checkout session created", body = CheckoutUrlResponse),
-        (status = 400, description = "Invalid request", body = crate::types::ErrorResponse),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse),
-        (status = 409, description = "Already subscribed, or account is closing or closed", body = crate::types::ErrorResponse),
-        (status = 428, description = "Terms acceptance required", body = crate::types::ErrorResponse),
-        (status = 503, description = "Billing is busy or unavailable, or Stripe is not configured", body = crate::types::ErrorResponse)
+        (status = 400, description = "Invalid request", body = crate::error::ErrorResponse),
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse),
+        (status = 409, description = "Already subscribed, or account is closing or closed", body = crate::error::ErrorResponse),
+        (status = 428, description = "Terms acceptance required", body = crate::error::ErrorResponse),
+        (status = 503, description = "Billing is busy or unavailable, or Stripe is not configured", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn create_checkout(
@@ -861,31 +849,25 @@ pub async fn create_checkout(
     security(("basic" = [])),
     responses(
         (status = 202, description = "Repair request recorded; poll GET for its completed generation", body = ReconcileResponse),
-        (status = 400, description = "Repair does not accept a request body", body = crate::types::ErrorResponse),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse),
-        (status = 503, description = "Billing unavailable", body = crate::types::ErrorResponse)
+        (status = 400, description = "Repair does not accept a request body", body = crate::error::ErrorResponse),
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse),
+        (status = 503, description = "Billing unavailable", body = crate::error::ErrorResponse)
     )
 )]
-#[tracing::instrument(skip_all, name = "account.reconcile", fields(otel.status_code))]
 pub async fn reconcile_billing(
     BasicAuth(account_id): BasicAuth,
     State(state): State<AppState>,
     body: bytes::Bytes,
 ) -> Result<(StatusCode, Json<ReconcileResponse>), ServerError> {
-    crate::telemetry::span_result(
-        async {
-            if !body.is_empty() {
-                return Err(ServerError::BadRequest {
-                    message: "billing repair does not accept a request body".into(),
-                });
-            }
-            let status = eidola_billing::store::Store::new(state.db_pool.clone())
-                .request_reconciliation(account_id)
-                .await?;
-            Ok((StatusCode::ACCEPTED, Json(status.into())))
-        }
-        .await,
-    )
+    if !body.is_empty() {
+        return Err(ServerError::BadRequest {
+            message: "billing repair does not accept a request body".into(),
+        });
+    }
+    let status = eidola_billing::store::Store::new(state.db_pool.clone())
+        .request_reconciliation(account_id)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(status.into())))
 }
 
 /// Read this account's durable repair status without initiating provider work.
@@ -896,24 +878,18 @@ pub async fn reconcile_billing(
     security(("basic" = [])),
     responses(
         (status = 200, description = "Repair status; report covers completed_generation", body = ReconcileResponse),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse),
-        (status = 503, description = "Billing unavailable", body = crate::types::ErrorResponse)
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse),
+        (status = 503, description = "Billing unavailable", body = crate::error::ErrorResponse)
     )
 )]
-#[tracing::instrument(skip_all, name = "account.reconcile_status", fields(otel.status_code))]
 pub async fn get_reconciliation(
     BasicAuth(account_id): BasicAuth,
     State(state): State<AppState>,
 ) -> Result<Json<ReconcileResponse>, ServerError> {
-    crate::telemetry::span_result(
-        async {
-            let status = eidola_billing::store::Store::new(state.db_pool.clone())
-                .reconciliation_status(account_id)
-                .await?;
-            Ok(Json(status.into()))
-        }
-        .await,
-    )
+    let status = eidola_billing::store::Store::new(state.db_pool.clone())
+        .reconciliation_status(account_id)
+        .await?;
+    Ok(Json(status.into()))
 }
 
 /// Ensure the account has a Stripe customer ID, creating one if needed.
@@ -940,7 +916,7 @@ async fn ensure_stripe_customer(
     security(("basic" = [])),
     responses(
         (status = 200, description = "Balance breakdown", body = BalancesResponse),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse)
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn get_balances(
@@ -988,7 +964,7 @@ pub async fn get_balances(
     security(("basic" = [])),
     responses(
         (status = 200, description = "Ledger entries", body = LedgerResponse),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse)
+        (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn get_ledger(
@@ -1027,7 +1003,7 @@ pub async fn get_ledger(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stripe::{Subscription, SubscriptionItem, SubscriptionItems};
+    use eidola_billing::stripe::{Subscription, SubscriptionItem, SubscriptionItems};
 
     /// One handler's source, from its signature to the next item at column
     /// zero. The seam the two ordering/absence scans below share.

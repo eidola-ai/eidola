@@ -1,7 +1,6 @@
 //! OpenAPI documentation for the Eidola API.
 
-use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
-use utoipa::{Modify, OpenApi};
+use utoipa::OpenApi;
 
 use crate::response::EidolaStreamMetadata;
 use crate::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta};
@@ -11,7 +10,7 @@ use crate::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta};
 /// Paths and schemas are collected automatically by `OpenApiRouter` from
 /// `#[utoipa::path]` annotations and their referenced `ToSchema` types.
 /// Only streaming SSE types (not referenced from path annotations) and
-/// metadata/security modifiers are declared here.
+/// metadata are declared here.
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -25,7 +24,7 @@ use crate::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta};
     ),
     tags(
         (name = "Public", description = "Unauthenticated endpoints available to anyone."),
-        (name = "Linked", description = "Authenticated endpoints tied to a known account (HTTP Basic auth)."),
+        (name = "Linked", description = "Endpoints that carry an account's authorization: credential issuance, relayed from the account service (see GET /v1/billing). Nothing in them identifies the account."),
         (name = "Unlinked", description = "Endpoints authenticated with anonymous credentials — usage cannot be linked back to an account."),
     ),
     components(schemas(
@@ -36,27 +35,5 @@ use crate::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta};
         ChunkDelta,
         EidolaStreamMetadata,
     )),
-    modifiers(&BasicAuthAddon)
 )]
 pub struct ApiDoc;
-
-/// Adds the HTTP Basic auth security scheme to the OpenAPI spec.
-struct BasicAuthAddon;
-
-impl Modify for BasicAuthAddon {
-    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        let components = openapi.components.get_or_insert_default();
-        components.add_security_scheme(
-            "basic",
-            SecurityScheme::Http(
-                HttpBuilder::new()
-                    .scheme(HttpAuthScheme::Basic)
-                    .description(Some(
-                        "Account credentials. Username is the account UUID, \
-                         password is the secret returned at account creation.",
-                    ))
-                    .build(),
-            ),
-        );
-    }
-}

@@ -588,20 +588,23 @@ jobs:
             --manifest artifact-manifest.json \
             || echo "::warning::the committed manifest does not record this engine image; the artifact-manifest job will fail"
 
-  # ── The billing image (cheap ubuntu runner) ───────────────────────────────
-  # The Stripe webhook receiver, billing workers and private support CLI in one
-  # static image, built and pushed exactly as the gateway's is. Its own job
-  # because nothing in the `oci` chain consumes it: it runs outside the
-  # attested boundary, so no config is stamped with its digest and no enclave
-  # is measured from it. Built on every run and pushed on push events, so the
-  # build is exercised before the manifest schema that records its digest is
-  # emitted; below that schema its partial is empty and `verify` checks
+  # ── The billing images (cheap ubuntu runner) ──────────────────────────────
+  # The billing server's image (the account API and the Stripe webhook
+  # receiver) and the billing worker's (with the private support commands),
+  # one static binary each, built side by side in one bake and pushed exactly
+  # as the gateway's is; and, while the emitted manifest schema records it,
+  # the combined image carrying both. Their own job because nothing in the
+  # `oci` chain consumes them: they run outside the attested boundary, so no
+  # config is stamped with their digests and no enclave is measured from
+  # them. Built on every run and pushed on push events, so each build is
+  # exercised before the manifest schema that records its digest is emitted;
+  # below that schema its row is absent from the partial and `verify` checks
   # nothing for it.
   oci-billing:
-    name: Build the billing image
+    name: Build the billing images
     needs: guard
     runs-on: ubuntu-24.04
-    # One release-profile static build, cold on a release tag.
+    # Release-profile static builds, cold on a release tag.
     timeout-minutes: 60
     env:
       BILLING_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-billing.json
@@ -661,7 +664,7 @@ jobs:
           echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 
-      - name: Build the billing image
+      - name: Build the billing images
         env:
           REGISTRY: ${{ steps.tags.outputs.registry || '' }}
           TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
@@ -705,11 +708,12 @@ jobs:
           {
             echo 'actual<<__EIDOLA_EOF__'
             ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
-              --metadata-file "${BILLING_BAKE_METADATA_FILE}" --targets billing
+              --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
+              --targets "billing server-billing billing-worker"
             echo '__EIDOLA_EOF__'
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify the billing OCI artifact
+      - name: Verify the billing OCI artifacts
         # Reported, not fatal, like the `oci` job's subset check: the
         # `artifact-manifest` job composes every partial, fails on any
         # mismatch, and on a PR posts the regenerated files.
@@ -721,9 +725,10 @@ jobs:
             PUSH_FLAG="--push"
           fi
           ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
-            --metadata-file "${BILLING_BAKE_METADATA_FILE}" --targets billing \
+            --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
+            --targets "billing server-billing billing-worker" \
             --manifest artifact-manifest.json \
-            || echo "::warning::the committed manifest does not record this billing image; the artifact-manifest job will fail"
+            || echo "::warning::the committed manifest does not record these billing images; the artifact-manifest job will fail"
 
   # ── Provider cross-check (cheap ubuntu runner) ──────────────────────────────
   # The independent check, using none of our measurement code, that every
@@ -898,10 +903,11 @@ jobs:
         # without a device.
         run: cargo test --locked -p eidola-server-engine --features cuda
 
-      - name: Test billing (the billing image's crates)
-        # The image builds `eidola-billing-cli`, and its billing logic lives in
-        # `eidola-billing`, so both are tested, together and with nothing else.
-        run: cargo test --locked -p eidola-billing-cli -p eidola-billing
+      - name: Test billing (the billing images' crates)
+        # The images build `eidola-server-billing` and `eidola-billing-worker`,
+        # and their billing logic lives in `eidola-billing`, so the three are
+        # tested, together and with nothing else.
+        run: cargo test --locked -p eidola-server-billing -p eidola-billing-worker -p eidola-billing
 
   # ── Apple (expensive macOS runner) ───────────────────────────────────────────
   # This uses https://github.com/khoi/sand to provision a runner from a known image:

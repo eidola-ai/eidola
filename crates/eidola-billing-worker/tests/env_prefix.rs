@@ -1,9 +1,9 @@
-//! The billing binary reads its environment under `EIDOLA_ENV_PREFIX`.
+//! The worker binary reads its environment under `EIDOLA_ENV_PREFIX`.
 
 use std::process::{Command, Output};
 
 fn run(vars: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_eidola-billing"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eidola-billing-worker"));
     command.env_clear().args([
         "inspect",
         "--account",
@@ -12,7 +12,7 @@ fn run(vars: &[(&str, &str)]) -> Output {
     for (name, value) in vars {
         command.env(name, value);
     }
-    command.output().expect("run eidola-billing")
+    command.output().expect("run eidola-billing-worker")
 }
 
 #[test]
