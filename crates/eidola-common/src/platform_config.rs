@@ -289,6 +289,8 @@ enum Open {
 /// counting the document node, and nesting depth, the document being level 1.
 const MAX_NODES: usize = 16384;
 const MAX_DEPTH: usize = 64;
+/// The longest tag `yaml.v3` resolves a node to (`!!timestamp`).
+const LONGEST_TAG: usize = "!!timestamp".len();
 
 /// Read `bytes` into one document's tree, refusing every construct the
 /// translation does not reproduce.
@@ -296,12 +298,14 @@ fn parse(bytes: &[u8], path: &str) -> Result<Node, String> {
     let mut stack: Vec<Open> = Vec::new();
     let mut root: Option<Node> = None;
     let mut documents = 0;
-    let (mut nodes, mut scalar_bytes) = (0usize, 0usize);
+    let (mut nodes, mut node_bytes) = (0usize, 0usize);
     visit_events(bytes, path, |event, line| {
         let refuse = |what: &str| Err(format!("{path}: line {line}: {what}"));
         // The provider's reader limits a config's shape. Counted as it
         // counts, with its document node: one more than the root's nodes,
-        // and one more level than the root's nesting.
+        // and one more level than the root's nesting. Its byte budget is
+        // each node's text and resolved tag; every node is charged the
+        // longest tag, so the count here is never below the provider's.
         if let Event::Scalar { .. } | Event::SequenceStart { .. } | Event::MappingStart { .. } =
             &event
         {
@@ -312,12 +316,15 @@ fn parse(bytes: &[u8], path: &str) -> Result<Node, String> {
             if stack.len() + 2 > MAX_DEPTH {
                 return refuse(&format!("a config nests at most {MAX_DEPTH} levels"));
             }
-        }
-        if let Event::Scalar { value, .. } = &event {
-            scalar_bytes += value.len();
-            if scalar_bytes > MAX_CONFIG_BYTES {
+            let text = match &event {
+                Event::Scalar { value, .. } => value.len(),
+                _ => 0,
+            };
+            node_bytes += text + LONGEST_TAG;
+            if node_bytes + LONGEST_TAG > MAX_CONFIG_BYTES {
                 return refuse(&format!(
-                    "a config's values total at most {MAX_CONFIG_BYTES} bytes"
+                    "a config's values total at most {MAX_CONFIG_BYTES} bytes, \
+                     with {LONGEST_TAG} counted for each YAML node"
                 ));
             }
         }
@@ -1140,5 +1147,14 @@ mod tests {
         assert_eq!(json(&tabs(edge)).unwrap().len(), MAX_CONFIG_BYTES - 1);
         let err = json(&tabs(edge + 1)).unwrap_err();
         assert!(err.contains("byte limit"), "{err}");
+
+        // The provider refuses this one for its text and tags, 1 MiB and a
+        // byte, though its JSON form is under the limit.
+        let long = format!(
+            "{HEAD}shim:\n  upstream-port: 8080\nkeyserver-url: {}\n",
+            "a".repeat(1_048_409)
+        );
+        let err = json(&long).unwrap_err();
+        assert!(err.contains("counted for each YAML node"), "{err}");
     }
 }
