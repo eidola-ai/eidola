@@ -9,17 +9,25 @@
 //! - [`safetensors`] memory-maps checkpoint shards with lazy per-tensor access
 //!   and optional sha256 verification.
 //! - [`numeric`] decodes the scalar storage formats exactly.
+//! - [`rounding`] holds the BF16 and FP8 rounding points and the deterministic
+//!   transcendentals; [`linear`] the FP8 block-scaled and BF16 products;
+//!   [`deltanet`] the Gated DeltaNet's per-token kernels; [`attention`] partial
+//!   RoPE and the f32 attention core (Qwen3.8, Qwen3.5 and Qwen4 share them).
 //! - [`tensor`] is the row-major matrix and the matrix kernels.
 //! - [`compare`] holds the metrics golden checks report.
 //!
 //! See `AGENTS.md` in this crate for what is verified against what.
 
+pub mod attention;
 pub mod compare;
 pub mod deepseek;
+pub mod deltanet;
 mod error;
+pub mod linear;
 pub mod mimo;
 pub mod numeric;
 pub mod qwen;
+pub mod rounding;
 pub mod safetensors;
 pub mod tensor;
 
