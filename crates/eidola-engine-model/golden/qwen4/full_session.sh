@@ -106,13 +106,14 @@ setup() {
 }
 
 # The GPU tooling's venv: a step of its own, so a session resumed on a GPU
-# after a CPU-only run still builds it.
+# after a CPU-only run still builds it. `--no-config`: this directory's
+# project settings (which drop `kernels` from the CPU lock) must not reach it.
 setup_gpu() {
     [ "$DRY_RUN" = 1 ] || command -v nvidia-smi >/dev/null || die "nvidia-smi not found: no NVIDIA driver"
     run nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
-    container --gpus all -- sh -c "pip -q install $UV && ( [ -x /venv-gpu/bin/python ] || uv venv /venv-gpu --python 3.12 ) \
-        && uv pip install --python /venv-gpu/bin/python --index-url $TORCH_INDEX torch==2.14.0 \
-        && uv pip install --python /venv-gpu/bin/python $GPU_PINS \
+    container --gpus all -- sh -c "pip -q install $UV && ( [ -x /venv-gpu/bin/python ] || uv venv --no-config /venv-gpu --python 3.12 ) \
+        && uv pip install --no-config --python /venv-gpu/bin/python --index-url $TORCH_INDEX torch==2.14.0 \
+        && uv pip install --no-config --python /venv-gpu/bin/python $GPU_PINS \
         && /venv-gpu/bin/python -c 'import torch; assert torch.cuda.is_available(), \"PyTorch sees no CUDA device\"; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'"
 }
 
