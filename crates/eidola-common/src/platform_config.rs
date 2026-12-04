@@ -414,13 +414,17 @@ fn plain_is_string(text: &str) -> bool {
 }
 
 /// A plain decimal such as `2` or `0.5`, how a fractional quantity is
-/// written (`tinfoil-config`'s `decimalPattern`).
+/// written (`tinfoil-config`'s `decimalPattern`), that the provider can also
+/// read as a finite `float64`, which it requires too. A value with at most
+/// 308 integer digits is below 10^308 and so always finite; longer ones,
+/// some of which would be, are refused rather than rounded here.
 fn is_plain_decimal(text: &str) -> bool {
     let (whole, fraction) = match text.split_once('.') {
         Some((whole, fraction)) => (whole, Some(fraction)),
         None => (text, None),
     };
     is_numeric(whole)
+        && whole.len() <= 308
         && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -1029,7 +1033,8 @@ mod tests {
             .unwrap_err();
             assert!(err.contains("quote it"), "{value}: {err}");
         }
-        for value in ["\"0.5\"", ".5", "1.", "01"] {
+        let too_large = "9".repeat(309);
+        for value in ["\"0.5\"", ".5", "1.", "01", too_large.as_str()] {
             let err = json(&format!(
                 "{HEAD}containers:\n  - name: a\n    cpus: {value}\n"
             ))

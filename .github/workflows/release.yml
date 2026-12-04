@@ -65,17 +65,18 @@ jobs:
           JOB: Provider cross-check
         run: |
           set -euo pipefail
-          # The tag's own run, as `publish-assets` finds it.
+          # The tag's own run, as `publish-assets` finds it. The tag and job
+          # name reach jq as data (`--arg`), never as part of its program.
           find_run() {
             gh api -X GET "repos/$REPO/actions/workflows/artifacts.yml/runs" \
-              -f head_sha="$SHA" -f event=push -f per_page=100 \
-              --jq "[.workflow_runs[] | select(.head_branch == \"$TAG\")]
-                    | sort_by(.run_number) | last
-                    | select(. != null) | \"\(.id) \(.status)\""
+              -f head_sha="$SHA" -f event=push -f per_page=100 |
+              jq -r --arg tag "$TAG" '[.workflow_runs[] | select(.head_branch == $tag)]
+                | sort_by(.run_number) | last
+                | select(. != null) | "\(.id) \(.status)"'
           }
           find_job() {
-            gh api -X GET "repos/$REPO/actions/runs/$1/jobs" -f per_page=100 \
-              --jq ".jobs[] | select(.name == \"$JOB\") | \"\(.status) \(.conclusion)\""
+            gh api -X GET "repos/$REPO/actions/runs/$1/jobs" -f per_page=100 |
+              jq -r --arg job "$JOB" '.jobs[] | select(.name == $job) | "\(.status) \(.conclusion)"'
           }
           started=$(date +%s)
           while :; do
@@ -241,14 +242,15 @@ jobs:
           # only the tag run skips the project binary cache, so it is the
           # one that built these bytes from source.
           find_run() {
-            # No --paginate: with it, --jq runs once per page and a
-            # "pick the newest" filter would answer once per page too.
-            # Runs for one commit are few; 100 is generous.
+            # No --paginate: with it, a "pick the newest" filter would
+            # answer once per page. Runs for one commit are few; 100 is
+            # generous. The tag reaches jq as data (`--arg`), never as part
+            # of its program.
             gh api -X GET "repos/$REPO/actions/workflows/artifacts.yml/runs" \
-              -f head_sha="$SHA" -f event=push -f per_page=100 \
-              --jq "[.workflow_runs[] | select(.head_branch == \"$TAG\")]
-                    | sort_by(.run_number) | last
-                    | select(. != null) | \"\(.id) \(.status) \(.conclusion)\""
+              -f head_sha="$SHA" -f event=push -f per_page=100 |
+              jq -r --arg tag "$TAG" '[.workflow_runs[] | select(.head_branch == $tag)]
+                | sort_by(.run_number) | last
+                | select(. != null) | "\(.id) \(.status) \(.conclusion)"'
           }
 
           # No deadline here. A run that has not concluded is still a

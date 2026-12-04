@@ -84,16 +84,25 @@ split_release() {
 }
 
 # Every deployment the tree pins, one per line: `<config> <tee> <cvm-version>`,
-# the gateway first. The engine configs listed must be exactly the committed
-# ones, so none goes unchecked.
+# the gateway first. Read once, here, so that a malformed record stops the
+# script rather than silently ending a loop early. The engine configs listed
+# must be exactly the committed ones, so none goes unchecked.
+list_deployments() {
+  local gateway engines
+  # `|| return`: errexit does not reach into a command substitution.
+  gateway="$(jq -er '.enclave.cvm_version' artifact-manifest.json)" || return 1
+  engines="$(jq -r '.models[][] | "\(.config) \(.pin.platform | keys | if length == 1 then .[0] else error("one TEE per pin") end) \(.cvm_version)"' "$ENGINE_PINS")" || return 1
+  printf '%s sev_snp %s\n' "$GATEWAY_CONFIG" "$gateway"
+  [[ -z "$engines" ]] || printf '%s\n' "$engines"
+}
+DEPLOYMENTS="$(list_deployments)" || die "could not list the pinned deployments"
 deployments() {
-  printf '%s sev_snp %s\n' "$GATEWAY_CONFIG" "$(jq -er '.enclave.cvm_version' artifact-manifest.json)"
-  jq -er '.models[][] | "\(.config) \(.pin.platform | keys | if length == 1 then .[0] else error("one TEE per pin") end) \(.cvm_version)"' "$ENGINE_PINS"
+  printf '%s\n' "$DEPLOYMENTS"
 }
 
 check_engine_set() {
   local listed committed
-  listed="$(jq -er '[.models[][].config] | sort | .[]' "$ENGINE_PINS" || true)"
+  listed="$(jq -r '[.models[][].config] | sort | .[]' "$ENGINE_PINS")" || die "could not read $ENGINE_PINS"
   committed="$(find deploy/engine -mindepth 3 -maxdepth 3 -name tinfoil-config.yml | LC_ALL=C sort)"
   [[ "$(LC_ALL=C sort <<<"$listed")" == "$committed" ]] ||
     die "$ENGINE_PINS lists $(wc -w <<<"$listed") engine configs, but deploy/engine/ holds $(wc -w <<<"$committed")"
