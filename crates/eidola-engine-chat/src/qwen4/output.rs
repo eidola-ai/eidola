@@ -1,0 +1,428 @@
+//! Reading Qwen4 output: reasoning, content and tool calls, split at the
+//! control tokens' **ids** (`</think>`, `<tool_call>`, `</tool_call>`,
+//! `<|im_end|>`), never by re-encoding text, so text that spells a tag is
+//! text.
+//!
+//! [`parse_response_ids`] is the reference's `parse_assistant_response_ids`
+//! over a complete body (the generation prompt's `<think>`, or
+//! `<think></think>`, and the generated ids): `Err` exactly where the
+//! reference raises, and arguments typed as it types them (`json.loads`, else
+//! the text). [`OutputParser`] is what serving runs, a streaming reading that
+//! agrees with it on every output in the trained form and degrades instead of
+//! failing elsewhere:
+//!
+//! - **Reasoning** is everything before the first `</think>` id when the
+//!   prompt left the think block open (an effort other than `off`); with the
+//!   effort `off` the output starts in the content.
+//! - **Content** is everything after it up to the first `<tool_call>` id.
+//! - Each **`<tool_call>` … `</tool_call>`** block is read with the
+//!   reference's markup, `\n<function=NAME>\n` then `<parameter=KEY>\nVALUE\n
+//!   </parameter>` entries then `</function>\n` (each newline optionally
+//!   `\r\n`; `NAME` and `KEY` verbatim). Values are typed by the request's
+//!   tool schemas with the crate's rule ([`crate::args`]), which inverts the
+//!   prompt's rendering of arguments; the reference applies `json.loads` to
+//!   every value instead, which does not.
+//! - `<|im_end|>` ends the output; anything after it is ignored.
+//!
+//! Where the reference would raise or drop text, serving gives the text out
+//! as content (the rule of [`crate::tool_call::xml`]): a block that is not a
+//! call to a declared tool (bad markup, or an undeclared name), a block left
+//! open (cut off, or ended by `<|im_end|>`), and text between or after
+//! blocks unless it is only whitespace next to a call. Without tools (or with
+//! `tool_choice: "none"`) `<tool_call>` is ordinary content.
+//!
+//! Every id's text is its bytes (a special token's is its name), each span
+//! between control ids read as UTF-8 on its own, as the reference decodes it.
+//! Calls are given out whole when their `</tool_call>` arrives; everything
+//! else streams as it is decoded. Scanning is linear in the output.
+
+use crate::args::{ToolSchemas, arguments_object};
+use crate::error::ChatError;
+use crate::json::{self, Json};
+use crate::output::{ChatDelta, FinishReason, StopCause, finish_reason};
+use crate::pysem::py_strip;
+use crate::tokenizer::Detokenizer;
+use crate::tool_call::{CallIdSource, ToolCall};
+
+use super::tokenizer::Qwen4Tokenizer;
+use super::{IM_END, THINK_END, THINK_START, TOOL_CALL_END, TOOL_CALL_START};
+
+/// The ids of the protocol's control tokens.
+#[derive(Clone, Copy, Debug)]
+struct Controls {
+    think_start: u32,
+    think_end: u32,
+    call_start: u32,
+    call_end: u32,
+    im_end: u32,
+}
+
+impl Controls {
+    fn of(tokenizer: &Qwen4Tokenizer) -> Result<Controls, ChatError> {
+        let id = |tag: &str| {
+            let ids = tokenizer.encode_with_specials(tag)?;
+            match ids[..] {
+                [id] => Ok(id),
+                _ => Err(ChatError::InvalidArtifact(format!(
+                    "{tag} is not one control token"
+                ))),
+            }
+        };
+        Ok(Controls {
+            think_start: id(THINK_START)?,
+            think_end: id(THINK_END)?,
+            call_start: id(TOOL_CALL_START)?,
+            call_end: id(TOOL_CALL_END)?,
+            im_end: id(IM_END)?,
+        })
+    }
+}
+
+/// A call's markup: its name and `(key, value)` texts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallMarkup<'a> {
+    pub name: &'a str,
+    pub parameters: Vec<(&'a str, &'a str)>,
+}
+
+/// `\r?\n` at the start of `text`: what follows it.
+fn after_newline(text: &str) -> Option<&str> {
+    text.strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix('\n'))
+}
+
+/// The first `>` at or after `from` that is followed by `\r?\n`: its
+/// position and where the text after the newline starts.
+fn tag_end(text: &str, from: usize) -> Option<(usize, usize)> {
+    let mut at = from;
+    while let Some(p) = text[at..].find('>') {
+        let gt = at + p;
+        if let Some(rest) = after_newline(&text[gt + 1..]) {
+            return Some((gt, text.len() - rest.len()));
+        }
+        at = gt + 1;
+    }
+    None
+}
+
+/// Reads the text between a `<tool_call>` id and its `</tool_call>` id as
+/// the reference does: `_TOOLCALL_RE.fullmatch` for the name and body, then
+/// `_PARAMETER_RE.finditer` over the body. `None` where the reference raises.
+pub fn parse_call_markup(text: &str) -> Option<CallMarkup<'_>> {
+    const FUNCTION: &str = "<function=";
+    let rest = after_newline(text)?.strip_prefix(FUNCTION)?;
+    let name_start = text.len() - rest.len();
+    // The body ends where the text's final `</function>\r?\n` starts.
+    let body_end = text
+        .strip_suffix("</function>\n")
+        .map(str::len)
+        .or_else(|| text.strip_suffix("</function>\r\n").map(str::len))?;
+    // The name is as short as it can be: up to the first `>\r?\n`.
+    let (gt, body_start) = tag_end(text, name_start)?;
+    if body_start > body_end {
+        return None;
+    }
+    Some(CallMarkup {
+        name: &text[name_start..gt],
+        parameters: parse_parameters(&text[body_start..body_end]),
+    })
+}
+
+/// `_PARAMETER_RE.finditer(body)`:
+/// `(?:^|\r?\n)<parameter=(.*?)>\r?\n(.*?)\r?\n</parameter>`.
+fn parse_parameters(body: &str) -> Vec<(&str, &str)> {
+    const OPEN: &str = "<parameter=";
+    const CLOSE: &str = "\n</parameter>";
+    let mut out = Vec::new();
+    let mut from = 0;
+    loop {
+        // The leftmost start at or after `from`: `<parameter=` at the text's
+        // own start, or right after a newline.
+        let mut search = from;
+        let key_start = loop {
+            let Some(p) = body[search..].find(OPEN) else {
+                break None;
+            };
+            let at = search + p;
+            if at == 0 || (at > from && body.as_bytes()[at - 1] == b'\n') {
+                break Some(at + OPEN.len());
+            }
+            search = at + 1;
+        };
+        let Some(key_start) = key_start else {
+            break;
+        };
+        // A match that fails here leaves every later start failing too: its
+        // key ends no earlier, so its value starts no earlier.
+        let Some((gt, value_start)) = tag_end(body, key_start) else {
+            break;
+        };
+        let Some(close) = body[value_start..].find(CLOSE) else {
+            break;
+        };
+        let close = value_start + close;
+        let mut value_end = close;
+        if value_end > value_start && body.as_bytes()[value_end - 1] == b'\r' {
+            value_end -= 1;
+        }
+        out.push((&body[key_start..gt], &body[value_start..value_end]));
+        from = close + CLOSE.len();
+    }
+    out
+}
+
+/// What the reference's `parse_assistant_response_ids` returns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedResponse {
+    pub reasoning_content: Option<String>,
+    pub content: Option<String>,
+    /// `(name, arguments object)` pairs.
+    pub tool_calls: Vec<(String, Json)>,
+}
+
+/// `json.loads(value)`, else the text.
+fn reference_value(raw: &str) -> Json {
+    json::parse_python_lenient(raw).unwrap_or_else(|_| Json::Str(raw.to_string()))
+}
+
+/// The reference's `parse_assistant_response_ids` over a complete body: the
+/// generation prompt's `<think>` (or `<think></think>`) and the generated
+/// ids. `Err` where the reference raises: an unclosed think block or tool
+/// call, or a block whose markup is not a call.
+pub fn parse_response_ids(
+    tokenizer: &Qwen4Tokenizer,
+    ids: &[u32],
+) -> Result<ParsedResponse, ChatError> {
+    let c = Controls::of(tokenizer)?;
+    let ids = match ids.iter().position(|&id| id == c.im_end) {
+        Some(end) => &ids[..end],
+        None => ids,
+    };
+    let invalid = |m: &str| ChatError::InvalidInput(format!("assistant response: {m}"));
+    let find = |id: u32, from: usize| ids[from..].iter().position(|&x| x == id).map(|p| from + p);
+    let decode = |range: std::ops::Range<usize>| tokenizer.decode(&ids[range]);
+
+    let mut reasoning = None;
+    let mut start = 0;
+    if ids.first() == Some(&c.think_start) {
+        let close = find(c.think_end, 1).ok_or_else(|| invalid("missing </think>"))?;
+        reasoning = Some(decode(1..close)?);
+        start = close + 1;
+    }
+    let first = find(c.call_start, start).unwrap_or(ids.len());
+    let prefix = decode(start..first)?;
+    let mut tool_calls = Vec::new();
+    let mut pos = first;
+    while pos < ids.len() {
+        let close = find(c.call_end, pos + 1).ok_or_else(|| invalid("missing </tool_call>"))?;
+        let text = decode(pos + 1..close)?;
+        let call = parse_call_markup(&text).ok_or_else(|| invalid("invalid tool-call markup"))?;
+        let arguments = arguments_object(
+            call.parameters
+                .iter()
+                .map(|(k, v)| (k.to_string(), reference_value(v))),
+        );
+        tool_calls.push((call.name.to_string(), arguments));
+        pos = find(c.call_start, close + 1).unwrap_or(ids.len());
+    }
+    Ok(ParsedResponse {
+        reasoning_content: reasoning,
+        content: (!prefix.is_empty()).then_some(prefix),
+        tool_calls,
+    })
+}
+
+/// Where the parser is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Reasoning,
+    Content,
+    /// Inside a `<tool_call>` block.
+    Block,
+    /// After a block, holding the text that follows it.
+    AfterBlock,
+}
+
+/// The streaming output parser for one Qwen4 response.
+pub struct OutputParser {
+    controls: Controls,
+    state: State,
+    /// Decodes the current span between control ids.
+    detok: Detokenizer,
+    /// The current block's bytes.
+    block: Vec<u8>,
+    /// Text after the last block, not yet known to be content.
+    gap: String,
+    /// The last block was a call.
+    after_call: bool,
+    ended: bool,
+    tools: Option<ToolSchemas>,
+    ids: Box<dyn CallIdSource>,
+    calls: usize,
+}
+
+impl std::fmt::Debug for OutputParser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputParser")
+            .field("state", &self.state)
+            .field("calls", &self.calls)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OutputParser {
+    /// A parser for the output of a prompt rendered with effort `thinks`
+    /// ([`super::ReasoningEffort::thinks`]); `tools` are the request's
+    /// ([`super::tool_schemas`]), `None` (or empty) when calls are not
+    /// parsed.
+    pub fn new(
+        tokenizer: &Qwen4Tokenizer,
+        thinks: bool,
+        tools: Option<ToolSchemas>,
+        ids: impl CallIdSource + 'static,
+    ) -> Result<OutputParser, ChatError> {
+        Ok(OutputParser {
+            controls: Controls::of(tokenizer)?,
+            state: if thinks {
+                State::Reasoning
+            } else {
+                State::Content
+            },
+            detok: Detokenizer::new(false),
+            block: Vec::new(),
+            gap: String::new(),
+            after_call: false,
+            ended: false,
+            tools: tools.filter(|t| !t.is_empty()),
+            ids: Box::new(ids),
+            calls: 0,
+        })
+    }
+
+    /// Feeds one generated id. An id past the vocabulary is refused
+    /// ([`ChatError::UnknownToken`]) and changes nothing.
+    pub fn push_token(
+        &mut self,
+        tokenizer: &Qwen4Tokenizer,
+        id: u32,
+    ) -> Result<ChatDelta, ChatError> {
+        let bytes = tokenizer
+            .token_bytes(id)
+            .ok_or(ChatError::UnknownToken(id))?;
+        let mut delta = ChatDelta::default();
+        if self.ended {
+            return Ok(delta);
+        }
+        let c = self.controls;
+        if id == c.im_end {
+            self.end_span(&mut delta);
+            self.ended = true;
+            return Ok(delta);
+        }
+        match self.state {
+            State::Reasoning if id == c.think_end => {
+                self.end_span(&mut delta);
+                self.state = State::Content;
+            }
+            State::Reasoning => delta.reasoning_content = self.detok.push_bytes(bytes),
+            State::Content | State::AfterBlock if id == c.call_start && self.tools.is_some() => {
+                self.end_span(&mut delta);
+                self.block.clear();
+                self.state = State::Block;
+            }
+            State::Content => delta.content = self.detok.push_bytes(bytes),
+            State::AfterBlock => {
+                let text = self.detok.push_bytes(bytes);
+                self.gap.push_str(&text);
+            }
+            State::Block if id == c.call_end => {
+                self.close_block(&mut delta);
+                self.state = State::AfterBlock;
+            }
+            State::Block => self.block.extend_from_slice(bytes),
+        }
+        Ok(delta)
+    }
+
+    /// Ends the span being decoded: bytes of an unfinished character become
+    /// U+FFFD, as the reference's decode of that span has them.
+    fn end_span(&mut self, delta: &mut ChatDelta) {
+        let tail = self.detok.finish();
+        match self.state {
+            State::Reasoning => delta.reasoning_content.push_str(&tail),
+            State::Content => delta.content.push_str(&tail),
+            State::AfterBlock => self.gap.push_str(&tail),
+            State::Block => {}
+        }
+    }
+
+    /// Gives out the text held after the last block, unless it is only
+    /// whitespace next to a call.
+    fn release_gap(&mut self, delta: &mut ChatDelta, before_call: bool) {
+        let gap = std::mem::take(&mut self.gap);
+        if !(py_strip(&gap).is_empty() && (self.after_call || before_call)) {
+            delta.content.push_str(&gap);
+        }
+    }
+
+    fn close_block(&mut self, delta: &mut ChatDelta) {
+        let text = String::from_utf8_lossy(&std::mem::take(&mut self.block)).into_owned();
+        let schemas = self
+            .tools
+            .as_ref()
+            .expect("blocks are read only with tools");
+        let call = parse_call_markup(&text)
+            .filter(|call| schemas.contains(call.name))
+            .map(|call| {
+                let arguments = arguments_object(
+                    call.parameters
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), schemas.convert(call.name, k, v))),
+                );
+                (call.name.to_string(), json::dumps_default(&arguments))
+            });
+        self.release_gap(delta, call.is_some());
+        match call {
+            Some((name, arguments)) => {
+                delta.tool_calls.push(ToolCall {
+                    index: self.calls,
+                    id: self.ids.call_id(self.calls),
+                    name,
+                    arguments,
+                });
+                self.calls += 1;
+                self.after_call = true;
+            }
+            None => {
+                delta.content.push_str(TOOL_CALL_START);
+                delta.content.push_str(&text);
+                delta.content.push_str(TOOL_CALL_END);
+                self.after_call = false;
+            }
+        }
+    }
+
+    /// Ends the response: flushes what is held and maps the finish reason.
+    pub fn finish(&mut self, cause: StopCause) -> (ChatDelta, FinishReason) {
+        let mut delta = ChatDelta::default();
+        self.end_span(&mut delta);
+        match self.state {
+            State::Block => {
+                self.release_gap(&mut delta, false);
+                let text = String::from_utf8_lossy(&std::mem::take(&mut self.block)).into_owned();
+                delta.content.push_str(TOOL_CALL_START);
+                delta.content.push_str(&text);
+            }
+            State::AfterBlock => self.release_gap(&mut delta, false),
+            State::Reasoning | State::Content => {}
+        }
+        self.ended = true;
+        self.state = State::AfterBlock;
+        (delta, finish_reason(cause, self.calls > 0))
+    }
+
+    /// Calls given out so far.
+    pub fn calls_emitted(&self) -> usize {
+        self.calls
+    }
+}

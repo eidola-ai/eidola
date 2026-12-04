@@ -1,10 +1,10 @@
 # eidola-engine-chat
 
-Prompt rendering, tokenization, and streaming output parsing (`reasoning_content` / `content` / `tool_calls`) for MiMo-V2.6 (`src/mimo/`), DeepSeek-V4.1 (`src/deepseek/`), and Qwen3.8/3.5 (`src/qwen/`). Shared root: `json`, `pysem`, `args`, `prompt`, `tokenizer`, `output`, `format`, `error`, `jinja`, `reasoning`, `tool_call`. AGPL-3.0-only.
+Prompt rendering, tokenization, and streaming output parsing (`reasoning_content` / `content` / `tool_calls`) for MiMo-V2.6 (`src/mimo/`), DeepSeek-V4.1 (`src/deepseek/`), Qwen3.8/3.5 (`src/qwen/`), and Qwen4 (`src/qwen4/`, `qwen4_*` tests; shares no module with `qwen`). Shared root: `json`, `pysem`, `args`, `prompt`, `tokenizer`, `output`, `format`, `error`, `jinja`, `reasoning`, `tool_call`. AGPL-3.0-only.
 
 ## Model artifacts and pinning
 
-- Load templates, tokenizers, and EOS configs from the measured model dir (never compile in/download) and enforce SHA-256 pins (`PINNED_*`, `DEEPSEEK_V4_1_*`, `QWEN3_8_*`, `QWEN3_5_*`).
+- Load templates, tokenizers, and EOS configs from the measured model dir (never compile in/download) and enforce SHA-256 pins (`PINNED_*`, `DEEPSEEK_V4_1_*`, `QWEN3_8_*`, `QWEN3_5_*`, `QWEN4_*`).
 - Format pins reject other formats' files; new revisions require updating the pin **and** regenerating fixtures.
 
 ## Request data is never a control token
@@ -25,12 +25,14 @@ Prompt rendering, tokenization, and streaming output parsing (`reasoning_content
 - **DeepSeek-V4.1:** code encoder (`src/deepseek/encoding.rs`), attaches `tools` to leading system turn, refuses images (`UnsupportedContent`), allows `｜DSML｜` self-overlap only, builds 99,092-class Engram map (`compressed_vocab`).
 - **Qwen3.8:** thinks unless `enable_thinking: false`; keeps reasoning unless `preserve_thinking: false`.
 - **Qwen3.5:** thinks **only** when `enable_thinking: true`; refuses `reasoning_effort`, `preserve_thinking`, `arguments: ""`; drops pre-last-user reasoning; reads inline `</think>`; formats scalars via Python `str()`.
+- **Qwen4:** not a `ChatFormat`; ports `encoding_qwen4.py` (not the compat Jinja) to segments, each tokenized alone (`Qwen4Tokenizer::encode_prompt`: specials only in scaffolding), on a `tiktoken`-exact BPE (`tiktoken.model`, no normalizer; 248,320 ids, all defined). Efforts `xhigh`/`high`/`low`/`off` only; refuses media and array/object tool-call ids. Its `OutputParser` splits at control-token **ids** (never re-encodes text).
 
 ## Output parsing and continuation
 
 - Parsers never panic, scan linearly, bound recursion (JSON 256, Python 200), are split-invariant, and emit strict JSON `arguments`; unclosed/undeclared tool blocks stay in `content`.
 - `src/args.rs` inverts the template (`parse(render(args)) == args`) for byte-exact KV history; SGLang's lossy rule (`ArgumentTyping::Sglang`) is test-only.
-- **Continuation:** MiMo only (`continue_final_message`), gated by `OutputParser::resumes_exactly_as_tokens`. DeepSeek-V4.1, Qwen3.8, and Qwen3.5 are never continuable (`resumes_exactly` is `false`).
+- **Continuation:** MiMo only (`continue_final_message`), gated by `OutputParser::resumes_exactly_as_tokens`. DeepSeek-V4.1, Qwen3.8, and Qwen3.5 are never continuable (`resumes_exactly` is `false`); nor is Qwen4.
+- **Qwen4 prefix rule:** the turn-extension rule and snapshot points are in `src/qwen4/mod.rs`, held by `tests/qwen4_prefix.rs`.
 
 ## Verification and fixtures
 
@@ -48,3 +50,4 @@ python -I dev/gen_float_repr_cases.py
 ```
 
 - DeepSeek/Qwen regenerate via `uv`: `dev/deepseek_gen_fixtures.py`, `dev/qwen_gen_template_fixtures.py` (`--format qwen3.5`), `dev/qwen_gen_vllm_fixtures.py`.
+- Qwen4 regenerates `tests/fixtures/qwen4/` with `dev/qwen4_gen_fixtures.py`, run in a disposable container (`dev/README.md`; override: `EIDOLA_QWEN4_MODEL_DIR`).
