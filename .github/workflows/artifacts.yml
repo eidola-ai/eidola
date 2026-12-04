@@ -725,6 +725,48 @@ jobs:
             --manifest artifact-manifest.json \
             || echo "::warning::the committed manifest does not record this billing image; the artifact-manifest job will fail"
 
+  # ── Provider cross-check (cheap ubuntu runner) ──────────────────────────────
+  # The independent check, using none of our measurement code, that every
+  # enclave identity this tree pins (the gateway's in artifact-manifest.json,
+  # each engine deployment's in releases/trust/engine-enclaves.json) is the
+  # one the platform provider's own tools compute and its signed statements
+  # state: each config's measured digest from the provider's CLI, each image's
+  # launch measurement from the provider's measurer (`cvmc measure`, SEV-SNP
+  # and TDX alike), the release and image manifests' digests, guest policy,
+  # zero ID key and zero RTMRs. See .github/scripts/provider-cross-check.sh.
+  #
+  # It runs wherever the manifests are meant to be current, which is where
+  # this workflow runs: the promotion PR, `main` and `v*` tags. A tag's
+  # release (release.yml) is created only once this job has passed, and
+  # sign-release.yml signs only a release that exists.
+  #
+  # It runs provider binaries, so it holds a read-only token, no OIDC token
+  # and no outputs: nothing but its pass or fail leaves it. Its files are
+  # fetched and verified in a step that runs none of them; the step that runs
+  # them holds no token and is the job's last, since a binary can write to the
+  # environment of the steps after it.
+  provider-cross-check:
+    name: Provider cross-check
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out the tree
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch and verify the provider's files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./.github/scripts/provider-cross-check.sh fetch "$RUNNER_TEMP/provider"
+
+      - name: Compare with the provider's own measurement
+        run: ./.github/scripts/provider-cross-check.sh compare "$RUNNER_TEMP/provider"
+
   # ── Engine pins, re-measured from the platform's images (cheap ubuntu) ──────
   # Every gateway build holds each engine pin's launch measurement to the
   # platform release manifest its config pins, vendored under
@@ -1291,6 +1333,7 @@ jobs:
       - oci-engine
       - oci-billing
       - engine-enclaves
+      - provider-cross-check
       - shipped-crate-tests
       - apple
       - linux-gui
@@ -1312,9 +1355,12 @@ jobs:
           fetch-depth: 0
 
       - name: Require every needed job to have succeeded
+        # The provider cross-check fails while the committed pins are stale,
+        # which is exactly when the manifest update below must be posted, so
+        # its verdict is required in this job's last step instead.
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: python3 -I scripts/require-needs-success.py
+        run: python3 -I scripts/require-needs-success.py --defer provider-cross-check
 
       - name: Install Rust toolchain
         run: rustup show
@@ -1322,8 +1368,8 @@ jobs:
       - name: Cache cargo registry and build artifacts # zizmor: ignore[cache-poisoning]
         # Skipped entirely on v* release tags so the release recomputes
         # measurements from a clean cargo state (no restore, no save) — leaving
-        # no shared-cache common mode with the independent `cvmc measure`
-        # cross-check in tinfoil-build.yml. save-if scopes writes to main
+        # no shared-cache common mode with the independent provider
+        # cross-check (`provider-cross-check`). save-if scopes writes to main
         # otherwise; this job only verifies the manifest and publishes nothing.
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1359,7 +1405,7 @@ jobs:
           # committed one with the built gateway's digest) and the enclave
           # measured from it. Nothing below reads the committed copies, and
           # both ship (the config is what the platform deploys and the
-          # release's HOST_DATA check hashes; the enclave file is the cli's
+          # provider cross-check measures; the enclave file is the cli's
           # trust-root input), so a stale copy beside a correct manifest
           # would otherwise pass.
           printf '%s\n' "$STAMPED_CONFIG" > /tmp/stamped-tinfoil-config.yml
@@ -1456,3 +1502,13 @@ jobs:
       - name: Fail on manifest mismatch
         if: steps.verify.outputs.match == 'false' || steps.materialize.outputs.committed == 'false'
         run: exit 1
+
+      - name: Require the provider cross-check to have succeeded
+        if: ${{ !cancelled() }}
+        env:
+          RESULT: ${{ needs.provider-cross-check.result }}
+        run: |
+          if [ "$RESULT" != success ]; then
+            echo "::error::the provider cross-check did not succeed (result: ${RESULT:-none}); this check cannot pass"
+            exit 1
+          fi

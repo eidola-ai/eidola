@@ -1371,7 +1371,7 @@ shim:
         assert_eq!(d.architecture, Architecture::MimoV26Flash);
         assert_eq!(
             d.cvm_version,
-            "0.15.4-rc.2+gpu@sha256:de67844398b970d5bbddd9ab42f7cded933b49d268ca0b7f8e86861b2e1f2094"
+            "0.15.6+gpu@sha256:7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11"
         );
         assert_eq!(d.env.prefix(), "ENGINE_");
         let m = &d.measured;
@@ -1577,7 +1577,7 @@ shim:
     fn cpu_deployment() -> (String, String) {
         let config = std::str::from_utf8(MIMO_CONFIG)
             .unwrap()
-            .replace("0.15.4-rc.2+gpu@", "0.15.4-rc.2@")
+            .replace("0.15.6+gpu@", "0.15.6@")
             .replace("gpus: 1\n", "")
             .replace("    runtime: nvidia\n", "")
             .replace("    gpus: all\n", "")
@@ -1624,7 +1624,7 @@ shim:
             check_deployment("config", config.as_bytes(), "sidecar", sidecar.as_bytes())
                 .unwrap_err()
         };
-        let gpu_image = config.replace("0.15.4-rc.2@", "0.15.4-rc.2+gpu@");
+        let gpu_image = config.replace("0.15.6@", "0.15.6+gpu@");
         assert!(refused(&gpu_image, &sidecar).contains("plain CPU image"));
         let gpus = config.replace("memory: 196608\n", "memory: 196608\ngpus: 1\n");
         assert!(refused(&gpus, &sidecar).contains("attaches no GPUs"));

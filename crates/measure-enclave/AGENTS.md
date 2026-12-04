@@ -9,14 +9,15 @@ Deterministic TEE launch-identity tools for Tinfoil firmware-less IGVM releases 
 
 ## Gateway (`measure-enclave`)
 
-- Computes SEV-SNP `MEASUREMENT` (`PAGE_INFO` chain, BSP-only VMSA), `HOST_DATA` (`sha256(deploy/gateway/tinfoil-config.yml)`), and `POLICY`; refuses `+gpu`.
+- Computes SEV-SNP `MEASUREMENT` (`PAGE_INFO` chain, BSP-only VMSA), `HOST_DATA` (SHA-256 of the gateway config's measured form: its canonical JSON from platform 0.15.5-rc.1 on, `eidola_common::platform_config`; `measured-config` prints it), and `POLICY`; refuses `+gpu`.
 - **Flow:** OCI digest → `deploy/gateway/tinfoil-config.yml` (`X@sha256:<manifest>`) → `releases/trust/server-enclave.json` (breaks CLI circular ref) → CLI/desktop builds → `artifact-manifest.json` (`.github/AGENTS.md`).
-- **Any edit to `deploy/gateway/tinfoil-config.yml` changes `HOST_DATA` / gateway identity.** Regenerate via `just update-manifest` — **release-time only, never in a feature PR**.
+- `eidola_common::platform_config` reproduces the provider's YAML→JSON translation (`tinfoil-config` `yamlconfig`) and refuses any spelling its YAML reader might take differently (anchors, tags, `yes`, `010`, `1_0`, unquoted decimals where an integer goes): quote or respell. Its schema must follow the provider's when a `cvm-version` bump moves it; the fixture test in `eidola-common/tests/fixtures/platform-config/` holds it to `tinfoil container config` output, and CI's provider cross-check to the CLI itself.
+- **Any edit to a value in `deploy/gateway/tinfoil-config.yml` changes `HOST_DATA` / gateway identity** (comments and layout do not). Regenerate via `just update-manifest` — **release-time only, never in a feature PR**.
 - `scripts/artifact-manifest.sh` re-hashes cached files; CI passes `--verify-attestations`.
 
 ## Shared IGVM and TDX rules
 
-- `MRTD` accumulates `MEM.PAGE.ADD` + `MR.EXTEND` (2 MiB zero pages → 512 4 KiB pages); `MRCONFIGID` = `sha256(tinfoil-config.yml) ‖ 16 zero bytes`.
+- `MRTD` accumulates `MEM.PAGE.ADD` + `MR.EXTEND` (2 MiB zero pages → 512 4 KiB pages); `MRCONFIGID` = SHA-256 of the measured config ‖ 16 zero bytes.
 - Both TEEs refuse unmeasured/shared page data and host-filled parameter areas outside `VpCount` / `MemoryMap`.
 - `cvm-version` (`X@sha256:<manifest>`, or `+gpu` for `cuda`) must match manifest, image hash, and recomputed digest.
 

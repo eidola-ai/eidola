@@ -1,0 +1,58 @@
+# deploy/engine/qwen3.8-27b/b200x1/tinfoil-config.yml as it stood when the deployments moved to platform release 0.15.6.
+cvm-version: 0.15.6+gpu@sha256:7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11
+cpus: 24
+memory: 196608
+gpus: 1
+
+models:
+  - name: "weights"
+    repo: "Qwen/Qwen3.8-27B-FP8@c3a462cc3d38cf351f3b26cbd763469eeb74ef81"
+    mpk: "eb71be46ee520ce64401fb88b7d2b34ccb383bdaa8e56a85f9c7c1d31e9b8e14_30890057728_b9f97056-df6a-592f-a2a0-6e8998548668"
+    schema: 1
+
+networks:
+  egress:
+    egress: open
+
+containers:
+  - name: "eidola-server-engine"
+    image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:ce4c9cafffbaf0d06ac30977980231e845c975cd83c565b3a6acff83028b8a8f"
+    runtime: nvidia
+    models: ["weights"]
+    gpus: all
+    networks:
+      - egress
+    secrets:
+      - ENGINE_GATEWAY_TOKEN
+      - ENGINE_OTEL_EXPORTER_OTLP_ENDPOINT
+      - ENGINE_OTEL_EXPORTER_OTLP_HEADERS
+    env:
+      - EIDOLA_ENV_PREFIX: "ENGINE_"
+      - ENGINE_MODEL_ID: "4fc667ee21b46b0f7127370ea42c8766988e62433a7737b7eb434f77b93035e1"
+      - ENGINE_WEIGHTS_DIR: "/tinfoil/models/weights"
+      - ENGINE_WEIGHTS_SHA256: "4fc667ee21b46b0f7127370ea42c8766988e62433a7737b7eb434f77b93035e1"
+      - ENGINE_WEIGHTS_STORAGE: "verified-readonly"
+      - ENGINE_EXECUTOR: "cuda"
+      - ENGINE_BIND_ADDR: "0.0.0.0:8080"
+      - ENGINE_KV_BLOCK_SIZE: "16"
+      - ENGINE_KV_DEVICE_BYTES: "123480309760"
+      - ENGINE_KERNELS_DIR: "/opt/eidola/kernels"
+      - ENGINE_CUDA_GRAPHS: "on"
+      - ENGINE_GPU_CC: "required"
+      - ENGINE_MAX_MODEL_LEN: "262144"
+      - ENGINE_MAX_SEQS: "64"
+      - ENGINE_MAX_BATCHED_TOKENS: "2048"
+      - ENGINE_MAX_PREFILL_CHUNK: "256"
+      - ENGINE_DRAFT_TOKENS: "3"
+      - ENGINE_MAX_REQUESTS: "64"
+      - ENGINE_PREFIX_CACHE: "true"
+      - ENGINE_CACHE_IDLE_TTL_SECS: "900"
+      - ENGINE_CACHE_MAX_AGE_SECS: "7200"
+      - ENGINE_KV_HOST_BYTES: "68719476736"
+
+shim:
+  upstream-port: 8080
+  paths:
+    - /v1/chat/completions
+    - /v1/engine/info
+    - /healthz

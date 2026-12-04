@@ -1,11 +1,13 @@
 # Tinfoil Container configuration for eidola-server-gateway.
 #
-# The SHA-256 of this file is the HOST_DATA of every SEV-SNP report the
-# enclave produces: the host passes it at launch, and the guest refuses to
-# boot unless it hashes the config it was given to that value. Clients pin
-# it beside the launch digest of the release image `cvm-version` names, so
-# any change here — image digest, a variable, the secrets' names, resource
-# allocation — is a different server identity.
+# The SHA-256 of this config's measured form, the canonical JSON the platform
+# translates it to (`tinfoil container config`, or `measured-config` here), is
+# the HOST_DATA of every SEV-SNP report the enclave produces: the host passes
+# it at launch, and the guest refuses to boot unless it hashes the config it
+# was given to that value. Clients pin it beside the launch digest of the
+# release image `cvm-version` names, so any change to what this says — image
+# digest, a variable, the secrets' names, resource allocation — is a
+# different server identity; comments and layout are not measured.
 #
 # What this file says is what a client can hold the gateway to without
 # trusting the operator: the code it runs and how that code is set up.
@@ -27,11 +29,11 @@
 # After building, run `just update-manifest` to stamp in the current digests
 # and recompute the enclave record.
 
-# Platform release 0.15.4-rc.2 was rebuilt from source on 2026-11-20 and every
+# Platform release 0.15.6 was rebuilt from source on 2026-12-04 and every
 # published file was byte-identical (docs/contributing/
 # rebuilding-platform-images.md). Rebuild again, and update this note, when
 # the version below changes.
-cvm-version: 0.15.4-rc.2@sha256:689c945f62d8f8507d5051dfdc97abc019e7ea5c9cc153557fe8b6850db45dc2
+cvm-version: 0.15.6@sha256:4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d
 cpus: 2
 memory: 8192
 

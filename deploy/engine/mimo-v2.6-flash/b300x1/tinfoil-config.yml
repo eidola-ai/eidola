@@ -2,11 +2,14 @@
 # MiMo-V2.6-Flash (weights 2a94a85c…, models/mimo/mimo-v2.6-flash.toml) on
 # one NVIDIA B300, Intel TDX.
 #
-# The SHA-256 of this file is the deployment's MRCONFIGID: the guest refuses
-# to boot under any other config, and the gateway pins that hash beside the
-# MRTD of the release image `cvm-version` names (releases/trust/
-# engine-enclaves.json, from `measure-engine-enclaves`). Any change here is a
-# different engine identity, and needs a re-measure and a gateway release.
+# The SHA-256 of this config's measured form, the canonical JSON the platform
+# translates it to (`tinfoil container config`, or `measured-config` here), is
+# the deployment's MRCONFIGID: the guest refuses to boot under any other
+# config, and the gateway pins that hash beside the MRTD of the release image
+# `cvm-version` names (releases/trust/engine-enclaves.json, from
+# `measure-engine-enclaves`). Any change to what it says is a different engine
+# identity, and needs a re-measure and a gateway release; comments and layout
+# are not measured.
 #
 # Secrets are organisation-scoped and reach a container by their own names,
 # so the node's carry a prefix: `EIDOLA_ENV_PREFIX` names it, and the node
@@ -15,11 +18,11 @@
 # headers its telemetry goes to (empty, it exports none); none is measured,
 # so setting or rotating one changes no identity.
 #
-# Platform release 0.15.4-rc.2+gpu was rebuilt from source on 2026-11-20 and every
+# Platform release 0.15.6+gpu was rebuilt from source on 2026-12-04 and every
 # published file was byte-identical (docs/contributing/
 # rebuilding-platform-images.md). Rebuild again, and update this note, when
 # the version below changes.
-cvm-version: 0.15.4-rc.2+gpu@sha256:de67844398b970d5bbddd9ab42f7cded933b49d268ca0b7f8e86861b2e1f2094
+cvm-version: 0.15.6+gpu@sha256:7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11
 cpus: 24
 memory: 196608
 gpus: 1

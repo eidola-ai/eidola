@@ -162,7 +162,7 @@ fn main() {
                 "server-enclave.json tdx.policy",
             );
             let mrconfigid = get_hex_str(identity, "mrconfigid", 96);
-            // MRCONFIGID is the config's SHA-256 and sixteen zero bytes.
+            // MRCONFIGID is the measured config's SHA-256 and sixteen zero bytes.
             let (hash, rest) = mrconfigid.split_at(64);
             if rest != "0".repeat(32) {
                 panic!(

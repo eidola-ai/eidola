@@ -2,8 +2,8 @@
 # Runs inside the builder container as `builder`. Args: list of nix attrs to build.
 set -Eeuo pipefail
 export USER=builder PATH="$HOME/.nix-profile/bin:$PATH"
-tag=v0.15.4-rc.2
-commit=0663ad9e0e72dd675a9846fd2e1d831109b3637b
+tag=v0.15.6
+commit=dcdd74d3872c9dda6e6b59054c705839634260d0
 src="$HOME/cvmimage"
 if [ ! -d "$src" ]; then
   git -c credential.helper= clone --quiet --branch "$tag" https://github.com/tinfoilsh/cvmimage.git "$src"

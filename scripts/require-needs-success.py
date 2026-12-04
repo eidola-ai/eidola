@@ -14,6 +14,10 @@ Exit 0 only if the context names at least one job and every job's `result`
 is `success`; otherwise print each job that did not succeed and exit 1. A
 malformed or empty context is a failure, never a pass.
 
+`--defer JOB` (repeatable) lets the named job's result through, so steps
+that must run whatever it reports still run; the named job must be in the
+context, and the calling job must check its result itself in a later step.
+
 Python 3 standard library only.
 """
 
@@ -22,8 +26,11 @@ import os
 import sys
 
 
-def verdict(raw):
-    """Return (ok, lines) for a `needs` context serialized as JSON."""
+def verdict(raw, deferred=()):
+    """Return (ok, lines) for a `needs` context serialized as JSON.
+
+    A job in `deferred` passes whatever its result, but must be present.
+    """
     try:
         needs = json.loads(raw)
     except (TypeError, ValueError) as err:
@@ -32,19 +39,37 @@ def verdict(raw):
         return False, ["the needs context names no job"]
     lines = []
     ok = True
+    for job in sorted(set(deferred) - set(needs)):
+        ok = False
+        lines.append(f"error: {job}: deferred but not in the needs context")
     for job in sorted(needs):
         entry = needs[job]
         result = entry.get("result") if isinstance(entry, dict) else None
         if result == "success":
             lines.append(f"ok: {job}: success")
+        elif job in deferred:
+            shown = result if isinstance(result, str) else "no result"
+            lines.append(f"ok: {job}: {shown} (deferred to a later step)")
         else:
             ok = False
             lines.append(f"error: {job}: {result if isinstance(result, str) else 'no result'}")
     return ok, lines
 
 
+def parse_args(argv):
+    """Return the jobs named by `--defer JOB`; anything else is an error."""
+    deferred = []
+    args = iter(argv)
+    for arg in args:
+        job = next(args, None) if arg == "--defer" else None
+        if not job:
+            raise SystemExit(f"usage: require-needs-success.py [--defer JOB]... (bad argument: {arg})")
+        deferred.append(job)
+    return deferred
+
+
 def main():
-    ok, lines = verdict(os.environ.get("NEEDS_JSON"))
+    ok, lines = verdict(os.environ.get("NEEDS_JSON"), parse_args(sys.argv[1:]))
     for line in lines:
         print(line, file=sys.stdout if line.startswith("ok:") else sys.stderr)
     if not ok:

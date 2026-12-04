@@ -3,14 +3,14 @@
     "2a94a85c36b9d4d29ef733142091f88853fcce4d9f3ca4a1725dbfabab7f1dec": [
       {
         "config": "deploy/engine/mimo-v2.6-flash/b300x1/tinfoil-config.yml",
-        "config_sha256": "bd7476206896f7f39c3791f96e46927147da7e43b82c9d5f3f4a7a3e561d513e",
-        "cvm_version": "0.15.4-rc.2+gpu@sha256:de67844398b970d5bbddd9ab42f7cded933b49d268ca0b7f8e86861b2e1f2094",
+        "config_sha256": "30df035a2a312795aa05f908cc9f8bd33532067573292a08de9dcee7cb48ff89",
+        "cvm_version": "0.15.6+gpu@sha256:7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11",
         "pin": {
           "expected_gpus": 1,
           "platform": {
             "tdx": {
-              "mrconfigid": "bd7476206896f7f39c3791f96e46927147da7e43b82c9d5f3f4a7a3e561d513e00000000000000000000000000000000",
-              "mrtd": "5d4ccd0da195adf465c058a101a9c1330550a6b0bb18461a4dd3d124bfcb07326a7217bb2957f07c9b0f3641eb784de5",
+              "mrconfigid": "30df035a2a312795aa05f908cc9f8bd33532067573292a08de9dcee7cb48ff8900000000000000000000000000000000",
+              "mrtd": "788d62bfa4e9c5e5091a1d9113523d008eb867c649f38497785b0289f3ea0235fb96ebe091c85d792d017a62acc80c17",
               "policy": {
                 "cached_keys": "true",
                 "dynamic_platform": "true",
@@ -45,14 +45,14 @@
     "4fc667ee21b46b0f7127370ea42c8766988e62433a7737b7eb434f77b93035e1": [
       {
         "config": "deploy/engine/qwen3.8-27b/b200x1/tinfoil-config.yml",
-        "config_sha256": "0af80af87443eb13e0f833902f25ef724e3f9452759d85a8eb4d9a7aacedc804",
-        "cvm_version": "0.15.4-rc.2+gpu@sha256:de67844398b970d5bbddd9ab42f7cded933b49d268ca0b7f8e86861b2e1f2094",
+        "config_sha256": "3f701a804650ac43c09c7ce194c54e7839c1c2853545b084a66c5725b2fbfdd9",
+        "cvm_version": "0.15.6+gpu@sha256:7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11",
         "pin": {
           "expected_gpus": 1,
           "platform": {
             "tdx": {
-              "mrconfigid": "0af80af87443eb13e0f833902f25ef724e3f9452759d85a8eb4d9a7aacedc80400000000000000000000000000000000",
-              "mrtd": "5d4ccd0da195adf465c058a101a9c1330550a6b0bb18461a4dd3d124bfcb07326a7217bb2957f07c9b0f3641eb784de5",
+              "mrconfigid": "3f701a804650ac43c09c7ce194c54e7839c1c2853545b084a66c5725b2fbfdd900000000000000000000000000000000",
+              "mrtd": "788d62bfa4e9c5e5091a1d9113523d008eb867c649f38497785b0289f3ea0235fb96ebe091c85d792d017a62acc80c17",
               "policy": {
                 "cached_keys": "true",
                 "dynamic_platform": "true",
@@ -88,14 +88,14 @@
     "b6e06fb21d798d6fd4c165e268c23bea65ad52776342c1b004c0caab062ead27": [
       {
         "config": "deploy/engine/qwen3.5-2b/cpu16/tinfoil-config.yml",
-        "config_sha256": "a0b3fb23b0b2ea028fce65b34504d5026a42939ef15249694d617a3c7fb00910",
-        "cvm_version": "0.15.4-rc.2@sha256:689c945f62d8f8507d5051dfdc97abc019e7ea5c9cc153557fe8b6850db45dc2",
+        "config_sha256": "d6e7b9fa0bb7847f84dadcee182ab293653bdae1638dada340325c5475b972e6",
+        "cvm_version": "0.15.6@sha256:4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d",
         "pin": {
           "platform": {
             "sev_snp": {
               "guest_policy": "0x30133",
-              "host_data": "a0b3fb23b0b2ea028fce65b34504d5026a42939ef15249694d617a3c7fb00910",
-              "measurement": "cea56f9f4f8440ae96e6e6528a7571f4179a062e7a0919b1021c98dd3bc9f44eeeda321568407130745f80057533c015"
+              "host_data": "d6e7b9fa0bb7847f84dadcee182ab293653bdae1638dada340325c5475b972e6",
+              "measurement": "34980d382ad1235b0d5a6a2da6c99d384c787445e9436f46dc348ce4f62a001e551c073acd691c6926da0b70c20202a7"
             }
           }
         },

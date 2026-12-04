@@ -1,0 +1,96 @@
+# Every kind of value the translation writes, in the spellings it accepts.
+cvm-version: 0.15.6+gpu@sha256:7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11
+cpus: 8
+memory: 65536
+gpus: 2
+security:
+  include-config-in-attestation: true
+  allow-unencrypted-nvlink: false
+cvm-network:
+  inbound-ports: [443, 8443]
+networks:
+  internal:
+  egress:
+    egress: open
+  restricted:
+    egress: allowlist
+    allow:
+      - "api.example.com"
+      - 'cdn.example.org'
+models:
+  - name: weights
+    repo: "Example/Model@0123456789abcdef0123456789abcdef01234567"
+    mpk: "eee99436c0728ab949c899b7104e8bc1a81aa2c14fcf6d80f170a6c31b60f5d7_4571279360_b697a1c0-7107-5382-89e4-75583db025a6"
+    schema: 2
+volumes:
+  - name: data
+    size: 10G
+    owner: "1000:1000"
+attested-keys:
+  - id: signing
+    key: ed25519
+    uid: 1000
+    gid: 1000
+containers:
+  - name: "app"
+    image: "ghcr.io/example/app@sha256:bb32f88665c43f4e41bef50f3df45b9a013f0c2de34a1928dabde510b3955bef"
+    provenance:
+      github:
+        repository: example/app
+        repository_id: 123456789
+        workflow: release.yml
+        ref: refs/tags/v1.2.3
+        commit: 4f1c2d3e5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d
+    runtime: nvidia
+    gpus: all
+    cpus: 2.5
+    memory: 4g
+    command: ["serve", "--port", "8080"]
+    entrypoint:
+      - /bin/app
+    working_dir: /srv
+    user: "1000:1000"
+    models: ["weights"]
+    keys: [signing]
+    persistent_volumes: ["data:/data"]
+    networks: [egress, internal]
+    secrets:
+      - APP_TOKEN
+    env:
+      - APP_TOKEN
+      - PORT: 8080
+      - DEBUG: false
+      - NAME: plain text
+      - QUOTED: "with \"quotes\", a tab\t, é and  "
+      - SINGLE: 'it''s'
+      - EMPTY: ""
+      - FOLDED: >
+          folded
+          text
+    tmpfs:
+      /run: size=64m
+    read_only: true
+    pids_limit: 512
+    stop_timeout: 30
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/bin/app", "health"]
+      interval: 30s
+      retries: 3
+  - name: sidecar
+    image: "ghcr.io/example/sidecar@sha256:ce4c9cafffbaf0d06ac30977980231e845c975cd83c565b3a6acff83028b8a8f"
+    runtime: nvidia
+    gpus: 1
+    networks: [internal]
+shim:
+  upstream-port: 8080
+  upstream-container: app
+  paths:
+    - /v1/*
+    - /healthz
+  origins: ["https://example.com"]
+  rate-limit: 0.5
+  rate-burst: 10
+  authenticated: true
+  authenticated-endpoints: [/v1/*]
+  publish-attestation: true
