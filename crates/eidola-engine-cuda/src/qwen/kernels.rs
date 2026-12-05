@@ -11,32 +11,12 @@
 //! kernel body is written for and returns the grid: a pure function of the row count and
 //! the widths, tested without a device. A launch over no rows launches nothing.
 
-use eidola_engine::sampling::Stream;
-
 use super::abi::*;
-use super::attention::Fa2Args;
-pub use crate::sampler::AcceptLaunch;
-use crate::{CudaError, Result};
-
-/// One sample launch over device rows (`super::sampler`): for each of `num_rows` sample
-/// rows at `rows` (`SampleRow`s), the processed distribution over the first `n` logits of
-/// its logit row into `probs[r · n ..]` (f64) and, with `draw`, a token drawn from it with
-/// that stream into `tokens[r]` (a greedy row takes the argmax), through a work area of
-/// `super::sampler::sample_work_bytes(num_rows)` bytes at `work`. Non-finite logits raise
-/// `STATUS_NON_FINITE` in `status`.
-#[derive(Clone, Copy, Debug)]
-pub struct SampleArgs {
-    pub logits: u64,
-    pub logits_stride: u64,
-    pub n: u32,
-    pub rows: u64,
-    pub num_rows: u32,
-    pub draw: Option<Stream>,
-    pub probs: u64,
-    pub tokens: u64,
-    pub status: u64,
-    pub work: u64,
-}
+use crate::Result;
+pub use crate::deltanet::{DN_SHORT_RUN, dn_norm_grid, dn_prep_grid, dn_rec_grid};
+use crate::fa2_d256::Fa2Args;
+use crate::grid::{MAX_GRID_X, MAX_GRID_Y, ensure, items_grid, refuse, rows_grid};
+pub use crate::qwen_sampler::{AcceptLaunch, SampleArgs};
 
 /// The kernel families of the forward.
 ///
@@ -93,27 +73,11 @@ pub trait QwenKernels {
     unsafe fn copy_rows(&self, p: &CopyParams) -> Result<()>;
     /// The device sampler ([`SampleArgs`]).
     unsafe fn sample(&self, a: &SampleArgs) -> Result<()>;
-    /// Chain acceptance (`super::sampler::QwenSampler::accept`), its `scratch` a work
-    /// area of `super::sampler::accept_work_bytes(num_rows)` bytes.
+    /// Chain acceptance (`crate::qwen_sampler::QwenSampler::accept`), its `scratch` a
+    /// work area of `crate::qwen_sampler::accept_work_bytes(num_rows)` bytes.
     unsafe fn accept(&self, a: &AcceptLaunch) -> Result<()>;
     /// One FA2 head-dim-256 pass and its merge (the fast profile's attention).
     unsafe fn fa2(&self, a: &Fa2Args) -> Result<()>;
-}
-
-fn refuse(what: &str) -> CudaError {
-    CudaError::new(format!("qwen kernel: {what}"))
-}
-
-fn ensure(ok: bool, what: &str) -> Result<()> {
-    if ok { Ok(()) } else { Err(refuse(what)) }
-}
-
-/// The driver's grid limit in y.
-const MAX_GRID_Y: u32 = 65_535;
-
-fn rows_grid(x: u32, rows: u32) -> Result<[u32; 3]> {
-    ensure(rows <= MAX_GRID_Y, "rows past the grid's y limit")?;
-    Ok([x.max(1), rows, 1])
 }
 
 const ELEMENT: u32 = 256;
@@ -126,13 +90,6 @@ const QUANT_ROWS: u32 = 4;
 /// CTAs the quantiser has at [`QUANT_ROWS`] rows a CTA from which it takes that many;
 /// below, a CTA a row, so a decode-size launch spreads over as many CTAs as it has rows.
 const QUANT_GROUPED_CTAS: u32 = 1024;
-
-/// The driver's grid limit in x.
-const MAX_GRID_X: u32 = 0x7fff_ffff;
-
-/// Positions a run of the recurrence's short form stages at once (`kDnChunk`): a launch
-/// whose runs average at most this many takes the short form.
-pub const DN_SHORT_RUN: usize = 8;
 
 /// The grouped row copy's grid: a block an item, the groups' items in order. Checks
 /// the groups' count, each non-empty group's width and arrays, and the status word.
@@ -256,15 +213,6 @@ pub fn norm_is_fused(p: &NormParams) -> bool {
 /// units take a CTA each.
 pub const NORM_WARP_MAX: u32 = 1024;
 const NORM_ITEMS: u32 = 8;
-
-/// A grid of `items` a warp each, `per` a CTA, numbered row by row over x.
-fn items_grid(items: u64, per: u32, what: &str) -> Result<[u32; 3]> {
-    let x = u32::try_from(items.div_ceil(u64::from(per)))
-        .ok()
-        .filter(|&x| x <= MAX_GRID_X)
-        .ok_or_else(|| refuse(what))?;
-    Ok([x.max(1), 1, 1])
-}
 
 pub fn quant_grid(p: &QuantParams) -> Result<[u32; 3]> {
     ensure(p.x != 0 && p.codes != 0 && p.scales != 0, "quant: null")?;
@@ -422,92 +370,6 @@ pub fn attention_grid(p: &AttnParams) -> Result<[u32; 3]> {
     ensure(p.scale.is_finite(), "attention: scale")?;
     rows_grid(p.q_heads, p.rows)
 }
-
-pub fn dn_prep_grid(p: &DnPrepParams) -> Result<[u32; 3]> {
-    ensure(
-        [
-            p.conv_in,
-            p.window,
-            p.ab,
-            p.conv_w,
-            p.exp_a_log,
-            p.dt_bias,
-            p.q,
-            p.k,
-            p.v,
-            p.beta,
-            p.alpha,
-        ]
-        .iter()
-        .all(|&a| a != 0),
-        "dn prep: null",
-    )?;
-    ensure(p.k_dim == KEY_DIM, "dn prep: key dim 128")?;
-    ensure(
-        p.k_heads > 0 && p.v_heads.is_multiple_of(p.k_heads) && p.v_dim > 0,
-        "dn prep: heads",
-    )?;
-    ensure(p.reserved == 0, "dn prep: reserved")?;
-    rows_grid(p.k_heads, p.positions)
-}
-
-/// Value columns a block of the recurrence computes (`kDnCols`): block `x` runs sequence
-/// `x / slices` over columns `DN_COLS · (x % slices) ..` of value head `y`.
-const DN_COLS: u32 = 32;
-
-pub fn dn_rec_grid(p: &DnRecParams) -> Result<[u32; 3]> {
-    ensure(
-        [p.seqs, p.q, p.k, p.v, p.beta, p.alpha, p.out]
-            .iter()
-            .all(|&a| a != 0),
-        "dn rec: null",
-    )?;
-    ensure(p.k_dim == KEY_DIM, "dn rec: key dim 128")?;
-    ensure(
-        p.v_dim > 0 && p.v_dim <= BLOCK_THREADS,
-        "dn rec: value dim at most 128",
-    )?;
-    ensure(
-        p.k_heads > 0 && p.v_heads.is_multiple_of(p.k_heads),
-        "dn rec: heads",
-    )?;
-    ensure(p.reserved == 0, "dn rec: reserved")?;
-    ensure(p.v_heads <= MAX_GRID_Y, "dn rec: heads")?;
-    let slices = p.v_dim.div_ceil(DN_COLS);
-    let x = p
-        .seq_count
-        .max(1)
-        .checked_mul(slices)
-        .ok_or_else(|| refuse("dn rec: sequences"))?;
-    Ok([x, p.v_heads, 1])
-}
-
-pub fn dn_norm_grid(p: &DnNormParams) -> Result<[u32; 3]> {
-    ensure(
-        p.o != 0 && p.z != 0 && p.weight != 0 && p.out != 0,
-        "dn norm: null",
-    )?;
-    ensure(
-        p.v_heads > 0 && p.v_dim > 0 && p.z_stride >= p.v_heads * p.v_dim,
-        "dn norm: widths",
-    )?;
-    ensure(
-        p.v_dim <= BLOCK_THREADS,
-        "dn norm: value dim at most 128 (a thread per staged value)",
-    )?;
-    ensure(
-        p.eps.is_finite() && p.eps > 0.0 && p.reserved == 0,
-        "dn norm: epsilon",
-    )?;
-    items_grid(
-        u64::from(p.v_heads) * u64::from(p.rows),
-        DN_NORM_ITEMS,
-        "dn norm: heads",
-    )
-}
-
-/// Heads the gated norm takes a CTA, a warp each (`kDnNormItems`).
-const DN_NORM_ITEMS: u32 = BLOCK_THREADS / 32;
 
 /// The widening: a thread eight consecutive elements of a row (`kWidenPer`).
 pub fn widen_grid(p: &WidenParams) -> Result<[u32; 3]> {
@@ -861,36 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn gated_norm_widen_and_small_gemm_grids() {
-        let dn = DnNormParams {
-            o: 8,
-            z: 8,
-            weight: 8,
-            out: 8,
-            rows: 2048,
-            v_heads: 48,
-            v_dim: 128,
-            z_stride: 6144,
-            eps: 1e-6,
-            reserved: 0,
-        };
-        // A warp a (row, head), four a CTA.
-        assert_eq!(dn_norm_grid(&dn).unwrap(), [24_576, 1, 1]);
-        assert_eq!(
-            dn_norm_grid(&DnNormParams { rows: 1, ..dn }).unwrap(),
-            [12, 1, 1]
-        );
-        assert_eq!(
-            dn_norm_grid(&DnNormParams {
-                rows: 1,
-                v_heads: 6,
-                z_stride: 768,
-                ..dn
-            })
-            .unwrap(),
-            [2, 1, 1]
-        );
-        assert!(dn_norm_grid(&DnNormParams { v_dim: 129, ..dn }).is_err());
+    fn widen_and_small_gemm_grids() {
         let w = WidenParams {
             x: 8,
             out: 8,
@@ -937,44 +770,5 @@ mod tests {
             [1, 17, 1]
         );
         assert!(small_gemm_tiled_grid(&LinearParams { x: 8, ..ab }).is_err());
-    }
-
-    #[test]
-    fn deltanet_grids_hold_the_compiled_key_dim() {
-        let rec = DnRecParams {
-            seqs: 8,
-            q: 8,
-            k: 8,
-            v: 8,
-            beta: 8,
-            alpha: 8,
-            out: 8,
-            seq_count: 5,
-            k_heads: 16,
-            v_heads: 48,
-            k_dim: 128,
-            v_dim: 128,
-            ..DnRecParams::default()
-        };
-        assert_eq!(dn_rec_grid(&rec).unwrap(), [20, 48, 1]);
-        assert_eq!(
-            dn_rec_grid(&DnRecParams { v_dim: 64, ..rec }).unwrap(),
-            [10, 48, 1]
-        );
-        assert_eq!(
-            dn_rec_grid(&DnRecParams { v_dim: 33, ..rec }).unwrap(),
-            [10, 48, 1]
-        );
-        assert_eq!(
-            dn_rec_grid(&DnRecParams {
-                seq_count: 0,
-                ..rec
-            })
-            .unwrap(),
-            [4, 48, 1]
-        );
-        assert!(dn_rec_grid(&DnRecParams { k_dim: 64, ..rec }).is_err());
-        assert!(dn_rec_grid(&DnRecParams { v_dim: 256, ..rec }).is_err());
-        assert!(dn_rec_grid(&DnRecParams { v_heads: 47, ..rec }).is_err());
     }
 }

@@ -48,7 +48,7 @@ Verified (`tests/qwen4_engine.rs`, `tests/qwen4_memory.rs`), on the synthetic fi
 | `eidola-engine-chat` | `src/qwen4/` (the encoding, reasoning efforts, parsers); `tests/qwen4_*`; `tests/fixtures/qwen4/`; `dev/qwen4_*` |
 | `eidola-engine-cpu` | `src/qwen4/` (`Qwen4CpuExecutor`, its state layout, `Qwen4DenseOracle`); with Qwen3.8, the shared `src/state.rs` (state buffers and slot tails) and the indexer width in `src/pool.rs`; `tests/qwen4_engine.rs`, `tests/qwen4_memory.rs`, `tests/qwen4_common/` |
 | `eidola-engine-kernels` | `csrc/qwen4_*` and their `kernels.json` entries; `tests/qwen4_*` |
-| `eidola-engine-cuda` | `src/qwen4/`; `oracle/qwen4_*`; `tests/qwen4_*`; `examples/qwen4_*`; `scripts/qwen4_*` |
+| `eidola-engine-cuda` | `src/qwen4/`; with Qwen3.8, the shared root `profile.rs`, `memory.rs`, `pools.rs`, `live_state.rs`, `rungs.rs`, `deltanet.rs`, `qwen_sampler.rs`, `fa2_d256.rs` and `grid.rs`; `oracle/qwen4_*`; `tests/qwen4_*`; `examples/qwen4_*`; `scripts/qwen4_*` |
 | `eidola-server-engine` | the Qwen4 arms in `lib.rs`, `cuda.rs`, `model.rs`, `pipeline.rs`; `tests/qwen4*.rs` |
 | `models/`, `deploy/engine/` | a catalog row and a one-B200 deployment, when the engine serves it |
 

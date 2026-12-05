@@ -20,10 +20,11 @@
 
 use eidola_engine::spec::NULL_BLOCK;
 
-use super::abi::DnSeq;
-use crate::mimo::attention::{AttnRequest, HostPlan, PassCaps, Reduction};
+use crate::deltanet::DnSeq;
+use crate::fa2_d256::{Fa2Geometry, Fa2Pass, SPLIT_KEYS, fa2_plan, own_passes};
+use crate::mimo::attention::{AttnRequest, PassCaps};
 use crate::sampler::SampleRow;
-use crate::{CudaError, Result, narrow};
+use crate::{CudaError, Result};
 
 /// The row-copy launches' buffer tables (`eidola_copy_rows` takes eight buffers of one
 /// row width). A launch's items name these indices; the program binds each to its
@@ -188,37 +189,6 @@ pub struct StepPlan {
 
 // ---- shapes ----
 
-/// Qwen3.8's FA2 split: every query's keys are reduced in chunks of this many absolute
-/// positions (from each group's first key), each chunk a work item of its own and the
-/// chunks merged in order, so a row at key `p` merges chunks `0 ..= p / SPLIT_KEYS`
-/// whether it is decoded or prefilled. At a decode step a row's attention is then as many
-/// CTAs as it has chunks, each walking at most `SPLIT_KEYS` keys (MiMo's plan splits at
-/// 1,024). A multiple of the 64-key tile.
-pub const SPLIT_KEYS: u32 = 512;
-
-/// Keys a forward row's partial rows are counted at for FA2's scratch: the scratch holds
-/// one partial row per this many positions of every forward row, or a decode rung's rows
-/// at [`SPLIT_KEYS`], whichever is more ([`partial_rows`]). A prefill pass whose rows need
-/// more (long positions at the shorter chunk) is cut into passes that fit.
-pub const PARTIAL_KEYS: u32 = 1024;
-
-/// One FA2 launch of an attention: its reservation, and the first query row its merge
-/// writes (0 for a pass that is its attention's only one).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fa2Pass {
-    pub caps: PassCaps,
-    pub out_row: u32,
-}
-
-/// An FA2 launch's geometry: query heads per KV head, the page size, and the partial
-/// rows the scratch holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fa2Geometry {
-    pub group_size: u32,
-    pub page_size: u32,
-    pub partial_rows: u32,
-}
-
 /// What every launch of one attention takes as counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttnShape {
@@ -274,38 +244,6 @@ pub struct Geo {
     pub table_width: usize,
     pub target: Fa2Geometry,
     pub drafter: Fa2Geometry,
-}
-
-/// The FA2 plan of `requests` at [`SPLIT_KEYS`], in passes whose partial rows fit the
-/// scratch.
-pub fn fa2_plan(requests: &[AttnRequest], g: &Fa2Geometry) -> Result<HostPlan> {
-    HostPlan::with_split_keys(
-        requests,
-        g.group_size,
-        g.page_size,
-        Reduction::Split,
-        g.partial_rows,
-        super::attention::MAX_TILE,
-        SPLIT_KEYS,
-    )
-}
-
-/// An eager attention's reservations: exactly its plan's own passes.
-fn own_passes(plan: &HostPlan) -> Result<Vec<Fa2Pass>> {
-    plan.passes()
-        .iter()
-        .map(|p| {
-            let shape = p.shape(plan)?;
-            Ok(Fa2Pass {
-                caps: PassCaps {
-                    shape,
-                    work_items: shape.grid,
-                    pages: narrow(p.indices.len(), "pages")?,
-                },
-                out_row: p.q_rows.start,
-            })
-        })
-        .collect()
 }
 
 fn attn_shape(a: &AttnRows, geo: &Geo, g: &Fa2Geometry) -> Result<AttnShape> {
@@ -796,51 +734,14 @@ pub fn pack(p: &StepPlan, layout: &Layout, geo: &Geo) -> Result<Vec<u32>> {
     Ok(w)
 }
 
-/// A request over `rows` consecutive queries ending at key index `last` (relative
-/// positions), its pages `page(j)` for every page index of keys `0 ..= last`.
-pub fn request(
-    q_start: u32,
-    rows: u32,
-    last: u32,
-    page_size: u32,
-    page: &mut dyn FnMut(u32) -> u32,
-) -> AttnRequest {
-    let kv_len = last + 1;
-    AttnRequest {
-        q_start,
-        qo_len: rows,
-        pages: (0..kv_len.div_ceil(page_size)).map(page).collect(),
-        kv_start: 0,
-        kv_len,
-    }
-}
-
-/// The page every key of a padding request reads: the pad block (target) or its first
-/// row (drafter), which no table maps.
-pub fn pad_page(pad_block: u32, page_size: u32, block_size: u32) -> u32 {
-    if page_size == 1 {
-        u32::try_from(super::attention::drafter_page(pad_block, 0, block_size))
-            .expect("a page id within the pool")
-    } else {
-        pad_block
-    }
-}
-
 /// `NULL_BLOCK` as a table word.
 pub const NULL: u32 = NULL_BLOCK;
-
-/// The partial rows FA2's scratch holds for forwards of `rows` query rows and decode
-/// rungs of `decode_rows`, every row reaching `positions`: a forward row's at one per
-/// [`PARTIAL_KEYS`] positions or a rung row's at one per [`SPLIT_KEYS`], the more of the
-/// two. A rung's attention is one pass; an eager forward's takes as many as its rows need.
-pub fn partial_rows(rows: u32, decode_rows: u32, positions: u32) -> u32 {
-    rows.saturating_mul(positions.div_ceil(PARTIAL_KEYS).max(1))
-        .max(decode_rows.saturating_mul(positions.div_ceil(SPLIT_KEYS).max(1)))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fa2_d256::{MAX_TILE, PARTIAL_KEYS, partial_rows, request};
+    use crate::mimo::attention::Reduction;
 
     fn geo(fast: bool) -> Geo {
         let g = |page_size| Fa2Geometry {
@@ -1027,7 +928,7 @@ mod tests {
             4,
             600,
             2200,
-            super::super::attention::MAX_TILE,
+            MAX_TILE,
             SPLIT_KEYS,
         )
         .expect("caps");
@@ -1100,21 +1001,5 @@ mod tests {
         // The scratch sized as the executor sizes it holds a decode rung in one pass.
         assert!(partial_rows(2048, 256, 32_769) >= 256 * 32_769u32.div_ceil(SPLIT_KEYS));
         assert!(partial_rows(2048, 256, 32_769) >= 2048 * 32_769u32.div_ceil(PARTIAL_KEYS));
-    }
-
-    #[test]
-    fn drafter_requests_count_keys_from_position_one() {
-        // A drafter row at s = 9 sees positions 1 ..= 9: nine relative keys, one page each.
-        let mut pages = Vec::new();
-        let r = request(0, 1, 8, 1, &mut |j| {
-            pages.push(j + 1);
-            j + 1
-        });
-        assert_eq!(r.kv_len, 9);
-        assert_eq!(r.pages.len(), 9);
-        assert_eq!(pages.first(), Some(&1));
-        assert_eq!(pages.last(), Some(&9));
-        assert_eq!(pad_page(5, 1, 4), 40);
-        assert_eq!(pad_page(5, 4, 4), 5);
     }
 }
