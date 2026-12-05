@@ -12,14 +12,13 @@
 # What this file says is what a client can hold the gateway to without
 # trusting the operator: the code it runs and how that code is set up.
 # Everything that only says which of the operator's services the gateway
-# uses (the database, telemetry, the keys it checks the account service's
-# authorizations under), and the key that encrypts issuer keys at rest, is
-# a secret: named here, its value supplied at deployment and never
-# committed. Those services are trusted as their operator is, whatever they
-# are configured with, so no value of theirs is measured, and one release
-# can be deployed against another set of them, a staging one, unchanged.
-# The one exception is where clients find the account service
-# (`GATEWAY_ACCOUNTS_BASE_URL`), measured because clients are sent there.
+# uses (the database, telemetry, the account service it sends clients to,
+# the keys it checks that service's authorizations under), and the key that
+# encrypts issuer keys at rest, is a secret: named here, its value supplied
+# at deployment and never committed. Those services are trusted as their
+# operator is, whatever they are configured with, so no value of theirs is
+# measured, and one release can be deployed against another set of them, a
+# staging one, unchanged.
 # Secrets are organisation-scoped and reach a container by their own names,
 # so each component's carry its prefix: `EIDOLA_ENV_PREFIX` names it, and the
 # gateway reads every variable under it.
@@ -48,10 +47,11 @@ networks:
 
 containers:
   - name: "eidola-server-gateway"
-    image: "ghcr.io/eidola-ai/eidola-server-gateway@sha256:bb32f88665c43f4e41bef50f3df45b9a013f0c2de34a1928dabde510b3955bef"
+    image: "ghcr.io/eidola-ai/eidola-server-gateway@sha256:028f7c4eae10692c4237988e9fa2f9fbffc76ee1807da7f6bc8d9c6f502adc14"
     networks:
       - egress
     secrets:
+      - GATEWAY_ACCOUNTS_BASE_URL
       - GATEWAY_CREDENTIAL_MASTER_KEY
       - GATEWAY_DATABASE_URL
       - GATEWAY_ENGINE_TOKEN
@@ -61,9 +61,6 @@ containers:
     env:
       - EIDOLA_ENV_PREFIX: "GATEWAY_"
       - GATEWAY_BIND_ADDR: "0.0.0.0:8080"
-      # Where clients find the account service (`GET /v1/accounts`). Measured,
-      # so a client reaches the account service the attested gateway names.
-      - GATEWAY_ACCOUNTS_BASE_URL: "https://accounts.eidola.ai"
 
 shim:
   upstream-port: 8080
