@@ -72,7 +72,7 @@ use eidola_engine_model::qwen4::ngram::advance_context;
 use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model};
 
 use super::abi::{HIDDEN_MAX, TAPS_MAX};
-use super::cutlass::bf16_kind_in;
+use super::cutlass::{bf16_form_in, bf16_kind_in};
 use super::device::Qwen4Device;
 use super::weights::{Bf16W, BlockW, DevWeights, LayerW, MixerW};
 use crate::deltanet::KEY_DIM;
@@ -339,7 +339,7 @@ fn check_fast(w: &DevWeights, splits: &[((u32, u32), u32)]) -> Result<usize> {
         sfb: 0,
         alpha: 1.0,
     };
-    GemmKind::Bf16.check(&args(&w.head))?;
+    bf16_form_in(splits, w.head.n, w.head.k, true).check(&args(&w.head))?;
     let mut width = 0;
     for b in linears(w) {
         let kind = bf16_kind_in(splits, b.n, b.k);
@@ -471,6 +471,22 @@ fn linear_shapes(c: &Qwen4Config, drafting: bool) -> Vec<(u32, u32)> {
         v.extend(mixer(false));
     }
     v
+}
+
+/// Each BF16 projection the fast profile runs, as its weight's shape `(n, k)` and its
+/// GEMM form on the split shapes `splits` ([`bf16_form_in`]): the linears of
+/// [`linear_shapes`] at BF16 rows, then the head at f32 rows.
+pub fn fast_bf16_forms(
+    c: &Qwen4Config,
+    splits: &[((u32, u32), u32)],
+    drafting: bool,
+) -> Vec<((u32, u32), GemmKind)> {
+    let head = (n32(c.vocab_size), n32(c.hidden_size));
+    linear_shapes(c, drafting)
+        .into_iter()
+        .map(|(n, k)| ((n, k), bf16_form_in(splits, n, k, false)))
+        .chain([(head, bf16_form_in(splits, head.0, head.1, true))])
+        .collect()
 }
 
 /// f32 values a row of the widest split product takes among `shapes` on `splits`

@@ -57,26 +57,29 @@ use eidola_engine_cuda::qwen4::abi::{
 };
 use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_SWAP_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::{
-    Bf16Route, EXPERT_ROW_ALIGN, ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind, bf16_route,
-    counts_of_ends, groups_params,
+    BF16_SPLITS, Bf16Route, EXPERT_ROW_ALIGN, ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind,
+    bf16_route, counts_of_ends, groups_params,
 };
+use eidola_engine_cuda::qwen4::executor::fast_bf16_forms;
 use eidola_engine_cuda::qwen4::kernels::{
-    NARROW_ROWS, Qwen4Moe, Qwen4Narrow, Qwen4Skinny, moe_groups_grid, quant_gather_grid,
-    quant_gather_groups_grid,
+    NARROW_ROWS, Qwen4Moe, Qwen4Narrow, Qwen4Skinny, SKINNY_ROWS, moe_groups_grid,
+    quant_gather_grid, quant_gather_groups_grid,
 };
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
+use eidola_engine_model::qwen4::Qwen4Config;
 use qwen4_common::{Lcg, bits, setup};
 
 // ---- host checks ----
 
 /// The BF16 projections' shapes `(n, k)` with BF16 output (or, the head, f32), and
 /// those whose f32 parts their consumer sums, with their splits: every shape of the
-/// released model's fast BF16 path.
+/// released model's fast BF16 path ([`BF16_FORMS`]), and two of other widths.
 const BF16_OUT_SHAPES: [(u32, u32); 11] = [
     (12352, 2048),
-    (10240, 2048),
     (9856, 2048),
     (8192, 256),
+    // Shapes the released model does not have.
+    (10240, 2048),
     (256, 128),
     // The MoE's stacked weight, padded to a multiple of 8 rows.
     (1288, 2048),
@@ -92,6 +95,83 @@ const BF16_OUT_SHAPES: [(u32, u32); 11] = [
     (248_320, 2048),
 ];
 const SPLIT_SHAPES: [((u32, u32), u32); 2] = [((2048, 4096), 4), ((260, 8192), 16)];
+
+/// Every BF16 projection of the released model's fast path, as its weight's shape and
+/// the GEMM form the executor runs it on: the weight's own, BF16 rows or split parts,
+/// and the head's f32 rows.
+const BF16_FORMS: [((u32, u32), GemmKind); 11] = [
+    ((12352, 2048), GemmKind::Bf16Out),
+    ((9856, 2048), GemmKind::Bf16Out),
+    ((8192, 256), GemmKind::Bf16Out),
+    ((1288, 2048), GemmKind::Bf16Out),
+    ((2048, 512), GemmKind::Bf16Out),
+    ((8192, 2048), GemmKind::Bf16Out),
+    ((2048, 2048), GemmKind::Bf16Out),
+    ((256, 8192), GemmKind::Bf16Out),
+    ((248_320, 2048), GemmKind::Bf16),
+    ((2048, 4096), GemmKind::Bf16Split(4)),
+    ((260, 8192), GemmKind::Bf16Split(16)),
+];
+
+/// The released model's configuration.
+fn released() -> Qwen4Config {
+    Qwen4Config::from_json_bytes(
+        include_bytes!("../../eidola-engine-model/tests/data/qwen4-35b-a3b.config.json"),
+        "qwen4-35b-a3b.config.json",
+    )
+    .unwrap()
+}
+
+/// [`BF16_FORMS`] lists exactly the shapes and forms the executor runs on the released
+/// model, drafting or not, and the production instance of each form takes every row
+/// count the skinny GEMM serves, as the skinny GEMM does.
+#[test]
+fn the_bf16_form_table_is_the_executors() {
+    let c = released();
+    let drafting = fast_bf16_forms(&c, &BF16_SPLITS, true);
+    for (form, why) in BF16_FORMS
+        .iter()
+        .map(|f| (f, "not a form the executor runs"))
+        .chain(drafting.iter().map(|f| (f, "missing from the table")))
+    {
+        assert!(
+            BF16_FORMS.contains(form) && drafting.contains(form),
+            "{form:?}: {why}"
+        );
+    }
+    for form in fast_bf16_forms(&c, &BF16_SPLITS, false) {
+        assert!(drafting.contains(&form), "{form:?}");
+    }
+    // The production GEMMs' own tests take every shape.
+    for (shape, form) in BF16_FORMS {
+        assert!(
+            BF16_OUT_SHAPES.contains(&shape) || SPLIT_SHAPES.contains(&(shape, form.splits())),
+            "{shape:?}"
+        );
+    }
+    for ((n, k), form) in BF16_FORMS {
+        for rows in 1..=SKINNY_ROWS {
+            let args = GemmArgs {
+                m: rows,
+                n,
+                k,
+                a: 0,
+                b: 0,
+                d: 0,
+                sfa: 0,
+                sfb: 0,
+                alpha: 1.0,
+            };
+            form.check(&args)
+                .unwrap_or_else(|e| panic!("{n}x{k} {form:?} at {rows} rows: {e}"));
+            assert_eq!(
+                bf16_route(form, n, k, rows),
+                Bf16Route::Skinny,
+                "{n}x{k} {form:?} at {rows} rows"
+            );
+        }
+    }
+}
 
 /// The route of each projection shape is a function of its form and the row count
 /// alone, by the bands: the skinny GEMM to 8 rows, the swapped instance of the form to
@@ -846,15 +926,23 @@ fn scales(g: &mut Lcg, n: usize, base: f32) -> Vec<f32> {
 }
 
 fn same(what: &str, got: &[u8], want: &[u8]) {
-    assert_eq!(got.len(), want.len(), "{what}: lengths");
-    if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
-        panic!(
-            "{what}: byte {i} of {} differs: {:#04x}, want {:#04x}",
-            got.len(),
-            got[i],
-            want[i]
-        );
+    if let Some(f) = differs(what, got, want) {
+        panic!("{f}");
     }
+}
+
+/// Where `got` differs from `want`, named by `what`.
+fn differs(what: &str, got: &[u8], want: &[u8]) -> Option<String> {
+    if got.len() != want.len() {
+        return Some(format!("{what}: {} bytes, want {}", got.len(), want.len()));
+    }
+    let i = got.iter().zip(want).position(|(a, b)| a != b)?;
+    Some(format!(
+        "{what}: byte {i} of {} differs: {:#04x}, want {:#04x}",
+        got.len(),
+        got[i],
+        want[i]
+    ))
 }
 
 /// What an output byte holds where nothing was written.
@@ -1498,14 +1586,18 @@ fn skinny_gemm_equals_the_production_gemm() {
         let mut g = Lcg(0x5c1);
         let mut checked = 0usize;
         let mut reordered_differs = 0usize;
-        // Every shape the skinny GEMM serves, in every form the fast profile runs it on:
-        // BF16 out (where the production instance takes `n`), the f32 product, one
-        // split's parts, and the shape's own split's parts.
-        let shapes = BF16_OUT_SHAPES
-            .iter()
-            .map(|&s| (s, None))
-            .chain(SPLIT_SHAPES.iter().map(|&(s, splits)| (s, Some(splits))));
-        for ((n, k), splits) in shapes {
+        // Every shape the skinny GEMM serves, in the form the executor runs it on
+        // (`BF16_FORMS`); a form either GEMM refuses, or a run whose bytes differ, is a
+        // failure naming its shape, reported with every other shape's.
+        let mut failures: Vec<String> = Vec::new();
+        for ((n, k), production) in BF16_FORMS {
+            // The skinny GEMM's `out_f32` and splits, and the bytes of an element.
+            let (out_f32, s, width) = match production {
+                GemmKind::Bf16Out => (0, 1, 2),
+                GemmKind::Bf16 => (1, 1, 4),
+                GemmKind::Bf16Split(s) => (1, s, 4),
+                kind => panic!("{kind:?} is not a BF16 projection's form"),
+            };
             let (nu, ku) = (n as usize, k as usize);
             let mut mem = Mem::new(gpu);
             let a = bits(&g.bf16s(rows_max * ku, 2.0));
@@ -1513,6 +1605,10 @@ fn skinny_gemm_equals_the_production_gemm() {
             let (_, a_addr) = mem.put(&le(&a, u16::to_le_bytes));
             let (_, b_addr) = mem.put(&le(&b, u16::to_le_bytes));
             for &(rows, first) in &runs {
+                let what = format!(
+                    "{arch:?} skinny {production:?} {n}x{k}: rows {first}..{}",
+                    first + rows
+                );
                 let x = a_addr + (first * ku * 2) as u64;
                 let args = |d| GemmArgs {
                     m: u32::try_from(rows).unwrap(),
@@ -1525,63 +1621,57 @@ fn skinny_gemm_equals_the_production_gemm() {
                     sfb: 0,
                     alpha: 1.0,
                 };
-                let params = |out, out_f32, splits| SkinnyParams {
+                let params = |out| SkinnyParams {
                     x,
                     w: b_addr,
                     out,
                     rows: u32::try_from(rows).unwrap(),
                     n,
                     k,
-                    splits,
+                    splits: s,
                     out_f32,
                     reserved: 0,
                 };
-                // (form, the production instance, the skinny GEMM's `out_f32` and splits,
-                // bytes an element).
-                let mut forms: Vec<(&str, GemmKind, u32, u32, usize)> = Vec::new();
-                if n.is_multiple_of(8) {
-                    forms.push(("BF16 out", GemmKind::Bf16Out, 0, 1, 2));
-                }
-                forms.push(("f32", GemmKind::Bf16, 1, 1, 4));
-                forms.push(("one split", GemmKind::Bf16Split(1), 1, 1, 4));
-                if let Some(s) = splits {
-                    forms.push(("split parts", GemmKind::Bf16Split(s), 1, s, 4));
-                }
-                for (form, production, out_f32, s, width) in forms {
-                    let bytes = s as usize * rows * nu * width;
-                    let (want_i, want_addr) = mem.put(&vec![SENTINEL; bytes]);
-                    // SAFETY: `rows` rows of A from `first`, the weight, the output's
-                    // `bytes` (`s` arrays of `rows · n` for the parts).
-                    unsafe {
-                        match production {
-                            GemmKind::Bf16Out => out_gemm.launch(gpu, &args(want_addr)),
-                            GemmKind::Bf16 => f32_gemm.launch(gpu, &args(want_addr)),
-                            _ => split.launch_splits(gpu, s, &args(want_addr)),
-                        }
+                let bytes = s as usize * rows * nu * width;
+                let (want_i, want_addr) = mem.put(&vec![SENTINEL; bytes]);
+                // SAFETY: `rows` rows of A from `first`, the weight, the output's `bytes`
+                // (`s` arrays of `rows · n` for the parts).
+                let ran = unsafe {
+                    match production {
+                        GemmKind::Bf16Out => out_gemm.launch(gpu, &args(want_addr)),
+                        GemmKind::Bf16 => f32_gemm.launch(gpu, &args(want_addr)),
+                        _ => split.launch_splits(gpu, s, &args(want_addr)),
                     }
-                    .unwrap();
-                    let (got_i, got_addr) = mem.put(&vec![SENTINEL; bytes]);
-                    // SAFETY: as above, into a buffer of its own.
-                    unsafe { skinny.skinny(gpu, &params(got_addr, out_f32, s)) }.unwrap();
-                    same(
-                        &format!(
-                            "{arch:?} skinny {form} {n}x{k}: rows {first}..{}",
-                            first + rows
-                        ),
-                        &mem.read(got_i),
-                        &mem.read(want_i),
-                    );
-                    checked += 1;
-                    if out_f32 == 1 {
-                        let (re_i, re_addr) = mem.put(&vec![SENTINEL; bytes]);
-                        // SAFETY: as above.
-                        unsafe { skinny.skinny_reordered(gpu, &params(re_addr, out_f32, s)) }
-                            .unwrap();
-                        reordered_differs += usize::from(mem.read(re_i) != mem.read(want_i));
-                    }
+                };
+                if let Err(e) = ran {
+                    failures.push(format!("{what}: the production GEMM refused it: {e}"));
+                    continue;
+                }
+                let (got_i, got_addr) = mem.put(&vec![SENTINEL; bytes]);
+                // SAFETY: as above, into a buffer of its own.
+                if let Err(e) = unsafe { skinny.skinny(gpu, &params(got_addr)) } {
+                    failures.push(format!("{what}: the skinny GEMM refused it: {e}"));
+                    continue;
+                }
+                let want = mem.read(want_i);
+                match differs(&what, &mem.read(got_i), &want) {
+                    Some(f) => failures.push(f),
+                    None => checked += 1,
+                }
+                if out_f32 == 1 {
+                    let (re_i, re_addr) = mem.put(&vec![SENTINEL; bytes]);
+                    // SAFETY: as above.
+                    unsafe { skinny.skinny_reordered(gpu, &params(re_addr)) }.unwrap();
+                    reordered_differs += usize::from(mem.read(re_i) != want);
                 }
             }
         }
+        assert!(
+            failures.is_empty(),
+            "{arch:?}: {} skinny GEMM runs failed ({checked} equal the production GEMM):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
         assert!(
             reordered_differs > 0,
             "{arch:?}: the reordered K gave the production bytes in every case"

@@ -40,6 +40,17 @@ pub fn bf16_kind_in(splits: &[((u32, u32), u32)], n: u32, k: u32) -> GemmKind {
     }
 }
 
+/// The GEMM form of the fast BF16 projection of a weight `(n, k)` on the split shapes
+/// `splits`: the f32 instance for a consumer of f32 rows (`out_f32`, the head), else the
+/// weight's own ([`bf16_kind_in`]).
+pub fn bf16_form_in(splits: &[((u32, u32), u32)], n: u32, k: u32, out_f32: bool) -> GemmKind {
+    if out_f32 {
+        GemmKind::Bf16
+    } else {
+        bf16_kind_in(splits, n, k)
+    }
+}
+
 /// The kernel a fast BF16 projection runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bf16Route {

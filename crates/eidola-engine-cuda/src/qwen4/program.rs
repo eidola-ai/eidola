@@ -25,7 +25,9 @@ use super::super::abi::{
     NgramGateParams, NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams,
     SwigluQuantParams,
 };
-use super::super::cutlass::{ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_kind_in};
+use super::super::cutlass::{
+    ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_form_in, bf16_kind_in,
+};
 use super::super::list::{
     Gather, ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_layer, partials_per_query,
 };
@@ -1054,9 +1056,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             // SAFETY: `rows` rows of `x` and of `out` at the weight's widths.
             return unsafe { self.dev.linear(&p, None) };
         }
-        match (out_f32, self.kind_of(w)) {
-            (true, _) => unsafe { self.dev.q4_gemm_bf16(&p, GemmKind::Bf16) },
-            (false, GemmKind::Bf16Split(1)) => {
+        match bf16_form_in(&self.cfg.bf16_splits, w.n, w.k, out_f32) {
+            GemmKind::Bf16Split(1) => {
                 p.out = self.s(B::Parts);
                 p.out_f32 = 1;
                 let r = RoundParams {
@@ -1075,11 +1076,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     self.dev.round(&r)
                 }
             }
-            (false, GemmKind::Bf16Split(_)) => Err(CudaError::new(
+            GemmKind::Bf16Split(_) => Err(CudaError::new(
                 "a split projection's consumer reads its parts (`project`)",
             )),
             // SAFETY: `rows` rows of `x` and of `out` at the weight's widths.
-            (false, kind) => unsafe { self.dev.q4_gemm_bf16(&p, kind) },
+            kind => unsafe { self.dev.q4_gemm_bf16(&p, kind) },
         }
     }
 
