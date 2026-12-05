@@ -1701,7 +1701,6 @@ async fn real_qwen4_serves_what_the_executor_computes() {
         let exec = eidola_server_engine::cuda::prepare_qwen4(
             &model,
             &sizing,
-            &cache,
             &kernels_dir,
             kv_device_bytes,
             kv_host_bytes,

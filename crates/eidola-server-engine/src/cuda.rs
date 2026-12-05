@@ -1023,10 +1023,11 @@ pub type Qwen4Pools = QwenPools;
 /// ([`derive_qwen_pools`]) with Qwen4's numbers. With `B` the block size, `k` =
 /// `DRAFT_TOKENS` and `S` = `MAX_SEQS`:
 ///
-/// * the **state pool** gets `1 + S × (2 + P)` buffers, `P` = 1 with the prefix cache
-///   (`eidola_common::engine_deployment::sparse_moe_state_buffers`): the zero state; per
-///   seat its base and the one fresh buffer a step may store for it; and one snapshot a
-///   seat, reclaimed least recently used first;
+/// * the **state pool** gets `1 + S + max(S / 4, 16)` buffers
+///   (`eidola_common::engine_deployment::sparse_moe_state_buffers`): the zero state, a base
+///   per seat, and a margin shared by every seat for the fresh buffers a step writes when a
+///   cache entry holds a base and for the prefix cache's snapshots, reclaimed least recently
+///   used first;
 /// * every **KV group** gets what is left, `floor((kv_device_bytes − state bytes) / K)`
 ///   blocks, `K` the bytes of one block of every group together (`sparse_moe_kv_block_bytes`:
 ///   BF16 K and V of the target's attention layers and their indexer keys and, drafting,
@@ -1042,10 +1043,9 @@ pub fn derive_qwen4_pools(
     dims: &SparseMoeDims,
     kv_device_bytes: u64,
     sizing: &Sizing,
-    cache: &CacheConfig,
 ) -> Result<Qwen4Pools, BootError> {
     let overflow = || BootError(format!("{} overflows the KV sizing", env::KV_DEVICE_BYTES));
-    let states = sparse_moe_state_buffers(sizing, cache);
+    let states = sparse_moe_state_buffers(sizing);
     let state_buffers = u32::try_from(states)
         .ok()
         .filter(|&n| n <= i32::MAX as u32)
@@ -1131,7 +1131,6 @@ pub fn derive_qwen4_host_pools(
 pub fn qwen4_config(
     qwen4: &Qwen4Config,
     sizing: &Sizing,
-    cache: &CacheConfig,
     kv_device_bytes: u64,
     kv_host_bytes: u64,
     graphs: CudaGraphs,
@@ -1153,7 +1152,7 @@ pub fn qwen4_config(
         )));
     }
     let dims = qwen4_dims(qwen4);
-    let pools = derive_qwen4_pools(&dims, kv_device_bytes, sizing, cache)?;
+    let pools = derive_qwen4_pools(&dims, kv_device_bytes, sizing)?;
     let host = derive_qwen4_host_pools(&dims, kv_host_bytes, sizing, pools)?;
     Ok(Qwen4CudaExecutorConfig {
         block_size: sizing.kv_block_size,
@@ -1271,7 +1270,6 @@ impl Qwen4Prepared {
 pub fn prepare_qwen4(
     model: &LoadedModel,
     sizing: &Sizing,
-    cache: &CacheConfig,
     kernels_dir: &Path,
     kv_device_bytes: u64,
     kv_host_bytes: u64,
@@ -1284,7 +1282,6 @@ pub fn prepare_qwen4(
     let config = qwen4_config(
         qwen4.config(),
         sizing,
-        cache,
         kv_device_bytes,
         kv_host_bytes,
         graphs,
@@ -2461,11 +2458,14 @@ mod tests {
         }
     }
 
-    /// The pools follow the documented rule: `1 + S × (2 + P)` state buffers with one
-    /// snapshot a seat, and every KV group what the budget leaves beside them in blocks of
-    /// every group together, less the pad blocks. At the committed deployment's sizing: 769
-    /// buffers of 66,191,360 bytes and blocks of 433,152 (16 positions of 20,480 bytes of K
-    /// and V and 3,200 of indexer keys; the drafter's 2,048 and 320, and a 16,384-byte tap).
+    /// The pools follow the documented rule: `1 + S + max(S / 4, 16)` state buffers, a base
+    /// a seat and a shared margin, and every KV group what the budget leaves beside them in
+    /// blocks of every group together, less the pad blocks. At the committed deployment's
+    /// sizing: 321 buffers of 66,191,360 bytes and blocks of 433,152 (16 positions of 20,480
+    /// bytes of K and V and 3,200 of indexer keys; the drafter's 2,048 and 320, and a
+    /// 16,384-byte tap), 144,300 of them drafting and 164,970 of 378,880 not; and its 64 GiB
+    /// host tier in the same mix, 118,400 blocks and 263 buffers drafting, 135,360 and 263
+    /// not.
     #[test]
     fn qwen4_pools_follow_the_documented_rule() {
         let dims = qwen4_dims(&qwen4_released());
@@ -2479,24 +2479,30 @@ mod tests {
             max_requests: 256,
         };
         let budget = 78u64 << 30;
-        let pools = derive_qwen4_pools(&dims, budget, &sizing, &cache(true)).unwrap();
-        assert_eq!(pools.state_buffers, 1 + 256 * 3);
+        let pools = derive_qwen4_pools(&dims, budget, &sizing).unwrap();
+        assert_eq!(pools.state_buffers, 1 + 256 + 64);
         let block = 16 * (20_480 + 3_200) + 16 * (2_048 + 320) + 16_384;
         assert_eq!(block, 433_152);
-        let states = 769 * 66_191_360u64;
+        let states = 321 * 66_191_360u64;
         // Less the pad block.
         assert_eq!(u64::from(pools.kv_blocks), (budget - states) / block - 1);
-        assert_eq!(pools.kv_blocks, 75_840);
+        assert_eq!(pools.kv_blocks, 144_300);
+        let host_tier = 64u64 << 30;
+        let host = derive_qwen4_host_pools(&dims, host_tier, &sizing, pools).unwrap();
+        assert_eq!((host.kv_blocks, host.state_buffers), (118_400, 263));
         let undrafted = Sizing {
             draft_tokens: 0,
             ..sizing
         };
-        let pools = derive_qwen4_pools(&dims, budget, &undrafted, &cache(false)).unwrap();
-        assert_eq!(pools.state_buffers, 1 + 256 * 2);
+        let pools = derive_qwen4_pools(&dims, budget, &undrafted).unwrap();
+        assert_eq!(pools.state_buffers, 321);
         assert_eq!(
             u64::from(pools.kv_blocks),
-            (budget - 513 * 66_191_360) / (16 * (20_480 + 3_200)) - 1
+            (budget - 321 * 66_191_360) / (16 * (20_480 + 3_200)) - 1
         );
+        assert_eq!(pools.kv_blocks, 164_970);
+        let host = derive_qwen4_host_pools(&dims, host_tier, &undrafted, pools).unwrap();
+        assert_eq!((host.kv_blocks, host.state_buffers), (135_360, 263));
     }
 
     /// The gateway's shared minimums are exactly the least budgets the node accepts, device
@@ -2526,7 +2532,7 @@ mod tests {
                             let cache = cache(enabled);
                             let at = (block, len, seats, step, enabled, draft);
                             let least = cuda_kv_min_bytes(&shape, &sizing, &cache);
-                            let pools = derive_qwen4_pools(&dims, least, &sizing, &cache)
+                            let pools = derive_qwen4_pools(&dims, least, &sizing)
                                 .unwrap_or_else(|e| panic!("{at:?}: {e}"));
                             assert_eq!(
                                 u64::from(pools.kv_blocks),
@@ -2534,12 +2540,11 @@ mod tests {
                                 "{at:?}"
                             );
                             assert!(
-                                derive_qwen4_pools(&dims, least - 1, &sizing, &cache).is_err(),
+                                derive_qwen4_pools(&dims, least - 1, &sizing).is_err(),
                                 "{at:?}"
                             );
                             for budget in [least, least * 3 + 12_345] {
-                                let pools =
-                                    derive_qwen4_pools(&dims, budget, &sizing, &cache).unwrap();
+                                let pools = derive_qwen4_pools(&dims, budget, &sizing).unwrap();
                                 let host = cuda_kv_host_min_bytes(&shape, &sizing, &cache, budget);
                                 derive_qwen4_host_pools(&dims, host, &sizing, pools)
                                     .unwrap_or_else(|e| panic!("{at:?} {budget}: {e}"));
@@ -2561,7 +2566,7 @@ mod tests {
             max_model_len: 64,
             ..sizing()
         };
-        let pools = derive_qwen4_pools(&dims, u64::MAX / 2, &sizing, &cache(true)).unwrap();
+        let pools = derive_qwen4_pools(&dims, u64::MAX / 2, &sizing).unwrap();
         assert_eq!(pools.kv_blocks, i32::MAX as u32);
     }
 
@@ -2573,7 +2578,7 @@ mod tests {
             draft_tokens: 3,
             ..sizing()
         };
-        let pools = derive_qwen4_pools(&dims, 80_000_000_000, &sizing, &cache(true)).unwrap();
+        let pools = derive_qwen4_pools(&dims, 80_000_000_000, &sizing).unwrap();
         let none = derive_qwen4_host_pools(&dims, 0, &sizing, pools).unwrap();
         assert_eq!((none.kv_blocks, none.state_buffers), (0, 0));
         for budget in [20_000_000_000u64, 68_719_476_736] {
@@ -2616,7 +2621,6 @@ mod tests {
                             let cfg = qwen4_config(
                                 &config,
                                 &sizing,
-                                &cache(true),
                                 u64::MAX / 4,
                                 0,
                                 CudaGraphs::On,
@@ -2656,7 +2660,6 @@ mod tests {
         let cfg = qwen4_config(
             &config,
             &sizing,
-            &cache(true),
             80 << 30,
             64 << 30,
             CudaGraphs::On,
@@ -2686,16 +2689,8 @@ mod tests {
             max_requests: 256,
         };
         let budget = 78u64 << 30;
-        let cfg = qwen4_config(
-            &config,
-            &sizing,
-            &cache(true),
-            budget,
-            64 << 30,
-            CudaGraphs::On,
-            248_320,
-        )
-        .unwrap();
+        let cfg =
+            qwen4_config(&config, &sizing, budget, 64 << 30, CudaGraphs::On, 248_320).unwrap();
         let scratch = qwen4_scratch_bound(&config, &cfg, 148).unwrap().total();
         let b200 = eidola_common::engine_deployment::SupportedGpu::B200.memory_bytes;
         check_qwen4_scratch(budget, scratch, b200).unwrap();
@@ -2735,9 +2730,8 @@ mod tests {
             draft_tokens: 2,
             ..sizing()
         };
-        let config = |q: &Qwen4Config, s: &Sizing, graphs| {
-            qwen4_config(q, s, &cache(true), 1 << 30, 0, graphs, 512)
-        };
+        let config =
+            |q: &Qwen4Config, s: &Sizing, graphs| qwen4_config(q, s, 1 << 30, 0, graphs, 512);
         let c = config(&qwen4, &sizing, CudaGraphs::Off).unwrap();
         assert_eq!(
             (
@@ -2757,7 +2751,7 @@ mod tests {
         );
         assert_eq!(c.strategy, StateStrategy::Live);
         assert_eq!((c.host_blocks, c.host_state_buffers), (0, 0));
-        assert_eq!(c.state_buffers, 1 + 8 * 3);
+        assert_eq!(c.state_buffers, 1 + 8 + 16);
         assert_eq!(c.sampleable_vocab_size, 512);
         assert!(!c.record);
         assert_eq!(c.bf16_splits, BF16_SPLITS.to_vec());

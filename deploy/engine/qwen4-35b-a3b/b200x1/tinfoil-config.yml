@@ -28,8 +28,9 @@
 # 2,048 tokens of prefill chunks of 256, three drafts, blocks of 16
 # positions, in the fast profile with decode graphs on: a 78 GiB KV budget
 # beside the weights and the CUDA executor's reserve (its step scratch at
-# most what the executor's own bound gives), one state snapshot a seat (769
-# state buffers) and about 1,210,000 positions of KV (eidola-common's
+# most what the executor's own bound gives), 321 state buffers (a base a
+# seat and a margin of 64 the seats share for snapshots) and about
+# 2,310,000 positions of KV (eidola-common's
 # `qwen4_fits_one_b200_at_256_seats`). A request slot holds
 # 1 GiB of host memory, so 256 of them and the 64 GiB host tier need the VM's
 # 336 GiB.

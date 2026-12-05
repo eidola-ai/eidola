@@ -420,14 +420,12 @@ pub fn qwen_cpu_config(
 /// The Qwen4 CPU executor's configuration: one captured shape, as for the others; both KV
 /// groups `kv_blocks` blocks; a state pool of
 /// `eidola_common::engine_deployment::sparse_moe_state_buffers` buffers (the CUDA
-/// executor's rule: per seat its base, a fresh buffer and, with the prefix cache, one
-/// snapshot). Refuses what the executor would panic on: drafting without the model's MTP
+/// executor's rule: a base per seat and a margin shared by every seat). Refuses what the executor would panic on: drafting without the model's MTP
 /// layer, a block size that is not a whole number of the indexer's groups. A host tier is
 /// not offered for this executor, as for Qwen3.8's.
 pub fn qwen4_cpu_config(
     qwen4: &eidola_engine_model::qwen4::Qwen4Config,
     sizing: &config::Sizing,
-    cache: &config::CacheConfig,
     kv_blocks: u32,
     kv_host_bytes: u64,
     sampleable_vocab_size: u32,
@@ -453,7 +451,7 @@ pub fn qwen4_cpu_config(
             config::env::KV_HOST_BYTES
         )));
     }
-    let state_buffers = eidola_common::engine_deployment::sparse_moe_state_buffers(sizing, cache);
+    let state_buffers = eidola_common::engine_deployment::sparse_moe_state_buffers(sizing);
     let state_buffers = u32::try_from(state_buffers).map_err(|_| {
         BootError(format!(
             "{} overflows the state pool",
@@ -665,7 +663,6 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             let exec_config = qwen4_cpu_config(
                 reference.config(),
                 &sizing,
-                &config.cache,
                 *kv_blocks,
                 config.kv_host_bytes,
                 sampleable_vocab_size,
@@ -702,7 +699,6 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             let prepared = cuda::prepare_qwen4(
                 &model,
                 &sizing,
-                &config.cache,
                 kernels_dir,
                 *kv_device_bytes,
                 config.kv_host_bytes,

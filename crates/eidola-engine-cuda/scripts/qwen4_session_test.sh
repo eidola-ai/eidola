@@ -110,9 +110,9 @@ MAX_MODEL_LEN=262144 dry context qwen4_perf_session.sh serve_c serve_profile || 
 check "MAX_MODEL_LEN reaches the bench" grep -q -- "serve_c.jsonl C --executor cuda .* --max-model-len 262144$" "$T/log-context"
 check "MAX_MODEL_LEN reaches the profile" grep -q -- "serve_c_d3_c64.jsonl C .* --max-model-len 262144$" "$T/log-context"
 
-SERVE_ARGS="--kv-blocks 75840 --state-buffers 769" dry sizing qwen4_perf_session.sh serve_b serve_profile || true
-check "SERVE_ARGS reach the bench" grep -q -- "serve_b.jsonl B --executor cuda .* --kv-blocks 75840 --state-buffers 769$" "$T/log-sizing"
-check "SERVE_ARGS reach the profile" grep -q -- "serve_b_d0_c256.jsonl B .* --kv-blocks 75840 --state-buffers 769$" "$T/log-sizing"
+SERVE_ARGS="--kv-blocks 144300 --state-buffers 321" dry sizing qwen4_perf_session.sh serve_b serve_profile || true
+check "SERVE_ARGS reach the bench" grep -q -- "serve_b.jsonl B --executor cuda .* --kv-blocks 144300 --state-buffers 321$" "$T/log-sizing"
+check "SERVE_ARGS reach the profile" grep -q -- "serve_b_d0_c256.jsonl B .* --kv-blocks 144300 --state-buffers 321$" "$T/log-sizing"
 
 # The node check's client: it asks for the stream with its usage (the only answer the node
 # gives) and joins it back, padding and all; an error event or a cut stream is a failure.

@@ -592,30 +592,20 @@ fn recurrent_device_reserve_bytes(dims: &HybridDims, sizing: &Sizing) -> u64 {
         .saturating_add(recurrent_step_scratch_bytes(dims, sizing))
 }
 
-/// Snapshots a seat of a sparse-MoE model's state pool holds with the prefix
-/// cache, beside the serving core's minimum progress: one, against
-/// [`RETENTION_POINTS`] for Qwen3.8. A Qwen4 state image is about 66 MB, so
-/// three a seat would take 85 GB of a B200 at 256 seats; at one, the pool
-/// holds a snapshot a seat (a conversation's continuation point, the one a
-/// next turn reuses), and the core reclaims the rest least recently used
-/// first, or unpins a sequence's branch and regeneration points under
-/// pressure.
-pub const SPARSE_MOE_RETENTION_POINTS: u64 = 1;
-
 /// State buffers of a sparse-MoE model's pool (Qwen4's): the reserved zero
-/// state and, per seat (`MAX_SEQS`), its base, the one fresh buffer a step
-/// may store for it, and with the prefix cache
-/// [`SPARSE_MOE_RETENTION_POINTS`] snapshots: 1 + `MAX_SEQS` × (2 + `P`).
-/// Saturates.
-pub fn sparse_moe_state_buffers(sizing: &Sizing, cache: &CacheConfig) -> u64 {
-    let points = if cache.enabled {
-        SPARSE_MOE_RETENTION_POINTS
-    } else {
-        0
-    };
-    u64::from(sizing.max_seqs)
-        .saturating_mul(2 + points)
-        .saturating_add(1)
+/// state, a base per seat (`MAX_SEQS`, `S`), and a shared margin of
+/// max(`S` / 4, 16): 1 + `S` + max(`S` / 4, 16), with or without the prefix
+/// cache. A Qwen4 state image is about 66 MB, so the pool holds no snapshot
+/// a seat: a row writes its last boundary into its base in place unless a
+/// cache entry holds that base, and the margin holds those fresh buffers and
+/// the cache's snapshots (conversations' continuation points, and branch and
+/// regeneration points), pooled across seats. The core reclaims snapshots
+/// least recently used first, demoting them to the host tier when there is
+/// one, unpins a sequence's branch and regeneration points under pressure,
+/// and preempts the newest sequence when no buffer is left. Saturates.
+pub fn sparse_moe_state_buffers(sizing: &Sizing) -> u64 {
+    let seats = u64::from(sizing.max_seqs);
+    seats.saturating_add((seats / 4).max(16)).saturating_add(1)
 }
 
 /// Pad blocks the CUDA executor of a sparse-MoE model (Qwen4's) keeps past
@@ -1186,7 +1176,7 @@ pub fn cuda_kv_min_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) ->
         return (u64::from(sizing.max_model_len).div_ceil(b) + 1 + sparse_moe_pad_blocks(sizing))
             .saturating_mul(sparse_moe_kv_block_bytes(dims, sizing))
             .saturating_add(
-                sparse_moe_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes()),
+                sparse_moe_state_buffers(sizing).saturating_mul(dims.state_image_bytes()),
             );
     }
     if !shape.uniform_kv_groups.is_empty() {
@@ -1350,7 +1340,7 @@ pub fn cuda_kv_host_min_bytes(
     }
     if let Some(dims) = &shape.sparse_moe {
         let block = sparse_moe_kv_block_bytes(dims, sizing).max(1);
-        let states = sparse_moe_state_buffers(sizing, cache);
+        let states = sparse_moe_state_buffers(sizing);
         let state_bytes = states.saturating_mul(dims.state_image_bytes());
         let blocks = (kv_device_bytes.saturating_sub(state_bytes) / block)
             .saturating_sub(sparse_moe_pad_blocks(sizing))
@@ -1409,7 +1399,7 @@ pub fn check_resources(
                 recurrent_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes())
             }))
             .saturating_add(shape.sparse_moe.as_ref().map_or(0, |dims| {
-                sparse_moe_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes())
+                sparse_moe_state_buffers(sizing).saturating_mul(dims.state_image_bytes())
             })),
         ExecutorSettings::Cuda { .. } => 0,
     };
@@ -2742,8 +2732,8 @@ mod tests {
     /// tail, four kept rows), the RoPE tables and the step scratch of either
     /// profile (about 20.7 GB: a table ring of about 5.7 GB, the decode
     /// rungs' 1.0 GB table, and the buffers); a 78 GiB budget then holds the
-    /// state pool's 769 buffers (one snapshot a seat) and about 1,210,000
-    /// positions of KV at 433,152 bytes a block. Three
+    /// state pool's 321 buffers (a base a seat and a pooled margin of 64) and
+    /// about 2,310,000 positions of KV at 433,152 bytes a block. Three
     /// snapshots a seat would leave the KV short of one sequence.
     #[test]
     fn qwen4_fits_one_b200_at_256_seats() {
@@ -2769,11 +2759,11 @@ mod tests {
         // Every file of the repository at its revision.
         let pack = 60_201_793_333;
         let budget = 78u64 << 30;
-        assert_eq!(sparse_moe_state_buffers(&sizing, &DS_CACHE), 769);
-        let blocks = (budget - 769 * dims.state_image_bytes())
+        assert_eq!(sparse_moe_state_buffers(&sizing), 321);
+        let blocks = (budget - 321 * dims.state_image_bytes())
             / sparse_moe_kv_block_bytes(&dims, &sizing)
             - sparse_moe_pad_blocks(&sizing);
-        assert_eq!(blocks * 16 / 10_000, 121, "{blocks}");
+        assert_eq!(blocks * 16 / 10_000, 230, "{blocks}");
         assert!(budget >= cuda_kv_min_bytes(shape, &sizing, &DS_CACHE));
         let check = |budget: u64, host: u64, memory: u64, gpu: &SupportedGpu| {
             check_resources(
