@@ -963,11 +963,38 @@ fn route_job(label: &str, spec: &MoeSpec, logits: &[f32]) -> Job {
     job
 }
 
-/// `route` with its normaliser summed in index order rather than the pinned order.
-fn route_index_order(spec: &MoeSpec, logits: &[f32]) -> Vec<f32> {
+/// The normaliser summed in index order.
+fn index_order_sum(p: &[f32]) -> f32 {
+    p.iter().fold(0.0f32, |acc, &v| acc + v)
+}
+
+/// The normaliser summed in the pinned order's 16 lanes and tree, but each lane over a
+/// contiguous run of the full chunks rather than every 16th value.
+fn contiguous_lanes_sum(p: &[f32]) -> f32 {
+    let full = p.len() / 16 * 16;
+    let run = full / 16;
+    let mut acc = [0.0f32; 16];
+    for (j, a) in acc.iter_mut().enumerate() {
+        for &v in &p[j * run..(j + 1) * run] {
+            *a += v;
+        }
+    }
+    let mut w = 8;
+    while w > 0 {
+        for j in 0..w {
+            acc[j] += acc[j + w];
+        }
+        w /= 2;
+    }
+    acc[0] + index_order_sum(&p[full..])
+}
+
+/// `route`'s weights (without the top-k norm) with its normaliser summed by `sum` rather
+/// than in the pinned order.
+fn route_sum_order(spec: &MoeSpec, logits: &[f32], sum: fn(&[f32]) -> f32) -> Vec<f32> {
     let m = logits.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
     let p: Vec<f32> = logits.iter().map(|&l| exp32(l - m)).collect();
-    let s = p.iter().fold(0.0f32, |acc, &v| acc + v);
+    let s = sum(&p);
     let chosen = route(spec, logits).experts;
     chosen.iter().map(|&e| bf16_round(p[e] / s)).collect()
 }
@@ -975,8 +1002,13 @@ fn route_index_order(spec: &MoeSpec, logits: &[f32]) -> Vec<f32> {
 /// Rows whose weights the normaliser's summation order decides: a certain first
 /// expert, the other picks at scattered magnitudes, and the rest each just under half
 /// a unit in the last place of 1, which a sum in index order drops and the pinned
-/// order keeps (searched for among such rows).
-fn order_sensitive_rows(g: &mut Lcg, spec: &MoeSpec, want: usize) -> Vec<f32> {
+/// order keeps (searched for among such rows, each against the order `sum`).
+fn order_sensitive_rows(
+    g: &mut Lcg,
+    spec: &MoeSpec,
+    want: usize,
+    sum: fn(&[f32]) -> f32,
+) -> Vec<f32> {
     let e = spec.num_experts;
     let mut out = Vec::new();
     let mut found = 0;
@@ -992,7 +1024,7 @@ fn order_sensitive_rows(g: &mut Lcg, spec: &MoeSpec, want: usize) -> Vec<f32> {
             row[1 + usize::try_from(g.below(e as u64 - 1)).unwrap()] =
                 bf16_round(5.0 + g.f32() * 7.0);
         }
-        if route(spec, &row).weights != route_index_order(spec, &row) {
+        if route(spec, &row).weights != route_sum_order(spec, &row, sum) {
             out.extend(row);
             found += 1;
         }
@@ -1030,7 +1062,8 @@ pub fn router(g: &mut Lcg) -> Vec<Job> {
         // Logits past the exponential's range: only the maximum subtracted keeps them.
         logits.extend((0..e).map(|_| bf16_round(96.0 + g.bf16(2.0))));
         if !norm {
-            logits.extend(order_sensitive_rows(g, &spec, 4));
+            logits.extend(order_sensitive_rows(g, &spec, 4, index_order_sum));
+            logits.extend(order_sensitive_rows(g, &spec, 4, contiguous_lanes_sum));
         }
         // Exactly tied probabilities across signs of zero.
         let mut row = vec![-0.0f32; e];
@@ -1333,9 +1366,10 @@ pub fn moe_block(
 /// The block output's sum alone over expert outputs that cancel: large terms of both
 /// signs around small ones, so that any order of the sum other than rank order from +0
 /// differs. The expectation is `moe`'s step 3 and 4 (`routed`, `σ`, the output) and
-/// `combine`, written out.
-pub fn moe_sum_order(g: &mut Lcg) -> Job {
-    let (rows, hidden, top_k, streams) = (5usize, 256usize, 6usize, 2usize);
+/// `combine`, written out, and the next norm. At the widest rows (eight streams of
+/// 4,096) the kernel stages the streams in two groups; at sixteen experts their terms
+/// fill the pinned order's lanes.
+pub fn moe_sum_order(g: &mut Lcg, rows: usize, hidden: usize, top_k: usize, streams: usize) -> Job {
     let width = streams * hidden;
     let m_pad = rows * top_k + 3;
     let mut y = vec![0.0f32; m_pad * hidden];
@@ -1392,8 +1426,14 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
     let z_at = a.put(&bits(&z));
     let gate_at = a.put(&bits(&gate));
     let beta_at = a.put(&bits(&beta));
+    let norm: Vec<f32> = g.bf16s(width, 1.0).iter().map(|v| 1.0 + v).collect();
+    let norm_at = a.put(&norm);
+    let hn_at = a.put(&vec![0x5555u16; rows * width]);
     let status = a.put(&[0u32]);
-    let mut job = Job::new("moe, the output's sum over cancelling experts", a);
+    let mut job = Job::new(
+        format!("moe, the output's sum over cancelling experts, top {top_k}, {streams} x {hidden}"),
+        a,
+    );
     job.calls.push(Call::MoeFinalize(MoeFinalizeParams {
         h: h_at,
         y: y_at,
@@ -1402,6 +1442,9 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
         z: z_at,
         gate: gate_at,
         beta: beta_at,
+        norm: norm_at,
+        hn: hn_at,
+        hn_stride: u32_of(width),
         status,
         rows: u32_of(rows),
         streams: u32_of(streams),
@@ -1414,9 +1457,13 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
         beta_stride: u32_of(streams),
         m_pad: u32_of(m_pad),
         eps: EPS,
-        ..MoeFinalizeParams::default()
     }));
     job.expect("H", h_at, &bits(&h1.data));
+    let mut hn = Vec::new();
+    for r in 0..rows {
+        hn.extend(bits(&zrms_grouped(h1.row(r), &norm, hidden, EPS)));
+    }
+    job.expect("Hn", hn_at, &hn);
     job.expect("status", status, &[0u32]);
     job
 }
@@ -1465,7 +1512,9 @@ pub fn moe_cases(seed: u64) -> Vec<Job> {
     jobs.push(moe_block(&mut g, 256, 256, 12, 4, 7));
     jobs.push(moe_block(&mut g, 2048, 512, 16, 8, 3));
     jobs.push(moe_block(&mut g, 128, 384, 3, 3, 40));
-    jobs.push(moe_sum_order(&mut g));
+    jobs.push(moe_sum_order(&mut g, 5, 256, 6, 2));
+    jobs.push(moe_sum_order(&mut g, 3, 4096, 16, 8));
+    jobs.push(moe_sum_order(&mut g, 2, 2048, 8, 4));
     jobs.push(moe_bad_pairs());
     jobs
 }
@@ -2391,6 +2440,29 @@ pub fn index_cases(seed: u64) -> Vec<Job> {
             None,
         ),
     ];
+    // A prefill wide enough that each row's scores stride over four blocks; and five
+    // heads of 72 (each head's dot with a tail past its 16-wide chunks).
+    jobs.push(index_chain(
+        &mut g,
+        "index, a wide prefill",
+        &model,
+        &[300, 1],
+        false,
+        None,
+    ));
+    jobs.push(index_chain(
+        &mut g,
+        "index, five heads of 72",
+        &IndexGeometry {
+            heads: 5,
+            dim: 72,
+            rotary: 24,
+            ..model
+        },
+        &[9, 1, 22],
+        false,
+        None,
+    ));
     jobs.extend(index_selections(&mut g));
     jobs.push(index_unmapped(&mut g));
     jobs.push(index_raw_unmapped(&mut g));

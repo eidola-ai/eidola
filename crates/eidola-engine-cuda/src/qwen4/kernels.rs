@@ -226,6 +226,9 @@ const QUANT_WARPS: u32 = BLOCK_THREADS / 32;
 const EXPERT_PAIRS: u32 = 8;
 const BLOCK: u32 = 128;
 
+/// Threads of the router's block, a row's.
+const ROUTE_THREADS: u32 = 128;
+
 pub fn route_grid(p: &RouteParams) -> Result<[u32; 3]> {
     ensure(
         p.logits != 0 && p.experts != 0 && p.weights != 0,
@@ -240,7 +243,7 @@ pub fn route_grid(p: &RouteParams) -> Result<[u32; 3]> {
         p.logits_stride >= p.num_experts && p.norm_topk <= 1 && p.reserved == 0,
         "route: stride",
     )?;
-    items_grid(u64::from(p.rows), BLOCK_THREADS, "route: rows")
+    items_grid(u64::from(p.rows), 1, "route: rows")
 }
 
 pub fn quant_gather_grid(p: &QuantGatherParams) -> Result<[u32; 3]> {
@@ -352,6 +355,9 @@ pub fn moe_groups_grid(p: &MoeGroupsParams) -> Result<[u32; 3]> {
     Ok([x, p.gemms, 1])
 }
 
+/// Threads of the MoE finalize's block, a row's (`kFinalizeThreads`).
+const FINALIZE_THREADS: u32 = 512;
+
 pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     ensure(
         p.h != 0
@@ -383,7 +389,7 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
             "moe finalize: norm",
         )?;
     }
-    rows_grid(p.streams, p.rows)
+    rows_grid(1, p.rows)
 }
 
 /// Threads of the indexer's selection block (`kSelectThreads`).
@@ -447,7 +453,22 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
             && p.reserved == 0,
         "index score: geometry",
     )?;
-    rows_grid(p.score_stride.div_ceil(BLOCK_THREADS), p.rows)
+    rows_grid(score_ctas(p.heads, p.score_stride, p.rows), p.rows)
+}
+
+/// Threads of the indexer's score block (`kScoreThreads`).
+const SCORE_THREADS: u32 = 256;
+
+/// Blocks a row's scores take: as many as cover its widest row of groups, a block
+/// scoring `256 / (16 · heads)` at a time, but no more than about 1,024 over the
+/// launch (at least four a row), each block striding over its row's groups. A group's
+/// score does not depend on which block computes it.
+fn score_ctas(heads: u32, score_stride: u32, rows: u32) -> u32 {
+    let per = SCORE_THREADS / (16 * heads);
+    score_stride
+        .div_ceil(per)
+        .min(1024u32.div_ceil(rows.max(1)).max(4))
+        .max(1)
 }
 
 pub fn index_select_grid(p: &IndexSelectParams) -> Result<[u32; 3]> {
@@ -623,7 +644,7 @@ impl Qwen4Moe {
     pub fn from_module(m: KernelModule) -> Result<Qwen4Moe> {
         let i = Self::IMAGE;
         Ok(Qwen4Moe {
-            route: bound::<RouteParams>(&m, i, "eidola_qwen4_route", BLOCK_THREADS)?,
+            route: bound::<RouteParams>(&m, i, "eidola_qwen4_route", ROUTE_THREADS)?,
             quant_gather: bound::<QuantGatherParams>(
                 &m,
                 i,
@@ -646,7 +667,7 @@ impl Qwen4Moe {
                 &m,
                 i,
                 "eidola_qwen4_moe_finalize",
-                UNIT_THREADS,
+                FINALIZE_THREADS,
             )?,
             moe_groups: bound::<MoeGroupsParams>(&m, i, "eidola_qwen4_moe_groups", BLOCK_THREADS)?,
             _module: m,
@@ -688,7 +709,7 @@ impl Qwen4Index {
                 &m,
                 i,
                 "eidola_qwen4_index_score",
-                BLOCK_THREADS,
+                SCORE_THREADS,
             )?,
             index_select: bound::<IndexSelectParams>(
                 &m,
@@ -900,7 +921,7 @@ mod tests {
             norm_topk: 1,
             reserved: 0,
         };
-        assert_eq!(route_grid(&route).unwrap(), [3, 1, 1]);
+        assert_eq!(route_grid(&route).unwrap(), [300, 1, 1]);
         assert!(route_grid(&RouteParams { top_k: 17, ..route }).is_err());
         assert!(
             route_grid(&RouteParams {
@@ -978,7 +999,31 @@ mod tests {
             root: 128f32.sqrt(),
             reserved: 0,
         };
-        assert_eq!(index_score_grid(&score).unwrap(), [8, 7, 1]);
+        // Four heads: four groups a block; 250 blocks cover 1,000 groups, under the
+        // launch's 1,024 at 7 rows (147 a row); at 300 rows four a row.
+        assert_eq!(index_score_grid(&score).unwrap(), [147, 7, 1]);
+        assert_eq!(
+            index_score_grid(&IndexScoreParams {
+                score_stride: 40,
+                ..score
+            })
+            .unwrap(),
+            [10, 7, 1]
+        );
+        assert_eq!(
+            index_score_grid(&IndexScoreParams { rows: 300, ..score }).unwrap(),
+            [4, 300, 1]
+        );
+        assert_eq!(
+            index_score_grid(&IndexScoreParams {
+                heads: 16,
+                q_stride: 16 * 128,
+                rows: 1,
+                ..score
+            })
+            .unwrap(),
+            [1000, 1, 1]
+        );
         assert!(
             index_score_grid(&IndexScoreParams {
                 q_stride: 511,

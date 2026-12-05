@@ -13,14 +13,14 @@
 //
 // Grids (x, y):
 //
-// - `eidola_qwen4_route`: ⌈rows / 128⌉, a thread a row.
+// - `eidola_qwen4_route`: rows, a block of 128 a row.
 // - `eidola_qwen4_quant_gather`: ⌈rows · k / 128 / 4⌉, a warp a (row,
 //   128-block), numbered row by row.
 // - `eidola_qwen4_swiglu_quant`: ⌈pairs · inter / 128 / 4⌉, a warp a (pair,
 //   128-block), numbered pair by pair.
 // - `eidola_qwen4_lin8_expert`: (n / 128, ⌈pairs / 8⌉), a thread an output of
 //   eight pairs.
-// - `eidola_qwen4_moe_finalize`: (streams, rows), a block a stream of a row.
+// - `eidola_qwen4_moe_finalize`: (1, rows), a block of 512 a row, every stream.
 // - `eidola_qwen4_moe_groups`: (⌈experts / 128⌉, gemms), a thread an expert
 //   of a GEMM.
 
@@ -32,12 +32,13 @@ namespace {
 constexpr uint32_t kWarps = q4k::kBlockThreads / q4k::kWarp;
 }
 
-extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+extern "C" __global__ void __launch_bounds__(q4k::kRouteThreads)
     eidola_qwen4_route(const __grid_constant__ Qw4RouteParams p) {
   q4k::pdl_enter();
-  q4k::route_thread(p, blockIdx.x * q4k::kBlockThreads + threadIdx.x);
+  __shared__ q4k::RouteShared sh;
+  q4k::route_block(p, blockIdx.x, ds::Par{}, sh);
 }
-EIDOLA_KERNEL_META(eidola_qwen4_route, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+EIDOLA_KERNEL_META(eidola_qwen4_route, q4k::kRouteThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4RouteParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
@@ -78,13 +79,13 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
 EIDOLA_KERNEL_META(eidola_qwen4_lin8_expert, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4Lin8ExpertParams));
 
-extern "C" __global__ void __launch_bounds__(q4k::kUnitThreads)
+extern "C" __global__ void __launch_bounds__(q4k::kFinalizeThreads)
     eidola_qwen4_moe_finalize(const __grid_constant__ Qw4MoeFinalizeParams p) {
   q4k::pdl_enter();
-  __shared__ q4k::MixInShared sh;
-  q4k::moe_finalize_block(p, blockIdx.y, blockIdx.x, ds::Par{}, sh);
+  __shared__ q4k::FinalizeShared sh;
+  q4k::moe_finalize_block(p, blockIdx.y, ds::Par{}, sh);
 }
-EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize, q4k::kUnitThreads, 1, 1, 0, 1, 1, 1,
+EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize, q4k::kFinalizeThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MoeFinalizeParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)

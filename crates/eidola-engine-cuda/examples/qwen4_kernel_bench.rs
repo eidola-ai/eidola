@@ -15,8 +15,8 @@
 //!   1,024, 2,051 and 8,192 keys; and 1 to 256 rows of one query over a selection's
 //!   list view (`list`: pages of four positions, every other block's), at 1,024 and
 //!   2,052 keys (the budget's 512 groups and an open one). Each split at
-//!   `fa2_d256::SPLIT_KEYS` (Qwen3.8's), 256 keys, `fa2_d256::LIST_SPLIT_KEYS` (Qwen4's
-//!   lists) and one 64-key tile;
+//!   `fa2_d256::SPLIT_KEYS` (Qwen3.8's), `fa2_d256::LIST_SPLIT_KEYS` (Qwen4's lists, 256
+//!   keys), 128 keys and one 64-key tile;
 //! - `cipher`: the idle cipher over the DeltaNet part of one state image (30 layers of a
 //!   32 × 128 × 128 f32 state and three 8,192-wide f32 conv rows);
 //! - `host`: that image to and from page-locked host memory;
@@ -26,6 +26,11 @@
 //!   widened to f32), launched plainly (`"pdl":false`), and once with a Qwen4 kernel of
 //!   the same size (128 gate parameters widened), launched as Qwen4 launches every
 //!   kernel, with programmatic dependent launch (`"pdl":true`).
+//!
+//! - `q4_route`, `q4_moe_finalize`, `q4_index_score`, `q4_index_select`, `q4_list_pages`
+//!   and `q4_gemm_bf16` (each BF16 projection shape of a layer): Qwen4's own kernels at
+//!   1, 64 and 256 rows (the GEMMs also 16), each launch inside a replayed graph
+//!   ([`qwen4_kernels`]).
 //!
 //! Wall time of launches queued back to back, the stream drained before and after. The
 //! device is opened from the crate's root modules (`GpuMemory`, `DeltaNetKernels`,
@@ -48,12 +53,18 @@ use eidola_engine_cuda::memory::{DeviceMemory, GpuMemory};
 use eidola_engine_cuda::mimo::attention::{
     AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
 };
+use eidola_engine_cuda::mimo::gemm::GemmKind;
 use eidola_engine_cuda::profile::QwenProfile;
+use eidola_engine_cuda::qwen::abi::LinearParams;
 use eidola_engine_cuda::qwen::abi::WidenParams;
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen::kernels::QwenKernels;
-use eidola_engine_cuda::qwen4::abi::DnWidenParams;
+use eidola_engine_cuda::qwen4::abi::{
+    DnWidenParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams, RouteParams,
+};
+use eidola_engine_cuda::qwen4::cutlass::bf16_kind;
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
+use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
 
 /// Key heads, value heads and their width in a DeltaNet layer.
@@ -124,6 +135,7 @@ fn main() {
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
     launch_chain(&dir, if quick { 3 } else { 20 });
+    qwen4_kernels(&dir, if quick { 3 } else { 20 });
     let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
     let ops = KernelModule::load(&gpu, &dir, OPS_IMAGE).unwrap_or_else(|e| fail(e));
     let rec = KernelModule::load(&gpu, &dir, REC_IMAGE).unwrap_or_else(|e| fail(e));
@@ -335,7 +347,7 @@ fn fa2_decode(mem: &GpuMemory, attn: &Fa2D256, it: u32, keep: &mut Vec<Box<dyn A
         } else {
             (bs, layer)
         };
-        for split in [SPLIT_KEYS, 256, LIST_SPLIT_KEYS, MIN_SPLIT] {
+        for split in [SPLIT_KEYS, LIST_SPLIT_KEYS, 128, MIN_SPLIT] {
             for rows in [1u32, 8, 32, 64, 128, 256] {
                 for &ctx in ctxs {
                     let pages = ctx.div_ceil(ps);
@@ -486,4 +498,291 @@ fn launch_chain(dir: &KernelDir, it: u32) {
         eager * 1e6 / CHAIN as f64,
         replay * 1e6 / CHAIN as f64
     );
+}
+
+/// Microseconds a launch of `launch` takes inside a captured graph of `launches` of them
+/// (`launch(i)` the `i`th), as a step replays it: the mean over `it` replays, the stream
+/// drained around them.
+fn replayed(d: &dyn DeviceMemory, it: u32, launches: usize, launch: &mut dyn FnMut(usize)) -> f64 {
+    let mut chain = || -> eidola_engine_cuda::Result<()> {
+        for i in 0..launches {
+            launch(i);
+        }
+        Ok(())
+    };
+    let graph = d.capture(&mut chain).unwrap_or_else(|e| fail(e));
+    d.replay(graph.as_ref()).unwrap_or_else(|e| fail(e));
+    d.synchronize().unwrap_or_else(|e| fail(e));
+    let t = Instant::now();
+    for _ in 0..it {
+        d.replay(graph.as_ref()).unwrap_or_else(|e| fail(e));
+    }
+    d.synchronize().unwrap_or_else(|e| fail(e));
+    t.elapsed().as_secs_f64() * 1e6 / f64::from(it) / launches as f64
+}
+
+/// Device bytes kept alive for a bench, each upload a fresh allocation.
+struct Arena<'a> {
+    d: &'a dyn DeviceMemory,
+    keep: Vec<Box<dyn Any>>,
+}
+
+impl Arena<'_> {
+    fn zeroed(&mut self, bytes: usize) -> u64 {
+        let (a, k) = self.d.alloc(bytes.max(4)).unwrap_or_else(|e| fail(e));
+        self.keep.push(k);
+        a
+    }
+    fn put(&mut self, v: &[u8]) -> u64 {
+        let a = self.zeroed(v.len());
+        // SAFETY: an allocation of the slice's length.
+        unsafe { self.d.upload(a, v) }.unwrap_or_else(|e| fail(e));
+        a
+    }
+    /// `bytes` of small BF16 magnitudes (as f32 words, small positive values).
+    fn noise(&mut self, bytes: usize, seed: u64) -> u64 {
+        let mut s = seed;
+        let v: Vec<u8> = (0..bytes)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                u8::try_from((s >> 56) & 0x3e).unwrap_or(0)
+            })
+            .collect();
+        self.put(&v)
+    }
+}
+
+/// Row counts of each Qwen4 kernel case: one decode row, a mid batch, the widest.
+const Q4_ROWS: [u32; 3] = [1, 64, 256];
+
+/// Qwen4's own kernels at the released shapes, each launch inside a replayed graph (as a
+/// step runs them) at 1, 64 and 256 rows of one decode position:
+///
+/// - `q4_route`: 256 experts, top 8, normalised;
+/// - `q4_moe_finalize`: four streams of 2,048, top 8, with the next norm;
+/// - `q4_index_score`, `q4_index_select`, `q4_list_pages`: every row at entry 8,191 (2,048
+///   groups of four, the budget's 512 picked), four heads of 128, each row's X region
+///   and KV blocks its own;
+/// - `q4_gemm_bf16`: each BF16 projection shape of a layer on its fast form, at 1, 16, 64
+///   and 256 rows, 80 launches a graph cycling through 320 MB of weight copies, so that
+///   no launch finds its weight in cache. With each, the CTAs CUTLASS's 128 × 128 tile
+///   gives the shape and the weight's read at the copy bandwidth (`roofline_us`,
+///   6.5 TB/s).
+fn qwen4_kernels(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &q4,
+        keep: Vec::new(),
+    };
+    let status = a.zeroed(4);
+    let ok = |r: eidola_engine_cuda::Result<()>| r.unwrap_or_else(|e| fail(e));
+
+    // The router.
+    let (experts, top_k, logit_stride) = (256u32, 8u32, 1288u32);
+    for rows in Q4_ROWS {
+        let p = RouteParams {
+            logits: a.noise((rows * logit_stride) as usize * 2, 11),
+            experts: a.zeroed((rows * top_k) as usize * 4),
+            weights: a.zeroed((rows * top_k) as usize * 4),
+            rows,
+            num_experts: experts,
+            top_k,
+            logits_stride: logit_stride,
+            norm_topk: 1,
+            reserved: 0,
+        };
+        // SAFETY: `rows` rows of logits, experts and weights.
+        let us = replayed(&q4, it, 20, &mut |_| ok(unsafe { q4.q4_route(&p) }));
+        println!("{{\"bench\":\"q4_route\",\"rows\":{rows},\"us\":{us:.2}}}");
+    }
+
+    // The MoE's finalize: the block output once a row, every stream combined from it.
+    let (hidden, streams) = (2048u32, 4u32);
+    let width = hidden * streams;
+    for rows in Q4_ROWS {
+        let pairs = rows * top_k;
+        let m_pad = pairs.next_multiple_of(128);
+        let row_of: Vec<i32> = (0..pairs)
+            .map(|i| i32::try_from((i * 7) % pairs).unwrap_or(0))
+            .collect();
+        let p = MoeFinalizeParams {
+            h: a.noise((rows * width) as usize * 2, 12),
+            y: a.noise((m_pad * hidden) as usize * 2, 13),
+            row_of: a.put(&bytes_of(&row_of)),
+            weights: a.noise(pairs as usize * 4, 14),
+            z: a.noise((rows * hidden) as usize * 2, 15),
+            gate: a.noise(rows as usize * 2, 16),
+            beta: a.noise((rows * streams) as usize * 2, 17),
+            norm: a.noise(width as usize * 4, 18),
+            hn: a.zeroed((rows * width) as usize * 2),
+            status,
+            rows,
+            streams,
+            hidden,
+            top_k,
+            h_stride: width,
+            y_stride: hidden,
+            z_stride: hidden,
+            gate_stride: 1,
+            beta_stride: streams,
+            hn_stride: width,
+            m_pad,
+            eps: 1e-6,
+        };
+        // SAFETY: the rows, pairs and expert rows above.
+        let us = replayed(&q4, it, 20, &mut |_| ok(unsafe { q4.q4_moe_finalize(&p) }));
+        println!("{{\"bench\":\"q4_moe_finalize\",\"rows\":{rows},\"us\":{us:.2}}}");
+    }
+
+    // The indexer: scores, the selection and its pages, every row at entry 8,191.
+    let (heads, dim, group, budget) = (4u32, 128u32, 4u32, 512u32);
+    let entry = 8191u32;
+    let groups = (entry + 1) / group;
+    let list_stride = budget + 1;
+    let kv_block = 64u32;
+    for rows in Q4_ROWS {
+        // The X region: a block of `group` positions holds its raw keys and its group's
+        // compressed key; each row's blocks its own.
+        let x_block = (group + 1) * dim * 2;
+        let tables: Vec<i32> = (0..rows * groups)
+            .map(|i| i32::try_from(i).unwrap_or(0))
+            .collect();
+        let positions = vec![entry; rows as usize];
+        let score = IndexScoreParams {
+            q: a.noise((rows * heads * dim) as usize * 2, 21),
+            x: a.noise(rows as usize * groups as usize * x_block as usize, 22),
+            tables: a.put(&bytes_of(&tables)),
+            positions: a.put(&bytes_of(&positions)),
+            scores: a.zeroed((rows * groups) as usize * 4),
+            status,
+            rows,
+            heads,
+            dim,
+            q_stride: heads * dim,
+            table_stride: groups,
+            layer: 0,
+            layers: 1,
+            block_size: group,
+            group,
+            score_stride: groups,
+            root: (dim as f32).sqrt(),
+            reserved: 0,
+        };
+        // SAFETY: each row's table, blocks, query and scores.
+        let us = replayed(&q4, it, 20, &mut |_| {
+            ok(unsafe { q4.q4_index_score(&score) })
+        });
+        println!(
+            "{{\"bench\":\"q4_index_score\",\"rows\":{rows},\"groups\":{groups},\"us\":{us:.2}}}"
+        );
+        let select = IndexSelectParams {
+            scores: score.scores,
+            positions: score.positions,
+            groups: a.zeroed((rows * list_stride) as usize * 4),
+            counts: a.zeroed(rows as usize * 4),
+            status,
+            rows,
+            group,
+            budget,
+            score_stride: groups,
+            list_stride,
+            reserved: 0,
+        };
+        // SAFETY: each row's scores and list.
+        let us = replayed(&q4, it, 20, &mut |_| {
+            ok(unsafe { q4.q4_index_select(&select) })
+        });
+        println!(
+            "{{\"bench\":\"q4_index_select\",\"rows\":{rows},\"groups\":{groups},\"budget\":{budget},\"us\":{us:.2}}}"
+        );
+        // Every row's list: the budget's groups whole, no open group, a page a group.
+        let pages = budget;
+        let indptr: Vec<u32> = (0..=rows).map(|r| r * pages).collect();
+        let kv_blocks = (entry + 1) / kv_block;
+        let kv_tables: Vec<i32> = (0..rows * kv_blocks)
+            .map(|i| i32::try_from(i).unwrap_or(0))
+            .collect();
+        let list = ListPagesArgs {
+            groups: select.groups,
+            counts: select.counts,
+            positions: score.positions,
+            tables: a.put(&bytes_of(&kv_tables)),
+            indptr: a.put(&bytes_of(&indptr)),
+            indices: a.zeroed((rows * pages) as usize * 4),
+            rows,
+            list_stride,
+            table_stride: kv_blocks,
+            group,
+            key_off: 0,
+            page_size: group,
+            block_size: kv_block,
+            layers: 1,
+            status,
+        };
+        // SAFETY: each row's selection, KV table and pages.
+        let us = replayed(&q4, it, 20, &mut |_| ok(unsafe { q4.q4_list_pages(&list) }));
+        println!(
+            "{{\"bench\":\"q4_list_pages\",\"rows\":{rows},\"pages\":{pages},\"us\":{us:.2}}}"
+        );
+    }
+    let mut st = [0u8; 4];
+    // SAFETY: the status word.
+    unsafe { q4.download(status, &mut st) }.unwrap_or_else(|e| fail(e));
+    if st != [0; 4] {
+        fail(format!("qwen4 kernel status {:#x}", u32::from_le_bytes(st)));
+    }
+
+    // The BF16 projections of a layer, `(name, n, k)`.
+    let shapes = [
+        ("mixer_in", 260u32, 8192u32),
+        ("mixer_out", 8192, 256),
+        ("deltanet_in", 12352, 2048),
+        ("out_proj", 2048, 4096),
+        ("attention_in", 9856, 2048),
+        ("moe_in", 1288, 2048),
+        ("shared_down", 2048, 512),
+    ];
+    let pool_bytes = 320usize << 20;
+    let pool = a.noise(pool_bytes, 31);
+    let x = a.noise(256 * 8192 * 2, 32);
+    let out = a.zeroed(16 << 20);
+    for (name, n, k) in shapes {
+        let kind = bf16_kind(n, k);
+        let (splits, out_f32) = match kind {
+            GemmKind::Bf16Split(s) => (s, 1),
+            _ => (1, 0),
+        };
+        let w_bytes = (n as usize * k as usize * 2).next_multiple_of(256);
+        let copies = pool_bytes / w_bytes;
+        for rows in [1u32, 16, 64, 256] {
+            let p = LinearParams {
+                x,
+                w: pool,
+                out,
+                rows,
+                n,
+                k,
+                x_stride: k,
+                out_stride: n,
+                out_f32,
+            };
+            let us = replayed(&q4, it, 80, &mut |i| {
+                let p = LinearParams {
+                    w: pool + ((i % copies) * w_bytes) as u64,
+                    ..p
+                };
+                // SAFETY: `rows` rows of x, a weight copy inside the pool, the parts or
+                // rows inside the 16 MB output.
+                ok(unsafe { q4.q4_gemm_bf16(&p, kind) });
+            });
+            let ctas = n.div_ceil(128) * rows.div_ceil(128) * splits;
+            println!(
+                "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"rows\":{rows},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
+                w_bytes as f64 / 6.5e6
+            );
+        }
+    }
 }

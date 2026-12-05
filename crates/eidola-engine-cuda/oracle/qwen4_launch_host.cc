@@ -96,8 +96,12 @@ void qwen4_host_dn_widen(const Qw4DnWidenParams* p, uint32_t gx, uint32_t) {
 }
 
 void qwen4_host_route(const Qw4RouteParams* p, uint32_t gx, uint32_t) {
-  for (uint32_t x = gx; x-- > 0;)
-    for (uint32_t t = q4k::kBlockThreads; t-- > 0;) q4k::route_thread(*p, x * q4k::kBlockThreads + t);
+  auto sh = std::make_unique<q4k::RouteShared>();
+  const ds::Par par{q4k::kRouteThreads, true};
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(sh.get());
+    q4k::route_block(*p, x, par, *sh);
+  }
 }
 
 // `eidola_qwen4_quant_gather`'s and `eidola_qwen4_swiglu_quant`'s entries: a
@@ -135,13 +139,13 @@ void qwen4_host_lin8_expert(const Qw4Lin8ExpertParams* p, uint32_t gx, uint32_t 
                [&](uint32_t x, uint32_t y, uint32_t t) { q4k::lin8_expert_thread(*p, x, y, t); });
 }
 
-void qwen4_host_moe_finalize(const Qw4MoeFinalizeParams* p, uint32_t gx, uint32_t gy) {
-  auto sh = std::make_unique<q4k::MixInShared>();
-  for (uint32_t y = gy; y-- > 0;)
-    for (uint32_t x = gx; x-- > 0;) {
-      garbage(sh.get());
-      q4k::moe_finalize_block(*p, y, x, kParUnit, *sh);
-    }
+void qwen4_host_moe_finalize(const Qw4MoeFinalizeParams* p, uint32_t, uint32_t gy) {
+  auto sh = std::make_unique<q4k::FinalizeShared>();
+  const ds::Par par{q4k::kFinalizeThreads, true};
+  for (uint32_t y = gy; y-- > 0;) {
+    garbage(sh.get());
+    q4k::moe_finalize_block(*p, y, par, *sh);
+  }
 }
 
 void qwen4_host_moe_groups(const Qw4MoeGroupsParams* p, uint32_t gx, uint32_t gy) {
@@ -162,8 +166,13 @@ void qwen4_host_index_compress(const Qw4IndexKeyParams* p, uint32_t gx, uint32_t
 }
 
 void qwen4_host_index_score(const Qw4IndexScoreParams* p, uint32_t gx, uint32_t gy) {
-  element_grid(gx, gy, q4k::kBlockThreads,
-               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::index_score_thread(*p, x, y, t); });
+  auto sh = std::make_unique<q4k::ScoreShared>();
+  const ds::Par par{q4k::kScoreThreads, true};
+  for (uint32_t y = gy; y-- > 0;)
+    for (uint32_t x = gx; x-- > 0;) {
+      garbage(sh.get());
+      q4k::index_score_block(*p, x, gx, y, par, *sh);
+    }
 }
 
 void qwen4_host_index_select(const Qw4IndexSelectParams* p, uint32_t gx, uint32_t) {
