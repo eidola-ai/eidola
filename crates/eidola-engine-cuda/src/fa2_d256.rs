@@ -138,11 +138,13 @@ pub struct Fa2Geometry {
 /// The split of Qwen4's attention over the indexer's selections: one query a request,
 /// the GQA group packed into the 16-row tile, over a list of at most the budget's groups
 /// and the open one. Each request's attention is as many CTAs a KV head as its list has
-/// chunks, each one warp; at [`SPLIT_KEYS`] a decode query at 1,024 keys would be two,
-/// at this split eight. The chunks fall at fixed list indices, so a query's bits stay a
-/// function of its list alone; its partial rows are one per this many keys of its list.
-/// Qwen3.8's attention keeps [`SPLIT_KEYS`].
-pub const LIST_SPLIT_KEYS: u32 = 128;
+/// chunks, each one warp; at [`SPLIT_KEYS`] a query at the budget's 2,052 keys is five,
+/// at this split nine. The split is one for every batch (a query's bits must not depend
+/// on what shares its launch): the least worst over 1 to 256 rows, within a few
+/// microseconds of 128 keys at one row and of 512 at 256 rows. The chunks fall at fixed
+/// list indices, so a query's bits stay a function of its list alone; its partial rows
+/// are one per this many keys of its list. Qwen3.8's attention keeps [`SPLIT_KEYS`].
+pub const LIST_SPLIT_KEYS: u32 = 256;
 
 /// The FA2 plan of `requests` at [`SPLIT_KEYS`], in passes whose partial rows fit the
 /// scratch.
@@ -420,9 +422,9 @@ mod tests {
             partial_rows: 64,
         };
         let items = |r: &[AttnRequest], split| fa2_plan_split(r, &g, split).unwrap().work_items();
-        // A work item a chunk of a query's list: one per 128 keys, the budget's 2,052
-        // keys seventeen; Qwen3.8's split leaves a query at 1,024 keys two.
-        for (keys, chunks) in [(128, 1), (129, 2), (1024, 8), (2052, 17)] {
+        // A work item a chunk of a query's list: one per 256 keys, the budget's 2,052
+        // keys nine; Qwen3.8's split leaves a query at 1,024 keys two.
+        for (keys, chunks) in [(256, 1), (257, 2), (1024, 4), (2052, 9)] {
             assert_eq!(items(&[list(keys)], LIST_SPLIT_KEYS), chunks, "{keys} keys");
         }
         assert_eq!(items(&[list(1024)], SPLIT_KEYS), 2);
@@ -430,7 +432,7 @@ mod tests {
         // Each query's chunks are its own, whatever else the step holds.
         let mut both = [list(1024), list(2052)];
         both[1].q_start = 1;
-        assert_eq!(items(&both, LIST_SPLIT_KEYS), 8 + 17);
+        assert_eq!(items(&both, LIST_SPLIT_KEYS), 4 + 9);
         assert!(fa2_plan_split(&[list(1024)], &g, 96).is_err());
     }
 
