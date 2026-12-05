@@ -27,7 +27,13 @@
 //! - `"line":"emulate"`: a production blockwise e4m3 GEMM's f32 output against
 //!   the probe's per-block sums scaled and accumulated on the host in one
 //!   candidate order (`"order"`);
-//! - `"line":"summary"`.
+//! - `"line":"summary"`: the counts so far, once after the one-CTA phase
+//!   (`"phase":"one CTA"`) and once at the end (`"phase":"all"`).
+//!
+//! The CTA pairs run last, after every other result is printed: a pair that
+//! does not launch is an instance line with `"valid":false` and its error, and
+//! one that faults leaves the context unusable without taking the one-CTA
+//! verdicts with it.
 //!
 //! The comparisons: each tcgen05 instance against the widest (`m128n256`: N
 //! tile, M tile), the operands swapped (B · Aᵀ, transposed), the CTA pair
@@ -725,6 +731,19 @@ impl Results {
         ));
     }
 
+    /// The verdicts so far: after the one-CTA phase, and after the CTA pairs.
+    fn summary(&mut self, phase: &str) {
+        self.flush();
+        let broken: Vec<String> = self.broken.iter().map(|b| json_str(b)).collect();
+        println!(
+            "{{\"line\":\"summary\",\"phase\":{},\"compared\":{},\"equal\":{},\"broken\":[{}]}}",
+            json_str(phase),
+            self.compared,
+            self.equal,
+            broken.join(",")
+        );
+    }
+
     fn flush(&mut self) {
         for l in self.lines.drain(..) {
             println!("{l}");
@@ -775,14 +794,28 @@ fn measured(
     best.ok_or_else(|| "no lane layout".to_owned())
 }
 
-fn probe_type(dev: &mut Device, op: &Operands, out: &mut Results) -> Option<Dense> {
+/// What the CTA pairs' phase compares with: the type's reference, its baseline's result
+/// and the one-CTA instance of the pair's N.
+struct Kept {
+    reference: Reference,
+    base: Option<(Dense, bool)>,
+    same_n: Option<(Dense, bool)>,
+}
+
+/// The type's one-CTA and `mma.sync` instances, the operands swapped, and their
+/// comparisons. The CTA pairs run apart ([`pair_phase`]), last: a fault in a cluster
+/// launch leaves the context unusable, and every verdict before it stands.
+fn probe_type(dev: &mut Device, op: &Operands, out: &mut Results) -> Kept {
     let ty = op.ty;
     let k = ty.k();
     let reference = reference(&op.a, &op.b, ROWS, ROWS, k, ty.slots());
     let base = baseline(ty);
     let base_label = base.label();
     let mut runs: Vec<(String, Measured)> = Vec::new();
-    for inst in INSTANCES.iter().filter(|i| i.ty == ty) {
+    for inst in INSTANCES
+        .iter()
+        .filter(|i| i.ty == ty && i.family != Family::Pair)
+    {
         let r = measured(dev, inst, op, false, &reference);
         out.instance(&inst.label(), &r);
         runs.push((inst.label(), r));
@@ -792,13 +825,22 @@ fn probe_type(dev: &mut Device, op: &Operands, out: &mut Results) -> Option<Dens
     out.instance(&swapped_label, &swapped);
     out.flush();
 
+    let same_n = runs
+        .iter()
+        .find(|(l, _)| l.ends_with("tcgen05 m128n128"))
+        .and_then(|(_, r)| r.as_ref().ok())
+        .map(|(d, _, worst)| (d.clone(), *worst <= 1.0));
     let Some((_, Ok(b))) = runs.iter().find(|(l, _)| *l == base_label) else {
         out.error(
             &format!("{} baseline", ty.name()),
             "the baseline did not run",
         );
         out.flush();
-        return None;
+        return Kept {
+            reference,
+            base: None,
+            same_n,
+        };
     };
     let (bd, bvalid) = (b.0.clone(), b.2 <= 1.0);
     for (label, r) in &runs {
@@ -821,19 +863,6 @@ fn probe_type(dev: &mut Device, op: &Operands, out: &mut Results) -> Option<Dens
             Err(e) => out.error(&format!("{what}: {label}"), e),
         }
     }
-    // The pair's own counterpart: the one-CTA instance of its N.
-    if let (Some((pl, Ok(p))), Some((ol, Ok(o)))) = (
-        runs.iter()
-            .find(|(l, _)| l.contains("pair m256n128") && l.starts_with(ty.name())),
-        runs.iter()
-            .find(|(l, _)| l.ends_with("tcgen05 m128n128") && l.starts_with(ty.name())),
-    ) {
-        out.compare(
-            "CTA pair against one CTA, same N",
-            (pl, &p.0, p.2 <= 1.0),
-            (ol, &o.0, o.2 <= 1.0),
-        );
-    }
     match &swapped {
         Ok((d, _, worst)) => out.compare(
             "operands swapped (B · Aᵀ, transposed)",
@@ -843,7 +872,48 @@ fn probe_type(dev: &mut Device, op: &Operands, out: &mut Results) -> Option<Dens
         Err(e) => out.error("operands swapped", e),
     }
     out.flush();
-    Some(bd)
+    Kept {
+        reference,
+        base: Some((bd, bvalid)),
+        same_n,
+    }
+}
+
+/// The type's CTA pairs (`cta_group::2`, clusters of two) against its baseline and
+/// against the one-CTA instance of the same N. A pair that does not launch or run is an
+/// instance line with `"valid":false` and an error.
+fn pair_phase(dev: &mut Device, op: &Operands, kept: &Kept, out: &mut Results) {
+    let base_label = baseline(op.ty).label();
+    for inst in INSTANCES
+        .iter()
+        .filter(|i| i.ty == op.ty && i.family == Family::Pair)
+    {
+        let label = inst.label();
+        let r = measured(dev, inst, op, false, &kept.reference);
+        out.instance(&label, &r);
+        match &r {
+            Ok((d, _, worst)) => {
+                let valid = *worst <= 1.0;
+                if let Some((b, bvalid)) = &kept.base {
+                    out.compare(
+                        "CTA pair against one CTA",
+                        (&label, d, valid),
+                        (&base_label, b, *bvalid),
+                    );
+                }
+                if let Some((o, ovalid)) = &kept.same_n {
+                    let one = format!("{} tcgen05 m128n128", op.ty.name());
+                    out.compare(
+                        "CTA pair against one CTA, same N",
+                        (&label, d, valid),
+                        (&one, o, *ovalid),
+                    );
+                }
+            }
+            Err(e) => out.error(&format!("CTA pair against one CTA: {label}"), e),
+        }
+        out.flush();
+    }
 }
 
 fn main() {
@@ -889,7 +959,8 @@ fn main() {
         da,
         db,
     };
-    if let Some(base) = probe_type(&mut dev, &bf, &mut out) {
+    let bf_kept = probe_type(&mut dev, &bf, &mut out);
+    if let Some((base, _)) = &bf_kept.base {
         let base_label = baseline(Ty::Bf16).label();
         for (swap, label) in [
             (false, "cutlass_bf16_gemm"),
@@ -919,7 +990,7 @@ fn main() {
                     out.compare(
                         "production BF16 GEMM against tcgen05",
                         (label, &d, true),
-                        (&base_label, &base, true),
+                        (&base_label, base, true),
                     );
                 }
                 Err(e) => out.error(label, &e.to_string()),
@@ -929,7 +1000,7 @@ fn main() {
         out.compare(
             "a sequential f32 chain against tcgen05 (expected to differ)",
             ("host fma chain", &chain, true),
-            (&base_label, &base, true),
+            (&base_label, base, true),
         );
         out.flush();
     }
@@ -948,7 +1019,8 @@ fn main() {
         da,
         db,
     };
-    let blocks = probe_type(&mut dev, &e8, &mut out);
+    let e8_kept = probe_type(&mut dev, &e8, &mut out);
+    let blocks = e8_kept.base.as_ref().map(|(d, _)| d);
     let nblocks = K_E4M3 / BLOCK;
     let sfa = scales(nblocks * ROWS, 5);
     let sfb = scales(nblocks * (ROWS / BLOCK), 6);
@@ -995,7 +1067,7 @@ fn main() {
             );
         }
     }
-    if let Some(blocks) = &blocks {
+    if let Some(blocks) = blocks {
         for (label, d) in &production {
             for (order, f) in ORDERS {
                 let e = emulate(blocks, &sfa, &sfb, f);
@@ -1012,13 +1084,10 @@ fn main() {
         }
     }
     out.flush();
-    let broken: Vec<String> = out.broken.iter().map(|b| json_str(b)).collect();
-    println!(
-        "{{\"line\":\"summary\",\"compared\":{},\"equal\":{},\"broken\":[{}]}}",
-        out.compared,
-        out.equal,
-        broken.join(",")
-    );
+    out.summary("one CTA");
+    pair_phase(&mut dev, &bf, &bf_kept, &mut out);
+    pair_phase(&mut dev, &e8, &e8_kept, &mut out);
+    out.summary("all");
 }
 
 #[cfg(test)]

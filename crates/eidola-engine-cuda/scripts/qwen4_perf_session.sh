@@ -127,15 +127,21 @@ qwen4_bench() {
     grep '^{' "$OUT/qwen4_bench.txt" > "$OUT/qwen4_bench.jsonl" || die "the bench printed no measurement"
 }
 
+# The probe's CTA pairs run last; a run that ends in them (a fault, or a hang cut
+# off after $PROBE_MINUTES) keeps every line before, and the step passes when the
+# one-CTA phase finished.
 mma_probe() {
+    (cd "$REPO" && x cargo build --release --locked -p eidola-engine-cuda --example qwen4_mma_probe)
+    local bin="$CARGO_TARGET_DIR/release/examples/qwen4_mma_probe" rc=0
     if [ -n "$DRY_RUN" ]; then
-        (cd "$REPO" && x cargo run --release --locked -p eidola-engine-cuda --example qwen4_mma_probe -- "$KERNELS")
+        x timeout "${PROBE_MINUTES:-10}m" "$bin" "$KERNELS"
         return 0
     fi
-    (cd "$REPO" && cargo run --release --locked -p eidola-engine-cuda --example qwen4_mma_probe -- \
-        "$KERNELS") > "$OUT/mma_probe.jsonl"
+    timeout "${PROBE_MINUTES:-10}m" "$bin" "$KERNELS" > "$OUT/mma_probe.jsonl" || rc=$?
     cat "$OUT/mma_probe.jsonl"
-    grep -q '"line":"summary"' "$OUT/mma_probe.jsonl" || die "the probe printed no summary"
+    [ "$rc" -eq 0 ] || say "mma_probe: the probe exited $rc"
+    grep -q '"line":"summary","phase":"one CTA"' "$OUT/mma_probe.jsonl" ||
+        die "the probe did not finish its one-CTA phase"
 }
 
 # serve <name> <workload> <draft> <graphs> [concurrency, by default $CONCURRENCY]
