@@ -25,7 +25,7 @@ use super::super::abi::{
     NgramGateParams, NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams,
     SwigluQuantParams,
 };
-use super::super::cutlass::{ExpertGemm, ExpertGemmArgs, PermuteArgs, bf16_kind_in};
+use super::super::cutlass::{ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_kind_in};
 use super::super::list::{
     Gather, ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_layer, partials_per_query,
 };
@@ -1284,14 +1284,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 reserved: 0,
             };
             // The down GEMM's arrays are written with the gate and up's, both in the
-            // quantiser's launch.
+            // quantiser's launch; the narrow GEMM reads the placement and needs none.
             let down = Some((&w.down, self.s(B::Ey)));
-            match self.expert_args(&w.gate_up, self.s(B::Gu), m_pad, down, false) {
-                Some(g) => self.dev.q4_quant_gather_groups(&GatherGroupsParams {
-                    gather,
-                    groups: g.groups_params()?,
-                })?,
-                None => self.dev.q4_quant_gather(&gather)?,
+            match self.expert_args(&w.gate_up, self.s(B::Gu), m_pad, pairs, down, false) {
+                Some(g) if g.route() == ExpertRoute::Grouped => {
+                    self.dev.q4_quant_gather_groups(&GatherGroupsParams {
+                        gather,
+                        groups: g.groups_params()?,
+                    })?
+                }
+                _ => self.dev.q4_quant_gather(&gather)?,
             }
             self.experts(&w.gate_up, row_of, self.s(B::Gu), pairs, m_pad, down, false)?;
             self.dev.q4_swiglu_quant(&SwigluQuantParams {
@@ -1358,6 +1360,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         w: &ExpertsW,
         out: u64,
         m_pad: u32,
+        pairs: u32,
         then: Option<(&ExpertsW, u64)>,
         second: bool,
     ) -> Option<ExpertGemmArgs> {
@@ -1387,6 +1390,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             workspace: self.s(B::Gws),
             then: then.map(|(w, out)| (gemm_of(w, out), next)),
             written: true,
+            rows: pairs / self.dims.top_k.max(1),
+            pairs,
         })
     }
 
@@ -1410,7 +1415,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         second: bool,
     ) -> Result<()> {
         let e = self.dims.experts;
-        if let Some(g) = self.expert_args(w, out, m_pad, then, second) {
+        if let Some(g) = self.expert_args(w, out, m_pad, pairs, then, second) {
             // SAFETY: the caller's rows; the arrays and workspace are the step's.
             return unsafe { self.dev.q4_expert_gemm(&g) };
         }

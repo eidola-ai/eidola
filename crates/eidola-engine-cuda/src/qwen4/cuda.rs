@@ -4,10 +4,10 @@
 
 use super::abi::*;
 use super::cutlass::{
-    Bf16Route, ExpertGemmArgs, PermuteArgs, bf16_route, gemm_args, skinny_params,
+    Bf16Route, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_route, gemm_args, skinny_params,
 };
 use super::device::Qwen4Kernels;
-use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Ops, Qwen4Skinny};
+use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::fa2_d256::HEAD_DIM;
 use crate::mimo::engine_ops::EngineOps;
@@ -29,8 +29,8 @@ pub struct Images {
 }
 
 /// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
-/// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM and
-/// MiMo's placement of routed pairs.
+/// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM, its
+/// narrow form for few rows, and MiMo's placement of routed pairs.
 struct Fast {
     bf16: Gemm,
     bf16_out: Gemm,
@@ -39,6 +39,7 @@ struct Fast {
     swap_split: Gemm,
     skinny: Qwen4Skinny,
     grouped: GroupedGemm,
+    narrow: Qwen4Narrow,
     permute: EngineOps,
     _modules: Vec<KernelModule>,
 }
@@ -59,7 +60,7 @@ pub const BF16_SWAP_IMAGE: &str = "qwen4_cutlass_bf16_swap";
 
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
-pub const DEPENDENT_IMAGES: [&str; 8] = [
+pub const DEPENDENT_IMAGES: [&str; 9] = [
     "qwen4_ops",
     "qwen4_moe",
     "qwen4_index",
@@ -68,6 +69,7 @@ pub const DEPENDENT_IMAGES: [&str; 8] = [
     "cutlass_fp8_blockwise_grouped",
     BF16_SWAP_IMAGE,
     Qwen4Skinny::IMAGE,
+    Qwen4Narrow::IMAGE,
 ];
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
@@ -99,6 +101,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 swap_split: dep(GemmKind::Bf16SwapSplit(1), &swap, BF16_SWAP_IMAGE)?,
                 skinny: Qwen4Skinny::load(gpu, dir)?,
                 grouped: GroupedGemm::from_module(&grouped)?,
+                narrow: Qwen4Narrow::load(gpu, dir)?,
                 permute: EngineOps::load(gpu, dir)?,
                 _modules: vec![f32_out, bf16_out, swap, grouped],
             })
@@ -250,6 +253,15 @@ impl Qwen4Kernels for CudaDevice {
     /// grouped GEMM.
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
         let f = fast(self)?;
+        if let ExpertRoute::Narrow { slots } = g.route() {
+            let mut p = g.narrow_params(slots);
+            let [w_map, a_map] = g.narrow_maps();
+            p.w_map = w_map.encode()?;
+            p.a_map = a_map.encode()?;
+            // SAFETY: the caller's operands over the placement's runs, which the kernel
+            // reads from `ends` and bounds by `m_pad`.
+            return unsafe { f.narrow.narrow(self.gpu(), &p) };
+        }
         let p = g.groups_params()?;
         let args = GroupedArgs {
             groups: g.num_experts,

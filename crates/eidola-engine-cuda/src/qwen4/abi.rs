@@ -176,6 +176,38 @@ pub struct SkinnyParams {
 }
 layout!(SkinnyParams, 48, { rows: 24, out_f32: 40 });
 
+/// Most 128-wide blocks of K [`MoeNarrowParams`]'s GEMM takes.
+pub const NARROW_K_BLOCKS_MAX: u32 = 32;
+
+/// The expert GEMM at up to 16 rows an expert (`Qw4MoeNarrowParams`,
+/// `qwen4_moe_narrow`): [`GroupGemm`]'s operands, the permutation's `ends`, and TMA
+/// descriptors over the weights (`[experts · n, k]` bytes) and the activations
+/// (`[m_pad, k]`); `slots` is the launch's grid y.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeNarrowParams {
+    pub w_map: [u8; 128],
+    pub a_map: [u8; 128],
+    pub w_scales: u64,
+    pub a_scales: u64,
+    pub out: u64,
+    pub ends: u64,
+    pub status: u64,
+    pub n: u32,
+    pub k: u32,
+    pub out_stride: u32,
+    pub m_pad: u32,
+    pub experts: u32,
+    pub slots: u32,
+}
+const _: () = {
+    assert!(std::mem::size_of::<MoeNarrowParams>() == 320);
+    assert!(std::mem::align_of::<MoeNarrowParams>() == 64);
+    assert!(std::mem::offset_of!(MoeNarrowParams, w_scales) == 256);
+    assert!(std::mem::offset_of!(MoeNarrowParams, n) == 296);
+    assert!(std::mem::offset_of!(MoeNarrowParams, slots) == 316);
+};
+
 /// The DeltaNet's gated norm (`QwDnNormParams`, which `eidola_qwen4_dn_norm` takes with
 /// a sigmoid gate in place of SiLU).
 #[repr(C)]

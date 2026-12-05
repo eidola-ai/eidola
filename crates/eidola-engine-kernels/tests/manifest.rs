@@ -720,6 +720,36 @@ fn qwen_fast_images_hold_their_entries() {
     }
 }
 
+/// Qwen4's expert GEMM at a few rows an expert (`qwen4_moe_narrow`): FP8 tcgen05
+/// (`UTCQMMA`), no warp-level MMA, each entry a programmatic dependent launch, and the
+/// two entries of another arithmetic the device test holds unequal beside the product.
+#[test]
+fn the_narrow_expert_gemm_is_tcgen05() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_moe_narrow";
+        assert!(mma(manifest, name, arch, "UTCQMMA") > 0, "{arch}");
+        assert_eq!(mma(manifest, name, arch, "HMMA"), 0, "{arch}");
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "cutlass_pdl");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_moe_narrow",
+                "eidola_qwen4_moe_narrow_reversed",
+                "eidola_qwen4_moe_narrow_unfused"
+            ],
+            "{arch}"
+        );
+    }
+}
+
 /// Qwen4's BF16 projections at a few rows (`qwen4_skinny`): `mma.sync` (`HMMA`), no
 /// tcgen05, each entry a programmatic dependent launch, and the reordered entry the
 /// device test holds unequal beside the production one.

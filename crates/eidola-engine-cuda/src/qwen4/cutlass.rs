@@ -1,12 +1,17 @@
 //! The Qwen4 fast profile's GEMM choices: each BF16 projection's split of K, fixed by
-//! its weight's shape, and its kernel by row count; the expert GEMM's groups over the
-//! experts' row space; and the launch that writes those groups' arrays on the device.
+//! its weight's shape, and its kernel by row count; the expert GEMM's kernel by row
+//! count, its groups over the experts' row space, and the launch that writes those
+//! groups' arrays on the device.
 
-use super::abi::{GROUP_GEMMS_MAX, GroupGemm, MoeGroupsParams, SkinnyParams};
+use super::abi::{
+    EXPERTS_MAX, GROUP_GEMMS_MAX, GroupGemm, MoeGroupsParams, MoeNarrowParams, NARROW_K_BLOCKS_MAX,
+    SkinnyParams,
+};
 use super::kernels::moe_groups_grid;
-use super::kernels::{SKINNY_ROWS, SKINNY_STAGE_K};
+use super::kernels::{NARROW_ROWS, NARROW_TILE_N, SKINNY_ROWS, SKINNY_STAGE_K};
 use crate::mimo::gemm::{BF16_SWAP_ROWS, GemmArgs, GemmKind};
 use crate::mimo::gemm_grouped::Group;
+use crate::mimo::tma::{TmaL2, TmaSpec, TmaSwizzle, TmaType};
 use crate::qwen::abi::LinearParams;
 use crate::{CudaError, Result};
 
@@ -225,9 +230,97 @@ pub struct ExpertGemmArgs {
     pub workspace: u64,
     pub then: Option<(ExpertGemm, u64)>,
     pub written: bool,
+    /// The step's rows, the most any expert holds (each row's experts are distinct).
+    pub rows: u32,
+    /// The step's routed pairs, the most experts with rows.
+    pub pairs: u32,
+}
+
+/// The kernel an expert GEMM of a step runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertRoute {
+    /// `qwen4_moe_narrow` over `slots` experts with rows at most.
+    Narrow { slots: u32 },
+    /// The grouped CUTLASS instance over the arrays.
+    Grouped,
+}
+
+/// The row bands of the expert GEMMs, by the most rows of a step each takes: the
+/// narrow tcgen05 GEMM (an expert's rows one 16-wide MMA tile), past it the grouped
+/// CUTLASS instance. Both give each routed row the same bits
+/// (`tests/qwen4_cutlass.rs`), so the bands set only how fast it runs.
+pub const EXPERT_ROW_BANDS: [(u32, ExpertBand); 1] = [(NARROW_ROWS, ExpertBand::Narrow)];
+
+/// A band of [`EXPERT_ROW_BANDS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertBand {
+    Narrow,
 }
 
 impl ExpertGemmArgs {
+    /// Where this GEMM runs ([`EXPERT_ROW_BANDS`]); a shape the narrow GEMM cannot take
+    /// runs grouped.
+    pub fn route(&self) -> ExpertRoute {
+        let g = &self.gemm;
+        let narrow_shape = g.n.is_multiple_of(NARROW_TILE_N)
+            && g.k.is_multiple_of(128)
+            && (1..=NARROW_K_BLOCKS_MAX).contains(&(g.k / 128))
+            && (1..=EXPERTS_MAX).contains(&self.num_experts);
+        for (most, band) in EXPERT_ROW_BANDS {
+            match band {
+                ExpertBand::Narrow if self.rows <= most && narrow_shape => {
+                    return ExpertRoute::Narrow {
+                        slots: self.pairs.clamp(1, self.num_experts),
+                    };
+                }
+                ExpertBand::Narrow => {}
+            }
+        }
+        ExpertRoute::Grouped
+    }
+
+    /// The narrow GEMM's parameters over `slots` experts, its TMA descriptors zero:
+    /// [`ExpertGemmArgs::narrow_maps`] gives what to encode into them.
+    pub fn narrow_params(&self, slots: u32) -> MoeNarrowParams {
+        let g = &self.gemm;
+        MoeNarrowParams {
+            w_map: [0; 128],
+            a_map: [0; 128],
+            w_scales: g.w_scales,
+            a_scales: g.a_scales,
+            out: g.out,
+            ends: self.ends,
+            status: self.status,
+            n: g.n,
+            k: g.k,
+            out_stride: g.out_stride,
+            m_pad: g.m_pad,
+            experts: self.num_experts,
+            slots,
+        }
+    }
+
+    /// The narrow GEMM's TMA descriptors, as `Qw4MoeNarrowParams` documents them: the
+    /// weights as bytes `[num_experts · n, k]` in boxes of 128 rows, the activations
+    /// `[m_pad, k]` in boxes of 16, 128 bytes of K each, 128-byte swizzle.
+    pub fn narrow_maps(&self) -> [TmaSpec; 2] {
+        let g = &self.gemm;
+        let k = u64::from(g.k);
+        let spec = |addr, rows, box_rows| TmaSpec {
+            dtype: TmaType::U8,
+            addr,
+            dims: vec![k, rows],
+            strides: vec![k],
+            box_dims: vec![128, box_rows],
+            swizzle: TmaSwizzle::B128,
+            l2: TmaL2::B256,
+        };
+        [
+            spec(g.w, u64::from(self.num_experts) * u64::from(g.n), 128),
+            spec(g.a, u64::from(g.m_pad), 16),
+        ]
+    }
+
     /// The launch that writes this GEMM's arrays, and [`ExpertGemmArgs::then`]'s.
     pub fn groups_params(&self) -> Result<MoeGroupsParams> {
         let mut gemms = vec![(self.gemm, self.arrays)];

@@ -584,6 +584,38 @@ const SKINNY_COLS: u32 = 16;
 pub const SKINNY_STAGE_K: u32 = 64;
 const SKINNY_THREADS: u32 = 32;
 
+/// Threads of a narrow expert GEMM block, the weight rows each takes, and the most
+/// rows of one expert it takes.
+const NARROW_THREADS: u32 = 128;
+pub const NARROW_TILE_N: u32 = 128;
+pub const NARROW_ROWS: u32 = 16;
+
+/// The narrow expert GEMM's grid: the weight's 128-row tiles by the launch's slots.
+pub fn narrow_grid(p: &MoeNarrowParams) -> Result<[u32; 3]> {
+    ensure(
+        p.w_scales != 0 && p.a_scales != 0 && p.out != 0 && p.ends != 0 && p.status != 0,
+        "narrow experts: null",
+    )?;
+    ensure(
+        p.n > 0
+            && p.n.is_multiple_of(NARROW_TILE_N)
+            && p.k > 0
+            && p.k.is_multiple_of(BLOCK)
+            && p.k / BLOCK <= NARROW_K_BLOCKS_MAX
+            && p.out_stride >= p.n
+            && p.m_pad > 0
+            && (1..=EXPERTS_MAX).contains(&p.experts),
+        "narrow experts: shape",
+    )?;
+    ensure(
+        (1..=p.experts).contains(&p.slots) && p.slots <= MAX_GRID_Y,
+        "narrow experts: slots",
+    )?;
+    Ok([p.n / NARROW_TILE_N, p.slots, 1])
+}
+
+/// A block a 16 weight rows over one range of K: `(⌈n / 16⌉, splits)`. Refused unless
+/// each range of K is whole stages, and a BF16 output is one range.
 pub fn skinny_grid(p: &SkinnyParams) -> Result<[u32; 3]> {
     ensure(p.x != 0 && p.w != 0 && p.out != 0, "skinny: null")?;
     ensure(p.rows <= SKINNY_ROWS, "skinny: more rows than its tile")?;
@@ -902,6 +934,50 @@ impl Qwen4Moe {
         /// [`Qwen4Moe::quant_gather`] and [`Qwen4Moe::moe_groups`] in one launch.
         quant_gather_groups, quant_gather_groups, GatherGroupsParams, quant_gather_groups_grid,
         |p| p.groups.experts);
+}
+
+/// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), and
+/// its two entries of another arithmetic for the device test.
+pub struct Qwen4Narrow {
+    _module: KernelModule,
+    narrow: Kernel,
+    narrow_unfused: Kernel,
+    narrow_reversed: Kernel,
+}
+
+impl Qwen4Narrow {
+    pub const IMAGE: &'static str = "qwen4_moe_narrow";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4Narrow> {
+        Qwen4Narrow::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4Narrow> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        let entry = |symbol| bound::<MoeNarrowParams>(&m, i, symbol, NARROW_THREADS);
+        Ok(Qwen4Narrow {
+            narrow: entry("eidola_qwen4_moe_narrow")?,
+            narrow_unfused: entry("eidola_qwen4_moe_narrow_unfused")?,
+            narrow_reversed: entry("eidola_qwen4_moe_narrow_reversed")?,
+            _module: m,
+        })
+    }
+}
+
+impl Qwen4Narrow {
+    launcher!(
+        /// Each routed expert's rows of `p.a_map` through its weight into `p.out`.
+        narrow, narrow, MoeNarrowParams, narrow_grid, |p| p.slots);
+    launcher!(
+        /// [`Qwen4Narrow::narrow`] promoting by `acc + d · s` rounded twice: not the
+        /// product's arithmetic, for the device test alone.
+        narrow_unfused, narrow_unfused, MoeNarrowParams, narrow_grid, |p| p.slots);
+    launcher!(
+        /// [`Qwen4Narrow::narrow`] over the blocks of K last first: not the product's
+        /// order, for the device test alone.
+        narrow_reversed, narrow_reversed, MoeNarrowParams, narrow_grid, |p| p.slots);
 }
 
 impl Qwen4Skinny {

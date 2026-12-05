@@ -12,12 +12,19 @@
 //!   too, is held to the rounded f32 values above); and at up to 16 rows the swapped
 //!   instances the fast profile runs there give those same bytes: BF16 out, the f32
 //!   product unsplit, and each split's parts.
+//! - `expert_routes_never_give_the_narrow_gemm_more_than_its_tile`: the expert GEMM's
+//!   band sends the narrow GEMM only steps whose experts hold at most its 16 rows, with
+//!   a block for every expert the step's pairs can reach.
 //! - `bf16_routes_follow_the_row_bands`: the kernel each projection runs on is fixed by
 //!   its form and row count (`BF16_ROW_BANDS`).
 //! - `skinny_gemm_equals_the_production_gemm`: at each of 1 to 8 rows the skinny `mma.sync`
 //!   GEMM gives the production CUTLASS instance's bytes for every shape and form it
 //!   serves: BF16 out, the f32 product, and each split's parts; and its entry over a
 //!   reordered K does not, so the comparison is seen to depend on the order over K.
+//! - `narrow_expert_gemm_equals_the_grouped_gemm`: with up to 16 rows an expert, the
+//!   narrow tcgen05 expert GEMM gives the grouped instance's bytes for every routed row
+//!   of the experts' shapes, its launch over the experts with rows or over every expert;
+//!   and its entries promoting unfused or over a reversed K do not.
 //! - `fast_moe_configs_agree`: over routings with one row in an expert, 300 rows in one
 //!   expert, empty experts and every count of rows sharing a tile, the grouped FP8 GEMM
 //!   gives each routed row the bits the dense swapped GEMM (32-row tile) gives that row
@@ -50,10 +57,12 @@ use eidola_engine_cuda::qwen4::abi::{
 };
 use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_SWAP_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::{
-    Bf16Route, EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind, bf16_route, counts_of_ends, groups_params,
+    Bf16Route, EXPERT_ROW_ALIGN, ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind, bf16_route,
+    counts_of_ends, groups_params,
 };
 use eidola_engine_cuda::qwen4::kernels::{
-    Qwen4Moe, Qwen4Skinny, moe_groups_grid, quant_gather_grid, quant_gather_groups_grid,
+    NARROW_ROWS, Qwen4Moe, Qwen4Narrow, Qwen4Skinny, moe_groups_grid, quant_gather_grid,
+    quant_gather_groups_grid,
 };
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 use qwen4_common::{Lcg, bits, setup};
@@ -120,6 +129,55 @@ fn bf16_routes_follow_the_row_bands() {
         bf16_route(GemmKind::Bf16Out, 260, 8192, 12),
         Bf16Route::Cutlass(GemmKind::Bf16Out)
     );
+}
+
+/// The narrow expert GEMM takes an expert's rows in one 16-wide MMA tile, and a step's
+/// rows put at most one row each on an expert (a row's experts are distinct): the band
+/// sends it only steps of at most 16 rows, so that no expert it is given holds more,
+/// and gives it a block for every expert a step's pairs can reach.
+#[test]
+fn expert_routes_never_give_the_narrow_gemm_more_than_its_tile() {
+    assert_eq!(NARROW_ROWS, 16, "the narrow kernel's MMA N");
+    let top_k = 8u32;
+    for (n, k) in [(1024u32, 2048u32), (2048, 512)] {
+        for experts in [8u32, 256] {
+            for rows in 0..=600u32 {
+                let pairs = rows * top_k;
+                let args = ExpertGemmArgs {
+                    gemm: ExpertGemm {
+                        n,
+                        k,
+                        w: 0,
+                        w_scales: 0,
+                        a: 0,
+                        a_scales: 0,
+                        m_pad: pairs
+                            .next_multiple_of(EXPERT_ROW_ALIGN)
+                            .max(EXPERT_ROW_ALIGN),
+                        out: 0,
+                        out_stride: n,
+                    },
+                    ends: 0,
+                    num_experts: experts,
+                    status: 0,
+                    arrays: 0,
+                    workspace: 0,
+                    then: None,
+                    written: true,
+                    rows,
+                    pairs,
+                };
+                match args.route() {
+                    ExpertRoute::Narrow { slots } => {
+                        assert!(rows <= NARROW_ROWS, "{rows} rows went narrow");
+                        assert!(slots >= pairs.min(experts), "{rows} rows, {slots} slots");
+                        assert!(slots <= experts);
+                    }
+                    ExpertRoute::Grouped => assert!(rows > NARROW_ROWS, "{rows} rows went grouped"),
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -923,6 +981,225 @@ fn fast_moe_configs_agree() {
         }
         println!("{arch:?}: {checked} routed rows equal their dense GEMM alone");
     }
+}
+
+#[test]
+fn narrow_expert_gemm_equals_the_grouped_gemm() {
+    let Some(su) = setup("narrow_expert_gemm_equals_the_grouped_gemm") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    let sm_count = gpu.info().sm_count;
+    for &arch in &su.archs {
+        let grouped =
+            GroupedGemm::from_module(&module(gpu, &su.dir, GROUPED_KERNEL.0, arch)).unwrap();
+        let narrow =
+            Qwen4Narrow::from_module(module(gpu, &su.dir, Qwen4Narrow::IMAGE, arch)).unwrap();
+        let mut g = Lcg(0x4a77);
+        let (mut checked, mut unfused_differs, mut reversed_differs) = (0usize, 0usize, 0usize);
+        // The routed experts' gate‖up and down shapes, and a small one at 256 experts.
+        for &(n, k, experts) in &[
+            (1024u32, 2048u32, 24usize),
+            (2048, 512, 24),
+            (256, 128, 256),
+        ] {
+            let (nu, ku) = (n as usize, k as usize);
+            let (kb, nb) = (ku / 128, nu / 128);
+            let nr = NARROW_ROWS as usize;
+            // Each expert's row count, from the rows' top 8 (distinct experts a row).
+            let counts_of = |rows: &[Vec<usize>]| -> Vec<u32> {
+                let mut counts = vec![0u32; experts];
+                for picked in rows {
+                    for &e in picked {
+                        counts[e] += 1;
+                    }
+                }
+                counts
+            };
+            let all: Vec<usize> = (0..experts).collect();
+            // (the step's rows, each expert's row count).
+            let mut routings: Vec<(u32, Vec<u32>)> = Vec::new();
+            // One row's experts, a row each, the first and last among them.
+            routings.push((
+                1,
+                (0..experts)
+                    .map(|e| u32::from(e % 3 == 0 || e + 1 == experts))
+                    .collect(),
+            ));
+            // Every count of rows an expert holds, 1 through 16.
+            routings.push((
+                NARROW_ROWS,
+                (0..experts)
+                    .map(|e| u32::try_from(e % (nr + 1)).unwrap())
+                    .collect(),
+            ));
+            // A drafted step: four sequences of four rows (a token and three drafts),
+            // each sequence's rows choosing among ten experts, so that its rows share
+            // experts.
+            let drafted: Vec<Vec<usize>> = (0..16)
+                .map(|r| {
+                    let pool: Vec<usize> = (0..10).map(|j| ((r / 4) * 5 + j) % experts).collect();
+                    pick8(&mut g, &pool)
+                })
+                .collect();
+            routings.push((16, counts_of(&drafted)));
+            // The band's edge: 16 rows, every one on the same expert.
+            let edge: Vec<Vec<usize>> = (0..16)
+                .map(|_| {
+                    let mut picked = pick8(&mut g, &all);
+                    if !picked.contains(&(experts / 2)) {
+                        picked[0] = experts / 2;
+                    }
+                    picked
+                })
+                .collect();
+            let edge_counts = counts_of(&edge);
+            assert_eq!(edge_counts[experts / 2], NARROW_ROWS);
+            routings.push((16, edge_counts));
+            // Random steps of 1 to 16 rows.
+            for _ in 0..2 {
+                let rows = 1 + usize::try_from(g.below(16)).unwrap();
+                let step: Vec<Vec<usize>> = (0..rows).map(|_| pick8(&mut g, &all)).collect();
+                routings.push((u32::try_from(rows).unwrap(), counts_of(&step)));
+            }
+            let mut mem = Mem::new(gpu);
+            let w = fp8_codes(&mut g, experts * nu * ku);
+            let ws = scales(&mut g, experts * kb * nb, 1e-3);
+            let (_, w_addr) = mem.put(&w);
+            let (_, ws_addr) = mem.put(&le(&ws, f32::to_le_bytes));
+            for (ri, (step_rows, counts)) in routings.iter().enumerate() {
+                let rows_used: u32 = counts
+                    .iter()
+                    .map(|&c| c.next_multiple_of(EXPERT_ROW_ALIGN))
+                    .sum();
+                let m_pad = rows_used + EXPERT_ROW_ALIGN;
+                let mp = m_pad as usize;
+                let a = fp8_codes(&mut g, mp * ku);
+                let a_scales = scales(&mut g, kb * mp, 1.0 / 448.0);
+                let (_, a_addr) = mem.put(&a);
+                let (_, as_addr) = mem.put(&le(&a_scales, f32::to_le_bytes));
+                let mut ends = Vec::with_capacity(experts);
+                let mut start = 0u32;
+                for &c in counts {
+                    ends.push(i32::try_from(start + c).unwrap());
+                    start += c.next_multiple_of(EXPERT_ROW_ALIGN);
+                }
+                let (_, ends_addr) = mem.put(&le(&ends, i32::to_le_bytes));
+                let (status_i, status_addr) = mem.put(&[0u8; 4]);
+                let (ref_i, ref_addr) = mem.put(&vec![SENTINEL; mp * nu * 2]);
+                let plan = |out| ExpertGemm {
+                    n,
+                    k,
+                    w: w_addr,
+                    w_scales: ws_addr,
+                    a: a_addr,
+                    a_scales: as_addr,
+                    m_pad,
+                    out,
+                    out_stride: n,
+                };
+                let groups = plan(ref_addr).groups(counts).unwrap();
+                let arrays = GroupArrays {
+                    groups: u32::try_from(experts).unwrap(),
+                };
+                let (_, arrays_addr) = mem.put(&arrays.write(&groups).unwrap());
+                let (_, work_addr) = mem.put(&vec![
+                    0u8;
+                    usize::try_from(workspace_bytes(sm_count))
+                        .unwrap()
+                ]);
+                let args = GroupedArgs {
+                    groups: arrays.groups,
+                    arrays: arrays_addr,
+                    workspace: work_addr,
+                };
+                // SAFETY: the arrays name only this case's buffers, which cover every
+                // group's rows; the workspace is this launch's alone.
+                unsafe { grouped.launch(gpu, &args) }.unwrap();
+                let with_rows = u32::try_from(counts.iter().filter(|&&c| c > 0).count()).unwrap();
+                let pairs: u32 = counts.iter().sum();
+                let expert_args = |out| ExpertGemmArgs {
+                    gemm: plan(out),
+                    ends: ends_addr,
+                    num_experts: u32::try_from(experts).unwrap(),
+                    status: status_addr,
+                    arrays: 0,
+                    workspace: 0,
+                    then: None,
+                    written: true,
+                    rows: *step_rows,
+                    pairs,
+                };
+                assert_eq!(
+                    expert_args(0).route(),
+                    ExpertRoute::Narrow {
+                        slots: pairs.clamp(1, u32::try_from(experts).unwrap())
+                    }
+                );
+                // The experts with rows exactly, and every expert (blocks past them idle).
+                let slots = if ri % 2 == 0 {
+                    with_rows.max(1)
+                } else {
+                    u32::try_from(experts).unwrap()
+                };
+                let mut run = |entry: usize| -> Vec<u8> {
+                    let (out_i, out_addr) = mem.put(&vec![SENTINEL; mp * nu * 2]);
+                    let ea = expert_args(out_addr);
+                    let mut p = ea.narrow_params(slots);
+                    let [w_map, a_map] = ea.narrow_maps();
+                    p.w_map = w_map.encode().unwrap();
+                    p.a_map = a_map.encode().unwrap();
+                    // SAFETY: this case's operands, placement and output.
+                    unsafe {
+                        match entry {
+                            0 => narrow.narrow(gpu, &p),
+                            1 => narrow.narrow_unfused(gpu, &p),
+                            _ => narrow.narrow_reversed(gpu, &p),
+                        }
+                    }
+                    .unwrap();
+                    mem.read(out_i)
+                };
+                let got = run(0);
+                let unfused = run(1);
+                let reversed = run(2);
+                let want = mem.read(ref_i);
+                same(
+                    &format!("{arch:?} narrow {n}x{k} over {experts} experts, counts {counts:?}"),
+                    &got,
+                    &want,
+                );
+                assert_eq!(mem.read(status_i), [0u8; 4], "{arch:?} status");
+                checked += usize::try_from(pairs).unwrap();
+                unfused_differs += usize::from(unfused != want);
+                reversed_differs += usize::from(reversed != want);
+            }
+        }
+        assert!(
+            unfused_differs > 0,
+            "{arch:?}: the unfused promotion gave the grouped bytes"
+        );
+        assert!(
+            reversed_differs > 0,
+            "{arch:?}: the reversed K gave the grouped bytes"
+        );
+        println!(
+            "{arch:?}: {checked} routed rows of the narrow GEMM equal the grouped GEMM's; \
+             {unfused_differs} unfused and {reversed_differs} reversed cases differ"
+        );
+    }
+}
+
+/// Eight distinct experts of `pool`, drawn at random (a row's top 8).
+fn pick8(g: &mut Lcg, pool: &[usize]) -> Vec<usize> {
+    let mut picked = Vec::with_capacity(8);
+    while picked.len() < 8 {
+        let e = pool[usize::try_from(g.below(pool.len() as u64)).unwrap()];
+        if !picked.contains(&e) {
+            picked.push(e);
+        }
+    }
+    picked
 }
 
 /// Expert `e`'s weight scales (`[k / 128][n / 128]` each).
