@@ -50,7 +50,7 @@ docker compose logs -f
 just down                    # keeps database, certificates and downloaded weights
 ```
 
-**Host gateway:** keep the CPU node, database, shims and optional billing processes in containers while rebuilding the gateway with Cargo:
+**Host gateway:** keep the CPU node, database, shims, account service, and optional billing worker in containers while rebuilding the gateway with Cargo:
 
 ```bash
 just services                # also writes the complete host environment to .env.local
@@ -77,7 +77,7 @@ just run cli chat --model qwen3.5-2b@eidola "Say hello briefly."
 
 `dev-credit` only reaches this Compose project's PostgreSQL container over its Unix socket; it never uses `DATABASE_URL`. Each invocation adds the requested credits as a manual adjustment under the account lock. Issuance, spending, fees and refunds still follow the real path. Keep development accounts separate from production accounts: `client-local` changes the connection and trust bundle, not the account or wallet.
 
-Accounts live on the **account service** (`eidola-server-accounts`), not the gateway. Both workflows run it in a container: the gateway's `GET /v1/accounts` names it, and clients call it directly for accounts, terms, balances, checkout and credential purchases. A purchase returns an issuance authorization made under the account service's development key, which the client relays to the gateway's `POST /v1/credentials/issue`; the gateway's default `ISSUANCE_AUTHORIZATION_KEYS` is that same key. When a Stripe **test** key is supplied as `STRIPE_API_KEY`, both workflows also run the billing worker and Stripe CLI forwarding to the account service's webhook route. Removing the key and rerunning stops those processes. The worker has no HTTP listener. The local image carries the same binaries as `just run accounts` and `just run billing`; the independently deployable release images are `eidola-server-accounts:dev` and `eidola-billing-worker:dev` (`docker buildx bake server-accounts billing-worker`). See the [billing playbook](crates/eidola-billing-worker/README.md) for checkout testing, separate process roles and private support commands.
+Accounts live on the **account service** (`eidola-server-accounts`), not the gateway. Both workflows run it in a container: the gateway's `GET /v1/accounts` points clients to it, and clients call it directly for accounts, terms, balances, checkout, and credential issuance. Issuing credentials returns an authorization authenticated under the account service's development key, which the client relays to the gateway's `POST /v1/credentials/issue`; the gateway's default `ISSUANCE_AUTHORIZATION_KEYS` holds that same key. When a Stripe **test** key is supplied as `STRIPE_API_KEY`, both workflows also run the billing worker and Stripe CLI forwarding to the account service's webhook route. Removing the key and rerunning stops those processes. The worker has no HTTP listener. The local image carries the same binaries as `just run accounts` and `just run billing`; the independently deployable release images are `eidola-server-accounts:dev` and `eidola-billing-worker:dev` (`docker buildx bake server-accounts billing-worker`). See the [billing playbook](crates/eidola-billing-worker/README.md) for checkout testing, separate process roles, and private support commands.
 
 ### CLI
 

@@ -1,15 +1,15 @@
 # Architecture
 
-Eidola is built from a small set of components arranged around explicit trust boundaries. Everything that touches your prompts and answers runs either on your own device or inside hardware-attested confidential enclaves whose exact code is verified before a request is sent. Everything else — the database, the account service and billing processes, telemetry, and third-party services — is treated as untrusted and shown as little as possible.
+Eidola is built from a small set of components arranged around explicit trust boundaries. Everything that touches your prompts and answers runs either on your own device or inside hardware-attested confidential enclaves whose exact code is verified before a request is sent. Everything else — the database, the account service, billing processes, telemetry, and third-party services — is treated as untrusted and shown as little as possible.
 
-This page walks through the system from end to end: your device, the gateway, Eidola's inference engine, the account service beside them, and each connection between them.
+This page walks through the system from end to end: your device, the gateway, the account service, Eidola's inference engine, and each connection between them.
 
 ## System map
 
 ```mermaid
 flowchart TB
   accTitle: Eidola's components and the connections between them
-  accDescr: The Eidola app on your device connects to the attested gateway for chat and to complete each conversion of account credit into anonymous credit, and to the unattested account service for its account. The gateway connects to the attested inference engines, to Postgres and to Grafana. The account service connects to Postgres and Stripe. Your browser pays at Stripe, Stripe notifies the account service, and a billing worker applies payments from Stripe to Postgres. The gateway, the engines, the account service and the billing worker send telemetry to Grafana. Prompts and answers travel only between the app, the gateway and the engines, and nothing on those connections is tied to an account.
+  accDescr: The Eidola app on your device connects to the attested gateway for chat and to complete each conversion of account credit into anonymous credit, and to the unattested account service for your account. The gateway connects to the attested inference engines, to Postgres, and to Grafana. The account service connects to Postgres and Stripe. Your browser pays at Stripe, Stripe notifies the account service, and a billing worker applies payments from Stripe to Postgres. The gateway, the engines, the account service, and the billing worker send telemetry to Grafana. Prompts and answers travel only between the app, the gateway, and the engines, and nothing on those connections is tied to an account.
 
   subgraph device [Your device]
     client[Eidola app]
@@ -64,7 +64,7 @@ flowchart TB
 ### Reading the diagram
 
 - **Boxes are trust boundaries.**
-  - *Eidola, attested* components run inside confidential-compute enclaves. Whoever connects to them verifies their hardware measurement on every new connection before sending any data. A released client and the attested components it reaches form the **attested path**: the only path your prompts, your answers and the anonymous credit that pays for them ever take, and the one the [privacy guarantees](privacy-guarantees.md) describe.
+  - *Eidola, attested* components run inside confidential-compute enclaves. Whoever connects to them verifies their hardware measurement on every new connection before sending any data. A released client and the attested components it reaches form the **attested path**: the only path your prompts, your answers, and the anonymous credit that pays for them ever take, and the boundary the [privacy guarantees](privacy-guarantees.md) cover.
   - *Eidola, unattested* components are supporting services run by Eidola or on its behalf outside enclaves. The app cannot pin or verify them, so the system treats them as untrusted and never sends them prompt content or linkable spend records.
   - *Third parties* are external services Eidola relies on (currently Stripe for payment processing).
 - **Dotted vs. solid lines.** A dotted line carries nothing that can be tied to an account or person; a solid line carries data tied to a conversation, an account, or a payment.
@@ -102,7 +102,7 @@ Eidola keeps everything personal on your machine, never in a cloud profile:
 The desktop app can reach the Eidola service over Tor instead of directly (`eidola configure --transport tor`). TLS and attestation still run inside your app, over the stream Tor carries, so the gateway is verified exactly as it is over a direct connection.
 
 - **One default, and a choice per backend.** `eidola configure --transport` sets the app's default transport. The Eidola service follows it unless you give it one of its own (`eidola backend transport eidola tor`), and update checks and downloads always follow it.
-- **Everything to Eidola goes over Tor.** When Eidola is reached over Tor, conversations, the account and its payments at the account service, credit issuance and recovery, background work, and the local inference proxy's requests all travel over Tor. Local models and model downloads always connect directly.
+- **Everything to Eidola goes over Tor.** When Eidola is reached over Tor, conversations, account and checkout requests to the account service, credit issuance and recovery, background work, and the local inference proxy's requests all travel over Tor. Local models and model downloads always connect directly.
 - **External backends stay direct unless you choose otherwise.** Turning Tor on by default does not move a backend you added. You can set one to follow the default or to always use Tor (`eidola backend transport <id> default` or `tor`); it then needs an `https://` address on the public internet, because nothing but TLS keeps your prompts and its API key from the Tor exit. Its requests share circuits with each other and with nothing else: its API key links them anyway.
 - **Circuits follow what is already linked.** One conversation's requests may share a circuit while they share a prefix-cache key. Every other request, including every request made on your account, gets a circuit of its own.
 - **Nothing falls back.** If Tor cannot carry a request, it fails and says why; it is never sent another way. A request that failed before any of it was sent costs nothing ([Anonymous credits](anonymous-credits.md#a-request-that-never-left)).
@@ -141,15 +141,15 @@ The gateway is the single front door to Eidola's hosted compute. It runs inside 
 
 ### Linked vs. unlinked surfaces
 
-Eidola's core privacy boundary is a strict structural split between the requests that concern your account and the requests that pay for inference, and the two are served by different servers:
+Eidola's core privacy boundary is a strict structural split between account requests and inference requests, served by separate servers:
 
 | Surface | Served by | Authentication | Knows your account? | Sees prompts or answers? |
 | --- | --- | --- | --- | --- |
 | **Public** | Gateway and account service | None | No | No |
-| **Linked** (account & billing) | [Account service](#the-account-service), and one conversion endpoint on the gateway | Account ID + secret (HTTP Basic header) at the account service; the account service's authorization at the gateway | The account service, yes; the gateway, **no** | No |
+| **Linked** (account & billing) | [Account service](#the-account-service), and one conversion endpoint on the gateway | Account ID + secret (HTTP Basic) at the account service; issuance authorization at the gateway | Account service: yes; gateway: **no** | No |
 | **Unlinked** (inference) | Gateway | Anonymous credit tokens (request body) | **No** | Only in enclave memory while routing |
 
-Which surface a request belongs to, and which server it goes to, is fixed in the client's code, not configuration. Your account's credentials go only to the account service, and never with inference; inference endpoints accept only anonymous credit tokens.
+Which surface a request belongs to, and which server handles it, is fixed in code, not configuration. Account credentials go only to the account service and never appear on the gateway; inference endpoints accept only anonymous credit tokens.
 
 With full access to the database, nobody at Eidola can connect an inference request to the account that paid for it, or link two inference requests to the same user. For the full story of how tokens are issued, rotated, buffered, spent, and recovered across crashes without leaking identity, see [Anonymous credits](anonymous-credits.md).
 
@@ -173,13 +173,13 @@ Operating a real service requires knowing whether engines are healthy and where 
 
 ## The account service
 
-The account service holds your account: it creates it, records your acceptance of the terms, opens Stripe checkout and billing-portal sessions, receives Stripe's payment notifications, and keeps your balance. It runs **outside** the attested boundary, as an ordinary server. Nothing it handles needs an enclave's protection — it never sees a prompt, an answer, or an anonymous credit token — and keeping it out lets abuse controls and payment changes ship at the speed of an ordinary deployment rather than an attested release. Your app never trusts it with anything the [privacy guarantees](privacy-guarantees.md) depend on.
+The account service manages your account: creating it, recording your acceptance of the terms, opening Stripe checkout and billing-portal sessions, receiving Stripe's payment notifications, and keeping your balance. It runs **outside** the attested boundary, as an ordinary server. Nothing it handles needs an enclave's protection — it never sees a prompt, an answer, or an anonymous credit token — and keeping it outside the enclave lets abuse controls and payment changes ship as ordinary deployments rather than full attested releases. Your app never trusts it with anything the [privacy guarantees](privacy-guarantees.md) depend on.
 
 - **Found through the gateway.** Your app learns the account service's address from the attested gateway, so a gateway build vouches for its own account service, and a custom gateway brings its own. The connection itself is ordinary TLS, authenticated by the web's public certificate authorities rather than by attestation, and goes over the same transport as the rest of your app's requests to Eidola ([Tor](#reaching-eidola-over-tor), [SOCKS](#reaching-eidola-through-socks-proxies)).
-- **Converting credit, without the issuer key.** Turning account balance into anonymous credit takes two steps. The account service checks your account, debits it, and returns an authorization naming the issuer key, the amount, and a digest of your app's blinded request — nothing that identifies you — authenticated with a key it shares with the gateway. Your app hands that authorization and the blinded request to the gateway, which checks it and signs the token blind. The issuer key never leaves the gateway's enclave, and the gateway never learns which account converted. Presenting an authorization twice only signs the same token again, which can be spent once.
-- **Payments.** Stripe's payment notifications arrive at the account service, which verifies each one and queues only its identifiers. A separate billing worker, holding the Stripe access needed for refunds and disputes, does the rest. Billing processes never touch the inference path or anonymous spend records, and cannot identify or recall tokens that have already been issued.
+- **Converting credit, without the issuer key.** Turning account balance into anonymous credit takes two steps. The account service checks your account, debits it, and returns an authorization binding the issuer key, the amount, and a digest of your app's blinded request — nothing that identifies you — authenticated with a key it shares with the gateway. Your app hands that authorization and the blinded request to the gateway, which verifies it and signs the token blind. The issuer key never leaves the gateway's enclave, and the gateway never learns which account converted. Presenting an authorization more than once can only produce a signature for that exact same token, which can still only be spent once.
+- **Payments.** Stripe's payment notifications arrive at the account service, which verifies each one and queues only its identifiers. A separate billing worker reconciles those events against Stripe and handles refunds, disputes, and account closures. Billing processes never touch the inference path or anonymous spend records, and cannot identify or recall tokens that have already been issued.
 
-What the account service may do with what it receives is conduct governed by the [privacy policy](https://www.eidola.ai/privacy/), not code your app verifies; what holds whatever it does is listed in [Privacy guarantees §8.12](privacy-guarantees.md#8-bounded-claims-what-this-document-does-not-promise).
+How the account service handles the data it receives is governed by the [privacy policy](https://www.eidola.ai/privacy/) rather than verified by your app; see [Known gaps](gaps.md#the-unattested-account-service) for what remains exposed and what still holds regardless of how it behaves.
 
 ## The inference engine
 
@@ -235,16 +235,16 @@ The app sends each inference request to the gateway, paid for with anonymous cre
 The app creates an account, records terms acceptance, asks to convert purchased balance into anonymous credit, and opens Stripe checkout or billing-portal sessions, all at the account service.
 
 - **Who can see it:** The same network observers as Chat, the infrastructure in front of the account service, and the account service itself.
-- **What they see:** On the wire, encrypted traffic metadata, including that the connection goes to the account service rather than the gateway. At the account service: a random account ID (no name or email), the connection's address (a Tor exit's, over Tor), when credits are converted and in what denomination, terms acceptance, and billing requests. Never a prompt.
-- **What protects it:** Ordinary TLS to an address the attested gateway gave the app. Nothing sent here is ever sent with inference, and the app converts credits ahead of need at random intervals in a single standard denomination so conversions don't line up with requests ([Anonymous credits](anonymous-credits.md)).
+- **What they see:** On the wire, encrypted traffic metadata, including that the connection goes to the account service rather than the gateway. At the account service: a random account ID (no name or email), your IP address (or a Tor exit's, over Tor), when credits are converted and in what denomination, terms acceptance, and billing requests. Never a prompt.
+- **What protects it:** Ordinary TLS to an address the attested gateway gave the app. Nothing sent here ever touches the inference path, and the app converts credits ahead of need at random intervals in a single standard denomination so conversions don't line up with requests ([Anonymous credits](anonymous-credits.md)).
 
 #### Conversion
 
 The app completes each conversion at the gateway, presenting the account service's authorization with its blinded request, and receives the blind-signed token.
 
 - **Who can see it:** The same network observers as Chat, and — inside its enclave — the gateway's measured code.
-- **What they see:** On the wire, encrypted traffic metadata. Inside the gateway: the issuer key, the amount, and the blinded request. Never the account, and never anything that recognizes the token when it is later spent.
-- **What protects it:** The same per-handshake attested TLS as Chat. The gateway keeps nothing from the conversion, and tokens are blind-signed so it cannot recognize them when later spent.
+- **What they see:** On the wire, encrypted traffic metadata. Inside the gateway: the issuer key, the amount, and the blinded request. Never the account, and nothing that can identify the token when it is later spent.
+- **What protects it:** The same per-handshake attested TLS as Chat. The gateway persists no per-conversion record, and tokens are blind-signed so it cannot recognize them when later spent.
 
 #### Inference
 
@@ -266,10 +266,10 @@ The gateway records each anonymous credit spend in Postgres so no token can be s
 
 #### Account records
 
-The account service reads and writes account balances, credit conversions, terms acceptances, and queued billing requests in Postgres. The gateway keeps its encrypted issuer keys and the list of reachable engines there, and never reads or writes an account record.
+The account service reads and writes account balances, credit conversions, terms acceptances, verified Stripe webhook notification IDs, and queued billing requests in Postgres. The gateway keeps its encrypted issuer keys and the list of reachable engines there, and never reads or writes an account record.
 
 - **Who can see it:** The same parties as Spends.
-- **What they see:** Random account IDs, hashed secrets, Stripe customer references, terms records, conversion ledger rows (amounts and times) with a digest of the blinded request each paid for, queued repair requests, and encrypted issuer keys — plus the list of reachable engine addresses.
+- **What they see:** Random account IDs, hashed secrets, Stripe customer references, terms records, conversion ledger rows (amounts and times) with a digest of the blinded request each paid for, queued webhook event IDs (event ID, type, Stripe object reference, and arrival time — no customer payloads) and repair requests, and encrypted issuer keys — plus the list of reachable engine addresses.
 - **What protects it:** No personal contact information is collected, issuer private keys are encrypted with their validity windows authenticated inside the enclave, and account records share no join key with spend records.
 
 #### Telemetry
@@ -277,7 +277,7 @@ The account service reads and writes account balances, credit conversions, terms
 The gateway, inference engines, account service, and billing worker export operational metrics and incident logs to Grafana Cloud.
 
 - **Who can see it:** Grafana Cloud, and the networks in between.
-- **What they see:** From the gateway and engines: periodic aggregate counters and histograms (latencies, token totals, stream outcomes, queue and memory levels) labelled only from fixed sets, plus redacted incident logs. (An interval containing only a single request necessarily reflects that one request.) From the account service and billing worker: request and job counts, Stripe call counts, and aggregate purchase/refund/dispute amounts by currency, but never an account or Stripe identifier.
+- **What they see:** From the gateway and engines: periodic aggregate counters and histograms (latencies, token and issued-credit totals, stream outcomes, queue and memory levels) labelled only from fixed sets, plus redacted incident logs. (An interval containing only a single request necessarily reflects that one request.) From the account service and billing worker: request and job counts, Stripe call counts, aggregate debited credits, and aggregate purchase/refund/dispute amounts by currency, but never an account or Stripe identifier.
 - **What protects it:** In-enclave aggregation before export, fixed label lists, coarsened engine cache counters on a fixed export timer, and measured gateway/engine code fixing exactly what can be sent ([Telemetry and logs](#telemetry-and-logs)).
 
 ### Payments and billing
@@ -304,15 +304,7 @@ Stripe sends thin webhook notifications to the account service when payment even
 
 - **Who can see it:** Stripe, the network, and infrastructure in front of the account service.
 - **What they see:** Only an event ID, event type, and the ID of the related Stripe object — no customer details.
-- **What protects it:** The account service verifies Stripe's webhook signature before accepting an event and acts on it only by queuing it; the billing worker fetches the facts from Stripe itself.
-
-#### Event queue
-
-The account service writes each verified notification ID into Postgres for the billing worker to pick up.
-
-- **Who can see it:** Whoever can read the database.
-- **What they see:** The event ID, type, Stripe object reference, and arrival time. Queuing an event touches no account rows and no spend records.
-- **What protects it:** Minimal data stored — only the identifiers Stripe already sent.
+- **What protects it:** The account service verifies Stripe's webhook signature before accepting an event and writes only those identifiers to Postgres for the billing worker to pick up; the worker fetches the authoritative facts from Stripe itself.
 
 #### Billing work
 

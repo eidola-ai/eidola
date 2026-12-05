@@ -8,7 +8,7 @@ The linked account service: accounts, terms acceptance, prices, checkout and the
 - **Idempotent issuance (`db.rs`):** Stored lookup first, then key/terms/closure/balance checks and the debit, in one transaction under the account row lock that stores the digest, key and amount. Never store the authorization: every answer, a retry's too, makes it afresh from the stored row under the current `ISSUANCE_AUTHORIZATION_KEY`, so a rotated key strands no paid issuance. A retry under the same idempotency key and digest is authorized again with no second debit. Check the request's proof against the issuer key's public parameters before the debit (the gateway's refusal comes after it, and nothing could complete it). Prune `credential_issuance` only after its key's `accept_until + RETENTION_PAST_ACCEPT`.
 - **Mutations through `eidola-billing` only;** webhooks verify, store identities only, and ack after commit (`webhooks.rs`, `crates/eidola-billing/AGENTS.md`).
 - **Account secrets:** 32 random bytes, stored as SHA-256 and compared in constant time (`auth.rs`); never logged.
-- **Telemetry:** fixed-label counters only (outcome, method, route template); no account, amount or digest in a metric or log.
+- **Telemetry:** fixed-label counters and histograms only (outcome, method, route template, status) plus unlabelled aggregate `credentials.debited_credits`; never an account, per-request amount, or digest in a metric or log.
 
 ## Environment & commands
 

@@ -125,7 +125,7 @@ Real networks drop packets, laptops go to sleep mid-stream, and servers occasion
 
 **How Eidola solves it.** Before sending an issuance request, your app saves its blind secrets, the exact request payload, and a random **idempotency key** to disk. At the account service, debiting your account and recording that exact request happen inside one locked database transaction keyed by that idempotency key.
 
-If a response is lost, your app waits a short interval and asks again with the exact same request and idempotency key — never converting a new token while an earlier conversion is unresolved. If the account service already debited you, it simply authorizes the recorded request again without debiting again, and your app presents that to the gateway once more. Presenting an authorization again is harmless: it names your blinded request, which already fixes the token's serial number, so the gateway can only sign the same token again, and a token can be spent once. This costs zero privacy: issuance already happens on the linked account surface, and the authorization carries only the key, the amount, and a digest of the blinded request, so keeping it until the key expires reveals nothing about when or where the token is later spent.
+If a response is lost, your app waits a short interval and asks again with the exact same request and idempotency key — never converting a new token while an earlier conversion is unresolved. If the account service already debited you, it re-issues an authorization for the recorded request without charging you a second time, and your app sends that authorization to the gateway. Re-presenting an authorization is harmless: it is bound to your blinded request, which already fixes the token's serial number, so the gateway can only sign the exact same token — and a token can only be spent once. This costs zero privacy: issuance already happens on the linked account surface, and the account service stores only the issuer key, the amount, and a digest of the blinded request, so keeping that record until the key expires reveals nothing about when or where the token is later spent.
 
 ### Sealed refunds and crash recovery
 
@@ -157,7 +157,7 @@ Without recovery, a single dropped connection would wipe out the token's *entire
 
 ## What lives outside the enclave
 
-Even when the gateway runs inside a hardware-attested enclave, it has to coordinate with pieces outside the enclave: the shared database, the account service and billing processes, telemetry, and your own device.
+Even when the gateway runs inside a hardware-attested enclave, it has to coordinate with pieces outside the enclave: the shared database, the account service, billing processes, telemetry, and your own device.
 
 ### What the database may hold
 
@@ -167,12 +167,12 @@ Because Postgres is the one place both sides of Eidola touch, the schema keeps t
 
 | Surface | What Postgres stores | What it never stores |
 | --- | --- | --- |
-| **Account & billing** | Random account ID, hashed secret, Stripe customer reference, terms acceptances, credit ledger (purchases, conversions with amounts and times) and a digest of the blinded request each conversion paid for, queued billing jobs, encrypted issuer keys | Prompts, answers, models used, or which spend came from which conversion |
+| **Account & billing** | Random account ID, hashed secret, Stripe customer reference, terms acceptances, credit ledger (purchases; conversions with amounts, times, and a digest of each blinded request), queued billing jobs, encrypted issuer keys | Prompts, answers, models used, or which spend came from which conversion |
 | **Inference spends** | Issuer key ID, spent nullifier, fixed-length client-encrypted refund | Account ID, cost, refund amount, model, prompt content, or timestamp column |
 
 **What the database can still observe.** Even without a timestamp column, a live database observer (or replication log) sees *when* each spend row is inserted (request start) and updated (request end), and sees when two nullifier rows commit in the same transaction for a two-token spend. That exposes request durations and bursts of follow-up turns, never amounts or content ([Known gaps](gaps.md#database-spend-timing)).
 
-**Separation from billing operations.** The account service and a separate billing worker share the database to hold accounts and handle Stripe purchases, refunds, chargebacks, and account closures ([Architecture](architecture.md#the-account-service)). They touch only the account side and never read or write anonymous spend records — once account balance has been converted into anonymous tokens, nothing in billing, support, or Stripe can identify, trace, or recall those tokens.
+**Separation from billing operations.** The account service and a separate billing worker share the database to manage accounts and handle Stripe purchases, refunds, chargebacks, and account closures ([Architecture](architecture.md#the-account-service)). They touch only the account side and never read or write anonymous spend records — once account balance has been converted into anonymous tokens, nothing in billing, support, or Stripe can identify, trace, or recall those tokens.
 
 ### Your local wallet
 
