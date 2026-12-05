@@ -758,10 +758,11 @@ mod counting {
     use eidola_engine::kv_cipher::KvNonce;
     use eidola_engine::secret::KvKey;
     use eidola_engine_cuda::Result;
+    use eidola_engine_cuda::fa2_d256::Fa2Args;
+    use eidola_engine_cuda::memory::{CipherRange, DeviceMemory};
     use eidola_engine_cuda::qwen::abi::*;
-    use eidola_engine_cuda::qwen::attention::Fa2Args;
-    use eidola_engine_cuda::qwen::device::{QwenDevice, QwenProfile};
     use eidola_engine_cuda::qwen::kernels::{AcceptLaunch, QwenKernels, SampleArgs};
+    use eidola_engine_cuda::qwen::{QwenDevice, QwenProfile};
 
     impl<D: QwenKernels> QwenKernels for Counting<D> {
         unsafe fn embed(&self, p: &EmbedParams) -> Result<()> {
@@ -830,6 +831,9 @@ mod counting {
         fn profile(&self) -> QwenProfile {
             self.inner.profile()
         }
+    }
+
+    impl<D: DeviceMemory> DeviceMemory for Counting<D> {
         fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn std::any::Any>)> {
             let (addr, keep) = self.inner.alloc(bytes)?;
             let bytes = bytes as u64;
@@ -870,10 +874,7 @@ mod counting {
         ) -> Result<()> {
             unsafe { self.inner.cipher(addr, words, counter, key, nonce) }
         }
-        unsafe fn cipher_ranges(
-            &self,
-            ranges: &[eidola_engine_cuda::qwen::device::CipherRange<'_>],
-        ) -> Result<()> {
+        unsafe fn cipher_ranges(&self, ranges: &[CipherRange<'_>]) -> Result<()> {
             unsafe { self.inner.cipher_ranges(ranges) }
         }
         fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn std::any::Any>)> {
@@ -1237,7 +1238,7 @@ fn the_nodes_qwen_pools_and_scratch_are_the_shared_counts() {
 #[test]
 fn the_shared_rule_counts_the_executors_attention_chunks() {
     use eidola_common::engine_deployment::{RECURRENT_PARTIAL_KEYS, RECURRENT_SPLIT_KEYS};
-    use eidola_engine_cuda::qwen::plan::{PARTIAL_KEYS, SPLIT_KEYS};
+    use eidola_engine_cuda::fa2_d256::{PARTIAL_KEYS, SPLIT_KEYS};
     assert_eq!(u64::from(SPLIT_KEYS), RECURRENT_SPLIT_KEYS);
     assert_eq!(u64::from(PARTIAL_KEYS), RECURRENT_PARTIAL_KEYS);
 }

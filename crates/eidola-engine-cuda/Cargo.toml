@@ -72,6 +72,12 @@ name = "deepseek_two"
 path = "examples/deepseek_two.rs"
 test = true
 
+# The Qwen4 bench's workloads are unit-tested with the crate.
+[[example]]
+name = "qwen4_serve_bench"
+path = "examples/qwen4_serve_bench.rs"
+test = true
+
 [[test]]
 name = "deepseek_staged"
 path = "tests/deepseek_staged.rs"

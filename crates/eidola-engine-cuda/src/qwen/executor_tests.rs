@@ -1,48 +1,10 @@
 use super::*;
+use crate::pools::CryptBlock;
+use crate::pools::hooks::{BLOCK_COMPARISONS, CRYPT_BATCHES, CryptRecord};
 use crate::qwen::host::HostDevice;
-use std::cell::RefCell;
-use std::hash::{Hash, Hasher};
-
-type CryptRecord = (u64, u32, u32, usize, KvNonce);
-
-thread_local! {
-    static BLOCK_COMPARISONS: Cell<usize> = const { Cell::new(0) };
-    static CRYPT_BATCHES: RefCell<Option<Vec<Vec<CryptRecord>>>> = const { RefCell::new(None) };
-}
-
-impl PartialEq for CryptBlock {
-    fn eq(&self, other: &Self) -> bool {
-        BLOCK_COMPARISONS.set(BLOCK_COMPARISONS.get() + 1);
-        (self.0, self.1) == (other.0, other.1)
-    }
-}
-
-impl Hash for CryptBlock {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.0, self.1).hash(state);
-    }
-}
-
-pub(super) fn record_crypts(batch: &[CipherRange<'_>]) {
-    CRYPT_BATCHES.with_borrow_mut(|batches| {
-        if let Some(batches) = batches {
-            batches.push(
-                batch
-                    .iter()
-                    .map(|r| {
-                        (
-                            r.addr,
-                            r.words,
-                            r.counter,
-                            std::ptr::from_ref(r.key) as usize,
-                            r.nonce,
-                        )
-                    })
-                    .collect(),
-            );
-        }
-    });
-}
+use eidola_engine::executor::Maintenance;
+use eidola_engine::kv_cipher::KvNonce;
+use eidola_engine::secret::KvKey;
 
 fn executor(fast: bool, blocks: u32, positions: u32, tokens: u32) -> QwenCudaExecutor<HostDevice> {
     let fixture = if fast { "qwen_tiny256" } else { "qwen_tiny" };
@@ -270,7 +232,7 @@ fn kv_only_rows_omit_read_metadata_and_pack_identically() {
                 if fast {
                     let mut g = ex.geo().drafter;
                     g.partial_rows = u32::MAX;
-                    copied_pages += plan::fa2_plan(&r.attn.requests, &g)
+                    copied_pages += crate::fa2_d256::fa2_plan(&r.attn.requests, &g)
                         .unwrap()
                         .passes()
                         .iter()
