@@ -426,6 +426,28 @@ pub fn linear_bf16_dense(x: &Matrix, w: &Matrix) -> Matrix {
 mod tests {
     use super::*;
 
+    /// A block of zeros of either sign (a SwiGLU whose gate is zero there) quantises to
+    /// the scale `+0` and the code `+0` throughout: `0 / 0` is NaN, which rounds to `+0`.
+    /// The device's quantisers write the same bits, so its GEMMs read this block as the
+    /// reference does.
+    #[test]
+    fn an_all_zero_block_quantises_to_zero_codes_and_a_zero_scale() {
+        let mut x = vec![0.0f32; 2 * QUANT_BLOCK];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = if i < QUANT_BLOCK {
+                if i % 2 == 0 { -0.0 } else { 0.0 }
+            } else {
+                (i as f32 - 200.0) / 7.0
+            };
+        }
+        let (mut codes, mut scales) = (vec![1.0f32; x.len()], vec![1.0f32; 2]);
+        act_quant(&x, &mut codes, &mut scales);
+        assert_eq!(scales[0].to_bits(), 0);
+        assert!(codes[..QUANT_BLOCK].iter().all(|c| c.to_bits() == 0));
+        assert!(scales[1] > 0.0);
+        assert!(codes[QUANT_BLOCK..].iter().any(|&c| c != 0.0));
+    }
+
     /// The quantised GEMM against the same sum done with scaled real values in
     /// f64: equal up to the f32 accumulation and the final BF16 rounding.
     #[test]
