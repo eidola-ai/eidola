@@ -90,6 +90,10 @@ impl Qwen4Kernels for CudaDevice {
         // SAFETY: the caller's.
         unsafe { images(self)?.moe.moe_finalize(self.gpu(), p) }
     }
+    unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { images(self)?.moe.moe_groups(self.gpu(), p) }
+    }
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.index.index_raw(self.gpu(), p) }

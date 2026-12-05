@@ -17,6 +17,8 @@
 // - `eidola_qwen4_lin8_expert`: (n / 128, ⌈pairs / 8⌉), a thread an output of
 //   eight pairs.
 // - `eidola_qwen4_moe_finalize`: (streams, rows), a block a stream of a row.
+// - `eidola_qwen4_moe_groups`: (⌈experts / 128⌉, gemms), a thread an expert
+//   of a GEMM.
 
 #include "eidola_kernel.cuh"
 #include "qwen4_moe.cuh"
@@ -74,3 +76,10 @@ extern "C" __global__ void __launch_bounds__(q4k::kUnitThreads)
 }
 EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize, q4k::kUnitThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MoeFinalizeParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_moe_groups(const __grid_constant__ Qw4MoeGroupsParams p) {
+  q4k::moe_groups_thread(p, blockIdx.y, blockIdx.x * q4k::kBlockThreads + threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_moe_groups, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MoeGroupsParams));

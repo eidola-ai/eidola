@@ -144,6 +144,12 @@ void qwen4_host_moe_finalize(const Qw4MoeFinalizeParams* p, uint32_t gx, uint32_
     }
 }
 
+void qwen4_host_moe_groups(const Qw4MoeGroupsParams* p, uint32_t gx, uint32_t gy) {
+  element_grid(gx, gy, q4k::kBlockThreads, [&](uint32_t x, uint32_t y, uint32_t t) {
+    q4k::moe_groups_thread(*p, y, x * q4k::kBlockThreads + t);
+  });
+}
+
 void qwen4_host_index_raw(const Qw4IndexKeyParams* p, uint32_t gx, uint32_t gy) {
   element_grid(gx, gy, q4k::kBlockThreads,
                [&](uint32_t x, uint32_t y, uint32_t t) { q4k::index_raw_thread(*p, x, y, t); });

@@ -314,6 +314,44 @@ pub fn lin8_expert_grid(p: &Lin8ExpertParams) -> Result<[u32; 3]> {
     rows_grid(p.n / BLOCK, p.pairs.div_ceil(EXPERT_PAIRS))
 }
 
+/// The checks `GroupArrays::write` makes of each group (`Group::check`), and the
+/// arrays' 16-byte alignment the kernel's 8-byte stores need.
+fn group_gemm_ok(g: &GroupGemm) -> bool {
+    [g.w, g.w_scales, g.a, g.a_scales, g.out, g.arrays]
+        .iter()
+        .all(|&a| a != 0)
+        && g.n > 0
+        && g.n.is_multiple_of(16)
+        && g.k > 0
+        && g.k.is_multiple_of(BLOCK)
+        && g.out_stride >= g.n
+        && g.out_stride.is_multiple_of(8)
+        && g.a.is_multiple_of(16)
+        && g.w.is_multiple_of(16)
+        && g.out.is_multiple_of(16)
+        && g.a_scales.is_multiple_of(4)
+        && g.w_scales.is_multiple_of(4)
+        && g.arrays.is_multiple_of(16)
+        && g.reserved == 0
+}
+
+pub fn moe_groups_grid(p: &MoeGroupsParams) -> Result<[u32; 3]> {
+    ensure(p.ends != 0 && p.status != 0, "moe groups: null")?;
+    let used = usize::try_from(p.gemms).unwrap_or(usize::MAX);
+    ensure(
+        (1..=GROUP_GEMMS_MAX).contains(&used) && p.reserved == 0,
+        "moe groups: gemms",
+    )?;
+    ensure(
+        p.gemm[..used].iter().all(group_gemm_ok)
+            && p.gemm[used..].iter().all(|g| *g == GroupGemm::default()),
+        "moe groups: a GEMM the grouped kernel cannot run",
+    )?;
+    ensure(p.m_pad > 0, "moe groups: rows")?;
+    let [x, ..] = items_grid(u64::from(p.experts), BLOCK_THREADS, "moe groups: experts")?;
+    Ok([x, p.gemms, 1])
+}
+
 pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     ensure(
         p.h != 0
@@ -493,7 +531,8 @@ impl Qwen4Ops {
 }
 
 /// The `qwen4_moe` image on a device: the router, the experts' quantisers and exact GEMM,
-/// and the block output's sum into the residual streams.
+/// the block output's sum into the residual streams, and the grouped expert GEMM's
+/// per-group arrays.
 pub struct Qwen4Moe {
     _module: KernelModule,
     route: Kernel,
@@ -501,6 +540,7 @@ pub struct Qwen4Moe {
     swiglu_quant: Kernel,
     lin8_expert: Kernel,
     moe_finalize: Kernel,
+    moe_groups: Kernel,
 }
 
 impl Qwen4Moe {
@@ -538,6 +578,7 @@ impl Qwen4Moe {
                 "eidola_qwen4_moe_finalize",
                 UNIT_THREADS,
             )?,
+            moe_groups: bound::<MoeGroupsParams>(&m, i, "eidola_qwen4_moe_groups", BLOCK_THREADS)?,
             _module: m,
         })
     }
@@ -651,6 +692,9 @@ impl Qwen4Moe {
     launcher!(
         /// The block output summed into the residual streams, and their next norm.
         moe_finalize, moe_finalize, MoeFinalizeParams, moe_finalize_grid, |p| p.rows);
+    launcher!(
+        /// The grouped expert GEMM's per-group arrays from the permutation's layout.
+        moe_groups, moe_groups, MoeGroupsParams, moe_groups_grid, |p| p.experts);
 }
 
 impl Qwen4Index {
@@ -909,5 +953,69 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn group_arrays_grid_refuses_what_the_grouped_gemm_cannot_run() {
+        let gemm = GroupGemm {
+            w: 1 << 20,
+            w_scales: 2 << 20,
+            a: 3 << 20,
+            a_scales: 4 << 20,
+            out: 5 << 20,
+            arrays: 6 << 20,
+            n: 1024,
+            k: 2048,
+            out_stride: 1024,
+            reserved: 0,
+        };
+        let p = MoeGroupsParams {
+            ends: 16,
+            status: 32,
+            gemm: [gemm, GroupGemm::default()],
+            experts: 256,
+            m_pad: 512,
+            gemms: 1,
+            reserved: 0,
+        };
+        assert_eq!(moe_groups_grid(&p).unwrap(), [2, 1, 1]);
+        let two = MoeGroupsParams {
+            gemm: [gemm; 2],
+            gemms: 2,
+            ..p
+        };
+        assert_eq!(moe_groups_grid(&two).unwrap(), [2, 2, 1]);
+        let with = |g: GroupGemm| MoeGroupsParams {
+            gemm: [g, GroupGemm::default()],
+            ..p
+        };
+        for bad in [
+            MoeGroupsParams { gemms: 0, ..p },
+            MoeGroupsParams { gemms: 3, ..p },
+            MoeGroupsParams { m_pad: 0, ..p },
+            MoeGroupsParams { status: 0, ..p },
+            // A GEMM past `gemms` must be empty.
+            MoeGroupsParams {
+                gemm: [gemm; 2],
+                ..p
+            },
+            with(GroupGemm { k: 2000, ..gemm }),
+            with(GroupGemm { n: 1000, ..gemm }),
+            with(GroupGemm {
+                out_stride: 1020,
+                ..gemm
+            }),
+            with(GroupGemm {
+                arrays: (6 << 20) + 8,
+                ..gemm
+            }),
+            with(GroupGemm {
+                a: (3 << 20) + 8,
+                ..gemm
+            }),
+            with(GroupGemm { out: 0, ..gemm }),
+        ] {
+            assert!(moe_groups_grid(&bad).is_err(), "{bad:?}");
+        }
     }
 }

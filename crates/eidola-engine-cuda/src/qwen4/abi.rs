@@ -291,6 +291,41 @@ pub struct MoeFinalizeParams {
 }
 layout!(MoeFinalizeParams, 128, { rows: 80, eps: 124 });
 
+/// Status bit: an expert's run of rows the permutation's layout cannot place.
+pub const STATUS_BAD_GROUPS: u32 = 0x4000;
+/// Most GEMMs one [`MoeGroupsParams`] launch writes the arrays of.
+pub const GROUP_GEMMS_MAX: usize = 2;
+
+/// One GEMM of [`MoeGroupsParams`]: the operands its per-group arrays point into.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroupGemm {
+    pub w: u64,
+    pub w_scales: u64,
+    pub a: u64,
+    pub a_scales: u64,
+    pub out: u64,
+    pub arrays: u64,
+    pub n: u32,
+    pub k: u32,
+    pub out_stride: u32,
+    pub reserved: u32,
+}
+layout!(GroupGemm, 64, { n: 48 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoeGroupsParams {
+    pub ends: u64,
+    pub status: u64,
+    pub gemm: [GroupGemm; GROUP_GEMMS_MAX],
+    pub experts: u32,
+    pub m_pad: u32,
+    pub gemms: u32,
+    pub reserved: u32,
+}
+layout!(MoeGroupsParams, 160, { gemm: 16, experts: 144 });
+
 /// Status bit: an indexer row's block unmapped, or its score or list row too short.
 pub const STATUS_BAD_INDEX: u32 = 0x2000;
 /// Most index heads, the widest index head, and most positions a group compresses.

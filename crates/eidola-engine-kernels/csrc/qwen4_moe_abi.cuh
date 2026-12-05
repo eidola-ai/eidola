@@ -16,6 +16,9 @@
 
 // A pair placed at or past `m_pad` (its row is not written).
 constexpr uint32_t QW4_STATUS_BAD_PAIR = 0x1000u;
+// An expert's run of rows the permutation's layout cannot place (its group is
+// written empty).
+constexpr uint32_t QW4_STATUS_BAD_GROUPS = 0x4000u;
 
 // Most experts a router scores, and most it picks a token.
 constexpr uint32_t QW4_EXPERTS_MAX = 256;
@@ -143,3 +146,53 @@ struct Qw4MoeFinalizeParams {
 QW_ABI_STRUCT(Qw4MoeFinalizeParams, 128);
 QW_ABI_FIELD(Qw4MoeFinalizeParams, rows, 80);
 QW_ABI_FIELD(Qw4MoeFinalizeParams, eps, 124);
+
+// The fast profile's grouped expert GEMM's per-group arrays
+// (`cutlass_fp8_blockwise_grouped`), written on the device from the
+// permutation's layout so the GEMM needs no host round trip: expert `e`'s rows
+// are `start_e .. ends[e]` of the experts' row space, `start_0 = 0` and
+// `start_e = ends[e − 1]` rounded up to 128 (`eidola_moe_permute`'s grouped
+// layout). Per GEMM, group `e` of `arrays` is that expert's weight against
+// those rows, its output their rows of `out`; the arrays lie in one buffer,
+// in this order, each starting at a multiple of 16 bytes (the gaps zero):
+// problem shapes `(n, rows, k)` (3 × int32), weight pointers, weight row
+// strides (int64 `k`), activation pointers (`a + start · k`), activation
+// strides (int64 `k`), weight-scale pointers (expert `e`'s
+// `[k / 128][n / 128]`), their layouts (int32 `nb, kb, 1, nb, nb · kb`),
+// activation-scale pointers (`a_scales + 4 · start`), their layouts (int32
+// `rows, kb, 1, m_pad, m_pad · kb`), output pointers
+// (`out + 2 · start · out_stride`), output strides (int64 `out_stride`);
+// `kb = k / 128`, `nb = ⌈n / 128⌉`. An expert whose run is not inside
+// `0 .. m_pad` (or follows a negative end) is written as an empty group at
+// row 0, with QW4_STATUS_BAD_GROUPS. Mirrored by `eidola-engine-cuda`'s
+// `GroupArrays::write`.
+struct Qw4GroupGemm {
+  const uint8_t* w;          // [experts, n, k]
+  const float* w_scales;     // [experts, k / 128, n / 128]
+  const uint8_t* a;          // [m_pad, k]
+  const float* a_scales;     // [k / 128, m_pad]
+  uint16_t* out;             // [m_pad, out_stride]
+  uint8_t* arrays;           // the per-group arrays of `experts` groups
+  uint32_t n;
+  uint32_t k;
+  uint32_t out_stride;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4GroupGemm, 64);
+QW_ABI_FIELD(Qw4GroupGemm, n, 48);
+
+// Most GEMMs one launch writes the arrays of (an expert MLP's two).
+constexpr uint32_t QW4_GROUP_GEMMS_MAX = 2;
+
+struct Qw4MoeGroupsParams {
+  const int32_t* ends;       // [experts]: the end of each expert's rows
+  uint32_t* status;          // QW4_STATUS_BAD_GROUPS
+  Qw4GroupGemm gemm[QW4_GROUP_GEMMS_MAX];
+  uint32_t experts;
+  uint32_t m_pad;
+  uint32_t gemms;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4MoeGroupsParams, 160);
+QW_ABI_FIELD(Qw4MoeGroupsParams, gemm, 16);
+QW_ABI_FIELD(Qw4MoeGroupsParams, experts, 144);

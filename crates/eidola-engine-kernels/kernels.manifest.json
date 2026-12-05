@@ -251,15 +251,15 @@
     },
     {
       "path": "csrc/qwen4_moe.cu",
-      "sha256": "0c55b6e26923469c63b8f0e0346e8f9da982b3c4598babf68e54115dea2b61f1"
+      "sha256": "827dd06df1a4e30f5d39f7063afa1b6acb4a2e6cdb394c19ea0b65f70ffc61ef"
     },
     {
       "path": "csrc/qwen4_moe.cuh",
-      "sha256": "ec74853a08baeb4515f5719ca6a0de787b34a1b6d8da4d11e40b82659d94c32b"
+      "sha256": "2c500611810e0c878df93ba5af0660ff8bf885d74feb1374c90c5200e1727392"
     },
     {
       "path": "csrc/qwen4_moe_abi.cuh",
-      "sha256": "98c6f9ef99e52c8c32d866c0e030621ee34c1663e1be0c5bb0e24ec16e5aa339"
+      "sha256": "c202d12700b143176740ab1a4d540daeec95f2946f13d554f749ec1c4bc44dc6"
     },
     {
       "path": "csrc/qwen4_ops.cu",
@@ -3238,8 +3238,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100a.cubin",
-      "sha256": "f45e0db638fdcde229112a100eae2b5faf43613a3aaf4bfcf29603085e5b323e",
-      "size": 142504,
+      "sha256": "f22a5a5d97eea66e160d058f384f7cab3c9b4c5aa5e53669870197f111c3325d",
+      "size": 172216,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -3250,6 +3250,11 @@
           "symbol": "eidola_qwen4_moe_finalize",
           "demangled": "eidola_qwen4_moe_finalize",
           "meta": "eidola_qwen4_moe_finalize_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_groups",
+          "demangled": "eidola_qwen4_moe_groups",
+          "meta": "eidola_qwen4_moe_groups_meta"
         },
         {
           "symbol": "eidola_qwen4_quant_gather",
@@ -3270,6 +3275,7 @@
       "meta": [
         "eidola_qwen4_lin8_expert_meta",
         "eidola_qwen4_moe_finalize_meta",
+        "eidola_qwen4_moe_groups_meta",
         "eidola_qwen4_quant_gather_meta",
         "eidola_qwen4_route_meta",
         "eidola_qwen4_swiglu_quant_meta"
@@ -3288,8 +3294,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100f.cubin",
-      "sha256": "4f2c037dc7abe42b3b59f59f3c71b2cad91e4155c917778951ddee6b5f71e941",
-      "size": 142504,
+      "sha256": "8d01346fdbd00b4f587d2614dbe9d376669e35e27692e0266f8e48d720a2ffce",
+      "size": 172216,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -3300,6 +3306,11 @@
           "symbol": "eidola_qwen4_moe_finalize",
           "demangled": "eidola_qwen4_moe_finalize",
           "meta": "eidola_qwen4_moe_finalize_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_groups",
+          "demangled": "eidola_qwen4_moe_groups",
+          "meta": "eidola_qwen4_moe_groups_meta"
         },
         {
           "symbol": "eidola_qwen4_quant_gather",
@@ -3320,6 +3331,7 @@
       "meta": [
         "eidola_qwen4_lin8_expert_meta",
         "eidola_qwen4_moe_finalize_meta",
+        "eidola_qwen4_moe_groups_meta",
         "eidola_qwen4_quant_gather_meta",
         "eidola_qwen4_route_meta",
         "eidola_qwen4_swiglu_quant_meta"
@@ -3338,8 +3350,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_103a.cubin",
-      "sha256": "2fb3fcee0224ae11860ab0c070e30f564edf472c5622d953bebf22116b3e5bd6",
-      "size": 168184,
+      "sha256": "a945ed22686883d5b24d7a0e6b3b8111d84812fd97f96986d3bf07d8add59162",
+      "size": 197896,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -3350,6 +3362,11 @@
           "symbol": "eidola_qwen4_moe_finalize",
           "demangled": "eidola_qwen4_moe_finalize",
           "meta": "eidola_qwen4_moe_finalize_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_groups",
+          "demangled": "eidola_qwen4_moe_groups",
+          "meta": "eidola_qwen4_moe_groups_meta"
         },
         {
           "symbol": "eidola_qwen4_quant_gather",
@@ -3370,6 +3387,7 @@
       "meta": [
         "eidola_qwen4_lin8_expert_meta",
         "eidola_qwen4_moe_finalize_meta",
+        "eidola_qwen4_moe_groups_meta",
         "eidola_qwen4_quant_gather_meta",
         "eidola_qwen4_route_meta",
         "eidola_qwen4_swiglu_quant_meta"
@@ -4699,8 +4717,8 @@
     {
       "name": "qwen4_moe",
       "file": "fatbin/qwen4_moe.fatbin",
-      "sha256": "ca4bf75e7bc5edc8dadf2462b45fa79bd479c717ef7effc9d757960756a232f2",
-      "size": 310920,
+      "sha256": "9cbbdf96bff2405c2feac3f15337dee2b08c4e9e54bd13f2a1141da89115260f",
+      "size": 370344,
       "archs": [
         "sm_100a",
         "sm_103a"

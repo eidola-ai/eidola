@@ -11,21 +11,29 @@
 //!   gives each routed row the bits the dense swapped GEMM (32-row tile) gives that row
 //!   alone against its expert, so a row's output never depends on which rows share its
 //!   experts; and it writes no row outside the groups.
+//! - `device_group_arrays_on_the_device`: the grouped GEMM's per-group arrays written on
+//!   the device from the permutation's layout are the bytes the host writes from the
+//!   expert counts.
 //!
 //! Skipped, saying so, without a device or `EIDOLA_ENGINE_KERNELS_DIR`. Without one, the
 //! host checks below hold the plan: each projection's split, fixed by its weight's shape,
-//! and the expert groups' layout over the experts' row space.
+//! the expert groups' layout over the experts' row space, and the arrays' kernel body
+//! compiled for the host.
 
 mod qwen4_common;
 
 use cudarc::driver::CudaSlice;
 use eidola_engine_cuda::bf16;
 use eidola_engine_cuda::launch::dptr;
+use eidola_engine_cuda::mimo::engine_ops::{expert_placement, psum_rows};
 use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind, SwapTile};
 use eidola_engine_cuda::mimo::gemm_grouped::{
-    GROUPED_KERNEL, GroupArray, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
+    GROUPED_KERNEL, Group, GroupArray, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
 };
-use eidola_engine_cuda::qwen4::cutlass::{EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind};
+use eidola_engine_cuda::mimo::support::EXPERTS;
+use eidola_engine_cuda::qwen4::abi::{MoeGroupsParams, STATUS_BAD_GROUPS};
+use eidola_engine_cuda::qwen4::cutlass::{EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind, groups_params};
+use eidola_engine_cuda::qwen4::kernels::{Qwen4Moe, moe_groups_grid};
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 use qwen4_common::{Lcg, bits, setup};
 
@@ -196,6 +204,281 @@ fn grouped_params_do_not_depend_on_the_routing() {
         .is_err()
     );
     assert_eq!(workspace_bytes(148), 148 * 13 * 128);
+}
+
+/// The expert MLP's two GEMMs over one row space of `m_pad` rows: gate‖up and down.
+fn mlp_gemms(m_pad: u32) -> [ExpertGemm; 2] {
+    [
+        expert_gemm(1024, 2048, m_pad),
+        ExpertGemm {
+            w: 6 << 40,
+            w_scales: 7 << 40,
+            a: 8 << 40,
+            a_scales: 9 << 40,
+            out: 10 << 40,
+            out_stride: 2056,
+            ..expert_gemm(2048, 512, m_pad)
+        },
+    ]
+}
+
+/// A routing's router ids over the 256 experts giving expert `e` `counts[e]` pairs,
+/// in an order the LCG shuffles.
+fn ids_for(g: &mut Lcg, counts: &[u32]) -> Vec<i32> {
+    let mut ids: Vec<i32> = counts
+        .iter()
+        .enumerate()
+        .flat_map(|(e, &c)| std::iter::repeat_n(i32::try_from(e).unwrap(), c as usize))
+        .collect();
+    for i in (1..ids.len()).rev() {
+        let j = usize::try_from(g.below(i as u64 + 1)).unwrap();
+        ids.swap(i, j);
+    }
+    ids
+}
+
+/// Routings the device-written arrays are held to, as router ids over the 256
+/// experts: every count of rows 0 through 33 and 63 through 65 beside empty experts;
+/// one row each in the first and last experts; 300 rows in one; no pairs at all; and
+/// top-8 picks of 64 tokens.
+fn group_routings() -> Vec<(&'static str, Vec<i32>)> {
+    let experts = EXPERTS;
+    let mut g = Lcg(0x96a);
+    let mut every = vec![0u32; experts];
+    for (i, c) in (0..=33u32).chain(63..=65).enumerate() {
+        every[(i * 7) % experts] = c;
+    }
+    let mut ends = vec![0u32; experts];
+    ends[0] = 1;
+    ends[experts - 1] = 1;
+    let mut full = vec![0u32; experts];
+    full[17] = 300;
+    let mut top8 = Vec::new();
+    for _ in 0..64 {
+        let mut picked: Vec<i32> = Vec::new();
+        while picked.len() < 8 {
+            let e = i32::try_from(g.below(experts as u64)).unwrap();
+            if !picked.contains(&e) {
+                picked.push(e);
+            }
+        }
+        top8.extend(picked);
+    }
+    vec![
+        ("every count", ids_for(&mut g, &every)),
+        ("first and last", ids_for(&mut g, &ends)),
+        ("300 in one", ids_for(&mut g, &full)),
+        ("no pairs", Vec::new()),
+        ("top-8 of 64 tokens", top8),
+    ]
+}
+
+/// The bytes `eidola_qwen4_moe_groups` must leave in each GEMM's arrays for the
+/// permutation's layout `ends` over `m_pad` rows, and the status, from `groups`
+/// (one per expert, per GEMM).
+struct GroupsCase {
+    label: String,
+    experts: u32,
+    ends: Vec<i32>,
+    m_pad: u32,
+    want: Vec<Vec<u8>>,
+    status: u32,
+}
+
+fn groups_cases() -> Vec<GroupsCase> {
+    let arrays = GroupArrays {
+        groups: u32::try_from(EXPERTS).unwrap(),
+    };
+    let mut cases = Vec::new();
+    for (label, ids) in group_routings() {
+        // The permutation's layout and the rows its launch is sized for.
+        let (_, ends) = expert_placement(&ids);
+        let mut counts = vec![0u32; EXPERTS];
+        for &id in &ids {
+            counts[usize::try_from(id).unwrap()] += 1;
+        }
+        let m_pad = u32::try_from(psum_rows(ids.len(), 1).max(128)).unwrap();
+        let want = mlp_gemms(m_pad)
+            .iter()
+            .map(|e| arrays.write(&e.groups(&counts).unwrap()).unwrap())
+            .collect();
+        cases.push(GroupsCase {
+            label: label.into(),
+            experts: arrays.groups,
+            ends,
+            m_pad,
+            want,
+            status: 0,
+        });
+    }
+    // Seven experts: arrays whose lengths are no multiple of 16 bytes, each padded.
+    let counts = [3u32, 0, 128, 129, 1, 0, 64];
+    let mut ends = Vec::new();
+    let mut start = 0u32;
+    for &c in &counts {
+        ends.push(i32::try_from(start + c).unwrap());
+        start = (start + c).next_multiple_of(EXPERT_ROW_ALIGN);
+    }
+    let seven = GroupArrays { groups: 7 };
+    cases.push(GroupsCase {
+        label: "seven experts".into(),
+        experts: 7,
+        ends,
+        m_pad: 768,
+        want: mlp_gemms(768)
+            .iter()
+            .map(|e| seven.write(&e.groups(&counts).unwrap()).unwrap())
+            .collect(),
+        status: 0,
+    });
+    // Layouts no permutation writes: a run ending before its start, a run past
+    // `m_pad`, and a negative end (which unplaces the run after it too). Each such
+    // expert is an empty group at row 0; the others are placed from the ends as given.
+    // The experts after those listed end where the last listed run's successor starts:
+    // empty groups there, or unplaced past `m_pad`.
+    let bad = |label: &str, listed: &[i32], m_pad: u32, runs: &[Option<(u32, u64)>]| {
+        let next = u32::try_from(*listed.last().unwrap())
+            .unwrap()
+            .next_multiple_of(EXPERT_ROW_ALIGN);
+        let mut ends = vec![i32::try_from(next).unwrap(); EXPERTS];
+        ends[..listed.len()].copy_from_slice(listed);
+        let trailing = (next <= m_pad).then_some((0, u64::from(next)));
+        let want = mlp_gemms(m_pad)
+            .iter()
+            .map(|e| {
+                let groups: Vec<Group> = (0..EXPERTS)
+                    .map(|x| {
+                        let run = if x < runs.len() { runs[x] } else { trailing };
+                        let (rows, start) = run.unwrap_or((0, 0));
+                        // Expert `x`'s weight, at row 0 of the row space.
+                        let mut g = e.groups(&vec![0; x + 1]).unwrap()[x];
+                        g.rows = rows;
+                        g.a = e.a + start * u64::from(e.k);
+                        g.a_scales = e.a_scales + 4 * start;
+                        g.out = e.out + 2 * start * u64::from(e.out_stride);
+                        g
+                    })
+                    .collect();
+                arrays.write(&groups).unwrap()
+            })
+            .collect();
+        GroupsCase {
+            label: label.into(),
+            experts: arrays.groups,
+            ends,
+            m_pad,
+            want,
+            status: STATUS_BAD_GROUPS,
+        }
+    };
+    cases.push(bad(
+        "a run ending before its start",
+        &[5, 3, 200],
+        512,
+        &[Some((5, 0)), None, Some((72, 128))],
+    ));
+    cases.push(bad(
+        "a run past m_pad",
+        &[5, 300],
+        256,
+        &[Some((5, 0)), None],
+    ));
+    cases.push(bad(
+        "a negative end",
+        &[-1, 10, 140],
+        512,
+        &[None, None, Some((12, 128))],
+    ));
+    cases
+}
+
+/// One buffer holding a case's layout, status word and both GEMMs' arrays (behind
+/// gaps of [`SENTINEL`]), and the launch's parameters with the buffer at `base`.
+struct GroupsBuffer {
+    bytes: Vec<u8>,
+    ends: usize,
+    status: usize,
+    arrays: [usize; 2],
+}
+
+impl GroupsBuffer {
+    fn new(case: &GroupsCase) -> GroupsBuffer {
+        let mut bytes = Vec::new();
+        let mut put = |data: &[u8]| {
+            let at = (bytes.len() + 64).next_multiple_of(16);
+            bytes.resize(at, SENTINEL);
+            bytes.extend_from_slice(data);
+            at
+        };
+        let ends = put(&le(&case.ends, i32::to_le_bytes));
+        let status = put(&[0; 4]);
+        let arrays = [
+            put(&vec![SENTINEL; case.want[0].len()]),
+            put(&vec![SENTINEL; case.want[1].len()]),
+        ];
+        let end = bytes.len() + 64;
+        bytes.resize(end, SENTINEL);
+        GroupsBuffer {
+            bytes,
+            ends,
+            status,
+            arrays,
+        }
+    }
+
+    fn params(&self, case: &GroupsCase, base: u64) -> MoeGroupsParams {
+        let [a, b] = mlp_gemms(case.m_pad);
+        groups_params(
+            &[
+                (a, base + self.arrays[0] as u64),
+                (b, base + self.arrays[1] as u64),
+            ],
+            base + self.ends as u64,
+            base + self.status as u64,
+            case.experts,
+        )
+        .unwrap()
+    }
+
+    /// Requires `got` (the buffer after the launch) to hold the case's arrays and
+    /// status, and everywhere else what it held before.
+    fn verify(&self, case: &GroupsCase, got: &[u8], run: &str) {
+        let what = format!("{} ({run})", case.label);
+        let mut want = self.bytes.clone();
+        for (at, bytes) in self.arrays.iter().zip(&case.want) {
+            want[*at..*at + bytes.len()].copy_from_slice(bytes);
+        }
+        want[self.status..self.status + 4].copy_from_slice(&case.status.to_le_bytes());
+        same(&what, got, &want);
+    }
+}
+
+/// `eidola_qwen4_moe_groups` writes, from the permutation's layout alone, the bytes
+/// `GroupArrays::write` writes for the expert counts (`ExpertGemm::groups`), so the
+/// grouped GEMM's arrays need no host round trip; and it places no run its layout
+/// cannot, saying so. Its body on the host here; on the device below.
+#[test]
+fn device_group_arrays_equal_the_host_write() {
+    let Some(lib) = qwen4_common::library() else {
+        return;
+    };
+    let cases = groups_cases();
+    for case in &cases {
+        let buf = GroupsBuffer::new(case);
+        let mut words = vec![0u128; buf.bytes.len().div_ceil(16)];
+        // SAFETY: `words` is at least `bytes.len()` bytes.
+        let host = unsafe {
+            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), buf.bytes.len())
+        };
+        host.copy_from_slice(&buf.bytes);
+        let p = buf.params(case, host.as_mut_ptr() as u64);
+        let grid = moe_groups_grid(&p).unwrap();
+        assert_eq!(grid, [case.experts.div_ceil(128), 2, 1], "{}", case.label);
+        // SAFETY: every address of `p` lies in `host`.
+        unsafe { qwen4_common::call_host(&lib, "qwen4_host_moe_groups", &p, grid[0], grid[1]) };
+        buf.verify(case, host, "host");
+    }
+    println!("{} layouts' arrays match", cases.len());
 }
 
 // ---- on a device ----
@@ -547,5 +830,28 @@ fn fast_bf16_configs_agree() {
             }
         }
         println!("{arch:?}: {checked} BF16 GEMM runs equal their f32 reference");
+    }
+}
+
+/// `device_group_arrays_equal_the_host_write` on the device, for each image.
+#[test]
+fn device_group_arrays_on_the_device() {
+    let Some(su) = setup("device_group_arrays_on_the_device") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    let s = gpu.stream();
+    let cases = groups_cases();
+    for &arch in &su.archs {
+        let moe = Qwen4Moe::from_module(module(gpu, &su.dir, Qwen4Moe::IMAGE, arch)).unwrap();
+        for case in &cases {
+            let buf = GroupsBuffer::new(case);
+            let dev = s.clone_htod(&buf.bytes).unwrap();
+            let p = buf.params(case, dptr(&dev, s));
+            // SAFETY: every address of `p` lies in `dev`, which outlives the read-back.
+            unsafe { moe.moe_groups(gpu, &p) }.unwrap();
+            let got = s.clone_dtoh(&dev).unwrap();
+            buf.verify(case, &got, &format!("device, {arch:?}"));
+        }
     }
 }

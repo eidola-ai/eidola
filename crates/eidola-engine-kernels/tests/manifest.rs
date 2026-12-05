@@ -551,6 +551,7 @@ fn qwen4_kernels_fuse_nothing() {
             &[
                 "eidola_qwen4_lin8_expert",
                 "eidola_qwen4_moe_finalize",
+                "eidola_qwen4_moe_groups",
                 "eidola_qwen4_quant_gather",
                 "eidola_qwen4_route",
                 "eidola_qwen4_swiglu_quant",

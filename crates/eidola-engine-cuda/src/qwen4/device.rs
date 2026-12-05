@@ -45,6 +45,8 @@ pub trait Qwen4Kernels {
     unsafe fn q4_lin8_expert(&self, p: &Lin8ExpertParams) -> Result<()>;
     /// The block output summed into the residual streams, and their next norm.
     unsafe fn q4_moe_finalize(&self, p: &MoeFinalizeParams) -> Result<()>;
+    /// The grouped expert GEMM's per-group arrays from the permutation's layout.
+    unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()>;
     /// The rows' raw index keys into the X region.
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()>;
     /// The group keys the rows close.
