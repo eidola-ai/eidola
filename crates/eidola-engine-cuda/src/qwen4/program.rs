@@ -1772,7 +1772,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             // The model's `√dim`: rounded once from f64.
             #[allow(clippy::cast_possible_truncation)]
             root: f64::from(idim).sqrt() as f32,
-            budget: 0,
+            // A dense row is not scored: the selection takes all its groups unread.
+            budget: d.budget,
         };
         let select = IndexSelectParams {
             scores: self.s(B::Sc),
