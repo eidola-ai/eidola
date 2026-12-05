@@ -20,6 +20,19 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 **Direction.** Open-source hardware roots of trust (such as OpenTitan) are the long-term way to reduce vendor opacity — an industry-wide shift we track rather than something Eidola can solve alone.
 
+### Classical attestation signatures
+
+**Why it matters.** A hardware attestation is a chain of signatures, from the vendor's root certificate down to the report a machine signs, and the vendor alone chooses their algorithms. Today every one of them is a classical public-key algorithm, of the kind a large enough quantum computer or a cryptanalytic advance could break. Whoever can forge a vendor's signatures can produce an attestation for an enclave that does not exist, with whatever measurement, configuration and TLS key they choose, and pose as that enclave to whoever verifies it. Unlike [trust in the vendors](#trust-in-confidential-compute-vendors), this needs no help from the vendor, and Eidola cannot change the vendor's algorithms.
+
+**Where things stand today.** How exposed a deployment is depends on its platform:
+
+- **Intel TDX.** Every engine deployment that computes on GPUs is currently pinned to Intel TDX, whose chain uses the 256-bit NIST curve P-256 throughout: Intel's root certificate, the per-machine certificates beneath it, Intel's signed statements of a machine's security status, and the signature on each attestation. Someone able to forge P-256 signatures could pose as such an engine to the gateway, on a machine of their choosing that claims to be an endorsed one, and be sent the requests the gateway routes to that model.
+- **AMD SEV-SNP.** The gateway, and engines that compute on the CPU alone, run on AMD SEV-SNP. Its root and intermediate certificates use RSA-4096 and the per-chip key that signs each attestation uses the NIST curve P-384: larger classical keys, but not post-quantum ones. Someone able to break them could pose as the gateway to your app, or as such an engine to the gateway.
+- **NVIDIA GPUs** attest with classical signatures too, appraised inside the measured guest rather than by the gateway ([GPU attestation and host endorsements](#gpu-attestation-and-host-endorsements)).
+- **Tinfoil's platform endorsements**, which list the machines TDX engines may run on, are signed through Sigstore with a P-256 key. A forged endorsement could reach a gateway build only through a reviewed gateway update.
+
+**Direction.** Running GPU engines on AMD SEV-SNP hosts, where the hosting provider offers them, would move them onto the stronger of the two chains. Post-quantum attestation itself has to come from the hardware vendors, and none offers it yet.
+
 ### GPU attestation and host endorsements
 
 **Why it matters.** GPU-hosted models run on confidential VMs paired with confidential-computing GPUs. Ideally, the gateway would independently verify every GPU's cryptographic attestation chain on every connection, and host-machine policies would not depend on a single provider's endorsements.
@@ -68,9 +81,10 @@ No privacy system is finished on day one. This page catalogues every known gap o
 - **A small crowd.** Your anonymity is that of the Tor users of Eidola active at the same time, which may be few.
 - **Just-in-time conversion.** A token converted immediately before the request it pays for is paired with that request by timing, whatever the transport ([Just-in-time issuance timing](#just-in-time-issuance-timing)).
 - **Your own network** can see that you use Tor, and the app offers no bridges for networks that block it.
+- **Classical circuit cryptography.** Tor builds its circuits, and identifies its relays, with classical elliptic-curve cryptography, and offers no post-quantum alternative. Someone who records your traffic into Tor and later breaks that cryptography, or breaks it while a circuit is in use, may be able to unwrap the circuit and learn that your address reached Eidola, when, and through which exit. What your requests contain stays behind the app's own encrypted connections to Eidola, which Tor only carries ([Privacy guarantees §4](privacy-guarantees.md#4-transport-and-attestation)).
 - **Desktop only.** The mobile app's network belongs to its native shell, and it does not offer Tor.
 
-**Direction.** An onion service for the gateway would keep requests inside Tor end to end. A VPN provider's SOCKS proxies are supported as an alternative for people who already pay for one ([SOCKS proxies](#socks-proxies)).
+**Direction.** An onion service for the gateway would keep requests inside Tor end to end. A VPN provider's SOCKS proxies are supported as an alternative for people who already pay for one ([SOCKS proxies](#socks-proxies)). Post-quantum circuit handshakes are an open design question for the Tor project ([proposal 355](https://spec.torproject.org/proposals/355-revisiting-pq.html)); the app can adopt them once its Tor client, Arti, supports them.
 
 ### SOCKS proxies
 
@@ -189,3 +203,15 @@ Running `eidola serve` between CLI invocations gives the headless wallet the sam
 **Where things stand today.** Both CI signatures and human attestations are verified offline against pinned Rekor public keys and Signed Entry Timestamps, and human hardware-key signatures remain mandatory regardless of Fulcio.
 
 **Direction.** Fulcio SCT verification and witnessed Rekor checkpoint validation are both straightforward layers of defense in depth that we would like to add to the client verifier.
+
+### Classical signatures on release evidence
+
+**Why it matters.** Several signatures around a release are made by services Eidola does not run, with classical public-key algorithms those services choose. Someone able to break those algorithms could forge them:
+
+- **Transparency-log entries.** Rekor signs its promises to include an entry, and the checkpoints of its log, with classical elliptic-curve keys, and witnesses cosign checkpoints with classical keys too. A forger could produce convincing evidence that a signature was logged when it never was, so a release served to one person alone would no longer have to leave a public trace ([Transparency logs and CI provenance](releases.md#transparency-logs-and-ci-provenance)).
+- **CI signing certificates.** Sigstore's certificate authority certifies CI's short-lived signing key with classical keys, so a forger could produce a CI signature for a manifest of their choosing: the same reach as compromising the release workflow.
+- **Platform signatures.** Apple's Developer ID signature and notarization on macOS, and the APK signature on Android, use algorithms that Apple and Google decide their systems accept, and today Eidola's apps are signed with classical ones on both. They decide what your operating system will open, or let replace an installed app. Eidola's own checks of what you install compare hashes bound by the release's signatures, not these platform signatures ([Apps & platform verification](apps.md)).
+
+**Where things stand today.** None of these decides on its own whether your app accepts a release. An update is accepted only with the human attestations the installed app requires, each checked against a key pinned in its trust root ([How your app verifies an update](releases.md#how-your-app-verifies-an-update)); the log's evidence and CI's signature are required in addition, never instead. A forger of the log alone therefore cannot get a release accepted, but could keep one off the public record.
+
+**Direction.** Post-quantum signatures are planned upstream in Sigstore's tooling, and the client can require them of CI once Sigstore's certificate authority and log support them. Until then, a release's authenticity rests on its human attestations, not on its transparency evidence.

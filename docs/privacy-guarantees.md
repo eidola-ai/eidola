@@ -151,6 +151,14 @@ Every item is a permanent property of a specific release and describes the [**at
 
 **8.11.** Eidola does not promise unlinkability, or anything about identity and authorization (§1, §2), for requests the user sends to an inference engine reached directly (a *direct engine*: an engine the user runs for their own use, reached with its access token and without a gateway). Every such request carries that token and leaves from the user's address or their transport's, so the engine and its operator can link all of them to one another and to it. What holds for them is the client's own share of §3 and §4: the engine's attestation is verified on every new connection against the engine pins of the release, or pins the user sets (an override, outside these invariants), the engine must serve weights in the release's model catalog and, on the built-in pins, weights pinned for the deployment whose attestation the connection matched, and requests and answers are shaped and read as they are between the gateway and its engines. (See [Architecture](architecture.md#reaching-your-own-inference-engine-directly).)
 
+**8.12.** Eidola does not promise that cryptography chosen by others resists someone able to break it. Some systems Eidola builds on use classical public-key algorithms, of the kind a large enough quantum computer or a cryptanalytic advance could break, and Eidola cannot change them. Against someone who can:
+
+- **Tor.** Tor builds its circuits, and identifies its relays, with classical elliptic-curve cryptography, and offers no post-quantum alternative. Someone who breaks it, from a recording or while a circuit is in use, may learn that a given network address used Eidola, and through which exit (§4.7). What the requests contain is protected separately, by the client's own encrypted connections to Eidola (§4).
+- **Hardware attestation.** Each confidential-compute platform's attestations are signed with algorithms its vendor fixes (§5.4), and how strong they are differs by platform. Someone able to forge a vendor's signatures could pose as an enclave on that vendor's platform to whatever verifies it, and be sent what is meant for that enclave.
+- **Transparency logs.** The public transparency log that records release signatures (§6.2) signs its records with classical algorithms, so its evidence that a signature was logged could be forged. Whether a release is accepted rests on the release's own signatures, above all the human attestations the installed client requires (§6.2, §6.6), which the log records but does not replace.
+
+(See [Known gaps — The Tor transport](gaps.md#the-tor-transport), [Classical attestation signatures](gaps.md#classical-attestation-signatures), and [Classical signatures on release evidence](gaps.md#classical-signatures-on-release-evidence).)
+
 ---
 
 ## How this document evolves
