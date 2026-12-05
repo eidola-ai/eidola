@@ -1,0 +1,145 @@
+// Parameter structs of the Qwen4 mixture-of-experts kernels, with the
+// conventions of `qwen4_abi.cuh`; mirrored by `eidola-engine-cuda`'s
+// `src/qwen4/abi.rs`.
+//
+// A token's routed (token, rank) pairs are numbered `token · top_k + rank`.
+// The permutation (`eidola_moe_permute`, `engine_ops.cu`) places pair `i` at
+// row `row_of[i]` of the experts' row space (`m_pad` rows, expert-major, each
+// expert's rows starting at a multiple of 128) from the router's
+// `experts[i]`. Activation scales are `[k / 128][m_pad]`, as `QwQuantParams`.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "qwen_abi.cuh"
+
+// A pair placed at or past `m_pad` (its row is not written).
+constexpr uint32_t QW4_STATUS_BAD_PAIR = 0x1000u;
+
+// Most experts a router scores, and most it picks a token.
+constexpr uint32_t QW4_EXPERTS_MAX = 256;
+constexpr uint32_t QW4_TOP_K_MAX = 16;
+
+// The router (`moe::route`), a row a thread: `p = softmax(l)` in f32 over the
+// row's BF16 logits (the maximum subtracted, `exp32`, the normaliser summed in
+// the pinned order, each divided by it); the `top_k` largest `p` by
+// `f32::total_cmp`, ties to the lower expert, in rank order into `experts`;
+// their weights `bf16(p / Σ chosen p)` (the sum in rank order) with
+// `norm_topk`, else `bf16(p)`, into `weights` (f32 holding BF16 values).
+struct Qw4RouteParams {
+  const uint16_t* logits;  // [rows, logits_stride]
+  int32_t* experts;        // [rows, top_k]
+  float* weights;          // [rows, top_k]
+  uint32_t rows;
+  uint32_t num_experts;
+  uint32_t top_k;
+  uint32_t logits_stride;
+  uint32_t norm_topk;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4RouteParams, 48);
+QW_ABI_FIELD(Qw4RouteParams, rows, 24);
+QW_ABI_FIELD(Qw4RouteParams, norm_topk, 40);
+
+// The routed experts' input (`lin8_rows`' quantiser over the gathered rows):
+// each token row of `x` quantised as `eidola_qwen_quant` quantises it
+// (`linear::act_quant`: per 128-block `s = amax / 448`, codes `E4M3(x / s)`),
+// the codes into row `row_of[token · top_k + j]` of `codes` and the scales
+// into that row of `scales`, for every rank `j`.
+struct Qw4QuantGatherParams {
+  const uint16_t* x;       // [rows, x_stride]
+  const int32_t* row_of;   // [rows, top_k]
+  uint8_t* codes;          // [m_pad, k]
+  float* scales;           // [k / 128, m_pad]
+  uint32_t* status;        // QW4_STATUS_BAD_PAIR
+  uint32_t rows;
+  uint32_t k;
+  uint32_t top_k;
+  uint32_t x_stride;
+  uint32_t m_pad;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4QuantGatherParams, 64);
+QW_ABI_FIELD(Qw4QuantGatherParams, rows, 40);
+QW_ABI_FIELD(Qw4QuantGatherParams, m_pad, 56);
+
+// The experts' SwiGLU and the down projection's quantiser (`moe::swiglu`,
+// `act_quant`): for each pair's row `row_of[i]`, from that row of the gate and
+// up products `[g ‖ u]` (BF16, `inter` columns each),
+// `h = bf16(bf16(silu(g)) · u)`, quantised per 128-block into that row of
+// `codes` and `scales`.
+struct Qw4SwigluQuantParams {
+  const uint16_t* gu;      // [m_pad, gu_stride]
+  const int32_t* row_of;   // [pairs]
+  uint8_t* codes;          // [m_pad, inter]
+  float* scales;           // [inter / 128, m_pad]
+  uint32_t* status;        // QW4_STATUS_BAD_PAIR
+  uint32_t pairs;
+  uint32_t inter;
+  uint32_t gu_stride;
+  uint32_t m_pad;
+};
+QW_ABI_STRUCT(Qw4SwigluQuantParams, 56);
+QW_ABI_FIELD(Qw4SwigluQuantParams, pairs, 40);
+QW_ABI_FIELD(Qw4SwigluQuantParams, m_pad, 52);
+
+// The exact profile's expert GEMM (`linear::lin8_rows` per expert): for each
+// pair `i`, row `r = row_of[i]` of the output from row `r` of the codes and
+// expert `e = experts[i]`'s weight, per output the 128-blocks ascending,
+// `acc + (dot · s_a) · s_w`, then BF16. Expert `e`'s weight is
+// `w + e · n · k` (`[n, k]` codes) and its scales `w_scales + e · (k / 128) ·
+// (n / 128)` (`[k / 128][n / 128]`).
+struct Qw4Lin8ExpertParams {
+  const uint8_t* a;        // [m_pad, k]
+  const float* a_scales;   // [k / 128, m_pad]
+  const uint8_t* w;        // [num_experts, n, k]
+  const float* w_scales;   // [num_experts, k / 128, n / 128]
+  const int32_t* row_of;   // [pairs]
+  const int32_t* experts;  // [pairs]
+  uint16_t* out;           // [m_pad, out_stride]
+  uint32_t* status;        // QW4_STATUS_BAD_PAIR
+  uint32_t pairs;
+  uint32_t n;
+  uint32_t k;
+  uint32_t m_pad;
+  uint32_t out_stride;
+  uint32_t num_experts;
+};
+QW_ABI_STRUCT(Qw4Lin8ExpertParams, 88);
+QW_ABI_FIELD(Qw4Lin8ExpertParams, pairs, 64);
+QW_ABI_FIELD(Qw4Lin8ExpertParams, num_experts, 84);
+
+// The block's output and the residual combine (`moe::moe` steps 3 and 4 after
+// the products, `mixer::combine`, then the next mixer's norm), per row and
+// stream `s`: `routed = bf16(Σ_j bf16(y[row_of[row · top_k + j]] · w_j))`, the
+// sum in rank order from +0; `σ = bf16(sigmoid(gate))`;
+// `out = bf16(routed + bf16(σ · z))`; `H_s ← bf16(H_s + bf16(out · β_s))`;
+// then, with `hn`, `Hn_s = zrms(H_s; norm_s)`.
+struct Qw4MoeFinalizeParams {
+  uint16_t* h;               // [rows, h_stride]
+  const uint16_t* y;         // [m_pad, y_stride]: the experts' outputs
+  const int32_t* row_of;     // [rows, top_k]
+  const float* weights;      // [rows, top_k]
+  const uint16_t* z;         // [rows, z_stride]: the shared expert's output
+  const uint16_t* gate;      // [rows, gate_stride]: bf16(w_g · x)
+  const uint16_t* beta;      // [rows, beta_stride]
+  const float* norm;         // [streams · hidden], with `hn`
+  uint16_t* hn;              // [rows, hn_stride] or null
+  uint32_t* status;          // QW4_STATUS_BAD_PAIR (the pair reads as zeros)
+  uint32_t rows;
+  uint32_t streams;
+  uint32_t hidden;
+  uint32_t top_k;
+  uint32_t h_stride;
+  uint32_t y_stride;
+  uint32_t z_stride;
+  uint32_t gate_stride;
+  uint32_t beta_stride;
+  uint32_t hn_stride;
+  uint32_t m_pad;
+  float eps;
+};
+QW_ABI_STRUCT(Qw4MoeFinalizeParams, 128);
+QW_ABI_FIELD(Qw4MoeFinalizeParams, rows, 80);
+QW_ABI_FIELD(Qw4MoeFinalizeParams, eps, 124);

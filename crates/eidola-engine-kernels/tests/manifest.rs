@@ -524,6 +524,67 @@ fn qwen_kernels_fuse_nothing() {
     }
 }
 
+/// Qwen4's own kernels: every image is built without contraction and uses no tensor
+/// cores; an image that divides or takes a square root holds only those operations'
+/// expansions as fused multiply-adds in its SASS. Each image has exactly its entries.
+#[test]
+fn qwen4_kernels_fuse_nothing() {
+    let manifest = Manifest::embedded();
+    let images: [(&str, bool, &[&str]); 3] = [
+        (
+            "qwen4_ops",
+            true,
+            &[
+                "eidola_qwen4_dn_norm",
+                "eidola_qwen4_dn_widen",
+                "eidola_qwen4_mix_act",
+                "eidola_qwen4_mix_in",
+                "eidola_qwen4_mix_out",
+                "eidola_qwen4_ngram_gate",
+                "eidola_qwen4_ngram_gather",
+                "eidola_qwen4_ngram_inject",
+            ],
+        ),
+        (
+            "qwen4_moe",
+            true,
+            &[
+                "eidola_qwen4_lin8_expert",
+                "eidola_qwen4_moe_finalize",
+                "eidola_qwen4_quant_gather",
+                "eidola_qwen4_route",
+                "eidola_qwen4_swiglu_quant",
+            ],
+        ),
+        (
+            "qwen4_index",
+            true,
+            &[
+                "eidola_qwen4_index_compress",
+                "eidola_qwen4_index_raw",
+                "eidola_qwen4_index_score",
+                "eidola_qwen4_index_select",
+            ],
+        ),
+    ];
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        for (name, divides, entries) in images {
+            let cubin = manifest
+                .cubin(name, arch)
+                .unwrap_or_else(|| panic!("no cubin {name} {arch}"));
+            assert_eq!(cubin.profile, "exact", "{name}");
+            let ops = cubin.float_ops.as_ref().expect("float_ops");
+            assert!(ops.ptx_rounded > 0, "{name} {arch}");
+            assert_eq!(ops.ptx_fma, 0, "{name} {arch}");
+            assert_eq!(ops.sass_fma > 0, divides, "{name} {arch}: {}", ops.sass_fma);
+            assert!(cubin.mma_sass.is_empty(), "{name} {arch}");
+            let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+            symbols.sort_unstable();
+            assert_eq!(symbols, entries, "{name} {arch}");
+        }
+    }
+}
+
 /// The fast profile's attention at head dimension 256: FlashInfer's FA2 (`HMMA`, no
 /// tcgen05), its split instances at query tiles 16 and 64 and the d256 merge.
 #[test]

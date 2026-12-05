@@ -1,0 +1,364 @@
+//! The Qwen4 kernels' parameter structs: `repr(C)` mirrors of `eidola-engine-kernels`'
+//! `csrc/qwen4_abi.cuh`, `csrc/qwen4_moe_abi.cuh` and `csrc/qwen4_index_abi.cuh`, which
+//! are normative and state what
+//! each kernel computes and how its arrays are laid out. A device address is a `u64`.
+//! Names are the headers' without their `Qw4` / `QW4_` prefix.
+//!
+//! Every struct's size, alignment and field offsets are asserted at compile time against
+//! the numbers the header asserts.
+
+macro_rules! layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {
+        const _: () = {
+            assert!(std::mem::size_of::<$t>() == $size);
+            assert!(std::mem::align_of::<$t>() == 8);
+            $(assert!(std::mem::offset_of!($t, $field) == $offset);)*
+        };
+    };
+}
+
+/// Status bit: an n-gram head named a row at or past the table's rows.
+pub const STATUS_BAD_ROW: u32 = 0x800;
+/// Most tokens an n-gram hashes together.
+pub const NGRAM_MAX: u32 = 4;
+/// Most residual streams a mixer weighs.
+pub const STREAMS_MAX: u32 = 8;
+/// Most taps of the n-gram injection's convolution.
+pub const TAPS_MAX: u32 = 8;
+/// Widest stream the per-stream kernels stage.
+pub const HIDDEN_MAX: u32 = 4096;
+
+/// [`MixInParams::source`]: no block output (the norm alone).
+pub const MIX_NONE: u32 = 0;
+/// [`MixInParams::source`]: the block output as BF16 rows.
+pub const MIX_BF16: u32 = 1;
+/// [`MixInParams::source`]: a split GEMM's partial sums.
+pub const MIX_PARTS: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NgramGatherParams {
+    pub tokens: u64,
+    pub context: u64,
+    pub table: u64,
+    pub multipliers: u64,
+    pub sizes: u64,
+    pub offsets: u64,
+    pub out: u64,
+    pub status: u64,
+    pub table_rows: u64,
+    pub rows: u32,
+    pub ngram_size: u32,
+    pub heads_per_ngram: u32,
+    pub head_dim: u32,
+    pub out_stride: u32,
+    pub reset_token: u32,
+    pub scale: f32,
+    pub reserved: u32,
+}
+layout!(NgramGatherParams, 104, { table_rows: 64, rows: 72, scale: 96 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NgramGateParams {
+    pub key: u64,
+    pub value: u64,
+    pub h: u64,
+    pub norm_key: u64,
+    pub norm_query: u64,
+    pub norm_conv: u64,
+    pub window: u64,
+    pub g: u64,
+    pub conv: u64,
+    pub rows: u32,
+    pub streams: u32,
+    pub hidden: u32,
+    pub key_stride: u32,
+    pub value_stride: u32,
+    pub h_stride: u32,
+    pub g_stride: u32,
+    pub taps: u32,
+    pub dilation: u32,
+    pub eps: f32,
+}
+layout!(NgramGateParams, 112, { rows: 72, eps: 108 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NgramInjectParams {
+    pub conv: u64,
+    pub window: u64,
+    pub conv_w: u64,
+    pub g: u64,
+    pub h: u64,
+    pub rows: u32,
+    pub width: u32,
+    pub taps: u32,
+    pub dilation: u32,
+    pub g_stride: u32,
+    pub h_stride: u32,
+}
+layout!(NgramInjectParams, 64, { rows: 40, h_stride: 60 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MixInParams {
+    pub h: u64,
+    pub y: u64,
+    pub y_parts: u64,
+    pub beta: u64,
+    pub norm: u64,
+    pub hn: u64,
+    pub rows: u32,
+    pub streams: u32,
+    pub hidden: u32,
+    pub source: u32,
+    pub h_stride: u32,
+    pub y_stride: u32,
+    pub beta_stride: u32,
+    pub hn_stride: u32,
+    pub splits: u32,
+    pub part_rows: u32,
+    pub eps: f32,
+    pub reserved: u32,
+}
+layout!(MixInParams, 96, { rows: 48, eps: 88 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MixActParams {
+    pub x: u64,
+    pub parts: u64,
+    pub a: u64,
+    pub beta: u64,
+    pub rows: u32,
+    pub rank: u32,
+    pub inject: u32,
+    pub streams: u32,
+    pub x_stride: u32,
+    pub a_stride: u32,
+    pub beta_stride: u32,
+    pub splits: u32,
+    pub part_rows: u32,
+    pub reserved: u32,
+}
+layout!(MixActParams, 72, { rows: 32, part_rows: 64 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MixOutParams {
+    pub u: u64,
+    pub hn: u64,
+    pub x: u64,
+    pub rows: u32,
+    pub streams: u32,
+    pub hidden: u32,
+    pub u_stride: u32,
+    pub hn_stride: u32,
+    pub x_stride: u32,
+}
+layout!(MixOutParams, 48, { rows: 24, x_stride: 44 });
+
+/// The DeltaNet's gated norm (`QwDnNormParams`, which `eidola_qwen4_dn_norm` takes with
+/// a sigmoid gate in place of SiLU).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DnNormParams {
+    pub o: u64,
+    pub z: u64,
+    pub weight: u64,
+    pub out: u64,
+    pub rows: u32,
+    pub v_heads: u32,
+    pub v_dim: u32,
+    pub z_stride: u32,
+    pub eps: f32,
+    pub reserved: u32,
+}
+layout!(DnNormParams, 56, { rows: 32, eps: 48 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DnWidenParams {
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub exp_a_log: u64,
+    pub dt_bias_f32: u64,
+    pub heads: u32,
+    pub reserved: u32,
+}
+layout!(DnWidenParams, 40, { heads: 32 });
+
+/// Status bit: a pair placed at or past `m_pad`.
+pub const STATUS_BAD_PAIR: u32 = 0x1000;
+/// Most experts a router scores.
+pub const EXPERTS_MAX: u32 = 256;
+/// Most experts a router picks a token.
+pub const TOP_K_MAX: u32 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteParams {
+    pub logits: u64,
+    pub experts: u64,
+    pub weights: u64,
+    pub rows: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
+    pub logits_stride: u32,
+    pub norm_topk: u32,
+    pub reserved: u32,
+}
+layout!(RouteParams, 48, { rows: 24, norm_topk: 40 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuantGatherParams {
+    pub x: u64,
+    pub row_of: u64,
+    pub codes: u64,
+    pub scales: u64,
+    pub status: u64,
+    pub rows: u32,
+    pub k: u32,
+    pub top_k: u32,
+    pub x_stride: u32,
+    pub m_pad: u32,
+    pub reserved: u32,
+}
+layout!(QuantGatherParams, 64, { rows: 40, m_pad: 56 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwigluQuantParams {
+    pub gu: u64,
+    pub row_of: u64,
+    pub codes: u64,
+    pub scales: u64,
+    pub status: u64,
+    pub pairs: u32,
+    pub inter: u32,
+    pub gu_stride: u32,
+    pub m_pad: u32,
+}
+layout!(SwigluQuantParams, 56, { pairs: 40, m_pad: 52 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lin8ExpertParams {
+    pub a: u64,
+    pub a_scales: u64,
+    pub w: u64,
+    pub w_scales: u64,
+    pub row_of: u64,
+    pub experts: u64,
+    pub out: u64,
+    pub status: u64,
+    pub pairs: u32,
+    pub n: u32,
+    pub k: u32,
+    pub m_pad: u32,
+    pub out_stride: u32,
+    pub num_experts: u32,
+}
+layout!(Lin8ExpertParams, 88, { pairs: 64, num_experts: 84 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MoeFinalizeParams {
+    pub h: u64,
+    pub y: u64,
+    pub row_of: u64,
+    pub weights: u64,
+    pub z: u64,
+    pub gate: u64,
+    pub beta: u64,
+    pub norm: u64,
+    pub hn: u64,
+    pub status: u64,
+    pub rows: u32,
+    pub streams: u32,
+    pub hidden: u32,
+    pub top_k: u32,
+    pub h_stride: u32,
+    pub y_stride: u32,
+    pub z_stride: u32,
+    pub gate_stride: u32,
+    pub beta_stride: u32,
+    pub hn_stride: u32,
+    pub m_pad: u32,
+    pub eps: f32,
+}
+layout!(MoeFinalizeParams, 128, { rows: 80, eps: 124 });
+
+/// Status bit: an indexer row's block unmapped, or its score or list row too short.
+pub const STATUS_BAD_INDEX: u32 = 0x2000;
+/// Most index heads, the widest index head, and most positions a group compresses.
+pub const INDEX_HEADS_MAX: u32 = 16;
+pub const INDEX_DIM_MAX: u32 = 128;
+pub const INDEX_GROUP_MAX: u32 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IndexKeyParams {
+    pub raw: u64,
+    pub x: u64,
+    pub tables: u64,
+    pub positions: u64,
+    pub norm: u64,
+    pub rope_cos: u64,
+    pub rope_sin: u64,
+    pub status: u64,
+    pub rows: u32,
+    pub dim: u32,
+    pub raw_stride: u32,
+    pub table_stride: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub block_size: u32,
+    pub group: u32,
+    pub rotary: u32,
+    pub eps: f32,
+}
+layout!(IndexKeyParams, 104, { rows: 64, eps: 100 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IndexScoreParams {
+    pub q: u64,
+    pub x: u64,
+    pub tables: u64,
+    pub positions: u64,
+    pub scores: u64,
+    pub status: u64,
+    pub rows: u32,
+    pub heads: u32,
+    pub dim: u32,
+    pub q_stride: u32,
+    pub table_stride: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub block_size: u32,
+    pub group: u32,
+    pub score_stride: u32,
+    pub root: f32,
+    pub reserved: u32,
+}
+layout!(IndexScoreParams, 96, { rows: 48, root: 88 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexSelectParams {
+    pub scores: u64,
+    pub positions: u64,
+    pub groups: u64,
+    pub counts: u64,
+    pub status: u64,
+    pub rows: u32,
+    pub group: u32,
+    pub budget: u32,
+    pub score_stride: u32,
+    pub list_stride: u32,
+    pub reserved: u32,
+}
+layout!(IndexSelectParams, 64, { rows: 40, list_stride: 56 });
