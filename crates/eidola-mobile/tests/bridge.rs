@@ -1,10 +1,12 @@
 //! The contract client against a shell written in Rust (`fake_shell`),
 //! natively: the pipe's framing, pull and backpressure, the file API under
 //! app-core's storage, boot and its confirmation, the durability barrier, and
-//! attestation over the pipe against an in-process shim.
+//! attestation over the pipe against an in-process shim (and the account
+//! service it names, over the pipe with ordinary TLS).
 
 mod fake_shell;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -398,16 +400,23 @@ fn pem(der: &[u8]) -> String {
     )
 }
 
-/// An upstream that answers every request with an empty terms list.
-async fn terms_upstream() -> String {
+/// An upstream playing the gateway and its account service: `GET
+/// /v1/accounts` names `accounts`, and every other request is answered with an
+/// empty terms list.
+async fn terms_upstream(accounts: Arc<Mutex<String>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let accounts = accounts.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
-                let _ = stream.read(&mut buf).await;
-                let body = r#"{"documents":[]}"#;
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let body = if buf[..n].starts_with(b"GET /v1/accounts ") {
+                    serde_json::json!({ "base_url": *accounts.lock().unwrap() }).to_string()
+                } else {
+                    r#"{"documents":[]}"#.to_string()
+                };
                 let _ = stream
                     .write_all(
                         format!(
@@ -430,11 +439,13 @@ fn attestation_runs_over_the_shells_pipe_and_refuses_another_measurement() {
     let cert_dir = dir.path().join("certs");
     tinfoil_shim_mock::ensure_persistent_material(&cert_dir).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
+    let accounts = Arc::new(Mutex::new(String::new()));
     let shim = |measurement: [u8; 48]| {
         let cert_dir = cert_dir.clone();
+        let accounts = accounts.clone();
         rt.block_on(async move {
             tinfoil_shim_mock::start(tinfoil_shim_mock::ShimConfig {
-                upstream_url: terms_upstream().await,
+                upstream_url: terms_upstream(accounts).await,
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 measurement: measurement.to_vec(),
                 host_data: [0; 32],
@@ -449,6 +460,9 @@ fn attestation_runs_over_the_shells_pipe_and_refuses_another_measurement() {
     };
     let trusted = shim(MEASUREMENT);
     let untrusted = shim([0x11; 48]);
+    // The account service: ordinary TLS from the same root, never attested.
+    let account_service = shim([0x22; 48]);
+    *accounts.lock().unwrap() = format!("https://localhost:{}", account_service.local_addr.port());
 
     let tls_ca = std::fs::read_to_string(cert_dir.join("tls-ca.pem")).unwrap();
     let tls_ca_der = base64::engine::general_purpose::STANDARD
@@ -495,8 +509,26 @@ fn attestation_runs_over_the_shells_pipe_and_refuses_another_measurement() {
         .block_on(core.current_terms("eidola"))
         .unwrap();
     assert!(terms.is_empty());
-    assert_eq!(trusted.attestations(), 1);
-    assert!(shell.log().iter().any(|l| l.starts_with("-> tcp.send")));
+    assert_eq!(
+        trusted.attestations(),
+        1,
+        "the gateway named its account service"
+    );
+    assert_eq!(
+        account_service.attestations(),
+        0,
+        "the account service was reached over plain TLS"
+    );
+    let connects = shell
+        .log()
+        .iter()
+        .filter(|l| l.starts_with("-> tcp.connect"))
+        .count();
+    assert!(
+        connects >= 2,
+        "both over the shell's pipe: {:?}",
+        shell.log()
+    );
 
     core.runtime()
         .block_on(core.set_base_url("eidola", url(untrusted.local_addr.port())))

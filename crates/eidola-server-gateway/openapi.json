@@ -43,60 +43,27 @@
         }
       }
     },
-    "/v1/account": {
+    "/v1/accounts": {
       "get": {
         "tags": [
-          "Linked"
+          "Public"
         ],
-        "summary": "GET /v1/account — retrieve account info (authenticated).",
-        "operationId": "get_account",
+        "summary": "Where the account service is.",
+        "description": "The gateway serves nothing tied to an account. A client reaches the\naccount service at the origin published here, under the same attested\nconnection it trusts this gateway's answers over.",
+        "operationId": "accounts",
         "responses": {
           "200": {
-            "description": "Account info",
+            "description": "The account service's origin",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/GetAccountResponse"
+                  "$ref": "#/components/schemas/AccountsResponse"
                 }
               }
             }
           },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "POST /v1/account — create a new account.",
-        "operationId": "create_account",
-        "responses": {
-          "201": {
-            "description": "Account created",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CreateAccountResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Internal error",
+          "503": {
+            "description": "This deployment names no account service",
             "content": {
               "application/json": {
                 "schema": {
@@ -106,515 +73,6 @@
             }
           }
         }
-      }
-    },
-    "/v1/account/balances": {
-      "get": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "GET /v1/account/balances — get credit balance breakdown (authenticated).",
-        "operationId": "get_balances",
-        "responses": {
-          "200": {
-            "description": "Balance breakdown",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BalancesResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
-      }
-    },
-    "/v1/account/checkout": {
-      "post": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "POST /v1/account/checkout — create a checkout session (authenticated).",
-        "description": "Accepts any active Stripe price ID. Automatically determines whether to\ncreate a subscription or one-time payment checkout based on the price type.\nFor subscription prices, enforces the one-active-subscription constraint.",
-        "operationId": "create_checkout",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CheckoutRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Checkout session created",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CheckoutUrlResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Already subscribed, or account is closing or closed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "428": {
-            "description": "Terms acceptance required",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Billing is busy or unavailable, or Stripe is not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
-      }
-    },
-    "/v1/account/credentials": {
-      "post": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "`POST /v1/account/credentials` — issue anonymous credentials (authenticated).",
-        "description": "Idempotent per `(account, idempotency_key)`: the first request debits and\nstores the signed response in one transaction, and a retry with the same\nkey and request is answered from what was stored, so a response lost on the\nway back costs nothing. A stored issuance is answered before the terms gate\nand the current-key check, because it was already paid for. A key that is\nnot current is refused with `409` only once the database, under the account\nlock, has it no longer issuing, so no attempt under the idempotency key can\ndebit afterwards; otherwise `503`.",
-        "operationId": "issue_credentials",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/IssueCredentialsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Credential issued, or the stored response to an earlier attempt under the same idempotency key",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/IssueCredentialsResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "402": {
-            "description": "Insufficient credit balance",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The idempotency key was used for a different request, the named issuer key has stopped issuing, or the account is closing or closed; no new debit can occur under this key",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "428": {
-            "description": "Terms acceptance required",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Credential issuance not configured, or the named issuer key is not yet this gateway's current issuing key; try again",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
-      }
-    },
-    "/v1/account/ledger": {
-      "get": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "GET /v1/account/ledger — get credit ledger entries (authenticated).",
-        "operationId": "get_ledger",
-        "responses": {
-          "200": {
-            "description": "Ledger entries",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LedgerResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
-      }
-    },
-    "/v1/account/portal": {
-      "post": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "POST /v1/account/portal — mint a Stripe billing-portal session\n(authenticated).",
-        "description": "Separate from the subscription read on purpose. Minting is a write to\nStripe and the session expires quickly, so a link that rides a status\nresponse is one no client can responsibly hold — ours already discarded\nit and asked again at the moment of the click. Riding along, it made\nevery status read create-and-throw-away a Stripe session, and put that\nwrite's latency in front of an answer that did not need it.\n\nRefuses for an account with no payment relationship, on the same test\n`GET /v1/account/subscription` calls `none`: a portal minted for someone\nmoney has never moved for is a door onto an empty room.",
-        "operationId": "create_portal_session",
-        "responses": {
-          "200": {
-            "description": "A billing-portal session",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PortalResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "No payment relationship to manage",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Stripe not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
-      }
-    },
-    "/v1/account/reconcile": {
-      "get": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "Read this account's durable repair status without initiating provider work.",
-        "operationId": "get_reconciliation",
-        "responses": {
-          "200": {
-            "description": "Repair status; report covers completed_generation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReconcileResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Billing unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "Durably request billing reconciliation for the authenticated account.\nAn independent billing worker performs the provider calls. This remains\navailable without Stripe credentials, while reviewing terms and after\naccount closure. Poll GET on this path for completion and review items.",
-        "operationId": "reconcile_billing",
-        "responses": {
-          "202": {
-            "description": "Repair request recorded; poll GET for its completed generation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReconcileResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Repair does not accept a request body",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Billing unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
-      }
-    },
-    "/v1/account/subscription": {
-      "get": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "GET /v1/account/subscription — the account's subscription standing\n(authenticated).",
-        "description": "Always 200 on a reachable Stripe: having no subscription is an answer,\nnot a failure. The states are distinguished so a client can tell \"never\ntransacted\" from \"has a payment relationship but nothing in force\" —\nthe second has a billing portal worth offering, the first does not.",
-        "operationId": "get_subscription",
-        "responses": {
-          "200": {
-            "description": "Subscription standing",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SubscriptionResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Stripe not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
-      }
-    },
-    "/v1/account/terms": {
-      "post": {
-        "tags": [
-          "Linked"
-        ],
-        "summary": "POST /v1/account/terms — record acceptance of a current document version\n(authenticated).",
-        "operationId": "accept_terms",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AcceptTermsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Acceptance recorded"
-          },
-          "401": {
-            "description": "Invalid credentials",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Not the currently required version",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "basic": []
-          }
-        ]
       }
     },
     "/v1/chat/completions": {
@@ -718,6 +176,78 @@
           },
           "503": {
             "description": "No engine is available for the model; charged the request fee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/credentials/issue": {
+      "post": {
+        "tags": [
+          "Linked"
+        ],
+        "summary": "`POST /v1/credentials/issue` — sign a blinded issuance request the\naccount service authorized.",
+        "description": "The account service authenticates the account, applies its checks and\ndebits it, then authenticates an authorization over the issuer key, the\ncredits and the digest of the blinded request with HMAC-SHA256\n(`eidola_common::issuance_authorization`). This endpoint checks the tag\nunder the one of `ISSUANCE_AUTHORIZATION_KEYS` the authorization names,\nrecomputes the digest from the request presented, and signs under the\nnamed key while it still accepts spends. Nothing is stored: a replay of\none authorization can only be answered for the same commitment, so it\nyields a credential with the same nullifier, which spends once.",
+        "operationId": "issue_credentials",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueCredentialsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Credential issued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueCredentialsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request or authorization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The authorization is not made under an accepted key for this request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The named issuer key no longer accepts spends",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Issuance is not configured, or the named issuer key does not issue yet; try again",
             "content": {
               "application/json": {
                 "schema": {
@@ -843,78 +373,21 @@
           }
         }
       }
-    },
-    "/v1/prices": {
-      "get": {
-        "tags": [
-          "Public"
-        ],
-        "summary": "GET /v1/prices — list available prices.",
-        "operationId": "list_prices",
-        "responses": {
-          "200": {
-            "description": "List of available prices",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ListPricesResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Stripe not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/terms": {
-      "get": {
-        "tags": [
-          "Public"
-        ],
-        "summary": "GET /v1/terms — the document versions whose acceptance is required.",
-        "description": "Public, and necessarily so: a client fetches this *before* it has an\naccount, to learn what it must accept. It takes no credential and returns\nno account-specific data. (Accepting them is `POST /v1/account/terms`,\nwhich is on the linked surface.)",
-        "operationId": "get_terms",
-        "responses": {
-          "200": {
-            "description": "Currently required document versions",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TermsResponse"
-                }
-              }
-            }
-          }
-        }
-      }
     }
   },
   "components": {
     "schemas": {
-      "AcceptTermsRequest": {
+      "AccountsResponse": {
         "type": "object",
-        "description": "Acceptance of one currently required document version.",
+        "description": "Response for `GET /v1/accounts`.",
         "required": [
-          "document",
-          "sha256"
+          "base_url"
         ],
         "properties": {
-          "document": {
+          "base_url": {
             "type": "string",
-            "description": "`terms_of_service` or `privacy_policy`."
-          },
-          "sha256": {
-            "type": "string",
-            "description": "Hex-encoded SHA-256 of the document text being accepted; must match\nthe currently required version from `GET /v1/terms`."
+            "description": "The account service's origin (no trailing slash): accounts, terms,\npurchases, balances, and the authorization a credential issuance is\nrelayed with.",
+            "example": "https://accounts.eidola.ai"
           }
         }
       },
@@ -985,107 +458,6 @@
           }
         }
       },
-      "BalancePool": {
-        "type": "object",
-        "description": "One balance pool: credits sharing an origin and expiration.",
-        "required": [
-          "amount",
-          "source"
-        ],
-        "properties": {
-          "amount": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Credits remaining in this pool (micro-USD denominated)."
-          },
-          "expires_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "ISO-8601 instant at which these credits expire; absent for credits\nthat never expire."
-          },
-          "source": {
-            "type": "string",
-            "description": "Where the pool came from: `subscription`, `purchase`, or `other`."
-          }
-        }
-      },
-      "BalancesResponse": {
-        "type": "object",
-        "description": "Credit balance breakdown. All amounts are credits, denominated in\nmicro-USD (1 credit = $0.000001).",
-        "required": [
-          "available",
-          "pools",
-          "debts"
-        ],
-        "properties": {
-          "available": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Total spendable credits (expired pools excluded)."
-          },
-          "debts": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/CashDebt"
-            },
-            "description": "Unrecovered chargeback value, valued in the original payment currency."
-          },
-          "pools": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/BalancePool"
-            },
-            "description": "Per-pool breakdown, earliest expiry first."
-          }
-        }
-      },
-      "BillingReconcileReport": {
-        "type": "object",
-        "required": [
-          "purchases",
-          "refunds",
-          "disputes",
-          "review"
-        ],
-        "properties": {
-          "disputes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "purchases": {
-            "type": "integer",
-            "description": "Counts of current provider objects examined, not newly granted credits.",
-            "minimum": 0
-          },
-          "refunds": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "review": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/BillingReview"
-            }
-          }
-        }
-      },
-      "BillingReview": {
-        "type": "object",
-        "required": [
-          "object_id",
-          "reason"
-        ],
-        "properties": {
-          "object_id": {
-            "type": "string"
-          },
-          "reason": {
-            "type": "string"
-          }
-        }
-      },
       "CachedPrefix": {
         "type": "object",
         "description": "A request's declared cached prefix (the member [`CachedPrefixMember`]\nreads): exactly these two members.",
@@ -1118,22 +490,6 @@
           "supported": {
             "type": "boolean",
             "description": "Whether the model supports it."
-          }
-        }
-      },
-      "CashDebt": {
-        "type": "object",
-        "required": [
-          "currency",
-          "amount_minor"
-        ],
-        "properties": {
-          "amount_minor": {
-            "type": "string",
-            "description": "Decimal minor currency units. Fractional units preserve exact purchase\nvaluation internally; this is not a demand for another payment."
-          },
-          "currency": {
-            "type": "string"
           }
         }
       },
@@ -1318,34 +674,6 @@
         },
         "additionalProperties": false
       },
-      "CheckoutRequest": {
-        "type": "object",
-        "required": [
-          "price_id"
-        ],
-        "properties": {
-          "cancel_url": {
-            "type": "string"
-          },
-          "price_id": {
-            "type": "string"
-          },
-          "success_url": {
-            "type": "string"
-          }
-        }
-      },
-      "CheckoutUrlResponse": {
-        "type": "object",
-        "required": [
-          "checkout_url"
-        ],
-        "properties": {
-          "checkout_url": {
-            "type": "string"
-          }
-        }
-      },
       "ChunkChoice": {
         "type": "object",
         "description": "A choice delta in a streaming chunk.",
@@ -1481,26 +809,6 @@
         ],
         "description": "What `continue_final_message` may carry: a flag, or the name of the final\nmessage's field to continue."
       },
-      "CreateAccountResponse": {
-        "type": "object",
-        "required": [
-          "account_id",
-          "secret",
-          "created_at"
-        ],
-        "properties": {
-          "account_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "secret": {
-            "type": "string"
-          }
-        }
-      },
       "DataExposure": {
         "type": "object",
         "description": "Describes a party's visibility into request/response data.",
@@ -1633,33 +941,6 @@
           "tool_calls"
         ]
       },
-      "GetAccountResponse": {
-        "type": "object",
-        "required": [
-          "id",
-          "created_at",
-          "billing_state"
-        ],
-        "properties": {
-          "billing_state": {
-            "type": "string",
-            "description": "`open`, `closing`, or `closed`. Closing accounts remain readable."
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "stripe_customer_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
       "ImageUrl": {
         "type": "object",
         "description": "An image URL reference.",
@@ -1683,41 +964,30 @@
       },
       "IssueCredentialsRequest": {
         "type": "object",
-        "description": "Request body for `POST /v1/account/credentials`.",
+        "description": "Request body for `POST /v1/credentials/issue`.",
         "required": [
           "issuance_request",
-          "credits",
-          "idempotency_key",
-          "issuer_key_id"
+          "authorization"
         ],
         "properties": {
-          "credits": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Number of credits to issue."
-          },
-          "idempotency_key": {
+          "authorization": {
             "type": "string",
-            "description": "64 lowercase hex digits (32 random bytes) the client chose for this\nissuance and kept before sending it. A retry under the same key and the\nsame request receives the response the first attempt was given, with no\nsecond debit; the same key with any other request is refused (`409`)."
+            "description": "The account service's issuance authorization for this request\n(unpadded base64url), as it returned it."
           },
           "issuance_request": {
             "type": "string",
-            "description": "Base64-encoded CBOR `IssuanceRequest`."
-          },
-          "issuer_key_id": {
-            "type": "string",
-            "description": "The issuer key the client expects to be signed under: the current\nissuing key it read from `GET /v1/keys`. Refused (`409`) before any\ndebit when it is not the current key, so a credential is never paid for\nunder a key the client would not accept."
+            "description": "Base64url-encoded (unpadded) CBOR `IssuanceRequest`: the blinded\nrequest, exactly as it was sent to the account service."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "IssueCredentialsResponse": {
         "type": "object",
-        "description": "Response for `POST /v1/account/credentials`.",
+        "description": "Response for `POST /v1/credentials/issue`.",
         "required": [
           "issuance_response",
           "issuer_key_id",
-          "credits",
-          "issuance_id"
+          "credits"
         ],
         "properties": {
           "credits": {
@@ -1725,13 +995,9 @@
             "format": "int64",
             "description": "Number of credits issued."
           },
-          "issuance_id": {
-            "type": "string",
-            "description": "Stable identity of this issuance and all ledger allocations funding it."
-          },
           "issuance_response": {
             "type": "string",
-            "description": "Base64-encoded CBOR `IssuanceResponse`."
+            "description": "Base64url-encoded (unpadded) CBOR `IssuanceResponse`."
           },
           "issuer_key_id": {
             "type": "string",
@@ -1777,65 +1043,6 @@
           }
         }
       },
-      "LedgerEntry": {
-        "type": "object",
-        "required": [
-          "id",
-          "delta",
-          "reason",
-          "created_at"
-        ],
-        "properties": {
-          "created_at": {
-            "type": "string"
-          },
-          "credential_credits": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "This ledger row's contribution to an issuance, which may span multiple purchase lots."
-          },
-          "credential_key_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "delta": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "expires_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "reason": {
-            "type": "string"
-          }
-        }
-      },
-      "LedgerResponse": {
-        "type": "object",
-        "required": [
-          "data"
-        ],
-        "properties": {
-          "data": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/LedgerEntry"
-            }
-          }
-        }
-      },
       "LifecycleStatus": {
         "type": "string",
         "description": "A listed model's lifecycle status.",
@@ -1855,20 +1062,6 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/IssuerKeyResponse"
-            }
-          }
-        }
-      },
-      "ListPricesResponse": {
-        "type": "object",
-        "required": [
-          "data"
-        ],
-        "properties": {
-          "data": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/PriceResponse"
             }
           }
         }
@@ -2202,79 +1395,6 @@
           }
         }
       },
-      "PortalResponse": {
-        "type": "object",
-        "description": "A freshly minted Stripe billing-portal session.\n\nIts own endpoint rather than a field on the subscription standing:\nminting is a **write** to Stripe and the session expires quickly, so a\nlink handed out with a status read is one the client cannot responsibly\nkeep — and every status read was creating a portal session that was then\nthrown away.",
-        "required": [
-          "portal_url"
-        ],
-        "properties": {
-          "portal_url": {
-            "type": "string",
-            "description": "Open this in a browser now. Short-lived by construction; ask again\nrather than storing it."
-          }
-        }
-      },
-      "PriceResponse": {
-        "type": "object",
-        "description": "A purchasable plan.",
-        "required": [
-          "id",
-          "product_name",
-          "currency",
-          "type",
-          "credits"
-        ],
-        "properties": {
-          "credits": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Credits granted by this plan, denominated in micro-USD\n(1 credit = $0.000001). Subscription credits expire at the end of\neach billing period; one-time purchase credits expire one year\nafter purchase."
-          },
-          "currency": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "lookup_key": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "product_description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "product_name": {
-            "type": "string"
-          },
-          "recurring": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/RecurringResponse"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "type": {
-            "type": "string"
-          },
-          "unit_amount": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Purchase price in the minor unit of `currency` (e.g. cents for USD)."
-          }
-        }
-      },
       "PrivacyMetadata": {
         "type": "object",
         "description": "Privacy metadata describing how the request was authorized, what data is\nvisible to which parties, and transport security properties.",
@@ -2345,70 +1465,6 @@
           }
         }
       },
-      "ReconcileResponse": {
-        "type": "object",
-        "required": [
-          "state",
-          "requested_generation",
-          "completed_generation"
-        ],
-        "properties": {
-          "completed_generation": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Generation covered by `report`. While pending, this report describes\nthe last completed run, not the latest request."
-          },
-          "last_error": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Fixed failure category from the last unsuccessful attempt, if any.\nThe durable request remains pending and may be retried by the worker."
-          },
-          "report": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/BillingReconcileReport"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "requested_generation": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Latest durable repair request. A request arriving during a run remains\npending until a subsequent run covers its generation."
-          },
-          "state": {
-            "$ref": "#/components/schemas/ReconcileState"
-          }
-        }
-      },
-      "ReconcileState": {
-        "type": "string",
-        "enum": [
-          "idle",
-          "pending",
-          "complete"
-        ]
-      },
-      "RecurringResponse": {
-        "type": "object",
-        "required": [
-          "interval",
-          "interval_count"
-        ],
-        "properties": {
-          "interval": {
-            "type": "string"
-          },
-          "interval_count": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
-      },
       "RefundInfo": {
         "type": "object",
         "description": "A refund token issued after spending an ACT.",
@@ -2464,35 +1520,6 @@
               "$ref": "#/components/schemas/RefundInfo"
             },
             "description": "The spend's refund: an array of one, mirroring `credentials`."
-          }
-        }
-      },
-      "RequiredDocument": {
-        "type": "object",
-        "description": "A document whose current version must be accepted before purchases or\ncredential issuance. `sha256` identifies the exact text (the markdown\nsource, retrievable at `{url}source.md`), so acceptance binds to\nprecise words rather than a mutable URL; `version` is the document's\nmonotonically increasing front-matter version, which orders releases\n(accepting version N satisfies any requirement ≤ N).",
-        "required": [
-          "document",
-          "version",
-          "url",
-          "sha256"
-        ],
-        "properties": {
-          "document": {
-            "type": "string",
-            "description": "`terms_of_service` or `privacy_policy`."
-          },
-          "sha256": {
-            "type": "string",
-            "description": "Hex-encoded SHA-256 of the exact published document text."
-          },
-          "url": {
-            "type": "string",
-            "description": "Where the current text is published."
-          },
-          "version": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Monotonically increasing document version."
           }
         }
       },
@@ -2572,55 +1599,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "SubscriptionResponse": {
-        "type": "object",
-        "description": "The account's subscription standing.\n\nThe `state` field is the answer; the rest is detail that exists only\nwhere it is meaningful. It is deliberately a three-value state rather\nthan a present/absent subscription, because \"this account has never\ntransacted\" and \"this account has a payment relationship but no live\nsubscription\" are different situations and lead to different UI.",
-        "required": [
-          "state"
-        ],
-        "properties": {
-          "current_period_end": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "End of the current billing period, ISO-8601. Present when `state`\nis `active` and Stripe reported one."
-          },
-          "id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The in-force subscription's Stripe id. Present exactly when `state`\nis `active`."
-          },
-          "state": {
-            "type": "string",
-            "description": "`none` — the account has never transacted, so it has no payment\nrelationship and nothing to manage. That means no Stripe customer\n*or* a customer record with no money ever moved under it, which\ncheckout can leave behind when a session is abandoned — a customer\nid alone buys nobody a card, an invoice or a receipt. `inactive` — a\nreal payment history, but no subscription in a status Eidola treats\nas in force. `active` — a subscription is in force.\n\n\"In force\" means Stripe status `active`, `trialing`, or `past_due`\n— the same set the checkout endpoint refuses to double-subscribe\nover, so the two answers cannot disagree."
-          },
-          "status": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The in-force subscription's raw Stripe status, so a client can show\nwhat it actually is (a `past_due` subscription is in force and\nwants attention). Present exactly when `state` is `active`."
-          }
-        }
-      },
-      "TermsResponse": {
-        "type": "object",
-        "description": "The documents (and versions) whose acceptance the server currently\nrequires. Empty when no acceptance gate is configured.",
-        "required": [
-          "documents"
-        ],
-        "properties": {
-          "documents": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/RequiredDocument"
-            }
-          }
-        }
       },
       "TransportInfo": {
         "type": "object",
@@ -2745,13 +1723,6 @@
           }
         }
       }
-    },
-    "securitySchemes": {
-      "basic": {
-        "type": "http",
-        "scheme": "basic",
-        "description": "Account credentials. Username is the account UUID, password is the secret returned at account creation."
-      }
     }
   },
   "tags": [
@@ -2761,7 +1732,7 @@
     },
     {
       "name": "Linked",
-      "description": "Authenticated endpoints tied to a known account (HTTP Basic auth)."
+      "description": "Endpoints that carry an account's authorization: credential issuance, relayed from the account service (see GET /v1/accounts). Nothing in them identifies the account."
     },
     {
       "name": "Unlinked",

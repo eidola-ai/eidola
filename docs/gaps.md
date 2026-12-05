@@ -54,7 +54,7 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 **Why it matters.** Your IP address is itself an identifier. Even if Eidola's servers never log IP addresses, a network observer watching traffic into our infrastructure could see the same IP address authenticate to the linked account surface (or visit Stripe checkout) and shortly afterward make anonymous inference requests — undermining application-layer unlinkability at the network layer.
 
-**Where things stand today.** Eidola never persists or logs client IP addresses in application code, but cannot hide your IP from the internet path between you and our servers on its own. The desktop app can reach Eidola over [Tor](#the-tor-transport), which hides your address from Eidola on every request, your account's included; a reputable, high-traffic VPN separates it too.
+**Where things stand today.** The gateway and engines never persist or log client IP addresses, but Eidola cannot hide your IP from the internet path between you and our servers on its own — and because the [account service](#the-unattested-account-service) runs outside the attested path, your app cannot verify that it does not log the IP address each account request comes from. The desktop app can reach Eidola over [Tor](#the-tor-transport), which hides your IP address from Eidola on every request, account requests included; a reputable, high-traffic VPN separates it too.
 
 **Direction.** We are interested in partnering with independent organizations to operate network-terminating relays — such as oHTTP or MASQUE — so that no single party, Eidola included, sees both your network identity and your requests.
 
@@ -86,6 +86,14 @@ No privacy system is finished on day one. This page catalogues every known gap o
 - **Desktop only**, as for Tor.
 
 **Direction.** Retrying a failed connection through another proxy, and a pool that learns which proxies are down, would make the transport less brittle without sending anything another way.
+
+### The unattested account service
+
+**Why it matters.** Your account lives at the [account service](architecture.md#the-account-service), which runs outside the attested boundary so that its abuse controls and payment handling can change without a full release. Because your app does not attest its code, nothing on your device pins what it does: it sees your account ID, the IP address each account request comes from, and when and how much credit you convert, and could log or retain them. Its certificate is checked only against the web's public certificate authorities, so a fraudulently issued certificate for its domain — or a compromise of the service itself — exposes your account secret, which is enough to read the account and convert its unconverted balance for someone else.
+
+**Where things stand today.** The account service never sees a prompt, an answer, or an anonymous token, and nothing it does can link your account to what you spend: the gateway honors its authorizations without learning which account they came from, and your app sends it nothing from the inference path. Your app learns its address only from the attested gateway, opens payment and billing links only on Stripe's own hosted pages, and over Tor reaches it from a Tor exit on a separate circuit for every request. What it records is governed by our [privacy policy](https://www.eidola.ai/privacy/) rather than verified in code. A compromised service could also authorize anonymous credit nobody paid for; that is Eidola's loss, never yours.
+
+**Direction.** Signing each account request with a key held on your device, rather than sending a reusable bearer secret, would prevent a compromised service or MITM from capturing a secret that can be replayed later.
 
 ## Anonymous credits
 

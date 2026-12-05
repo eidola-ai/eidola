@@ -1,48 +1,25 @@
-//! OpenTelemetry for the receiver and worker: metrics and logs over OTLP,
-//! enabled when `OTEL_EXPORTER_OTLP_ENDPOINT` is set and not empty, read
-//! under the process's prefix like every other variable
-//! (`eidola_telemetry::OtlpConfig` lists the rest). Support commands start
-//! none of this and export nothing.
+//! OpenTelemetry for the account service: metrics and logs over OTLP, enabled
+//! when `OTEL_EXPORTER_OTLP_ENDPOINT` is set and not empty, read under the
+//! process's prefix like every other variable (`eidola_telemetry::OtlpConfig`
+//! lists the rest).
 //!
-//! No traces are exported. Nothing asks for one — Stripe sends no trace
-//! context, and its dashboard already holds the authoritative request log —
-//! and a span per job would carry account work's timing for no signal the
-//! counters below do not already give.
+//! No traces are exported: a span per request would carry each account's
+//! request timing for no signal the counters below do not already give.
 //!
 //! Labels come from fixed sets only (`eidola_billing::metrics` holds the
-//! shared billing instruments and their rules); logs are for operator
+//! shared billing instruments and their rules): never an account, customer,
+//! event or issuance identifier, and never an amount. Logs are for operator
 //! misconfiguration and incidents, once per condition or change of state,
-//! never a line per delivery or job.
+//! never a line per request or delivery.
 
 use eidola_common::env::Env;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// Which long-running role this process is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Receiver,
-    Worker,
-}
-
-impl Role {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Receiver => "receiver",
-            Self::Worker => "worker",
-        }
-    }
-
-    /// The service name telemetry carries unless `OTEL_SERVICE_NAME` says
-    /// otherwise.
-    pub fn service_name(self) -> &'static str {
-        match self {
-            Self::Receiver => "eidola-billing-receiver",
-            Self::Worker => "eidola-billing-worker",
-        }
-    }
-}
+/// The service name telemetry carries unless `OTEL_SERVICE_NAME` says
+/// otherwise.
+pub const SERVICE_NAME: &str = "eidola-server-accounts";
 
 /// Holds the OTel providers so they can be flushed and shut down.
 pub struct OtelGuard {
@@ -65,15 +42,15 @@ impl OtelGuard {
 /// Install the log subscriber (stderr, plus the OTLP log bridge when
 /// enabled) and, when enabled, the global meter provider. Returns the guard
 /// when OTLP export is enabled.
-pub fn init(env: &Env, role: Role) -> Option<OtelGuard> {
-    let otel = eidola_telemetry::OtlpConfig::read(|name| env.var(name), role.service_name()).map(
-        |config| {
+pub fn init(env: &Env) -> Option<OtelGuard> {
+    let otel =
+        eidola_telemetry::OtlpConfig::read(|name| env.var(name), SERVICE_NAME).map(|config| {
             let timeouts = config.timeouts();
             let [metrics_client, logs_client] = eidola_telemetry::otlp_http_clients(
                 eidola_billing::tls_config(),
                 [timeouts.metrics, timeouts.logs],
             );
-            // Replicas of one role share a service name; the instance keeps
+            // Replicas share a service name; the instance keeps
             // their cumulative series apart. It names this process only.
             let resource = config.resource([opentelemetry::KeyValue::new(
                 "service.instance.id",
@@ -86,8 +63,7 @@ pub fn init(env: &Env, role: Role) -> Option<OtelGuard> {
                 meter_provider,
                 logger_provider,
             }
-        },
-    );
+        });
 
     let log_layer = otel.as_ref().map(|guard| {
         opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
@@ -110,14 +86,14 @@ fn log_filter(rust_log: &str) -> EnvFilter {
         rust_log,
         &[
             "eidola_billing=info",
-            "eidola_billing_cli=info",
+            "eidola_server_accounts=info",
             "hyper=warn",
         ],
     )
 }
 
-/// The receiver's instruments. The worker's live in `eidola_billing::metrics`,
-/// beside the workflow they count.
+/// The server's own instruments. The billing workflow's live in
+/// `eidola_billing::metrics`, beside the workflow they count.
 pub mod metrics {
     use std::sync::LazyLock;
     use std::time::Duration;
@@ -126,11 +102,11 @@ pub mod metrics {
     use opentelemetry::metrics::{Counter, Histogram};
 
     fn meter() -> opentelemetry::metrics::Meter {
-        opentelemetry::global::meter("eidola-billing-cli")
+        opentelemetry::global::meter("eidola-server-accounts")
     }
 
-    /// Second-scale buckets: a delivery is one signature check and one
-    /// database write.
+    /// Second-scale buckets: a request is a few database round trips, or one
+    /// Stripe call.
     const LATENCY_BUCKETS: &[f64] = &[
         0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
     ];
@@ -151,6 +127,7 @@ pub mod metrics {
         "conflict",
         "protocol_refused",
         "db_failed",
+        "unconfigured",
     ];
 
     /// Stripe webhook deliveries, by `event_type` (a supported Stripe event
@@ -175,8 +152,9 @@ pub mod metrics {
         );
     }
 
-    /// HTTP request duration, by method, route (the matched route, fixed in
-    /// code) and status, named as the gateway names its own.
+    /// HTTP request duration, by method, route (the matched route template,
+    /// fixed in code, or `unmatched`) and status, named as the gateway names
+    /// its own.
     static HTTP_REQUEST_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         meter()
             .f64_histogram("http.server.request.duration")
@@ -186,7 +164,7 @@ pub mod metrics {
             .build()
     });
 
-    pub fn http_request(method: &'static str, route: &'static str, status: u16, elapsed: Duration) {
+    pub fn http_request(method: &'static str, route: String, status: u16, elapsed: Duration) {
         HTTP_REQUEST_DURATION.record(
             elapsed.as_secs_f64(),
             &[
@@ -196,4 +174,65 @@ pub mod metrics {
             ],
         );
     }
+
+    /// Every `outcome` an issuance request is counted under.
+    pub const ISSUANCE_OUTCOMES: &[&str] = &[
+        "issued",
+        "replayed",
+        "mismatch",
+        "insufficient",
+        "terms_required",
+        "key_retired",
+        "key_pending",
+        "closed",
+        "unconfigured",
+        "invalid",
+        "failed",
+    ];
+
+    /// Issuance authorization requests, by `outcome` ([`ISSUANCE_OUTCOMES`]):
+    /// `issued`, `replayed` (a stored issuance authorized again),
+    /// `mismatch` (an idempotency key reused for another request),
+    /// `insufficient`, `terms_required`, `key_retired`, `key_pending`,
+    /// `closed`, `unconfigured` (no authorization key), `invalid` (a malformed
+    /// request) or `failed` (anything else).
+    static CREDENTIAL_ISSUANCE: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        meter()
+            .u64_counter("credentials.issuance")
+            .with_description("Issuance authorization requests, by outcome")
+            .build()
+    });
+
+    pub fn credential_issuance(outcome: &'static str) {
+        debug_assert!(ISSUANCE_OUTCOMES.contains(&outcome), "{outcome}");
+        CREDENTIAL_ISSUANCE.add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
+    /// The credits of every issuance debited, with no attribute: a retry
+    /// authorized again from what was stored debits nothing and is not
+    /// counted. Compared against the gateway's `credentials.issued_credits`
+    /// to catch credit signed but never debited, and credit debited but
+    /// never signed.
+    static CREDENTIAL_DEBITED_CREDITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        meter()
+            .u64_counter("credentials.debited_credits")
+            .with_description("Credits of every issuance debited")
+            .with_unit("{credit}")
+            .build()
+    });
+
+    pub fn credential_debited(credits: i64) {
+        CREDENTIAL_DEBITED_CREDITS.add(credits.unsigned_abs(), &[]);
+    }
+
+    /// Terms-feed polls, by `document` (the fixed list in `terms`) and
+    /// `outcome`: `recorded` (a new version), `unchanged`, `conflict` (a
+    /// published version's bytes changed without a new version),
+    /// `record_failed` (the database write failed) or `fetch_failed`.
+    pub static TERMS_FEED_POLLS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        meter()
+            .u64_counter("terms.feed.polls")
+            .with_description("Terms-feed polls per document, by outcome")
+            .build()
+    });
 }

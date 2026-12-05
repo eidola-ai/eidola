@@ -132,15 +132,8 @@ async fn issue(f: &Fixture, amount: i64, id: u8) -> String {
         .await
         .unwrap()
         .query_one(
-            "SELECT outcome FROM record_credential_issuance($1,$2,$3,$4,$5,$6)",
-            &[
-                &f.account,
-                &vec![id; 32],
-                &vec![id; 32],
-                &f.key,
-                &amount,
-                &vec![id; 1],
-            ],
+            "SELECT outcome FROM record_credential_issuance($1,$2,$3,$4,$5)",
+            &[&f.account, &vec![id; 32], &vec![id; 32], &f.key, &amount],
         )
         .await
         .unwrap()
@@ -232,17 +225,11 @@ async fn an_issuance_records_every_allocation_and_retries_and_prunes_as_one() {
             Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)
         );
     }
-    // A failed response insert rolls back the debit as well as its allocation.
+    // A failed issuance insert rolls back the debit as well as its allocation.
     assert!(
         c.query_one(
-            "SELECT * FROM record_credential_issuance($1,$2,$3,$4,100,$5)",
-            &[
-                &f.account,
-                &vec![8_u8; 32],
-                &vec![0_u8; 31],
-                &f.key,
-                &vec![1_u8]
-            ]
+            "SELECT * FROM record_credential_issuance($1,$2,$3,$4,100)",
+            &[&f.account, &vec![8_u8; 32], &vec![0_u8; 31], &f.key]
         )
         .await
         .is_err()

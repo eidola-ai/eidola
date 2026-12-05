@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The phone interface's UI test on the Android emulator (ui_test.py): a development bundle whose
 # default agent answers from tools/openai_stub.py on this machine (the emulator reaches it at
-# 10.0.2.2), which trusts the local dev stack's gateway behind its attesting shim
-# (tools/account_stack.sh) and takes its update from a fixture release (tools/update_fixtures.py),
+# 10.0.2.2), which trusts the local dev stack's gateway behind its attesting shim and reaches the
+# account service it names (tools/account_stack.sh) and takes its update from a fixture release
+# (tools/update_fixtures.py),
 # driven by real taps and typing (`adb shell input`) through the first run with a new account and
 # a checkout in the browser, the shared space view (forks, swipes, draft docking and minimap),
 # settings applied live, the system back
@@ -77,7 +78,7 @@ cleanup() {
   "$HERE/../tools/account_stack.sh" down "$STACK" || true
 }
 trap cleanup EXIT
-"$HERE/../tools/account_stack.sh" up "$STACK"
+"$HERE/../tools/account_stack.sh" up "$STACK" 10.0.2.2
 python3 - "$STACK/eidola.json" >"$STACK/eidola-android.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))

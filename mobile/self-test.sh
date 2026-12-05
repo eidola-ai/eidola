@@ -2,7 +2,7 @@
 # Runs the app's headless self-test (crates/eidola-mobile/src/selftest.rs) under a shell, in the iOS
 # Simulator or the Android emulator, against attested shims run on this machine:
 #   - a tinfoil-shim-mock attesting the measurement the app is told to trust, and one attesting
-#     another, both in front of a static upstream that serves GET /v1/terms;
+#     another, both in front of a static upstream that serves GET /v1/accounts;
 #   - tools/echo_server.py, for the pipe's throughput.
 # The self-test bundle is built, embedded in a debug shell, launched (phase 1: boot, attestation,
 # the barrier, the bundle store, throughput; the self-update: a captured signed release verified
@@ -65,7 +65,7 @@ ZERO="$(printf '0%.0s' $(seq 64))"
 (cd "$ROOT" && cargo build -q -p tinfoil-shim-mock)
 SHIM="${CARGO_TARGET_DIR:-$ROOT/target}/debug/tinfoil-shim-mock"
 mkdir -p "$T/www/v1" "$T/certs"
-echo '{"documents":[]}' >"$T/www/v1/terms"
+echo '{"base_url":"https://billing.invalid"}' >"$T/www/v1/accounts"
 python3 -m http.server 18080 --bind 127.0.0.1 --directory "$T/www" >"$OUT/upstream.log" 2>&1 &
 PIDS+=($!)
 python3 "$HERE/tools/echo_server.py" 7777 "$BIND" >"$OUT/echo.log" 2>&1 &

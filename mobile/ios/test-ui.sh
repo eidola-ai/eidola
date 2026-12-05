@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # The phone interface's UI tests (UITests/PhoneUITests.swift) in the iOS Simulator: a development
 # bundle whose default agent answers from tools/openai_stub.py on this machine, which trusts the
-# local dev stack's gateway behind its attesting shim (tools/account_stack.sh: the real gateway,
-# a stand-in for the payment processor at its edge) and takes its update from a fixture release
-# (tools/update_fixtures.py), driven by real taps and typing:
+# local dev stack's gateway behind its attesting shim (tools/account_stack.sh: the real gateway, and
+# the real account service it names with a stand-in for the payment processor at its edge) and
+# takes its update from a fixture release (tools/update_fixtures.py), driven by real taps and
+# typing:
 #   - the first run on a fresh install: an account created under the terms the consent page
 #     rendered, its credentials, the plans, a checkout handed to the system browser, the balance
 #     read again on coming back;
@@ -122,7 +123,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ACCOUNT_STACK_HOST="${DEVICE:+$HOST}" "$HERE/../tools/account_stack.sh" up "$STACK"
+ACCOUNT_STACK_HOST="${DEVICE:+$HOST}" "$HERE/../tools/account_stack.sh" up "$STACK" "$HOST"
 python3 - "$STACK/eidola.json" "$HOST" >"$STACK/eidola-ios.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))

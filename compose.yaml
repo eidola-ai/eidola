@@ -35,7 +35,12 @@ services:
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
       CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
-      STRIPE_API_KEY: ${STRIPE_API_KEY:-}
+      # Where clients find the account service: the host's port below, since
+      # the client, not the gateway, calls it.
+      ACCOUNTS_BASE_URL: ${ACCOUNTS_BASE_URL:-http://localhost:8081}
+      # Development only, not a secret: the account service's
+      # ISSUANCE_AUTHORIZATION_KEY default below.
+      ISSUANCE_AUTHORIZATION_KEYS: ${ISSUANCE_AUTHORIZATION_KEYS:-1111111111111111111111111111111111111111111111111111111111111111}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       # Development only: the CPU node below verifies the same token.
@@ -155,7 +160,7 @@ services:
     profiles: ["stripe"]
     environment:
       STRIPE_API_KEY: ${STRIPE_API_KEY:-}
-    # The receiver accepts thin events only, and these are the types it
+    # The account service accepts thin events only, and these are the types it
     # supports (`BILLING_EVENT_TYPES` in crates/eidola-billing/src/service.rs).
     command:
       [
@@ -163,31 +168,52 @@ services:
         "--events",
         "v1.checkout.session.completed,v1.checkout.session.async_payment_succeeded,v1.checkout.session.async_payment_failed,v1.invoice.paid,v1.invoice.payment_succeeded,v1.charge.refunded,v1.charge.succeeded,v1.refund.created,v1.refund.updated,v1.refund.failed,v1.charge.dispute.created,v1.charge.dispute.updated,v1.charge.dispute.closed,v1.charge.dispute.funds_withdrawn,v1.charge.dispute.funds_reinstated",
         "--forward-to",
-        "http://billing-receiver:8080/v1/webhooks/stripe",
+        "http://accounts:8080/v1/webhooks/stripe",
       ]
     depends_on:
-      - billing-receiver
+      - accounts
 
-  # Development wiring only. The same image runs two independently scalable
-  # roles; production placement and TLS termination are operator configuration.
-  billing-receiver:
+  # Development wiring only; production placement and TLS termination are
+  # operator configuration. The account service runs with every stack: the
+  # client creates accounts and buys credentials through it. Without a Stripe
+  # key its Stripe-backed endpoints and webhook route answer 503.
+  accounts:
     image: eidola-local:dev
-    command: ["eidola-billing", "serve-webhooks", "--bind", "0.0.0.0:8080"]
+    command: ["eidola-server-accounts"]
     environment:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
+      STRIPE_API_KEY: ${STRIPE_API_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      # Development only, not a secret: the gateway's default
+      # ISSUANCE_AUTHORIZATION_KEYS above holds it.
+      ISSUANCE_AUTHORIZATION_KEY: ${ISSUANCE_AUTHORIZATION_KEY:-1111111111111111111111111111111111111111111111111111111111111111}
+      TERMS_FEED_BASE_URL: ${TERMS_FEED_BASE_URL:-}
+      TERMS_REFRESH_SECS: ${TERMS_REFRESH_SECS:-}
+      TERMS_OF_SERVICE_SHA256: ${TERMS_OF_SERVICE_SHA256:-}
+      TERMS_OF_SERVICE_VERSION: ${TERMS_OF_SERVICE_VERSION:-}
+      TERMS_OF_SERVICE_URL: ${TERMS_OF_SERVICE_URL:-}
+      PRIVACY_POLICY_SHA256: ${PRIVACY_POLICY_SHA256:-}
+      PRIVACY_POLICY_VERSION: ${PRIVACY_POLICY_VERSION:-}
+      PRIVACY_POLICY_URL: ${PRIVACY_POLICY_URL:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      BIND_ADDR: 0.0.0.0:8080
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 6s
+      retries: 24
     ports:
       - "127.0.0.1:8081:8080"
-    profiles: ["billing"]
     depends_on:
       postgres:
         condition: service_healthy
 
   billing-worker:
     image: eidola-local:dev
-    command: ["eidola-billing", "work"]
+    command: ["eidola-billing-worker", "work"]
     environment:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.

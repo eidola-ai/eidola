@@ -358,21 +358,12 @@ pub mod metrics {
     /// rather than by review. Every span this crate opens is either here or
     /// in [`UNTRACKED_SPANS`], which a test checks against the source.
     pub(super) const TRACKED_SPANS: &[&str] = &[
-        "account.reconcile",
-        "account.reconcile_status",
-        "db.find_credential_issuance",
-        "db.get_account",
-        "db.get_available_balance",
         "db.get_issuer_key",
         "db.get_refund_token",
         "db.get_valid_issuer_keys",
-        "db.has_stripe_ledger_history",
-        "db.prune_expired_issuances",
         "db.prune_expired_nullifiers",
-        "db.record_credential_issuance",
         "db.record_nullifiers",
         "db.replace_refund_token",
-        "db.resolve_issuance_off_current_key",
         "db.store_refund_token",
         "engine.chat_stream",
     ];
@@ -593,16 +584,29 @@ pub mod metrics {
             .build()
     });
 
-    /// Credential issuance requests, by `outcome`: `issued`, `replayed` (a
-    /// retry answered from the stored response), `insufficient` (balance),
-    /// `terms_required`, `key_retired`, `key_pending` (the named key is not
-    /// this gateway's issuing key yet), `closed` (the account is closing or
-    /// closed), `mismatch` (an idempotency key reused for another request),
-    /// `invalid` (a malformed request), or `failed` (anything else).
+    /// Credential issuance requests, by `outcome`: `issued`, `unauthorized`
+    /// (an authorization not made under an accepted key for the request
+    /// presented), `key_retired` (the named key no longer accepts
+    /// spends, or is not held), `key_pending` (the named key's issue window
+    /// has not opened), `unconfigured` (no authorization keys), `invalid` (a
+    /// malformed request), or `failed` (anything else).
     pub static CREDENTIAL_ISSUANCE: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("credentials.issuance")
             .with_description("Credential issuance requests, by outcome")
+            .build()
+    });
+
+    /// The credits of every credential signed, with no attribute: compared
+    /// against the account service's `credentials.debited_credits`, a total
+    /// well above what was debited is credit minted outside the ledger (a
+    /// leaked authorization key). A signature asked for again counts again,
+    /// so the two differ by retries even when nothing is wrong.
+    pub static CREDENTIAL_ISSUED_CREDITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        meter()
+            .u64_counter("credentials.issued_credits")
+            .with_description("Credits of every credential signed")
+            .with_unit("{credit}")
             .build()
     });
 
@@ -725,17 +729,6 @@ pub mod metrics {
             .build();
     }
 
-    /// Terms-feed polls, by `document` (the fixed list in `terms_feed`) and
-    /// `outcome`: `recorded` (a new version), `unchanged`, `conflict` (a
-    /// published version's bytes changed without a new version),
-    /// `record_failed` (the database write failed) or `fetch_failed`.
-    pub static TERMS_FEED_POLLS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-        meter()
-            .u64_counter("terms.feed.polls")
-            .with_description("Terms-feed polls per document, by outcome")
-            .build()
-    });
-
     /// Signed clock drift between the server and the database, in
     /// seconds. Positive values mean the database is ahead of the
     /// server; negative values mean the server is ahead of the
@@ -845,11 +838,11 @@ pub(crate) mod capture {
 mod tests {
     use super::*;
 
-    #[tracing::instrument(skip_all, name = "db.get_account", fields(otel.status_code))]
+    #[tracing::instrument(skip_all, name = "db.get_issuer_key", fields(otel.status_code))]
     fn instrumented(fail: bool) -> Result<(), crate::error::ServerError> {
         span_result(if fail {
             Err(crate::error::ServerError::NotFound {
-                message: "account not found".to_string(),
+                message: "issuer key not found".to_string(),
             })
         } else {
             Ok(())
@@ -868,8 +861,8 @@ mod tests {
         assert_eq!(
             captured.spans,
             vec![
-                ("db.get_account".to_string(), "error"),
-                ("db.get_account".to_string(), "ok"),
+                ("db.get_issuer_key".to_string(), "error"),
+                ("db.get_issuer_key".to_string(), "ok"),
             ]
         );
         assert_eq!(captured.logs, 0, "a failed call wrote a log record");

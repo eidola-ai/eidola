@@ -1,5 +1,5 @@
-//! The receiver and worker must start with an HTTPS OTLP endpoint and no
-//! system trust store.
+//! The worker must start with an HTTPS OTLP endpoint and no system trust
+//! store.
 //!
 //! The image runs `FROM scratch` — there is no CA bundle anywhere in it — and a
 //! deployment points `OTEL_EXPORTER_OTLP_ENDPOINT` at an HTTPS collector. Left
@@ -23,7 +23,7 @@ fn start(role: &str) {
     let empty_bundle = dir.join("empty.pem");
     std::fs::write(&empty_bundle, b"").expect("write empty CA bundle");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_eidola-billing"))
+    let output = Command::new(env!("CARGO_BIN_EXE_eidola-billing-worker"))
         .arg(role)
         .env_clear()
         .env("SSL_CERT_FILE", &empty_bundle)
@@ -32,7 +32,7 @@ fn start(role: &str) {
         // on the way out is refused at once rather than leaving the machine.
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "https://127.0.0.1:9/otlp")
         .output()
-        .expect("run eidola-billing");
+        .expect("run eidola-billing-worker");
     let _ = std::fs::remove_dir_all(&dir);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -48,11 +48,6 @@ fn start(role: &str) {
         stderr.contains("DATABASE_URL is required"),
         "{role}: expected startup to reach configuration loading:\n{stderr}"
     );
-}
-
-#[test]
-fn the_receiver_starts_with_an_https_otlp_endpoint_and_no_system_trust_store() {
-    start("serve-webhooks");
 }
 
 #[test]

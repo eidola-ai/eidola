@@ -45,8 +45,9 @@ pub struct DevConfig {
     pub update_fixtures: Option<String>,
     /// An Eidola gateway to trust in place of the built-in pins: the local
     /// dev stack behind its attesting shim mock (`mobile/tools/account_stack.sh`),
-    /// so the first run's account steps run against a real gateway. The same
-    /// per-handshake attestation runs, against the mock's chain.
+    /// so the first run's account steps run against a real gateway and the
+    /// account service it names. The same per-handshake attestation runs,
+    /// against the mock's chain.
     #[serde(default)]
     pub eidola: Option<DevEidola>,
 }

@@ -998,9 +998,10 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
             None,
         )
         .unwrap(),
-        None,
         [0u8; 32],
         Arc::new(tokio::sync::RwLock::new(keys)),
+        None,
+        None,
     );
     crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
         .await
@@ -2025,9 +2026,10 @@ async fn paid_handler_for(
             None,
         )
         .unwrap(),
-        None,
         [0u8; 32],
         Arc::new(tokio::sync::RwLock::new(keys)),
+        None,
+        None,
     );
     crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
         .await

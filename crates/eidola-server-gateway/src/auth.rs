@@ -2,14 +2,10 @@
 //!
 //! A metered request pays with ACT (Anonymous Credit Token) spend proofs,
 //! following draft-schlesinger-privacypass-act-01, presented in the request
-//! body's `credentials` member (`eidola_common::spend_credentials`); account
-//! endpoints take HTTP Basic auth.
+//! body's `credentials` member (`eidola_common::spend_credentials`). Nothing
+//! here authenticates an account: the gateway serves none.
 
 use anonymous_credit_tokens::SpendProof;
-use axum::extract::FromRequestParts;
-use axum::http::header::AUTHORIZATION;
-use axum::http::request::Parts;
-use base64::Engine;
 use eidola_common::refund_key::REFUND_KEY_BYTES;
 use eidola_common::spend_credentials::{
     ACT_L, CredentialWire, CredentialsError, DecodedCredential, decode_credentials,
@@ -17,7 +13,6 @@ use eidola_common::spend_credentials::{
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use crate::AppState;
 use crate::credentials::ACT_TOKEN_TYPE;
 use crate::error::ServerError;
 
@@ -211,82 +206,6 @@ fn parse_token(credential: &DecodedCredential) -> Result<ActSpend, ServerError> 
         provisional: None,
         live: None,
     })
-}
-
-// ---------------------------------------------------------------------------
-// BasicAuth extractor (for account endpoints)
-// ---------------------------------------------------------------------------
-
-/// Axum extractor that validates HTTP Basic auth against the account table.
-///
-/// The username is the account UUID, and the password is the credential secret.
-pub struct BasicAuth(pub uuid::Uuid);
-
-impl FromRequestParts<AppState> for BasicAuth {
-    type Rejection = ServerError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        use argon2::{Argon2, PasswordHash, PasswordVerifier};
-
-        let header = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| ServerError::Unauthorized {
-                message: "missing authorization header".to_string(),
-            })?;
-
-        let encoded = header
-            .strip_prefix("Basic ")
-            .ok_or_else(|| ServerError::Unauthorized {
-                message: "expected Basic auth".to_string(),
-            })?;
-
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|_| ServerError::Unauthorized {
-                message: "invalid base64 in authorization header".to_string(),
-            })?;
-
-        let decoded_str = String::from_utf8(decoded).map_err(|_| ServerError::Unauthorized {
-            message: "invalid utf-8 in authorization header".to_string(),
-        })?;
-
-        let (account_id_str, secret) =
-            decoded_str
-                .split_once(':')
-                .ok_or_else(|| ServerError::Unauthorized {
-                    message: "invalid Basic auth format".to_string(),
-                })?;
-
-        let account_id =
-            uuid::Uuid::parse_str(account_id_str).map_err(|_| ServerError::Unauthorized {
-                message: "invalid account_id".to_string(),
-            })?;
-
-        let account = crate::db::get_account_by_id(&state.db_pool, account_id)
-            .await
-            .map_err(|e| match e {
-                ServerError::NotFound { .. } => ServerError::Unauthorized {
-                    message: "invalid credentials".to_string(),
-                },
-                other => other,
-            })?;
-
-        let parsed_hash = PasswordHash::new(&account.secret_hash)
-            .map_err(|_| ServerError::Internal("corrupt credential hash".to_string()))?;
-
-        Argon2::default()
-            .verify_password(secret.as_bytes(), &parsed_hash)
-            .map_err(|_| ServerError::Unauthorized {
-                message: "invalid credentials".to_string(),
-            })?;
-
-        Ok(BasicAuth(account_id))
-    }
 }
 
 #[cfg(test)]

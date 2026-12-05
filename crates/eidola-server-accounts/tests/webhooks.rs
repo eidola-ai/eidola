@@ -1,12 +1,10 @@
-//! The separately deployed HTTP boundary against disposable PostgreSQL.
+//! The account service's Stripe webhook route and health check against
+//! disposable PostgreSQL.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::{Manager, Pool};
-use eidola_billing::service::BillingService;
-use eidola_billing::store::Store;
-use eidola_billing::stripe::StripeClient;
-use eidola_billing_cli::runtime::{serve_webhooks, work};
+use eidola_server_accounts::{AppState, serve};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{Client, StatusCode};
 use serde_json::json;
@@ -85,14 +83,10 @@ impl Receiver {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(serve_webhooks(
-            listener,
-            Store::new(pool),
-            SECRET.into(),
-            async {
-                let _ = stopped.await;
-            },
-        ));
+        let state = AppState::new(pool, None, None, Some(SECRET.into())).unwrap();
+        let task = tokio::spawn(serve(listener, state, async {
+            let _ = stopped.await;
+        }));
         let client = Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
@@ -498,7 +492,9 @@ async fn receiver_accepts_rotating_signatures_and_reports_incompatible_ingress()
     db.finish().await;
 }
 
-async fn shutdown_interrupts_startup_protocol_wait(worker: bool) {
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn shutdown_interrupts_a_blocked_startup_protocol_check() {
     let db = TestDb::new().await;
     let mut locker = db.pool.get().await.unwrap();
     let transaction = locker.transaction().await.unwrap();
@@ -511,24 +507,9 @@ async fn shutdown_interrupts_startup_protocol_wait(worker: bool) {
     let shutdown = async {
         let _ = stopped.await;
     };
-    let task = if worker {
-        let stripe =
-            StripeClient::new("sk_test_unused".into()).with_base_url("http://127.0.0.1:9".into());
-        tokio::spawn(work(
-            BillingService::new(db.pool.clone(), stripe),
-            32,
-            Duration::from_secs(5),
-            shutdown,
-        ))
-    } else {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        tokio::spawn(serve_webhooks(
-            listener,
-            Store::new(db.pool.clone()),
-            SECRET.into(),
-            shutdown,
-        ))
-    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let state = AppState::new(db.pool.clone(), None, None, Some(SECRET.into())).unwrap();
+    let task = tokio::spawn(serve(listener, state, shutdown));
 
     // Prove startup reached the blocked database read before signaling, rather
     // than merely exercising an already-ready shutdown future.
@@ -564,16 +545,4 @@ async fn shutdown_interrupts_startup_protocol_wait(worker: bool) {
     transaction.rollback().await.unwrap();
     drop(locker);
     db.finish().await;
-}
-
-#[tokio::test]
-#[ignore = "requires BILLING_TEST_DATABASE_URL"]
-async fn receiver_shutdown_interrupts_a_blocked_startup_protocol_check() {
-    shutdown_interrupts_startup_protocol_wait(false).await;
-}
-
-#[tokio::test]
-#[ignore = "requires BILLING_TEST_DATABASE_URL"]
-async fn worker_shutdown_interrupts_a_blocked_startup_protocol_check() {
-    shutdown_interrupts_startup_protocol_wait(true).await;
 }

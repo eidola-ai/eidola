@@ -43,7 +43,7 @@ None of these is a real manifest or a real workflow. The `.yml` files deliberate
 | `bad-prepublic-previous-release.json` | `previous_release` naming a `v0.0.x` release. Those predate public releases and are recorded as `null`, so the chain cannot start below `v0.1.0`. |
 | `bad-uppercase-policy-digest.json` | `update_policy_sha256` in uppercase hex. Digests are compared as strings, so only lowercase is accepted. |
 
-`good-schema-6-emitted.json` is accepted rather than refused: the manifest `scripts/artifact-manifest.sh` composes once it emits schema 6, written by its own producers over the inputs in `../manifest-flip/` with the constant flipped in a copy (`scripts/test-manifest-schema-flip.sh`, which requires it byte for byte and rewrites it with `--update`). App-core's claims check and `release-tool` read it in their tests too.
+`good-schema-7-emitted.json` is accepted rather than refused: the manifest `scripts/artifact-manifest.sh` composes once it emits schema 7, written by its own producers over the inputs in `../manifest-flip/` with the constant flipped in a copy (`scripts/test-manifest-schema-flip.sh`, which requires it byte for byte and rewrites it with `--update`). App-core's claims check reads it too. `good-schema-6-emitted.json` is what the same producers composed at schema 6, the schema emitted today; app-core's claims check and `release-tool` read it in their tests.
 
 | Accepted fixture | The shape it keeps open |
 | --- | --- |

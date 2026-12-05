@@ -35,9 +35,11 @@
 //! > **A dependency is admissible here only if it is already in every
 //! > consumer's graph and is required for contract fidelity.** Today that
 //! > set is `serde_json`, plus `serde_yaml`, `serde` (derive) and
-//! > `unsafe-libyaml` behind the optional `deployment` feature, and `base64`
-//! > and `serde` behind the optional `spend-credentials` feature. Any
-//! > addition needs the same argument written down.
+//! > `unsafe-libyaml` behind the optional `deployment` feature, `base64`
+//! > and `serde` behind the optional `spend-credentials` feature, and
+//! > `hmac`, `sha2` and `base64` behind the optional
+//! > `issuance-authorization` feature. Any addition needs the same argument
+//! > written down.
 //!
 //! [`env`] adds no dependency (it is `std` alone), and belongs here because
 //! how a prefix applies is a contract between a measured config and the code
@@ -55,6 +57,12 @@
 //! the gateway, both of which depend on `base64 0.23` and `serde` (derive)
 //! directly, so one function writes the padded base64url a Token travels as,
 //! and one strict element type and one function refuse every other spelling.
+//! `issuance-authorization` is enabled by the two sides of an issuance
+//! authorization, the account service that makes one and the gateway that
+//! honours it: one function computes the request digest both compare, and one
+//! the message both authenticate. Both already carry `hmac 0.13` (the
+//! gateway through `hkdf`, the account service through `eidola-billing`),
+//! `sha2 0.11` and `base64 0.23`.
 //!
 //! `serde_json` qualifies on both counts: every consumer (app-core, gateway,
 //! inference node, gui; cli via app-core) already carries it, so admitting it
@@ -135,6 +143,8 @@ pub mod embed;
 pub mod engine_deployment;
 pub mod engine_protocol;
 pub mod env;
+#[cfg(feature = "issuance-authorization")]
+pub mod issuance_authorization;
 pub mod issuer_calendar;
 #[cfg(feature = "catalog")]
 pub mod model_catalog;

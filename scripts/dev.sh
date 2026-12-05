@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Start the local CPU stack, detached: scripts/dev.sh [--container|--host].
-# Both modes run a catalog Qwen3.5-2B node, two mock attestation shims and
-# TLS Postgres. --host leaves the gateway to `just dev-gateway`.
+# Both modes run a catalog Qwen3.5-2B node, two mock attestation shims, the
+# account service and TLS Postgres. --host leaves the gateway to
+# `just dev-gateway`.
 # Downloads ~4.6 GB of pinned weights once (Python 3.11+); set
 # EIDOLA_DEV_WEIGHTS_DIR to reuse an existing catalog-exact checkpoint.
-# Optional Stripe test billing starts when STRIPE_API_KEY is set.
+# Stripe test billing (the webhook listener and the billing worker) starts
+# when STRIPE_API_KEY is set.
 # Stop with `just down`; data and weights survive.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -29,7 +31,7 @@ docker compose --profile '*' config --format json > "$config"
 config_env() {
     python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][sys.argv[2]]["environment"].get(sys.argv[3]) or "", end="")' "$config" "$1" "$2"
 }
-STRIPE_API_KEY=$(config_env gateway STRIPE_API_KEY)
+STRIPE_API_KEY=$(config_env accounts STRIPE_API_KEY)
 export STRIPE_API_KEY
 weights=$(python3 -c 'import json,sys; print(next(v["source"] for v in json.load(open(sys.argv[1]))["services"]["engine"]["volumes"] if v["target"] == "/weights"))' "$config")
 if [ -d "$weights" ] && [ -n "$(ls -A "$weights")" ]; then
@@ -65,7 +67,7 @@ if [ "$MODE" = host ]; then
     docker compose --profile gateway stop gateway
 fi
 if [ -z "$STRIPE_API_KEY" ]; then
-    docker compose --profile stripe --profile billing stop stripe-cli billing-receiver billing-worker
+    docker compose --profile stripe --profile billing stop stripe-cli billing-worker
 fi
 
 export SHIM_UPSTREAM_URL
@@ -97,16 +99,16 @@ SQL
 # when its TLS endpoint can reach the node. Roots are separate from the
 # client-facing shim, so its first boot never races certificate generation.
 docker compose up -d --wait --wait-timeout 600 engine engine-shim
-services=(shim)
+services=(shim accounts)
 profiles=()
 [ "$MODE" != container ] || { services+=(gateway); profiles+=(--profile gateway); }
 export STRIPE_WEBHOOK_SECRET=""
 if [ -n "$STRIPE_API_KEY" ]; then
-    # Compose validates the listener's cross-profile receiver dependency even
-    # with --no-deps, so enable both profiles for this one-off command too.
+    # Compose validates the listener's services across profiles even with
+    # --no-deps, so enable both profiles for this one-off command too.
     STRIPE_WEBHOOK_SECRET=$(docker compose --profile billing --profile stripe run --rm --no-deps stripe-cli listen --print-secret)
     [ -n "$STRIPE_WEBHOOK_SECRET" ] || { echo 'No Stripe webhook secret returned' >&2; exit 1; }
-    services+=(billing-receiver billing-worker stripe-cli)
+    services+=(billing-worker stripe-cli)
     profiles+=(--profile billing --profile stripe)
 fi
 docker compose ${profiles[@]+"${profiles[@]}"} up -d --wait --wait-timeout 120 "${services[@]}"
@@ -129,9 +131,10 @@ PY
 cat <<EOT
 
 ==> Local CPU stack is running ($MODE mode).
-    Gateway shim: https://localhost:8443 -> $SHIM_UPSTREAM_URL
-    CPU engine:   https://localhost:8453 (mock attestation, Qwen3.5-2B)
-    PostgreSQL:   localhost:5432 (verified TLS)
+    Gateway shim:   https://localhost:8443 -> $SHIM_UPSTREAM_URL
+    CPU engine:     https://localhost:8453 (mock attestation, Qwen3.5-2B)
+    Account service: http://localhost:8081
+    PostgreSQL:     localhost:5432 (verified TLS)
 EOT
 [ "$MODE" != host ] || echo '    Start the host gateway: just dev-gateway'
 cat <<'EOT'
@@ -145,5 +148,5 @@ cat <<'EOT'
 
 The CPU reference executor is for validation; generation is slow. Other
 catalog models have no local placement. Stripe is optional for chat; set a
-Stripe test key in .env to exercise checkout and its receiver/worker too.
+Stripe test key in .env to exercise checkout and its webhooks and worker too.
 EOT

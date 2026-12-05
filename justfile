@@ -102,7 +102,7 @@ db-reset:
 
 # --- Build (local toolchain, fast iteration) ---
 
-# Build a system: gateway, billing, cli, gui, notepad, www, or engine-server
+# Build a system: gateway, accounts, billing, cli, gui, notepad, www, or engine-server
 build system:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -110,8 +110,11 @@ build system:
       gateway)
         cargo build -p eidola-server-gateway
         ;;
+      accounts)
+        cargo build -p eidola-server-accounts
+        ;;
       billing)
-        cargo build -p eidola-billing-cli
+        cargo build -p eidola-billing-worker
         ;;
       cli)
         cargo build -p eidola-cli
@@ -143,7 +146,7 @@ build system:
         cargo build -p eidola-server-engine
         ;;
       *)
-        echo "error: unknown system '{{ system }}' (expected: gateway, billing, cli, gui, notepad, www, engine-server)" >&2
+        echo "error: unknown system '{{ system }}' (expected: gateway, accounts, billing, cli, gui, notepad, www, engine-server)" >&2
         exit 1
         ;;
     esac
@@ -244,7 +247,7 @@ mobile-android-ui-test *args:
 mobile-android-repro *args:
     mobile/android/repro.sh {{args}}
 
-# Build and run a system: gateway, billing, cli, gui, notepad, www, or engine-server
+# Build and run a system: gateway, accounts, billing, cli, gui, notepad, www, or engine-server
 run system *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -252,8 +255,11 @@ run system *args:
       gateway)
         cargo run -p eidola-server-gateway -- {{ args }}
         ;;
+      accounts)
+        cargo run -p eidola-server-accounts -- {{ args }}
+        ;;
       billing)
-        cargo run -p eidola-billing-cli -- {{ args }}
+        cargo run -p eidola-billing-worker -- {{ args }}
         ;;
       cli)
         cargo run -p eidola-cli -- {{ args }}
@@ -325,7 +331,7 @@ run system *args:
           cargo run -p eidola-server-engine -- "$@"
         ;;
       *)
-        echo "error: unknown system '{{ system }}' (expected: gateway, billing, cli, gui, notepad, www, engine-server)" >&2
+        echo "error: unknown system '{{ system }}' (expected: gateway, accounts, billing, cli, gui, notepad, www, engine-server)" >&2
         exit 1
         ;;
     esac
@@ -393,8 +399,8 @@ test-billing:
         export DATABASE_SSL_CERT
     fi
     cargo test -p eidola-billing -- --ignored --test-threads=1
-    cargo test -p eidola-billing-cli -- --ignored --test-threads=1
-    cargo test -p eidola-server-gateway --test billing_support -- --ignored --test-threads=1
+    cargo test -p eidola-billing-worker -- --ignored --test-threads=1
+    cargo test -p eidola-server-accounts -- --ignored --test-threads=1
 
 # Run E2E webhook smoke tests (requires STRIPE_API_KEY)
 test-webhook-smoke:

@@ -16,7 +16,7 @@ Think of an anonymous credit token as a piece of digital cash stored only in you
 
 A token moves through four steps:
 
-1. **Blind issuance.** On the [linked account surface](architecture.md#linked-vs-unlinked-surfaces), your app asks to convert part of your account balance into a token. Your app invents the token's secret serial number locally, wraps it in a cryptographic blindfold, and sends the blinded commitment to the gateway. The gateway debits your account and signs the blindfolded token. It learns *who* converted credit, *when*, and *how much*, but never the serial number inside. Once your app removes the blindfold, it holds a genuinely signed token the gateway cannot recognize.
+1. **Blind issuance.** On the [linked account surface](architecture.md#linked-vs-unlinked-surfaces), your app asks to convert part of your account balance into a token. Your app invents the token's secret serial number locally and wraps it in a cryptographic blindfold. The [account service](architecture.md#the-account-service) debits your account and authorizes the conversion; your app then sends the blinded commitment with that authorization to the gateway, which signs the blindfolded token. Between them they learn *who* converted credit, *when*, and *how much* — the account service knows who, the gateway does not — but neither ever learns the serial number inside. Once your app removes the blindfold, it holds a genuinely signed token the gateway cannot recognize.
 2. **Zero-knowledge spending.** When you send a prompt on the [unlinked inference surface](architecture.md#linked-vs-unlinked-surfaces), your app presents a **spend proof**. Without revealing the token's total balance or where it came from, the proof convinces the gateway of one statement: *"I hold a valid token signed by your key whose balance is at least this request's charge."* Alongside the proof, your app reveals only the amount it's attempting to spend and the token's serial number (nullifier).
 3. **Double-spend prevention.** Because the gateway cannot recognize tokens, it stops you from spending the same token twice by recording every revealed nullifier in its database *before* serving the request. A second attempt with the same nullifier is rejected.
 4. **Change as a fresh token.** Spending a token consumes it completely. When your request finishes, the gateway returns a **refund** message carrying any unused portion of the charge. Your app combines that refund with secret state it kept from the spend to construct a brand-new successor token — with a fresh serial number and balance the gateway has never seen — holding whatever balance remained plus the unused change.
@@ -53,7 +53,7 @@ If a server — or a compromised database, or a legally compelled operator — w
 
 **The problem.** Even when everyone shares one weekly key, two easy mistakes can still link an account to a prompt:
 
-- **Amount correlation.** When you convert credits to anonymous tokens, the gateway sees the exact amount. If your app converted $0.374 right before sending a prompt whose upfront hold was $0.374, matching the conversion to the spend would be trivial.
+- **Amount correlation.** When you convert credits to anonymous tokens, the account service and the gateway see the exact amount. If your app converted $0.374 right before sending a prompt whose upfront hold was $0.374, matching the conversion to the spend would be trivial.
 - **Timing correlation.** Conversions happen on the linked account surface; spends happen on the unlinked inference surface. If your app always converted a token one second before spending it, anyone watching the gateway or database could pair the two events by timestamp.
 
 **How Eidola solves it.** Your app breaks both links with two simple rules:
@@ -121,11 +121,11 @@ Real networks drop packets, laptops go to sleep mid-stream, and servers occasion
 
 ### Idempotent issuance
 
-**The problem.** Suppose your app asks the gateway to convert $1.00 from your account into a blind-signed token, and your Wi-Fi drops before the response arrives. Did the gateway debit your account or not? If your app simply sends a fresh request, you could be debited twice. If it gives up, your $1.00 vanishes.
+**The problem.** Suppose your app asks to convert $1.00 from your account into a blind-signed token, and your Wi-Fi drops before the response arrives. Was your account debited or not? If your app simply sends a fresh request, you could be debited twice. If it gives up, your $1.00 vanishes.
 
-**How Eidola solves it.** Before sending an issuance request, your app saves its blind secrets, the exact request payload, and a random **idempotency key** to disk. On the gateway, debiting your account and storing the signed blind response happen inside one locked database transaction keyed by that idempotency key.
+**How Eidola solves it.** Before sending an issuance request, your app saves its blind secrets, the exact request payload, and a random **idempotency key** to disk. At the account service, debiting your account and recording that exact request happen inside one locked database transaction keyed by that idempotency key.
 
-If the response is lost, your app waits a short interval and asks again with the exact same request and idempotency key — never converting a new token while an earlier conversion is unresolved. If the gateway already debited you, it simply hands back the stored blind response without debiting again. This costs zero privacy: issuance already happens on the linked account surface, and the stored response is blind-signed, so keeping it until the key expires reveals nothing about when or where the token is later spent.
+If a response is lost, your app waits a short interval and asks again with the exact same request and idempotency key — never converting a new token while an earlier conversion is unresolved. If the account service already debited you, it re-issues an authorization for the recorded request without charging you a second time, and your app sends that authorization to the gateway. Re-presenting an authorization is harmless: it is bound to your blinded request, which already fixes the token's serial number, so the gateway can only sign the exact same token — and a token can only be spent once. This costs zero privacy: issuance already happens on the linked account surface, and the account service stores only the issuer key, the amount, and a digest of the blinded request, so keeping that record until the key expires reveals nothing about when or where the token is later spent.
 
 ### Sealed refunds and crash recovery
 
@@ -157,7 +157,7 @@ Without recovery, a single dropped connection would wipe out the token's *entire
 
 ## What lives outside the enclave
 
-Even when the gateway runs inside a hardware-attested enclave, it has to coordinate with pieces outside the enclave: the shared database, billing processes, telemetry, and your own device.
+Even when the gateway runs inside a hardware-attested enclave, it has to coordinate with pieces outside the enclave: the shared database, the account service, billing processes, telemetry, and your own device.
 
 ### What the database may hold
 
@@ -167,12 +167,12 @@ Because Postgres is the one place both sides of Eidola touch, the schema keeps t
 
 | Surface | What Postgres stores | What it never stores |
 | --- | --- | --- |
-| **Account & billing** | Random account ID, hashed secret, Stripe customer reference, terms acceptances, credit ledger (purchases, conversions with amounts and times), queued billing jobs, encrypted issuer keys | Prompts, answers, models used, or which spend came from which conversion |
+| **Account & billing** | Random account ID, hashed secret, Stripe customer reference, terms acceptances, credit ledger (purchases; conversions with amounts, times, and a digest of each blinded request), queued billing jobs, encrypted issuer keys | Prompts, answers, models used, or which spend came from which conversion |
 | **Inference spends** | Issuer key ID, spent nullifier, fixed-length client-encrypted refund | Account ID, cost, refund amount, model, prompt content, or timestamp column |
 
 **What the database can still observe.** Even without a timestamp column, a live database observer (or replication log) sees *when* each spend row is inserted (request start) and updated (request end), and sees when two nullifier rows commit in the same transaction for a two-token spend. That exposes request durations and bursts of follow-up turns, never amounts or content ([Known gaps](gaps.md#database-spend-timing)).
 
-**Separation from billing operations.** Separate billing processes share the database to handle Stripe purchases, refunds, chargebacks, and account closures ([Architecture](architecture.md#payments-and-billing)). They touch only the account side and never read or write anonymous spend records — once account balance has been converted into anonymous tokens, nothing in billing, support, or Stripe can identify, trace, or recall those tokens.
+**Separation from billing operations.** The account service and a separate billing worker share the database to manage accounts and handle Stripe purchases, refunds, chargebacks, and account closures ([Architecture](architecture.md#the-account-service)). They touch only the account side and never read or write anonymous spend records — once account balance has been converted into anonymous tokens, nothing in billing, support, or Stripe can identify, trace, or recall those tokens.
 
 ### Your local wallet
 

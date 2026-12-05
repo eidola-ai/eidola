@@ -1,4 +1,5 @@
-//! Top-level HTTP handlers: health, models, chat completions.
+//! Top-level HTTP handlers: health, models, the account service's location,
+//! chat completions.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -42,6 +43,40 @@ use crate::types::{
 )]
 pub async fn health() -> impl IntoResponse {
     Json(serde_json::json!({"status": "ok"}))
+}
+
+/// Response for `GET /v1/accounts`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AccountsResponse {
+    /// The account service's origin (no trailing slash): accounts, terms,
+    /// purchases, balances, and the authorization a credential issuance is
+    /// relayed with.
+    #[schema(example = "https://accounts.eidola.ai")]
+    pub base_url: String,
+}
+
+/// Where the account service is.
+///
+/// The gateway serves nothing tied to an account. A client reaches the
+/// account service at the origin published here, under the same attested
+/// connection it trusts this gateway's answers over.
+#[utoipa::path(
+    get,
+    path = "/v1/accounts",
+    tag = "Public",
+    responses(
+        (status = 200, description = "The account service's origin", body = AccountsResponse),
+        (status = 503, description = "This deployment names no account service", body = ErrorResponse)
+    )
+)]
+pub async fn accounts(
+    State(state): State<AppState>,
+) -> Result<Json<AccountsResponse>, ServerError> {
+    state
+        .accounts_base_url
+        .clone()
+        .map(|base_url| Json(AccountsResponse { base_url }))
+        .ok_or_else(|| ServerError::ServiceUnavailable("no account service is configured".into()))
 }
 
 /// List available models.
@@ -2004,9 +2039,10 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap(),
-            None,
             [0u8; 32],
             std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            None,
+            None,
         );
         let ask = |stream: &str| {
             let body = format!(

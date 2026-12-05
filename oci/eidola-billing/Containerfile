@@ -25,7 +25,7 @@ RUN find . -name Cargo.toml -not -path ./Cargo.toml | while read -r manifest; do
 ARG CARGO_PROFILE=release
 RUN cargo fetch --locked --target ${TARGET}
 RUN --network=none \
-    cargo build --frozen --profile ${CARGO_PROFILE} --target ${TARGET} -p eidola-billing-cli
+    cargo build --frozen --profile ${CARGO_PROFILE} --target ${TARGET} -p eidola-server-accounts -p eidola-billing-worker
 
 FROM fetch AS build
 ARG CARGO_PROFILE=release
@@ -35,13 +35,20 @@ COPY crates/ ./crates/
 # timestamps were clamped to SOURCE_DATE_EPOCH.
 RUN find crates/ -name '*.rs' -exec touch {} +
 RUN --network=none \
-    cargo build --frozen --profile ${CARGO_PROFILE} --target ${TARGET} -p eidola-billing-cli \
-    && install -D target/${TARGET}/${CARGO_PROFILE}/eidola-billing /out/eidola-billing
+    cargo build --frozen --profile ${CARGO_PROFILE} --target ${TARGET} \
+        -p eidola-server-accounts -p eidola-billing-worker \
+    && install -D target/${TARGET}/${CARGO_PROFILE}/eidola-server-accounts /out/eidola-server-accounts \
+    && install -D target/${TARGET}/${CARGO_PROFILE}/eidola-billing-worker /out/eidola-billing-worker
 
+# Both billing binaries in one image: what manifest schemas 5 and 6 record as
+# `eidola-billing`, built only while the emitted schema records it. From
+# schema 7 each binary is recorded in an image of its own
+# (oci/eidola-server-accounts, oci/eidola-billing-worker).
 FROM scratch AS package
-COPY --from=build /out/eidola-billing /eidola-billing
+COPY --from=build /out/eidola-server-accounts /eidola-server-accounts
+COPY --from=build /out/eidola-billing-worker /eidola-billing-worker
 EXPOSE 8080
 USER 65534:65534
-# Select serve-webhooks or work explicitly. The same image can run independent
-# receiver and worker containers without either role starting the other.
-ENTRYPOINT ["/eidola-billing"]
+# The account service by default; the worker runs with
+# `--entrypoint /eidola-billing-worker`.
+ENTRYPOINT ["/eidola-server-accounts"]

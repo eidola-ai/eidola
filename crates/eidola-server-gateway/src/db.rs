@@ -2,22 +2,122 @@
 
 use std::time::SystemTime;
 
-use deadpool_postgres::Pool;
-use uuid::Uuid;
+use std::sync::Arc;
+
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
+use tokio_postgres::config::SslMode;
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::credentials::SealedRefundToken;
 use crate::error::ServerError;
 
-/// A row from the `account` table.
-pub struct AccountRow {
-    pub id: Uuid,
-    pub secret_hash: String,
-    pub stripe_customer_id: Option<String>,
-    pub billing_state: String,
-    pub created_at: SystemTime,
+// --- Connections ---
+//
+// Every connection is TLS, with the server's certificate chain and hostname
+// verified: there is no plaintext mode, for production, development or
+// tests. A database whose certificate does not chain to a WebPKI root is
+// trusted through `DATABASE_SSL_CERT`, which is how a local development
+// database and the test database are reached (`scripts/dev-postgres-tls.sh`).
+
+/// Create a connection pool from a PostgreSQL connection string.
+pub fn create_pool(
+    database_url: &str,
+    database_password: Option<&str>,
+    database_ssl_cert: Option<&str>,
+) -> Result<Pool, String> {
+    let mut pg_config = parse_database_url(database_url)?;
+    let tls = tls_connector(database_ssl_cert)?;
+
+    if let Some(database_password) = database_password.filter(|value| !value.is_empty()) {
+        pg_config.password(database_password);
+    }
+
+    // `Verified` issues a cheap liveness check before handing a connection
+    // out of the pool. It costs one round trip per checkout, and keeps a
+    // socket the server has dropped (a managed database's resize, failover
+    // or idle timeout) from being handed to a request.
+    let manager_config = ManagerConfig {
+        recycling_method: RecyclingMethod::Verified,
+    };
+    let manager = Manager::from_config(pg_config, tls, manager_config);
+
+    Pool::builder(manager)
+        .max_size(8)
+        .build()
+        .map_err(|e| format!("failed to build connection pool: {}", e))
 }
 
-pub use eidola_billing::connection::create_pool;
+/// Parse a connection string into a configuration that requires TLS.
+///
+/// The TLS is rustls with the certificate chain and the server's hostname
+/// verified, so `require`, `verify-ca` and `verify-full` all mean libpq's
+/// `verify-full` here; the latter two are rewritten to `require` because the
+/// driver does not parse them. `prefer`, which is also the driver's default
+/// when no `sslmode` is given, is read as `require`: it would fall back to
+/// plaintext whenever the other end declines TLS, and on the network path
+/// that end can be anyone, who can then ask for the password in cleartext.
+/// `disable` is refused.
+pub fn parse_database_url(database_url: &str) -> Result<tokio_postgres::Config, String> {
+    let normalized_url = database_url
+        .replace("sslmode=verify-full", "sslmode=require")
+        .replace("sslmode=verify-ca", "sslmode=require");
+
+    let mut pg_config: tokio_postgres::Config = normalized_url
+        .parse()
+        .map_err(|e| format!("invalid DATABASE_URL: {}", e))?;
+
+    match pg_config.get_ssl_mode() {
+        SslMode::Disable => {
+            return Err("invalid DATABASE_URL: sslmode=disable is refused; every \
+                 database connection is verified TLS (use sslmode=verify-full, and \
+                 DATABASE_SSL_CERT for a database outside the WebPKI)"
+                .to_string());
+        }
+        SslMode::Prefer => {
+            pg_config.ssl_mode(SslMode::Require);
+        }
+        _ => {}
+    }
+    Ok(pg_config)
+}
+
+/// The TLS every database connection is made with: the compiled-in WebPKI
+/// roots, plus the roots in `database_ssl_cert` (PEM) when given. The extra
+/// roots are trusted alongside the WebPKI's, not instead of them.
+pub fn tls_connector(database_ssl_cert: Option<&str>) -> Result<MakeRustlsConnect, String> {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    if let Some(database_ssl_cert) = database_ssl_cert.filter(|value| !value.is_empty()) {
+        let certificates = CertificateDer::pem_slice_iter(database_ssl_cert.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("invalid DATABASE_SSL_CERT PEM: {e:?}"))?;
+
+        if certificates.is_empty() {
+            return Err("DATABASE_SSL_CERT did not contain any PEM certificates".to_string());
+        }
+
+        let (added, ignored) = root_store.add_parsable_certificates(certificates);
+        if added == 0 {
+            return Err(
+                "DATABASE_SSL_CERT did not contain any usable root certificates".to_string(),
+            );
+        }
+        if ignored > 0 {
+            tracing::warn!("Ignored {ignored} invalid certificate(s) in DATABASE_SSL_CERT");
+        }
+    }
+
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("database TLS configuration: {e}"))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+    Ok(MakeRustlsConnect::new(config))
+}
 
 /// The root a test database's certificate chains to, from `DATABASE_SSL_CERT`
 /// as the gateway itself reads it (`scripts/dev-postgres-tls.sh` makes one).
@@ -140,263 +240,6 @@ pub fn spawn_keepalive(pool: Pool, interval: std::time::Duration) {
     });
 }
 
-/// Insert a new account and return its `created_at` timestamp.
-pub async fn insert_account(
-    pool: &Pool,
-    id: Uuid,
-    credential_hash: &str,
-) -> Result<SystemTime, ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-    let row = client
-        .query_one(
-            "INSERT INTO account (id, secret_hash) VALUES ($1, $2) RETURNING created_at",
-            &[&id, &credential_hash],
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!("insert account failed: {}", db_error_summary(&e)))
-        })?;
-
-    Ok(row.get::<_, SystemTime>("created_at"))
-}
-
-/// Retrieve an account by ID.
-#[tracing::instrument(skip_all, name = "db.get_account", fields(otel.status_code))]
-pub async fn get_account_by_id(pool: &Pool, id: Uuid) -> Result<AccountRow, ServerError> {
-    crate::telemetry::span_result(
-        async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-            let row = client
-                .query_opt(
-                    "SELECT id, secret_hash, stripe_customer_id, billing_state, created_at \
-             FROM account WHERE id = $1",
-                    &[&id],
-                )
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!("query account failed: {}", db_error_summary(&e)))
-                })?;
-
-            match row {
-                Some(row) => Ok(AccountRow {
-                    id: row.get("id"),
-                    secret_hash: row.get("secret_hash"),
-                    stripe_customer_id: row.get("stripe_customer_id"),
-                    billing_state: row.get("billing_state"),
-                    created_at: row.get("created_at"),
-                }),
-                None => Err(ServerError::NotFound {
-                    message: "account not found".to_string(),
-                }),
-            }
-        }
-        .await,
-    )
-}
-
-/// Set the Stripe customer ID on an account (only if currently NULL).
-///
-/// Returns the customer ID that is now set on the account. If another request
-/// raced and set it first, the existing value is returned instead of the
-/// provided one.
-pub async fn set_stripe_customer_id(
-    pool: &Pool,
-    id: Uuid,
-    customer_id: &str,
-) -> Result<String, ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-    let rows_updated = client
-        .execute(
-            "UPDATE account SET stripe_customer_id = $1, updated_at = now() \
-             WHERE id = $2 AND stripe_customer_id IS NULL",
-            &[&customer_id, &id],
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!(
-                "update stripe customer failed: {}",
-                db_error_summary(&e)
-            ))
-        })?;
-
-    if rows_updated == 1 {
-        return Ok(customer_id.to_string());
-    }
-
-    // Another request may have set it — re-read the current value.
-    let account = get_account_by_id(pool, id).await?;
-    match account.stripe_customer_id {
-        Some(existing) => Ok(existing),
-        None => Err(ServerError::Internal(
-            "failed to set stripe_customer_id".to_string(),
-        )),
-    }
-}
-
-/// Retrieve an account by its Stripe customer ID.
-pub async fn get_account_by_stripe_customer(
-    pool: &Pool,
-    customer_id: &str,
-) -> Result<Option<AccountRow>, ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-    let row = client
-        .query_opt(
-            "SELECT id, secret_hash, stripe_customer_id, billing_state, created_at \
-             FROM account WHERE stripe_customer_id = $1",
-            &[&customer_id],
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!(
-                "query account by customer failed: {}",
-                db_error_summary(&e)
-            ))
-        })?;
-
-    Ok(row.map(|row| AccountRow {
-        id: row.get("id"),
-        secret_hash: row.get("secret_hash"),
-        stripe_customer_id: row.get("stripe_customer_id"),
-        billing_state: row.get("billing_state"),
-        created_at: row.get("created_at"),
-    }))
-}
-
-/// Test funding uses the same purchase operation as production; it grants a
-/// free lot so an issuance fixture needs no real payment-provider object.
-#[cfg(test)]
-pub(crate) async fn insert_credit_ledger(
-    pool: &Pool,
-    account_id: Uuid,
-    credits: i64,
-    _reason: &str,
-    source_id: &str,
-    _payment_intent: Option<&str>,
-    expires_at: Option<SystemTime>,
-) -> Result<bool, ServerError> {
-    use std::time::{Duration, UNIX_EPOCH};
-    let purchased_at = UNIX_EPOCH
-        + Duration::from_secs(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        );
-    let purchase = eidola_billing::store::Purchase {
-        id: source_id.into(),
-        account_id,
-        charge_id: None,
-        payment_intent: None,
-        invoice_id: None,
-        currency: "usd".into(),
-        paid_minor: 0,
-        credits,
-        purchased_at,
-        expires_at: expires_at.unwrap_or(purchased_at + Duration::from_secs(365 * 86400)),
-        kind: "purchase".into(),
-    };
-    Ok(eidola_billing::store::Store::new(pool.clone())
-        .record_purchase(&purchase)
-        .await?)
-}
-
-// --- Account acceptance / required document queries ---
-
-/// The currently required version of one legal document.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequiredDocumentRow {
-    pub document: String,
-    pub version: i64,
-    pub sha256: String,
-    pub url: String,
-}
-
-/// Outcome of recording an observed document version.
-#[derive(Debug, PartialEq, Eq)]
-pub enum RecordRequiredOutcome {
-    /// A new (document, version) row was recorded; the requirement history
-    /// grew (and, if this is the highest version, the gate advanced).
-    Recorded,
-    /// This exact (document, version, sha256) was already on record — a
-    /// no-op that preserves the original `first_required_at`.
-    AlreadyRecorded,
-    /// A row for this (document, version) exists **with a different
-    /// hash** — the published bytes changed without a version increment,
-    /// violating the versioning contract CI enforces. Nothing is written;
-    /// the stored hash remains authoritative.
-    HashConflict { stored_sha256: String },
-}
-
-/// Record that a document version was observed as published. Append-only:
-/// one row per (document, version), first observation wins, rows are never
-/// updated — so the table is a complete history of what was required and
-/// since when, and the current requirement (the highest version per
-/// document) can never regress no matter how stale an observation is.
-pub async fn record_required_document(
-    pool: &Pool,
-    doc: &RequiredDocumentRow,
-) -> Result<RecordRequiredOutcome, ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-    let rows = client
-        .execute(
-            "INSERT INTO required_document_version (document, version, sha256, url) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (document, version) DO NOTHING",
-            &[&doc.document, &doc.version, &doc.sha256, &doc.url],
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!(
-                "record required_document_version failed: {}",
-                db_error_summary(&e)
-            ))
-        })?;
-
-    if rows == 1 {
-        return Ok(RecordRequiredOutcome::Recorded);
-    }
-
-    let row = client
-        .query_one(
-            "SELECT sha256 FROM required_document_version WHERE document = $1 AND version = $2",
-            &[&doc.document, &doc.version],
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!(
-                "query required_document_version failed: {}",
-                db_error_summary(&e)
-            ))
-        })?;
-    let stored_sha256: String = row.get("sha256");
-
-    if stored_sha256 == doc.sha256 {
-        Ok(RecordRequiredOutcome::AlreadyRecorded)
-    } else {
-        Ok(RecordRequiredOutcome::HashConflict { stored_sha256 })
-    }
-}
-
 /// One `engine_placement` row: where an operator says an engine deployment
 /// of a model can be reached. Availability only, never trust (see
 /// `engine_router::placement`).
@@ -453,103 +296,6 @@ pub async fn get_engine_placement(pool: &Pool) -> Result<Vec<EnginePlacementRow>
             base_url: r.get("base_url"),
             enabled: r.get("enabled"),
         })
-        .collect())
-}
-
-/// The currently required version of every gated document — the highest
-/// recorded version per document. Empty when the acceptance gate is
-/// disabled (nothing seeded or polled yet).
-pub async fn get_required_documents(pool: &Pool) -> Result<Vec<RequiredDocumentRow>, ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-    let rows = client
-        .query(
-            "SELECT DISTINCT ON (document) document, version, sha256, url \
-             FROM required_document_version ORDER BY document, version DESC",
-            &[],
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!(
-                "query required_document_version failed: {}",
-                db_error_summary(&e)
-            ))
-        })?;
-
-    Ok(rows
-        .iter()
-        .map(|r| RequiredDocumentRow {
-            document: r.get("document"),
-            version: r.get("version"),
-            sha256: r.get("sha256"),
-            url: r.get("url"),
-        })
-        .collect())
-}
-
-/// Record acceptance of a document version. Append-only and idempotent —
-/// re-accepting an already-accepted version is a no-op that preserves the
-/// original timestamp.
-pub async fn insert_acceptance(
-    pool: &Pool,
-    account_id: Uuid,
-    document: &str,
-    version: i64,
-    sha256: &str,
-) -> Result<(), ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-    client
-        .execute(
-            "INSERT INTO account_acceptance (account_id, document, version, sha256) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT DO NOTHING",
-            &[&account_id, &document, &version, &sha256],
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!(
-                "insert acceptance failed: {}",
-                db_error_summary(&e)
-            ))
-        })?;
-
-    Ok(())
-}
-
-/// The highest version of each document the account has ever accepted.
-pub async fn get_accepted_versions(
-    pool: &Pool,
-    account_id: Uuid,
-) -> Result<Vec<(String, i64)>, ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-    let rows = client
-        .query(
-            "SELECT document, MAX(version) AS version \
-             FROM account_acceptance WHERE account_id = $1 GROUP BY document",
-            &[&account_id],
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!(
-                "query acceptances failed: {}",
-                db_error_summary(&e)
-            ))
-        })?;
-
-    Ok(rows
-        .iter()
-        .map(|r| (r.get("document"), r.get("version")))
         .collect())
 }
 
@@ -698,318 +444,6 @@ fn map_issuer_key_row(r: &tokio_postgres::Row) -> IssuerKeyRow {
         issue_until: r.get("issue_until"),
         accept_until: r.get("accept_until"),
     }
-}
-
-/// What [`record_credential_issuance`] found or did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IssuanceRecord {
-    /// Debited now and stored under the idempotency key.
-    Issued { issuance_id: Uuid },
-    /// An earlier attempt under this idempotency key was debited; this is
-    /// what it stored. Nothing was debited now.
-    Stored(StoredIssuance),
-    /// The named key's issue window has closed by the database clock, read
-    /// under the account lock; nothing debited or stored.
-    Retired,
-    /// Account closure permanently forbids new conversions. Stored retries
-    /// are answered before this check, so no paid response is lost.
-    Closed,
-    /// The balance could not cover the amount; nothing debited or stored.
-    Insufficient,
-}
-
-/// What [`resolve_issuance_off_current_key`] found, for an issuance naming a
-/// key that is not the gateway's current issuing key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OffCurrentKey {
-    /// An earlier attempt under this idempotency key was debited.
-    Stored(StoredIssuance),
-    /// Nothing is stored and the named key has stopped issuing (or is
-    /// unknown) by the database clock under the account lock, so nothing can
-    /// ever be debited under this idempotency key.
-    Retired,
-    /// Nothing is stored, but the database still has the named key issuing:
-    /// an attempt under this idempotency key may yet debit.
-    Issuing,
-}
-
-/// A stored issuance response (a `credential_issuance` row).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredIssuance {
-    pub request_digest: Vec<u8>,
-    pub issuer_key_id: String,
-    pub credits: i64,
-    pub issuance_response: Vec<u8>,
-    pub issuance_id: Uuid,
-}
-
-fn map_stored_issuance(r: &tokio_postgres::Row) -> StoredIssuance {
-    StoredIssuance {
-        request_digest: r.get("request_digest"),
-        issuer_key_id: r.get("issuer_key_id"),
-        credits: r.get("credits"),
-        issuance_response: r.get("issuance_response"),
-        issuance_id: r.get("issuance_id"),
-    }
-}
-
-/// The issuance stored under `(account_id, idempotency_key)`, if any. A
-/// lock-free read, used only to answer a retry early; the decision that
-/// debits is [`record_credential_issuance`]'s, under the account lock.
-#[tracing::instrument(skip_all, name = "db.find_credential_issuance", fields(otel.status_code))]
-pub async fn find_credential_issuance(
-    pool: &Pool,
-    account_id: Uuid,
-    idempotency_key: &[u8],
-) -> Result<Option<StoredIssuance>, ServerError> {
-    crate::telemetry::span_result(
-        async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-            let row = client
-                .query_opt(
-                    "SELECT request_digest, issuer_key_id, credits, issuance_response, issuance_id \
-             FROM credential_issuance WHERE account_id = $1 AND idempotency_key = $2",
-                    &[&account_id, &idempotency_key],
-                )
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!(
-                        "credential issuance lookup failed: {}",
-                        db_error_summary(&e)
-                    ))
-                })?;
-            Ok(row.as_ref().map(map_stored_issuance))
-        }
-        .await,
-    )
-}
-
-/// Debit an account for a credential issuance and store its response, once
-/// per idempotency key.
-///
-/// One transaction, serialized per account by the account row lock: an
-/// issuance already stored under the key is returned and nothing is debited;
-/// a key whose issue window has closed by the database clock, read under the
-/// lock, is refused ([`IssuanceRecord::Retired`]) however long ago this
-/// attempt passed the gateway's current-key check; otherwise the debit
-/// (pool-aware, FIFO by expiry, through `debit_account`)
-/// and the stored response commit together, so a row exists exactly when the
-/// account paid for it.
-#[tracing::instrument(skip_all, name = "db.record_credential_issuance", fields(otel.status_code))]
-pub async fn record_credential_issuance(
-    pool: &Pool,
-    account_id: Uuid,
-    idempotency_key: &[u8],
-    request_digest: &[u8],
-    credential_key_id: &str,
-    credits: i64,
-    issuance_response: &[u8],
-) -> Result<IssuanceRecord, ServerError> {
-    crate::telemetry::span_result(
-        async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-            let row = client
-                .query_one(
-                    "SELECT outcome, request_digest, issuer_key_id, credits, issuance_response, \
-             issuance_id FROM record_credential_issuance($1, $2, $3, $4, $5, $6)",
-                    &[
-                        &account_id,
-                        &idempotency_key,
-                        &request_digest,
-                        &credential_key_id,
-                        &credits,
-                        &issuance_response,
-                    ],
-                )
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!(
-                        "credential issuance debit failed: {}",
-                        db_error_summary(&e)
-                    ))
-                })?;
-
-            let outcome: String = row.get("outcome");
-            Ok(match outcome.as_str() {
-                "issued" => IssuanceRecord::Issued {
-                    issuance_id: row.get("issuance_id"),
-                },
-                "stored" => IssuanceRecord::Stored(map_stored_issuance(&row)),
-                "retired" => IssuanceRecord::Retired,
-                "closed" => IssuanceRecord::Closed,
-                "insufficient" => IssuanceRecord::Insufficient,
-                other => {
-                    return Err(ServerError::Internal(format!(
-                        "unexpected issuance outcome {other:?}"
-                    )));
-                }
-            })
-        }
-        .await,
-    )
-}
-
-/// Decide an issuance that names a key other than the current issuing key,
-/// under the account lock [`record_credential_issuance`] takes and on the
-/// same database clock, so a refusal is ordered against every attempt under
-/// the idempotency key still in flight.
-#[tracing::instrument(skip_all, name = "db.resolve_issuance_off_current_key", fields(otel.status_code))]
-pub async fn resolve_issuance_off_current_key(
-    pool: &Pool,
-    account_id: Uuid,
-    idempotency_key: &[u8],
-    issuer_key_id: &str,
-) -> Result<OffCurrentKey, ServerError> {
-    crate::telemetry::span_result(
-        async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-            let row = client
-                .query_one(
-                    "SELECT outcome, request_digest, issuer_key_id, credits, issuance_response, \
-             issuance_id FROM resolve_issuance_off_current_key($1, $2, $3)",
-                    &[&account_id, &idempotency_key, &issuer_key_id],
-                )
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!(
-                        "credential issuance key check failed: {}",
-                        db_error_summary(&e)
-                    ))
-                })?;
-            let outcome: String = row.get("outcome");
-            Ok(match outcome.as_str() {
-                "stored" => OffCurrentKey::Stored(map_stored_issuance(&row)),
-                "retired" => OffCurrentKey::Retired,
-                "issuing" => OffCurrentKey::Issuing,
-                other => {
-                    return Err(ServerError::Internal(format!(
-                        "unexpected issuance key outcome {other:?}"
-                    )));
-                }
-            })
-        }
-        .await,
-    )
-}
-
-/// Delete the stored issuance responses of every key retired at least
-/// `retain_past_accept` ago: the deadline nullifiers are pruned on.
-#[tracing::instrument(skip_all, name = "db.prune_expired_issuances", fields(otel.status_code))]
-pub async fn prune_expired_issuances(
-    pool: &Pool,
-    retain_past_accept: std::time::Duration,
-) -> Result<i64, ServerError> {
-    crate::telemetry::span_result(
-        async {
-            let retain_secs = retain_past_accept.as_secs_f64();
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-            let row = client
-                .query_one(
-                    "SELECT prune_expired_issuances(make_interval(secs => $1)) AS pruned",
-                    &[&retain_secs],
-                )
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!(
-                        "prune_expired_issuances failed: {}",
-                        db_error_summary(&e)
-                    ))
-                })?;
-            Ok(row.get("pruned"))
-        }
-        .await,
-    )
-}
-
-/// Current balance, including the shared billing ledger's outstanding debt.
-#[tracing::instrument(skip_all, name = "db.get_available_balance", fields(otel.status_code))]
-pub async fn get_available_balance(pool: &Pool, account_id: Uuid) -> Result<i64, ServerError> {
-    crate::telemetry::span_result(
-        async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-            let row = client
-                .query_one("SELECT available_balance($1) as balance", &[&account_id])
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!("balance query failed: {}", db_error_summary(&e)))
-                })?;
-
-            Ok(row.get("balance"))
-        }
-        .await,
-    )
-}
-
-/// A single balance pool row.
-pub struct BalancePoolRow {
-    pub expires_at: Option<SystemTime>,
-    pub pool_amount: i64,
-    pub source_reason: Option<String>,
-}
-
-/// Get balance pools and total available balance for an account.
-pub async fn get_balance_pools(
-    pool: &Pool,
-    account_id: Uuid,
-) -> Result<(i64, Vec<BalancePoolRow>), ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-    let total_row = client
-        .query_one("SELECT available_balance($1) as balance", &[&account_id])
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!("balance query failed: {}", db_error_summary(&e)))
-        })?;
-
-    let total: i64 = total_row.get("balance");
-
-    let rows = client
-        .query(
-            "SELECT cl.expires_at, SUM(cl.delta)::bigint AS pool_amount, p.kind AS source_reason \
-             FROM credit_ledger cl LEFT JOIN billing_purchase p ON p.id = cl.purchase_id \
-             WHERE cl.account_id = $1 AND (cl.expires_at IS NULL OR cl.expires_at > now()) \
-             GROUP BY cl.purchase_id, cl.expires_at, p.kind \
-             HAVING SUM(cl.delta) != 0 ORDER BY cl.expires_at NULLS LAST, cl.purchase_id",
-            &[&account_id],
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Internal(format!(
-                "balance pools query failed: {}",
-                db_error_summary(&e)
-            ))
-        })?;
-
-    let pools = rows
-        .iter()
-        .map(|row| BalancePoolRow {
-            expires_at: row.get("expires_at"),
-            pool_amount: row.get("pool_amount"),
-            source_reason: row.get("source_reason"),
-        })
-        .collect();
-
-    Ok((total, pools))
 }
 
 /// Retrieve an issuer key by its hex-encoded hash, if it is still retained:
@@ -1308,197 +742,54 @@ pub async fn get_refund_token(
     )
 }
 
-/// A single ledger entry row.
-pub struct LedgerEntryRow {
-    pub id: Uuid,
-    pub delta: i64,
-    pub reason: String,
-    pub expires_at: Option<SystemTime>,
-    pub created_at: SystemTime,
-    pub credential_key_id: Option<String>,
-    pub credential_credits: Option<i64>,
-}
-
-/// Whether a reconciled payment has ever funded this account.
-#[tracing::instrument(skip_all, name = "db.has_stripe_ledger_history", fields(otel.status_code))]
-pub async fn has_stripe_ledger_history(pool: &Pool, account_id: Uuid) -> Result<bool, ServerError> {
-    crate::telemetry::span_result(
-        async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-            let row = client
-                .query_one(
-                    "SELECT EXISTS (\
-                 SELECT 1 FROM billing_purchase \
-                 WHERE account_id = $1\
-             )",
-                    &[&account_id],
-                )
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!(
-                        "stripe ledger history query failed: {}",
-                        db_error_summary(&e)
-                    ))
-                })?;
-
-            Ok(row.get(0))
-        }
-        .await,
-    )
-}
-
-/// Get all ledger entries for an account, sorted by created_at ASC, id ASC.
-pub async fn get_ledger_entries(
-    pool: &Pool,
-    account_id: Uuid,
-) -> Result<Vec<LedgerEntryRow>, ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
-
-    let rows = client
-        .query(
-            "SELECT id, delta, reason, expires_at, created_at, credential_key_id, credential_credits \
-             FROM credit_ledger WHERE account_id = $1 \
-             ORDER BY created_at ASC, id ASC",
-            &[&account_id],
-        )
-        .await
-        .map_err(|e| ServerError::Internal(format!("ledger query failed: {}", db_error_summary(&e))))?;
-
-    Ok(rows
-        .iter()
-        .map(|row| LedgerEntryRow {
-            id: row.get("id"),
-            delta: row.get("delta"),
-            reason: row.get("reason"),
-            expires_at: row.get("expires_at"),
-            created_at: row.get("created_at"),
-            credential_key_id: row.get("credential_key_id"),
-            credential_credits: row.get("credential_credits"),
-        })
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
-    // -----------------------------------------------------------------------
-    // Integration tests (require running postgres: just db && just db-reset)
-    // -----------------------------------------------------------------------
-
     use super::*;
 
-    /// A throwaway issuer key row: `credit_ledger.credential_key_id` is a
-    /// foreign key, and `issuer_key.id` must be the hash of its public key.
-    ///
-    /// Its windows are all in the past. The row's `private_key_enc` is one
-    /// byte, which `credentials::cache_key` rejects, and `get_valid_issuer_keys`
-    /// selects every unexpired key regardless of domain — so a fixture that
-    /// was still accepted would stop a server started against this database
-    /// from issuing until it expired or someone deleted it. Expired, it is
-    /// only ever a foreign-key target.
-    async fn insert_dummy_issuer_key(pool: &Pool) -> String {
-        let public_key = Uuid::new_v4().as_bytes().to_vec();
-        let client = pool.get().await.unwrap();
-        let row = client
-            .query_one(
-                "INSERT INTO issuer_key \
-                     (id, private_key_enc, public_key, domain_separator, \
-                      issue_from, issue_until, accept_until) \
-                 VALUES (encode(sha256($1), 'hex'), '\\x00', $1, 'test', \
-                         now() - interval '20 days', now() - interval '13 days', \
-                         now() - interval '6 days') \
-                 RETURNING id",
-                &[&public_key],
-            )
-            .await
-            .unwrap();
-        row.get("id")
+    fn ssl_mode(url: &str) -> SslMode {
+        parse_database_url(url).unwrap().get_ssl_mode()
     }
 
-    /// Concurrent issuance must never debit more than the account holds.
-    ///
-    /// `debit_account` checks `available_balance` and then inserts as separate
-    /// statements; without its account row lock, under READ COMMITTED,
-    /// requests that overlap each see the balance before the others' debits
-    /// commit. This guards the SQL function's own lock directly: the newer
-    /// `record_credential_issuance` also locks the account, which would mask
-    /// a missing lock here from this regression.
-    /// Each round funds a fresh account and fires `CONCURRENCY` issuances
-    /// for the whole balance at once; at most one may succeed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    #[ignore]
-    async fn concurrent_issuance_never_overdraws() {
-        const CONCURRENCY: usize = 8;
-        const ROUNDS: usize = 20;
-        const BALANCE: i64 = 1_000_000;
-
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = create_pool(&url, None, test_ssl_cert().as_deref())
-            .expect("failed to create test pool");
-        let key_id = insert_dummy_issuer_key(&pool).await;
-
-        let mut overdrawn = Vec::new();
-        for round in 0..ROUNDS {
-            let account_id = Uuid::new_v4();
-            insert_account(&pool, account_id, "test_hash")
-                .await
-                .unwrap();
-            insert_credit_ledger(
-                &pool,
-                account_id,
-                BALANCE,
-                "purchase",
-                &format!("evt_test_{}", Uuid::new_v4()),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-
-            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(CONCURRENCY));
-            let tasks: Vec<_> = (0..CONCURRENCY)
-                .map(|_| {
-                    let (pool, key_id, barrier) = (pool.clone(), key_id.clone(), barrier.clone());
-                    tokio::spawn(async move {
-                        barrier.wait().await;
-                        let client = pool.get().await.unwrap();
-                        client
-                            .query_one(
-                                "SELECT debit_account($1, $2, 'credential_issuance', NULL, $3, TRUE) AS ids",
-                                &[&account_id, &BALANCE, &key_id],
-                            )
-                            .await
-                            .map(|row| {
-                                row.get::<_, Option<Vec<Uuid>>>("ids")
-                                    .and_then(|ids| ids.into_iter().next())
-                            })
-                    })
-                })
-                .collect();
-
-            let mut succeeded = 0;
-            for task in tasks {
-                if task.await.unwrap().unwrap().is_some() {
-                    succeeded += 1;
-                }
-            }
-            let balance = get_available_balance(&pool, account_id).await.unwrap();
-            if succeeded > 1 {
-                overdrawn.push((round, succeeded, balance));
-            }
+    #[test]
+    fn every_mode_but_disable_requires_tls() {
+        for url in [
+            "postgres://u@db.example.com/d",
+            "postgres://u@db.example.com/d?sslmode=prefer",
+            "postgres://u@db.example.com/d?sslmode=require",
+            "postgres://u@db.example.com/d?sslmode=verify-ca",
+            "postgres://u@db.example.com/d?sslmode=verify-full",
+            "host=db.example.com user=u dbname=d",
+            "host=db.example.com user=u dbname=d sslmode=verify-full",
+        ] {
+            assert_eq!(ssl_mode(url), SslMode::Require, "{url}");
         }
+    }
 
+    #[test]
+    fn plaintext_is_refused() {
+        for url in [
+            "postgres://u@localhost/d?sslmode=disable",
+            "host=localhost user=u dbname=d sslmode=disable",
+        ] {
+            let error = parse_database_url(url).unwrap_err();
+            assert!(
+                error.contains("sslmode=disable is refused"),
+                "{url}: {error}"
+            );
+            assert!(create_pool(url, None, None).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn options_the_driver_does_not_know_are_refused() {
+        // libpq's spelling of "trust the system store" is not an option the
+        // driver parses; the compiled-in WebPKI roots are its equivalent.
         assert!(
-            overdrawn.is_empty(),
-            "{} of {ROUNDS} rounds issued more than the balance \
-             (round, issuances that succeeded, final balance): {overdrawn:?}",
-            overdrawn.len()
+            parse_database_url(
+                "postgres://u@db.example.com/d?sslmode=verify-full&sslrootcert=system"
+            )
+            .is_err()
         );
+        assert!(parse_database_url("postgres://u@db.example.com/d?sslmode=allow").is_err());
     }
 }

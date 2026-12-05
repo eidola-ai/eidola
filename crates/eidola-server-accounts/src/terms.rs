@@ -17,7 +17,7 @@
 //!   can only pause its advancement. CI enforces that a document's bytes
 //!   never change without a version increment, which is what makes the
 //!   integer ordering trustworthy.
-//! - Because the table is shared by every server instance, one instance
+//! - Because the table is shared by every account service instance, one instance
 //!   observing a new version converges the whole cluster's acceptance
 //!   gates immediately; per-instance polling lag only delays *discovery*,
 //!   never consistency.
@@ -138,7 +138,7 @@ pub async fn poll_once(pool: &Pool, client: &reqwest::Client, base_url: &str) {
 /// Spawn the polling loop: one pass immediately, then every `refresh`.
 pub fn spawn_terms_feed_task(pool: Pool, base_url: String, refresh: Duration) {
     let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(crate::tls_config())
+        .tls_backend_preconfigured(eidola_billing::tls_config())
         .build()
         .expect("failed to build terms feed HTTP client");
 
@@ -148,6 +148,63 @@ pub fn spawn_terms_feed_task(pool: Pool, base_url: String, refresh: Duration) {
             tokio::time::sleep(refresh).await;
         }
     });
+}
+
+/// The static terms pin, a development and test alternative to the feed:
+/// `TERMS_OF_SERVICE_SHA256` / `PRIVACY_POLICY_SHA256`, each with an optional
+/// `_VERSION` (default 1) and `_URL`. Seeded once at startup through the same
+/// monotonic upsert the poller uses.
+pub fn seed_from_env(env: &eidola_common::env::Env) -> Result<Vec<RequiredDocumentRow>, String> {
+    let mut seed = Vec::new();
+    for (document, hash_var, version_var, url_var, default_url) in [
+        (
+            "terms_of_service",
+            "TERMS_OF_SERVICE_SHA256",
+            "TERMS_OF_SERVICE_VERSION",
+            "TERMS_OF_SERVICE_URL",
+            "https://www.eidola.ai/terms/",
+        ),
+        (
+            "privacy_policy",
+            "PRIVACY_POLICY_SHA256",
+            "PRIVACY_POLICY_VERSION",
+            "PRIVACY_POLICY_URL",
+            "https://www.eidola.ai/privacy/",
+        ),
+    ] {
+        let Some(sha256) = env.var(hash_var).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "{} must be 64 hex chars (a SHA-256)",
+                env.name(hash_var)
+            ));
+        }
+        let version = env
+            .var(version_var)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<i64>()
+                    .map_err(|_| format!("{} must be a positive integer", env.name(version_var)))
+            })
+            .transpose()?
+            .unwrap_or(1);
+        if version < 1 {
+            return Err(format!("{} must be >= 1", env.name(version_var)));
+        }
+        let url = env
+            .var(url_var)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_url.to_string());
+        seed.push(RequiredDocumentRow {
+            document: document.to_string(),
+            version,
+            sha256: sha256.to_lowercase(),
+            url,
+        });
+    }
+    Ok(seed)
 }
 
 #[cfg(test)]
