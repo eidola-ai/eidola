@@ -678,7 +678,7 @@ pub const SPARSE_MOE_PLACEMENT_EXPERTS: u64 = 256;
 
 /// Keys a fast-profile attention split covers (`fa2_d256::LIST_SPLIT_KEYS`):
 /// a query's selection makes one partial state a split.
-pub const SPARSE_MOE_LIST_SPLIT_KEYS: u64 = 128;
+pub const SPARSE_MOE_LIST_SPLIT_KEYS: u64 = 256;
 
 /// Parts of the fast profile's widest split product a row of the hidden
 /// size: its split BF16 projections (`qwen4::cutlass::BF16_SPLITS`) are at
@@ -2740,7 +2740,7 @@ mod tests {
     /// three drafts, blocks of 16. Beside the KV budget is the fixed 4 GiB,
     /// 257 seats of about 84.7 MB (a 66.2 MB live image, 18 positions of
     /// tail, four kept rows), the RoPE tables and the step scratch of either
-    /// profile (about 21.0 GB: a table ring of about 5.7 GB, the decode
+    /// profile (about 20.7 GB: a table ring of about 5.7 GB, the decode
     /// rungs' 1.0 GB table, and the buffers); a 78 GiB budget then holds the
     /// state pool's 769 buffers (one snapshot a seat) and about 1,210,000
     /// positions of KV at 433,152 bytes a block. Three
@@ -2763,9 +2763,9 @@ mod tests {
         assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 84_679_680);
         assert_eq!(sparse_moe_pad_blocks(&sizing), 1);
         let reserve = cuda_device_reserve_bytes(shape, &sizing);
-        assert_eq!(reserve / 100_000_000, 471, "{reserve}");
+        assert_eq!(reserve / 100_000_000, 468, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
-        assert_eq!(scratch / 100_000_000, 209, "{scratch}");
+        assert_eq!(scratch / 100_000_000, 206, "{scratch}");
         // Every file of the repository at its revision.
         let pack = 60_201_793_333;
         let budget = 78u64 << 30;
