@@ -239,7 +239,7 @@
     },
     {
       "path": "csrc/qwen4_index.cu",
-      "sha256": "cf254cef9c2d5f6aa8a337a393d254ad93d0fb125770d22b0245470d3b60b83b"
+      "sha256": "378a949fa5dc4869a229d7e564410b4090483b4caa2a97951486fe9c16d07629"
     },
     {
       "path": "csrc/qwen4_index.cuh",
@@ -251,7 +251,7 @@
     },
     {
       "path": "csrc/qwen4_moe.cu",
-      "sha256": "827dd06df1a4e30f5d39f7063afa1b6acb4a2e6cdb394c19ea0b65f70ffc61ef"
+      "sha256": "4c18da4c190f6adc1078b70ced3f046e56f537c4de4b9c35f7d161293df655b8"
     },
     {
       "path": "csrc/qwen4_moe.cuh",
@@ -263,11 +263,15 @@
     },
     {
       "path": "csrc/qwen4_ops.cu",
-      "sha256": "4e364c197286fc43ce5de209920a436de0195d221a2d5e44d1e8e8f9f73fc6d6"
+      "sha256": "9ec59009defe365734c7fdcd1624a0d4a6e43debc619fc7ccdeab5518a2bf33e"
     },
     {
       "path": "csrc/qwen4_ops.cuh",
       "sha256": "3753288abb441e8fe9e56ce6f703e30fd9491d1229af6475c492a1ad74cba838"
+    },
+    {
+      "path": "csrc/qwen4_pdl.cuh",
+      "sha256": "7912d07802f9a39524fc361ddbaccd1bddfc17ee0dc975b072d0db2b30ec7a20"
     },
     {
       "path": "csrc/qwen_abi.cuh",
@@ -3106,8 +3110,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_100a.cubin",
-      "sha256": "fec268b7b0e45f9ac823d0be78b3dcf54c9a39701ba72785810ad9b2d682e29e",
-      "size": 153368,
+      "sha256": "8ca8e1128f0b31ba0745f7504036c3bcc1324913885ee367ba0cfb801634c1da",
+      "size": 153744,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_list",
@@ -3162,8 +3166,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_100f.cubin",
-      "sha256": "2072d1184aac7b264cf151035294585b1d554570240e8c27213f66ad3856d54a",
-      "size": 153368,
+      "sha256": "fb4634a58a19ae4d410d68385937970877381dbb818c716b1dd02f26518e95f2",
+      "size": 153744,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_list",
@@ -3218,8 +3222,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_103a.cubin",
-      "sha256": "66bd7466d057a888a38998a565df6102edeaf0cae108d65dfb273a0d9714ad06",
-      "size": 155976,
+      "sha256": "ed9e69c1a8e99b01ddfab40a3e4d7b9cfb74cc94664d345554768ab99d6b9af5",
+      "size": 156480,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_list",
@@ -3274,8 +3278,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100a.cubin",
-      "sha256": "f22a5a5d97eea66e160d058f384f7cab3c9b4c5aa5e53669870197f111c3325d",
-      "size": 172216,
+      "sha256": "4a83237c0181dec31f1bbe25f9993c81dcd0654e13353624cacb0292b7794d16",
+      "size": 173080,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -3330,8 +3334,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100f.cubin",
-      "sha256": "8d01346fdbd00b4f587d2614dbe9d376669e35e27692e0266f8e48d720a2ffce",
-      "size": 172216,
+      "sha256": "866c77d5d482532e85798717ef44e5fe54c219fbaf4ae0a5b6ab2ee24db60fe1",
+      "size": 173080,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -3386,8 +3390,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_103a.cubin",
-      "sha256": "a945ed22686883d5b24d7a0e6b3b8111d84812fd97f96986d3bf07d8add59162",
-      "size": 197896,
+      "sha256": "ce64ffa7946d0ee763e583f68b916566db332406f0901cd76b4d42feb31e9fbd",
+      "size": 198656,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -3442,8 +3446,8 @@
       "source": "csrc/qwen4_ops.cu",
       "profile": "exact",
       "file": "cubin/qwen4_ops.sm_100a.cubin",
-      "sha256": "670998ffd552120d83a7b29c7b09bea42eec1a11b6e1de15b8db1c2b919e0b97",
-      "size": 173400,
+      "sha256": "48612746f62e9611538d64b4ea5d648ba7a431c330e4f13a97e17134dc7fba40",
+      "size": 175192,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_norm",
@@ -3510,8 +3514,8 @@
       "source": "csrc/qwen4_ops.cu",
       "profile": "exact",
       "file": "cubin/qwen4_ops.sm_100f.cubin",
-      "sha256": "19ec4401bcc3503867cd691a319ce1d04b1f6af27ab8e3e86f9c4cf8d6c5765f",
-      "size": 173400,
+      "sha256": "c9901cfbeca35c1a56cda5e4de013e30341f966f4b8c47996233332d5964a547",
+      "size": 175192,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_norm",
@@ -3578,8 +3582,8 @@
       "source": "csrc/qwen4_ops.cu",
       "profile": "exact",
       "file": "cubin/qwen4_ops.sm_103a.cubin",
-      "sha256": "77dfbf3d97e31549f72f47e4aea433f521f29a1f1129857a1ad95b9ed0055da9",
-      "size": 210088,
+      "sha256": "8506e5eacd1ececa9e264a329c1fc79fcb75f35ac0e2e37c84d29877e0a8fe10",
+      "size": 211760,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_norm",
@@ -4743,8 +4747,8 @@
     {
       "name": "qwen4_index",
       "file": "fatbin/qwen4_index.fatbin",
-      "sha256": "cb3ed7eb97a4cfde86f457b6cd0f68bf16f18f7654c6b462cefcff1f0e46d9ad",
-      "size": 309576,
+      "sha256": "4dce9c4822219334b58b1b880608f22df416887efe2aca61ee27aee1fecf68ea",
+      "size": 310456,
       "archs": [
         "sm_100a",
         "sm_103a"
@@ -4753,8 +4757,8 @@
     {
       "name": "qwen4_moe",
       "file": "fatbin/qwen4_moe.fatbin",
-      "sha256": "9cbbdf96bff2405c2feac3f15337dee2b08c4e9e54bd13f2a1141da89115260f",
-      "size": 370344,
+      "sha256": "9a2b3d5915e800a52c852ad33fb96a660d012b5118029e5ae16f574bc1b5d530",
+      "size": 371968,
       "archs": [
         "sm_100a",
         "sm_103a"
@@ -4763,8 +4767,8 @@
     {
       "name": "qwen4_ops",
       "file": "fatbin/qwen4_ops.fatbin",
-      "sha256": "559bd67efd7923d772dcef0d912cf306d993fc68e580958fa467599ddbd6244f",
-      "size": 383720,
+      "sha256": "9f50329c78c9b68fa780a970badca71f4411d51740c86b9eb869d401eabe080b",
+      "size": 387184,
       "archs": [
         "sm_100a",
         "sm_103a"

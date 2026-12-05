@@ -3,10 +3,10 @@
 //! Every family's `*_grid` function checks the struct's counts and widths against what its
 //! kernel body is written for and returns the grid: a pure function of the row count and
 //! the widths, tested without a device. The host check (`tests/qwen4_kernels_host.rs`)
-//! runs the bodies over the same grids. A launch over no rows launches nothing.
+//! runs the bodies over the same grids. A launch over no rows launches nothing. Every
+//! launch is a programmatic dependent launch ([`Kernel::launch_dependent`]).
 
 use super::abi::*;
-use crate::launch;
 use crate::{CudaError, Gpu, Kernel, KernelDir, KernelModule, Result};
 
 fn refuse(what: &str) -> CudaError {
@@ -707,6 +707,22 @@ impl Qwen4Index {
     }
 }
 
+/// Launches a Qwen4 entry over `grid` with its parameter struct by value, as a
+/// programmatic dependent launch: its blocks may start while the kernel before it on the
+/// stream finishes, the entry waiting on that grid before it reads anything
+/// (`csrc/qwen4_pdl.cuh`).
+///
+/// # Safety
+///
+/// `kernel` takes a `P` by value; every array `p` names holds what the kernel reads and
+/// writes until the launch completes.
+unsafe fn launch_q4<P: Copy>(gpu: &Gpu, kernel: &Kernel, grid: [u32; 3], p: &P) -> Result<()> {
+    let mut value = *p;
+    let mut args = [(&raw mut value).cast::<std::ffi::c_void>()];
+    // SAFETY: the caller's.
+    unsafe { kernel.launch_dependent(gpu.stream(), grid, &mut args) }
+}
+
 macro_rules! launcher {
     ($(#[$doc:meta])* $name:ident, $kernel:ident, $params:ty, $grid:ident, $rows:expr) => {
         $(#[$doc])*
@@ -722,8 +738,9 @@ macro_rules! launcher {
             if empty(grid, rows(p)) {
                 return Ok(());
             }
-            // SAFETY: the kernel takes `$params` by value, checked by its grid function.
-            unsafe { launch!(gpu, self.$kernel, grid, *p) }
+            // SAFETY: the kernel takes `$params` by value, checked by its grid function;
+            // every Qwen4 entry waits on the grids before it (`csrc/qwen4_pdl.cuh`).
+            unsafe { launch_q4(gpu, &self.$kernel, grid, p) }
         }
     };
 }

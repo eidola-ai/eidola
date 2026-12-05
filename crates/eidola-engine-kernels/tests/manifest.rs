@@ -588,6 +588,46 @@ fn qwen4_kernels_fuse_nothing() {
     }
 }
 
+/// The Qwen4 images are launched with programmatic dependent launch: every entry of
+/// theirs waits on the grids before it as its first statement, and no other source
+/// does (the kernels Qwen4 shares with Qwen3.8 are launched and built as before).
+#[test]
+fn only_qwen4_entries_wait_on_their_predecessor() {
+    let enter = "  q4k::pdl_enter();\n";
+    let mut waiting = 0;
+    for name in ["qwen4_ops.cu", "qwen4_moe.cu", "qwen4_index.cu"] {
+        let src = crate_file(&format!("csrc/{name}"));
+        let entries: Vec<&str> = src.split("extern \"C\" __global__").skip(1).collect();
+        assert!(!entries.is_empty(), "{name}");
+        for e in &entries {
+            let body = &e[e.find(") {\n").unwrap_or_else(|| panic!("{name}: {e}")) + 4..];
+            assert!(
+                body.starts_with(enter),
+                "{name}: an entry that does not wait first: {e}"
+            );
+        }
+        waiting += entries.len();
+    }
+    assert_eq!(waiting, 8 + 6 + 6);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
+    for entry in std::fs::read_dir(&dir).expect("csrc") {
+        let path = entry.expect("csrc entry").path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("qwen4_") && (name.ends_with(".cu") || name == "qwen4_pdl.cuh") {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        assert!(
+            !src.contains("pdl_enter")
+                && !src.contains("griddepcontrol")
+                && !src.contains("qwen4_pdl"),
+            "{name} waits on a predecessor grid"
+        );
+    }
+}
+
 /// The fast profile's attention at head dimension 256: FlashInfer's FA2 (`HMMA`, no
 /// tcgen05), its split instances at query tiles 16 and 64 and the d256 merge.
 #[test]

@@ -7,6 +7,10 @@
 // image's SASS are ptxas's expansions of those; its PTX holds none
 // (`tests/manifest.rs`).
 //
+// Every entry first waits on the grids before it and then releases the
+// kernel after it (`qwen4_pdl.cuh`): the images are launched with
+// programmatic dependent launch.
+//
 // Grids (x, y):
 //
 // - `eidola_qwen4_index_raw`: (⌈dim / 128⌉, rows), a thread an element.
@@ -20,10 +24,12 @@
 //   `eidola_qwen4_index_select`.
 
 #include "eidola_kernel.cuh"
+#include "qwen4_pdl.cuh"
 #include "qwen4_index.cuh"
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_index_raw(const __grid_constant__ Qw4IndexKeyParams p) {
+  q4k::pdl_enter();
   q4k::index_raw_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_index_raw, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
@@ -31,6 +37,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_index_raw, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_index_compress(const __grid_constant__ Qw4IndexKeyParams p) {
+  q4k::pdl_enter();
   q4k::index_compress_thread(p, blockIdx.x * q4k::kBlockThreads + threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_index_compress, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
@@ -38,6 +45,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_index_compress, q4k::kBlockThreads, 1, 1, 0, 1, 
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_index_score(const __grid_constant__ Qw4IndexScoreParams p) {
+  q4k::pdl_enter();
   q4k::index_score_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_index_score, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
@@ -45,6 +53,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_index_score, q4k::kBlockThreads, 1, 1, 0, 1, 1, 
 
 extern "C" __global__ void __launch_bounds__(q4k::kSelectThreads)
     eidola_qwen4_index_select(const __grid_constant__ Qw4IndexSelectParams p) {
+  q4k::pdl_enter();
   __shared__ q4k::SelectShared sh;
   q4k::index_select_block(p, blockIdx.x, ds::Par{}, sh);
 }
@@ -53,6 +62,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_index_select, q4k::kSelectThreads, 1, 1, 0, 1, 1
 
 extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
     eidola_qwen4_attend_list(const __grid_constant__ Qw4AttendListParams p) {
+  q4k::pdl_enter();
   __shared__ q4k::ListAttnShared sh;
   q4k::attend_list_block(p, blockIdx.y, blockIdx.x, ds::Par{}, sh);
 }
@@ -61,6 +71,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_attend_list, q4k::kElementThreads, 1, 1, 0, 1, 1
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_list_pages(const __grid_constant__ Qw4ListPagesParams p) {
+  q4k::pdl_enter();
   __shared__ q4k::ListPagesShared sh;
   q4k::list_pages_block(p, blockIdx.x, ds::Par{}, sh);
 }

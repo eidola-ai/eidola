@@ -16,11 +16,12 @@
 //! - `cipher`: the idle cipher over the DeltaNet part of one state image (30 layers of a
 //!   32 × 128 × 128 f32 state and three 8,192-wide f32 conv rows);
 //! - `host`: that image to and from page-locked host memory;
-//! - `launch_chain`: 600 small launches (one 128-wide row widened to f32 each), each
-//!   after the one before on one stream, queued directly and replayed from a captured
-//!   graph: the cost a launch adds to a step of many small kernels. No launch carries the
-//!   programmatic dependent launch attribute: a dependent kernel must wait on its
-//!   predecessor's grid in its own code for that, which no kernel here does.
+//! - `launch_chain`: 600 small launches, each after the one before on one stream, queued
+//!   directly and replayed from a captured graph: the cost a launch adds to a step of many
+//!   small kernels. Once with a kernel Qwen4 shares with Qwen3.8 (one 128-wide row
+//!   widened to f32), launched plainly (`"pdl":false`), and once with a Qwen4 kernel of
+//!   the same size (128 gate parameters widened), launched as Qwen4 launches every
+//!   kernel, with programmatic dependent launch (`"pdl":true`).
 //!
 //! Wall time of launches queued back to back, the stream drained before and after. The
 //! device is opened from the crate's root modules (`GpuMemory`, `DeltaNetKernels`,
@@ -46,6 +47,8 @@ use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen::abi::WidenParams;
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen::kernels::QwenKernels;
+use eidola_engine_cuda::qwen4::abi::DnWidenParams;
+use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
 use eidola_engine_cuda::{KernelDir, KernelModule};
 
 /// Key heads, value heads and their width in a DeltaNet layer.
@@ -402,6 +405,45 @@ fn launch_chain(dir: &KernelDir, it: u32) {
     let replay = run(&mut || dev.replay(graph.as_ref()).unwrap_or_else(|e| fail(e)));
     println!(
         "{{\"bench\":\"launch_chain\",\"launches\":{CHAIN},\"pdl\":false,\"eager_us_per_launch\":{:.3},\"graph_us_per_launch\":{:.3}}}",
+        eager * 1e6 / CHAIN as f64,
+        replay * 1e6 / CHAIN as f64
+    );
+    drop(graph);
+    let q4 = eidola_engine_cuda::qwen4::cuda::open(0, dir).unwrap_or_else(|e| fail(e));
+    let (a_log, _ka) = q4.alloc(128 * 2).unwrap_or_else(|e| fail(e));
+    let (dt, _kd) = q4.alloc(128 * 2).unwrap_or_else(|e| fail(e));
+    let (ea, _ke) = q4.alloc(128 * 4).unwrap_or_else(|e| fail(e));
+    let (df, _kf) = q4.alloc(128 * 4).unwrap_or_else(|e| fail(e));
+    let wp = DnWidenParams {
+        a_log,
+        dt_bias: dt,
+        exp_a_log: ea,
+        dt_bias_f32: df,
+        heads: 128,
+        reserved: 0,
+    };
+    let mut chain = || -> eidola_engine_cuda::Result<()> {
+        for _ in 0..CHAIN {
+            // SAFETY: 128 BF16 values of each in, 128 f32 of each out.
+            unsafe { q4.q4_dn_widen(&wp)? };
+        }
+        Ok(())
+    };
+    let run = |f: &mut dyn FnMut()| {
+        f();
+        q4.synchronize().unwrap_or_else(|e| fail(e));
+        let t = Instant::now();
+        for _ in 0..it {
+            f();
+        }
+        q4.synchronize().unwrap_or_else(|e| fail(e));
+        t.elapsed().as_secs_f64() / f64::from(it)
+    };
+    let eager = run(&mut || chain().unwrap_or_else(|e| fail(e)));
+    let graph = q4.capture(&mut chain).unwrap_or_else(|e| fail(e));
+    let replay = run(&mut || q4.replay(graph.as_ref()).unwrap_or_else(|e| fail(e)));
+    println!(
+        "{{\"bench\":\"launch_chain\",\"launches\":{CHAIN},\"pdl\":true,\"eager_us_per_launch\":{:.3},\"graph_us_per_launch\":{:.3}}}",
         eager * 1e6 / CHAIN as f64,
         replay * 1e6 / CHAIN as f64
     );
