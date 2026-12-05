@@ -7,7 +7,8 @@
 //! - `dn_rec`: one DeltaNet layer's recurrence (16 key heads, 32 value heads of 128) in
 //!   both forms (`general`, `short`): 1 to 256 rows of one position, 1 and 64 rows with a
 //!   fold of 0 to 9 positions before 4 outputs, one row prefilling 256 and 2,048
-//!   positions, and 64 rows each prefilling 1,760 positions of their own;
+//!   positions, and 64 rows each prefilling 1,760; every row reads and writes positions
+//!   of its own;
 //! - `fa2`: one attention layer's FA2 decode launch (and its merge) at the released heads
 //!   (16 query, 2 KV, 256 wide; pages of 256 positions) split at
 //!   `fa2_d256::SPLIT_KEYS`: 1 to 256 rows of one query (`decode`) and of four
@@ -178,26 +179,26 @@ fn dn_rec(mem: &GpuMemory, dn: &DeltaNetKernels, it: u32, keep: &mut Vec<Box<dyn
     // SAFETY: the decay array.
     unsafe { mem.upload(alpha, &al) }.unwrap_or_else(|e| fail(e));
     let states = alloc(mem, 256 * state, keep);
-    // (rows, fold, outputs, whether each row reads positions of its own).
-    for (rows, fold, outs, own) in [
-        (1u32, 0u32, 1u32, false),
-        (8, 0, 1, false),
-        (64, 0, 1, false),
-        (128, 0, 1, false),
-        (256, 0, 1, false),
-        (1, 0, 4, false),
-        (1, 9, 4, false),
-        (64, 3, 4, false),
-        (64, 9, 4, false),
-        (1, 0, 256, false),
-        (1, 0, 2048, false),
-        (64, 0, 1760, true),
+    // (rows, fold, outputs); each row reads and writes positions of its own.
+    for (rows, fold, outs) in [
+        (1u32, 0u32, 1u32),
+        (8, 0, 1),
+        (64, 0, 1),
+        (128, 0, 1),
+        (256, 0, 1),
+        (1, 0, 4),
+        (1, 9, 4),
+        (64, 3, 4),
+        (64, 9, 4),
+        (1, 0, 256),
+        (1, 0, 2048),
+        (64, 0, 1760),
     ] {
         let seqs: Vec<DnSeq> = (0..rows)
             .map(|r| DnSeq {
                 src: states + u64::from(r) * state as u64,
                 live: states + u64::from(r) * state as u64,
-                first: if own { r * (fold + outs) } else { 0 },
+                first: r * (fold + outs),
                 count: fold + outs,
                 out_from: fold,
                 live_after: fold + 1,
