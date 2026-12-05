@@ -25,7 +25,7 @@ where
 }
 
 fn open(config_dir: &std::path::Path, data_dir: &std::path::Path) -> AppCore {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let client = reqwest::Client::builder().build().expect("client");
     AppCore::with_test_http_client(config_dir.to_path_buf(), data_dir.to_path_buf(), client)
         .expect("open core")

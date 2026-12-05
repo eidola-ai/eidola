@@ -248,7 +248,7 @@ enum Pkcs11Command {
 fn main() -> Result<()> {
     // Install the pure-Rust rustls crypto provider, matching the rest of
     // the workspace's TLS choice. Idempotent across re-installs.
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
 
     let cli = Cli::parse();
 

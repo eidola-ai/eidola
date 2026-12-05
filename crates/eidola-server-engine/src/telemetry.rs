@@ -723,7 +723,7 @@ fn tls_config() -> rustls::ClientConfig {
 
 /// Installs the process's TLS crypto provider (pure Rust, as the gateway's), once.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
 }
 
 #[cfg(test)]

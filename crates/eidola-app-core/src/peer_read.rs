@@ -294,7 +294,7 @@ mod tests {
     }
 
     async fn get(addr: std::net::SocketAddr) -> crate::transport::Response {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         reqwest::Client::builder()
             .build()
             .expect("client")

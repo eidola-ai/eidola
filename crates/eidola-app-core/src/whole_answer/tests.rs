@@ -169,7 +169,7 @@ async fn serving_once(
         let _ = socket.write_all(&body).await;
         let _ = socket.shutdown().await;
     });
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     reqwest::Client::builder()
         .build()
         .unwrap()

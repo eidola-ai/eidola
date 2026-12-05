@@ -1202,7 +1202,7 @@ fn a_refresh_never_undoes_a_preset_set_while_it_fetched() {
 #[test]
 fn socks_is_refused_where_the_core_cannot_carry_it() {
     run(|| {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = tempfile::tempdir().expect("tempdir");
         let core = AppCore::with_host_network(
             dir.path().to_path_buf(),

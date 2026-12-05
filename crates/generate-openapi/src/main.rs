@@ -5,7 +5,7 @@
 //! Used by the build system to check and regenerate the committed files.
 
 fn main() {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
 
     // Build each full router so OpenApiRouter collects paths from handler annotations.
     let spec = match std::env::args().nth(1).as_deref() {

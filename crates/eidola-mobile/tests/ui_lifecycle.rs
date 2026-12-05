@@ -170,7 +170,7 @@ type Unanswered<T> = futures_util::future::LocalBoxFuture<'static, Result<T, Str
 fn stores(cx: &mut TestAppContext, model: &Model) -> (Stores, tempfile::TempDir) {
     // The core's runtime is real: declare it to the test scheduler.
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).unwrap();
     let config = DevConfig {

@@ -1,10 +1,11 @@
 //! The TLS client configurations this crate connects with.
 //!
 //! An attested connection uses its own provider, independent of the process
-//! default: TLS 1.3 only, ECDHE on secp384r1 only, and the server's
-//! CertificateVerify accepted only as `ecdsa_secp384r1_sha384`. An enclave
-//! that cannot complete that handshake is refused; nothing falls back to a
-//! weaker group, version or signature. The certificate chain is still
+//! default: TLS 1.3 only; the key exchanges `SecP384r1MLKEM1024`, then
+//! `X25519MLKEM768`, then plain `secp384r1` (never a 256-bit curve alone);
+//! and the server's CertificateVerify accepted only as
+//! `ecdsa_secp384r1_sha384`. An enclave that cannot complete such a handshake
+//! is refused; nothing falls back to a weaker group, version or signature. The certificate chain is still
 //! verified with every WebPKI algorithm the provider has, because public CAs
 //! sign enclave leaves with RSA.
 //!
@@ -12,9 +13,9 @@
 
 use std::sync::{Arc, OnceLock};
 
+use rustls::SignatureScheme;
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{SignatureVerificationAlgorithm, alg_id};
-use rustls::{NamedGroup, SignatureScheme};
 
 use crate::Error;
 
@@ -25,18 +26,14 @@ type SchemeMapping = (
 
 /// The rustls provider every attested connection is made with.
 pub(crate) fn attested_provider() -> CryptoProvider {
-    let base = rustls_rustcrypto::provider();
+    let base = eidola_tls::provider();
     CryptoProvider {
         cipher_suites: base
             .cipher_suites
             .into_iter()
             .filter(|suite| suite.version() == &rustls::version::TLS13)
             .collect(),
-        kx_groups: base
-            .kx_groups
-            .into_iter()
-            .filter(|group| group.name() == NamedGroup::secp384r1)
-            .collect(),
+        kx_groups: eidola_tls::attested_kx_groups(),
         signature_verification_algorithms: WebPkiSupportedAlgorithms {
             all: base.signature_verification_algorithms.all,
             mapping: p384_handshake_signatures(),
@@ -51,9 +48,7 @@ pub(crate) fn attested_provider() -> CryptoProvider {
 fn p384_handshake_signatures() -> &'static [SchemeMapping] {
     static MAPPING: OnceLock<Vec<SchemeMapping>> = OnceLock::new();
     MAPPING.get_or_init(|| {
-        let all = rustls_rustcrypto::provider()
-            .signature_verification_algorithms
-            .all;
+        let all = eidola_tls::provider().signature_verification_algorithms.all;
         all.iter()
             .position(|alg| {
                 alg.public_key_alg_id() == alg_id::ECDSA_P384
@@ -101,13 +96,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attested_provider_offers_only_secp384r1() {
-        let groups: Vec<_> = attested_provider()
+    fn attested_provider_offers_the_hybrids_then_secp384r1() {
+        let groups: Vec<u16> = attested_provider()
             .kx_groups
             .iter()
-            .map(|g| g.name())
+            .map(|g| u16::from(g.name()))
             .collect();
-        assert_eq!(groups, [NamedGroup::secp384r1]);
+        assert_eq!(
+            groups,
+            [
+                eidola_tls::SECP384R1_MLKEM1024,
+                eidola_tls::X25519_MLKEM768,
+                u16::from(rustls::NamedGroup::secp384r1)
+            ]
+        );
     }
 
     #[test]

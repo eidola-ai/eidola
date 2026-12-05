@@ -376,7 +376,7 @@ impl Upstream {
     /// An upstream with a plain client, for tests of ranking.
     #[cfg(test)]
     pub(crate) fn fixture(base_url: &str) -> Self {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         Self::new(
             placement::Placement {
                 deployment: String::new(),
