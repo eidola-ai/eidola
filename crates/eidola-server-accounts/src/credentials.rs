@@ -13,7 +13,7 @@
 //! is authorized afresh from it under the key this server holds then, so a
 //! rotated authorization key strands no issuance already paid for.
 
-use anonymous_credit_tokens::{IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar};
+use anonymous_credits::p384::{IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar};
 use axum::Json;
 use axum::extract::State;
 use eidola_common::issuance_authorization::{

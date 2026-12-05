@@ -1039,7 +1039,7 @@
           },
           "public_key": {
             "type": "string",
-            "description": "Base64url-encoded CBOR public key (compressed Ristretto255 point)."
+            "description": "Base64url-encoded CBOR public key (compressed SEC1 P-384 point)."
           }
         }
       },

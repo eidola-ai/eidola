@@ -53,7 +53,7 @@ pub mod engine;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anonymous_credit_tokens::{
+use anonymous_credits::p384::{
     IssuanceRequest, Params, PrivateKey, Scalar, SpendProof, credit_to_scalar, scalar_to_credit,
 };
 use base64::Engine;
@@ -1486,7 +1486,7 @@ impl MockServer {
                 tokens
                     .iter()
                     .filter_map(|token| Presented::from_token(token))
-                    .map(|input| hex::encode(input.proof.nullifier().as_bytes()))
+                    .map(|input| hex::encode(input.proof.nullifier().to_bytes()))
                     .collect()
             })
             .collect()
@@ -1910,8 +1910,8 @@ impl Issuer {
         ctx.extend_from_slice(ISSUER_NAME.as_bytes());
         ctx.extend_from_slice(ORIGIN_INFO.as_bytes());
         ctx.extend_from_slice(&key_hash);
-        let ctx_hash: [u8; 32] = Sha256::digest(&ctx).into();
-        let request_context_scalar = Scalar::from_bytes_mod_order(ctx_hash);
+        let request_context_scalar =
+            anonymous_credits::p384::scalar_from_digest(&Sha256::digest(&ctx).into());
         Self {
             key,
             params,
@@ -1954,7 +1954,7 @@ impl Issuer {
     /// spend) arrived with, and say whether `key` is the one on record: what
     /// decides whether the real server's stored copy opens.
     fn spend_key_matches(&self, proof: &SpendProof<ACT_L>, key: [u8; 32]) -> bool {
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let mut keys = self.spend_keys.lock().unwrap();
         *keys.entry(nullifier).or_insert(key) == key
     }
@@ -1967,7 +1967,7 @@ impl Issuer {
         for input in inputs {
             let part = input.share().unwrap_or(0).min(left);
             left -= part;
-            charges.insert(input.proof.nullifier().as_bytes().to_vec(), part);
+            charges.insert(input.proof.nullifier().to_bytes().to_vec(), part);
         }
     }
 
@@ -1978,7 +1978,7 @@ impl Issuer {
         self.refused_charges
             .lock()
             .unwrap()
-            .get(input.proof.nullifier().as_bytes().as_slice())
+            .get(input.proof.nullifier().to_bytes().as_slice())
             .copied()
             .unwrap_or(REQUEST_FEE)
     }
@@ -2648,7 +2648,7 @@ async fn handle_conn(
             }
             if inputs.len() == 2
                 && inputs[0].key_id == inputs[1].key_id
-                && inputs[0].proof.nullifier().as_bytes() == inputs[1].proof.nullifier().as_bytes()
+                && inputs[0].proof.nullifier().to_bytes() == inputs[1].proof.nullifier().to_bytes()
             {
                 return write_json(&mut stream, 400, &error_body("one credential twice")).await;
             }

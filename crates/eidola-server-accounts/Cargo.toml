@@ -22,7 +22,7 @@ eidola-billing = { path = "../eidola-billing" }
 # amount must fit.
 eidola-common = { path = "../eidola-common", features = ["issuance-authorization", "spend-credentials"] }
 # Checking an issuance request parses, and its amount fits, before debiting.
-anonymous-credit-tokens = "0.4"
+anonymous-credits = { path = "../anonymous-credits" }
 
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
