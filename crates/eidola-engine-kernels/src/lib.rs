@@ -119,6 +119,11 @@ pub struct Cubin {
     /// Count of tensor-core instructions in the SASS, by opcode family
     /// (`UTC*` is tcgen05, `HMMA` is `mma.sync`).
     pub mma_sass: BTreeMap<String, u64>,
+    /// Count of the grid-dependency instructions in the SASS: `ACQBULK`
+    /// (`griddepcontrol.wait`) and `PREEXIT` (`griddepcontrol.launch_dependents`).
+    /// An image launched as a programmatic dependent launch must wait.
+    #[serde(default)]
+    pub grid_sass: BTreeMap<String, u64>,
     /// For a source built without multiply-add contraction (`--fmad=false`
     /// among its flags), what its PTX and SASS show of it.
     #[serde(default)]

@@ -165,6 +165,19 @@ impl KernelModule {
         check_entry(self.cubin, image, None)
     }
 
+    /// Refuse unless this image waits on the grids before it (its SASS holds
+    /// `griddepcontrol.wait`, the manifest's `grid_sass`): what launching it as a
+    /// programmatic dependent launch needs.
+    pub fn expect_waits(&self) -> Result<()> {
+        if self.cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) == 0 {
+            return Err(CudaError::new(format!(
+                "{} {} never waits on the grids before it",
+                self.cubin.name, self.cubin.arch
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolve `symbol` of image `image`, refused for any other image or
     /// entry: what a typed launch wrapper takes its kernel from.
     pub fn bound_kernel(&self, image: &str, symbol: &str) -> Result<Kernel> {

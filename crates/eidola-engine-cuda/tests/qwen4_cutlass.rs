@@ -3,9 +3,11 @@
 //! On a device, for the device's own image and the family image:
 //!
 //! - `fast_bf16_configs_agree`: the BF16-output GEMM gives every element the f32 GEMM's
-//!   value rounded to BF16, for a row alone and in a batch; and the split BF16 GEMM at each
+//!   value rounded to BF16, for a row alone and in a batch; the split BF16 GEMM at each
 //!   projection's split gives, in each part, the unsplit f32 GEMM over that range of K, so
-//!   its consumer's sum in split order is a pure function of the row.
+//!   its consumer's sum in split order is a pure function of the row; and Qwen4's build
+//!   of the f32 instance, launched dependent, gives the shared one's bytes, unsplit and
+//!   split.
 //! - `fast_moe_configs_agree`: over routings with one row in an expert, 300 rows in one
 //!   expert, empty experts and every count of rows sharing a tile, the grouped FP8 GEMM
 //!   gives each routed row the bits the dense swapped GEMM (32-row tile) gives that row
@@ -32,6 +34,7 @@ use eidola_engine_cuda::mimo::gemm_grouped::{
 };
 use eidola_engine_cuda::mimo::support::EXPERTS;
 use eidola_engine_cuda::qwen4::abi::{MoeGroupsParams, STATUS_BAD_GROUPS};
+use eidola_engine_cuda::qwen4::cuda::BF16_IMAGE;
 use eidola_engine_cuda::qwen4::cutlass::{
     EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind, counts_of_ends, groups_params,
 };
@@ -744,7 +747,13 @@ fn fast_bf16_configs_agree() {
     for &arch in &su.archs {
         let f32_module = module(gpu, &su.dir, "cutlass_bf16_gemm", arch);
         let f32_gemm = Gemm::from_module(GemmKind::Bf16, &f32_module).unwrap();
+        // Qwen4's build of the instance, launched dependent: the shared one's bits.
+        let own_module = module(gpu, &su.dir, BF16_IMAGE, arch);
+        let own_gemm =
+            Gemm::dependent_from_module(GemmKind::Bf16, &own_module, BF16_IMAGE).unwrap();
         let split = Gemm::from_module(GemmKind::Bf16Split(1), &f32_module).unwrap();
+        let own_split =
+            Gemm::dependent_from_module(GemmKind::Bf16Split(1), &own_module, BF16_IMAGE).unwrap();
         let out_gemm = Gemm::from_module(
             GemmKind::Bf16Out,
             &module(gpu, &su.dir, "cutlass_bf16_gemm_bf16out", arch),
@@ -785,6 +794,19 @@ fn fast_bf16_configs_agree() {
             };
             // SAFETY: `rows_max` rows of A, `np` of B, `rows_max · np` outputs.
             unsafe { f32_gemm.launch(gpu, &args) }.unwrap();
+            let (own_i, own_addr) = mem.put(&vec![0u8; rows_max * np * 4]);
+            // SAFETY: as above, into a buffer of its own.
+            unsafe {
+                own_gemm.launch(
+                    gpu,
+                    &GemmArgs {
+                        d: own_addr,
+                        ..args
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(mem.read(own_i), mem.read(d_i), "Qwen4's build, {n} x {k}");
             let d = read_f32(&mem.read(d_i));
             (0..rows_max)
                 .flat_map(|r| d[r * np..r * np + n].to_vec())
@@ -859,6 +881,20 @@ fn fast_bf16_configs_agree() {
                 // SAFETY: `rows` rows of A from `first`, the weight, `splits` arrays of
                 // `rows · n` f32.
                 unsafe { split.launch_splits(gpu, splits, &args) }.unwrap();
+                let (own_i, own_addr) = mem.put(&vec![SENTINEL; s * rows * nu * 4]);
+                // SAFETY: as above, into a buffer of its own.
+                unsafe {
+                    own_split.launch_splits(
+                        gpu,
+                        splits,
+                        &GemmArgs {
+                            d: own_addr,
+                            ..args
+                        },
+                    )
+                }
+                .unwrap();
+                assert_eq!(mem.read(own_i), mem.read(d_i), "Qwen4's split build");
                 let want: Vec<f32> = parts
                     .iter()
                     .flat_map(|p| p[first * nu..(first + rows) * nu].to_vec())

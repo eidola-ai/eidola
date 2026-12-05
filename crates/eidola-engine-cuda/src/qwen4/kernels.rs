@@ -597,6 +597,8 @@ impl Qwen4Ops {
 
     pub fn from_module(m: KernelModule) -> Result<Qwen4Ops> {
         let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
         Ok(Qwen4Ops {
             ngram_gather: bound::<NgramGatherParams>(
                 &m,
@@ -643,6 +645,8 @@ impl Qwen4Moe {
 
     pub fn from_module(m: KernelModule) -> Result<Qwen4Moe> {
         let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
         Ok(Qwen4Moe {
             route: bound::<RouteParams>(&m, i, "eidola_qwen4_route", ROUTE_THREADS)?,
             quant_gather: bound::<QuantGatherParams>(
@@ -697,6 +701,8 @@ impl Qwen4Index {
 
     pub fn from_module(m: KernelModule) -> Result<Qwen4Index> {
         let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
         Ok(Qwen4Index {
             index_raw: bound::<IndexKeyParams>(&m, i, "eidola_qwen4_index_raw", BLOCK_THREADS)?,
             index_compress: bound::<IndexKeyParams>(
