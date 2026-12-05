@@ -13,6 +13,7 @@
 //! a query's bits are a function of its list alone.
 
 use super::super::fa2_d256::{Fa2Args, SPLIT_KEYS};
+use super::abi::{AttendPagesParams, ListPagesParams};
 use crate::mimo::attention::AttnLayer;
 use crate::{CudaError, Result};
 
@@ -42,7 +43,9 @@ pub fn partials_per_query(list_cap: u32) -> u32 {
 /// `page_size` positions is written once, at `indices[indptr[r] + i]` for the `i`-th
 /// page the keys enter: page `(b · layers · 2 · block_size + o) / page_size` for the
 /// position at offset `o` of block `b`, the layer folded into the view's base
-/// ([`list_layer`]).
+/// ([`list_layer`]). A list the selection does not write, a position the table does not
+/// map, or a page count other than the request's raises the index status at `status`
+/// and writes none of that query's pages.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListPagesArgs {
@@ -60,6 +63,31 @@ pub struct ListPagesArgs {
     pub page_size: u32,
     pub block_size: u32,
     pub layers: u32,
+    pub status: u64,
+}
+
+impl ListPagesArgs {
+    /// The `eidola_qwen4_list_pages` launch of these pages.
+    pub fn params(&self) -> ListPagesParams {
+        let a = *self;
+        ListPagesParams {
+            groups: a.groups,
+            counts: a.counts,
+            positions: a.positions,
+            tables: a.tables,
+            indptr: a.indptr,
+            indices: a.indices,
+            rows: a.rows,
+            list_stride: a.list_stride,
+            table_stride: a.table_stride,
+            group: a.group,
+            key_off: a.key_off,
+            page_size: a.page_size,
+            block_size: a.block_size,
+            layers: a.layers,
+            status: a.status,
+        }
+    }
 }
 
 /// The fast profile's attention over the lists ([`crate::qwen4::device::Qwen4Kernels::q4_fa2`]):
@@ -93,6 +121,37 @@ pub struct PagesAttnArgs {
     pub scale: f32,
     pub pool_rows: u64,
     pub gather: Gather,
+}
+
+impl PagesAttnArgs {
+    /// The `eidola_qwen4_attend_pages` launch of `rows` rows from row `first`, its
+    /// scores in `gather.scores`.
+    pub fn params(&self, first: u32, rows: u32) -> AttendPagesParams {
+        let (p, l) = (self, &self.layer);
+        let row = u64::from(p.q_heads) * u64::from(p.head_dim) * 2;
+        AttendPagesParams {
+            q: p.q + u64::from(first) * row,
+            o: p.o + u64::from(first) * row,
+            k_base: l.k_base,
+            v_base: l.v_base,
+            indptr: p.indptr + 4 * u64::from(first),
+            indices: p.indices,
+            last_page_len: p.last_page_len + 4 * u64::from(first),
+            scores: p.gather.scores,
+            status: p.status,
+            pool_rows: p.pool_rows,
+            rows,
+            q_heads: p.q_heads,
+            kv_heads: l.num_kv_heads,
+            head_dim: p.head_dim,
+            k_page_stride: l.k_page_stride,
+            v_page_stride: l.v_page_stride,
+            page_size: l.page_size,
+            list_cap: p.list_cap,
+            scale: p.scale,
+            reserved: 0,
+        }
+    }
 }
 
 /// A GPU's interim scratch for [`PagesAttnArgs`] until a kernel reads the pages in

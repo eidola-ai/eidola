@@ -1766,6 +1766,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             page_size: l.page_size,
             block_size: bs,
             layers: pool.layers,
+            status: self.status_addr(),
         };
         let view_layer = list_layer(
             pool.data.addr,

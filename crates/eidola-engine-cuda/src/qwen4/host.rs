@@ -18,7 +18,7 @@ use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::*;
-use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_pages};
+use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::mimo::attention::AttnLayer;
 use crate::mimo::engine_ops::{expert_placement, permute_grid};
 use crate::mimo::gemm::GemmKind;
@@ -260,31 +260,11 @@ impl Qwen4Kernels for HostDevice {
         0
     }
     unsafe fn q4_list_pages(&self, p: &ListPagesArgs) -> Result<()> {
-        if self.record(p, |d, p| unsafe { d.q4_list_pages(p) }) {
+        if p.rows == 0 {
             return Ok(());
         }
-        self.nested("q4_list_pages", p, || {
-            let rows = p.rows as usize;
-            // SAFETY: the caller's arrays.
-            unsafe {
-                let indptr = std::slice::from_raw_parts(p.indptr as *const u32, rows + 1);
-                list_pages(
-                    p,
-                    std::slice::from_raw_parts(
-                        p.groups as *const i32,
-                        rows * p.list_stride as usize,
-                    ),
-                    std::slice::from_raw_parts(p.counts as *const u32, rows),
-                    std::slice::from_raw_parts(p.positions as *const u32, rows),
-                    std::slice::from_raw_parts(
-                        p.tables as *const i32,
-                        rows * p.table_stride as usize,
-                    ),
-                    indptr,
-                    std::slice::from_raw_parts_mut(p.indices as *mut u32, indptr[rows] as usize),
-                )
-            }
-        })
+        let params = p.params();
+        self.run("qwen4_list_pages", &params, list_pages_grid(&params))
     }
     /// The pass checked as a GPU would launch it, then every request's queries through
     /// the exact attention, each over its keys gathered from the request's pages in order.
@@ -351,41 +331,15 @@ impl Qwen4Kernels for HostDevice {
     fn q4_graphs(&self) -> bool {
         true
     }
+    /// The exact core over every row's pages in place, as many rows a launch as the
+    /// scores scratch holds.
     unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()> {
-        if self.record(p, |d, p| unsafe { d.q4_attend_pages(p) }) {
-            return Ok(());
+        let chunk = p.gather.rows.max(1);
+        for first in (0..p.rows).step_by(chunk as usize) {
+            let params = p.params(first, chunk.min(p.rows - first));
+            self.run("qwen4_attend_pages", &params, attend_pages_grid(&params))?;
         }
-        self.nested("q4_attend_pages", p, || {
-            let rows = p.rows as usize;
-            // SAFETY: the caller's arrays.
-            let (indptr, last) = unsafe {
-                (
-                    std::slice::from_raw_parts(p.indptr as *const u32, rows + 1),
-                    std::slice::from_raw_parts(p.last_page_len as *const u32, rows),
-                )
-            };
-            let one = One {
-                q: p.q,
-                o: p.o,
-                q_heads: p.q_heads,
-                head_dim: p.head_dim,
-                scale: p.scale,
-            };
-            for r in 0..rows {
-                let (lo, hi) = (indptr[r] as usize, indptr[r + 1] as usize);
-                if hi == lo {
-                    return Err(CudaError::new(format!("row {r} attends to no keys")));
-                }
-                // SAFETY: the row's pages.
-                let pages = unsafe {
-                    std::slice::from_raw_parts((p.indices as *const u32).add(lo), hi - lo)
-                };
-                let kl = (hi - lo - 1) * p.layer.page_size as usize + last[r] as usize;
-                // SAFETY: the row's query and pages.
-                unsafe { attend_one(self, &one, &p.layer, r as u64, pages, kl)? };
-            }
-            Ok(())
-        })
+        Ok(())
     }
 }
 
