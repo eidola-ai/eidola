@@ -10,9 +10,13 @@
 //!   positions, and 64 rows each prefilling 1,760; every row reads and writes positions
 //!   of its own;
 //! - `fa2`: one attention layer's FA2 decode launch (and its merge) at the released heads
-//!   (16 query, 2 KV, 256 wide; pages of 256 positions) split at
-//!   `fa2_d256::SPLIT_KEYS`: 1 to 256 rows of one query (`decode`) and of four
-//!   (`drafted`: a host token and three drafts), each row at 1,024, 2,051 and 8,192 keys;
+//!   (16 query, 2 KV, 256 wide): 1 to 256 rows of one query (`decode`) and of four
+//!   (`drafted`: a host token and three drafts), pages of 256 positions, each row at
+//!   1,024, 2,051 and 8,192 keys; and 1 to 256 rows of one query over a selection's
+//!   list view (`list`: pages of four positions, every other block's), at 1,024 and
+//!   2,052 keys (the budget's 512 groups and an open one). Each split at
+//!   `fa2_d256::SPLIT_KEYS` (Qwen3.8's), 256 keys, `fa2_d256::LIST_SPLIT_KEYS` (Qwen4's
+//!   lists) and one 64-key tile;
 //! - `cipher`: the idle cipher over the DeltaNet part of one state image (30 layers of a
 //!   32 × 128 × 128 f32 state and three 8,192-wide f32 conv rows);
 //! - `host`: that image to and from page-locked host memory;
@@ -37,7 +41,8 @@ use eidola_engine_cuda::deltanet::{
 };
 use eidola_engine_cuda::device::Gpu;
 use eidola_engine_cuda::fa2_d256::{
-    self, Fa2Args, Fa2D256, HEAD_DIM, MAX_TILE, PARTIAL_BYTES_PER_HEAD, SPLIT_KEYS, pass_words,
+    self, Fa2Args, Fa2D256, HEAD_DIM, LIST_SPLIT_KEYS, MAX_TILE, PARTIAL_BYTES_PER_HEAD,
+    SPLIT_KEYS, pass_words,
 };
 use eidola_engine_cuda::memory::{DeviceMemory, GpuMemory};
 use eidola_engine_cuda::mimo::attention::{
@@ -262,6 +267,9 @@ fn dn_rec(mem: &GpuMemory, dn: &DeltaNetKernels, it: u32, keep: &mut Vec<Box<dyn
 /// One FA2 decode launch of an attention layer as a rung makes it (`PassCaps` for its
 /// rows, a fixed grid walking the work list, the merge), over KV pages of zeros: the
 /// kernels' time does not depend on the values.
+/// The smallest split the FA2 cases time: one 64-key tile.
+const MIN_SPLIT: u32 = 64;
+
 fn fa2_decode(mem: &GpuMemory, attn: &Fa2D256, it: u32, keep: &mut Vec<Box<dyn Any>>) {
     let (hq, hk) = ATTN_HEADS;
     let bs = 256u32;
@@ -283,7 +291,7 @@ fn fa2_decode(mem: &GpuMemory, attn: &Fa2D256, it: u32, keep: &mut Vec<Box<dyn A
         .collect();
     // SAFETY: `hq` f32 of the allocation just made.
     unsafe { mem.upload(sink, &inf) }.unwrap_or_else(|e| fail(e));
-    let most_partials = max_rows * max_queries * max_ctx.div_ceil(SPLIT_KEYS);
+    let most_partials = max_rows * max_queries * max_ctx.div_ceil(MIN_SPLIT);
     let part_v = alloc(
         mem,
         most_partials as usize * hq as usize * HEAD_DIM as usize * 2,
@@ -302,66 +310,97 @@ fn fa2_decode(mem: &GpuMemory, attn: &Fa2D256, it: u32, keep: &mut Vec<Box<dyn A
         window_left: -1,
         sink,
     };
-    for (form, queries) in [("decode", 1u32), ("drafted", max_queries)] {
-        for rows in [1u32, 8, 32, 64, 128, 256] {
-            for ctx in [1024u32, 2051, 8192] {
-                let pages = ctx.div_ceil(bs);
-                let requests: Vec<AttnRequest> = (0..rows)
-                    .map(|r| AttnRequest {
-                        q_start: r * queries,
-                        qo_len: queries,
-                        pages: (r * pages..(r + 1) * pages).collect(),
-                        kv_start: 0,
-                        kv_len: ctx,
-                    })
-                    .collect();
-                let caps = PassCaps::with_split_keys(
-                    Reduction::Split,
-                    rows,
-                    queries,
-                    hq / hk,
-                    bs,
-                    pages,
-                    ctx,
-                    MAX_TILE,
-                    SPLIT_KEYS,
-                )
-                .unwrap_or_else(|e| fail(e));
-                let plan = HostPlan::with_split_keys(
-                    &requests,
-                    hq / hk,
-                    bs,
-                    Reduction::Split,
-                    most_partials,
-                    MAX_TILE,
-                    SPLIT_KEYS,
-                )
-                .unwrap_or_else(|e| fail(e));
-                let (table, view) = pass_words(&plan, 0, &caps, words).unwrap_or_else(|e| fail(e));
-                // SAFETY: the table fits the 16 MiB just made.
-                unsafe { mem.upload(words, &bytes_of(&table)) }.unwrap_or_else(|e| fail(e));
-                let a = Fa2Args {
-                    view,
-                    layer,
-                    num_qo_heads: hq,
-                    q,
-                    o,
-                    partials: Partials {
-                        v: part_v,
-                        s: part_s,
-                        rows: most_partials,
-                        heads: hq,
-                    },
-                    scale: 1.0 / 16.0,
-                };
-                // SAFETY: the plan's pages lie in the pool; the buffers hold its rows.
-                let t = time(mem, it, || {
-                    unsafe { attn.run(mem.gpu(), &a) }.unwrap_or_else(|e| fail(e))
-                });
-                println!(
-                    "{{\"bench\":\"fa2\",\"form\":\"{form}\",\"rows\":{rows},\"keys\":{ctx},\"split_keys\":{SPLIT_KEYS},\"us\":{:.1}}}",
-                    t * 1e6
-                );
+    // The list view: pages of four positions, a page `p` the K plane rows `4p ..`, its V
+    // rows a plane later; a row's pages walk the K planes of its own blocks.
+    let list_ps = 4u32;
+    let list_layer = AttnLayer {
+        k_page_stride: list_ps * hk * HEAD_DIM,
+        v_page_stride: list_ps * hk * HEAD_DIM,
+        page_size: list_ps,
+        ..layer
+    };
+    let per_block = bs / list_ps;
+    let list_page = |r: u32, k: u32| {
+        let block = r * max_ctx.div_ceil(bs) + k / per_block;
+        block * 2 * per_block + k % per_block
+    };
+    let forms: [(&str, u32, &[u32]); 3] = [
+        ("decode", 1, &[1024, 2051, 8192]),
+        ("drafted", max_queries, &[1024, 2051, 8192]),
+        ("list", 1, &[1024, 2052]),
+    ];
+    for (form, queries, ctxs) in forms {
+        let (ps, layer) = if form == "list" {
+            (list_ps, list_layer)
+        } else {
+            (bs, layer)
+        };
+        for split in [SPLIT_KEYS, 256, LIST_SPLIT_KEYS, MIN_SPLIT] {
+            for rows in [1u32, 8, 32, 64, 128, 256] {
+                for &ctx in ctxs {
+                    let pages = ctx.div_ceil(ps);
+                    let requests: Vec<AttnRequest> = (0..rows)
+                        .map(|r| AttnRequest {
+                            q_start: r * queries,
+                            qo_len: queries,
+                            pages: if form == "list" {
+                                (0..pages).map(|k| list_page(r, k)).collect()
+                            } else {
+                                (r * pages..(r + 1) * pages).collect()
+                            },
+                            kv_start: 0,
+                            kv_len: ctx,
+                        })
+                        .collect();
+                    let caps = PassCaps::with_split_keys(
+                        Reduction::Split,
+                        rows,
+                        queries,
+                        hq / hk,
+                        ps,
+                        pages,
+                        ctx,
+                        MAX_TILE,
+                        split,
+                    )
+                    .unwrap_or_else(|e| fail(e));
+                    let plan = HostPlan::with_split_keys(
+                        &requests,
+                        hq / hk,
+                        ps,
+                        Reduction::Split,
+                        most_partials,
+                        MAX_TILE,
+                        split,
+                    )
+                    .unwrap_or_else(|e| fail(e));
+                    let (table, view) =
+                        pass_words(&plan, 0, &caps, words).unwrap_or_else(|e| fail(e));
+                    // SAFETY: the table fits the 16 MiB just made.
+                    unsafe { mem.upload(words, &bytes_of(&table)) }.unwrap_or_else(|e| fail(e));
+                    let a = Fa2Args {
+                        view,
+                        layer,
+                        num_qo_heads: hq,
+                        q,
+                        o,
+                        partials: Partials {
+                            v: part_v,
+                            s: part_s,
+                            rows: most_partials,
+                            heads: hq,
+                        },
+                        scale: 1.0 / 16.0,
+                    };
+                    // SAFETY: the plan's pages lie in the pool; the buffers hold its rows.
+                    let t = time(mem, it, || {
+                        unsafe { attn.run(mem.gpu(), &a) }.unwrap_or_else(|e| fail(e))
+                    });
+                    println!(
+                        "{{\"bench\":\"fa2\",\"form\":\"{form}\",\"rows\":{rows},\"keys\":{ctx},\"split_keys\":{split},\"us\":{:.1}}}",
+                        t * 1e6
+                    );
+                }
             }
         }
     }
