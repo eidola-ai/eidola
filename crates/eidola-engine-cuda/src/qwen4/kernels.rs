@@ -226,6 +226,9 @@ const QUANT_WARPS: u32 = BLOCK_THREADS / 32;
 const EXPERT_PAIRS: u32 = 8;
 const BLOCK: u32 = 128;
 
+/// Threads of the router's block, a row's.
+const ROUTE_THREADS: u32 = 128;
+
 pub fn route_grid(p: &RouteParams) -> Result<[u32; 3]> {
     ensure(
         p.logits != 0 && p.experts != 0 && p.weights != 0,
@@ -240,7 +243,7 @@ pub fn route_grid(p: &RouteParams) -> Result<[u32; 3]> {
         p.logits_stride >= p.num_experts && p.norm_topk <= 1 && p.reserved == 0,
         "route: stride",
     )?;
-    items_grid(u64::from(p.rows), BLOCK_THREADS, "route: rows")
+    items_grid(u64::from(p.rows), 1, "route: rows")
 }
 
 pub fn quant_gather_grid(p: &QuantGatherParams) -> Result<[u32; 3]> {
@@ -352,6 +355,9 @@ pub fn moe_groups_grid(p: &MoeGroupsParams) -> Result<[u32; 3]> {
     Ok([x, p.gemms, 1])
 }
 
+/// Threads of the MoE finalize's block, a row's (`kFinalizeThreads`).
+const FINALIZE_THREADS: u32 = 512;
+
 pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     ensure(
         p.h != 0
@@ -383,7 +389,7 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
             "moe finalize: norm",
         )?;
     }
-    rows_grid(p.streams, p.rows)
+    rows_grid(1, p.rows)
 }
 
 /// Threads of the indexer's selection block (`kSelectThreads`).
@@ -623,7 +629,7 @@ impl Qwen4Moe {
     pub fn from_module(m: KernelModule) -> Result<Qwen4Moe> {
         let i = Self::IMAGE;
         Ok(Qwen4Moe {
-            route: bound::<RouteParams>(&m, i, "eidola_qwen4_route", BLOCK_THREADS)?,
+            route: bound::<RouteParams>(&m, i, "eidola_qwen4_route", ROUTE_THREADS)?,
             quant_gather: bound::<QuantGatherParams>(
                 &m,
                 i,
@@ -646,7 +652,7 @@ impl Qwen4Moe {
                 &m,
                 i,
                 "eidola_qwen4_moe_finalize",
-                UNIT_THREADS,
+                FINALIZE_THREADS,
             )?,
             moe_groups: bound::<MoeGroupsParams>(&m, i, "eidola_qwen4_moe_groups", BLOCK_THREADS)?,
             _module: m,
@@ -900,7 +906,7 @@ mod tests {
             norm_topk: 1,
             reserved: 0,
         };
-        assert_eq!(route_grid(&route).unwrap(), [3, 1, 1]);
+        assert_eq!(route_grid(&route).unwrap(), [300, 1, 1]);
         assert!(route_grid(&RouteParams { top_k: 17, ..route }).is_err());
         assert!(
             route_grid(&RouteParams {

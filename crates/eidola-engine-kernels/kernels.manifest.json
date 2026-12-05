@@ -251,15 +251,15 @@
     },
     {
       "path": "csrc/qwen4_moe.cu",
-      "sha256": "4c18da4c190f6adc1078b70ced3f046e56f537c4de4b9c35f7d161293df655b8"
+      "sha256": "fcf7cff8095b46641a6d9d43fc4dbc8bd2637fc20ecf2d7228f8e8706d79e383"
     },
     {
       "path": "csrc/qwen4_moe.cuh",
-      "sha256": "2c500611810e0c878df93ba5af0660ff8bf885d74feb1374c90c5200e1727392"
+      "sha256": "621aba8b885bf1b8d1c425fbd890e08534e57123d26fd09d94c09cc9f3827a5a"
     },
     {
       "path": "csrc/qwen4_moe_abi.cuh",
-      "sha256": "c202d12700b143176740ab1a4d540daeec95f2946f13d554f749ec1c4bc44dc6"
+      "sha256": "a7c9c534ab0fe447de4087cd1cd3ac46be2b734f335f06643d3c3ab9e792e349"
     },
     {
       "path": "csrc/qwen4_ops.cu",
@@ -3278,8 +3278,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100a.cubin",
-      "sha256": "4a83237c0181dec31f1bbe25f9993c81dcd0654e13353624cacb0292b7794d16",
-      "size": 173080,
+      "sha256": "f513e05e6a971413d6e0cabe93c44ba20f277b87a540260b7a630b4f752e0b43",
+      "size": 168176,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -3324,8 +3324,8 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 699,
-        "sass_fma": 365
+        "ptx_rounded": 719,
+        "sass_fma": 245
       }
     },
     {
@@ -3334,8 +3334,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100f.cubin",
-      "sha256": "866c77d5d482532e85798717ef44e5fe54c219fbaf4ae0a5b6ab2ee24db60fe1",
-      "size": 173080,
+      "sha256": "826c04cd3a9fba48b03c9ba9c19f3d82905dfab2901a42a4aa1eb51f991f921c",
+      "size": 168176,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -3380,8 +3380,8 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 699,
-        "sass_fma": 365
+        "ptx_rounded": 719,
+        "sass_fma": 245
       }
     },
     {
@@ -3390,8 +3390,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_103a.cubin",
-      "sha256": "ce64ffa7946d0ee763e583f68b916566db332406f0901cd76b4d42feb31e9fbd",
-      "size": 198656,
+      "sha256": "285da55769edd35eb821c5231f1dd80e6dba252d878192ee7391708b38237440",
+      "size": 193880,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -3436,8 +3436,8 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 699,
-        "sass_fma": 365
+        "ptx_rounded": 719,
+        "sass_fma": 245
       }
     },
     {
@@ -4757,8 +4757,8 @@
     {
       "name": "qwen4_moe",
       "file": "fatbin/qwen4_moe.fatbin",
-      "sha256": "9a2b3d5915e800a52c852ad33fb96a660d012b5118029e5ae16f574bc1b5d530",
-      "size": 371968,
+      "sha256": "f1779a142874f7905396cbc0e64318b3a6b526ec13ce012be69bf85d338b2330",
+      "size": 362288,
       "archs": [
         "sm_100a",
         "sm_103a"

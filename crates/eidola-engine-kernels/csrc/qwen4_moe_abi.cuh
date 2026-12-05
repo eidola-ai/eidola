@@ -24,7 +24,7 @@ constexpr uint32_t QW4_STATUS_BAD_GROUPS = 0x4000u;
 constexpr uint32_t QW4_EXPERTS_MAX = 256;
 constexpr uint32_t QW4_TOP_K_MAX = 16;
 
-// The router (`moe::route`), a row a thread: `p = softmax(l)` in f32 over the
+// The router (`moe::route`), a row a block: `p = softmax(l)` in f32 over the
 // row's BF16 logits (the maximum subtracted, `exp32`, the normaliser summed in
 // the pinned order, each divided by it); the `top_k` largest `p` by
 // `f32::total_cmp`, ties to the lower expert, in rank order into `experts`;
