@@ -33,12 +33,14 @@ use qwen4_common::{Lcg, bits, setup};
 
 /// The BF16 projections' shapes `(n, k)` with BF16 output, and those whose f32 parts
 /// their consumer sums, with their splits.
-const BF16_OUT_SHAPES: [(u32, u32); 5] = [
+const BF16_OUT_SHAPES: [(u32, u32); 6] = [
     (12352, 2048),
     (10240, 2048),
     (9856, 2048),
     (8192, 256),
     (256, 128),
+    // The MoE's stacked weight, padded to a multiple of 8 rows.
+    (1288, 2048),
 ];
 const SPLIT_SHAPES: [((u32, u32), u32); 3] =
     [((2048, 4096), 4), ((260, 8192), 16), ((2048, 512), 1)];
