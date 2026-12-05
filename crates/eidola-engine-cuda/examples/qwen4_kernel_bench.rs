@@ -581,11 +581,11 @@ const Q4_ROWS: [u32; 3] = [1, 64, 256];
 /// - `q4_index_score`, `q4_index_select`, `q4_list_pages`: every row at entry 8,191 (2,048
 ///   groups of four, the budget's 512 picked), four heads of 128, each row's X region
 ///   and KV blocks its own;
-/// - `q4_gemm_bf16`: each BF16 projection shape of a layer on its fast form, at 1, 16, 64
-///   and 256 rows, 80 launches a graph cycling through 320 MB of weight copies, so that
-///   no launch finds its weight in cache. With each, the CTAs CUTLASS's 128 × 128 tile
-///   gives the shape and the weight's read at the copy bandwidth (`roofline_us`,
-///   6.5 TB/s).
+/// - `q4_gemm_bf16`: each BF16 projection shape of a layer on its fast form, at 1 to 256
+///   rows (and 64 and 1 again at the end, `"order"`), 80 launches a graph cycling
+///   through 320 MB of weight copies, so that no launch finds its weight in cache.
+///   With each, the CTAs CUTLASS's 128 × 128 tile gives the shape and the weight's
+///   read at the copy bandwidth (`roofline_us`, 6.5 TB/s).
 fn qwen4_kernels(dir: &KernelDir, it: u32) {
     let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
         .unwrap_or_else(|e| fail(e));
@@ -839,7 +839,13 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
         };
         let w_bytes = (n as usize * k as usize * 2).next_multiple_of(256);
         let copies = pool_bytes / w_bytes;
-        for rows in [1u32, 16, 64, 256] {
+        // Every row count a projection's tile of 128 takes, in order and then 64 and 1
+        // again (`"order"`), so that a dependence on the rows shows apart from drift
+        // over the run.
+        for (order, rows) in [1u32, 2, 8, 16, 32, 48, 64, 96, 128, 256, 64, 1]
+            .into_iter()
+            .enumerate()
+        {
             let p = LinearParams {
                 x,
                 w: pool,
@@ -862,7 +868,7 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             });
             let ctas = n.div_ceil(128) * rows.div_ceil(128) * splits;
             println!(
-                "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"rows\":{rows},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
+                "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"rows\":{rows},\"order\":{order},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
                 w_bytes as f64 / 6.5e6
             );
         }
