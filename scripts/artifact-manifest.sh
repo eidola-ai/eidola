@@ -133,7 +133,7 @@ NIX_IMAGE="nixos/nix:2.31.2@sha256:29fc5fe207f159ceb0143c25c19c774062fee02ce5eda
 # the only site that turns a new shape on: everything schema-dependent
 # below reads it. Clients accept a new version one release before this
 # moves — `releases/README.md` → "Rotating document schema versions".
-MANIFEST_SCHEMA_VERSION=6
+MANIFEST_SCHEMA_VERSION=7
 
 # The schema at which the Linux artifact rows take their current shape (the
 # same boundary `ARTIFACT_SET_SCHEMA` names on the client side). Below it,
