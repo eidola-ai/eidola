@@ -77,8 +77,12 @@ container() {
 # The CPU tooling: this directory's locked project.
 cpu_py() { container -- sh -c "pip -q install $UV && timeout $STEP_SECONDS uv run --frozen --no-sync python -I $*"; }
 
-# The GPU tooling: the released model's own dispatch.
-gpu_py() { container --gpus all -- sh -c "timeout $STEP_SECONDS /venv-gpu/bin/python -I $*"; }
+# The GPU tooling: the released model's own dispatch. Triton compiles a
+# helper with the system C compiler at run time, which the image lacks.
+gpu_py() {
+    container --gpus all -- sh -c "( command -v cc >/dev/null || ( apt-get update -qq && apt-get install -y -qq gcc libc6-dev >/dev/null ) ) \
+        && timeout $STEP_SECONDS /venv-gpu/bin/python -I $*"
+}
 
 # run_step <name> <function>: skip when done, log, mark, fail loudly.
 run_step() {
