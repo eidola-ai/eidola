@@ -2741,7 +2741,7 @@ mod tests {
     /// three drafts, blocks of 16. Beside the KV budget is the fixed 4 GiB,
     /// 257 seats of about 84.7 MB (a 66.2 MB live image, 18 positions of
     /// tail, four kept rows), the RoPE tables and the step scratch of either
-    /// profile (about 22.3 GB: a 7.4 GB table ring, the decode rungs' 1.3 GB
+    /// profile (about 22.3 GB: a table ring of about 7 GB, the decode rungs' 1.3 GB
     /// table, and the buffers); a 77 GiB budget then holds the state pool's
     /// 769 buffers (one snapshot a seat) and about 1,170,000 positions of KV
     /// at 433,152 bytes a block. Three
