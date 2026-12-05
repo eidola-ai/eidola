@@ -18,7 +18,8 @@ use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::*;
-use super::list::{ListAttnArgs, ListPagesArgs, list_pages};
+use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_pages};
+use crate::mimo::attention::AttnLayer;
 use crate::mimo::engine_ops::{expert_placement, permute_grid};
 use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
@@ -259,8 +260,6 @@ impl Qwen4Kernels for HostDevice {
         if sinks.iter().any(|&s| s != f32::NEG_INFINITY) {
             return Err(CudaError::new("FA2 sinks other than -inf"));
         }
-        let kvw = (l.num_kv_heads * hd) as usize;
-        let ps = l.page_size as usize;
         let n_req = v.shape.num_requests as usize;
         // SAFETY: the view's arrays, of their requests' lengths.
         let (q_indptr, indptr, last) = unsafe {
@@ -270,7 +269,6 @@ impl Qwen4Kernels for HostDevice {
                 std::slice::from_raw_parts(v.last_page_len as *const u32, n_req),
             )
         };
-        let row_bytes = u64::from(nq * hd) * 2;
         for i in 0..n_req {
             let (ql, qh) = (q_indptr[i], q_indptr[i + 1]);
             let (lo, hi) = (indptr[i] as usize, indptr[i + 1] as usize);
@@ -280,61 +278,135 @@ impl Qwen4Kernels for HostDevice {
             // SAFETY: the request's pages.
             let pages =
                 unsafe { std::slice::from_raw_parts((v.indices as *const u32).add(lo), hi - lo) };
-            let kv_len = (hi - lo - 1) * ps + last[i] as usize;
+            let kv_len = (hi - lo - 1) * l.page_size as usize + last[i] as usize;
             let n = (qh - ql) as usize;
             for j in 0..n {
-                let kl = kv_len + j + 1 - n;
-                let mut pool = vec![0u16; 2 * kl * kvw];
-                for x in 0..kl {
-                    let page = u64::from(pages[x / ps]);
-                    let at = |base: u64, stride: u32| {
-                        base + 2 * (page * u64::from(stride) + (x % ps * kvw) as u64)
-                    };
-                    // SAFETY: the page's position rows of K and V.
-                    unsafe {
-                        let k = std::slice::from_raw_parts(
-                            at(l.k_base, l.k_page_stride) as *const u16,
-                            kvw,
-                        );
-                        let val = std::slice::from_raw_parts(
-                            at(l.v_base, l.v_page_stride) as *const u16,
-                            kvw,
-                        );
-                        pool[x * kvw..(x + 1) * kvw].copy_from_slice(k);
-                        pool[(kl + x) * kvw..(kl + x + 1) * kvw].copy_from_slice(val);
-                    }
-                }
-                let kl32 = u32::try_from(kl).map_err(|_| CudaError::new("keys past u32"))?;
-                let tables = [0u32];
-                let positions = [kl32 - 1];
-                let mut scores = vec![0f32; nq as usize * kl];
-                let qr = u64::from(ql) + j as u64;
-                let p = AttnParams {
-                    q: f.q + qr * row_bytes,
-                    pool: pool.as_ptr() as u64,
-                    tables: tables.as_ptr() as u64,
-                    positions: positions.as_ptr() as u64,
-                    out: f.o + qr * row_bytes,
-                    scores: scores.as_mut_ptr() as u64,
-                    rows: 1,
+                let one = One {
+                    q: f.q,
+                    o: f.o,
                     q_heads: nq,
-                    kv_heads: l.num_kv_heads,
                     head_dim: hd,
-                    q_stride: nq * hd,
-                    q_head_stride: hd,
-                    out_stride: nq * hd,
-                    table_stride: 1,
-                    layer: 0,
-                    layers: 1,
-                    block_size: kl32,
-                    score_stride: kl32,
-                    key_first: 0,
                     scale: f.scale,
                 };
-                // SAFETY: this query's gathered keys, its own scores, the caller's rows.
-                unsafe { self.attention(&p)? };
+                // SAFETY: the request's query rows and pages.
+                unsafe {
+                    attend_one(
+                        self,
+                        &one,
+                        l,
+                        u64::from(ql) + j as u64,
+                        pages,
+                        kv_len + j + 1 - n,
+                    )?
+                };
             }
         }
         Ok(())
     }
+    unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()> {
+        let rows = p.rows as usize;
+        // SAFETY: the caller's arrays.
+        let (indptr, last) = unsafe {
+            (
+                std::slice::from_raw_parts(p.indptr as *const u32, rows + 1),
+                std::slice::from_raw_parts(p.last_page_len as *const u32, rows),
+            )
+        };
+        let one = One {
+            q: p.q,
+            o: p.o,
+            q_heads: p.q_heads,
+            head_dim: p.head_dim,
+            scale: p.scale,
+        };
+        for r in 0..rows {
+            let (lo, hi) = (indptr[r] as usize, indptr[r + 1] as usize);
+            if hi == lo {
+                return Err(CudaError::new(format!("row {r} attends to no keys")));
+            }
+            // SAFETY: the row's pages.
+            let pages =
+                unsafe { std::slice::from_raw_parts((p.indices as *const u32).add(lo), hi - lo) };
+            let kl = (hi - lo - 1) * p.layer.page_size as usize + last[r] as usize;
+            // SAFETY: the row's query and pages.
+            unsafe { attend_one(self, &one, &p.layer, r as u64, pages, kl)? };
+        }
+        Ok(())
+    }
+}
+
+/// The queries and outputs a host attention reads and writes.
+struct One {
+    q: u64,
+    o: u64,
+    q_heads: u32,
+    head_dim: u32,
+    scale: f32,
+}
+
+/// Query row `qr` over the first `kl` keys of `pages` in `l`'s view, through the exact
+/// attention core over a block holding them in order.
+///
+/// # Safety
+///
+/// The rows and pages lie in live host memory.
+unsafe fn attend_one(
+    dev: &HostDevice,
+    one: &One,
+    l: &AttnLayer,
+    qr: u64,
+    pages: &[u32],
+    kl: usize,
+) -> Result<()> {
+    let (nq, hd) = (one.q_heads, one.head_dim);
+    let kvw = (l.num_kv_heads * hd) as usize;
+    let ps = l.page_size as usize;
+    if pages.len() != kl.div_ceil(ps) {
+        return Err(CudaError::new(format!(
+            "{kl} keys over {} pages",
+            pages.len()
+        )));
+    }
+    let mut pool = vec![0u16; 2 * kl * kvw];
+    for x in 0..kl {
+        let page = u64::from(pages[x / ps]);
+        let at =
+            |base: u64, stride: u32| base + 2 * (page * u64::from(stride) + (x % ps * kvw) as u64);
+        // SAFETY: the page's position rows of K and V.
+        unsafe {
+            let k = std::slice::from_raw_parts(at(l.k_base, l.k_page_stride) as *const u16, kvw);
+            let v = std::slice::from_raw_parts(at(l.v_base, l.v_page_stride) as *const u16, kvw);
+            pool[x * kvw..(x + 1) * kvw].copy_from_slice(k);
+            pool[(kl + x) * kvw..(kl + x + 1) * kvw].copy_from_slice(v);
+        }
+    }
+    let kl32 = u32::try_from(kl).map_err(|_| CudaError::new("keys past u32"))?;
+    let tables = [0u32];
+    let positions = [kl32 - 1];
+    let mut scores = vec![0f32; nq as usize * kl];
+    let row_bytes = u64::from(nq * hd) * 2;
+    let p = AttnParams {
+        q: one.q + qr * row_bytes,
+        pool: pool.as_ptr() as u64,
+        tables: tables.as_ptr() as u64,
+        positions: positions.as_ptr() as u64,
+        out: one.o + qr * row_bytes,
+        scores: scores.as_mut_ptr() as u64,
+        rows: 1,
+        q_heads: nq,
+        kv_heads: l.num_kv_heads,
+        head_dim: hd,
+        q_stride: nq * hd,
+        q_head_stride: hd,
+        out_stride: nq * hd,
+        table_stride: 1,
+        layer: 0,
+        layers: 1,
+        block_size: kl32,
+        score_stride: kl32,
+        key_first: 0,
+        scale: one.scale,
+    };
+    // SAFETY: this query's gathered keys, its own scores, the caller's rows.
+    unsafe { dev.attention(&p) }
 }

@@ -60,7 +60,7 @@ use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::{NORM_MAX, ROPE_MAX};
 use crate::{CudaError, Result, narrow};
-use plan::{DraftRow, Run};
+use plan::{DraftRow, LANE, Run};
 use program::{B, Need, Scratch, buf};
 
 /// KV group of the target's attention layers.
@@ -730,7 +730,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.reserve(&self.need_of(&runs, 0, 0, 0))?;
         self.zero_status()?;
         let (at, words) = self.target_at(&runs)?;
-        let tb = self.upload_table(B::Tb, &words)?;
+        let tb = self.upload_table(&words)?;
         self.fold_program(&at, tb)?;
         self.check_status("state save")?;
         self.set_tag(buffer, len)
@@ -1129,7 +1129,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
         // The target over the host tokens, and the head over the sampled rows.
         let (at, words) = self.target_at(&runs_a)?;
-        let tb = self.upload_table(B::Tb, &words)?;
+        let tb = self.upload_table(&words)?;
         self.target_forward(&at, tb)?;
         self.head(&head_a, 0)?;
 
@@ -1178,7 +1178,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             // streams there.
             let mut prev: Vec<u32> = (0..dn).map(|d| lead_head[d as usize]).collect();
             for j in 1..width {
-                let lanes = self.read_u32s(self.s(B::Lanes) + u64::from((j - 1) * dn) * 4, nd)?;
                 let mut chain = Vec::new();
                 let mut now = vec![0u32; nd];
                 for (d, &i) in draft_rows.iter().enumerate() {
@@ -1188,7 +1187,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                         chain.push(DraftRow {
                             slot: r.slot,
                             s: r.p() + j,
-                            token: lanes[d],
+                            token: LANE + (j - 1) * dn + n32(d),
                             hidden: (buf::H_DRAFT, prev[d]),
                             head: Some(n32(chain.len())),
                         });
@@ -1214,21 +1213,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 self.draw(&draws, j as usize, nd)?;
                 prev = now;
             }
-            if nd > 0 {
-                let lanes = self.read_u32s(self.s(B::Lanes), width as usize * nd)?;
-                for (d, &i) in draft_rows.iter().enumerate() {
-                    drafts[i] = (0..rows[i].k)
-                        .map(|j| lanes[(j * dn) as usize + d])
-                        .collect();
-                    if self.cfg.record {
-                        self.records.push(Qwen4DraftRecord {
-                            slot: rows[i].slot,
-                            drafts: drafts[i].clone(),
-                            chain_logits: std::mem::take(&mut chain_logits[d]),
-                        });
-                    }
-                }
-            }
         }
 
         // The target over the drafts, from the state after the host tokens.
@@ -1236,7 +1220,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         if nd > 0 {
             let mut runs_b = Vec::with_capacity(nd);
             let mut t = 0;
-            for &i in &draft_rows {
+            for (d, &i) in draft_rows.iter().enumerate() {
                 let r = &rows[i];
                 let mut ctx = r.context.clone();
                 for &x in &r.toks {
@@ -1244,11 +1228,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 }
                 tb_first[i] = t;
                 t += r.k;
+                // The drafts by lane: the device writes them into the pass's table.
+                let lanes: Vec<u32> = (0..r.k).map(|j| LANE + j * dn + n32(d)).collect();
                 runs_b.push(Run {
                     slot: r.slot,
                     start: r.e(),
-                    contexts: contexts_of(&ctx, &drafts[i]),
-                    host: drafts[i].clone(),
+                    contexts: contexts_of(&ctx, &lanes),
+                    host: lanes,
                     src: Src::Live(r.slot),
                     src_pos: r.e(),
                     writes: Vec::new(),
@@ -1258,7 +1244,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 });
             }
             let (at, words) = self.target_at(&runs_b)?;
-            let tb = self.upload_table(B::Tb, &words)?;
+            let tb = self.upload_table(&words)?;
             self.target_forward(&at, tb)?;
             let head_b: Vec<u32> = (0..t).collect();
             self.head(&head_b, hosts)?;
@@ -1296,6 +1282,21 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let rb = self.read_u32s(self.s(B::Rb), rb_len)?;
         if rb[0] != 0 {
             return Err(CudaError::new(format!("step status {:#x}", rb[0])));
+        }
+        if nd > 0 {
+            let lanes = self.read_u32s(self.s(B::Lanes), width as usize * nd)?;
+            for (d, &i) in draft_rows.iter().enumerate() {
+                drafts[i] = (0..rows[i].k)
+                    .map(|j| lanes[(j * dn) as usize + d])
+                    .collect();
+                if self.cfg.record {
+                    self.records.push(Qwen4DraftRecord {
+                        slot: rows[i].slot,
+                        drafts: drafts[i].clone(),
+                        chain_logits: std::mem::take(&mut chain_logits[d]),
+                    });
+                }
+            }
         }
         let out_at = 1 + plain.len();
         let counts_at = out_at + accept.len() * k1 as usize;

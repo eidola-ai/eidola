@@ -25,7 +25,9 @@ use super::super::abi::{
     NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SwigluQuantParams,
 };
 use super::super::cutlass::{ExpertGemm, ExpertGemmArgs, PermuteArgs, bf16_kind_in};
-use super::super::list::{ListAttnArgs, ListPagesArgs, list_layer, partials_per_query};
+use super::super::list::{
+    Gather, ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_layer, partials_per_query,
+};
 use super::super::weights::{
     AttentionW, Bf16W, BlockW, DeltaNetW, ExpertsW, LayerW, MixerW, MoeW, NgramW,
 };
@@ -39,8 +41,8 @@ use crate::mimo::gemm::GemmKind;
 use crate::mimo::gemm_grouped::GroupArrays;
 use crate::mimo::support::EXPERTS;
 use crate::qwen::abi::{
-    AttnParams, COPY_BUFFERS, COPY_GROUPS, CopyGroup, CopyParams, EmbedParams, GATE_SIGMOID,
-    GATE_SWIGLU, GateParams, KvWriteParams, LinearParams, NormParams, RoundParams, WidenParams,
+    COPY_BUFFERS, COPY_GROUPS, CopyGroup, CopyParams, EmbedParams, GATE_SIGMOID, GATE_SWIGLU,
+    GateParams, KvWriteParams, LinearParams, NormParams, RoundParams, WidenParams,
 };
 use crate::qwen::kernels::{AcceptLaunch, SampleArgs};
 use crate::qwen_sampler::{accept_work_bytes, sample_work_bytes};
@@ -212,6 +214,11 @@ pub(super) enum B {
 
 const BUFFERS: usize = B::Tl as usize + 1;
 
+/// Table parts in the ring start at multiples of this many bytes.
+const TABLE_ALIGN: usize = 256;
+/// The table ring's least size.
+const TABLE_RING_MIN: usize = 1 << 20;
+
 /// Rows the sparse attention gathers at once.
 pub(super) const ATTN_CHUNK: usize = 32;
 
@@ -234,6 +241,8 @@ pub(super) struct Scratch {
     /// Whether [`B::Ones`] holds its ones and [`B::Sink`] its `-inf`s: not on a new
     /// buffer nor after an idle scrub, which zero them like every other.
     constants: bool,
+    /// The first free byte of the table ring [`B::Tb`].
+    table_at: usize,
 }
 
 impl Scratch {
@@ -243,6 +252,7 @@ impl Scratch {
                 .map(|_| Grow::new(dev))
                 .collect::<Result<_>>()?,
             constants: false,
+            table_at: 0,
         })
     }
 
@@ -365,12 +375,12 @@ pub(super) mod buf {
     pub const X_TARGET: u32 = 0;
     pub const X_DRAFT: u32 = 1;
     pub const X_HEAD: u32 = 2;
-    /// Rows of a key's width: a pool's KV, the gathered KV.
-    pub const G_POOL: u32 = 0;
-    pub const G_SCR: u32 = 1;
     /// Rows of an index key: a group's X plane, the compression staging.
     pub const X_POOL: u32 = 0;
     pub const X_STAGE: u32 = 1;
+    /// Words: the drafts' lanes, a pass's table.
+    pub const L_LANES: u32 = 0;
+    pub const L_TABLE: u32 = 1;
 }
 
 /// A sparse-attention layer's per-row arrays in a pass table, and what the host keeps to
@@ -398,24 +408,30 @@ pub(super) struct AttnAt {
     pub slots: Vec<Slot>,
     pub entries: Vec<u32>,
     pub key_off: u32,
-    /// The fast profile's: each row's KV blocks `[rows, kv_table_width]`, and the FA2
-    /// pass over the rows' lists.
+    /// Each row's KV blocks `[rows, kv_table_width]`, and the rows' lists as pages.
     pub kv: Arr,
     pub list: Option<ListAt>,
 }
 
-/// The fast attention's FA2 pass in a pass table: its reservation, the first row its
-/// merge writes, its page size, and its arrays (a `PaddedPass`'s, the page indices
-/// written by each layer).
+/// The rows' lists as pages in a pass table: the page size, where each row's pages
+/// start, the pages (written by each layer from its selection), each row's last page's
+/// positions; in the fast profile, the rest of the FA2 pass over them.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ListAt {
+    pub page_size: u32,
+    pub indptr: Arr,
+    pub indices: Arr,
+    pub last_page_len: Arr,
+    pub fa2: Option<Fa2ListAt>,
+}
+
+/// The fast attention's FA2 pass (a `PaddedPass`, one request a row, whose page arrays
+/// are the [`ListAt`]'s): its reservation, the first row its merge writes, its arrays.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fa2ListAt {
     pub caps: PassCaps,
     pub out_row: u32,
-    pub page_size: u32,
     pub q_indptr: Arr,
-    pub indices: Arr,
-    pub indptr: Arr,
-    pub last_page_len: Arr,
     pub request_indices: Arr,
     pub qo_tile_indices: Arr,
     pub kv_tile_indices: Arr,
@@ -445,6 +461,9 @@ pub(super) struct TargetAt {
     pub ng_post: ItemsAt,
     pub ident: Arr,
     pub attn: AttnAt,
+    /// The drafts copied into the table's tokens and contexts, and the table's words.
+    pub lanes: ItemsAt,
+    pub words: usize,
 }
 
 /// A drafter pass's arrays.
@@ -452,6 +471,9 @@ pub(super) struct TargetAt {
 pub(super) struct DrafterAt {
     pub rows: usize,
     pub tokens: Arr,
+    /// The drafts copied into the table's tokens, and the table's words.
+    pub lanes: ItemsAt,
+    pub words: usize,
     pub hidden: ItemsAt,
     pub ident: Arr,
     pub attn: AttnAt,
@@ -650,29 +672,29 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         Ok(())
     }
 
-    /// Uploads a pass's table into `b`, grown to hold it, after the device has finished
-    /// with what it held.
-    pub(super) fn upload_table(&mut self, b: B, w: &Words) -> Result<u64> {
-        self.dev.synchronize()?;
-        self.scratch.bufs[b as usize].ensure(&self.dev, w.w.len() * 4)?;
-        self.upload_into(b, w)
-    }
-
-    /// Uploads a table into `b`, reserved to hold it, after the device has finished with
-    /// what it held.
-    pub(super) fn upload_into(&self, b: B, w: &Words) -> Result<u64> {
-        let g = &self.scratch.bufs[b as usize];
-        let bytes = w.w.len() * 4;
-        if bytes > g.range().1 {
-            return Err(CudaError::new("a table past its reserved size"));
+    /// Uploads a pass's table into the next free part of the table ring [`B::Tb`], in
+    /// stream order and without waiting for the device: a part is reused only after the
+    /// ring wraps, which drains the device first (and grows the ring to hold the table).
+    pub(super) fn upload_table(&mut self, w: &Words) -> Result<u64> {
+        let bytes = (w.w.len() * 4)
+            .next_multiple_of(TABLE_ALIGN)
+            .max(TABLE_ALIGN);
+        let ring = &mut self.scratch.bufs[B::Tb as usize];
+        let mut at = self.scratch.table_at;
+        if at + bytes > ring.range().1 {
+            self.dev.synchronize()?;
+            ring.ensure(&self.dev, (2 * bytes).max(TABLE_RING_MIN))?;
+            at = 0;
         }
-        self.dev.synchronize()?;
-        // SAFETY: any `u32`'s bytes may be read; the table holds them.
+        self.scratch.table_at = at + bytes;
+        let addr = ring.addr() + at as u64;
+        // SAFETY: any `u32`'s bytes may be read; the part is the table's alone until the
+        // ring wraps.
         unsafe {
-            let src = std::slice::from_raw_parts(w.w.as_ptr().cast::<u8>(), bytes);
-            self.dev.upload(g.addr(), src)?;
+            let src = std::slice::from_raw_parts(w.w.as_ptr().cast::<u8>(), w.w.len() * 4);
+            self.dev.upload(addr, src)?;
         }
-        Ok(g.addr())
+        Ok(addr)
     }
 
     pub(super) fn s(&self, b: B) -> u64 {
@@ -738,6 +760,15 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         // SAFETY: every buffer holds `rows · width` words; the kernel bounds the items.
         unsafe { self.dev.copy_rows(&p) }
+    }
+
+    /// The drafts a pass's table names by lane, copied into it ([`super::plan::LANE`]).
+    fn lane_copies(&self, it: &ItemsAt, tb: u64, words: usize) -> Result<()> {
+        let bufs = [
+            (self.s(B::Lanes), Self::rows_of(self.buf_bytes(B::Lanes), 4)),
+            (tb, words as u64),
+        ];
+        self.copy_groups(tb, &[(it, 1, &bufs)])
     }
 
     fn rows_of(bytes: usize, row: usize) -> u64 {
@@ -1597,11 +1628,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             self.dev.q4_index_score(&score)?;
             self.dev.q4_index_select(&select)?;
         }
-        if self.fast {
-            self.attend_list(rows, group, layer, at, tb)?;
-        } else {
-            self.attend_selected(rows, group, layer, at)?;
-        }
+        self.attend(rows, group, layer, at, tb)?;
         let gp = GateParams {
             a: self.s(B::Ao),
             g: proj + u64::from(hd) * 2,
@@ -1621,21 +1648,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .map(|_| ())
     }
 
-    /// The fast attention core of every row over its list: the selection's pages written
-    /// into the pass's FA2 plan, then FA2.
-    fn attend_list(
-        &self,
-        rows: usize,
-        group: usize,
-        layer: u32,
-        at: &AttnAt,
-        tb: u64,
-    ) -> Result<()> {
+    /// The attention core of every row over its list: the selection's pages written into
+    /// the pass's lists, then FA2 (fast) or the exact core over them.
+    fn attend(&self, rows: usize, group: usize, layer: u32, at: &AttnAt, tb: u64) -> Result<()> {
         let d = &self.dims;
         let l = at
             .list
             .as_ref()
-            .ok_or_else(|| CudaError::new("a fast attention pass without its plan"))?;
+            .ok_or_else(|| CudaError::new("an attention pass without its lists"))?;
         let a = |x: Arr| tb + 4 * x.at as u64;
         let pool = &self.pools.kv[group];
         let bs = self.cfg.block_size;
@@ -1655,34 +1675,65 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             block_size: bs,
             layers: pool.layers,
         };
+        let view_layer = list_layer(
+            pool.data.addr,
+            layer,
+            bs,
+            l.page_size,
+            d.kv_width(),
+            d.kv_heads,
+            self.s(B::Sink),
+        );
+        // SAFETY: the table holds the rows' lists, the selection the rows' groups.
+        unsafe { self.dev.q4_list_pages(&pages)? };
+        let Some(f) = &l.fa2 else {
+            let row_bytes = u64::from(d.kv_width()) * 2;
+            let p = PagesAttnArgs {
+                q: self.s(B::Q),
+                o: self.s(B::Ao),
+                layer: view_layer,
+                indptr: a(l.indptr),
+                indices: a(l.indices),
+                last_page_len: a(l.last_page_len),
+                status: self.status_addr(),
+                rows: n32(rows),
+                q_heads: d.q_heads,
+                head_dim: d.head_dim,
+                list_cap: d.list_cap(),
+                scale: d.scale,
+                pool_rows: (pool.data.bytes as u64 - (view_layer.k_base - pool.data.addr))
+                    / row_bytes,
+                gather: Gather {
+                    pool: self.s(B::Scr),
+                    scores: self.s(B::Asc),
+                    table: self.s(B::Tl),
+                    rows: n32(self.gather_rows()),
+                    table_bytes: self.buf_bytes(B::Tl),
+                },
+            };
+            // SAFETY: the pages lie in the pool; the gather is this attention's scratch.
+            return unsafe { self.dev.q4_attend_pages(&p) };
+        };
         let view = PlanView {
-            shape: l.caps.shape,
-            out_row: l.out_row,
-            q_indptr: a(l.q_indptr),
+            shape: f.caps.shape,
+            out_row: f.out_row,
+            q_indptr: a(f.q_indptr),
             indices: a(l.indices),
             indptr: a(l.indptr),
             last_page_len: a(l.last_page_len),
-            request_indices: a(l.request_indices),
-            qo_tile_indices: a(l.qo_tile_indices),
-            kv_tile_indices: a(l.kv_tile_indices),
-            o_indptr: a(l.o_indptr),
-            merge_indptr: a(l.merge_indptr),
-            work_items: a(l.counts),
-            kv_chunk_size: a(l.counts) + 4,
+            request_indices: a(f.request_indices),
+            qo_tile_indices: a(f.qo_tile_indices),
+            kv_tile_indices: a(f.kv_tile_indices),
+            o_indptr: a(f.o_indptr),
+            merge_indptr: a(f.merge_indptr),
+            work_items: a(f.counts),
+            kv_chunk_size: a(f.counts) + 4,
         };
         let partial_rows = self.buf_bytes(B::PartS) / (d.q_heads as usize * 4);
         let args = ListAttnArgs {
             fa2: Fa2Args {
                 view,
-                layer: list_layer(
-                    pool.data.addr,
-                    layer,
-                    bs,
-                    l.page_size,
-                    d.kv_width(),
-                    d.kv_heads,
-                    self.s(B::Sink),
-                ),
+                layer: view_layer,
                 num_qo_heads: d.q_heads,
                 q: self.s(B::Q),
                 o: self.s(B::Ao),
@@ -1696,12 +1747,23 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             },
             head_dim: d.head_dim,
         };
-        // SAFETY: the table holds the pass's plan over these rows' lists, the selection
-        // the rows' groups; the pool covers every listed block.
-        unsafe {
-            self.dev.q4_list_pages(&pages)?;
-            self.dev.q4_fa2(&args)
+        // SAFETY: the table holds the pass's plan over these rows' lists; the pool
+        // covers every listed block.
+        unsafe { self.dev.q4_fa2(&args) }
+    }
+
+    /// Rows the exact attention's interim gather takes at once: as many as its pool,
+    /// scores and table hold.
+    fn gather_rows(&self) -> usize {
+        let d = &self.dims;
+        let lcap = d.list_cap() as usize;
+        let scr = self.buf_bytes(B::Scr) / (2 * lcap * d.kv_width() as usize * 2);
+        let asc = self.buf_bytes(B::Asc) / (d.q_heads as usize * lcap * 4);
+        let mut rows = scr.min(asc);
+        while rows > 0 && late_words(rows, lcap) * 4 > self.buf_bytes(B::Tl) {
+            rows -= 1;
         }
+        rows
     }
 
     /// Blocks a row's KV table holds: every position a list can name, past the drafter's
@@ -1721,93 +1783,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .collect()
     }
 
-    /// The exact attention core of every row over the positions its selection names: the
-    /// selection read back, the keys and values gathered a chunk of rows at a time into a
-    /// pool of one block a row, the list in ascending position, and the core run over it.
-    fn attend_selected(&self, rows: usize, group: usize, layer: u32, at: &AttnAt) -> Result<()> {
-        let d = &self.dims;
-        let ls = d.list_stride() as usize;
-        let lcap = d.list_cap();
-        let g = d.group;
-        let bs = self.cfg.block_size;
-        let pool = &self.pools.kv[group];
-        let kvw = d.kv_width();
-        let (nq, hd) = (d.q_heads, d.head_dim);
-        let counts = self.read_u32s(self.s(B::Cnt), rows)?;
-        let lists = self.read_u32s(self.s(B::Gr), rows * ls)?;
-        let st = self.read_u32s(self.status_addr(), 1)?[0];
-        if st != 0 {
-            return Err(CudaError::new(format!("selection status {st:#x}")));
-        }
-        let row_words = (kvw / 2) as usize;
-        let pool_rows = Self::rows_of(pool.data.bytes, row_words * 4);
-        let bufs = [
-            (pool.data.addr, pool_rows),
-            (
-                self.s(B::Scr),
-                Self::rows_of(self.buf_bytes(B::Scr), row_words * 4),
-            ),
-        ];
-        let layers = pool.layers;
-        for first in (0..rows).step_by(ATTN_CHUNK) {
-            let n = (rows - first).min(ATTN_CHUNK);
-            let mut items = Vec::new();
-            let mut lens = Vec::with_capacity(n);
-            for (j, r) in (first..first + n).enumerate() {
-                let t = at.entries[r];
-                let slot = at.slots[r];
-                let c = counts[r] as usize;
-                let mut i = 0u32;
-                for &gid in &lists[r * ls..r * ls + c] {
-                    let from = gid * g;
-                    let to = (from + g - 1).min(t);
-                    for x in from..=to {
-                        let pos = x + at.key_off;
-                        let b = self.block_of(slot, group, pos);
-                        let base = (b * layers + layer) * 2 * bs + pos % bs;
-                        let dst = n32(j) * 2 * lcap + i;
-                        items.push(Item::new(buf::G_POOL, base, buf::G_SCR, dst));
-                        items.push(Item::new(buf::G_POOL, base + bs, buf::G_SCR, dst + lcap));
-                        i += 1;
-                    }
-                }
-                assert!(i >= 1 && i <= lcap, "a selection of {i} positions");
-                lens.push(i - 1);
-            }
-            let mut w = Words::default();
-            let it = w.items(&items);
-            let tables = w.pod(&ident(n));
-            let positions = w.pod(&lens);
-            let tl = self.upload_into(B::Tl, &w)?;
-            self.copy_groups(tl, &[(&it, row_words, &bufs)])?;
-            let ap = AttnParams {
-                q: self.s(B::Q) + (first * (nq * hd) as usize * 2) as u64,
-                pool: self.s(B::Scr),
-                tables: tl + 4 * tables.at as u64,
-                positions: tl + 4 * positions.at as u64,
-                out: self.s(B::Ao) + (first * (nq * hd) as usize * 2) as u64,
-                scores: self.s(B::Asc),
-                rows: n32(n),
-                q_heads: nq,
-                kv_heads: d.kv_heads,
-                head_dim: hd,
-                q_stride: nq * hd,
-                q_head_stride: hd,
-                out_stride: nq * hd,
-                table_stride: 1,
-                layer: 0,
-                layers: 1,
-                block_size: lcap,
-                score_stride: lcap,
-                key_first: 0,
-                scale: d.scale,
-            };
-            // SAFETY: the gathered pool holds every row's list; the scores the chunk's.
-            unsafe { self.dev.attention(&ap)? };
-        }
-        Ok(())
-    }
-
     /// The target over a pass's rows: from the tokens' embedding through every layer to
     /// the final mixer, the streams before it left in `H`, its output in `Xf`.
     pub(super) fn target_forward(&self, at: &TargetAt, tb: u64) -> Result<()> {
@@ -1815,6 +1790,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let t = at.rows;
         let a = |x: Arr| tb + 4 * x.at as u64;
         let h = self.s(B::H);
+        self.lane_copies(&at.lanes, tb, at.words)?;
         for s in 0..d.streams {
             self.embed(a(at.tokens), t, h + u64::from(s * d.hidden) * 2, d.sw())?;
         }
@@ -1888,6 +1864,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let r = at.rows;
         let a = |x: Arr| tb + 4 * x.at as u64;
         let sw = d.sw() as usize;
+        self.lane_copies(&at.lanes, tb, at.words)?;
         self.copy_groups(tb, &[(&at.hidden, sw / 2, &self.hid_bufs())])?;
         self.embed(a(at.tokens), r, self.s(B::De), d.hidden)?;
         self.norm(

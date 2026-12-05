@@ -8,7 +8,7 @@
 
 use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs};
-use super::list::{ListAttnArgs, ListPagesArgs};
+use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::Result;
 use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
@@ -77,6 +77,8 @@ pub trait Qwen4Kernels {
     /// The fast profile's attention over the queries' lists: one FA2 pass
     /// ([`ListAttnArgs`]).
     unsafe fn q4_fa2(&self, a: &ListAttnArgs) -> Result<()>;
+    /// The exact profile's attention over the queries' lists ([`PagesAttnArgs`]).
+    unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()>;
 }
 
 /// A device the Qwen4 executor runs on.

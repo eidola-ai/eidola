@@ -70,6 +70,44 @@ pub struct ListAttnArgs {
     pub head_dim: u32,
 }
 
+/// The exact profile's attention over the rows' lists
+/// ([`crate::qwen4::device::Qwen4Kernels::q4_attend_pages`]): row `r`'s query at row `r`
+/// of `q` (`[rows, q_heads, head_dim]` BF16), its keys the pages
+/// `indices[indptr[r] .. indptr[r + 1]]` of `layer`'s view in order, the last holding
+/// `last_page_len[r]` positions, its output at row `r` of `o`. Each query is attended as
+/// the exact core attends a block holding its keys in list order. The pages lie within
+/// `pool_rows` rows from either base. `gather` is a GPU's interim scratch.
+#[derive(Clone, Copy, Debug)]
+pub struct PagesAttnArgs {
+    pub q: u64,
+    pub o: u64,
+    pub layer: AttnLayer,
+    pub indptr: u64,
+    pub indices: u64,
+    pub last_page_len: u64,
+    pub status: u64,
+    pub rows: u32,
+    pub q_heads: u32,
+    pub head_dim: u32,
+    pub list_cap: u32,
+    pub scale: f32,
+    pub pool_rows: u64,
+    pub gather: Gather,
+}
+
+/// A GPU's interim scratch for [`PagesAttnArgs`] until a kernel reads the pages in
+/// place: a pool of `rows` blocks of `2 · list_cap` positions the keys and values are
+/// gathered into, the cores' scores (`[rows, q_heads, list_cap]` f32) and a table of
+/// `table_bytes` for the gather's items.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Gather {
+    pub pool: u64,
+    pub scores: u64,
+    pub table: u64,
+    pub rows: u32,
+    pub table_bytes: usize,
+}
+
 /// One query's pages ([`ListPagesArgs`]): its `list` of selected groups (`count`
 /// entries), its `entry` and its `table` of blocks.
 pub fn row_pages(a: &ListPagesArgs, list: &[i32], entry: u32, table: &[i32]) -> Result<Vec<u32>> {

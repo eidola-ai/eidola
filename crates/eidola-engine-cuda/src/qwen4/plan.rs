@@ -4,7 +4,9 @@
 //! one table per pass ([`program::Words`]), and the launches that take such a table.
 
 use super::super::list::{list_len, partials_per_query};
-use super::program::{AttnAt, DrafterAt, Item, ListAt, TargetAt, Words, ident};
+use super::program::{
+    Arr, AttnAt, DrafterAt, Fa2ListAt, Item, ListAt, TargetAt, Words, buf, ident,
+};
 use super::*;
 use crate::deltanet::{DnSeq, SEQ_WRITES};
 use crate::fa2_d256::{Fa2Geometry, fa2_plan, own_passes};
@@ -47,7 +49,29 @@ impl Run {
     }
 }
 
-/// One drafter row at position `s`: the token there, the target's streams at `s - 1`
+/// A token value naming lane `x - LANE` of the drafts (`[depth][drafting rows]` words
+/// of [`B::Lanes`]): its table word is written on the device, after the draw.
+pub(super) const LANE: u32 = 1 << 31;
+
+/// `toks` into `w` with each lane-named value zero, and the copies writing those lanes'
+/// drafts into it.
+fn lane_tokens(w: &mut Words, toks: &[u32]) -> (Arr, Vec<Item>) {
+    let arr = w.pod(
+        &toks
+            .iter()
+            .map(|&t| if t >= LANE { 0 } else { t })
+            .collect::<Vec<_>>(),
+    );
+    let items = toks
+        .iter()
+        .enumerate()
+        .filter(|&(_, &t)| t >= LANE)
+        .map(|(i, &t)| Item::new(buf::L_LANES, t - LANE, buf::L_TABLE, n32(arr.at + i)))
+        .collect();
+    (arr, items)
+}
+
+/// One drafter row at position `s`: the token there (or its lane, [`LANE`]), the target's streams at `s - 1`
 /// (a hidden-width buffer row), and its row of the head's logits, if drawn from.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DraftRow {
@@ -266,10 +290,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.tx = w.pod(&tx);
         a.ts = a.tx;
         self.list_at(&mut w, &mut a, TARGET)?;
-        let at = TargetAt {
+        let (tokens, mut lanes) = lane_tokens(&mut w, &tokens);
+        let (contexts, more) = lane_tokens(&mut w, &contexts);
+        lanes.extend(more);
+        let lanes = w.items(&lanes);
+        let mut at = TargetAt {
             rows,
-            tokens: w.pod(&tokens),
-            contexts: w.pod(&contexts),
+            tokens,
+            contexts,
+            lanes,
+            words: 0,
             runs: seqs.len(),
             seqs: w.pod(&seqs),
             window: w.pod(&window),
@@ -285,33 +315,60 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             ident: w.pod(&ident(rows * self.dims.top_k as usize)),
             attn: a,
         };
+        at.words = w.w.len();
         Ok((at, w))
     }
 
-    /// The fast profile's FA2 pass over the rows' lists ([`super::super::list`]), its
-    /// arrays and the rows' KV tables into `w`: one request a row, planned from its list's
-    /// length, its pages left for each layer to write. The target's pages are its groups;
-    /// the drafter's keys sit one past its groups, a page a position.
+    /// The rows' lists as pages ([`super::super::list`]) and their KV tables into `w`:
+    /// each row's page count and last page from its list's length, its pages left for
+    /// each layer to write. The target's pages are its groups; the drafter's keys sit one
+    /// past its groups, a page a position. In the fast profile, the FA2 pass over them,
+    /// one request a row, planned from the lengths alone.
     fn list_at(&self, w: &mut Words, a: &mut AttnAt, group: usize) -> Result<()> {
-        if !self.fast || a.entries.is_empty() {
+        if a.entries.is_empty() {
             return Ok(());
         }
         let d = &self.dims;
         let g = d.group;
         let page_size = if a.key_off.is_multiple_of(g) { g } else { 1 };
-        let requests: Vec<AttnRequest> = a
+        let lens: Vec<u32> = a
             .entries
             .iter()
+            .map(|&e| list_len(e, g, d.budget))
+            .collect();
+        let kv: Vec<i32> = a
+            .slots
+            .iter()
+            .flat_map(|&s| self.kv_table(s, group))
+            .collect();
+        a.kv = w.pod(&kv);
+        if !self.fast {
+            let mut indptr = vec![0u32];
+            for &n in &lens {
+                indptr.push(indptr.last().copied().unwrap_or(0) + n.div_ceil(page_size));
+            }
+            let last: Vec<u32> = lens
+                .iter()
+                .map(|&n| n - (n - 1) / page_size * page_size)
+                .collect();
+            a.list = Some(ListAt {
+                page_size,
+                indices: w.pod(&vec![0u32; *indptr.last().unwrap_or(&0) as usize]),
+                indptr: w.pod(&indptr),
+                last_page_len: w.pod(&last),
+                fa2: None,
+            });
+            return Ok(());
+        }
+        let requests: Vec<AttnRequest> = lens
+            .iter()
             .enumerate()
-            .map(|(r, &e)| {
-                let n = list_len(e, g, d.budget);
-                AttnRequest {
-                    q_start: n32(r),
-                    qo_len: 1,
-                    pages: vec![0; n.div_ceil(page_size) as usize],
-                    kv_start: 0,
-                    kv_len: n,
-                }
+            .map(|(r, &n)| AttnRequest {
+                q_start: n32(r),
+                qo_len: 1,
+                pages: vec![0; n.div_ceil(page_size) as usize],
+                kv_start: 0,
+                kv_len: n,
             })
             .collect();
         let geo = Fa2Geometry {
@@ -324,26 +381,22 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             return Err(CudaError::new("a fast attention of more than one pass"));
         };
         let p = plan.padded_pass(0, &pass.caps)?;
-        let kv: Vec<i32> = a
-            .slots
-            .iter()
-            .flat_map(|&s| self.kv_table(s, group))
-            .collect();
-        a.kv = w.pod(&kv);
         a.list = Some(ListAt {
-            caps: pass.caps,
-            out_row: pass.out_row,
             page_size,
-            q_indptr: w.pod(&p.q_indptr),
-            indices: w.pod(&p.indices),
             indptr: w.pod(&p.indptr),
+            indices: w.pod(&p.indices),
             last_page_len: w.pod(&p.last_page_len),
-            request_indices: w.pod(&p.request_indices),
-            qo_tile_indices: w.pod(&p.qo_tile_indices),
-            kv_tile_indices: w.pod(&p.kv_tile_indices),
-            o_indptr: w.pod(&p.o_indptr),
-            merge_indptr: w.pod(&p.merge_indptr),
-            counts: w.pod(&[p.work_items, plan.split_keys()]),
+            fa2: Some(Fa2ListAt {
+                caps: pass.caps,
+                out_row: pass.out_row,
+                q_indptr: w.pod(&p.q_indptr),
+                request_indices: w.pod(&p.request_indices),
+                qo_tile_indices: w.pod(&p.qo_tile_indices),
+                kv_tile_indices: w.pod(&p.kv_tile_indices),
+                o_indptr: w.pod(&p.o_indptr),
+                merge_indptr: w.pod(&p.merge_indptr),
+                counts: w.pod(&[p.work_items, plan.split_keys()]),
+            }),
         });
         Ok(())
     }
@@ -408,22 +461,27 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.ctab = w.pod(&ctab);
         a.cpos = w.pod(&cpos);
         self.list_at(&mut w, &mut a, DRAFTER)?;
-        let at = DrafterAt {
+        let (tokens, lanes) = lane_tokens(&mut w, &tokens);
+        let lanes = w.items(&lanes);
+        let mut at = DrafterAt {
             rows: rows.len(),
-            tokens: w.pod(&tokens),
+            tokens,
+            lanes,
+            words: 0,
             hidden: w.items(&hidden),
             ident: w.pod(&ident(rows.len() * self.dims.top_k as usize)),
             attn: a,
             kv_only,
             head: w.items(&head),
         };
+        at.words = w.w.len();
         Ok((at, w))
     }
 
     /// The drafter over `rows`; unless `kv_only`, its logits at the rows' head rows.
     pub(super) fn drafter_rows(&mut self, rows: &[DraftRow], kv_only: bool) -> Result<()> {
         let (at, words) = self.drafter_at(rows, kv_only)?;
-        let tb = self.upload_table(B::Tb, &words)?;
+        let tb = self.upload_table(&words)?;
         self.drafter_forward(&at, tb)
     }
 
@@ -439,7 +497,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .collect();
         let mut w = Words::default();
         let it = w.items(&items);
-        let tb = self.upload_table(B::Tb, &w)?;
+        let tb = self.upload_table(&w)?;
         self.target_head(&it, tb, row0)
     }
 
@@ -454,7 +512,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .collect();
         let mut w = Words::default();
         let it = w.items(&items);
-        let tb = self.upload_table(B::Tb, &w)?;
+        let tb = self.upload_table(&w)?;
         let bufs = self.hid_bufs();
         self.copy_groups(tb, &[(&it, self.dims.sw() as usize / 2, &bufs)])
     }
@@ -463,7 +521,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     pub(super) fn draw(&mut self, rows: &[SampleRow], depth: usize, drafting: usize) -> Result<()> {
         let mut w = Words::default();
         let at = w.pod(rows);
-        let tb = self.upload_table(B::Tb, &w)?;
+        let tb = self.upload_table(&w)?;
         self.draw_depth(at, drafting, depth, tb)
     }
 
@@ -487,7 +545,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             accept_drafts: w.pod(&accept.iter().map(|a| a.2).collect::<Vec<u32>>()),
             accepts: accept.len(),
         };
-        let tb = self.upload_table(B::Tb, &w)?;
+        let tb = self.upload_table(&w)?;
         self.sample_step(&s, tb, drafting)
     }
 }
