@@ -1,9 +1,10 @@
-//! The Qwen4 fast profile's CUTLASS choices: each BF16 projection's split of K,
-//! fixed by its weight's shape; the expert GEMM's groups over the experts' row
-//! space; and the launch that writes those groups' arrays on the device.
+//! The Qwen4 fast profile's GEMM choices: each BF16 projection's split of K, fixed by
+//! its weight's shape, and its kernel by row count; the expert GEMM's groups over the
+//! experts' row space; and the launch that writes those groups' arrays on the device.
 
-use super::abi::{GROUP_GEMMS_MAX, GroupGemm, MoeGroupsParams};
+use super::abi::{GROUP_GEMMS_MAX, GroupGemm, MoeGroupsParams, SkinnyParams};
 use super::kernels::moe_groups_grid;
+use super::kernels::{SKINNY_ROWS, SKINNY_STAGE_K};
 use crate::mimo::gemm::{BF16_SWAP_ROWS, GemmArgs, GemmKind};
 use crate::mimo::gemm_grouped::Group;
 use crate::qwen::abi::LinearParams;
@@ -34,18 +35,68 @@ pub fn bf16_kind_in(splits: &[((u32, u32), u32)], n: u32, k: u32) -> GemmKind {
     }
 }
 
-/// The instance a BF16 GEMM of form `kind` runs on at `rows` rows: up to
-/// [`BF16_SWAP_ROWS`] the swapped instance of the same output (whose every element's
-/// bits are the unswapped one's) when it takes the shape, else `kind`'s own.
-pub fn bf16_instance(kind: GemmKind, n: u32, rows: u32) -> GemmKind {
-    if rows > BF16_SWAP_ROWS {
-        return kind;
+/// The kernel a fast BF16 projection runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bf16Route {
+    /// `qwen4_skinny`'s `mma.sync` GEMM.
+    Skinny,
+    /// A CUTLASS instance.
+    Cutlass(GemmKind),
+}
+
+/// The row bands of the fast BF16 projections, by the most rows each takes: the skinny
+/// `mma.sync` GEMM, then the swapped CUTLASS instance of the form's output; past the
+/// last band the form's own instance. A shape a band's kernel cannot take (the skinny
+/// GEMM's K in whole 64-wide stages a range, the swapped BF16 output's `n` a multiple
+/// of 8) runs on the next band's. Every route of a form gives each element the same
+/// bits (`tests/qwen4_cutlass.rs`), so the bands set only how fast it runs.
+pub const BF16_ROW_BANDS: [(u32, Band); 2] =
+    [(SKINNY_ROWS, Band::Skinny), (BF16_SWAP_ROWS, Band::Swap)];
+
+/// A band of [`BF16_ROW_BANDS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Band {
+    Skinny,
+    Swap,
+}
+
+/// Where the fast BF16 projection of form `kind` (its weight `[n, k]`) runs at `rows`
+/// rows ([`BF16_ROW_BANDS`]).
+pub fn bf16_route(kind: GemmKind, n: u32, k: u32, rows: u32) -> Bf16Route {
+    let splits = kind.splits();
+    for (most, band) in BF16_ROW_BANDS {
+        if rows > most {
+            continue;
+        }
+        match band {
+            Band::Skinny if k.is_multiple_of(splits * SKINNY_STAGE_K) => return Bf16Route::Skinny,
+            Band::Swap => {
+                let swapped = match kind {
+                    GemmKind::Bf16Out if n.is_multiple_of(8) => GemmKind::Bf16Swap,
+                    GemmKind::Bf16 => GemmKind::Bf16SwapSplit(1),
+                    GemmKind::Bf16Split(s) => GemmKind::Bf16SwapSplit(s),
+                    _ => continue,
+                };
+                return Bf16Route::Cutlass(swapped);
+            }
+            Band::Skinny => {}
+        }
     }
-    match kind {
-        GemmKind::Bf16Out if n.is_multiple_of(8) => GemmKind::Bf16Swap,
-        GemmKind::Bf16 => GemmKind::Bf16SwapSplit(1),
-        GemmKind::Bf16Split(s) => GemmKind::Bf16SwapSplit(s),
-        k => k,
+    Bf16Route::Cutlass(kind)
+}
+
+/// The skinny GEMM's parameters for the fast BF16 linear `p` on the form `kind`.
+pub fn skinny_params(p: &LinearParams, kind: GemmKind) -> SkinnyParams {
+    SkinnyParams {
+        x: p.x,
+        w: p.w,
+        out: p.out,
+        rows: p.rows,
+        n: p.n,
+        k: p.k,
+        splits: kind.splits(),
+        out_f32: p.out_f32,
+        reserved: 0,
     }
 }
 

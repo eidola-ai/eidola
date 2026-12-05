@@ -720,6 +720,32 @@ fn qwen_fast_images_hold_their_entries() {
     }
 }
 
+/// Qwen4's BF16 projections at a few rows (`qwen4_skinny`): `mma.sync` (`HMMA`), no
+/// tcgen05, each entry a programmatic dependent launch, and the reordered entry the
+/// device test holds unequal beside the production one.
+#[test]
+fn the_skinny_gemm_is_the_mma_sync_path() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_skinny";
+        assert!(mma(manifest, name, arch, "HMMA") > 0, "{arch}");
+        assert_eq!(mma(manifest, name, arch, "UTC"), 0, "{arch}");
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            ["eidola_qwen4_skinny", "eidola_qwen4_skinny_reordered"],
+            "{arch}"
+        );
+    }
+}
+
 /// The tensor-core equality probe (`examples/qwen4_mma_probe.rs` in
 /// `eidola-engine-cuda`) holds both tensor-core paths: tcgen05's 16-bit and f8f6f4
 /// MMAs, one CTA and a pair, beside `mma.sync`; it takes no part in a launch chain

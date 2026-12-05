@@ -3,9 +3,11 @@
 //! exact profile runs ([`open`]).
 
 use super::abi::*;
-use super::cutlass::{ExpertGemmArgs, PermuteArgs, bf16_instance, gemm_args};
+use super::cutlass::{
+    Bf16Route, ExpertGemmArgs, PermuteArgs, bf16_route, gemm_args, skinny_params,
+};
 use super::device::Qwen4Kernels;
-use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Ops};
+use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Ops, Qwen4Skinny};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::fa2_d256::HEAD_DIM;
 use crate::mimo::engine_ops::EngineOps;
@@ -27,14 +29,15 @@ pub struct Images {
 }
 
 /// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
-/// each also swapped for few rows; the grouped FP8 expert GEMM and MiMo's placement of
-/// routed pairs.
+/// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM and
+/// MiMo's placement of routed pairs.
 struct Fast {
     bf16: Gemm,
     bf16_out: Gemm,
     bf16_split: Gemm,
     swap: Gemm,
     swap_split: Gemm,
+    skinny: Qwen4Skinny,
     grouped: GroupedGemm,
     permute: EngineOps,
     _modules: Vec<KernelModule>,
@@ -51,13 +54,12 @@ pub const BF16_IMAGE: &str = "qwen4_cutlass_bf16_gemm";
 pub const BF16_UNPREFETCHED_ENTRY: &str = "eidola_cutlass_bf16_gemm_f32_unprefetched";
 
 /// Qwen4's swapped BF16 GEMMs ([`GemmKind::Bf16Swap`], [`GemmKind::Bf16SwapSplit`]),
-/// which the fast profile's BF16 projections run on at up to 16 rows
-/// ([`bf16_instance`]).
+/// a band of the fast profile's BF16 projections ([`bf16_route`]).
 pub const BF16_SWAP_IMAGE: &str = "qwen4_cutlass_bf16_swap";
 
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
-pub const DEPENDENT_IMAGES: [&str; 7] = [
+pub const DEPENDENT_IMAGES: [&str; 8] = [
     "qwen4_ops",
     "qwen4_moe",
     "qwen4_index",
@@ -65,6 +67,7 @@ pub const DEPENDENT_IMAGES: [&str; 7] = [
     "cutlass_bf16_gemm_bf16out",
     "cutlass_fp8_blockwise_grouped",
     BF16_SWAP_IMAGE,
+    Qwen4Skinny::IMAGE,
 ];
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
@@ -94,6 +97,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 bf16_split: dep(GemmKind::Bf16Split(1), &f32_out, BF16_IMAGE)?,
                 swap: dep(GemmKind::Bf16Swap, &swap, BF16_SWAP_IMAGE)?,
                 swap_split: dep(GemmKind::Bf16SwapSplit(1), &swap, BF16_SWAP_IMAGE)?,
+                skinny: Qwen4Skinny::load(gpu, dir)?,
                 grouped: GroupedGemm::from_module(&grouped)?,
                 permute: EngineOps::load(gpu, dir)?,
                 _modules: vec![f32_out, bf16_out, swap, grouped],
@@ -204,11 +208,17 @@ impl Qwen4Kernels for CudaDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        // The form's arguments, checked whichever instance runs it.
+        // The form's arguments, checked whichever kernel runs it.
         gemm_args(p, kind)?;
-        let kind = bf16_instance(kind, p.n, p.rows);
-        let a = gemm_args(p, kind)?;
         let f = fast(self)?;
+        let kind = match bf16_route(kind, p.n, p.k, p.rows) {
+            // SAFETY: the caller's rows, weight and outputs, dense (checked).
+            Bf16Route::Skinny => {
+                return unsafe { f.skinny.skinny(self.gpu(), &skinny_params(p, kind)) };
+            }
+            Bf16Route::Cutlass(k) => k,
+        };
+        let a = gemm_args(p, kind)?;
         // SAFETY: the caller's rows, weight and outputs, dense (checked).
         unsafe {
             match kind {

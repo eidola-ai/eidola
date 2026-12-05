@@ -242,7 +242,7 @@
     },
     {
       "path": "csrc/kernels.json",
-      "sha256": "760ba1783bf1eb863b7f1ff0fed1c1e1b46a95f77a18908df7b3c9d3730d7b8e"
+      "sha256": "f6121fbb1edd7eb00e2622b6a6e442300e96c7335903c77f97da0729cffa040d"
     },
     {
       "path": "csrc/kv_cipher.cu",
@@ -250,7 +250,7 @@
     },
     {
       "path": "csrc/qwen4_abi.cuh",
-      "sha256": "0c97753dc38641b228e17323ced1b87143480fd7629764bb674f049ff2fe62e3"
+      "sha256": "c99583bd819769b71082f232d50cbc1d3e2e78712d8509431013397a3051938b"
     },
     {
       "path": "csrc/qwen4_index.cu",
@@ -291,6 +291,10 @@
     {
       "path": "csrc/qwen4_pdl.cuh",
       "sha256": "7912d07802f9a39524fc361ddbaccd1bddfc17ee0dc975b072d0db2b30ec7a20"
+    },
+    {
+      "path": "csrc/qwen4_skinny.cu",
+      "sha256": "37cf4ba257ca1d6c87786f43b68bace328ba8ea2aaf1ba814d87adb865ee087f"
     },
     {
       "path": "csrc/qwen4_weight_prefetch.cuh",
@@ -4364,6 +4368,120 @@
       }
     },
     {
+      "name": "qwen4_skinny",
+      "arch": "sm_100a",
+      "source": "csrc/qwen4_skinny.cu",
+      "profile": "exact",
+      "file": "cubin/qwen4_skinny.sm_100a.cubin",
+      "sha256": "4087eb8370435b9c94985d07ae3f82046cbc60c4d1f5ec782859cccfc76ec3d3",
+      "size": 39448,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_skinny",
+          "demangled": "eidola_qwen4_skinny",
+          "meta": "eidola_qwen4_skinny_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_skinny_reordered",
+          "demangled": "eidola_qwen4_skinny_reordered",
+          "meta": "eidola_qwen4_skinny_reordered_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_skinny_meta",
+        "eidola_qwen4_skinny_reordered_meta"
+      ],
+      "mma_sass": {
+        "HMMA": 8
+      },
+      "grid_sass": {
+        "ACQBULK": 2,
+        "PREEXIT": 2
+      },
+      "float_ops": {
+        "ptx_fma": 0,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 0,
+        "sass_fma": 0
+      }
+    },
+    {
+      "name": "qwen4_skinny",
+      "arch": "sm_100f",
+      "source": "csrc/qwen4_skinny.cu",
+      "profile": "exact",
+      "file": "cubin/qwen4_skinny.sm_100f.cubin",
+      "sha256": "18a394b41c7e6c8024de6f15e02bc950f55aa08232a1c93af3bd93a8c2e268fa",
+      "size": 39448,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_skinny",
+          "demangled": "eidola_qwen4_skinny",
+          "meta": "eidola_qwen4_skinny_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_skinny_reordered",
+          "demangled": "eidola_qwen4_skinny_reordered",
+          "meta": "eidola_qwen4_skinny_reordered_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_skinny_meta",
+        "eidola_qwen4_skinny_reordered_meta"
+      ],
+      "mma_sass": {
+        "HMMA": 8
+      },
+      "grid_sass": {
+        "ACQBULK": 2,
+        "PREEXIT": 2
+      },
+      "float_ops": {
+        "ptx_fma": 0,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 0,
+        "sass_fma": 0
+      }
+    },
+    {
+      "name": "qwen4_skinny",
+      "arch": "sm_103a",
+      "source": "csrc/qwen4_skinny.cu",
+      "profile": "exact",
+      "file": "cubin/qwen4_skinny.sm_103a.cubin",
+      "sha256": "4350cb3073d403fd844c6287d6d32931b05eef7c9e0a79d5db6dc80122ee56d5",
+      "size": 39448,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_skinny",
+          "demangled": "eidola_qwen4_skinny",
+          "meta": "eidola_qwen4_skinny_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_skinny_reordered",
+          "demangled": "eidola_qwen4_skinny_reordered",
+          "meta": "eidola_qwen4_skinny_reordered_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_skinny_meta",
+        "eidola_qwen4_skinny_reordered_meta"
+      ],
+      "mma_sass": {
+        "HMMA": 8
+      },
+      "grid_sass": {
+        "ACQBULK": 2,
+        "PREEXIT": 2
+      },
+      "float_ops": {
+        "ptx_fma": 0,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 0,
+        "sass_fma": 0
+      }
+    },
+    {
       "name": "qwen_deltanet",
       "arch": "sm_100a",
       "source": "csrc/qwen_deltanet.cu",
@@ -5539,6 +5657,16 @@
       "file": "fatbin/qwen4_ops.fatbin",
       "sha256": "8ac9343d94f84871109a95afb5707a32a26421c2d1ed5c84f7af227c35725ae2",
       "size": 453680,
+      "archs": [
+        "sm_100a",
+        "sm_103a"
+      ]
+    },
+    {
+      "name": "qwen4_skinny",
+      "file": "fatbin/qwen4_skinny.fatbin",
+      "sha256": "904b5b79b97168bad91495cd163b8574681465feb3081f30ee777e43a0425ba5",
+      "size": 79128,
       "archs": [
         "sm_100a",
         "sm_103a"

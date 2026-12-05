@@ -159,6 +159,23 @@ pub struct MixOutParams {
 }
 layout!(MixOutParams, 48, { rows: 24, x_stride: 44 });
 
+/// A BF16 projection of up to 8 rows on `mma.sync` (`Qw4SkinnyParams`, `qwen4_skinny`):
+/// BF16 rows of the whole K's sum (`out_f32` 0), or one f32 array per range of K.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkinnyParams {
+    pub x: u64,
+    pub w: u64,
+    pub out: u64,
+    pub rows: u32,
+    pub n: u32,
+    pub k: u32,
+    pub splits: u32,
+    pub out_f32: u32,
+    pub reserved: u32,
+}
+layout!(SkinnyParams, 48, { rows: 24, out_f32: 40 });
+
 /// The DeltaNet's gated norm (`QwDnNormParams`, which `eidola_qwen4_dn_norm` takes with
 /// a sigmoid gate in place of SiLU).
 #[repr(C)]

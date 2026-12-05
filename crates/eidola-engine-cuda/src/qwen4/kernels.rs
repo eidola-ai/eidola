@@ -577,6 +577,27 @@ pub fn attend_pages_grid(p: &AttendPagesParams) -> Result<[u32; 3]> {
 }
 
 /// Whether a grid launches anything: a launch over no rows is none.
+/// Activation rows the skinny GEMM takes at most (`q4s::kRows`), the weight rows of its
+/// block (`kCols`), the K of a stage of its pipeline (`kStageK`) and its block.
+pub const SKINNY_ROWS: u32 = 8;
+const SKINNY_COLS: u32 = 16;
+pub const SKINNY_STAGE_K: u32 = 64;
+const SKINNY_THREADS: u32 = 32;
+
+pub fn skinny_grid(p: &SkinnyParams) -> Result<[u32; 3]> {
+    ensure(p.x != 0 && p.w != 0 && p.out != 0, "skinny: null")?;
+    ensure(p.rows <= SKINNY_ROWS, "skinny: more rows than its tile")?;
+    ensure(
+        p.n > 0 && p.splits > 0 && p.splits <= MAX_GRID_Y && (p.out_f32 != 0 || p.splits == 1),
+        "skinny: form",
+    )?;
+    ensure(
+        p.k > 0 && p.k.is_multiple_of(p.splits * SKINNY_STAGE_K),
+        "skinny: K in whole stages",
+    )?;
+    Ok([p.n.div_ceil(SKINNY_COLS), p.splits, 1])
+}
+
 fn empty(grid: [u32; 3], rows: u32) -> bool {
     rows == 0 || grid.contains(&0)
 }
@@ -761,6 +782,38 @@ impl Qwen4Index {
     }
 }
 
+/// The `qwen4_skinny` image on a device: the BF16 projections of up to 8 rows on
+/// `mma.sync`, and the same kernel over a reordered K that only the device test launches.
+pub struct Qwen4Skinny {
+    _module: KernelModule,
+    skinny: Kernel,
+    skinny_reordered: Kernel,
+}
+
+impl Qwen4Skinny {
+    pub const IMAGE: &'static str = "qwen4_skinny";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4Skinny> {
+        Qwen4Skinny::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4Skinny> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        Ok(Qwen4Skinny {
+            skinny: bound::<SkinnyParams>(&m, i, "eidola_qwen4_skinny", SKINNY_THREADS)?,
+            skinny_reordered: bound::<SkinnyParams>(
+                &m,
+                i,
+                "eidola_qwen4_skinny_reordered",
+                SKINNY_THREADS,
+            )?,
+            _module: m,
+        })
+    }
+}
+
 /// Launches a Qwen4 entry over `grid` with its parameter struct by value, as a
 /// programmatic dependent launch: its blocks may start while the kernel before it on the
 /// stream finishes, the entry waiting on that grid before it reads anything
@@ -849,6 +902,16 @@ impl Qwen4Moe {
         /// [`Qwen4Moe::quant_gather`] and [`Qwen4Moe::moe_groups`] in one launch.
         quant_gather_groups, quant_gather_groups, GatherGroupsParams, quant_gather_groups_grid,
         |p| p.groups.experts);
+}
+
+impl Qwen4Skinny {
+    launcher!(
+        /// `p.rows` rows of `p.x` through the weight `p.w`.
+        skinny, skinny, SkinnyParams, skinny_grid, |p| p.rows);
+    launcher!(
+        /// [`Qwen4Skinny::skinny`] with each stage's blocks of K last first: not the
+        /// product's order, for the device test alone.
+        skinny_reordered, skinny_reordered, SkinnyParams, skinny_grid, |p| p.rows);
 }
 
 impl Qwen4Index {

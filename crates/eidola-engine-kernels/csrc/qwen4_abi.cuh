@@ -178,6 +178,24 @@ QW_ABI_FIELD(Qw4MixActParams, part_rows, 64);
 
 // The block input: `m = bf16(σ(u))` and `x = bf16(Σ_s bf16(m_s ⊙ Hn_s) / S)`,
 // the sum over the streams in the pinned order.
+// A BF16 projection of few rows (`qwen4_skinny.cu`): `D = X · Wᵀ`, each output
+// element the f32 sum over its range of K, in K order; the whole K rounded once to
+// BF16 (`out_f32` 0), or f32 parts, one array per range (`out_f32` 1).
+struct Qw4SkinnyParams {
+  const uint16_t* x;  // [rows, k], dense
+  const uint16_t* w;  // [n, k], dense
+  void* out;          // bf16 [rows, n], or f32 [splits][rows][n]
+  uint32_t rows;      // 1 ..= 8
+  uint32_t n;
+  uint32_t k;         // each range `k / splits`, a multiple of 64
+  uint32_t splits;    // 1 unless `out_f32`
+  uint32_t out_f32;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4SkinnyParams, 48);
+QW_ABI_FIELD(Qw4SkinnyParams, rows, 24);
+QW_ABI_FIELD(Qw4SkinnyParams, out_f32, 40);
+
 struct Qw4MixOutParams {
   const uint16_t* u;   // [rows, u_stride]: bf16(W_up a), streams · hidden
   const uint16_t* hn;  // [rows, hn_stride]
