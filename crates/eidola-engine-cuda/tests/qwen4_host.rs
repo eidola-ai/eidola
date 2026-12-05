@@ -58,3 +58,14 @@ fn fast_profile_plans_match_the_reference() {
         scenarios::hits_and_pressure(&|| pair::host_device_fast(lib.clone()));
     }
 }
+
+/// The fast profile's invariance scenarios (`qwen4_common::fast`) on the planning host
+/// device, over the fixture widened to the fast attention's head width.
+#[test]
+fn fast_profile_invariance_on_the_host() {
+    if let Some(lib) = qwen4_common::library() {
+        qwen4_common::fast::batch_chunk_and_width(&|| pair::host_device_fast(lib.clone()));
+        qwen4_common::fast::hits_and_scrubs(&|| pair::host_device_fast(lib.clone()));
+        qwen4_common::fast::widened_matches_the_reference(&|| pair::host_device_fast(lib.clone()));
+    }
+}
