@@ -64,6 +64,10 @@
 #   device's memory sampled, the pools and step scratch bound it logged:
 #   $OUT/node_serve.json, the node's log in $OUT/logs/node_serve.server.log.
 #
+# MAX_MODEL_LEN, when set, is the serving and profile steps' context (the
+# deployment's is 262144; by default each workload's longest sequence), which
+# sizes the tables every step builds.
+#
 # PROMPTS, when set, names the reference runs' tokenised prompts (`{"b": [...],
 # "conversations": [...]}`); without it the prompts are seeded random ids, on
 # which drafts are rarely accepted.
@@ -138,6 +142,7 @@ serve() {
         die "no checkpoint in $CHECKPOINT (the fetch step)"
     local args=(--executor cuda --draft "$3" --graphs "$4" --profile fast --concurrency "${5:-$CONCURRENCY}")
     [ -z "$PROMPTS" ] || args+=(--prompts "$PROMPTS")
+    [ -z "${MAX_MODEL_LEN:-}" ] || args+=(--max-model-len "$MAX_MODEL_LEN")
     args+=("${@:6}")
     (cd "$REPO" && x cargo run --release --locked -p eidola-engine-cuda --example qwen4_serve_bench -- \
         "$KERNELS" "$CHECKPOINT" "$OUT/$1.jsonl" "$2" "${args[@]}")
@@ -179,6 +184,7 @@ serve_profile() {
     mkdir -p "$OUT/nsys"
     local bin="$CARGO_TARGET_DIR/release/examples/qwen4_serve_bench" run w d c name prompts=()
     [ -z "$PROMPTS" ] || prompts=(--prompts "$PROMPTS")
+    [ -z "${MAX_MODEL_LEN:-}" ] || prompts+=(--max-model-len "$MAX_MODEL_LEN")
     for run in ${PROFILE_RUNS:-B:3:1 B:3:64 B:0:1 B:0:256 C:0:64 C:3:64}; do
         IFS=: read -r w d c <<<"$run"
         name="serve_$(echo "$w" | tr 'A-Z' 'a-z')_d${d}_c$c"

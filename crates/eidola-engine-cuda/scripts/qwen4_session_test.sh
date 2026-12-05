@@ -104,6 +104,10 @@ check "WHOLE_PATH reaches the whole-model checks" grep -q -- "--example qwen4_wh
 PROMPTS="$T/prompts.json" dry prompts qwen4_perf_session.sh serve_c || true
 check "PROMPTS reaches the bench" grep -q -- "--prompts $T/prompts.json" "$T/log-prompts"
 
+MAX_MODEL_LEN=262144 dry context qwen4_perf_session.sh serve_c serve_profile || true
+check "MAX_MODEL_LEN reaches the bench" grep -q -- "serve_c.jsonl C --executor cuda .* --max-model-len 262144$" "$T/log-context"
+check "MAX_MODEL_LEN reaches the profile" grep -q -- "serve_c_d3_c64.jsonl C .* --max-model-len 262144$" "$T/log-context"
+
 ! dry unknown qwen4_probe_session.sh nonesuch
 check "an unknown step fails" grep -q "unknown step nonesuch" "$T/log-unknown"
 

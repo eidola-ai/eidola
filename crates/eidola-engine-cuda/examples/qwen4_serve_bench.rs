@@ -5,6 +5,7 @@
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
+//!         [--max-model-len N]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -26,7 +27,10 @@
 //! graphs and path are recorded in each line.
 //!
 //! The scheduler takes steps of `--step-tokens` tokens (by default 2,048, the
-//! deployment's) and prefill chunks of `--prefill-chunk` positions (by default 256). Prompts come from `--prompts` (`{"b": [[ids]],
+//! deployment's) and prefill chunks of `--prefill-chunk` positions (by default 256). The
+//! executor is configured for sequences of `--max-model-len` positions (by default the
+//! workload's longest to a power of two; the deployment's is 262,144), which sizes the
+//! tables a step builds. Prompts come from `--prompts` (`{"b": [[ids]],
 //! "conversations": [{"first": [ids], "later": [[ids]]}]}`, text tokenised as the
 //! reference's runs were: acceptance of drafts depends on the text), else seeded random
 //! ids below the model's vocabulary. One executor and engine serve every concurrency in
@@ -209,6 +213,7 @@ struct Bench {
     path: DecodePath,
     prefill_chunk: u32,
     step_tokens: u32,
+    max_model_len: u32,
     executor: String,
     prompts: Option<serde_json::Value>,
     vocab: u32,
@@ -394,7 +399,7 @@ fn serve<E: Executor>(
         let mut line = json!({
             "workload": b.workload, "executor": b.executor, "profile": b.profile.name(),
             "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
-            "step_tokens": b.step_tokens,
+            "step_tokens": b.step_tokens, "max_model_len": b.max_model_len,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
             "wall_seconds": wall, "output_tokens": output, "input_tokens": input,
             "output_tokens_per_second": output as f64 / wall,
@@ -428,7 +433,7 @@ fn main() {
             "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C> \
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
-             [--prefill-chunk N] [--step-tokens N]",
+             [--prefill-chunk N] [--step-tokens N] [--max-model-len N]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -506,8 +511,14 @@ fn main() {
     ));
     let max_c = conc.iter().copied().max().unwrap_or(1);
     let seats = u32::try_from(max_c.max(2)).unwrap_or_else(|_| fail("concurrency"));
-    let max_model_len = u32::try_from(wl.longest().next_power_of_two().max(2048))
-        .unwrap_or_else(|_| fail("a sequence length"));
+    let max_model_len = match opt.get("max-model-len") {
+        Some(n) => n.parse().unwrap_or_else(|_| fail("max-model-len")),
+        None => u32::try_from(wl.longest().next_power_of_two().max(2048))
+            .unwrap_or_else(|_| fail("a sequence length")),
+    };
+    if (max_model_len as usize) < wl.longest() {
+        fail("max-model-len below the workload's longest sequence");
+    }
     let block_size = 16u32;
     let conversation = wl.turns > 1;
     let state_buffers = if conversation {
@@ -525,6 +536,7 @@ fn main() {
         path,
         prefill_chunk,
         step_tokens,
+        max_model_len,
         executor: executor.clone(),
         prompts,
         vocab,
