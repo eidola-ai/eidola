@@ -45,10 +45,12 @@
 //! offline against the pinned Intel SGX root. TDX pins follow the IGVM launch
 //! model ([`TdxPin`]).
 //!
-//! # Prerequisites
+//! # TLS
 //!
-//! A rustls `CryptoProvider` must be installed before calling [`attesting_client`].
-//! The Eidola gateway does this in `main.rs` via `rustls_rustcrypto::provider()`.
+//! Attested connections use this crate's own rustls provider: TLS 1.3, ECDHE
+//! on secp384r1, and an `ecdsa_secp384r1_sha384` CertificateVerify, or no
+//! connection. [`pipe::TlsPipe`] uses the process-default provider, which
+//! must be installed before one is built.
 //!
 //! # TLS root sourcing
 //!
@@ -82,6 +84,7 @@ pub mod platform_endorsements;
 pub mod sevsnp;
 mod sevsnp_crl;
 pub mod tdx;
+mod tls;
 
 pub use bundle::Platform;
 pub use error::Error;
@@ -209,7 +212,7 @@ pub async fn attesting_client(
 ) -> Result<reqwest::Client, Error> {
     let check = attest::AttestationCheck::from_config(&mut config)?;
     attesting_client::build_attesting_client(
-        attest::tls_config(config.tls_roots),
+        tls::attested_config(config.tls_roots)?,
         std::sync::Arc::new(check),
     )
 }
