@@ -29,8 +29,11 @@ pub(super) struct Run {
     pub src_pos: u32,
     /// State writes `(len, buffer)`, ascending.
     pub writes: Vec<(u32, u32)>,
-    /// Store the state after the tokens into the slot's live image.
+    /// Store the state after the tokens but the drafts into the slot's live image.
     pub live_store: bool,
+    /// The last of `host` are this many drafts: their KV is written, the state past the
+    /// host tokens is not kept.
+    pub drafts: u32,
     /// New positions at or past this join the tail.
     pub tail_from: u32,
     /// Write the tokens' KV and indexer keys.
@@ -46,6 +49,10 @@ impl Run {
     }
     fn end(&self) -> u32 {
         self.start + self.n()
+    }
+    /// The position after the host tokens.
+    fn host_end(&self) -> u32 {
+        self.end() - self.drafts
     }
 }
 
@@ -80,13 +87,12 @@ pub(super) struct DrafterCaps {
     pub list: ListCaps,
 }
 
-/// What a decode rung reserves for each pass: the target over the host tokens (`a`) and
-/// over the drafts (`b`), the drafter over the host positions (`lead`) and at each depth
-/// (`chain`), and the kept streams' copies.
+/// What a decode rung reserves for each pass: the target over the host tokens and drafts
+/// (`a`), the drafter over the host positions (`lead`, before the target when drafting,
+/// after it when not) and at each depth (`chain`), and the kept streams' copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RungCaps {
     pub a: TargetCaps,
-    pub b: TargetCaps,
     pub lead: DrafterCaps,
     pub chain: DrafterCaps,
     pub keep: usize,
@@ -95,12 +101,7 @@ pub(super) struct RungCaps {
 impl RungCaps {
     /// `self` with every pass's tables `width` groups wide.
     pub(super) fn with_width(mut self, width: u32) -> RungCaps {
-        for l in [
-            &mut self.a.list,
-            &mut self.b.list,
-            &mut self.lead.list,
-            &mut self.chain.list,
-        ] {
+        for l in [&mut self.a.list, &mut self.lead.list, &mut self.chain.list] {
             l.width = width;
         }
         self
@@ -123,7 +124,6 @@ impl RungCaps {
         };
         [
             t(&self.a),
-            t(&self.b),
             self.keep,
             self.lead.close * group,
             self.chain.close * group,
@@ -292,7 +292,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 first: st,
                 count: f + n,
                 out_from: f,
-                live_after: if r.live_store { f + n } else { f + n + 1 },
+                live_after: if r.live_store {
+                    f + n - r.drafts
+                } else {
+                    f + n + 1
+                },
                 writes: n32(r.writes.len()),
                 ..DnSeq::default()
             };
@@ -347,7 +351,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 for j in 0..3 {
                     post_conv.push(Item::new(
                         buf::C_CONV,
-                        hist(r.end()) + j,
+                        hist(r.host_end()) + j,
                         buf::C_LIVE,
                         r.slot * rpi + j,
                     ));
@@ -355,7 +359,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 for j in 0..hn {
                     ng_post.push(Item::new(
                         buf::N_CONV,
-                        nhist(r.end()) + j,
+                        nhist(r.host_end()) + j,
                         buf::N_LIVE,
                         r.slot * nrpi + j,
                     ));
