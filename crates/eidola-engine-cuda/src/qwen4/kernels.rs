@@ -252,6 +252,10 @@ pub fn quant_gather_grid(p: &QuantGatherParams) -> Result<[u32; 3]> {
         "quant gather: whole 128-blocks",
     )?;
     ensure(
+        p.x.is_multiple_of(8) && p.x_stride.is_multiple_of(4) && p.codes.is_multiple_of(4),
+        "quant gather: a lane's 8-byte load and 4-byte store aligned",
+    )?;
+    ensure(
         (1..=TOP_K_MAX).contains(&p.top_k) && p.m_pad > 0 && p.reserved == 0,
         "quant gather: pairs",
     )?;
@@ -272,6 +276,10 @@ pub fn swiglu_quant_grid(p: &SwigluQuantParams) -> Result<[u32; 3]> {
             && p.inter.is_multiple_of(BLOCK)
             && u64::from(p.gu_stride) >= 2 * u64::from(p.inter),
         "swiglu quant: whole 128-blocks",
+    )?;
+    ensure(
+        p.codes.is_multiple_of(4),
+        "swiglu quant: a lane's 4-byte store aligned",
     )?;
     ensure(p.m_pad > 0, "swiglu quant: rows")?;
     items_grid(
@@ -850,5 +858,55 @@ mod tests {
             .is_err()
         );
         assert!(dn_norm_grid(&DnNormParams { v_dim: 129, ..norm }).is_err());
+    }
+
+    #[test]
+    fn quantisers_refuse_unaligned_lanes() {
+        let gather = QuantGatherParams {
+            x: 256,
+            row_of: 8,
+            codes: 512,
+            scales: 16,
+            status: 24,
+            rows: 2,
+            k: 128,
+            top_k: 8,
+            x_stride: 132,
+            m_pad: 32,
+            reserved: 0,
+        };
+        assert!(quant_gather_grid(&gather).is_ok());
+        for bad in [
+            QuantGatherParams {
+                x_stride: 129,
+                ..gather
+            },
+            QuantGatherParams { x: 260, ..gather },
+            QuantGatherParams {
+                codes: 514,
+                ..gather
+            },
+        ] {
+            assert!(quant_gather_grid(&bad).is_err(), "{bad:?}");
+        }
+        let swiglu = SwigluQuantParams {
+            gu: 256,
+            row_of: 8,
+            codes: 512,
+            scales: 16,
+            status: 24,
+            pairs: 2,
+            inter: 128,
+            gu_stride: 256,
+            m_pad: 32,
+        };
+        assert!(swiglu_quant_grid(&swiglu).is_ok());
+        assert!(
+            swiglu_quant_grid(&SwigluQuantParams {
+                codes: 514,
+                ..swiglu
+            })
+            .is_err()
+        );
     }
 }
