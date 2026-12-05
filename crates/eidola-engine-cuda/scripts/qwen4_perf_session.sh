@@ -75,8 +75,9 @@
 # MAX_MODEL_LEN, when set, is the serving and profile steps' context (the
 # deployment's is 262144; by default each workload's longest sequence), which
 # sizes the tables every step builds. SERVE_ARGS, when set, are more bench
-# options for those steps (the deployment's sizing: `--kv-blocks 75840
-# --state-buffers 769`).
+# options for those steps (the deployment's drafting sizing: `--kv-blocks 75840
+# --state-buffers 769`, and its host tier `--host-blocks 62228
+# --host-state-buffers 630`).
 #
 # PROMPTS, when set, names the reference runs' tokenised prompts (`{"b": [...],
 # "conversations": [...]}`); without it the prompts are seeded random ids, on

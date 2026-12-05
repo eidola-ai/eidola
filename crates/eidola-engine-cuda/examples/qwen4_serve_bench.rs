@@ -5,7 +5,8 @@
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
-//!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--layers N]
+//!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
+//!         [--host-state-buffers N] [--layers N]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -24,9 +25,14 @@
 //! the graphs); its KV pool takes `--kv-gb` (by default 60) GB, or `--kv-blocks` blocks of
 //! 16 positions, and its state pool `--state-buffers` buffers (by default a seat's one
 //! more, two in conversations, and 8); a deployment's sizing is its blocks and state
-//! buffers as the node derives them from its KV budget. `cpu` is the reference
+//! buffers as the node derives them from its KV budget. `--host-blocks` and
+//! `--host-state-buffers` give it a host tier of that many KV blocks and state buffers
+//! (by default none), as the node derives them from its host budget: the core then
+//! demotes idle blocks and snapshots there under pressure rather than dropping them, and
+//! promotes them back on a hit. `cpu` is the reference
 //! executor on this machine's CPU, which runs the bench's whole flow on a small
-//! checkpoint (the model crate's `tests/fixtures/qwen4_tiny/`) without a GPU. Profile,
+//! checkpoint (the model crate's `tests/fixtures/qwen4_tiny/`) without a GPU, its KV pool
+//! every seat's longest sequence (twice in conversations) unless `--kv-blocks`. Profile,
 //! graphs and path are recorded in each line.
 //!
 //! The scheduler takes steps of `--step-tokens` tokens (by default 2,048, the
@@ -315,6 +321,11 @@ fn serve<E: Executor>(
             });
         }
         let stats0 = stats(eng.executor());
+        let (core0, tier0, stripped0) = (
+            eng.stats(),
+            eng.kv().tier_stats(),
+            eng.kv().stripped_states(),
+        );
         let t0 = Instant::now();
         let mut live: HashMap<u64, Live> = HashMap::new();
         let mut done: Vec<Live> = Vec::new();
@@ -421,6 +432,23 @@ fn serve<E: Executor>(
             "replayed_steps": st.replay - stats0.replay,
             "path": format!("{:?}", b.path),
         });
+        // What pressure on the pools cost the run: preemptions and the positions they
+        // recomputed, the prefix cache's hits, and the host tier's moves.
+        let (core, tier) = (eng.stats(), eng.kv().tier_stats());
+        let pressure = json!({
+            "preemptions": core.preemptions - core0.preemptions,
+            "prefill_tokens": core.prefill_tokens - core0.prefill_tokens,
+            "prefix_hit_tokens": core.prefix_hit_tokens - core0.prefix_hit_tokens,
+            "prefix_miss_tokens": core.prefix_miss_tokens - core0.prefix_miss_tokens,
+            "stripped_states": eng.kv().stripped_states() - stripped0,
+            "demoted_blocks": tier.demoted_blocks - tier0.demoted_blocks,
+            "promoted_blocks": tier.promoted_blocks - tier0.promoted_blocks,
+            "host_drops": tier.host_drops - tier0.host_drops,
+            "device_drops": tier.device_drops - tier0.device_drops,
+        });
+        if let (Some(l), serde_json::Value::Object(x)) = (line.as_object_mut(), pressure) {
+            l.extend(x);
+        }
         if let (Some(l), serde_json::Value::Object(x)) =
             (line.as_object_mut(), extra(eng.executor()))
         {
@@ -441,7 +469,7 @@ fn main() {
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
-             [--state-buffers N] [--layers N]",
+             [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -543,6 +571,11 @@ fn main() {
     let kv_blocks: Option<u32> = opt
         .get("kv-blocks")
         .map(|n| n.parse().unwrap_or_else(|_| fail("kv-blocks")));
+    let count = |name: &str| -> u32 {
+        opt.get(name)
+            .map_or(0, |n| n.parse().unwrap_or_else(|_| fail(name)))
+    };
+    let (host_blocks, host_state_buffers) = (count("host-blocks"), count("host-state-buffers"));
     let bench = Bench {
         workload,
         wl,
@@ -567,9 +600,9 @@ fn main() {
         let cfg = Qwen4CudaExecutorConfig {
             block_size,
             num_blocks,
-            host_blocks: 0,
+            host_blocks,
             state_buffers,
-            host_state_buffers: 0,
+            host_state_buffers,
             num_state_slots: seats,
             max_model_len,
             buckets: vec![Bucket {
@@ -597,6 +630,9 @@ fn main() {
                 "graph_captures": e.graph_captures(),
                 "rung_misfits": e.rung_misfits(),
                 "kv_blocks": num_blocks,
+                "state_buffers": state_buffers,
+                "host_blocks": host_blocks,
+                "host_state_buffers": host_state_buffers,
             })
         });
         return;
@@ -604,10 +640,12 @@ fn main() {
     let ex_cfg = Qwen4CpuExecutorConfig {
         block_size,
         // Every seat's longest sequence, the cached turns of a conversation besides.
-        num_blocks: (1 + u32::from(conversation)) * seats * max_model_len.div_ceil(block_size) + 1,
-        host_blocks: 0,
+        num_blocks: kv_blocks.unwrap_or(
+            (1 + u32::from(conversation)) * seats * max_model_len.div_ceil(block_size) + 1,
+        ),
+        host_blocks,
         state_buffers,
-        host_state_buffers: 0,
+        host_state_buffers,
         num_state_slots: seats,
         max_model_len,
         buckets: vec![Bucket {
@@ -623,7 +661,18 @@ fn main() {
         "{executor} executor, draft {draft}: loaded in {:.0} s",
         t.elapsed().as_secs_f64()
     );
-    serve(&bench, ex, |_| DecodeStats::default(), |_| json!({}));
+    serve(
+        &bench,
+        ex,
+        |_| DecodeStats::default(),
+        |_| {
+            json!({
+                "state_buffers": state_buffers,
+                "host_blocks": host_blocks,
+                "host_state_buffers": host_state_buffers,
+            })
+        },
+    );
 }
 
 /// The device bytes of a KV block: the target's attention layers' keys and values and
