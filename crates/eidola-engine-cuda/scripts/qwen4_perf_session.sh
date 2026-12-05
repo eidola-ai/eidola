@@ -9,8 +9,9 @@
 #   steps: facts setup build kernels_build kernels fetch tokens device_suites
 #          whole_compare whole_health whole_generate serve_b serve_b_mtp
 #          serve_c serve_c_mtp summary
-#   named only: pinned serve_drafts serve_shapes serve_b_eager serve_profile
-#               qwen4_bench node_equal node_serve
+#   named only: pinned device_kernels device_regressions serve_drafts
+#               serve_shapes serve_b_eager serve_profile qwen4_bench node_equal
+#               node_serve
 #
 # - `fetch`, `tokens`, `pinned`: the model crate's golden/qwen4/full_session.sh
 #   on this machine: the checkpoint into $CHECKPOINT (every file hashed against
@@ -24,6 +25,13 @@
 #   executor (`tests/qwen4_tiny.rs`) and the fast profile's invariance
 #   (`tests/qwen4_fast.rs`), each eagerly and with uniform decode steps on
 #   their rungs, launched directly and replayed from graphs;
+# - `device_kernels` (named only): Qwen4's kernel families and its CUTLASS
+#   GEMMs against their references (`tests/qwen4_ops.rs`,
+#   `tests/qwen4_cutlass.rs`, `fast_bf16_configs_agree` among them);
+# - `device_regressions` (named only): the device suites of the code Qwen4
+#   shares: Qwen3.8's (`qwen_ops`, `qwen_tiny`, `qwen_fast`), MiMo's kernels,
+#   graphs, invariance and drafting, DeepSeek's kernels and tiny model, the
+#   sampler and the KV cipher;
 # - `whole_compare`, `whole_health`, `whole_generate`
 #   (`examples/qwen4_whole.rs`, every checkpoint file checked against its
 #   recorded hash first, decode steps by $WHOLE_PATH, by default replayed):
@@ -66,7 +74,9 @@
 #
 # MAX_MODEL_LEN, when set, is the serving and profile steps' context (the
 # deployment's is 262144; by default each workload's longest sequence), which
-# sizes the tables every step builds.
+# sizes the tables every step builds. SERVE_ARGS, when set, are more bench
+# options for those steps (the deployment's sizing: `--kv-blocks 75840
+# --state-buffers 769`).
 #
 # PROMPTS, when set, names the reference runs' tokenised prompts (`{"b": [...],
 # "conversations": [...]}`); without it the prompts are seeded random ids, on
@@ -113,6 +123,13 @@ tokens() { golden setup tokens; }
 pinned() { golden setup pinned; }
 
 device_suites() { device_tests qwen4_tiny qwen4_fast; }
+device_kernels() { device_tests qwen4_ops qwen4_cutlass; }
+device_regressions() {
+    device_tests qwen_ops qwen_tiny qwen_fast smoke sampler kv_cipher mimo_gemm mimo_moe_gemm \
+        mimo_attention mimo_kv mimo_copy_rows mimo_qkv_rope_kv mimo_quant_ops mimo_moe_ops \
+        mimo_preconditions mimo_graphs mimo_invariance mimo_drafting deepseek_ops \
+        deepseek_gemm_ref deepseek_attention deepseek_index deepseek_tiny
+}
 
 # whole <phase>: the whole-model checks' phase.
 whole() {
@@ -143,7 +160,8 @@ serve() {
     local args=(--executor cuda --draft "$3" --graphs "$4" --profile fast --concurrency "${5:-$CONCURRENCY}")
     [ -z "$PROMPTS" ] || args+=(--prompts "$PROMPTS")
     [ -z "${MAX_MODEL_LEN:-}" ] || args+=(--max-model-len "$MAX_MODEL_LEN")
-    args+=("${@:6}")
+    # shellcheck disable=SC2206
+    args+=(${SERVE_ARGS:-} "${@:6}")
     (cd "$REPO" && x cargo run --release --locked -p eidola-engine-cuda --example qwen4_serve_bench -- \
         "$KERNELS" "$CHECKPOINT" "$OUT/$1.jsonl" "$2" "${args[@]}")
     [ -n "$DRY_RUN" ] || [ -s "$OUT/$1.jsonl" ] || die "$1 wrote no measurement"
@@ -185,6 +203,8 @@ serve_profile() {
     local bin="$CARGO_TARGET_DIR/release/examples/qwen4_serve_bench" run w d c name prompts=()
     [ -z "$PROMPTS" ] || prompts=(--prompts "$PROMPTS")
     [ -z "${MAX_MODEL_LEN:-}" ] || prompts+=(--max-model-len "$MAX_MODEL_LEN")
+    # shellcheck disable=SC2206
+    prompts+=(${SERVE_ARGS:-})
     for run in ${PROFILE_RUNS:-B:3:1 B:3:64 B:0:1 B:0:256 C:0:64 C:3:64}; do
         IFS=: read -r w d c <<<"$run"
         name="serve_$(echo "$w" | tr 'A-Z' 'a-z')_d${d}_c$c"
@@ -265,4 +285,4 @@ node_serve() {
 
 UNMARKED=" setup build kernels_build fetch summary "
 main "facts setup build kernels_build kernels fetch tokens device_suites whole_compare whole_health whole_generate serve_b serve_b_mtp serve_c serve_c_mtp summary" \
-    "pinned serve_drafts serve_shapes serve_b_eager serve_profile qwen4_bench node_equal node_serve" "$@"
+    "pinned device_kernels device_regressions serve_drafts serve_shapes serve_b_eager serve_profile qwen4_bench node_equal node_serve" "$@"

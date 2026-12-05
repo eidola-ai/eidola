@@ -55,7 +55,7 @@ check "the reference's pinned golden is named only" bash -c "! grep -q 'full_ses
 check "it marks nothing" [ -z "$(ls "$T/work-perf/out/done")" ]
 
 rc=0
-dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_drafts serve_shapes pinned qwen4_bench || rc=$?
+dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_drafts serve_shapes pinned qwen4_bench device_kernels device_regressions || rc=$?
 check "the named-only steps dry-run" [ "$rc" -eq 0 ]
 check "the eager step turns graphs off" grep -q -- "serve_b_eager.jsonl B --executor cuda --draft 3 --graphs off" "$T/log-named"
 check "the profile runs the built bench" grep -q "release/examples/qwen4_serve_bench" "$T/log-named"
@@ -76,6 +76,8 @@ for d in 0 1 2 3; do
 done
 check "it would run the pinned reference" grep -q "golden/qwen4/full_session.sh setup pinned" "$T/log-named"
 check "it would run the kernel bench" grep -q "example qwen4_kernel_bench" "$T/log-named"
+check "it would run Qwen4's kernel suites" grep -q -- "--test qwen4_ops --test qwen4_cutlass -- --nocapture" "$T/log-named"
+check "it would run the shared code's regressions" grep -q -- "--test qwen_ops --test qwen_tiny --test qwen_fast .* --test mimo_drafting .* --test deepseek_tiny -- --nocapture" "$T/log-named"
 
 rc=0
 dry node qwen4_perf_session.sh node_equal node_serve || rc=$?
@@ -107,6 +109,10 @@ check "PROMPTS reaches the bench" grep -q -- "--prompts $T/prompts.json" "$T/log
 MAX_MODEL_LEN=262144 dry context qwen4_perf_session.sh serve_c serve_profile || true
 check "MAX_MODEL_LEN reaches the bench" grep -q -- "serve_c.jsonl C --executor cuda .* --max-model-len 262144$" "$T/log-context"
 check "MAX_MODEL_LEN reaches the profile" grep -q -- "serve_c_d3_c64.jsonl C .* --max-model-len 262144$" "$T/log-context"
+
+SERVE_ARGS="--kv-blocks 75840 --state-buffers 769" dry sizing qwen4_perf_session.sh serve_b serve_profile || true
+check "SERVE_ARGS reach the bench" grep -q -- "serve_b.jsonl B --executor cuda .* --kv-blocks 75840 --state-buffers 769$" "$T/log-sizing"
+check "SERVE_ARGS reach the profile" grep -q -- "serve_b_d0_c256.jsonl B .* --kv-blocks 75840 --state-buffers 769$" "$T/log-sizing"
 
 ! dry unknown qwen4_probe_session.sh nonesuch
 check "an unknown step fails" grep -q "unknown step nonesuch" "$T/log-unknown"

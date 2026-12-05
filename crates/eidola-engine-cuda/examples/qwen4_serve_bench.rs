@@ -5,7 +5,7 @@
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
-//!         [--max-model-len N]
+//!         [--max-model-len N] [--kv-blocks N] [--state-buffers N]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -21,7 +21,10 @@
 //! `--executor` picks what serves: `cuda` (the default) is the CUDA executor on GPU 0 in
 //! `--profile`, its uniform decode steps replayed from graphs (`--graphs on`, the
 //! default), run eagerly (`off`), or by `--path` (`direct`: the graphs' launches without
-//! the graphs); its KV pool takes `--kv-gb` (by default 60) GB. `cpu` is the reference
+//! the graphs); its KV pool takes `--kv-gb` (by default 60) GB, or `--kv-blocks` blocks of
+//! 16 positions, and its state pool `--state-buffers` buffers (by default a seat's one
+//! more, two in conversations, and 8); a deployment's sizing is its blocks and state
+//! buffers as the node derives them from its KV budget. `cpu` is the reference
 //! executor on this machine's CPU, which runs the bench's whole flow on a small
 //! checkpoint (the model crate's `tests/fixtures/qwen4_tiny/`) without a GPU. Profile,
 //! graphs and path are recorded in each line.
@@ -433,7 +436,8 @@ fn main() {
             "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C> \
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
-             [--prefill-chunk N] [--step-tokens N] [--max-model-len N]",
+             [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
+             [--state-buffers N]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -521,11 +525,14 @@ fn main() {
     }
     let block_size = 16u32;
     let conversation = wl.turns > 1;
-    let state_buffers = if conversation {
-        2 * seats + 8
-    } else {
-        seats + 8
+    let state_buffers = match opt.get("state-buffers") {
+        Some(n) => n.parse().unwrap_or_else(|_| fail("state-buffers")),
+        None if conversation => 2 * seats + 8,
+        None => seats + 8,
     };
+    let kv_blocks: Option<u32> = opt
+        .get("kv-blocks")
+        .map(|n| n.parse().unwrap_or_else(|_| fail("kv-blocks")));
     let bench = Bench {
         workload,
         wl,
@@ -545,7 +552,7 @@ fn main() {
     if executor == "cuda" {
         let blocks = kv_gb * 1e9 / block_bytes(&model, block_size, draft > 0) as f64;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let num_blocks = (blocks as u32).max(2);
+        let num_blocks = kv_blocks.unwrap_or((blocks as u32).max(2));
         let cfg = Qwen4CudaExecutorConfig {
             block_size,
             num_blocks,
