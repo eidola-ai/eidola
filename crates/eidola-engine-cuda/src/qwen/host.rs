@@ -37,6 +37,16 @@ pub struct HostDevice {
     launch: Box<HostLaunch>,
     profile: QwenProfile,
     mem: HostMemory,
+    log: std::sync::Mutex<Log>,
+}
+
+/// The device calls asked of a [`HostDevice`] while it logs: each call's name and
+/// arguments (a launch's grid with them), the calls a call makes itself left out.
+#[derive(Default)]
+struct Log {
+    on: bool,
+    depth: u32,
+    calls: Vec<String>,
 }
 
 impl HostDevice {
@@ -45,6 +55,7 @@ impl HostDevice {
             launch,
             profile: QwenProfile::Exact,
             mem: HostMemory::new(),
+            log: std::sync::Mutex::default(),
         }
     }
 
@@ -62,7 +73,45 @@ impl HostDevice {
             launch,
             profile: QwenProfile::Fast,
             mem: HostMemory::new(),
+            log: std::sync::Mutex::default(),
         }
+    }
+
+    /// Starts logging the device calls asked of it (dropping any logged before).
+    pub fn start_log(&self) {
+        let mut l = self.log.lock().expect("the log");
+        l.on = true;
+        l.calls.clear();
+    }
+
+    /// Stops logging, and the calls logged: what a graph captured over them would hold,
+    /// for tests that hold a launch sequence to its shape.
+    pub fn take_log(&self) -> Vec<String> {
+        let mut l = self.log.lock().expect("the log");
+        l.on = false;
+        std::mem::take(&mut l.calls)
+    }
+
+    /// Logs a call (unless made by a logged call).
+    pub(crate) fn note(&self, name: &str, args: &dyn std::fmt::Debug) {
+        let mut l = self.log.lock().expect("the log");
+        if l.on && l.depth == 0 {
+            l.calls.push(format!("{name} {args:?}"));
+        }
+    }
+
+    /// Logs a call, and runs its body with the calls it makes left out.
+    pub(crate) fn nested<R>(
+        &self,
+        name: &str,
+        args: &dyn std::fmt::Debug,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        self.note(name, args);
+        self.log.lock().expect("the log").depth += 1;
+        let r = body();
+        self.log.lock().expect("the log").depth -= 1;
+        r
     }
 
     /// Refuses a device call while the device is failed ([`HostCounters::set_failed`]).
@@ -70,9 +119,15 @@ impl HostDevice {
         self.mem.live()
     }
 
-    pub(crate) fn run<T>(&self, family: &'static str, p: &T, grid: Result<[u32; 3]>) -> Result<()> {
+    pub(crate) fn run<T: std::fmt::Debug>(
+        &self,
+        family: &'static str,
+        p: &T,
+        grid: Result<[u32; 3]>,
+    ) -> Result<()> {
         self.live()?;
         let g = grid?;
+        self.note(family, &(g, p));
         (self.launch)(family, (p as *const T).cast(), g[0], g[1]);
         Ok(())
     }
@@ -219,6 +274,7 @@ impl QwenKernels for HostDevice {
     }
     unsafe fn copy_rows(&self, p: &CopyParams) -> Result<()> {
         self.live()?;
+        self.note("copy_rows", p);
         copy_grid(p)?;
         for a in &p.group[..p.groups as usize] {
             let w = a.width as usize;
@@ -248,6 +304,7 @@ impl QwenKernels for HostDevice {
     }
     unsafe fn sample(&self, a: &SampleArgs) -> Result<()> {
         self.live()?;
+        self.note("sample", a);
         let n = a.n as usize;
         if a.num_rows == 0 {
             return Ok(());
@@ -284,6 +341,7 @@ impl QwenKernels for HostDevice {
     }
     unsafe fn accept(&self, a: &AcceptLaunch) -> Result<()> {
         self.live()?;
+        self.note("accept", a);
         if a.num_rows == 0 {
             return Ok(());
         }
@@ -325,6 +383,7 @@ impl QwenKernels for HostDevice {
     }
     unsafe fn fa2(&self, a: &Fa2Args) -> Result<()> {
         self.live()?;
+        self.note("fa2", a);
         if self.profile != QwenProfile::Fast {
             return Err(CudaError::new(
                 "FA2 has no host body: the host device runs the exact profile",

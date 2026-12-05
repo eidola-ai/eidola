@@ -135,203 +135,228 @@ impl Qwen4Kernels for HostDevice {
         self.run("qwen4_index_select", p, index_select_grid(p))
     }
     unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()> {
-        if p.rows == 0 {
-            return Ok(());
-        }
-        gemm_args(p, kind)?;
-        if self.profile() != QwenProfile::Fast {
-            return Err(CudaError::new("the fast BF16 GEMMs are the fast profile's"));
-        }
-        let GemmKind::Bf16Split(splits) = kind else {
-            return self.run("linear", p, linear_grid(p));
-        };
-        let (rows, n) = (p.rows as usize, p.n as usize);
-        let mut out = vec![0u16; rows * n];
-        let q = LinearParams {
-            out: out.as_mut_ptr() as u64,
-            out_f32: 0,
-            ..*p
-        };
-        self.run("linear", &q, linear_grid(&q))?;
-        // SAFETY: the caller's `splits · rows · n` f32 at `p.out`.
-        let dst = unsafe {
-            std::slice::from_raw_parts_mut(p.out as *mut f32, splits as usize * rows * n)
-        };
-        // Small multiples of a BF16 value, and their running sums, are exact in f32.
-        let first = 2.0 - splits as f32;
-        for (j, part) in dst.chunks_exact_mut(rows * n).enumerate() {
-            let m = if j == 0 { first } else { 1.0 };
-            for (d, &v) in part.iter_mut().zip(&out) {
-                *d = m * f32::from_bits(u32::from(v) << 16);
+        self.nested("q4_gemm_bf16", &(p, kind), || {
+            if p.rows == 0 {
+                return Ok(());
             }
-        }
-        Ok(())
+            gemm_args(p, kind)?;
+            if self.profile() != QwenProfile::Fast {
+                return Err(CudaError::new("the fast BF16 GEMMs are the fast profile's"));
+            }
+            let GemmKind::Bf16Split(splits) = kind else {
+                return self.run("linear", p, linear_grid(p));
+            };
+            let (rows, n) = (p.rows as usize, p.n as usize);
+            let mut out = vec![0u16; rows * n];
+            let q = LinearParams {
+                out: out.as_mut_ptr() as u64,
+                out_f32: 0,
+                ..*p
+            };
+            self.run("linear", &q, linear_grid(&q))?;
+            // SAFETY: the caller's `splits · rows · n` f32 at `p.out`.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(p.out as *mut f32, splits as usize * rows * n)
+            };
+            // Small multiples of a BF16 value, and their running sums, are exact in f32.
+            let first = 2.0 - splits as f32;
+            for (j, part) in dst.chunks_exact_mut(rows * n).enumerate() {
+                let m = if j == 0 { first } else { 1.0 };
+                for (d, &v) in part.iter_mut().zip(&out) {
+                    *d = m * f32::from_bits(u32::from(v) << 16);
+                }
+            }
+            Ok(())
+        })
     }
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {
-        permute_grid(p.rows, p.top_k, p.m_pad, p.scratch)?;
-        let pairs = p.rows as usize * p.top_k as usize;
-        // SAFETY: the caller's `pairs` experts and rows and 256 ends.
-        let (ids, row_of, ends) = unsafe {
-            (
-                std::slice::from_raw_parts(p.experts as *const i32, pairs),
-                std::slice::from_raw_parts_mut(p.row_of as *mut i32, pairs),
-                std::slice::from_raw_parts_mut(p.ends as *mut i32, crate::mimo::support::EXPERTS),
-            )
-        };
-        let (rows, grouped) = expert_placement(ids);
-        for (r, &x) in row_of.iter_mut().zip(&rows) {
-            if x >= 0 {
-                *r = x;
+        self.nested("q4_permute", p, || {
+            permute_grid(p.rows, p.top_k, p.m_pad, p.scratch)?;
+            let pairs = p.rows as usize * p.top_k as usize;
+            // SAFETY: the caller's `pairs` experts and rows and 256 ends.
+            let (ids, row_of, ends) = unsafe {
+                (
+                    std::slice::from_raw_parts(p.experts as *const i32, pairs),
+                    std::slice::from_raw_parts_mut(p.row_of as *mut i32, pairs),
+                    std::slice::from_raw_parts_mut(
+                        p.ends as *mut i32,
+                        crate::mimo::support::EXPERTS,
+                    ),
+                )
+            };
+            let (rows, grouped) = expert_placement(ids);
+            for (r, &x) in row_of.iter_mut().zip(&rows) {
+                if x >= 0 {
+                    *r = x;
+                }
             }
-        }
-        ends.copy_from_slice(&grouped);
-        Ok(())
+            ends.copy_from_slice(&grouped);
+            Ok(())
+        })
     }
     /// Every row of every group the placement's ends describe, against its group's
     /// expert, as the grouped GEMM computes them.
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
-        if self.profile() != QwenProfile::Fast {
-            return Err(CudaError::new(
-                "the grouped expert GEMM is the fast profile's",
-            ));
-        }
-        // SAFETY: the placement's `num_experts` ends.
-        let ends =
-            unsafe { std::slice::from_raw_parts(g.ends as *const i32, g.num_experts as usize) };
-        let e = &g.gemm;
-        let (mut rows, mut experts) = (Vec::new(), Vec::new());
-        for (x, group) in e.groups(&counts_of_ends(ends)?)?.iter().enumerate() {
-            group.check()?;
-            let start = (group.a - e.a) / u64::from(e.k);
-            for r in 0..u64::from(group.rows) {
-                rows.push(i32::try_from(start + r).map_err(|_| CudaError::new("row past i32"))?);
-                experts.push(i32::try_from(x).map_err(|_| CudaError::new("expert past i32"))?);
+        self.nested("q4_expert_gemm", g, || {
+            if self.profile() != QwenProfile::Fast {
+                return Err(CudaError::new(
+                    "the grouped expert GEMM is the fast profile's",
+                ));
             }
-        }
-        let p = Lin8ExpertParams {
-            a: e.a,
-            a_scales: e.a_scales,
-            w: e.w,
-            w_scales: e.w_scales,
-            row_of: rows.as_ptr() as u64,
-            experts: experts.as_ptr() as u64,
-            out: e.out,
-            status: g.status,
-            pairs: u32::try_from(rows.len()).map_err(|_| CudaError::new("too many rows"))?,
-            n: e.n,
-            k: e.k,
-            m_pad: e.m_pad,
-            out_stride: e.out_stride,
-            num_experts: g.num_experts,
-        };
-        // SAFETY: the caller's operands over the groups' rows, and this call's rows and
-        // experts.
-        unsafe { self.q4_lin8_expert(&p) }
+            // SAFETY: the placement's `num_experts` ends.
+            let ends =
+                unsafe { std::slice::from_raw_parts(g.ends as *const i32, g.num_experts as usize) };
+            let e = &g.gemm;
+            let (mut rows, mut experts) = (Vec::new(), Vec::new());
+            for (x, group) in e.groups(&counts_of_ends(ends)?)?.iter().enumerate() {
+                group.check()?;
+                let start = (group.a - e.a) / u64::from(e.k);
+                for r in 0..u64::from(group.rows) {
+                    rows.push(
+                        i32::try_from(start + r).map_err(|_| CudaError::new("row past i32"))?,
+                    );
+                    experts.push(i32::try_from(x).map_err(|_| CudaError::new("expert past i32"))?);
+                }
+            }
+            let p = Lin8ExpertParams {
+                a: e.a,
+                a_scales: e.a_scales,
+                w: e.w,
+                w_scales: e.w_scales,
+                row_of: rows.as_ptr() as u64,
+                experts: experts.as_ptr() as u64,
+                out: e.out,
+                status: g.status,
+                pairs: u32::try_from(rows.len()).map_err(|_| CudaError::new("too many rows"))?,
+                n: e.n,
+                k: e.k,
+                m_pad: e.m_pad,
+                out_stride: e.out_stride,
+                num_experts: g.num_experts,
+            };
+            // SAFETY: the caller's operands over the groups' rows, and this call's rows and
+            // experts.
+            unsafe { self.q4_lin8_expert(&p) }
+        })
     }
     fn q4_grouped_workspace(&self) -> usize {
         0
     }
     unsafe fn q4_list_pages(&self, p: &ListPagesArgs) -> Result<()> {
-        let rows = p.rows as usize;
-        // SAFETY: the caller's arrays.
-        unsafe {
-            let indptr = std::slice::from_raw_parts(p.indptr as *const u32, rows + 1);
-            list_pages(
-                p,
-                std::slice::from_raw_parts(p.groups as *const i32, rows * p.list_stride as usize),
-                std::slice::from_raw_parts(p.counts as *const u32, rows),
-                std::slice::from_raw_parts(p.positions as *const u32, rows),
-                std::slice::from_raw_parts(p.tables as *const i32, rows * p.table_stride as usize),
-                indptr,
-                std::slice::from_raw_parts_mut(p.indices as *mut u32, indptr[rows] as usize),
-            )
-        }
+        self.nested("q4_list_pages", p, || {
+            let rows = p.rows as usize;
+            // SAFETY: the caller's arrays.
+            unsafe {
+                let indptr = std::slice::from_raw_parts(p.indptr as *const u32, rows + 1);
+                list_pages(
+                    p,
+                    std::slice::from_raw_parts(
+                        p.groups as *const i32,
+                        rows * p.list_stride as usize,
+                    ),
+                    std::slice::from_raw_parts(p.counts as *const u32, rows),
+                    std::slice::from_raw_parts(p.positions as *const u32, rows),
+                    std::slice::from_raw_parts(
+                        p.tables as *const i32,
+                        rows * p.table_stride as usize,
+                    ),
+                    indptr,
+                    std::slice::from_raw_parts_mut(p.indices as *mut u32, indptr[rows] as usize),
+                )
+            }
+        })
     }
     /// The pass checked as a GPU would launch it, then every request's queries through
     /// the exact attention, each over its keys gathered from the request's pages in order.
     unsafe fn q4_fa2(&self, a: &ListAttnArgs) -> Result<()> {
-        let f = &a.fa2;
-        // SAFETY: the caller's view.
-        unsafe { self.fa2(f)? };
-        let (v, l) = (&f.view, &f.layer);
-        let (nq, hd) = (f.num_qo_heads, a.head_dim);
-        // SAFETY: a sink per query head.
-        let sinks = unsafe { std::slice::from_raw_parts(l.sink as *const f32, nq as usize) };
-        if sinks.iter().any(|&s| s != f32::NEG_INFINITY) {
-            return Err(CudaError::new("FA2 sinks other than -inf"));
-        }
-        let n_req = v.shape.num_requests as usize;
-        // SAFETY: the view's arrays, of their requests' lengths.
-        let (q_indptr, indptr, last) = unsafe {
-            (
-                std::slice::from_raw_parts(v.q_indptr as *const u32, n_req + 1),
-                std::slice::from_raw_parts(v.indptr as *const u32, n_req + 1),
-                std::slice::from_raw_parts(v.last_page_len as *const u32, n_req),
-            )
-        };
-        for i in 0..n_req {
-            let (ql, qh) = (q_indptr[i], q_indptr[i + 1]);
-            let (lo, hi) = (indptr[i] as usize, indptr[i + 1] as usize);
-            if qh == ql || hi == lo {
-                continue;
+        self.nested("q4_fa2", a, || {
+            let f = &a.fa2;
+            // SAFETY: the caller's view.
+            unsafe { self.fa2(f)? };
+            let (v, l) = (&f.view, &f.layer);
+            let (nq, hd) = (f.num_qo_heads, a.head_dim);
+            // SAFETY: a sink per query head.
+            let sinks = unsafe { std::slice::from_raw_parts(l.sink as *const f32, nq as usize) };
+            if sinks.iter().any(|&s| s != f32::NEG_INFINITY) {
+                return Err(CudaError::new("FA2 sinks other than -inf"));
             }
-            // SAFETY: the request's pages.
-            let pages =
-                unsafe { std::slice::from_raw_parts((v.indices as *const u32).add(lo), hi - lo) };
-            let kv_len = (hi - lo - 1) * l.page_size as usize + last[i] as usize;
-            let n = (qh - ql) as usize;
-            for j in 0..n {
-                let one = One {
-                    q: f.q,
-                    o: f.o,
-                    q_heads: nq,
-                    head_dim: hd,
-                    scale: f.scale,
+            let n_req = v.shape.num_requests as usize;
+            // SAFETY: the view's arrays, of their requests' lengths.
+            let (q_indptr, indptr, last) = unsafe {
+                (
+                    std::slice::from_raw_parts(v.q_indptr as *const u32, n_req + 1),
+                    std::slice::from_raw_parts(v.indptr as *const u32, n_req + 1),
+                    std::slice::from_raw_parts(v.last_page_len as *const u32, n_req),
+                )
+            };
+            for i in 0..n_req {
+                let (ql, qh) = (q_indptr[i], q_indptr[i + 1]);
+                let (lo, hi) = (indptr[i] as usize, indptr[i + 1] as usize);
+                if qh == ql || hi == lo {
+                    continue;
+                }
+                // SAFETY: the request's pages.
+                let pages = unsafe {
+                    std::slice::from_raw_parts((v.indices as *const u32).add(lo), hi - lo)
                 };
-                // SAFETY: the request's query rows and pages.
-                unsafe {
-                    attend_one(
-                        self,
-                        &one,
-                        l,
-                        u64::from(ql) + j as u64,
-                        pages,
-                        kv_len + j + 1 - n,
-                    )?
-                };
+                let kv_len = (hi - lo - 1) * l.page_size as usize + last[i] as usize;
+                let n = (qh - ql) as usize;
+                for j in 0..n {
+                    let one = One {
+                        q: f.q,
+                        o: f.o,
+                        q_heads: nq,
+                        head_dim: hd,
+                        scale: f.scale,
+                    };
+                    // SAFETY: the request's query rows and pages.
+                    unsafe {
+                        attend_one(
+                            self,
+                            &one,
+                            l,
+                            u64::from(ql) + j as u64,
+                            pages,
+                            kv_len + j + 1 - n,
+                        )?
+                    };
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
     unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()> {
-        let rows = p.rows as usize;
-        // SAFETY: the caller's arrays.
-        let (indptr, last) = unsafe {
-            (
-                std::slice::from_raw_parts(p.indptr as *const u32, rows + 1),
-                std::slice::from_raw_parts(p.last_page_len as *const u32, rows),
-            )
-        };
-        let one = One {
-            q: p.q,
-            o: p.o,
-            q_heads: p.q_heads,
-            head_dim: p.head_dim,
-            scale: p.scale,
-        };
-        for r in 0..rows {
-            let (lo, hi) = (indptr[r] as usize, indptr[r + 1] as usize);
-            if hi == lo {
-                return Err(CudaError::new(format!("row {r} attends to no keys")));
+        self.nested("q4_attend_pages", p, || {
+            let rows = p.rows as usize;
+            // SAFETY: the caller's arrays.
+            let (indptr, last) = unsafe {
+                (
+                    std::slice::from_raw_parts(p.indptr as *const u32, rows + 1),
+                    std::slice::from_raw_parts(p.last_page_len as *const u32, rows),
+                )
+            };
+            let one = One {
+                q: p.q,
+                o: p.o,
+                q_heads: p.q_heads,
+                head_dim: p.head_dim,
+                scale: p.scale,
+            };
+            for r in 0..rows {
+                let (lo, hi) = (indptr[r] as usize, indptr[r + 1] as usize);
+                if hi == lo {
+                    return Err(CudaError::new(format!("row {r} attends to no keys")));
+                }
+                // SAFETY: the row's pages.
+                let pages = unsafe {
+                    std::slice::from_raw_parts((p.indices as *const u32).add(lo), hi - lo)
+                };
+                let kl = (hi - lo - 1) * p.layer.page_size as usize + last[r] as usize;
+                // SAFETY: the row's query and pages.
+                unsafe { attend_one(self, &one, &p.layer, r as u64, pages, kl)? };
             }
-            // SAFETY: the row's pages.
-            let pages =
-                unsafe { std::slice::from_raw_parts((p.indices as *const u32).add(lo), hi - lo) };
-            let kl = (hi - lo - 1) * p.layer.page_size as usize + last[r] as usize;
-            // SAFETY: the row's query and pages.
-            unsafe { attend_one(self, &one, &p.layer, r as u64, pages, kl)? };
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
