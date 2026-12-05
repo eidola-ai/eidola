@@ -47,6 +47,8 @@ pub enum Call {
     IndexCompress(IndexKeyParams),
     IndexScore(IndexScoreParams),
     IndexSelect(IndexSelectParams),
+    ListPages(ListPagesParams),
+    AttendPages(AttendPagesParams),
 }
 
 fn at(a: u64, from: u64, to: u64) -> u64 {
@@ -74,6 +76,8 @@ impl Call {
             Call::IndexCompress(p) => k::index_compress_grid(p),
             Call::IndexScore(p) => k::index_score_grid(p),
             Call::IndexSelect(p) => k::index_select_grid(p),
+            Call::ListPages(p) => k::list_pages_grid(p),
+            Call::AttendPages(p) => k::attend_pages_grid(p),
         }
         .unwrap_or_else(|e| panic!("{self:?}: {e}"))
     }
@@ -101,6 +105,8 @@ impl Call {
             Call::IndexCompress(x) => ("qwen4_host_index_compress", p(x)),
             Call::IndexScore(x) => ("qwen4_host_index_score", p(x)),
             Call::IndexSelect(x) => ("qwen4_host_index_select", p(x)),
+            Call::ListPages(x) => ("qwen4_host_list_pages", p(x)),
+            Call::AttendPages(x) => ("qwen4_host_attend_pages", p(x)),
         }
     }
 
@@ -240,6 +246,28 @@ impl Call {
                 status: m(p.status),
                 ..p
             }),
+            Call::ListPages(p) => Call::ListPages(ListPagesParams {
+                groups: m(p.groups),
+                counts: m(p.counts),
+                positions: m(p.positions),
+                tables: m(p.tables),
+                indptr: m(p.indptr),
+                indices: m(p.indices),
+                status: m(p.status),
+                ..p
+            }),
+            Call::AttendPages(p) => Call::AttendPages(AttendPagesParams {
+                q: m(p.q),
+                o: m(p.o),
+                k_base: m(p.k_base),
+                v_base: m(p.v_base),
+                indptr: m(p.indptr),
+                indices: m(p.indices),
+                last_page_len: m(p.last_page_len),
+                scores: m(p.scores),
+                status: m(p.status),
+                ..p
+            }),
         }
     }
 }
@@ -317,6 +345,8 @@ pub struct Job {
     pub calls: Vec<Call>,
     pub arena: Vec<u8>,
     pub outputs: Vec<Output>,
+    /// Byte ranges the launches may leave anything in (a kernel's scratch).
+    pub scratch: Vec<(usize, usize)>,
 }
 
 impl Job {
@@ -328,7 +358,14 @@ impl Job {
             calls: Vec::new(),
             arena: arena.bytes,
             outputs: Vec::new(),
+            scratch: Vec::new(),
         }
+    }
+
+    /// `len` bytes at `addr` the launches may leave anything in.
+    pub fn scratch(&mut self, addr: u64, len: usize) {
+        self.scratch
+            .push((usize::try_from(addr - BASE).unwrap(), len));
     }
 
     pub fn expect<T: Word>(&mut self, what: impl Into<String>, addr: u64, want: &[T]) {
@@ -340,7 +377,7 @@ impl Job {
     }
 
     /// Requires `got` (the buffer after the launches) to hold every expected output and,
-    /// everywhere else, exactly what the buffer held before.
+    /// everywhere else but the scratch, exactly what the buffer held before.
     pub fn verify(&self, got: &[u8], run: &str) {
         assert_eq!(got.len(), self.arena.len(), "{} ({run})", self.label);
         let mut written = vec![false; got.len()];
@@ -359,6 +396,9 @@ impl Job {
                 );
             }
             written[range].fill(true);
+        }
+        for &(at, len) in &self.scratch {
+            written[at..at + len].fill(true);
         }
         if let Some(i) = (0..got.len()).find(|i| !written[*i] && got[*i] != self.arena[*i]) {
             panic!(
@@ -553,6 +593,8 @@ impl Ops {
                 Call::IndexCompress(p) => x.index_compress(gpu, p),
                 Call::IndexScore(p) => x.index_score(gpu, p),
                 Call::IndexSelect(p) => x.index_select(gpu, p),
+                Call::ListPages(p) => x.list_pages(gpu, p),
+                Call::AttendPages(p) => x.attend_pages(gpu, p),
             }
         }
         .unwrap_or_else(|e| panic!("{call:?}: {e}"));

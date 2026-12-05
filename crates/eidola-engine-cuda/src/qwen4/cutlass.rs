@@ -1,7 +1,9 @@
 //! The Qwen4 fast profile's CUTLASS choices: each BF16 projection's split of K,
-//! fixed by its weight's shape, and the expert GEMM's groups over the experts'
-//! row space.
+//! fixed by its weight's shape; the expert GEMM's groups over the experts' row
+//! space; and the launch that writes those groups' arrays on the device.
 
+use super::abi::{GROUP_GEMMS_MAX, GroupGemm, MoeGroupsParams};
+use super::kernels::moe_groups_grid;
 use crate::mimo::gemm::{GemmArgs, GemmKind};
 use crate::mimo::gemm_grouped::Group;
 use crate::qwen::abi::LinearParams;
@@ -168,4 +170,50 @@ pub fn counts_of_ends(ends: &[i32]) -> Result<Vec<u32>> {
             Ok(count)
         })
         .collect()
+}
+
+/// The launch that writes, on the device, the per-group arrays [`ExpertGemm::groups`]
+/// gives for the permutation's expert counts: each GEMM with the buffer its arrays go
+/// to (`GroupArrays` of `experts` groups), reading the permutation's grouped layout at
+/// `ends` (`experts` words, each expert's end of rows). The GEMMs share the experts'
+/// row space, so their `m_pad`.
+pub fn groups_params(
+    gemms: &[(ExpertGemm, u64)],
+    ends: u64,
+    status: u64,
+    experts: u32,
+) -> Result<MoeGroupsParams> {
+    let Some(&(first, _)) = gemms.first() else {
+        return Err(CudaError::new("no GEMM to write the arrays of"));
+    };
+    if gemms.len() > GROUP_GEMMS_MAX || gemms.iter().any(|(g, _)| g.m_pad != first.m_pad) {
+        return Err(CudaError::new(format!(
+            "{} GEMMs over one row space for one launch",
+            gemms.len()
+        )));
+    }
+    let mut p = MoeGroupsParams {
+        ends,
+        status,
+        experts,
+        m_pad: first.m_pad,
+        gemms: u32::try_from(gemms.len()).unwrap_or(u32::MAX),
+        ..MoeGroupsParams::default()
+    };
+    for (slot, &(g, arrays)) in p.gemm.iter_mut().zip(gemms) {
+        *slot = GroupGemm {
+            w: g.w,
+            w_scales: g.w_scales,
+            a: g.a,
+            a_scales: g.a_scales,
+            out: g.out,
+            arrays,
+            n: g.n,
+            k: g.k,
+            out_stride: g.out_stride,
+            reserved: 0,
+        };
+    }
+    moe_groups_grid(&p)?;
+    Ok(p)
 }

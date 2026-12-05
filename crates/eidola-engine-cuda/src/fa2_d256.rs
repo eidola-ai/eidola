@@ -135,9 +135,28 @@ pub struct Fa2Geometry {
     pub partial_rows: u32,
 }
 
+/// The split of Qwen4's attention over the indexer's selections: one query a request,
+/// the GQA group packed into the 16-row tile, over a list of at most the budget's groups
+/// and the open one. Each request's attention is as many CTAs a KV head as its list has
+/// chunks, each one warp; at [`SPLIT_KEYS`] a decode query at 1,024 keys would be two,
+/// at this split eight. The chunks fall at fixed list indices, so a query's bits stay a
+/// function of its list alone; its partial rows are one per this many keys of its list.
+/// Qwen3.8's attention keeps [`SPLIT_KEYS`].
+pub const LIST_SPLIT_KEYS: u32 = 128;
+
 /// The FA2 plan of `requests` at [`SPLIT_KEYS`], in passes whose partial rows fit the
 /// scratch.
 pub fn fa2_plan(requests: &[AttnRequest], g: &Fa2Geometry) -> Result<HostPlan> {
+    fa2_plan_split(requests, g, SPLIT_KEYS)
+}
+
+/// [`fa2_plan`] splitting each request's keys at multiples of `split_keys` (a positive
+/// multiple of the 64-key tile): [`LIST_SPLIT_KEYS`] for Qwen4's lists.
+pub fn fa2_plan_split(
+    requests: &[AttnRequest],
+    g: &Fa2Geometry,
+    split_keys: u32,
+) -> Result<HostPlan> {
     HostPlan::with_split_keys(
         requests,
         g.group_size,
@@ -145,7 +164,7 @@ pub fn fa2_plan(requests: &[AttnRequest], g: &Fa2Geometry) -> Result<HostPlan> {
         Reduction::Split,
         g.partial_rows,
         MAX_TILE,
-        SPLIT_KEYS,
+        split_keys,
     )
 }
 
@@ -384,6 +403,35 @@ mod tests {
         let caps = PassCaps::with_max_tile(Reduction::Split, 8, 4, 6, 16, 64, 4096, MAX_TILE)
             .expect("caps");
         assert_eq!(caps.shape.tile, 64);
+    }
+
+    #[test]
+    fn qwen4_lists_split_at_their_own_chunk() {
+        let list = |keys: u32| AttnRequest {
+            q_start: 0,
+            qo_len: 1,
+            pages: (0..keys.div_ceil(4)).collect(),
+            kv_start: 0,
+            kv_len: keys,
+        };
+        let g = Fa2Geometry {
+            group_size: 8,
+            page_size: 4,
+            partial_rows: 64,
+        };
+        let items = |r: &[AttnRequest], split| fa2_plan_split(r, &g, split).unwrap().work_items();
+        // A work item a chunk of a query's list: one per 128 keys, the budget's 2,052
+        // keys seventeen; Qwen3.8's split leaves a query at 1,024 keys two.
+        for (keys, chunks) in [(128, 1), (129, 2), (1024, 8), (2052, 17)] {
+            assert_eq!(items(&[list(keys)], LIST_SPLIT_KEYS), chunks, "{keys} keys");
+        }
+        assert_eq!(items(&[list(1024)], SPLIT_KEYS), 2);
+        assert_eq!(fa2_plan(&[list(1024)], &g).unwrap().work_items(), 2);
+        // Each query's chunks are its own, whatever else the step holds.
+        let mut both = [list(1024), list(2052)];
+        both[1].q_start = 1;
+        assert_eq!(items(&both, LIST_SPLIT_KEYS), 8 + 17);
+        assert!(fa2_plan_split(&[list(1024)], &g, 96).is_err());
     }
 
     #[test]

@@ -110,6 +110,12 @@ impl Qwen4Kernels for HostDevice {
         }
         self.run("qwen4_moe_finalize", p, moe_finalize_grid(p))
     }
+    unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()> {
+        if p.experts == 0 {
+            return Ok(());
+        }
+        self.run("qwen4_moe_groups", p, moe_groups_grid(p))
+    }
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()> {
         if p.rows == 0 {
             return Ok(());
