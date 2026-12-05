@@ -2,4 +2,9 @@
 //! device launches ([`kernels`]).
 
 pub mod abi;
+pub mod cuda;
+pub mod device;
+pub mod executor;
+pub mod host;
 pub mod kernels;
+pub mod weights;

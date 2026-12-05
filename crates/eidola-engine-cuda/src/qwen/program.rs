@@ -488,8 +488,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     fn hid_bufs(&self, dst: u64, dst_rows: usize) -> [(u64, u64); 6] {
         let s = &self.scratch;
         let c = &s.caps;
-        let (taps, tap_rows) = match self.pools.kv.get(DRAFTER).and_then(|p| p.taps.as_ref()) {
-            Some(t) => (t.addr, self.cfg.num_blocks as u64 + 1),
+        let (taps, tap_rows) = match self.pools.kv.get(DRAFTER).and_then(|p| p.planes.first()) {
+            Some(t) => (t.data.addr, self.cfg.num_blocks as u64 + 1),
             None => (0, 0),
         };
         let k1 = self.cfg.draft_tokens as usize + 1;
@@ -611,8 +611,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             .pools
             .kv
             .get(DRAFTER)
-            .and_then(|p| p.taps.as_ref())
-            .map_or(0, |t| t.addr);
+            .and_then(|p| p.planes.first())
+            .map_or(0, |t| t.data.addr);
         if l.keep.items > 0 {
             self.copies(
                 &l.keep,

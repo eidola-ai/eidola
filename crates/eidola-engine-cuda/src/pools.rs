@@ -20,41 +20,53 @@ use eidola_engine::secret::KvKey;
 use crate::memory::{Alloc, CipherRange, DeviceMemory, HostAlloc};
 use crate::{CudaError, Result, narrow};
 
-/// One KV group's pool: per block, per layer, keys `[bs, width]` then values, BF16; with
-/// drafting, the drafter's group also keeps a tap per block (the target's normed state
-/// at the block's last position, BF16).
+/// One KV group's pool: per block, per layer, keys `[bs, width]` then values, BF16; and
+/// any planes a block also carries, each a separate allocation of a fixed size a block
+/// (Qwen3.8's drafter keeps a tap per block, the target's normed state at the block's last
+/// position; Qwen4's groups keep their indexer keys, and its drafter a tap).
 pub struct KvPool {
     pub data: Alloc,
     pub block_bytes: usize,
-    pub taps: Option<Alloc>,
-    pub tap_bytes: usize,
+    pub planes: Vec<Plane>,
     pub layers: u32,
 }
 
+/// A block plane of a [`KvPool`]: `bytes` a block, block `b` at `b · bytes`.
+pub struct Plane {
+    pub data: Alloc,
+    pub bytes: usize,
+}
+
+impl Plane {
+    /// A plane of `bytes` a block over `blocks` blocks.
+    pub fn new<D: DeviceMemory + ?Sized>(dev: &D, blocks: usize, bytes: usize) -> Result<Plane> {
+        Ok(Plane {
+            data: Alloc::new(dev, blocks * bytes)?,
+            bytes,
+        })
+    }
+
+    /// The address of block `b`'s part.
+    pub fn at(&self, b: u32) -> u64 {
+        self.data.addr + u64::from(b) * self.bytes as u64
+    }
+}
+
 impl KvPool {
-    /// The block's image, in the order it is zeroed, copied and enciphered.
+    /// The block's image, in the order it is zeroed, copied and enciphered: its KV, then
+    /// its planes in order.
     pub fn ranges(&self, b: u32) -> Vec<(u64, usize)> {
         let mut r = vec![(
             self.data.addr + u64::from(b) * self.block_bytes as u64,
             self.block_bytes,
         )];
-        if let Some(t) = &self.taps {
-            r.push((
-                t.addr + u64::from(b) * self.tap_bytes as u64,
-                self.tap_bytes,
-            ));
-        }
+        r.extend(self.planes.iter().map(|p| (p.at(b), p.bytes)));
         r
     }
 
     /// Bytes of a host-tier block of the pool.
     fn host_block_bytes(&self) -> usize {
-        self.block_bytes
-            + if self.taps.is_some() {
-                self.tap_bytes
-            } else {
-                0
-            }
+        self.block_bytes + self.planes.iter().map(|p| p.bytes).sum::<usize>()
     }
 }
 
@@ -311,14 +323,14 @@ impl Pools {
         r
     }
 
-    /// Every device allocation of the pools, whole: the KV with its taps, and the state
+    /// Every device allocation of the pools, whole: the KV with its planes, and the state
     /// buffers.
     pub fn device_ranges(&self) -> Vec<(u64, usize)> {
         let mut ranges = Vec::new();
         for p in &self.kv {
             ranges.push((p.data.addr, p.data.bytes));
-            if let Some(t) = &p.taps {
-                ranges.push((t.addr, t.bytes));
+            for pl in &p.planes {
+                ranges.push((pl.data.addr, pl.data.bytes));
             }
         }
         ranges.push((self.states.addr, self.states.bytes));
