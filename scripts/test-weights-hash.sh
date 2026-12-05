@@ -102,3 +102,34 @@ else:
     raise AssertionError("overwrote existing changed weights")
 print("optional artifacts and interrupted downloads: ok")
 PY
+
+# A tiktoken directory (Qwen4's): no tokenizer.json; tokenizer_config.json is
+# covered beside tiktoken.model, and only there.
+python3 - "$script" "$tmp" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("weights_hash", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+root = pathlib.Path(sys.argv[2]) / "tiktoken"
+root.mkdir()
+files = {
+    "config.json": b"{}",
+    "generation_config.json": b"{}",
+    "tiktoken.model": b"ranks",
+    "tokenizer_config.json": b"{}",
+    "model.safetensors": b"weights",
+    "README.md": b"not covered",
+}
+for name, data in files.items():
+    (root / name).write_bytes(data)
+covered = [n for n in files if n != "README.md"]
+want = module.aggregate([(n, module.hashlib.sha256(files[n]).hexdigest()) for n in covered])
+assert module.directory_hash(str(root)) == want
+(root / "tiktoken.model").unlink()
+(root / "tokenizer.json").write_bytes(b"{}")
+plain = [n for n in covered if n not in ("tiktoken.model", "tokenizer_config.json")] + ["tokenizer.json"]
+data = dict(files, **{"tokenizer.json": b"{}"})
+want = module.aggregate([(n, module.hashlib.sha256(data[n]).hexdigest()) for n in plain])
+assert module.directory_hash(str(root)) == want
+print("a tiktoken vocabulary and its special tokens: ok")
+PY

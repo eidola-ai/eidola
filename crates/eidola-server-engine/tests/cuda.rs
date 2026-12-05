@@ -30,7 +30,10 @@
 //! output equals, token for token, the engine core driven directly over a CUDA executor
 //! built from the same configuration; and a generation cut off at a small ceiling, in its
 //! reasoning and in its answer, continues into exactly the uninterrupted output, served
-//! from the prefix the cut-off request cached. On two GPUs (ignored; `EIDOLA_ENGINE_KERNELS_DIR`):
+//! from the prefix the cut-off request cached. With `EIDOLA_TEST_QWEN4_WEIGHTS` in place
+//! of Flash's: the node booted on the released Qwen4-35B-A3B checkpoint answers its health
+//! prompts with exactly what the engine core computes directly over a CUDA executor built
+//! from the same configuration. On two GPUs (ignored; `EIDOLA_ENGINE_KERNELS_DIR`):
 //! the node booted on the DeepSeek-V4.1 dev model answers greedy requests with exactly the
 //! CPU executor's text.
 
@@ -94,8 +97,11 @@ fn flash_shaped_dir() -> &'static (PathBuf, String) {
             dir.join("config.json"),
         )
         .unwrap();
+        // The chat files the dev model holds (no tiktoken vocabulary).
         for name in eidola_server_engine::model::CHAT_FILES {
-            std::fs::copy(model_dir().join(name), dir.join(name)).unwrap();
+            if model_dir().join(name).exists() {
+                std::fs::copy(model_dir().join(name), dir.join(name)).unwrap();
+            }
         }
         let mut shard = 2u64.to_le_bytes().to_vec();
         shard.extend_from_slice(b"{}");
@@ -1243,6 +1249,16 @@ fn the_shared_rule_counts_the_executors_attention_chunks() {
     assert_eq!(u64::from(PARTIAL_KEYS), RECURRENT_PARTIAL_KEYS);
 }
 
+/// The sparse-MoE scratch rule counts the sampler's work areas at the executor's own row
+/// sizes.
+#[test]
+fn the_sparse_moe_rule_counts_the_samplers_work_rows() {
+    use eidola_common::engine_deployment::{ACCEPT_WORK_ROW_BYTES, SAMPLE_WORK_ROW_BYTES};
+    use eidola_engine_cuda::qwen_sampler::{ACCEPT_WORK_ROW, SAMPLE_WORK_ROW};
+    assert_eq!(SAMPLE_WORK_ROW as u64, SAMPLE_WORK_ROW_BYTES);
+    assert_eq!(ACCEPT_WORK_ROW as u64, ACCEPT_WORK_ROW_BYTES);
+}
+
 // ---------------------------------------------------------------------------------------
 // With a device: real Flash weights.
 // ---------------------------------------------------------------------------------------
@@ -1516,6 +1532,253 @@ async fn real_flash_serves_what_the_executor_computes() {
     assert_eq!(node_content, delta.content);
     assert_eq!(node_finish, finish);
     assert_eq!(node_completion, completion);
+}
+
+/// The prompts the Qwen4 device run sends: a one-word answer, a short sum, and a longer
+/// instruction (several prefill chunks of the node's sizing).
+const QWEN4_HEALTH_PROMPTS: [&str; 3] = [
+    "What is the capital of France? Answer in one word.",
+    "What is 17 + 25? Reply with the number only.",
+    "Write two sentences about the sea, then list three colours of the sky at dusk, one \
+     a line, and end with the word done.",
+];
+
+/// Boots the node on the released Qwen4-35B-A3B checkpoint on one GPU, in the node's
+/// profile ([`QWEN4_PROFILE`](eidola_server_engine::cuda::QWEN4_PROFILE)) with three
+/// drafts and decode graphs as `EIDOLA_ENGINE_CUDA_GRAPHS` says, and checks each of
+/// [`QWEN4_HEALTH_PROMPTS`] end to end: the node's reasoning, answer, finish reason and
+/// completion count equal the engine core driven directly over a CUDA executor built
+/// from the same configuration, on the prompt tokens the Qwen4 encoder renders. Runs
+/// where `EIDOLA_TEST_QWEN4_WEIGHTS` names the checkpoint directory and
+/// `EIDOLA_ENGINE_KERNELS_DIR` the kernel build output; `EIDOLA_TEST_QWEN4_WEIGHTS_SHA256`
+/// skips computing the weights hash here. Skipped otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_qwen4_serves_what_the_executor_computes() {
+    use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request};
+    use eidola_engine::sampling::SamplingParams;
+    use eidola_engine_chat::qwen4::{self as format, OutputParser};
+    use eidola_engine_chat::{ChatDelta, ChatInput, PrefixedCallIds, StopCause};
+    use eidola_server_engine::model::Served;
+
+    let (Some(weights), Some(kernels)) = (
+        std::env::var_os("EIDOLA_TEST_QWEN4_WEIGHTS"),
+        std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR"),
+    ) else {
+        eprintln!(
+            "skipped: set EIDOLA_TEST_QWEN4_WEIGHTS and EIDOLA_ENGINE_KERNELS_DIR to run on a GPU"
+        );
+        return;
+    };
+    let weights = PathBuf::from(weights);
+    let hash = match std::env::var("EIDOLA_TEST_QWEN4_WEIGHTS_SHA256") {
+        Ok(h) => h.to_ascii_lowercase(),
+        Err(_) => fixture::weights_hash_of(&weights),
+    };
+    let mut map = cuda_env(&weights, &hash);
+    map.insert(
+        env::KERNELS_DIR,
+        PathBuf::from(kernels).display().to_string(),
+    );
+    map.insert(env::KV_DEVICE_BYTES, (32u64 << 30).to_string());
+    map.insert(env::MAX_MODEL_LEN, "8192".into());
+    map.insert(env::MAX_SEQS, "8".into());
+    map.insert(env::MAX_BATCHED_TOKENS, "512".into());
+    map.insert(env::MAX_PREFILL_CHUNK, "256".into());
+    map.insert(env::DRAFT_TOKENS, "3".into());
+    let config = config_from(&map).unwrap();
+    let kv_host_bytes = config.kv_host_bytes;
+    let (sizing, cache) = (config.sizing, config.cache);
+    let (kernels_dir, kv_device_bytes, graphs, gpu_cc) = match &config.executor {
+        ExecutorConfig::Cuda {
+            kernels_dir,
+            kv_device_bytes,
+            graphs,
+            gpu_cc,
+            ..
+        } => (kernels_dir.clone(), *kv_device_bytes, *graphs, *gpu_cc),
+        _ => unreachable!(),
+    };
+
+    let model = {
+        let (w, h) = (weights.clone(), hash.clone());
+        tokio::task::spawn_blocking(move || {
+            eidola_server_engine::model::LoadedModel::load(
+                &w,
+                &h,
+                WeightsStorage::DevWritable,
+                ExecutorKind::Cuda,
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    let model = Arc::new(model);
+    let Served::Qwen4 { tokenizer, .. } = model.served() else {
+        panic!("EIDOLA_TEST_QWEN4_WEIGHTS is not a Qwen4 checkpoint");
+    };
+    let tokenizer = tokenizer.clone();
+
+    let node = {
+        let model = model.clone();
+        tokio::task::spawn_blocking(move || eidola_server_engine::start(config, model))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let engine_stopped = node.engine_stopped;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = node.router;
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = http_client();
+    let info: Value = client
+        .get(format!("{base}/v1/engine/info"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    eprintln!("info: {info}");
+    assert_eq!(info["executor"], "cuda");
+    assert!(
+        info["device"]["compute_capability"]
+            .as_str()
+            .unwrap()
+            .starts_with("10.")
+    );
+
+    let max_tokens = 256;
+    let mut served = Vec::new();
+    for text in QWEN4_HEALTH_PROMPTS {
+        let r = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(TOKEN)
+            .header("x-eidola-weights-sha256", &hash)
+            .json(&json!({
+                "model": MODEL_ID,
+                "messages": [{"role": "user", "content": text}],
+                "max_completion_tokens": max_tokens,
+                "temperature": 0.0,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v = completion(&events_of(&r.bytes().await.unwrap()));
+        eprintln!("node: {v}");
+        let message = &v["choices"][0]["message"];
+        let text_of = |k: &str| message[k].as_str().unwrap_or("").to_string();
+        served.push((
+            text_of("reasoning_content"),
+            text_of("content"),
+            v["choices"][0]["finish_reason"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            v["usage"]["completion_tokens"].as_u64().unwrap(),
+        ));
+    }
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+    drop(node.engine);
+    drop(node.admission);
+    tokio::time::timeout(Duration::from_secs(300), engine_stopped)
+        .await
+        .expect("the engine thread stops once nothing can reach it")
+        .ok();
+
+    // The engine core driven directly, over an executor built from the same
+    // configuration, on the same prompt tokens, one request after another as the node
+    // took them.
+    let expected = tokio::task::spawn_blocking(move || {
+        let exec = eidola_server_engine::cuda::prepare_qwen4(
+            &model,
+            &sizing,
+            &cache,
+            &kernels_dir,
+            kv_device_bytes,
+            kv_host_bytes,
+            graphs,
+            gpu_cc,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let mut engine = Engine::new(
+            exec,
+            eidola_server_engine::scheduler_config(&sizing, &cache, &model),
+        )
+        .unwrap();
+        let mut now = 0;
+        let mut out = Vec::new();
+        for (id, text) in QWEN4_HEALTH_PROMPTS.iter().enumerate() {
+            let messages = json!([{"role": "user", "content": text}]).to_string();
+            let input = ChatInput::from_json(&messages, None).unwrap();
+            let prompt =
+                format::encode(&input, &eidola_server_engine::pipeline::qwen4_options()).unwrap();
+            let prompt = tokenizer
+                .encode_prompt(&prompt, usize::MAX)
+                .unwrap()
+                .unwrap();
+            engine
+                .submit(Request {
+                    id: id as u64 + 1,
+                    prompt,
+                    sampling: SamplingParams::greedy(),
+                    max_tokens,
+                    required_cached_tokens: 0,
+                    stop_token_ids: Vec::new(),
+                    cache: CacheScope::Private,
+                })
+                .unwrap();
+            let mut tokens = Vec::new();
+            let finish = 'run: loop {
+                for ev in engine.step(now).unwrap() {
+                    tokens.extend(ev.tokens);
+                    if let Some(f) = ev.finish {
+                        break 'run f;
+                    }
+                }
+                now += 1;
+            };
+            let mut parser =
+                OutputParser::new(&tokenizer, true, None, PrefixedCallIds("c".into())).unwrap();
+            let mut all = ChatDelta::default();
+            let mut text_tokens = &tokens[..];
+            if finish == FinishReason::Stop {
+                text_tokens = &tokens[..tokens.len() - 1];
+            }
+            for &t in text_tokens {
+                let d = parser.push_token(&tokenizer, t).unwrap();
+                all.reasoning_content.push_str(&d.reasoning_content);
+                all.content.push_str(&d.content);
+            }
+            let cause = match finish {
+                FinishReason::Stop => StopCause::EndOfSequence,
+                _ => StopCause::MaxTokens,
+            };
+            let (d, reason) = parser.finish(cause);
+            all.reasoning_content.push_str(&d.reasoning_content);
+            all.content.push_str(&d.content);
+            out.push((
+                all.reasoning_content,
+                all.content,
+                reason.as_str().to_string(),
+                tokens.len() as u64,
+            ));
+        }
+        out
+    })
+    .await
+    .unwrap();
+    assert_eq!(served, expected);
 }
 
 /// **A continuation on the real model resumes exactly where its generation stopped.**

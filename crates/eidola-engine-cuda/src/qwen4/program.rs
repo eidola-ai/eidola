@@ -214,12 +214,12 @@ pub(super) enum B {
     Pad,
 }
 
-const BUFFERS: usize = B::Pad as usize + 1;
+pub(super) const BUFFERS: usize = B::Pad as usize + 1;
 
 /// Table parts in the ring start at multiples of this many bytes.
-const TABLE_ALIGN: usize = 256;
+pub(super) const TABLE_ALIGN: usize = 256;
 /// The table ring's least size.
-const TABLE_RING_MIN: usize = 1 << 20;
+pub(super) const TABLE_RING_MIN: usize = 1 << 20;
 
 /// Rows the sparse attention gathers at once.
 pub(super) const ATTN_CHUNK: usize = 32;
@@ -240,6 +240,19 @@ pub(super) struct Need {
 }
 
 impl Need {
+    /// Whether every field is at most `bound`'s.
+    pub(super) fn within(&self, bound: &Need) -> bool {
+        self.rows <= bound.rows
+            && self.staged <= bound.staged
+            && self.conv_rows <= bound.conv_rows
+            && self.ng_rows <= bound.ng_rows
+            && self.head <= bound.head
+            && self.close <= bound.close
+            && self.samples <= bound.samples
+            && self.drafting <= bound.drafting
+            && self.pad <= bound.pad
+    }
+
     /// Each field the larger of the two.
     pub(super) fn max(self, o: Need) -> Need {
         Need {
@@ -293,6 +306,162 @@ impl Scratch {
     pub(super) fn scrubbed(&mut self) {
         self.constants = false;
     }
+}
+
+/// What the scratch's sizes depend on besides a pass's needs and the model's
+/// dimensions: the profile, the fast profile's widest split product (f32 values a row),
+/// the grouped GEMM's workspace (the device's), the draft width and the sampleable
+/// vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScratchParams {
+    pub fast: bool,
+    pub parts_width: usize,
+    pub grouped_workspace: usize,
+    pub depth: usize,
+    pub sampleable_vocab_size: usize,
+}
+
+/// Rows of the experts' activations for `rows` routed rows: their pairs in order
+/// (exact), or the placement's expert runs, each rounded to 128 rows (fast).
+pub(super) fn m_pad_of(d: &Dims, fast: bool, rows: usize) -> usize {
+    let pairs = rows * d.top_k as usize;
+    if fast {
+        psum_rows(rows.max(1), d.top_k as usize)
+    } else {
+        pairs.next_multiple_of(4).max(4)
+    }
+}
+
+/// The widest copy group's row, in words.
+pub(super) fn copy_width_of(d: &Dims) -> usize {
+    [
+        d.conv_dim() as usize,
+        d.sw() as usize,
+        d.value_dim() as usize,
+        2 * d.v_heads as usize,
+        d.hidden as usize,
+        d.ix_dim as usize,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(1)
+}
+
+/// The bytes each scratch buffer holds for a pass of `n`: what
+/// [`Qwen4CudaExecutor::reserve`] grows each buffer to, and what the configuration's
+/// bound counts ([`super::scratch`]). The table ring [`B::Tb`] is sized by its tables.
+pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize); BUFFERS] {
+    let (r, sw, hid) = (n.rows.max(1), d.sw() as usize, d.hidden as usize);
+    let m_pad = m_pad_of(d, p.fast, r);
+    let vocab = d.vocab as usize;
+    let ns = p.sampleable_vocab_size;
+    let k1 = p.depth + 1;
+    let chunk = r.min(ATTN_CHUNK);
+    let lcap = d.list_cap() as usize;
+    let kvw = d.kv_width() as usize;
+    let qw = (d.q_heads * d.head_dim) as usize;
+    let (fast, exact) = (usize::from(p.fast), usize::from(!p.fast));
+    let partials = r * partials_per_query(d.list_cap()) as usize;
+    let cd = d.conv_dim() as usize;
+    let vdim = d.value_dim() as usize;
+    let depth = p.depth;
+    [
+        (B::H, r * sw * 2),
+        (B::Hn, r * sw * 2),
+        (B::Mx, r * (d.rank + d.streams) as usize * 2),
+        (B::Ma, r * d.rank as usize * 2),
+        (B::Ba, r * d.streams as usize * 2),
+        (B::Bm, r * d.streams as usize * 2),
+        (B::Mu, r * sw * 2),
+        (B::X, r * hid * 2),
+        (B::Y, r * hid * 2),
+        (B::Proj, r * d.proj_max() * 2),
+        (B::NewF, r * cd * 4),
+        (B::AbN, r * 2 * d.v_heads as usize * 4),
+        (B::Conv, n.conv_rows.max(4) * cd * 4),
+        (B::AbS, n.staged.max(1) * 2 * d.v_heads as usize * 4),
+        (
+            B::Dq,
+            n.staged.max(1) * d.k_heads as usize * KEY_DIM as usize * 4,
+        ),
+        (
+            B::Dk,
+            n.staged.max(1) * d.k_heads as usize * KEY_DIM as usize * 4,
+        ),
+        (B::Dv, n.staged.max(1) * vdim * 4),
+        (B::Dbeta, n.staged.max(1) * d.v_heads as usize * 4),
+        (B::Dalpha, n.staged.max(1) * d.v_heads as usize * 4),
+        (B::Do, n.staged.max(1) * vdim * 4),
+        (B::ORows, r * vdim * 4),
+        (B::Nrm, r * vdim * 2),
+        (B::NgE, r * d.ng_width as usize * 2),
+        (B::NgK, r * sw * 2),
+        (B::NgV, r * hid * 2),
+        (B::NgC, n.ng_rows.max(1) * sw * 4),
+        (B::NgG, r * sw * 2),
+        (B::Kr, r * kvw * 2),
+        (B::Q, r * (d.q_heads * d.head_dim) as usize * 2),
+        (B::Iq, r * (d.ix_heads * d.ix_dim) as usize * 2),
+        (B::Sc, r * d.table_width() as usize * 4),
+        (B::Gr, r * d.list_stride() as usize * 4),
+        (B::Cnt, r * 4),
+        (B::Ao, r * (d.q_heads * d.head_dim) as usize * 2),
+        (B::Ag, r * (d.q_heads * d.head_dim) as usize * 2),
+        (B::Scr, exact * chunk * 2 * lcap * kvw * 2),
+        (B::Asc, exact * chunk * d.q_heads as usize * lcap * 4),
+        (
+            B::Xst,
+            n.close.max(1) * (d.group + 1) as usize * d.ix_dim as usize * 2,
+        ),
+        (B::Exp, r * d.top_k as usize * 4),
+        (B::Ew, r * d.top_k as usize * 4),
+        (B::RowOf, if p.fast { r * d.top_k as usize * 4 } else { 0 }),
+        (B::Ends, if p.fast { EXPERTS * 4 } else { 0 }),
+        (B::Place, if p.fast { PERMUTE_SCRATCH_WORDS * 4 } else { 0 }),
+        (
+            B::Groups,
+            if p.fast {
+                GroupArrays { groups: d.experts }.bytes()
+            } else {
+                0
+            },
+        ),
+        (B::Gws, if p.fast { p.grouped_workspace } else { 0 }),
+        (B::Codes, m_pad * hid.max(d.inter as usize)),
+        (B::Scales, m_pad * hid.max(d.inter as usize) / 128 * 4),
+        (B::Gu, m_pad * 2 * d.inter as usize * 2),
+        (B::Ey, m_pad * hid * 2),
+        (B::Sh, r * d.shared as usize * 2),
+        (B::Z, r * hid * 2),
+        (B::Ones, r * d.streams as usize * 2),
+        (B::Dh, r * sw * 2),
+        (B::Dsrc, r * sw * 2),
+        (B::Dhn, r * sw * 2),
+        (B::De, r * hid * 2),
+        (B::Den, r * hid * 2),
+        (B::De1, r * hid * 2),
+        (B::Xf, r * hid * 2),
+        (B::Dxf, r * hid * 2),
+        (B::Hin, n.head.max(1) * hid * 2),
+        (B::Lt, n.head.max(1) * vocab * 4),
+        (B::Ld, r * vocab * 4),
+        (B::Pplain, n.samples.max(1) * ns * 8),
+        (B::Ptgt, n.samples.max(1) * ns * 8),
+        (B::Qd, depth.max(1) * n.drafting.max(1) * ns * 8),
+        (B::Lanes, depth.max(1) * n.drafting.max(1) * 4),
+        (B::Swork, sample_work_bytes(n.samples.max(r))),
+        (B::Awork, accept_work_bytes(n.drafting)),
+        (B::Zc, 3 * cd * 4),
+        (B::Zn, d.ng_hist.max(1) as usize * sw * 4),
+        (B::Rb, (1 + n.samples + n.drafting * (k1 + 1)) * 4),
+        (B::Parts, r * p.parts_width * 4),
+        (B::PartV, fast * partials * qw * 2),
+        (B::PartS, fast * partials * d.q_heads as usize * 4),
+        (B::Sink, fast * d.q_heads as usize * 4),
+        (B::Tb, 0),
+        (B::Tl, exact * late_words(chunk, lcap) * 4),
+        (B::Pad, n.pad * copy_width_of(d) * 4),
+    ]
 }
 
 /// An array of a table: its first word and its length in elements.
@@ -574,152 +743,31 @@ pub(super) fn ident(n: usize) -> Vec<i32> {
 }
 
 impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
-    /// Rows of the experts' activations for `rows` routed rows: their pairs in order
-    /// (exact), or the placement's expert runs, each rounded to 128 rows (fast).
+    /// Rows of the experts' activations for `rows` routed rows ([`m_pad_of`]).
     pub(super) fn m_pad(&self, rows: usize) -> usize {
-        let pairs = rows * self.dims.top_k as usize;
-        if self.fast {
-            psum_rows(rows.max(1), self.dims.top_k as usize)
-        } else {
-            pairs.next_multiple_of(4).max(4)
+        m_pad_of(&self.dims, self.fast, rows)
+    }
+
+    /// What the scratch's sizes depend on besides a pass's needs.
+    pub(super) fn scratch_params(&self) -> ScratchParams {
+        ScratchParams {
+            fast: self.fast,
+            parts_width: self.parts_width,
+            grouped_workspace: self.dev.q4_grouped_workspace(),
+            depth: self.cfg.draft_tokens as usize,
+            sampleable_vocab_size: self.spec.sampleable_vocab_size as usize,
         }
     }
 
-    /// Grows the scratch to what a pass of `n` needs.
+    /// Grows the scratch to what a pass of `n` needs: every buffer at its
+    /// [`buffer_bytes`], within the configuration's bound ([`super::scratch`]).
     pub(super) fn reserve(&mut self, n: &Need) -> Result<()> {
-        let d = &self.dims;
-        let (r, sw, hid) = (n.rows.max(1), d.sw() as usize, d.hidden as usize);
-        let m_pad = self.m_pad(r);
-        let vocab = d.vocab as usize;
-        let ns = self.spec.sampleable_vocab_size as usize;
-        let k1 = self.cfg.draft_tokens as usize + 1;
-        let chunk = r.min(ATTN_CHUNK);
-        let lcap = d.list_cap() as usize;
-        let kvw = d.kv_width() as usize;
-        let qw = (d.q_heads * d.head_dim) as usize;
-        let (fast, exact) = (usize::from(self.fast), usize::from(!self.fast));
-        let partials = r * partials_per_query(d.list_cap()) as usize;
-        let cd = d.conv_dim() as usize;
-        let vdim = d.value_dim() as usize;
-        let depth = self.cfg.draft_tokens as usize;
-        let sizes: [(B, usize); BUFFERS] = [
-            (B::H, r * sw * 2),
-            (B::Hn, r * sw * 2),
-            (B::Mx, r * (d.rank + d.streams) as usize * 2),
-            (B::Ma, r * d.rank as usize * 2),
-            (B::Ba, r * d.streams as usize * 2),
-            (B::Bm, r * d.streams as usize * 2),
-            (B::Mu, r * sw * 2),
-            (B::X, r * hid * 2),
-            (B::Y, r * hid * 2),
-            (B::Proj, r * d.proj_max() * 2),
-            (B::NewF, r * cd * 4),
-            (B::AbN, r * 2 * d.v_heads as usize * 4),
-            (B::Conv, n.conv_rows.max(4) * cd * 4),
-            (B::AbS, n.staged.max(1) * 2 * d.v_heads as usize * 4),
-            (
-                B::Dq,
-                n.staged.max(1) * d.k_heads as usize * KEY_DIM as usize * 4,
-            ),
-            (
-                B::Dk,
-                n.staged.max(1) * d.k_heads as usize * KEY_DIM as usize * 4,
-            ),
-            (B::Dv, n.staged.max(1) * vdim * 4),
-            (B::Dbeta, n.staged.max(1) * d.v_heads as usize * 4),
-            (B::Dalpha, n.staged.max(1) * d.v_heads as usize * 4),
-            (B::Do, n.staged.max(1) * vdim * 4),
-            (B::ORows, r * vdim * 4),
-            (B::Nrm, r * vdim * 2),
-            (B::NgE, r * d.ng_width as usize * 2),
-            (B::NgK, r * sw * 2),
-            (B::NgV, r * hid * 2),
-            (B::NgC, n.ng_rows.max(1) * sw * 4),
-            (B::NgG, r * sw * 2),
-            (B::Kr, r * kvw * 2),
-            (B::Q, r * (d.q_heads * d.head_dim) as usize * 2),
-            (B::Iq, r * (d.ix_heads * d.ix_dim) as usize * 2),
-            (B::Sc, r * d.table_width() as usize * 4),
-            (B::Gr, r * d.list_stride() as usize * 4),
-            (B::Cnt, r * 4),
-            (B::Ao, r * (d.q_heads * d.head_dim) as usize * 2),
-            (B::Ag, r * (d.q_heads * d.head_dim) as usize * 2),
-            (B::Scr, exact * chunk * 2 * lcap * kvw * 2),
-            (B::Asc, exact * chunk * d.q_heads as usize * lcap * 4),
-            (
-                B::Xst,
-                n.close.max(1) * (d.group + 1) as usize * d.ix_dim as usize * 2,
-            ),
-            (B::Exp, r * d.top_k as usize * 4),
-            (B::Ew, r * d.top_k as usize * 4),
-            (
-                B::RowOf,
-                if self.fast {
-                    r * d.top_k as usize * 4
-                } else {
-                    0
-                },
-            ),
-            (B::Ends, if self.fast { EXPERTS * 4 } else { 0 }),
-            (
-                B::Place,
-                if self.fast {
-                    PERMUTE_SCRATCH_WORDS * 4
-                } else {
-                    0
-                },
-            ),
-            (
-                B::Groups,
-                if self.fast {
-                    GroupArrays { groups: d.experts }.bytes()
-                } else {
-                    0
-                },
-            ),
-            (
-                B::Gws,
-                if self.fast {
-                    self.dev.q4_grouped_workspace()
-                } else {
-                    0
-                },
-            ),
-            (B::Codes, m_pad * hid.max(d.inter as usize)),
-            (B::Scales, m_pad * hid.max(d.inter as usize) / 128 * 4),
-            (B::Gu, m_pad * 2 * d.inter as usize * 2),
-            (B::Ey, m_pad * hid * 2),
-            (B::Sh, r * d.shared as usize * 2),
-            (B::Z, r * hid * 2),
-            (B::Ones, r * d.streams as usize * 2),
-            (B::Dh, r * sw * 2),
-            (B::Dsrc, r * sw * 2),
-            (B::Dhn, r * sw * 2),
-            (B::De, r * hid * 2),
-            (B::Den, r * hid * 2),
-            (B::De1, r * hid * 2),
-            (B::Xf, r * hid * 2),
-            (B::Dxf, r * hid * 2),
-            (B::Hin, n.head.max(1) * hid * 2),
-            (B::Lt, n.head.max(1) * vocab * 4),
-            (B::Ld, r * vocab * 4),
-            (B::Pplain, n.samples.max(1) * ns * 8),
-            (B::Ptgt, n.samples.max(1) * ns * 8),
-            (B::Qd, depth.max(1) * n.drafting.max(1) * ns * 8),
-            (B::Lanes, depth.max(1) * n.drafting.max(1) * 4),
-            (B::Swork, sample_work_bytes(n.samples.max(r))),
-            (B::Awork, accept_work_bytes(n.drafting)),
-            (B::Zc, 3 * cd * 4),
-            (B::Zn, d.ng_hist.max(1) as usize * sw * 4),
-            (B::Rb, (1 + n.samples + n.drafting * (k1 + 1)) * 4),
-            (B::Parts, r * self.parts_width * 4),
-            (B::PartV, fast * partials * qw * 2),
-            (B::PartS, fast * partials * d.q_heads as usize * 4),
-            (B::Sink, fast * d.q_heads as usize * 4),
-            (B::Tb, 0),
-            (B::Tl, exact * late_words(chunk, lcap) * 4),
-            (B::Pad, n.pad * self.copy_width_max() * 4),
-        ];
+        debug_assert!(
+            n.within(&self.need_bound),
+            "a pass's needs {n:?} past the configuration's bound {:?}",
+            self.need_bound
+        );
+        let sizes = buffer_bytes(&self.dims, &self.scratch_params(), n);
         for (b, bytes) in sizes {
             if self.scratch.bufs[b as usize].ensure(&self.dev, bytes)? {
                 self.scratch.generation += 1;
@@ -751,6 +799,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// [`Self::upload_table`] of bare words.
     pub(super) fn upload_words(&mut self, w: &[u32]) -> Result<u64> {
+        debug_assert!(
+            w.len() <= self.table_words_bound,
+            "a table of {} words past the configuration's bound {}",
+            w.len(),
+            self.table_words_bound
+        );
         let bytes = (w.len() * 4).next_multiple_of(TABLE_ALIGN).max(TABLE_ALIGN);
         let ring = &mut self.scratch.bufs[B::Tb as usize];
         let mut at = self.scratch.table_at;
@@ -845,22 +899,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             (tb, words as u64),
         ];
         self.copy_groups(tb, &[(it, 1, &bufs)])
-    }
-
-    /// The widest copy group's row, in words.
-    fn copy_width_max(&self) -> usize {
-        let d = &self.dims;
-        [
-            d.conv_dim() as usize,
-            d.sw() as usize,
-            d.value_dim() as usize,
-            2 * d.v_heads as usize,
-            d.hidden as usize,
-            d.ix_dim as usize,
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(1)
     }
 
     fn rows_of(bytes: usize, row: usize) -> u64 {

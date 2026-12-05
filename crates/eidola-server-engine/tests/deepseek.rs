@@ -184,7 +184,7 @@ fn the_dev_model_is_deepseek() {
         model.architecture(),
         eidola_common::architecture::Architecture::DeepSeekV41Flash
     );
-    assert_eq!(model.format(), ChatFormat::DeepSeekV4_1);
+    assert_eq!(model.format(), Some(ChatFormat::DeepSeekV4_1));
     assert_eq!(model.tokenizer().vocab_size(), fixture::DEEPSEEK_VOCAB);
     assert_eq!(model.sampleable_vocab_size(), fixture::DEEPSEEK_IMAGE_TOKEN);
     assert_eq!(model.max_positions(), 1024);

@@ -202,7 +202,7 @@ fn the_dev_model_is_qwen() {
         model.architecture(),
         eidola_common::architecture::Architecture::Qwen38Dense27B
     );
-    assert_eq!(model.format(), ChatFormat::Qwen3_8);
+    assert_eq!(model.format(), Some(ChatFormat::Qwen3_8));
     assert_eq!(model.tokenizer().vocab_size(), 248_077);
     assert_eq!(model.sampleable_vocab_size(), 248_077);
     assert_eq!(model.max_positions(), 4096);
