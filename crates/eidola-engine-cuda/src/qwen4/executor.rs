@@ -45,6 +45,10 @@
 mod plan;
 #[path = "program.rs"]
 mod program;
+#[path = "scratch.rs"]
+mod scratch;
+
+pub use scratch::{ScratchBound, scratch_bound};
 
 use std::collections::{HashMap, HashSet};
 
@@ -56,9 +60,9 @@ use eidola_engine::spec::{
     AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK, NULL_STATE,
     StateGroupSpec, StateSpec,
 };
-use eidola_engine_model::qwen4::Qwen4Model;
 use eidola_engine_model::qwen4::config::LayerKind;
 use eidola_engine_model::qwen4::ngram::advance_context;
+use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model};
 
 use super::abi::{HIDDEN_MAX, TAPS_MAX};
 use super::cutlass::bf16_kind_in;
@@ -243,6 +247,10 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     fast: bool,
     /// f32 values a row of the widest split product takes (the fast profile's).
     parts_width: usize,
+    /// The most any pass of this configuration needs of the scratch, and the most words
+    /// any step's tables hold ([`scratch`]).
+    need_bound: Need,
+    table_words_bound: usize,
     had_rows: bool,
     idle_scrubs: u64,
     records: Vec<Qwen4DraftRecord>,
@@ -324,6 +332,232 @@ fn check_fast(w: &DevWeights, splits: &[((u32, u32), u32)]) -> Result<usize> {
     Ok(width)
 }
 
+/// The model's dimensions as the kernels take them, from its configuration alone: the
+/// stacked projections' widest rows ([`super::weights`]), and tables covering every group
+/// of a `max_model_len` sequence. The executor refuses weights whose shapes differ.
+fn dims_of(c: &Qwen4Config, cfg: &Qwen4CudaExecutorConfig) -> Result<Dims> {
+    let (a, d, ix, m, ng) = (&c.attention, &c.deltanet, &c.indexer, &c.moe, &c.ngram);
+    let dn_layers = c
+        .layers
+        .iter()
+        .filter(|l| l.kind == LayerKind::DeltaNet)
+        .count();
+    let injections = c.layers.iter().filter(|l| l.ngram.is_some()).count();
+    let bs = cfg.block_size;
+    let proj = [
+        // The DeltaNet's qkv, z, a and b.
+        d.conv_dim() + d.value_dim() + 2 * d.num_v_heads,
+        // The attention's q (with its gate), k, v and indexer keys.
+        2 * a.num_q_heads * a.head_dim
+            + 2 * a.num_kv_heads * a.head_dim
+            + (ix.num_heads + 1) * ix.head_dim,
+        // The router, the shared expert's gate and up, its scalar gate, to whole 8 rows.
+        (m.num_experts + 2 * m.shared_intermediate + 1).next_multiple_of(8),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let proj = u32of(proj, "projection")?;
+    Ok(Dims {
+        hidden: u32of(c.hidden_size, "hidden")?,
+        streams: u32of(c.streams, "streams")?,
+        rank: u32of(c.mixer_rank, "mixer rank")?,
+        vocab: u32of(c.vocab_size, "vocabulary")?,
+        eps: c.rms_norm_eps,
+        q_heads: u32of(a.num_q_heads, "query heads")?,
+        kv_heads: u32of(a.num_kv_heads, "kv heads")?,
+        head_dim: u32of(a.head_dim, "head dim")?,
+        rotary: u32of(a.rotary_dim, "rotary")?,
+        scale: a.softmax_scale,
+        k_heads: u32of(d.num_k_heads, "key heads")?,
+        v_heads: u32of(d.num_v_heads, "value heads")?,
+        k_dim: u32of(d.k_head_dim, "key dim")?,
+        v_dim: u32of(d.v_head_dim, "value dim")?,
+        ix_heads: u32of(ix.num_heads, "index heads")?,
+        ix_dim: u32of(ix.head_dim, "index dim")?,
+        group: u32of(ix.group, "index group")?,
+        budget: u32of(ix.budget_groups, "index budget")?,
+        experts: u32of(m.num_experts, "experts")?,
+        top_k: u32of(m.top_k, "top k")?,
+        inter: u32of(m.intermediate, "expert width")?,
+        shared: u32of(m.shared_intermediate, "shared expert width")?,
+        norm_topk: m.norm_topk_prob,
+        ngram_size: u32of(ng.ngram_size, "n-gram size")?,
+        ng_heads_per: u32of(ng.heads_per_ngram, "n-gram heads")?,
+        ng_head_dim: u32of(ng.head_dim(), "n-gram head dim")?,
+        ng_width: u32of(ng.embed_dim, "n-gram width")?,
+        ng_taps: u32of(ng.conv_kernel, "n-gram taps")?,
+        ng_hist: u32of(ng.conv_history(), "n-gram history")?,
+        reset_token: ng.reset_token,
+        dn_layers,
+        injections,
+        groups: n32(cfg.max_model_len.div_ceil(bs) as usize) * bs / u32of(ix.group, "index group")?,
+        proj,
+    })
+}
+
+/// The BF16 linears' `(rows, columns)` from the configuration alone, in [`linears`]'
+/// order (the MTP layer's when drafting).
+fn linear_shapes(c: &Qwen4Config, drafting: bool) -> Vec<(u32, u32)> {
+    let (a, d, ix, m) = (&c.attention, &c.deltanet, &c.indexer, &c.moe);
+    let u = |x: usize| n32(x);
+    let (h, sw, rank, streams) = (c.hidden_size, c.stream_width(), c.mixer_rank, c.streams);
+    let mixer = |inject: bool| {
+        [
+            (u(rank + if inject { streams } else { 0 }), u(sw)),
+            (u(sw), u(rank)),
+        ]
+    };
+    let layer = |kind: LayerKind, ngram: bool| {
+        let mut v = Vec::new();
+        if ngram {
+            v.extend([(u(sw), u(c.ngram.embed_dim)), (u(h), u(c.ngram.embed_dim))]);
+        }
+        v.extend(mixer(true));
+        v.extend(match kind {
+            LayerKind::DeltaNet => [
+                (u(d.conv_dim() + d.value_dim() + 2 * d.num_v_heads), u(h)),
+                (u(h), u(d.value_dim())),
+            ],
+            LayerKind::Attention => [
+                (
+                    u(2 * a.num_q_heads * a.head_dim
+                        + 2 * a.num_kv_heads * a.head_dim
+                        + (ix.num_heads + 1) * ix.head_dim),
+                    u(h),
+                ),
+                (u(h), u(a.num_q_heads * a.head_dim)),
+            ],
+        });
+        v.extend(mixer(true));
+        v.extend([
+            (
+                u((m.num_experts + 2 * m.shared_intermediate + 1).next_multiple_of(8)),
+                u(h),
+            ),
+            (u(h), u(m.shared_intermediate)),
+        ]);
+        v
+    };
+    let mut v: Vec<(u32, u32)> = c
+        .layers
+        .iter()
+        .flat_map(|l| layer(l.kind, l.ngram.is_some()))
+        .collect();
+    v.extend(mixer(false));
+    if drafting && c.mtp_layers > 0 {
+        v.extend([(u(h), u(h)), (u(h), u(h))]);
+        v.extend(layer(LayerKind::Attention, false));
+        v.extend(mixer(false));
+    }
+    v
+}
+
+/// f32 values a row of the widest split product takes among `shapes` on `splits`
+/// ([`bf16_kind_in`]).
+fn parts_width_of(shapes: &[(u32, u32)], splits: &[((u32, u32), u32)]) -> usize {
+    shapes
+        .iter()
+        .filter_map(|&(n, k)| match bf16_kind_in(splits, n, k) {
+            GemmKind::Bf16Split(s) => Some(s as usize * n as usize),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// What a rung of `rows` rows at draft width `w` reserves: a row's most folded
+/// positions (the drafts a live image runs behind, or the whole tail), its most state
+/// writes, a tap and a kept stream, one closing group per drafter row, and every
+/// list's most positions.
+fn rung_caps_of(
+    d: &Dims,
+    cfg: &Qwen4CudaExecutorConfig,
+    fast: bool,
+    rows: u32,
+    w: u32,
+) -> Result<RungCaps> {
+    let (r, wu) = (rows as usize, w as usize);
+    let bs = cfg.block_size as usize;
+    let hn = d.ng_hist as usize;
+    let fold = match cfg.strategy {
+        StateStrategy::Live => cfg.draft_tokens as usize,
+        StateStrategy::Lagging => (cfg.block_size - 1 + cfg.draft_tokens) as usize,
+    };
+    let writes = ((fold + 1) / bs + 1).min(crate::deltanet::SEQ_WRITES);
+    let cap = d.list_cap();
+    let list = |rows: u32, page_size: u32| -> Result<ListCaps> {
+        let fa2 = if fast {
+            Some(PassCaps::with_split_keys(
+                Reduction::Split,
+                rows,
+                1,
+                d.q_heads / d.kv_heads,
+                page_size,
+                cap.div_ceil(page_size),
+                cap,
+                crate::fa2_d256::MAX_TILE,
+                crate::fa2_d256::LIST_SPLIT_KEYS,
+            )?)
+        } else {
+            None
+        };
+        Ok(ListCaps {
+            pages: rows as usize * cap.div_ceil(page_size) as usize,
+            fa2,
+        })
+    };
+    let g = d.group;
+    Ok(RungCaps {
+        a: TargetCaps {
+            staged: r * (fold + 1),
+            stage_conv: r * (3 + fold + 1),
+            stage_ab: r * (fold + 1),
+            post_conv: r * (3 * writes + 3 + 1),
+            post_ab: r,
+            ng_stage: r * (hn + fold),
+            ng_post: r * (hn * writes + hn + 1),
+            list: list(rows, g)?,
+        },
+        b: TargetCaps {
+            staged: r * wu,
+            stage_conv: r * (3 + wu),
+            stage_ab: r * wu,
+            post_conv: r * wu,
+            post_ab: r * wu,
+            ng_stage: r * hn,
+            ng_post: r * wu,
+            list: list(rows * w.max(1), g)?,
+        },
+        lead: DrafterCaps {
+            close: r,
+            list: list(rows, 1)?,
+        },
+        chain: DrafterCaps {
+            close: r,
+            list: list(rows, 1)?,
+        },
+        keep: 2 * r,
+    })
+}
+
+/// What a rung's steps need of the scratch, whatever their rows.
+fn rung_need_of(d: &Dims, cfg: &Qwen4CudaExecutorConfig, rows: u32, w: u32, c: &RungCaps) -> Need {
+    let (r, wu) = (rows as usize, w as usize);
+    let drafting = cfg.draft_tokens > 0;
+    Need {
+        rows: r * wu.max(1),
+        staged: c.a.staged.max(c.b.staged),
+        conv_rows: c.a.stage_conv.max(c.b.stage_conv),
+        ng_rows: c.a.ng_stage.max(c.b.ng_stage),
+        head: r * (1 + wu),
+        close: if drafting { r } else { 0 },
+        samples: r * (1 + wu),
+        drafting: if wu > 0 { r } else { 0 },
+        pad: c.pad(d.group as usize),
+    }
+}
+
 fn ex(e: CudaError) -> ExecutorError {
     ExecutorError(e.to_string())
 }
@@ -402,42 +636,19 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             });
         }
         let bs = cfg.block_size;
-        let dims = Dims {
-            hidden: u32of(c.hidden_size, "hidden")?,
-            streams: u32of(c.streams, "streams")?,
-            rank: u32of(c.mixer_rank, "mixer rank")?,
-            vocab: u32of(c.vocab_size, "vocabulary")?,
-            eps: c.rms_norm_eps,
-            q_heads: u32of(a.num_q_heads, "query heads")?,
-            kv_heads: u32of(a.num_kv_heads, "kv heads")?,
-            head_dim: u32of(a.head_dim, "head dim")?,
-            rotary: u32of(a.rotary_dim, "rotary")?,
-            scale: a.softmax_scale,
-            k_heads: u32of(d.num_k_heads, "key heads")?,
-            v_heads: u32of(d.num_v_heads, "value heads")?,
-            k_dim: u32of(d.k_head_dim, "key dim")?,
-            v_dim: u32of(d.v_head_dim, "value dim")?,
-            ix_heads: u32of(ix.num_heads, "index heads")?,
-            ix_dim: u32of(ix.head_dim, "index dim")?,
-            group: u32of(ix.group, "index group")?,
-            budget: u32of(ix.budget_groups, "index budget")?,
-            experts: u32of(m.num_experts, "experts")?,
-            top_k: u32of(m.top_k, "top k")?,
-            inter: u32of(m.intermediate, "expert width")?,
-            shared: u32of(m.shared_intermediate, "shared expert width")?,
-            norm_topk: m.norm_topk_prob,
-            ngram_size: u32of(ng.ngram_size, "n-gram size")?,
-            ng_heads_per: u32of(ng.heads_per_ngram, "n-gram heads")?,
-            ng_head_dim: u32of(ng.head_dim(), "n-gram head dim")?,
-            ng_width: u32of(ng.embed_dim, "n-gram width")?,
-            ng_taps: u32of(ng.conv_kernel, "n-gram taps")?,
-            ng_hist: u32of(ng.conv_history(), "n-gram history")?,
-            reset_token: ng.reset_token,
-            dn_layers,
-            injections,
-            groups: 0,
-            proj,
-        };
+        let dims = dims_of(c, &cfg)?;
+        if proj != dims.proj {
+            return Err(CudaError::new(format!(
+                "the widest stacked projection has {proj} rows, not the configuration's {}",
+                dims.proj
+            )));
+        }
+        let shapes: Vec<(u32, u32)> = linears(&weights).iter().map(|b| (b.n, b.k)).collect();
+        if shapes != linear_shapes(c, drafting) {
+            return Err(CudaError::new(
+                "the BF16 linears' shapes differ from the configuration's",
+            ));
+        }
         let w = dims.kv_width() as usize;
         let g = dims.group as usize;
         // The indexer keys of a block: per page of `group` positions and per layer, its
@@ -550,8 +761,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         spec.validate()
             .map_err(|e| CudaError::new(format!("spec: {e:?}")))?;
         let width = spec.max_blocks_per_seq() as usize;
-        let mut dims = dims;
-        dims.groups = n32(width) * bs / dims.group;
+        debug_assert_eq!(dims.groups, n32(width) * bs / dims.group);
         let scratch = Scratch::new(&dev)?;
         let fast = dev.profile() == QwenProfile::Fast;
         let parts_width = if fast {
@@ -559,9 +769,21 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         } else {
             0
         };
+        debug_assert_eq!(
+            parts_width,
+            if fast {
+                parts_width_of(&shapes, &cfg.bf16_splits)
+            } else {
+                0
+            }
+        );
+        let need_bound = scratch::need_bound(&dims, &cfg, fast)?;
+        let table_words_bound = scratch::step_table_words(&dims, &cfg, &need_bound);
         Ok(Self {
             fast,
             parts_width,
+            need_bound,
+            table_words_bound,
             tables: vec![vec![vec![NULL_BLOCK; width]; groups]; slots_n],
             slots: vec![SlotRec::default(); slots_n],
             dev,
@@ -1204,91 +1426,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         Ok(rungs)
     }
 
-    /// What a rung of `rows` rows at draft width `w` reserves: a row's most folded
-    /// positions (the drafts a live image runs behind, or the whole tail), its most state
-    /// writes, a tap and a kept stream, one closing group per drafter row, and every
-    /// list's most positions.
+    /// What a rung of `rows` rows at draft width `w` reserves ([`rung_caps_of`]).
     fn rung_caps(&self, rows: u32, w: u32) -> Result<RungCaps> {
-        let d = &self.dims;
-        let (r, wu) = (rows as usize, w as usize);
-        let bs = self.cfg.block_size as usize;
-        let hn = d.ng_hist as usize;
-        let fold = match self.cfg.strategy {
-            StateStrategy::Live => self.cfg.draft_tokens as usize,
-            StateStrategy::Lagging => self.tail_cap as usize,
-        };
-        let writes = ((fold + 1) / bs + 1).min(crate::deltanet::SEQ_WRITES);
-        let cap = d.list_cap();
-        let list = |rows: u32, page_size: u32| -> Result<ListCaps> {
-            let fa2 = if self.fast {
-                Some(PassCaps::with_split_keys(
-                    Reduction::Split,
-                    rows,
-                    1,
-                    d.q_heads / d.kv_heads,
-                    page_size,
-                    cap.div_ceil(page_size),
-                    cap,
-                    crate::fa2_d256::MAX_TILE,
-                    crate::fa2_d256::LIST_SPLIT_KEYS,
-                )?)
-            } else {
-                None
-            };
-            Ok(ListCaps {
-                pages: rows as usize * cap.div_ceil(page_size) as usize,
-                fa2,
-            })
-        };
-        let g = d.group;
-        Ok(RungCaps {
-            a: TargetCaps {
-                staged: r * (fold + 1),
-                stage_conv: r * (3 + fold + 1),
-                stage_ab: r * (fold + 1),
-                post_conv: r * (3 * writes + 3 + 1),
-                post_ab: r,
-                ng_stage: r * (hn + fold),
-                ng_post: r * (hn * writes + hn + 1),
-                list: list(rows, g)?,
-            },
-            b: TargetCaps {
-                staged: r * wu,
-                stage_conv: r * (3 + wu),
-                stage_ab: r * wu,
-                post_conv: r * wu,
-                post_ab: r * wu,
-                ng_stage: r * hn,
-                ng_post: r * wu,
-                list: list(rows * w.max(1), g)?,
-            },
-            lead: DrafterCaps {
-                close: r,
-                list: list(rows, 1)?,
-            },
-            chain: DrafterCaps {
-                close: r,
-                list: list(rows, 1)?,
-            },
-            keep: 2 * r,
-        })
+        rung_caps_of(&self.dims, &self.cfg, self.fast, rows, w)
     }
 
-    /// What a rung's steps need of the scratch, whatever their rows.
+    /// What a rung's steps need of the scratch ([`rung_need_of`]).
     fn rung_need(&self, rows: u32, w: u32, c: &RungCaps) -> Need {
-        let (r, wu) = (rows as usize, w as usize);
-        let drafting = self.cfg.draft_tokens > 0;
-        Need {
-            rows: r * wu.max(1),
-            staged: c.a.staged.max(c.b.staged),
-            conv_rows: c.a.stage_conv.max(c.b.stage_conv),
-            ng_rows: c.a.ng_stage.max(c.b.ng_stage),
-            head: r * (1 + wu),
-            close: if drafting { r } else { 0 },
-            samples: r * (1 + wu),
-            drafting: if wu > 0 { r } else { 0 },
-            pad: c.pad(self.dims.group as usize),
-        }
+        rung_need_of(&self.dims, &self.cfg, rows, w, c)
     }
 
     /// The rung a step's rows take: when every row is one sampled host token, every row
@@ -1323,6 +1468,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let rung = &mut self.rungs[g];
         match &rung.ops {
             None => {
+                debug_assert!(
+                    prog.words.len()
+                        <= scratch::rung_table_words(&self.dims, &self.cfg, rung.rows, rung.width),
+                    "a rung's program past the configuration's bound"
+                );
                 rung.ops = Some(prog.ops.clone());
                 rung.table = Some(Alloc::new(&self.dev, prog.words.len().max(1) * 4)?);
                 rung.graphs.clear();
@@ -1857,6 +2007,32 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.pools.forget_device();
         self.had_rows = false;
         Ok(())
+    }
+
+    /// The step scratch the executor holds now, in [`scratch_bound`]'s parts: every buffer
+    /// but the table ring, the ring, the decode rungs' tables (and the largest buffer).
+    /// Each part at most the bound's of the configuration.
+    pub fn scratch_held(&self) -> ScratchBound {
+        let ranges = self.scratch.ranges();
+        let ring = program::B::Tb as usize;
+        let buffers = ranges
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != ring)
+            .map(|(_, &(_, b))| b as u64)
+            .sum();
+        let rung_tables = self
+            .rungs
+            .iter()
+            .filter_map(|r| r.table.as_ref())
+            .map(|t| t.bytes as u64)
+            .sum();
+        ScratchBound {
+            buffers,
+            table_ring: ranges[ring].1 as u64,
+            rung_tables,
+            largest: ranges.iter().map(|&(_, b)| b as u64).max().unwrap_or(0),
+        }
     }
 
     /// Idle scrubs run so far.

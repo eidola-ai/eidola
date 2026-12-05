@@ -6,8 +6,9 @@
 
 use eidola_engine::engine::CacheScope;
 use eidola_engine::sampling::SamplingParams;
+use eidola_engine_cpu::qwen4::Qwen4CpuExecutorConfig;
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
-use eidola_engine_cuda::qwen4::executor::StateStrategy;
+use eidola_engine_cuda::qwen4::executor::{Qwen4CudaExecutorConfig, StateStrategy};
 
 use super::pair::*;
 
@@ -176,5 +177,40 @@ pub fn past_the_budget<D: Qwen4Device>(make: &dyn Fn() -> D) {
         h.run();
         h.flush();
         assert!(h.pair().compared_logits >= 36);
+    }
+}
+
+/// A full bucket of drafting requests (32 prompts of eight tokens in one step, every one
+/// drafting after it) at a context of 16,384 positions in blocks of four: every row's
+/// page and KV tables are wide, and each step's tables stay within the bound the
+/// executor's configuration gives (`qwen4::executor::scratch_bound`), which the executor
+/// holds every table it uploads to.
+pub fn long_context<D: Qwen4Device>(dev: D) {
+    let g = Geometry::plain(2);
+    let long = 16_384;
+    let cpu = Qwen4CpuExecutorConfig {
+        max_model_len: long,
+        ..cpu_config(&g)
+    };
+    let cuda = Qwen4CudaExecutorConfig {
+        max_model_len: long,
+        ..cuda_config(&g)
+    };
+    let mut h = Harness::with_configs(dev, cpu, cuda, sched(256, true));
+    let mut rng = TestRng(7);
+    for id in 1..=32 {
+        let prompt = rng.tokens(8, VOCAB);
+        h.submit(request(
+            id,
+            prompt,
+            SamplingParams::greedy(),
+            4,
+            CacheScope::Private,
+        ));
+    }
+    h.run();
+    h.flush();
+    for id in 1..=32 {
+        assert_eq!(h.outputs[&id].len(), 4, "request {id}");
     }
 }

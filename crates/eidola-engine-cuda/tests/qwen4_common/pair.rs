@@ -25,7 +25,8 @@ use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use eidola_engine_cuda::qwen::host::{HostDevice, HostLaunch};
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
 use eidola_engine_cuda::qwen4::executor::{
-    CudaGraphs, DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
+    CudaGraphs, DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, ScratchBound,
+    StateStrategy, scratch_bound,
 };
 use eidola_engine_model::qwen4::{Qwen4Model, load_reference};
 
@@ -603,6 +604,8 @@ impl<D: Qwen4Device> Executor for Pair<D> {
 
 pub struct Harness<D: Qwen4Device> {
     pub eng: Engine<Pair<D>>,
+    /// The device executor's scratch bound, computed from its configuration alone.
+    pub scratch_bound: ScratchBound,
     pub now: u64,
     pub outputs: HashMap<u64, Vec<u32>>,
     pub finished: HashMap<u64, FinishReason>,
@@ -632,6 +635,13 @@ impl<D: Qwen4Device> Harness<D> {
         sched: SchedulerConfig,
     ) -> Self {
         let cpu = Qwen4CpuExecutor::new(model.clone(), cpu);
+        let scratch_bound = scratch_bound(
+            model.config(),
+            &cuda,
+            dev.profile(),
+            dev.q4_grouped_workspace(),
+        )
+        .expect("the scratch bound");
         let mut cuda = Qwen4CudaExecutor::new(dev, &model, cuda).expect("the executor");
         on_thread_path(&mut cuda);
         assert_eq!(
@@ -650,6 +660,7 @@ impl<D: Qwen4Device> Harness<D> {
         };
         Harness {
             eng: Engine::new(pair, sched).expect("a valid configuration"),
+            scratch_bound,
             now: 0,
             outputs: HashMap::new(),
             finished: HashMap::new(),
@@ -661,9 +672,17 @@ impl<D: Qwen4Device> Harness<D> {
         self.eng.submit(req).expect("submit");
     }
 
-    /// The memory scan, on the device executor.
+    /// The memory scan, on the device executor; and its scratch, part by part, within the
+    /// bound its configuration gives.
     pub fn check(&self) {
-        scan(self.eng.kv(), &self.eng.executor().cuda);
+        let cuda = &self.eng.executor().cuda;
+        scan(self.eng.kv(), cuda);
+        let held = cuda.scratch_held();
+        assert!(
+            held.within(&self.scratch_bound),
+            "the scratch holds {held:?}, past its bound {:?}",
+            self.scratch_bound
+        );
     }
 
     pub fn step(&mut self) {

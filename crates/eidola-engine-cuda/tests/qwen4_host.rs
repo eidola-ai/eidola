@@ -204,3 +204,17 @@ fn fast_rung_steps_match_the_reference() {
         assert!(n >= 500, "{n} rung steps");
     }
 }
+
+/// Wide page and KV tables (a long context in small blocks), in both profiles and on the
+/// decode rungs: every table within the configuration's bound.
+#[test]
+fn long_context_tables_stay_within_the_bound() {
+    if let Some(lib) = qwen4_common::library() {
+        scenarios::long_context(pair::host_device(lib.clone()));
+        scenarios::long_context(pair::host_device_fast(lib.clone()));
+        let n = pair::on_path(DecodePath::Replay, || {
+            scenarios::long_context(pair::host_device_fast(lib.clone()));
+        });
+        assert!(n >= 1, "{n} rung steps");
+    }
+}
