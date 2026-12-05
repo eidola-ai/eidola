@@ -326,6 +326,15 @@ pub struct MoeGroupsParams {
 }
 layout!(MoeGroupsParams, 160, { gemm: 16, experts: 144 });
 
+/// [`QuantGatherParams`] and [`MoeGroupsParams`] in one launch: what each writes alone.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GatherGroupsParams {
+    pub gather: QuantGatherParams,
+    pub groups: MoeGroupsParams,
+}
+layout!(GatherGroupsParams, 224, { gather: 0, groups: 64 });
+
 /// Status bit: an indexer row's block unmapped, or its score or list row too short.
 pub const STATUS_BAD_INDEX: u32 = 0x2000;
 /// Most index heads, the widest index head, and most positions a group compresses.

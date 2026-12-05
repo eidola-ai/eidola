@@ -3,7 +3,7 @@
 //! exact profile runs ([`open`]).
 
 use super::abi::*;
-use super::cutlass::{ExpertGemmArgs, PermuteArgs, gemm_args, groups_params};
+use super::cutlass::{ExpertGemmArgs, PermuteArgs, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Ops};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
@@ -168,6 +168,10 @@ impl Qwen4Kernels for CudaDevice {
         // SAFETY: the caller's.
         unsafe { images(self)?.moe.moe_groups(self.gpu(), p) }
     }
+    unsafe fn q4_quant_gather_groups(&self, p: &GatherGroupsParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { images(self)?.moe.quant_gather_groups(self.gpu(), p) }
+    }
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.index.index_raw(self.gpu(), p) }
@@ -219,9 +223,7 @@ impl Qwen4Kernels for CudaDevice {
     /// grouped GEMM.
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
         let f = fast(self)?;
-        let mut gemms = vec![(g.gemm, g.arrays)];
-        gemms.extend(g.then);
-        let p = groups_params(&gemms, g.ends, g.status, g.num_experts)?;
+        let p = g.groups_params()?;
         let args = GroupedArgs {
             groups: g.num_experts,
             arrays: g.arrays,

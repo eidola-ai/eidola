@@ -23,6 +23,9 @@
 // - `eidola_qwen4_moe_finalize`: (1, rows), a block of 512 a row, every stream.
 // - `eidola_qwen4_moe_groups`: (⌈experts / 128⌉, gemms), a thread an expert
 //   of a GEMM.
+// - `eidola_qwen4_quant_gather_groups`: ⌈rows · k / 128 / 4⌉ + ⌈experts /
+//   128⌉ · gemms, `eidola_qwen4_quant_gather`'s blocks, then
+//   `eidola_qwen4_moe_groups`'s numbered GEMM by GEMM.
 
 #include "eidola_kernel.cuh"
 #include "qwen4_pdl.cuh"
@@ -30,7 +33,19 @@
 
 namespace {
 constexpr uint32_t kWarps = q4k::kBlockThreads / q4k::kWarp;
+
+// Block `block` of the quantiser's grid: a warp an item.
+__device__ __forceinline__ void quant_gather_block(const Qw4QuantGatherParams& p, uint64_t block,
+                                                   q4k::QuantShared* sh) {
+  const uint32_t w = threadIdx.x / q4k::kWarp;
+  const uint64_t item = block * kWarps + w;
+  const uint32_t kb = p.k / QW_BLOCK;
+  // Uniform across the warp: the item is the warp's.
+  if (item >= static_cast<uint64_t>(p.rows) * kb) return;
+  q4k::quant_gather_item(p, static_cast<uint32_t>(item / kb), static_cast<uint32_t>(item % kb),
+                         qwk::WarpPar{}, sh[w]);
 }
+}  // namespace
 
 extern "C" __global__ void __launch_bounds__(q4k::kRouteThreads)
     eidola_qwen4_route(const __grid_constant__ Qw4RouteParams p) {
@@ -45,16 +60,27 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_quant_gather(const __grid_constant__ Qw4QuantGatherParams p) {
   q4k::pdl_enter();
   __shared__ q4k::QuantShared sh[kWarps];
-  const uint32_t w = threadIdx.x / q4k::kWarp;
-  const uint64_t item = static_cast<uint64_t>(blockIdx.x) * kWarps + w;
-  const uint32_t kb = p.k / QW_BLOCK;
-  // Uniform across the warp: the item is the warp's.
-  if (item >= static_cast<uint64_t>(p.rows) * kb) return;
-  q4k::quant_gather_item(p, static_cast<uint32_t>(item / kb), static_cast<uint32_t>(item % kb),
-                         qwk::WarpPar{}, sh[w]);
+  quant_gather_block(p, blockIdx.x, sh);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_quant_gather, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4QuantGatherParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_quant_gather_groups(const __grid_constant__ Qw4GatherGroupsParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::QuantShared sh[kWarps];
+  const uint64_t items = static_cast<uint64_t>(p.gather.rows) * (p.gather.k / QW_BLOCK);
+  const uint64_t gather_blocks = (items + kWarps - 1) / kWarps;
+  if (blockIdx.x < gather_blocks) {
+    quant_gather_block(p.gather, blockIdx.x, sh);
+    return;
+  }
+  const uint32_t b = static_cast<uint32_t>(blockIdx.x - gather_blocks);
+  const uint32_t gx = (p.groups.experts + q4k::kBlockThreads - 1) / q4k::kBlockThreads;
+  q4k::moe_groups_thread(p.groups, b / gx, (b % gx) * q4k::kBlockThreads + threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_quant_gather_groups, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4GatherGroupsParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_swiglu_quant(const __grid_constant__ Qw4SwigluQuantParams p) {

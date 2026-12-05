@@ -63,16 +63,18 @@ use eidola_engine_cuda::mimo::attention::{
     AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
 };
 use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind};
+use eidola_engine_cuda::mimo::gemm_grouped::GroupArrays;
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen::abi::LinearParams;
 use eidola_engine_cuda::qwen::abi::WidenParams;
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen::kernels::QwenKernels;
 use eidola_engine_cuda::qwen4::abi::{
-    DnWidenParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams, RouteParams,
+    DnWidenParams, GatherGroupsParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams,
+    QuantGatherParams, RouteParams,
 };
 use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_UNPREFETCHED_ENTRY};
-use eidola_engine_cuda::qwen4::cutlass::bf16_kind;
+use eidola_engine_cuda::qwen4::cutlass::{ExpertGemm, bf16_kind, groups_params};
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
@@ -572,6 +574,9 @@ const Q4_ROWS: [u32; 3] = [1, 64, 256];
 /// step runs them) at 1, 64 and 256 rows of one decode position:
 ///
 /// - `q4_route`: 256 experts, top 8, normalised;
+/// - `q4_gather_groups`: the experts' input quantiser (2,048 wide, top 8) and the grouped
+///   GEMM's arrays for an expert MLP's two GEMMs over 256 experts, as two launches
+///   (`"fused":false`) and as the one that runs both (`"fused":true`);
 /// - `q4_moe_finalize`: four streams of 2,048, top 8, with the next norm;
 /// - `q4_index_score`, `q4_index_select`, `q4_list_pages`: every row at entry 8,191 (2,048
 ///   groups of four, the budget's 512 picked), four heads of 128, each row's X region
@@ -608,6 +613,72 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
         // SAFETY: `rows` rows of logits, experts and weights.
         let us = replayed(&q4, it, 20, &mut |_| ok(unsafe { q4.q4_route(&p) }));
         println!("{{\"bench\":\"q4_route\",\"rows\":{rows},\"us\":{us:.2}}}");
+    }
+
+    // The experts' input quantiser and the grouped GEMM's arrays. The arrays kernel
+    // only writes addresses into the operands, so the weights and outputs are small.
+    let (hidden_k, inter) = (2048u32, 768u32);
+    let array_bytes = GroupArrays { groups: experts }
+        .bytes()
+        .next_multiple_of(256);
+    let ends = a.zeroed(experts as usize * 4);
+    let (w, w_scales, out) = (a.zeroed(256), a.zeroed(256), a.zeroed(256));
+    for rows in Q4_ROWS {
+        let pairs = rows * top_k;
+        let m_pad = pairs.next_multiple_of(128);
+        let row_of: Vec<i32> = (0..pairs)
+            .map(|i| i32::try_from((i * 7) % pairs).unwrap_or(0))
+            .collect();
+        let gather = QuantGatherParams {
+            x: a.noise((rows * hidden_k) as usize * 2, 12),
+            row_of: a.put(&bytes_of(&row_of)),
+            codes: a.zeroed((m_pad * hidden_k) as usize),
+            scales: a.zeroed((hidden_k / 128 * m_pad) as usize * 4),
+            status,
+            rows,
+            k: hidden_k,
+            top_k,
+            x_stride: hidden_k,
+            m_pad,
+            reserved: 0,
+        };
+        let gemm = |n: u32, k: u32| ExpertGemm {
+            n,
+            k,
+            w,
+            w_scales,
+            a: gather.codes,
+            a_scales: gather.scales,
+            m_pad,
+            out,
+            out_stride: n,
+        };
+        let arrays = a.zeroed(2 * array_bytes);
+        let groups = groups_params(
+            &[
+                (gemm(2 * inter, hidden_k), arrays),
+                (gemm(hidden_k, inter), arrays + array_bytes as u64),
+            ],
+            ends,
+            status,
+            experts,
+        )
+        .unwrap_or_else(|e| fail(e));
+        let both = GatherGroupsParams { gather, groups };
+        for fused in [false, true] {
+            // SAFETY: the rows, pairs and arrays above; every expert's run empty.
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                if fused {
+                    ok(q4.q4_quant_gather_groups(&both));
+                } else {
+                    ok(q4.q4_quant_gather(&gather));
+                    ok(q4.q4_moe_groups(&groups));
+                }
+            });
+            println!(
+                "{{\"bench\":\"q4_gather_groups\",\"rows\":{rows},\"fused\":{fused},\"us\":{us:.2}}}"
+            );
+        }
     }
 
     // The MoE's finalize: the block output once a row, every stream combined from it.

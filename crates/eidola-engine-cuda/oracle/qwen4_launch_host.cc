@@ -154,6 +154,17 @@ void qwen4_host_moe_groups(const Qw4MoeGroupsParams* p, uint32_t gx, uint32_t gy
   });
 }
 
+// `eidola_qwen4_quant_gather_groups`'s entry: the quantiser's blocks, then
+// the arrays' blocks.
+void qwen4_host_quant_gather_groups(const Qw4GatherGroupsParams* p, uint32_t gx, uint32_t) {
+  const uint64_t items = static_cast<uint64_t>(p->gather.rows) * (p->gather.k / QW_BLOCK);
+  const uint32_t gather = static_cast<uint32_t>((items + kWarps - 1) / kWarps);
+  const uint32_t per = (p->groups.experts + q4k::kBlockThreads - 1) / q4k::kBlockThreads;
+  (void)gx;
+  qwen4_host_quant_gather(&p->gather, gather, 1);
+  qwen4_host_moe_groups(&p->groups, per, p->groups.gemms);
+}
+
 void qwen4_host_index_raw(const Qw4IndexKeyParams* p, uint32_t gx, uint32_t gy) {
   element_grid(gx, gy, q4k::kBlockThreads,
                [&](uint32_t x, uint32_t y, uint32_t t) { q4k::index_raw_thread(*p, x, y, t); });

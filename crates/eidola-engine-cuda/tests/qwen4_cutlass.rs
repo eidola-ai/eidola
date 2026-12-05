@@ -17,7 +17,8 @@
 //!   experts; and it writes no row outside the groups.
 //! - `device_group_arrays_on_the_device`: the grouped GEMM's per-group arrays written on
 //!   the device from the permutation's layout are the bytes the host writes from the
-//!   expert counts.
+//!   expert counts; and the launch that writes them in the experts' input quantiser's
+//!   launch writes every byte the two launches write alone.
 //!
 //! Skipped, saying so, without a device or `EIDOLA_ENGINE_KERNELS_DIR`. Without one, the
 //! host checks below hold the plan: each projection's split, fixed by its weight's shape,
@@ -35,12 +36,16 @@ use eidola_engine_cuda::mimo::gemm_grouped::{
     GROUPED_KERNEL, Group, GroupArray, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
 };
 use eidola_engine_cuda::mimo::support::EXPERTS;
-use eidola_engine_cuda::qwen4::abi::{MoeGroupsParams, STATUS_BAD_GROUPS};
+use eidola_engine_cuda::qwen4::abi::{
+    GatherGroupsParams, MoeGroupsParams, QuantGatherParams, STATUS_BAD_GROUPS,
+};
 use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::{
     EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind, counts_of_ends, groups_params,
 };
-use eidola_engine_cuda::qwen4::kernels::{Qwen4Moe, moe_groups_grid};
+use eidola_engine_cuda::qwen4::kernels::{
+    Qwen4Moe, moe_groups_grid, quant_gather_grid, quant_gather_groups_grid,
+};
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 use qwen4_common::{Lcg, bits, setup};
 
@@ -532,6 +537,139 @@ fn device_group_arrays_equal_the_host_write() {
     println!("{} layouts' arrays match", cases.len());
 }
 
+/// A groups case's buffer with the experts' input quantiser's arrays after it: `rows`
+/// rows of 256 BF16 inputs, each to eight distinct rows of the case's row space, and the
+/// codes and scales of the whole row space (unwritten rows keep [`SENTINEL`]).
+struct FusedBuffer {
+    groups: GroupsBuffer,
+    bytes: Vec<u8>,
+    x: usize,
+    row_of: usize,
+    codes: usize,
+    scales: usize,
+    rows: u32,
+}
+
+impl FusedBuffer {
+    const K: u32 = 256;
+    const TOP_K: u32 = 8;
+
+    fn new(case: &GroupsCase, g: &mut Lcg) -> FusedBuffer {
+        let groups = GroupsBuffer::new(case);
+        let mut bytes = groups.bytes.clone();
+        let mut put = |data: &[u8]| {
+            let at = (bytes.len() + 64).next_multiple_of(16);
+            bytes.resize(at, SENTINEL);
+            bytes.extend_from_slice(data);
+            at
+        };
+        let rows = (case.m_pad / Self::TOP_K).min(37);
+        let mut order: Vec<i32> = (0..i32::try_from(case.m_pad).unwrap()).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, usize::try_from(g.below(i as u64 + 1)).unwrap());
+        }
+        let pairs = (rows * Self::TOP_K) as usize;
+        let k = Self::K as usize;
+        let m_pad = case.m_pad as usize;
+        let x = put(&le(
+            &bits(&g.bf16s(rows as usize * k, 2.0)),
+            u16::to_le_bytes,
+        ));
+        let row_of = put(&le(&order[..pairs], i32::to_le_bytes));
+        let codes = put(&vec![SENTINEL; m_pad * k]);
+        let scales = put(&vec![SENTINEL; k / 128 * m_pad * 4]);
+        let end = bytes.len() + 64;
+        bytes.resize(end, SENTINEL);
+        FusedBuffer {
+            groups,
+            bytes,
+            x,
+            row_of,
+            codes,
+            scales,
+            rows,
+        }
+    }
+
+    fn gather(&self, case: &GroupsCase, base: u64) -> QuantGatherParams {
+        QuantGatherParams {
+            x: base + self.x as u64,
+            row_of: base + self.row_of as u64,
+            codes: base + self.codes as u64,
+            scales: base + self.scales as u64,
+            status: base + self.groups.status as u64,
+            rows: self.rows,
+            k: Self::K,
+            top_k: Self::TOP_K,
+            x_stride: Self::K,
+            m_pad: case.m_pad,
+            reserved: 0,
+        }
+    }
+
+    fn fused(&self, case: &GroupsCase, base: u64) -> GatherGroupsParams {
+        GatherGroupsParams {
+            gather: self.gather(case, base),
+            groups: self.groups.params(case, base),
+        }
+    }
+
+    /// Requires `fused` (the buffer after the one launch) to equal `alone` (after the
+    /// two), whose quantiser wrote its rows' codes.
+    fn verify(&self, case: &GroupsCase, fused: &[u8], alone: &[u8], run: &str) {
+        let codes = &alone[self.codes..self.codes + (case.m_pad * Self::K) as usize];
+        assert!(
+            codes.iter().any(|&b| b != SENTINEL),
+            "{} ({run}): the quantiser wrote nothing",
+            case.label
+        );
+        same(&format!("{} ({run}): one launch", case.label), fused, alone);
+    }
+}
+
+/// `eidola_qwen4_quant_gather_groups` runs `eidola_qwen4_quant_gather`'s blocks and then
+/// `eidola_qwen4_moe_groups`'s: on the host, over every layout, the buffer after it is
+/// the buffer after the two alone.
+#[test]
+fn the_fused_launch_writes_what_the_two_write_alone() {
+    let Some(lib) = qwen4_common::library() else {
+        return;
+    };
+    let mut g = Lcg(0x6a7);
+    let cases = groups_cases();
+    for case in &cases {
+        let buf = FusedBuffer::new(case, &mut g);
+        let run = |fused: bool| -> Vec<u8> {
+            let mut words = vec![0u128; buf.bytes.len().div_ceil(16)];
+            // SAFETY: `words` is at least `bytes.len()` bytes.
+            let host = unsafe {
+                std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), buf.bytes.len())
+            };
+            host.copy_from_slice(&buf.bytes);
+            let base = host.as_mut_ptr() as u64;
+            // SAFETY: every address of the parameters lies in `host`.
+            unsafe {
+                if fused {
+                    let p = buf.fused(case, base);
+                    let grid = quant_gather_groups_grid(&p).unwrap();
+                    let call = "qwen4_host_quant_gather_groups";
+                    qwen4_common::call_host(&lib, call, &p, grid[0], grid[1]);
+                } else {
+                    let p = buf.gather(case, base);
+                    let grid = quant_gather_grid(&p).unwrap();
+                    qwen4_common::call_host(&lib, "qwen4_host_quant_gather", &p, grid[0], grid[1]);
+                    let p = buf.groups.params(case, base);
+                    let grid = moe_groups_grid(&p).unwrap();
+                    qwen4_common::call_host(&lib, "qwen4_host_moe_groups", &p, grid[0], grid[1]);
+                }
+            }
+            host.to_vec()
+        };
+        buf.verify(case, &run(true), &run(false), "host");
+    }
+    println!("{} layouts: one launch writes the two's bytes", cases.len());
+}
+
 // ---- on a device ----
 
 /// Device buffers kept alive for a case.
@@ -960,6 +1098,28 @@ fn device_group_arrays_on_the_device() {
             unsafe { moe.moe_groups(gpu, &p) }.unwrap();
             let got = s.clone_dtoh(&dev).unwrap();
             buf.verify(case, &got, &format!("device, {arch:?}"));
+        }
+        let mut g = Lcg(0x6a7);
+        for case in &cases {
+            let buf = FusedBuffer::new(case, &mut g);
+            let alone = s.clone_htod(&buf.bytes).unwrap();
+            let base = dptr(&alone, s);
+            // SAFETY: every address of the parameters lies in `alone`, which outlives
+            // the read-back.
+            unsafe {
+                moe.quant_gather(gpu, &buf.gather(case, base)).unwrap();
+                moe.moe_groups(gpu, &buf.groups.params(case, base)).unwrap();
+            }
+            let fused = s.clone_htod(&buf.bytes).unwrap();
+            let base = dptr(&fused, s);
+            // SAFETY: as above, in `fused`.
+            unsafe { moe.quant_gather_groups(gpu, &buf.fused(case, base)) }.unwrap();
+            buf.verify(
+                case,
+                &s.clone_dtoh(&fused).unwrap(),
+                &s.clone_dtoh(&alone).unwrap(),
+                &format!("device, {arch:?}"),
+            );
         }
     }
 }

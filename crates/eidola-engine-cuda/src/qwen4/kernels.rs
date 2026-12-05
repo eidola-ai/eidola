@@ -355,6 +355,20 @@ pub fn moe_groups_grid(p: &MoeGroupsParams) -> Result<[u32; 3]> {
     Ok([x, p.gemms, 1])
 }
 
+/// [`quant_gather_grid`]'s blocks, then [`moe_groups_grid`]'s, numbered GEMM by GEMM,
+/// in one row; a quantiser over no rows launches only the arrays' blocks.
+pub fn quant_gather_groups_grid(p: &GatherGroupsParams) -> Result<[u32; 3]> {
+    quant_gather_grid(&p.gather)?;
+    let [per, gemms, _] = moe_groups_grid(&p.groups)?;
+    let gather =
+        (u64::from(p.gather.rows) * u64::from(p.gather.k / BLOCK)).div_ceil(u64::from(QUANT_WARPS));
+    let x = u32::try_from(gather + u64::from(per) * u64::from(gemms))
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("quant gather groups: blocks"))?;
+    Ok([x, 1, 1])
+}
+
 /// Threads of the MoE finalize's block, a row's (`kFinalizeThreads`).
 const FINALIZE_THREADS: u32 = 512;
 
@@ -624,7 +638,7 @@ impl Qwen4Ops {
 
 /// The `qwen4_moe` image on a device: the router, the experts' quantisers and exact GEMM,
 /// the block output's sum into the residual streams, and the grouped expert GEMM's
-/// per-group arrays.
+/// per-group arrays, alone and in the launch of the experts' input quantiser.
 pub struct Qwen4Moe {
     _module: KernelModule,
     route: Kernel,
@@ -633,6 +647,7 @@ pub struct Qwen4Moe {
     lin8_expert: Kernel,
     moe_finalize: Kernel,
     moe_groups: Kernel,
+    quant_gather_groups: Kernel,
 }
 
 impl Qwen4Moe {
@@ -673,6 +688,12 @@ impl Qwen4Moe {
                 FINALIZE_THREADS,
             )?,
             moe_groups: bound::<MoeGroupsParams>(&m, i, "eidola_qwen4_moe_groups", BLOCK_THREADS)?,
+            quant_gather_groups: bound::<GatherGroupsParams>(
+                &m,
+                i,
+                "eidola_qwen4_quant_gather_groups",
+                BLOCK_THREADS,
+            )?,
             _module: m,
         })
     }
@@ -818,6 +839,10 @@ impl Qwen4Moe {
     launcher!(
         /// The grouped expert GEMM's per-group arrays from the permutation's layout.
         moe_groups, moe_groups, MoeGroupsParams, moe_groups_grid, |p| p.experts);
+    launcher!(
+        /// [`Qwen4Moe::quant_gather`] and [`Qwen4Moe::moe_groups`] in one launch.
+        quant_gather_groups, quant_gather_groups, GatherGroupsParams, quant_gather_groups_grid,
+        |p| p.groups.experts);
 }
 
 impl Qwen4Index {
@@ -1140,6 +1165,46 @@ mod tests {
             ..p
         };
         assert_eq!(moe_groups_grid(&two).unwrap(), [2, 2, 1]);
+        // The quantiser's blocks (a 2,048-wide row is 16 items, four a block), then
+        // the arrays' two blocks for each GEMM.
+        let gather = QuantGatherParams {
+            x: 256,
+            row_of: 8,
+            codes: 512,
+            scales: 16,
+            status: 24,
+            rows: 1,
+            k: 2048,
+            top_k: 8,
+            x_stride: 2048,
+            m_pad: 512,
+            reserved: 0,
+        };
+        let fused = GatherGroupsParams {
+            gather,
+            groups: two,
+        };
+        assert_eq!(quant_gather_groups_grid(&fused).unwrap(), [8, 1, 1]);
+        let rows = |rows| GatherGroupsParams {
+            gather: QuantGatherParams { rows, ..gather },
+            ..fused
+        };
+        assert_eq!(quant_gather_groups_grid(&rows(0)).unwrap(), [4, 1, 1]);
+        assert_eq!(quant_gather_groups_grid(&rows(3)).unwrap(), [16, 1, 1]);
+        assert!(
+            quant_gather_groups_grid(&GatherGroupsParams {
+                groups: MoeGroupsParams { gemms: 0, ..two },
+                ..fused
+            })
+            .is_err()
+        );
+        assert!(
+            quant_gather_groups_grid(&GatherGroupsParams {
+                gather: QuantGatherParams { x: 260, ..gather },
+                ..fused
+            })
+            .is_err()
+        );
         let with = |g: GroupGemm| MoeGroupsParams {
             gemm: [g, GroupGemm::default()],
             ..p

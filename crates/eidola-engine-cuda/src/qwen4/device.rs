@@ -51,6 +51,9 @@ pub trait Qwen4Kernels {
     unsafe fn q4_moe_finalize(&self, p: &MoeFinalizeParams) -> Result<()>;
     /// The grouped expert GEMM's per-group arrays from the permutation's layout.
     unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()>;
+    /// [`Qwen4Kernels::q4_quant_gather`] and [`Qwen4Kernels::q4_moe_groups`] in one
+    /// launch.
+    unsafe fn q4_quant_gather_groups(&self, p: &GatherGroupsParams) -> Result<()>;
     /// The rows' raw index keys into the X region.
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()>;
     /// The group keys the rows close.

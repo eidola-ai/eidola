@@ -160,6 +160,15 @@ pub struct ExpertGemmArgs {
     pub written: bool,
 }
 
+impl ExpertGemmArgs {
+    /// The launch that writes this GEMM's arrays, and [`ExpertGemmArgs::then`]'s.
+    pub fn groups_params(&self) -> Result<MoeGroupsParams> {
+        let mut gemms = vec![(self.gemm, self.arrays)];
+        gemms.extend(self.then);
+        groups_params(&gemms, self.ends, self.status, self.num_experts)
+    }
+}
+
 /// Each expert's row count from the placement's end rows: expert `e`'s run starts at
 /// expert `e − 1`'s end rounded up to [`EXPERT_ROW_ALIGN`].
 pub fn counts_of_ends(ends: &[i32]) -> Result<Vec<u32>> {
