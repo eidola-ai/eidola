@@ -632,6 +632,10 @@ pub(super) struct AttnAt {
     pub targets: Arr,
     pub xpos: Arr,
     pub epos: Arr,
+    /// Groups a row's page tables cover ([`super::Qwen4CudaExecutor::pass_widths`]), and
+    /// blocks its KV table does.
+    pub width: u32,
+    pub kv_width: u32,
     /// Page tables `[rows, width]`: where the raw keys of a logical page lie, and where
     /// the compressed key of each group does.
     pub tx: Arr,
@@ -645,7 +649,7 @@ pub(super) struct AttnAt {
     pub close: usize,
     /// A key at entry `x` is at position `x + key_off`.
     pub key_off: u32,
-    /// Each row's KV blocks `[rows, kv_table_width]`, and the rows' lists as pages.
+    /// Each row's KV blocks `[rows, kv_width]`, and the rows' lists as pages.
     pub kv: Arr,
     pub list: Option<ListAt>,
 }
@@ -1665,7 +1669,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 rotary: d.rotary,
                 eps: d.eps,
             };
-        let tw = d.table_width();
+        let tw = at.width;
         let raw = key(xplane, a(at.tx), a(at.xpos), rows, layer, pool.layers, tw);
         // SAFETY: the pass's rows; the targets and pages are blocks the rows' slots alone
         // map.
@@ -1798,7 +1802,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             indices: a(l.indices),
             rows: n32(rows),
             list_stride: d.list_stride(),
-            table_stride: self.kv_table_width(),
+            table_stride: at.kv_width,
             group: d.group,
             key_off: at.key_off,
             page_size: l.page_size,
@@ -1918,14 +1922,25 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// Blocks a row's KV table holds: every position a list can name, past the drafter's
     /// shift.
-    pub(super) fn kv_table_width(&self) -> u32 {
-        (self.dims.table_width() * self.dims.group + 1).div_ceil(self.cfg.block_size)
+    /// Blocks the KV table of a row whose page tables cover `width` groups holds: every
+    /// position a list can name, past the drafter's shift.
+    pub(super) fn kv_table_width(&self, width: u32) -> u32 {
+        (width * self.dims.group + 1).div_ceil(self.cfg.block_size)
     }
 
-    /// A slot's KV blocks in `group` ([`Self::kv_table_width`]), `-1` where none is mapped.
-    pub(super) fn kv_table(&self, slot: Slot, group: usize) -> Vec<i32> {
+    /// The page tables' and KV tables' widths of a pass whose rows' positions are at most
+    /// `last` (`None`: the configuration's whole context, as a decode rung's tables are):
+    /// every group to `last`'s.
+    pub(super) fn pass_widths(&self, last: Option<u32>) -> (u32, u32) {
+        let full = self.dims.table_width();
+        let width = last.map_or(full, |p| (p / self.dims.group + 1).min(full));
+        (width, self.kv_table_width(width))
+    }
+
+    /// A slot's first `kv_width` KV blocks in `group`, `-1` where none is mapped.
+    pub(super) fn kv_table(&self, slot: Slot, group: usize, kv_width: u32) -> Vec<i32> {
         let t = &self.table_of(slot, group);
-        (0..self.kv_table_width() as usize)
+        (0..kv_width as usize)
             .map(|j| match t.get(j) {
                 Some(&b) if b != NULL_BLOCK => i32::try_from(b).expect("a block id"),
                 _ => -1,
@@ -2175,14 +2190,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
     }
 
-    /// The page table of `slot`'s group `group`: logical page `j` (positions `j · group
-    /// ..`) to its page id, −1 where no block is mapped.
-    pub(super) fn page_table(&self, slot: Slot, group: usize) -> Vec<i32> {
+    /// The page table of `slot`'s group `group` over its first `width` pages: logical
+    /// page `j` (positions `j · group ..`) to its page id, −1 where no block is mapped.
+    pub(super) fn page_table(&self, slot: Slot, group: usize, width: u32) -> Vec<i32> {
         let g = self.dims.group;
         let bs = self.cfg.block_size;
         let per = bs / g;
         let t = &self.table_of(slot, group);
-        (0..self.dims.table_width())
+        (0..width)
             .map(|j| {
                 let pos = j * g;
                 match t.get((pos / bs) as usize) {

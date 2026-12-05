@@ -210,14 +210,17 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
     }
 
-    /// The page table of `slot`'s drafter group for its scores: entry group `j` (entries
-    /// `j · group ..`, positions one later) to the page its compressed key is kept in, the
-    /// page of position `(j + 1) · group`; −1 where no block is mapped.
-    fn drafter_score_table(&self, slot: Slot) -> Vec<i32> {
-        let mut t = self.page_table(slot, DRAFTER);
+    /// The page table of `slot`'s drafter group for its scores over its first `width`
+    /// entry groups: entry group `j` (entries `j · group ..`, positions one later) to the
+    /// page its compressed key is kept in, the page of position `(j + 1) · group`; −1
+    /// where no block is mapped.
+    fn drafter_score_table(&self, slot: Slot, width: u32) -> Vec<i32> {
+        let mut t = self.page_table(slot, DRAFTER, (width + 1).min(self.dims.table_width()));
         t.rotate_left(1);
-        let n = t.len();
-        t[n - 1] = -1;
+        t.resize(width as usize, -1);
+        if width == self.dims.table_width() {
+            t[width as usize - 1] = -1;
+        }
         t
     }
 
@@ -247,8 +250,19 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let (mut slots, mut entries) = (Vec::new(), Vec::new());
         let (mut rope, mut targets, mut tx) = (Vec::new(), Vec::new(), Vec::new());
         let (mut t, mut st, mut cv, mut nv) = (0u32, 0u32, 0u32, 0u32);
+        let last = runs
+            .iter()
+            .filter(|r| r.n() > 0)
+            .map(|r| r.start + r.n() - 1)
+            .max();
+        (a.width, a.kv_width) = self.pass_widths(last.filter(|_| caps.is_none()));
         for r in runs {
             let (f, n) = (r.fold(), r.n());
+            let page_table = if n > 0 {
+                self.page_table(r.slot, TARGET, a.width)
+            } else {
+                Vec::new()
+            };
             assert!(
                 r.writes.len() <= SEQ_WRITES,
                 "more state writes in one row than the kernel takes"
@@ -347,7 +361,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 } else {
                     NO_TARGET
                 });
-                tx.extend(self.page_table(r.slot, TARGET));
+                tx.extend_from_slice(&page_table);
                 slots.push(r.slot);
                 entries.push(pos);
             }
@@ -422,10 +436,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let g = d.group;
         let page_size = if a.key_off.is_multiple_of(g) { g } else { 1 };
         let lens: Vec<u32> = entries.iter().map(|&e| list_len(e, g, d.budget)).collect();
-        let kv: Vec<i32> = slots
-            .iter()
-            .flat_map(|&s| self.kv_table(s, group))
-            .collect();
+        let mut kv: Vec<i32> = Vec::with_capacity(slots.len() * a.kv_width as usize);
+        let mut table: Option<(Slot, Vec<i32>)> = None;
+        for &s in slots {
+            if table.as_ref().is_none_or(|(t, _)| *t != s) {
+                table = Some((s, self.kv_table(s, group, a.kv_width)));
+            }
+            kv.extend_from_slice(&table.as_ref().expect("the slot's table").1);
+        }
         a.kv = w.pod(&kv);
         if !self.fast {
             let mut indptr = vec![0u32];
@@ -509,13 +527,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     ) -> Result<(DrafterAt, Words)> {
         let bs = self.cfg.block_size;
         let g = self.dims.group;
-        let tw = self.dims.table_width() as usize;
         let unit = |page: u32, slot: u32| page * (g + 1) + slot;
         let mut w = Words::default();
         let mut a = AttnAt {
             key_off: 1,
             ..AttnAt::default()
         };
+        let last = rows.iter().map(|r| r.s).max();
+        (a.width, a.kv_width) = self.pass_widths(last.filter(|_| caps.is_none()));
+        let tw = a.width as usize;
+        let mut tables: Option<(Slot, Vec<i32>, Vec<i32>)> = None;
         let (mut rope, mut targets, mut xpos, mut tx, mut ts) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut slots, mut entries) = (Vec::new(), Vec::new());
@@ -534,8 +555,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             rope.push(s - 1);
             targets.push(self.writable_block(r.slot, DRAFTER, s) * bs + s % bs);
             xpos.push(s);
-            tx.extend(self.page_table(r.slot, DRAFTER));
-            ts.extend(self.drafter_score_table(r.slot));
+            if tables.as_ref().is_none_or(|(t, ..)| *t != r.slot) {
+                tables = Some((
+                    r.slot,
+                    self.page_table(r.slot, DRAFTER, a.width),
+                    self.drafter_score_table(r.slot, a.width),
+                ));
+            }
+            let (_, px, ps) = tables.as_ref().expect("the slot's tables");
+            tx.extend_from_slice(px);
+            ts.extend_from_slice(ps);
             slots.push(r.slot);
             entries.push(s - 1);
             if s.is_multiple_of(g) {
