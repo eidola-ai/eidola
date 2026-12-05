@@ -135,6 +135,11 @@ impl Qwen4Kernels for HostDevice {
         self.run("qwen4_index_select", p, index_select_grid(p))
     }
     unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()> {
+        if self.record(&(*p, kind), |d, &(p, kind)| unsafe {
+            d.q4_gemm_bf16(&p, kind)
+        }) {
+            return Ok(());
+        }
         self.nested("q4_gemm_bf16", &(p, kind), || {
             if p.rows == 0 {
                 return Ok(());
@@ -170,6 +175,9 @@ impl Qwen4Kernels for HostDevice {
         })
     }
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {
+        if self.record(p, |d, p| unsafe { d.q4_permute(p) }) {
+            return Ok(());
+        }
         self.nested("q4_permute", p, || {
             permute_grid(p.rows, p.top_k, p.m_pad, p.scratch)?;
             let pairs = p.rows as usize * p.top_k as usize;
@@ -197,6 +205,9 @@ impl Qwen4Kernels for HostDevice {
     /// Every row of every group the placement's ends describe, against its group's
     /// expert, as the grouped GEMM computes them.
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
+        if self.record(g, |d, p| unsafe { d.q4_expert_gemm(p) }) {
+            return Ok(());
+        }
         self.nested("q4_expert_gemm", g, || {
             if self.profile() != QwenProfile::Fast {
                 return Err(CudaError::new(
@@ -243,6 +254,9 @@ impl Qwen4Kernels for HostDevice {
         0
     }
     unsafe fn q4_list_pages(&self, p: &ListPagesArgs) -> Result<()> {
+        if self.record(p, |d, p| unsafe { d.q4_list_pages(p) }) {
+            return Ok(());
+        }
         self.nested("q4_list_pages", p, || {
             let rows = p.rows as usize;
             // SAFETY: the caller's arrays.
@@ -269,6 +283,9 @@ impl Qwen4Kernels for HostDevice {
     /// The pass checked as a GPU would launch it, then every request's queries through
     /// the exact attention, each over its keys gathered from the request's pages in order.
     unsafe fn q4_fa2(&self, a: &ListAttnArgs) -> Result<()> {
+        if self.record(a, |d, p| unsafe { d.q4_fa2(p) }) {
+            return Ok(());
+        }
         self.nested("q4_fa2", a, || {
             let f = &a.fa2;
             // SAFETY: the caller's view.
@@ -326,6 +343,9 @@ impl Qwen4Kernels for HostDevice {
         })
     }
     unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()> {
+        if self.record(p, |d, p| unsafe { d.q4_attend_pages(p) }) {
+            return Ok(());
+        }
         self.nested("q4_attend_pages", p, || {
             let rows = p.rows as usize;
             // SAFETY: the caller's arrays.

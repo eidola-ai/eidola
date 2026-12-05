@@ -10,8 +10,9 @@
 //! body: here they are this device's reading of `eidola_qwen_copy_rows` (every index
 //! bounded, as the kernel bounds it) and of Qwen's sampler and chain acceptance (`qwen_sampling`:
 //! `eidola_engine::sampling`, which the device sampler equals bit for bit given equal
-//! logits), refusing what the device's kernels refuse. It captures no graphs: the executor's padded launch sequence runs on it
-//! directly.
+//! logits), refusing what the device's kernels refuse. It captures graphs as a list of its
+//! calls, each with its arguments, which a replay runs again in order; while it captures,
+//! any call it does not record (a memory call) is refused.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -47,7 +48,16 @@ struct Log {
     on: bool,
     depth: u32,
     calls: Vec<String>,
+    /// While capturing: the calls recorded so far.
+    recording: Option<Vec<Recorded>>,
 }
+
+/// A recorded call: run again, on the device that recorded it, by each replay.
+type Recorded = Box<dyn Fn(&HostDevice) -> Result<()> + Send + Sync>;
+
+/// A graph a [`HostDevice`] captured: its calls in order, each with the arguments it was
+/// asked with.
+struct HostGraph(Vec<Recorded>);
 
 impl HostDevice {
     pub fn new(launch: Box<HostLaunch>) -> HostDevice {
@@ -114,17 +124,83 @@ impl HostDevice {
         r
     }
 
-    /// Refuses a device call while the device is failed ([`HostCounters::set_failed`]).
+    /// Refuses a device call while the device is failed ([`HostCounters::set_failed`]),
+    /// and any call left unrecorded while it captures.
     fn live(&self) -> Result<()> {
         self.mem.live()
     }
 
-    pub(crate) fn run<T: std::fmt::Debug>(
+    /// While capturing (and not inside a recorded call), records `call` over a copy of
+    /// `p` for each replay to run, and says so; the call itself then returns at once.
+    pub(crate) fn record<P: Clone + Send + Sync + 'static>(
+        &self,
+        p: &P,
+        call: fn(&HostDevice, &P) -> Result<()>,
+    ) -> bool {
+        let mut l = self.log.lock().expect("the log");
+        if l.depth > 0 {
+            return false;
+        }
+        let Some(r) = l.recording.as_mut() else {
+            return false;
+        };
+        let p = p.clone();
+        r.push(Box::new(move |d| call(d, &p)));
+        true
+    }
+
+    /// The calls `run` asks for, recorded instead of run, as a graph: a launch's grid is
+    /// checked as it is recorded, and every call that is not a launch is refused.
+    fn capture_graph(&self, run: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn std::any::Any>> {
+        self.live()?;
+        self.log.lock().expect("the log").recording = Some(Vec::new());
+        self.mem.begin_capture();
+        let r = run();
+        self.mem.end_capture();
+        let calls = self
+            .log
+            .lock()
+            .expect("the log")
+            .recording
+            .take()
+            .unwrap_or_default();
+        r?;
+        if calls.is_empty() {
+            return Err(CudaError::new("the capture is empty"));
+        }
+        Ok(Box::new(HostGraph(calls)))
+    }
+
+    /// Runs a captured graph's calls in order.
+    fn replay_graph(&self, graph: &dyn std::any::Any) -> Result<()> {
+        let g = graph
+            .downcast_ref::<HostGraph>()
+            .ok_or_else(|| CudaError::new("not a graph this device captured"))?;
+        self.live()?;
+        self.note("replay", &g.0.len());
+        for call in &g.0 {
+            call(self)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run<T: std::fmt::Debug + Copy + Send + Sync + 'static>(
         &self,
         family: &'static str,
         p: &T,
         grid: Result<[u32; 3]>,
     ) -> Result<()> {
+        {
+            let l = self.log.lock().expect("the log");
+            if l.depth == 0 && l.recording.is_some() {
+                drop(l);
+                let g = grid?;
+                self.record(&(family, *p, g), |d, &(family, p, g)| {
+                    d.run(family, &p, Ok(g))
+                });
+                return Ok(());
+            }
+        }
         self.live()?;
         let g = grid?;
         self.note(family, &(g, p));
@@ -173,6 +249,11 @@ impl QwenKernels for HostDevice {
     /// Planning as the fast profile does: the exact linear's rows as the first split's
     /// partials and zeros as the others, so the norm's sum of them is those rows.
     unsafe fn lin8_parts(&self, p: &Lin8Params, parts: u64) -> Result<()> {
+        if self.record(&(*p, parts), |d, &(p, parts)| unsafe {
+            d.lin8_parts(&p, parts)
+        }) {
+            return Ok(());
+        }
         if p.rows == 0 {
             return Ok(());
         }
@@ -273,6 +354,9 @@ impl QwenKernels for HostDevice {
         self.run("round", p, round_grid(p))
     }
     unsafe fn copy_rows(&self, p: &CopyParams) -> Result<()> {
+        if self.record(p, |d, p| unsafe { d.copy_rows(p) }) {
+            return Ok(());
+        }
         self.live()?;
         self.note("copy_rows", p);
         copy_grid(p)?;
@@ -303,6 +387,9 @@ impl QwenKernels for HostDevice {
         Ok(())
     }
     unsafe fn sample(&self, a: &SampleArgs) -> Result<()> {
+        if self.record(a, |d, p| unsafe { d.sample(p) }) {
+            return Ok(());
+        }
         self.live()?;
         self.note("sample", a);
         let n = a.n as usize;
@@ -340,6 +427,9 @@ impl QwenKernels for HostDevice {
         Ok(())
     }
     unsafe fn accept(&self, a: &AcceptLaunch) -> Result<()> {
+        if self.record(a, |d, p| unsafe { d.accept(p) }) {
+            return Ok(());
+        }
         self.live()?;
         self.note("accept", a);
         if a.num_rows == 0 {
@@ -382,6 +472,9 @@ impl QwenKernels for HostDevice {
         Ok(())
     }
     unsafe fn fa2(&self, a: &Fa2Args) -> Result<()> {
+        if self.record(a, |d, p| unsafe { d.fa2(p) }) {
+            return Ok(());
+        }
         self.live()?;
         self.note("fa2", a);
         if self.profile != QwenProfile::Fast {
@@ -426,7 +519,7 @@ fn params_of(row: &SampleRow) -> Result<SamplingParams> {
         .map_err(|e| CudaError::new(format!("a sample row's parameters: {e:?}")))
 }
 
-forward_memory!(HostDevice, mem);
+forward_memory!(HostDevice, mem, graphs);
 
 impl QwenDevice for HostDevice {
     fn profile(&self) -> QwenProfile {
