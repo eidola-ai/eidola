@@ -719,6 +719,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
                 host_kv_blocks = c.host_blocks,
                 host_state_buffers = c.host_state_buffers,
                 draft_tokens = c.draft_tokens,
+                cuda_graphs = c.graphs.as_str(),
                 profile = prepared.profile().name(),
                 "loading the model onto the device"
             );

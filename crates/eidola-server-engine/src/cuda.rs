@@ -6,7 +6,7 @@
 //! `check_supported` and `check_device`); [`prepare_deepseek`] is DeepSeek-V4.1's on two,
 //! device `d` on GPU `d` (`eidola_engine_cuda::deepseek`); [`prepare_qwen`] is Qwen3.8's on
 //! one, in the fast profile (`eidola_engine_cuda::qwen`); [`prepare_qwen4`] is Qwen4's on
-//! one, in [`QWEN4_PROFILE`] (`eidola_engine_cuda::qwen4`). The node never narrows or widens
+//! one, in the fast profile too ([`QWEN4_PROFILE`], `eidola_engine_cuda::qwen4`). The node never narrows or widens
 //! what an executor supports: it hands the executor the configuration and returns the
 //! executor's own refusal. Nothing here changes a number the model computes; it only
 //! sizes and constructs.
@@ -27,7 +27,10 @@ use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvB
 use eidola_engine_cuda::qwen::{
     QwenCudaExecutor, QwenCudaExecutorConfig, QwenProfile, StateStrategy,
 };
-use eidola_engine_cuda::qwen4::executor::{Qwen4CudaExecutor, Qwen4CudaExecutorConfig};
+use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
+use eidola_engine_cuda::qwen4::executor::{
+    Qwen4CudaExecutor, Qwen4CudaExecutorConfig, ScratchBound, scratch_bound,
+};
 use eidola_engine_cuda::{Gpu, KernelDir};
 use eidola_engine_model::deepseek::DsConfig;
 use eidola_engine_model::qwen::{QwenConfig, QwenModel};
@@ -1004,11 +1007,10 @@ pub fn prepare_qwen(
     })
 }
 
-/// The profile the node runs Qwen4's executor in. The executor on this tree computes in
-/// the exact profile, equal to the CPU executor bit for bit; the fast profile (its
-/// tensor-core linears and decode graphs) is opened here when the executor offers it
-/// ([`open_qwen4`]).
-pub const QWEN4_PROFILE: QwenProfile = QwenProfile::Exact;
+/// The profile the node runs Qwen4's executor in, as Qwen3.8's ([`QWEN_PROFILE`]): the
+/// fast profile, its dense linears and experts on CUTLASS and its attention on FA2, held
+/// to batch and chunk invariance rather than to the CPU executor's bits.
+pub const QWEN4_PROFILE: QwenProfile = QwenProfile::Fast;
 
 pub use crate::model::qwen4_dims;
 
@@ -1122,9 +1124,9 @@ pub fn derive_qwen4_host_pools(
 /// one step shape (`MAX_SEQS` × `MAX_BATCHED_TOKENS`), as on the CPU executor; the pools
 /// from the device budget ([`derive_qwen4_pools`]) and the host tier's
 /// ([`derive_qwen4_host_pools`]); `DRAFT_TOKENS` drafts from the model's MTP layer; the live
-/// state strategy. A block size that is not a whole number of the indexer's groups is
-/// refused here, as the executor would; and `graphs` `on` in a profile that captures none
-/// ([`QWEN4_PROFILE`] exact).
+/// state strategy; the model's split BF16 projections; decode graphs as `graphs` says (the
+/// device must capture them, which the executor checks). A block size that is not a whole
+/// number of the indexer's groups is refused here, as the executor would.
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_config(
     qwen4: &Qwen4Config,
@@ -1150,12 +1152,6 @@ pub fn qwen4_config(
             sizing.kv_block_size
         )));
     }
-    if graphs == CudaGraphs::On && QWEN4_PROFILE == QwenProfile::Exact {
-        return Err(BootError(format!(
-            "{} must be off: the Qwen4 executor's exact profile captures no graphs",
-            env::CUDA_GRAPHS
-        )));
-    }
     let dims = qwen4_dims(qwen4);
     let pools = derive_qwen4_pools(&dims, kv_device_bytes, sizing, cache)?;
     let host = derive_qwen4_host_pools(&dims, kv_host_bytes, sizing, pools)?;
@@ -1174,26 +1170,53 @@ pub fn qwen4_config(
         draft_tokens: sizing.draft_tokens,
         sampleable_vocab_size,
         strategy: StateStrategy::Live,
-        bf16_splits: eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS.to_vec(),
+        bf16_splits: BF16_SPLITS.to_vec(),
         graphs,
         record: false,
     })
 }
 
+/// The most step scratch the Qwen4 executor of `config` holds in [`QWEN4_PROFILE`] on a
+/// device of `sm_count` SMs: the executor's own bound
+/// (`eidola_engine_cuda::qwen4::executor::scratch_bound`), from the functions it sizes its
+/// scratch with.
+pub fn qwen4_scratch_bound(
+    qwen4: &Qwen4Config,
+    config: &Qwen4CudaExecutorConfig,
+    sm_count: u32,
+) -> Result<ScratchBound, BootError> {
+    let workspace = eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(sm_count);
+    scratch_bound(
+        qwen4,
+        config,
+        QWEN4_PROFILE,
+        usize::try_from(workspace).unwrap_or(usize::MAX),
+    )
+    .map_err(|e| BootError(format!("the engine refused its configuration: {e}")))
+}
+
+/// Refuses a KV budget that, beside the executor's step scratch at its bound (`scratch`),
+/// is not less than the device's memory (`total`).
+fn check_qwen4_scratch(kv_device_bytes: u64, scratch: u64, total: u64) -> Result<(), BootError> {
+    if kv_device_bytes.saturating_add(scratch) >= total {
+        return Err(BootError(format!(
+            "{} ({kv_device_bytes}) and the executor's step scratch ({scratch} bytes at \
+             most) are not less than the device's memory ({total} bytes)",
+            env::KV_DEVICE_BYTES
+        )));
+    }
+    Ok(())
+}
+
 /// Opens GPU `ordinal` with the Qwen4 kernel images of `profile`, each checked against the
-/// compiled-in manifest: the exact profile's (`eidola_engine_cuda::qwen4::cuda::open`). The
-/// fast profile is refused until the executor offers it.
+/// compiled-in manifest (`eidola_engine_cuda::qwen4::cuda::open_profile`): in the fast
+/// profile with its CUTLASS GEMMs and FA2.
 pub fn open_qwen4(
     ordinal: usize,
     dir: &KernelDir,
     profile: QwenProfile,
 ) -> Result<eidola_engine_cuda::qwen::cuda::CudaDevice, String> {
-    match profile {
-        QwenProfile::Exact => {
-            eidola_engine_cuda::qwen4::cuda::open(ordinal, dir).map_err(|e| e.to_string())
-        }
-        QwenProfile::Fast => Err("the Qwen4 executor has no fast profile in this build".into()),
-    }
+    eidola_engine_cuda::qwen4::cuda::open_profile(ordinal, dir, profile).map_err(|e| e.to_string())
 }
 
 /// Everything checked and the device open: what the engine thread builds the Qwen4
@@ -1273,6 +1296,9 @@ pub fn prepare_qwen4(
     };
     let gpu = Gpu::open(DEVICE_ORDINAL).map_err(refused)?;
     let report = device_report(&gpu, kv_device_bytes)?;
+    let scratch = qwen4_scratch_bound(qwen4.config(), &config, gpu.info().sm_count)?.total();
+    check_qwen4_scratch(kv_device_bytes, scratch, gpu.info().total_mem_bytes as u64)?;
+    tracing::info!(scratch, "the Qwen4 executor's step scratch bound");
     Ok(Qwen4Prepared {
         gpu,
         kernels_dir: kernels_dir.to_path_buf(),
@@ -2452,7 +2478,7 @@ mod tests {
             draft_tokens: 3,
             max_requests: 256,
         };
-        let budget = 83u64 << 30;
+        let budget = 71u64 << 30;
         let pools = derive_qwen4_pools(&dims, budget, &sizing, &cache(true)).unwrap();
         assert_eq!(pools.state_buffers, 1 + 256 * 3);
         let block = 16 * (20_480 + 3_200) + 16 * (2_048 + 320) + 16_384;
@@ -2460,7 +2486,7 @@ mod tests {
         let states = 769 * 66_191_360u64;
         // Less the pad block.
         assert_eq!(u64::from(pools.kv_blocks), (budget - states) / block - 1);
-        assert_eq!(pools.kv_blocks, 88_234);
+        assert_eq!(pools.kv_blocks, 58_487);
         let undrafted = Sizing {
             draft_tokens: 0,
             ..sizing
@@ -2561,10 +2587,147 @@ mod tests {
         assert!(e.0.contains("fewer than two"), "{e}");
     }
 
-    /// The configuration is the node's sizing in the exact profile; drafting without the
-    /// MTP layer, a block size that is not a whole number of indexer groups, and decode
-    /// graphs (which the exact profile does not capture) are refused before any device, and
-    /// the fast profile is refused when opening one.
+    /// The shared sizing aid's step scratch bounds the executor's own bound
+    /// ([`qwen4_scratch_bound`], from the functions the executor sizes its scratch with) in
+    /// either profile, decode graphs on, over the released configuration and the fixture's
+    /// across block sizes, context lengths, seats, step sizes and draft widths, and is no
+    /// looser than half again (it counts both profiles' attention buffers); at the committed
+    /// deployment's sizing the two are within 1 GB.
+    #[test]
+    fn the_shared_qwen4_scratch_bounds_the_executors() {
+        use eidola_common::engine_deployment::sparse_moe_step_scratch_bytes;
+        let ws = |sms| eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(sms) as usize;
+        for config in [qwen4_released(), qwen4_tiny()] {
+            let dims = qwen4_dims(&config);
+            for block in [4u32, 16, 64] {
+                for len in [4096u32, 262_144] {
+                    for (seats, step) in [(1, 64), (64, 1024), (256, 2048)] {
+                        for draft in [0u32, 1, 3] {
+                            let sizing = Sizing {
+                                kv_block_size: block,
+                                max_model_len: len,
+                                max_seqs: seats,
+                                max_batched_tokens: step,
+                                max_prefill_chunk: step.min(256),
+                                draft_tokens: draft,
+                                max_requests: seats,
+                            };
+                            let at = (block, len, seats, step, draft);
+                            let cfg = qwen4_config(
+                                &config,
+                                &sizing,
+                                &cache(true),
+                                u64::MAX / 4,
+                                0,
+                                CudaGraphs::On,
+                                config.vocab_size as u32,
+                            )
+                            .unwrap_or_else(|e| panic!("{at:?}: {e}"));
+                            let shared = sparse_moe_step_scratch_bytes(&dims, &sizing);
+                            let mut most = 0;
+                            for profile in [QwenProfile::Exact, QwenProfile::Fast] {
+                                for sms in [148, 160] {
+                                    let b = scratch_bound(&config, &cfg, profile, ws(sms))
+                                        .unwrap()
+                                        .total();
+                                    assert!(b <= shared, "{at:?} {profile:?}: {b} > {shared}");
+                                    most = most.max(b);
+                                }
+                            }
+                            assert!(
+                                shared <= most + most / 2 + (16 << 20),
+                                "{at:?}: {shared} against {most}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let config = qwen4_released();
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 262_144,
+            max_seqs: 256,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 256,
+            draft_tokens: 3,
+            max_requests: 256,
+        };
+        let cfg = qwen4_config(
+            &config,
+            &sizing,
+            &cache(true),
+            80 << 30,
+            64 << 30,
+            CudaGraphs::On,
+            248_320,
+        )
+        .unwrap();
+        let shared = sparse_moe_step_scratch_bytes(&qwen4_dims(&config), &sizing);
+        let fast = qwen4_scratch_bound(&config, &cfg, 148).unwrap().total();
+        assert!(
+            fast <= shared && shared - fast < 1_000_000_000,
+            "{fast} {shared}"
+        );
+    }
+
+    /// A KV budget beside the step scratch's bound must leave some of the device: the
+    /// committed deployment's on a B200 does, its whole room is refused.
+    #[test]
+    fn the_qwen4_kv_budget_leaves_room_for_the_scratch() {
+        let config = qwen4_released();
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 262_144,
+            max_seqs: 256,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 256,
+            draft_tokens: 3,
+            max_requests: 256,
+        };
+        let budget = 71u64 << 30;
+        let cfg = qwen4_config(
+            &config,
+            &sizing,
+            &cache(true),
+            budget,
+            64 << 30,
+            CudaGraphs::On,
+            248_320,
+        )
+        .unwrap();
+        let scratch = qwen4_scratch_bound(&config, &cfg, 148).unwrap().total();
+        let b200 = eidola_common::engine_deployment::SupportedGpu::B200.memory_bytes;
+        check_qwen4_scratch(budget, scratch, b200).unwrap();
+        let e = check_qwen4_scratch(b200 - scratch, scratch, b200).unwrap_err();
+        assert!(e.0.contains(env::KV_DEVICE_BYTES), "{e}");
+        check_qwen4_scratch(b200 - scratch - 1, scratch, b200).unwrap();
+    }
+
+    /// The shared rule's fast-profile constants are the executor's.
+    #[test]
+    fn the_shared_qwen4_constants_are_the_executors() {
+        use eidola_common::engine_deployment::{
+            SPARSE_MOE_EXPERT_BLOCK_ROWS, SPARSE_MOE_LIST_SPLIT_KEYS, SPARSE_MOE_PLACEMENT_EXPERTS,
+        };
+        assert_eq!(
+            eidola_engine_cuda::mimo::support::EXPERTS as u64,
+            SPARSE_MOE_PLACEMENT_EXPERTS
+        );
+        assert_eq!(
+            eidola_engine_cuda::mimo::engine_ops::EXPERT_BLOCK_ROWS as u64,
+            SPARSE_MOE_EXPERT_BLOCK_ROWS
+        );
+        assert_eq!(
+            u64::from(eidola_engine_cuda::fa2_d256::LIST_SPLIT_KEYS),
+            SPARSE_MOE_LIST_SPLIT_KEYS
+        );
+    }
+
+    /// The configuration is the node's sizing, in the fast profile as Qwen3.8's, with the
+    /// model's split projections and decode graphs as configured; drafting without the MTP
+    /// layer and a block size that is not a whole number of indexer groups are refused
+    /// before any device.
     #[test]
     fn the_qwen4_configuration_is_the_nodes() {
         let qwen4 = qwen4_tiny();
@@ -2597,8 +2760,10 @@ mod tests {
         assert_eq!(c.state_buffers, 1 + 8 * 3);
         assert_eq!(c.sampleable_vocab_size, 512);
         assert!(!c.record);
-        let e = config(&qwen4, &sizing, CudaGraphs::On).unwrap_err();
-        assert!(e.0.contains(env::CUDA_GRAPHS), "{e}");
+        assert_eq!(c.bf16_splits, BF16_SPLITS.to_vec());
+        assert_eq!(c.graphs, CudaGraphs::Off);
+        let c = config(&qwen4, &sizing, CudaGraphs::On).unwrap();
+        assert_eq!(c.graphs, CudaGraphs::On);
         let e = config(&qwen4.clone().without_mtp(), &sizing, CudaGraphs::Off).unwrap_err();
         assert!(e.0.contains("MTP layer"), "{e}");
         let odd = Sizing {
@@ -2607,14 +2772,7 @@ mod tests {
         };
         let e = config(&qwen4, &odd, CudaGraphs::Off).unwrap_err();
         assert!(e.0.contains("indexer's group"), "{e}");
-        assert_eq!(QWEN4_PROFILE, QwenProfile::Exact);
-        let e = open_qwen4(
-            0,
-            &KernelDir::new(PathBuf::from("/nonexistent")),
-            QwenProfile::Fast,
-        )
-        .err()
-        .unwrap();
-        assert!(e.contains("no fast profile"), "{e}");
+        assert_eq!(QWEN4_PROFILE, QWEN_PROFILE);
+        assert_eq!(QWEN4_PROFILE, QwenProfile::Fast);
     }
 }
