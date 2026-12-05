@@ -676,9 +676,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// stream order and without waiting for the device: a part is reused only after the
     /// ring wraps, which drains the device first (and grows the ring to hold the table).
     pub(super) fn upload_table(&mut self, w: &Words) -> Result<u64> {
-        let bytes = (w.w.len() * 4)
-            .next_multiple_of(TABLE_ALIGN)
-            .max(TABLE_ALIGN);
+        self.upload_words(&w.w)
+    }
+
+    /// [`Self::upload_table`] of bare words.
+    pub(super) fn upload_words(&mut self, w: &[u32]) -> Result<u64> {
+        let bytes = (w.len() * 4).next_multiple_of(TABLE_ALIGN).max(TABLE_ALIGN);
         let ring = &mut self.scratch.bufs[B::Tb as usize];
         let mut at = self.scratch.table_at;
         if at + bytes > ring.range().1 {
@@ -691,7 +694,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         // SAFETY: any `u32`'s bytes may be read; the part is the table's alone until the
         // ring wraps.
         unsafe {
-            let src = std::slice::from_raw_parts(w.w.as_ptr().cast::<u8>(), w.w.len() * 4);
+            let src = std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4);
             self.dev.upload(addr, src)?;
         }
         Ok(addr)

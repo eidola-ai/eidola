@@ -60,8 +60,8 @@ use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::{NORM_MAX, ROPE_MAX};
 use crate::{CudaError, Result, narrow};
-use plan::{DraftRow, LANE, Run};
-use program::{B, Need, Scratch, buf};
+use plan::{DraftRow, LANE, Op, Program, Run};
+use program::{B, Need, Scratch, Words, buf};
 
 /// KV group of the target's attention layers.
 const TARGET: usize = 0;
@@ -1128,10 +1128,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.zero_status()?;
 
         // The target over the host tokens, and the head over the sampled rows.
+        let mut prog = Program::default();
         let (at, words) = self.target_at(&runs_a)?;
-        let tb = self.upload_table(&words)?;
-        self.target_forward(&at, tb)?;
-        self.head(&head_a, 0)?;
+        prog.push(Op::Target(Box::new(at)), words);
+        if !head_a.is_empty() {
+            let (it, w) = self.head_words(&head_a);
+            prog.push(Op::Head(it, 0), w);
+        }
 
         // The drafter over the host positions, the first drafts, the taps and kept
         // streams at the host positions.
@@ -1140,7 +1143,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let mut chain_logits: Vec<Vec<Vec<f32>>> = vec![Vec::new(); nd];
         if drafting {
             if !lead.is_empty() {
-                self.drafter_rows(&lead, dn == 0)?;
+                let (at, w) = self.drafter_at(&lead, dn == 0)?;
+                prog.push(Op::Drafter(Box::new(at)), w);
             }
             if nd > 0 {
                 let draws: Vec<_> = draft_rows
@@ -1152,11 +1156,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     })
                     .collect();
                 if self.cfg.record {
-                    for (d, l) in chain_logits.iter_mut().enumerate() {
-                        l.push(self.drafter_logits(d)?);
-                    }
+                    prog.push(
+                        Op::Record((0..nd).map(|d| (d, d)).collect()),
+                        Words::default(),
+                    );
                 }
-                self.draw(&draws, 0, nd)?;
+                let (a, w) = self.draw_words(&draws);
+                prog.push(Op::Draw(a, 0, nd), w);
             }
             let mut keep = Vec::new();
             for (i, r) in rows.iter().enumerate() {
@@ -1173,7 +1179,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     r.slot * k1,
                 ));
             }
-            self.copy_hidden(&keep)?;
+            if !keep.is_empty() {
+                let (it, w) = self.hidden_words(&keep);
+                prog.push(Op::Hidden(it), w);
+            }
             // The chain: depth `j` from the drafts of depth `j - 1` and the drafter's
             // streams there.
             let mut prev: Vec<u32> = (0..dn).map(|d| lead_head[d as usize]).collect();
@@ -1193,7 +1202,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                         });
                     }
                 }
-                self.drafter_rows(&chain, false)?;
+                let (at, w) = self.drafter_at(&chain, false)?;
+                prog.push(Op::Drafter(Box::new(at)), w);
                 let draws: Vec<_> = draft_rows
                     .iter()
                     .enumerate()
@@ -1204,13 +1214,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     })
                     .collect();
                 if self.cfg.record {
-                    for (d, &i) in draft_rows.iter().enumerate() {
-                        if rows[i].k > j {
-                            chain_logits[d].push(self.drafter_logits(now[d] as usize)?);
-                        }
-                    }
+                    let reads = draft_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &i)| rows[i].k > j)
+                        .map(|(d, _)| (d, now[d] as usize))
+                        .collect();
+                    prog.push(Op::Record(reads), Words::default());
                 }
-                self.draw(&draws, j as usize, nd)?;
+                let (a, w) = self.draw_words(&draws);
+                prog.push(Op::Draw(a, j as usize, nd), w);
                 prev = now;
             }
         }
@@ -1244,10 +1257,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 });
             }
             let (at, words) = self.target_at(&runs_b)?;
-            let tb = self.upload_table(&words)?;
-            self.target_forward(&at, tb)?;
+            prog.push(Op::Target(Box::new(at)), words);
             let head_b: Vec<u32> = (0..t).collect();
-            self.head(&head_b, hosts)?;
+            let (it, w) = self.head_words(&head_b);
+            prog.push(Op::Head(it, hosts), w);
         }
 
         // Plain draws and acceptance.
@@ -1277,7 +1290,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 ));
             }
         }
-        self.sample(&plain, &targets, &accept, nd)?;
+        let (s, w) = self.sample_words(&plain, &targets, &accept);
+        prog.push(Op::Sample(s, nd), w);
+        self.run_program(&prog, &mut chain_logits)?;
         let rb_len = 1 + plain.len() + accept.len() * (k1 as usize + 1);
         let rb = self.read_u32s(self.s(B::Rb), rb_len)?;
         if rb[0] != 0 {

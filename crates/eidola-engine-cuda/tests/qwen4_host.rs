@@ -69,3 +69,36 @@ fn fast_profile_invariance_on_the_host() {
         qwen4_common::fast::widened_matches_the_reference(&|| pair::host_device_fast(lib.clone()));
     }
 }
+
+/// Steady decode steps never drain the device: every table goes up in stream order and
+/// the drafts stay on the device, so the only wait is the read-back's.
+#[test]
+fn steady_decode_steps_do_not_drain_the_device() {
+    if let Some(lib) = qwen4_common::library() {
+        let dev = pair::host_device(lib);
+        let counters = dev.counters();
+        let mut h = pair::Harness::new(dev, &pair::Geometry::plain(3), pair::sched(256, true));
+        let prompt = pair::TestRng(5).tokens(9, pair::VOCAB);
+        h.submit(pair::request(
+            1,
+            prompt,
+            eidola_engine::sampling::SamplingParams::greedy(),
+            40,
+            eidola_engine::engine::CacheScope::Private,
+        ));
+        for _ in 0..3 {
+            h.step();
+            h.now += 1;
+        }
+        let before = counters.synchronizes();
+        for _ in 0..5 {
+            h.step();
+            h.now += 1;
+        }
+        assert_eq!(
+            counters.synchronizes(),
+            before,
+            "a decode step drained the device"
+        );
+    }
+}

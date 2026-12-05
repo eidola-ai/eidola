@@ -5,7 +5,7 @@
 
 use super::super::list::{list_len, partials_per_query};
 use super::program::{
-    Arr, AttnAt, DrafterAt, Fa2ListAt, Item, ListAt, TargetAt, Words, buf, ident,
+    Arr, AttnAt, DrafterAt, Fa2ListAt, Item, ItemsAt, ListAt, SampleAt, TargetAt, Words, buf, ident,
 };
 use super::*;
 use crate::deltanet::{DnSeq, SEQ_WRITES};
@@ -402,7 +402,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     /// A drafter pass over `rows`, consecutive from 0.
-    fn drafter_at(&self, rows: &[DraftRow], kv_only: bool) -> Result<(DrafterAt, Words)> {
+    pub(super) fn drafter_at(
+        &self,
+        rows: &[DraftRow],
+        kv_only: bool,
+    ) -> Result<(DrafterAt, Words)> {
         let bs = self.cfg.block_size;
         let g = self.dims.group;
         let tw = self.dims.table_width() as usize;
@@ -485,58 +489,56 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.drafter_forward(&at, tb)
     }
 
-    /// The head over the target's final-mixer rows `rows` into logit rows `row0 ..`.
-    pub(super) fn head(&mut self, rows: &[u32], row0: u32) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
+    /// The head's table: the target's final-mixer rows `rows` into logit rows.
+    pub(super) fn head_words(&self, rows: &[u32]) -> (ItemsAt, Words) {
         let items: Vec<Item> = rows
             .iter()
             .enumerate()
             .map(|(i, &r)| Item::new(buf::X_TARGET, r, buf::X_HEAD, n32(i)))
             .collect();
         let mut w = Words::default();
-        let it = w.items(&items);
-        let tb = self.upload_table(&w)?;
-        self.target_head(&it, tb, row0)
+        (w.items(&items), w)
     }
 
     /// Row copies between the streams-wide buffers: `(src buffer, row, dst buffer, row)`.
-    pub(super) fn copy_hidden(&mut self, items: &[(u32, u32, u32, u32)]) -> Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
+    pub(super) fn hidden_words(&self, items: &[(u32, u32, u32, u32)]) -> (ItemsAt, Words) {
         let items: Vec<Item> = items
             .iter()
             .map(|&(sb, sr, db, dr)| Item::new(sb, sr, db, dr))
             .collect();
         let mut w = Words::default();
-        let it = w.items(&items);
+        (w.items(&items), w)
+    }
+
+    /// [`Self::hidden_words`]'s copies, uploaded and run at once (after a step's
+    /// read-back).
+    pub(super) fn copy_hidden(&mut self, items: &[(u32, u32, u32, u32)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let (it, w) = self.hidden_words(items);
         let tb = self.upload_table(&w)?;
         let bufs = self.hid_bufs();
         self.copy_groups(tb, &[(&it, self.dims.sw() as usize / 2, &bufs)])
     }
 
-    /// One depth's draws for `drafting` rows from the drafter's logits.
-    pub(super) fn draw(&mut self, rows: &[SampleRow], depth: usize, drafting: usize) -> Result<()> {
+    /// One depth's draw rows.
+    pub(super) fn draw_words(&self, rows: &[SampleRow]) -> (Arr, Words) {
         let mut w = Words::default();
-        let at = w.pod(rows);
-        let tb = self.upload_table(&w)?;
-        self.draw_depth(at, drafting, depth, tb)
+        (w.pod(rows), w)
     }
 
     /// The plain draws and chain acceptance.
-    pub(super) fn sample(
-        &mut self,
+    pub(super) fn sample_words(
+        &self,
         plain: &[SampleRow],
         targets: &[SampleRow],
         accept: &[(SampleRow, u32, u32)],
-        drafting: usize,
-    ) -> Result<()> {
+    ) -> (SampleAt, Words) {
         let mut w = Words::default();
         let rows: Vec<SampleRow> = accept.iter().map(|a| a.0).collect();
         let draft: Vec<u32> = (0..accept.len()).map(n32).collect();
-        let s = super::program::SampleAt {
+        let s = SampleAt {
             plain: w.pod(plain),
             targets: w.pod(targets),
             accept_rows: w.pod(&rows),
@@ -545,7 +547,69 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             accept_drafts: w.pod(&accept.iter().map(|a| a.2).collect::<Vec<u32>>()),
             accepts: accept.len(),
         };
-        let tb = self.upload_table(&w)?;
-        self.sample_step(&s, tb, drafting)
+        (s, w)
+    }
+
+    /// Runs `prog`'s operations from its table, uploaded once, in order: the launches of
+    /// its passes and nothing else, but for the drafter's logits a recording executor
+    /// reads back.
+    pub(super) fn run_program(
+        &mut self,
+        prog: &Program,
+        chain_logits: &mut [Vec<Vec<f32>>],
+    ) -> Result<()> {
+        let base = self.upload_words(&prog.words)?;
+        for (op, at) in &prog.ops {
+            let tb = base + 4 * *at as u64;
+            match op {
+                Op::Target(t) => self.target_forward(t, tb)?,
+                Op::Head(it, row0) => self.target_head(it, tb, *row0)?,
+                Op::Drafter(d) => self.drafter_forward(d, tb)?,
+                Op::Draw(rows, depth, drafting) => self.draw_depth(*rows, *drafting, *depth, tb)?,
+                Op::Hidden(it) => {
+                    let bufs = self.hid_bufs();
+                    self.copy_groups(tb, &[(it, self.dims.sw() as usize / 2, &bufs)])?;
+                }
+                Op::Sample(s, drafting) => self.sample_step(s, tb, *drafting)?,
+                Op::Record(rows) => {
+                    for &(d, row) in rows {
+                        chain_logits[d].push(self.drafter_logits(row)?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One operation of a step's program: a pass over its table, or (recording only) a
+/// read of the drafter's logits rows `(drafting row, logits row)`.
+pub(super) enum Op {
+    Target(Box<TargetAt>),
+    Head(ItemsAt, u32),
+    Drafter(Box<DrafterAt>),
+    Draw(Arr, usize, usize),
+    Hidden(ItemsAt),
+    Sample(SampleAt, usize),
+    Record(Vec<(usize, usize)>),
+}
+
+/// A step's operations and their tables, laid end to end: every table is built before
+/// any launch, and uploaded once.
+#[derive(Default)]
+pub(super) struct Program {
+    pub ops: Vec<(Op, usize)>,
+    pub words: Vec<u32>,
+}
+
+/// Tables start at multiples of this many words.
+const OP_ALIGN: usize = 64;
+
+impl Program {
+    pub(super) fn push(&mut self, op: Op, w: Words) {
+        let at = self.words.len().next_multiple_of(OP_ALIGN);
+        self.words.resize(at, 0);
+        self.words.extend_from_slice(&w.w);
+        self.ops.push((op, at));
     }
 }
