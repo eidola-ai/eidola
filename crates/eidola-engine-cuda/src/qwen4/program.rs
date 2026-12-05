@@ -22,12 +22,17 @@ use super::super::abi::{
     MIX_PARTS, MixActParams, MixInParams, MixOutParams, MoeFinalizeParams, NgramGateParams,
     NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SwigluQuantParams,
 };
-use super::super::cutlass::bf16_kind_in;
-use super::super::weights::{AttentionW, Bf16W, BlockW, DeltaNetW, LayerW, MixerW, MoeW, NgramW};
+use super::super::cutlass::{ExpertGemm, ExpertGemmArgs, PermuteArgs, bf16_kind_in};
+use super::super::weights::{
+    AttentionW, Bf16W, BlockW, DeltaNetW, ExpertsW, LayerW, MixerW, MoeW, NgramW,
+};
 use super::*;
 use crate::deltanet::{DN_SHORT_RUN, DnPrepParams, DnRecParams};
 use crate::memory::{Alloc, DeviceMemory};
+use crate::mimo::engine_ops::{PERMUTE_SCRATCH_WORDS, psum_rows};
 use crate::mimo::gemm::GemmKind;
+use crate::mimo::gemm_grouped::GroupArrays;
+use crate::mimo::support::EXPERTS;
 use crate::qwen::abi::{
     AttnParams, COPY_BUFFERS, COPY_GROUPS, CopyGroup, CopyParams, EmbedParams, GATE_SIGMOID,
     GATE_SWIGLU, GateParams, KvWriteParams, LinearParams, NormParams, RoundParams, WidenParams,
@@ -183,6 +188,13 @@ pub(super) enum B {
     Rb,
     /// The fast profile's split products, `[splits][rows][n]` f32.
     Parts,
+    /// The fast profile's placement of the routed pairs: each pair's row, each expert's
+    /// end row, the placement's counts; the grouped GEMM's arrays and workspace.
+    RowOf,
+    Ends,
+    Place,
+    Groups,
+    Gws,
     /// The pass table and the attention's gather table.
     Tb,
     Tl,
@@ -437,8 +449,15 @@ pub(super) fn ident(n: usize) -> Vec<i32> {
 }
 
 impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
+    /// Rows of the experts' activations for `rows` routed rows: their pairs in order
+    /// (exact), or the placement's expert runs, each rounded to 128 rows (fast).
     pub(super) fn m_pad(&self, rows: usize) -> usize {
-        (rows * self.dims.top_k as usize).next_multiple_of(4).max(4)
+        let pairs = rows * self.dims.top_k as usize;
+        if self.fast {
+            psum_rows(rows.max(1), self.dims.top_k as usize)
+        } else {
+            pairs.next_multiple_of(4).max(4)
+        }
     }
 
     /// Grows the scratch to what a pass of `n` needs.
@@ -505,6 +524,39 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             ),
             (B::Exp, r * d.top_k as usize * 4),
             (B::Ew, r * d.top_k as usize * 4),
+            (
+                B::RowOf,
+                if self.fast {
+                    r * d.top_k as usize * 4
+                } else {
+                    0
+                },
+            ),
+            (B::Ends, if self.fast { EXPERTS * 4 } else { 0 }),
+            (
+                B::Place,
+                if self.fast {
+                    PERMUTE_SCRATCH_WORDS * 4
+                } else {
+                    0
+                },
+            ),
+            (
+                B::Groups,
+                if self.fast {
+                    GroupArrays { groups: d.experts }.bytes()
+                } else {
+                    0
+                },
+            ),
+            (
+                B::Gws,
+                if self.fast {
+                    self.dev.q4_grouped_workspace()
+                } else {
+                    0
+                },
+            ),
             (B::Codes, m_pad * hid.max(d.inter as usize)),
             (B::Scales, m_pad * hid.max(d.inter as usize) / 128 * 4),
             (B::Gu, m_pad * 2 * d.inter as usize * 2),
@@ -980,6 +1032,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let m_pad = n32(self.m_pad(rows));
         let status = self.status_addr();
         let proj = self.s(B::Proj);
+        // Each pair's row: its own in order (exact), or its place in its expert's run (fast).
+        let row_of = if self.fast { self.s(B::RowOf) } else { ident };
         self.linear(self.s(B::X), rows, &w.proj, proj, false)?;
         // SAFETY: every buffer holds the pass's rows (`reserve`), the pairs `rows · top_k`
         // in rows below `m_pad`.
@@ -995,9 +1049,20 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 norm_topk: u32::from(d.norm_topk),
                 reserved: 0,
             })?;
+            if self.fast {
+                self.dev.q4_permute(&PermuteArgs {
+                    ends: self.s(B::Ends),
+                    row_of,
+                    experts: self.s(B::Exp),
+                    scratch: self.s(B::Place),
+                    rows: n32(rows),
+                    top_k: tk,
+                    m_pad,
+                })?;
+            }
             self.dev.q4_quant_gather(&QuantGatherParams {
                 x: self.s(B::X),
-                row_of: ident,
+                row_of,
                 codes: self.s(B::Codes),
                 scales: self.s(B::Scales),
                 status,
@@ -1008,25 +1073,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 m_pad,
                 reserved: 0,
             })?;
-            self.dev.q4_lin8_expert(&Lin8ExpertParams {
-                a: self.s(B::Codes),
-                a_scales: self.s(B::Scales),
-                w: w.gate_up.codes,
-                w_scales: w.gate_up.scales,
-                row_of: ident,
-                experts: self.s(B::Exp),
-                out: self.s(B::Gu),
-                status,
-                pairs,
-                n: w.gate_up.n,
-                k: w.gate_up.k,
-                m_pad,
-                out_stride: w.gate_up.n,
-                num_experts: e,
-            })?;
+            self.experts(&w.gate_up, row_of, self.s(B::Gu), pairs, m_pad)?;
             self.dev.q4_swiglu_quant(&SwigluQuantParams {
                 gu: self.s(B::Gu),
-                row_of: ident,
+                row_of,
                 codes: self.s(B::Codes),
                 scales: self.s(B::Scales),
                 status,
@@ -1035,22 +1085,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 gu_stride: 2 * d.inter,
                 m_pad,
             })?;
-            self.dev.q4_lin8_expert(&Lin8ExpertParams {
-                a: self.s(B::Codes),
-                a_scales: self.s(B::Scales),
-                w: w.down.codes,
-                w_scales: w.down.scales,
-                row_of: ident,
-                experts: self.s(B::Exp),
-                out: self.s(B::Ey),
-                status,
-                pairs,
-                n: w.down.n,
-                k: w.down.k,
-                m_pad,
-                out_stride: w.down.n,
-                num_experts: e,
-            })?;
+            self.experts(&w.down, row_of, self.s(B::Ey), pairs, m_pad)?;
             self.dev.gate(&GateParams {
                 a: proj + u64::from(e + si) * 2,
                 g: proj + u64::from(e) * 2,
@@ -1069,7 +1104,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let f = MoeFinalizeParams {
             h,
             y: self.s(B::Ey),
-            row_of: ident,
+            row_of,
             weights: self.s(B::Ew),
             z: self.s(B::Z),
             gate: proj + u64::from(e + 2 * si) * 2,
@@ -1092,6 +1127,67 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         };
         // SAFETY: as above.
         unsafe { self.dev.q4_moe_finalize(&f) }
+    }
+
+    /// One expert GEMM over the pairs' rows of `Codes` (scales `Scales`) into `out`:
+    /// pair by pair (exact), or grouped over the placement's expert runs (fast).
+    ///
+    /// # Safety
+    ///
+    /// `row_of` holds the step's `pairs` rows below `m_pad`, and `out` `m_pad` rows of
+    /// the weight's `n`.
+    unsafe fn experts(
+        &self,
+        w: &ExpertsW,
+        row_of: u64,
+        out: u64,
+        pairs: u32,
+        m_pad: u32,
+    ) -> Result<()> {
+        let e = self.dims.experts;
+        if self.fast {
+            let gemm = ExpertGemm {
+                n: w.n,
+                k: w.k,
+                w: w.codes,
+                w_scales: w.scales,
+                a: self.s(B::Codes),
+                a_scales: self.s(B::Scales),
+                m_pad,
+                out,
+                out_stride: w.n,
+            };
+            // SAFETY: the caller's rows; the arrays and workspace are the step's.
+            return unsafe {
+                self.dev.q4_expert_gemm(&ExpertGemmArgs {
+                    gemm,
+                    ends: self.s(B::Ends),
+                    num_experts: e,
+                    status: self.status_addr(),
+                    arrays: self.s(B::Groups),
+                    workspace: self.s(B::Gws),
+                })
+            };
+        }
+        // SAFETY: the caller's rows.
+        unsafe {
+            self.dev.q4_lin8_expert(&Lin8ExpertParams {
+                a: self.s(B::Codes),
+                a_scales: self.s(B::Scales),
+                w: w.codes,
+                w_scales: w.scales,
+                row_of,
+                experts: self.s(B::Exp),
+                out,
+                status: self.status_addr(),
+                pairs,
+                n: w.n,
+                k: w.k,
+                m_pad,
+                out_stride: w.n,
+                num_experts: e,
+            })
+        }
     }
 
     /// The n-gram injection `ni` over the pass's rows of `H`, staging and keeping its

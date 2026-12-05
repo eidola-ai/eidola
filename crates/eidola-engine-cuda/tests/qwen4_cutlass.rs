@@ -21,11 +21,12 @@ mod qwen4_common;
 use cudarc::driver::CudaSlice;
 use eidola_engine_cuda::bf16;
 use eidola_engine_cuda::launch::dptr;
+use eidola_engine_cuda::mimo::engine_ops::{expert_placement, psum_rows};
 use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind, SwapTile};
 use eidola_engine_cuda::mimo::gemm_grouped::{
     GROUPED_KERNEL, GroupArray, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
 };
-use eidola_engine_cuda::qwen4::cutlass::{EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind};
+use eidola_engine_cuda::qwen4::cutlass::{EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind, counts_of_ends};
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 use qwen4_common::{Lcg, bits, setup};
 
@@ -136,6 +137,44 @@ fn expert_groups_follow_the_permutation_layout() {
     assert!(expert_gemm(n, k, 513).groups(&counts).is_ok());
     assert!(expert_gemm(n, k, 512).groups(&counts).is_err());
     assert!(expert_gemm(n, k, 640).groups(&[641]).is_err());
+}
+
+#[test]
+fn the_placements_ends_give_groups_holding_every_pair() {
+    let (n, k, top_k) = (256u32, 128u32, 8usize);
+    for tokens in [1usize, 3, 17, 64] {
+        // Experts clustered on a few ids so some runs pass 128 rows.
+        let ids: Vec<i32> = (0..tokens * top_k)
+            .map(|i| i32::try_from((i * 7 + i / 5) % if i % 3 == 0 { 3 } else { 256 }).unwrap())
+            .collect();
+        let (row_of, ends) = expert_placement(&ids);
+        let counts = counts_of_ends(&ends).unwrap();
+        for (x, &c) in counts.iter().enumerate() {
+            let want = ids
+                .iter()
+                .filter(|&&id| id == i32::try_from(x).unwrap())
+                .count();
+            assert_eq!(c as usize, want, "expert {x}");
+        }
+        let m_pad = u32::try_from(psum_rows(tokens, top_k)).unwrap();
+        let e = expert_gemm(n, k, m_pad);
+        let groups = e.groups(&counts).unwrap();
+        for (pair, (&row, &id)) in row_of.iter().zip(&ids).enumerate() {
+            let g = &groups[usize::try_from(id).unwrap()];
+            let start = (g.a - e.a) / u64::from(k);
+            let row = u64::try_from(row).unwrap();
+            assert!(
+                (start..start + u64::from(g.rows)).contains(&row),
+                "pair {pair}'s row {row} outside its expert's group"
+            );
+        }
+    }
+    assert!(counts_of_ends(&[3, 2]).is_err(), "an end before its start");
+    assert!(
+        counts_of_ends(&[3, 100]).is_err(),
+        "an end before the rounded start"
+    );
+    assert_eq!(counts_of_ends(&[3, 128, 130]).unwrap(), [3, 0, 2]);
 }
 
 #[test]

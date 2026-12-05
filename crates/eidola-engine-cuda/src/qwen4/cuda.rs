@@ -3,10 +3,15 @@
 //! exact profile runs ([`open`]).
 
 use super::abi::*;
-use super::cutlass::gemm_args;
+use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Ops};
+use crate::memory::DeviceMemory;
+use crate::mimo::engine_ops::EngineOps;
 use crate::mimo::gemm::{Gemm, GemmKind};
+use crate::mimo::gemm_grouped::{
+    GROUPED_KERNEL, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
+};
 use crate::module::{KernelDir, KernelModule};
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::LinearParams;
@@ -21,11 +26,14 @@ pub struct Images {
     fast: Option<Fast>,
 }
 
-/// The fast profile's BF16 GEMMs: f32 out, BF16 out, and f32 parts of a split K.
+/// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K;
+/// the grouped FP8 expert GEMM and MiMo's placement of routed pairs.
 struct Fast {
     bf16: Gemm,
     bf16_out: Gemm,
     bf16_split: Gemm,
+    grouped: GroupedGemm,
+    permute: EngineOps,
     _modules: Vec<KernelModule>,
 }
 
@@ -45,11 +53,14 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
         QwenProfile::Fast => {
             let f32_out = KernelModule::load(gpu, dir, GemmKind::Bf16.kernel().0)?;
             let bf16_out = KernelModule::load(gpu, dir, GemmKind::Bf16Out.kernel().0)?;
+            let grouped = KernelModule::load(gpu, dir, GROUPED_KERNEL.0)?;
             Some(Fast {
                 bf16: Gemm::from_module(GemmKind::Bf16, &f32_out)?,
                 bf16_out: Gemm::from_module(GemmKind::Bf16Out, &bf16_out)?,
                 bf16_split: Gemm::from_module(GemmKind::Bf16Split(1), &f32_out)?,
-                _modules: vec![f32_out, bf16_out],
+                grouped: GroupedGemm::from_module(&grouped)?,
+                permute: EngineOps::load(gpu, dir)?,
+                _modules: vec![f32_out, bf16_out, grouped],
             })
         }
     };
@@ -67,6 +78,13 @@ fn images(dev: &CudaDevice) -> Result<&Images> {
     dev.qwen4
         .as_deref()
         .ok_or_else(|| CudaError::new("the Qwen4 images are not loaded on this device"))
+}
+
+fn fast(dev: &CudaDevice) -> Result<&Fast> {
+    images(dev)?
+        .fast
+        .as_ref()
+        .ok_or_else(|| CudaError::new("the fast GEMMs are the fast profile's"))
 }
 
 impl Qwen4Kernels for CudaDevice {
@@ -143,10 +161,7 @@ impl Qwen4Kernels for CudaDevice {
             return Ok(());
         }
         let a = gemm_args(p, kind)?;
-        let f = images(self)?
-            .fast
-            .as_ref()
-            .ok_or_else(|| CudaError::new("the fast BF16 GEMMs are the fast profile's"))?;
+        let f = fast(self)?;
         // SAFETY: the caller's rows, weight and outputs, dense (checked).
         unsafe {
             match kind {
@@ -156,5 +171,49 @@ impl Qwen4Kernels for CudaDevice {
                 _ => Err(CudaError::new("not a BF16 GEMM")),
             }
         }
+    }
+    unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {
+        // SAFETY: the caller's arrays for `rows · top_k` pairs.
+        unsafe {
+            fast(self)?.permute.moe_permute(
+                self.gpu(),
+                p.ends,
+                p.row_of,
+                p.experts,
+                p.scratch,
+                p.rows,
+                p.top_k,
+                p.m_pad,
+            )
+        }
+    }
+    /// The groups from the placement's ends, read back (the stream drained), written
+    /// into the arrays on the stream, then the grouped GEMM.
+    unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
+        let f = fast(self)?;
+        let mut ends = vec![0u8; g.num_experts as usize * 4];
+        // SAFETY: the placement's `num_experts` ends.
+        unsafe { self.download(g.ends, &mut ends)? };
+        let ends: Vec<i32> = ends
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let groups = g.gemm.groups(&counts_of_ends(&ends)?)?;
+        let arrays = GroupArrays {
+            groups: g.num_experts,
+        };
+        // SAFETY: the caller's arrays scratch holds `arrays.bytes()`; an upload is ordered
+        // after every launch queued before it.
+        unsafe { self.upload(g.arrays, &arrays.write(&groups)?)? };
+        let args = GroupedArgs {
+            groups: arrays.groups,
+            arrays: g.arrays,
+            workspace: g.workspace,
+        };
+        // SAFETY: the groups name the caller's operands over their placed rows.
+        unsafe { f.grouped.launch(self.gpu(), &args) }
+    }
+    fn q4_grouped_workspace(&self) -> usize {
+        usize::try_from(workspace_bytes(self.gpu().info().sm_count)).unwrap_or(usize::MAX)
     }
 }

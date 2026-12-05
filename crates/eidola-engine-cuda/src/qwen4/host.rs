@@ -9,12 +9,16 @@
 //! `v` of those rows as `(2 − s) · v` in the first part and `v` in every other, so that a
 //! consumer's sum of the parts is exactly `v` and a consumer that misses a part or
 //! misreads its rows does not get it. The fast profile's launches then compute the exact
-//! profile's values, which is what its plans' tests compare.
+//! profile's values, which is what its plans' tests compare. The routed pairs' placement
+//! is MiMo's host form of it (`expert_placement`), and the grouped expert GEMM the exact
+//! expert GEMM over the placed rows, after the same reading of the placement's groups
+//! the GPU makes.
 
 use super::abi::*;
-use super::cutlass::gemm_args;
+use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::*;
+use crate::mimo::engine_ops::{expert_placement, permute_grid};
 use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
 use crate::qwen::QwenProfile;
@@ -158,5 +162,69 @@ impl Qwen4Kernels for HostDevice {
             }
         }
         Ok(())
+    }
+    unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {
+        permute_grid(p.rows, p.top_k, p.m_pad, p.scratch)?;
+        let pairs = p.rows as usize * p.top_k as usize;
+        // SAFETY: the caller's `pairs` experts and rows and 256 ends.
+        let (ids, row_of, ends) = unsafe {
+            (
+                std::slice::from_raw_parts(p.experts as *const i32, pairs),
+                std::slice::from_raw_parts_mut(p.row_of as *mut i32, pairs),
+                std::slice::from_raw_parts_mut(p.ends as *mut i32, crate::mimo::support::EXPERTS),
+            )
+        };
+        let (rows, grouped) = expert_placement(ids);
+        for (r, &x) in row_of.iter_mut().zip(&rows) {
+            if x >= 0 {
+                *r = x;
+            }
+        }
+        ends.copy_from_slice(&grouped);
+        Ok(())
+    }
+    /// Every row of every group the placement's ends describe, against its group's
+    /// expert, as the grouped GEMM computes them.
+    unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
+        if self.profile() != QwenProfile::Fast {
+            return Err(CudaError::new(
+                "the grouped expert GEMM is the fast profile's",
+            ));
+        }
+        // SAFETY: the placement's `num_experts` ends.
+        let ends =
+            unsafe { std::slice::from_raw_parts(g.ends as *const i32, g.num_experts as usize) };
+        let e = &g.gemm;
+        let (mut rows, mut experts) = (Vec::new(), Vec::new());
+        for (x, group) in e.groups(&counts_of_ends(ends)?)?.iter().enumerate() {
+            group.check()?;
+            let start = (group.a - e.a) / u64::from(e.k);
+            for r in 0..u64::from(group.rows) {
+                rows.push(i32::try_from(start + r).map_err(|_| CudaError::new("row past i32"))?);
+                experts.push(i32::try_from(x).map_err(|_| CudaError::new("expert past i32"))?);
+            }
+        }
+        let p = Lin8ExpertParams {
+            a: e.a,
+            a_scales: e.a_scales,
+            w: e.w,
+            w_scales: e.w_scales,
+            row_of: rows.as_ptr() as u64,
+            experts: experts.as_ptr() as u64,
+            out: e.out,
+            status: g.status,
+            pairs: u32::try_from(rows.len()).map_err(|_| CudaError::new("too many rows"))?,
+            n: e.n,
+            k: e.k,
+            m_pad: e.m_pad,
+            out_stride: e.out_stride,
+            num_experts: g.num_experts,
+        };
+        // SAFETY: the caller's operands over the groups' rows, and this call's rows and
+        // experts.
+        unsafe { self.q4_lin8_expert(&p) }
+    }
+    fn q4_grouped_workspace(&self) -> usize {
+        0
     }
 }

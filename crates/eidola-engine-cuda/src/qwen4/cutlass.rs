@@ -117,3 +117,55 @@ impl ExpertGemm {
         Ok(groups)
     }
 }
+
+/// The routed pairs' expert-major placement
+/// ([`crate::qwen4::device::Qwen4Kernels::q4_permute`], MiMo's
+/// `eidola_moe_permute`): for `rows · top_k` pairs whose experts are at `experts`
+/// (i32), each pair's row in the experts' row space at `row_of` (i32), and each
+/// expert's end row at `ends` (256 i32, the psum layout: a run starts at the previous
+/// end rounded up to [`EXPERT_ROW_ALIGN`]), every run within `m_pad` rows. `scratch`
+/// holds `mimo::engine_ops::PERMUTE_SCRATCH_WORDS` words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermuteArgs {
+    pub ends: u64,
+    pub row_of: u64,
+    pub experts: u64,
+    pub scratch: u64,
+    pub rows: u32,
+    pub top_k: u32,
+    pub m_pad: u32,
+}
+
+/// One grouped expert GEMM of a step
+/// ([`crate::qwen4::device::Qwen4Kernels::q4_expert_gemm`]): the layout `gemm` over
+/// the groups the placement's expert ends (`ends`, [`PermuteArgs`]) describe for the
+/// first `num_experts` experts, the status word, and the GPU's group arrays
+/// (`GroupArrays::bytes` for `num_experts` groups) and workspace (`workspace_bytes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertGemmArgs {
+    pub gemm: ExpertGemm,
+    pub ends: u64,
+    pub num_experts: u32,
+    pub status: u64,
+    pub arrays: u64,
+    pub workspace: u64,
+}
+
+/// Each expert's row count from the placement's end rows: expert `e`'s run starts at
+/// expert `e − 1`'s end rounded up to [`EXPERT_ROW_ALIGN`].
+pub fn counts_of_ends(ends: &[i32]) -> Result<Vec<u32>> {
+    let mut start = 0u32;
+    ends.iter()
+        .map(|&end| {
+            let end = u32::try_from(end)
+                .ok()
+                .filter(|&e| e >= start)
+                .ok_or_else(|| {
+                    CudaError::new(format!("an expert ends at {end}, before {start}"))
+                })?;
+            let count = end - start;
+            start = end.next_multiple_of(EXPERT_ROW_ALIGN);
+            Ok(count)
+        })
+        .collect()
+}

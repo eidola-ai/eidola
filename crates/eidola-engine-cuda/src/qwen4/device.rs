@@ -7,6 +7,7 @@
 //! ([`super::cuda`]) and [`crate::qwen::host::HostDevice`] ([`super::host`]).
 
 use super::abi::*;
+use super::cutlass::{ExpertGemmArgs, PermuteArgs};
 use crate::Result;
 use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
@@ -61,6 +62,14 @@ pub trait Qwen4Kernels {
     /// [`GemmKind::Bf16Split`]`(s)` `s` arrays of `rows · n` f32 from `p.out`, array `j`
     /// the product over K's `j`-th `k / s` columns, which its consumer sums in order.
     unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()>;
+    /// The routed pairs' placement in the experts' row space ([`PermuteArgs`]).
+    unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()>;
+    /// The fast profile's grouped FP8 expert GEMM over the placement ([`ExpertGemmArgs`]):
+    /// each placed pair's row of `gemm.a` against its expert's weight into its row of
+    /// `gemm.out`, BF16; rows no pair holds are computed and read by nothing.
+    unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()>;
+    /// The bytes [`ExpertGemmArgs::workspace`] holds on this device.
+    fn q4_grouped_workspace(&self) -> usize;
 }
 
 /// A device the Qwen4 executor runs on.
