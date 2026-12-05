@@ -99,3 +99,11 @@ fn the_shared_norm_equals_the_model_crate_at_qwen4_units() {
         assert_eq!(out, bits(&want), "{units} units of {n}, rotary {rotary}");
     }
 }
+
+#[test]
+fn qwen4_moe_bodies_equal_the_model_crate() {
+    let jobs = cases::moe_cases(0x40e);
+    if run_on_host(&jobs) {
+        println!("{} qwen4_moe jobs match the reference", jobs.len());
+    }
+}

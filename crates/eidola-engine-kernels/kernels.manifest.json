@@ -219,7 +219,7 @@
     },
     {
       "path": "csrc/kernels.json",
-      "sha256": "7aa2ddca0493e90444fbf458b27b024bb9957f95cb91db334a79e586606fcb4b"
+      "sha256": "b56d5c23e9528c09138393fb3538f59e0eed91bf8c258aff2c5b39e2580c5353"
     },
     {
       "path": "csrc/kv_cipher.cu",
@@ -228,6 +228,18 @@
     {
       "path": "csrc/qwen4_abi.cuh",
       "sha256": "0c97753dc38641b228e17323ced1b87143480fd7629764bb674f049ff2fe62e3"
+    },
+    {
+      "path": "csrc/qwen4_moe.cu",
+      "sha256": "0c55b6e26923469c63b8f0e0346e8f9da982b3c4598babf68e54115dea2b61f1"
+    },
+    {
+      "path": "csrc/qwen4_moe.cuh",
+      "sha256": "ec74853a08baeb4515f5719ca6a0de787b34a1b6d8da4d11e40b82659d94c32b"
+    },
+    {
+      "path": "csrc/qwen4_moe_abi.cuh",
+      "sha256": "98c6f9ef99e52c8c32d866c0e030621ee34c1663e1be0c5bb0e24ec16e5aa339"
     },
     {
       "path": "csrc/qwen4_ops.cu",
@@ -2925,6 +2937,156 @@
       "mma_sass": {}
     },
     {
+      "name": "qwen4_moe",
+      "arch": "sm_100a",
+      "source": "csrc/qwen4_moe.cu",
+      "profile": "exact",
+      "file": "cubin/qwen4_moe.sm_100a.cubin",
+      "sha256": "f45e0db638fdcde229112a100eae2b5faf43613a3aaf4bfcf29603085e5b323e",
+      "size": 142504,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_lin8_expert",
+          "demangled": "eidola_qwen4_lin8_expert",
+          "meta": "eidola_qwen4_lin8_expert_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_finalize",
+          "demangled": "eidola_qwen4_moe_finalize",
+          "meta": "eidola_qwen4_moe_finalize_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_quant_gather",
+          "demangled": "eidola_qwen4_quant_gather",
+          "meta": "eidola_qwen4_quant_gather_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_route",
+          "demangled": "eidola_qwen4_route",
+          "meta": "eidola_qwen4_route_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_swiglu_quant",
+          "demangled": "eidola_qwen4_swiglu_quant",
+          "meta": "eidola_qwen4_swiglu_quant_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_lin8_expert_meta",
+        "eidola_qwen4_moe_finalize_meta",
+        "eidola_qwen4_quant_gather_meta",
+        "eidola_qwen4_route_meta",
+        "eidola_qwen4_swiglu_quant_meta"
+      ],
+      "mma_sass": {},
+      "float_ops": {
+        "ptx_fma": 0,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 699,
+        "sass_fma": 365
+      }
+    },
+    {
+      "name": "qwen4_moe",
+      "arch": "sm_100f",
+      "source": "csrc/qwen4_moe.cu",
+      "profile": "exact",
+      "file": "cubin/qwen4_moe.sm_100f.cubin",
+      "sha256": "4f2c037dc7abe42b3b59f59f3c71b2cad91e4155c917778951ddee6b5f71e941",
+      "size": 142504,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_lin8_expert",
+          "demangled": "eidola_qwen4_lin8_expert",
+          "meta": "eidola_qwen4_lin8_expert_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_finalize",
+          "demangled": "eidola_qwen4_moe_finalize",
+          "meta": "eidola_qwen4_moe_finalize_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_quant_gather",
+          "demangled": "eidola_qwen4_quant_gather",
+          "meta": "eidola_qwen4_quant_gather_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_route",
+          "demangled": "eidola_qwen4_route",
+          "meta": "eidola_qwen4_route_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_swiglu_quant",
+          "demangled": "eidola_qwen4_swiglu_quant",
+          "meta": "eidola_qwen4_swiglu_quant_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_lin8_expert_meta",
+        "eidola_qwen4_moe_finalize_meta",
+        "eidola_qwen4_quant_gather_meta",
+        "eidola_qwen4_route_meta",
+        "eidola_qwen4_swiglu_quant_meta"
+      ],
+      "mma_sass": {},
+      "float_ops": {
+        "ptx_fma": 0,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 699,
+        "sass_fma": 365
+      }
+    },
+    {
+      "name": "qwen4_moe",
+      "arch": "sm_103a",
+      "source": "csrc/qwen4_moe.cu",
+      "profile": "exact",
+      "file": "cubin/qwen4_moe.sm_103a.cubin",
+      "sha256": "2fb3fcee0224ae11860ab0c070e30f564edf472c5622d953bebf22116b3e5bd6",
+      "size": 168184,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_lin8_expert",
+          "demangled": "eidola_qwen4_lin8_expert",
+          "meta": "eidola_qwen4_lin8_expert_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_finalize",
+          "demangled": "eidola_qwen4_moe_finalize",
+          "meta": "eidola_qwen4_moe_finalize_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_quant_gather",
+          "demangled": "eidola_qwen4_quant_gather",
+          "meta": "eidola_qwen4_quant_gather_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_route",
+          "demangled": "eidola_qwen4_route",
+          "meta": "eidola_qwen4_route_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_swiglu_quant",
+          "demangled": "eidola_qwen4_swiglu_quant",
+          "meta": "eidola_qwen4_swiglu_quant_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_lin8_expert_meta",
+        "eidola_qwen4_moe_finalize_meta",
+        "eidola_qwen4_quant_gather_meta",
+        "eidola_qwen4_route_meta",
+        "eidola_qwen4_swiglu_quant_meta"
+      ],
+      "mma_sass": {},
+      "float_ops": {
+        "ptx_fma": 0,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 699,
+        "sass_fma": 365
+      }
+    },
+    {
       "name": "qwen4_ops",
       "arch": "sm_100a",
       "source": "csrc/qwen4_ops.cu",
@@ -4203,6 +4365,16 @@
       "file": "fatbin/kv_cipher.fatbin",
       "sha256": "34de69d72b3be811d779c7604f939b132e2aa00281abc6f5f1badf0b8d4732b8",
       "size": 63912,
+      "archs": [
+        "sm_100a",
+        "sm_103a"
+      ]
+    },
+    {
+      "name": "qwen4_moe",
+      "file": "fatbin/qwen4_moe.fatbin",
+      "sha256": "ca4bf75e7bc5edc8dadf2462b45fa79bd479c717ef7effc9d757960756a232f2",
+      "size": 310920,
       "archs": [
         "sm_100a",
         "sm_103a"

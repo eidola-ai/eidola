@@ -5,16 +5,21 @@
 use std::sync::Arc;
 
 use eidola_engine_model::deltanet::gated_norm_with;
-use eidola_engine_model::linear::{Bf16Matrix, Stored, linear_bf16_dense, linear_bf16_rows};
+use eidola_engine_model::linear::{
+    Bf16Matrix, Fp8Linear, Stored, act_quant, lin8_rows, linear_bf16_dense, linear_bf16_rows,
+};
 use eidola_engine_model::numeric::fp8_e4m3_to_f32;
-use eidola_engine_model::qwen4::config::NgramSpec;
+use eidola_engine_model::qwen4::config::{MoeSpec, NgramSpec};
 use eidola_engine_model::qwen4::mixer::{MixerWeights, combine, mix};
+use eidola_engine_model::qwen4::moe::{ExpertWeights, MoeWeights, moe, route};
 use eidola_engine_model::qwen4::ngram::{
     InjectWeights, NgramState, inject, layer_multipliers, row_ids, table_layout,
 };
 use eidola_engine_model::qwen4::norm::zrms_grouped;
 use eidola_engine_model::rounding::{bf16_round, exp32, sigmoid32, silu32};
 use eidola_engine_model::tensor::Matrix;
+
+use eidola_engine_cuda::mimo::engine_ops::expert_placement;
 
 use super::*;
 
@@ -839,5 +844,579 @@ pub fn ops(seed: u64) -> Vec<Job> {
     jobs.push(dn_norm(&mut g, 1, 5, 7));
     jobs.push(dn_widen(&mut g, 32));
     jobs.push(dn_widen(&mut g, 300));
+    jobs
+}
+
+// ---- the mixture of experts ----
+
+/// The E4M3 code of a value `act_quant` produced (a NaN as 0, as the kernels encode it).
+fn e4m3_byte(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0;
+    }
+    (0..=255u8)
+        .find(|&c| fp8_e4m3_to_f32(c).to_bits() == v.to_bits())
+        .unwrap_or_else(|| panic!("{v} is no E4M3 value"))
+}
+
+/// The routed pairs' rows as `eidola_moe_permute` places them (its host form,
+/// `expert_placement`, which the MiMo suites hold the kernel to), and the rows the
+/// experts take: each expert's pairs rounded up to 128.
+pub fn permute(experts: &[i32], num_experts: usize) -> (Vec<i32>, usize) {
+    let (row_of, _) = expert_placement(experts);
+    let mut counts = vec![0usize; num_experts];
+    for &e in experts {
+        counts[usize::try_from(e).unwrap()] += 1;
+    }
+    (row_of, counts.iter().map(|c| c.next_multiple_of(128)).sum())
+}
+
+fn spec_moe(experts: usize, top_k: usize, inter: usize, norm: bool) -> MoeSpec {
+    MoeSpec {
+        num_experts: experts,
+        top_k,
+        intermediate: inter,
+        shared_intermediate: inter,
+        norm_topk_prob: norm,
+    }
+}
+
+/// The router over each of `logits`' rows against `route`.
+fn route_job(label: &str, spec: &MoeSpec, logits: &[f32]) -> Job {
+    let e = spec.num_experts;
+    let rows = logits.len() / e;
+    let stride = e + 3;
+    let mut a = Arena::default();
+    let l_at = a.put(&strided_bits(logits, e, stride));
+    let x_at = a.put(&vec![-7i32; rows * spec.top_k]);
+    let w_at = a.put(&vec![f32::NAN; rows * spec.top_k]);
+    let p = RouteParams {
+        logits: l_at,
+        experts: x_at,
+        weights: w_at,
+        rows: u32_of(rows),
+        num_experts: u32_of(e),
+        top_k: u32_of(spec.top_k),
+        logits_stride: u32_of(stride),
+        norm_topk: u32::from(spec.norm_topk_prob),
+        reserved: 0,
+    };
+    let mut job = Job::new(label, a);
+    job.calls.push(Call::Route(p));
+    let (mut ids, mut ws) = (Vec::new(), Vec::new());
+    for row in logits.chunks_exact(e) {
+        let r = route(spec, row);
+        ids.extend(r.experts.iter().map(|&x| i32::try_from(x).unwrap()));
+        ws.extend(r.weights);
+    }
+    job.expect("experts", x_at, &ids);
+    job.expect("weights", w_at, &ws);
+    job
+}
+
+/// `route` with its normaliser summed in index order rather than the pinned order.
+fn route_index_order(spec: &MoeSpec, logits: &[f32]) -> Vec<f32> {
+    let m = logits.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+    let p: Vec<f32> = logits.iter().map(|&l| exp32(l - m)).collect();
+    let s = p.iter().fold(0.0f32, |acc, &v| acc + v);
+    let chosen = route(spec, logits).experts;
+    chosen.iter().map(|&e| bf16_round(p[e] / s)).collect()
+}
+
+/// Rows whose weights the normaliser's summation order decides: a certain first
+/// expert, the other picks at scattered magnitudes, and the rest each just under half
+/// a unit in the last place of 1, which a sum in index order drops and the pinned
+/// order keeps (searched for among such rows).
+fn order_sensitive_rows(g: &mut Lcg, spec: &MoeSpec, want: usize) -> Vec<f32> {
+    let e = spec.num_experts;
+    let mut out = Vec::new();
+    let mut found = 0;
+    for _ in 0..20_000 {
+        if found == want {
+            break;
+        }
+        let mut row: Vec<f32> = (0..e)
+            .map(|_| bf16_round(0.275 + g.f32() * 0.075))
+            .collect();
+        row[0] = 17.0;
+        for _ in 1..spec.top_k {
+            row[1 + usize::try_from(g.below(e as u64 - 1)).unwrap()] =
+                bf16_round(5.0 + g.f32() * 7.0);
+        }
+        if route(spec, &row).weights != route_index_order(spec, &row) {
+            out.extend(row);
+            found += 1;
+        }
+    }
+    assert_eq!(found, want, "rows the summation order decides");
+    out
+}
+
+/// Router rows that tie: all equal; a run of equal values across the top-k boundary
+/// at scattered experts; probabilities that underflow to +0 past the top; random.
+pub fn router(g: &mut Lcg) -> Vec<Job> {
+    let mut jobs = Vec::new();
+    for (e, k, norm) in [(256, 8, true), (256, 8, false), (60, 7, true), (6, 3, true)] {
+        let spec = spec_moe(e, k, 128, norm);
+        let mut logits = Vec::new();
+        for _ in 0..40 {
+            logits.extend(g.bf16s(e, 6.0));
+        }
+        // Every logit equal.
+        logits.extend(vec![0.75f32; e]);
+        // A run of equals at the boundary, at scattered experts.
+        let mut row = g.bf16s(e, 1.0);
+        for i in 0..k / 2 {
+            row[(i * 37 + 5) % e] = 4.0;
+        }
+        for i in 0..k {
+            row[(i * 53 + 11) % e] = 3.0;
+        }
+        logits.extend(row);
+        // Underflow: two large logits, the rest far below.
+        let mut row = vec![-120.0f32; e];
+        row[e - 1] = 8.0;
+        row[e / 2] = 8.0;
+        logits.extend(row);
+        // Logits past the exponential's range: only the maximum subtracted keeps them.
+        logits.extend((0..e).map(|_| bf16_round(96.0 + g.bf16(2.0))));
+        if !norm {
+            logits.extend(order_sensitive_rows(g, &spec, 4));
+        }
+        // Exactly tied probabilities across signs of zero.
+        let mut row = vec![-0.0f32; e];
+        for i in (0..e).step_by(3) {
+            row[i] = 0.0;
+        }
+        logits.extend(row);
+        jobs.push(route_job(
+            &format!("route, {e} experts, top {k}, norm {norm}"),
+            &spec,
+            &logits,
+        ));
+    }
+    jobs
+}
+
+/// An FP8 block-scaled weight `[n, k]` of finite codes and positive scales.
+fn fp8_weight(g: &mut Lcg, n: usize, k: usize) -> Fp8Linear {
+    let codes: Vec<u8> = (0..n * k).map(|_| finite_code(g)).collect();
+    let scales = (0..(n / 128) * (k / 128))
+        .map(|_| (1.0 + g.f32() * 0.5) / 4096.0)
+        .collect();
+    Fp8Linear {
+        rows: n,
+        cols: k,
+        codes: Stored::Owned(Arc::new(codes)),
+        scales,
+    }
+}
+
+/// `[k / 128][n / 128]` (the kernels' order) of weights stacked along `n`.
+fn kernel_scales(parts: &[&Fp8Linear]) -> Vec<f32> {
+    let kb = parts[0].cols / 128;
+    let nbs: Vec<usize> = parts.iter().map(|w| w.rows / 128).collect();
+    let nb: usize = nbs.iter().sum();
+    let mut out = vec![0.0f32; kb * nb];
+    for b in 0..kb {
+        let mut col = 0;
+        for (w, &wn) in parts.iter().zip(&nbs) {
+            for j in 0..wn {
+                out[b * nb + col] = w.scales[j * kb + b];
+                col += 1;
+            }
+        }
+    }
+    out
+}
+
+/// One row's codes and scales as `act_quant` gives them.
+fn act_quant_row(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let mut codes = vec![0.0f32; x.len()];
+    let mut scales = vec![0.0f32; x.len() / 128];
+    act_quant(x, &mut codes, &mut scales);
+    (codes.into_iter().map(e4m3_byte).collect(), scales)
+}
+
+/// The block over random tokens, each kernel's output against `moe` (the router's,
+/// the products' and the block output, the shared expert's products from the
+/// reference's own functions) and the combine against `combine` and the next norm.
+#[allow(clippy::too_many_lines)]
+pub fn moe_block(
+    g: &mut Lcg,
+    hidden: usize,
+    inter: usize,
+    experts: usize,
+    top_k: usize,
+    rows: usize,
+) -> Job {
+    let label = format!("moe, {experts} experts of {hidden} x {inter}, top {top_k}, {rows} rows");
+    let spec = spec_moe(experts, top_k, inter, true);
+    let streams = 4;
+    let width = streams * hidden;
+    let x = Matrix::from_vec(rows, hidden, g.bf16s(rows * hidden, 3.0));
+    let w = MoeWeights {
+        router: bf16_matrix(experts, hidden, &g.bf16s(experts * hidden, 0.1)),
+        experts: (0..experts)
+            .map(|_| ExpertWeights {
+                gate: fp8_weight(g, inter, hidden),
+                up: fp8_weight(g, inter, hidden),
+                down: fp8_weight(g, hidden, inter),
+            })
+            .collect(),
+        shared_gate: bf16_matrix(inter, hidden, &g.bf16s(inter * hidden, 0.1)),
+        shared_up: bf16_matrix(inter, hidden, &g.bf16s(inter * hidden, 0.1)),
+        shared_down: bf16_matrix(hidden, inter, &g.bf16s(hidden * inter, 0.1)),
+        shared_expert_gate: Matrix::from_vec(1, hidden, g.bf16s(hidden, 0.05)),
+    };
+    let (out, routes) = moe(&spec, &w, &x);
+    // The products a GEMM gives the kernels.
+    let logits = linear_bf16_rows(&x, &w.router);
+    let sg = linear_bf16_rows(&x, &w.shared_gate);
+    let mut sh = linear_bf16_rows(&x, &w.shared_up);
+    for (u, &gv) in sh.data.iter_mut().zip(&sg.data) {
+        *u = bf16_round(bf16_round(silu32(gv)) * *u);
+    }
+    let z = linear_bf16_rows(&sh, &w.shared_down);
+    let gate_logit = linear_bf16_dense(&x, &w.shared_expert_gate);
+    // The pairs, placed.
+    let ids: Vec<i32> = routes
+        .iter()
+        .flat_map(|r| r.experts.iter().map(|&e| i32::try_from(e).unwrap()))
+        .collect();
+    let route_w: Vec<f32> = routes.iter().flat_map(|r| r.weights.clone()).collect();
+    let (row_of, used) = permute(&ids, experts);
+    let m_pad = used + 40;
+    let pairs = ids.len();
+    // Each pair's expected rows.
+    let gu_w = 2 * inter + 8;
+    let y_w = hidden + 16;
+    let mut x_codes = vec![0x77u8; m_pad * hidden];
+    let mut x_scales = vec![-1.0f32; (hidden / 128) * m_pad];
+    let mut gu = vec![0x3f3fu16; m_pad * gu_w];
+    let mut h_codes = vec![0x66u8; m_pad * inter];
+    let mut h_scales = vec![-2.0f32; (inter / 128) * m_pad];
+    let mut y = vec![0x5555u16; m_pad * y_w];
+    for (i, (&e, &r)) in ids.iter().zip(&row_of).enumerate() {
+        let (e, r) = (usize::try_from(e).unwrap(), usize::try_from(r).unwrap());
+        let xi = x.select_rows(&[i / top_k]);
+        let (c, s) = act_quant_row(xi.row(0));
+        x_codes[r * hidden..(r + 1) * hidden].copy_from_slice(&c);
+        for (b, &v) in s.iter().enumerate() {
+            x_scales[b * m_pad + r] = v;
+        }
+        let ew = &w.experts[e];
+        let gm = lin8_rows(&xi, &ew.gate);
+        let um = lin8_rows(&xi, &ew.up);
+        let gb = bits(gm.row(0));
+        let ub = bits(um.row(0));
+        gu[r * gu_w..r * gu_w + inter].copy_from_slice(&gb);
+        gu[r * gu_w + inter..r * gu_w + 2 * inter].copy_from_slice(&ub);
+        let hm: Vec<f32> = gm
+            .row(0)
+            .iter()
+            .zip(um.row(0))
+            .map(|(&a, &b)| bf16_round(bf16_round(silu32(a)) * b))
+            .collect();
+        let (c, s) = act_quant_row(&hm);
+        h_codes[r * inter..(r + 1) * inter].copy_from_slice(&c);
+        for (b, &v) in s.iter().enumerate() {
+            h_scales[b * m_pad + r] = v;
+        }
+        let ym = lin8_rows(&Matrix::from_vec(1, inter, hm), &ew.down);
+        y[r * y_w..r * y_w + hidden].copy_from_slice(&bits(ym.row(0)));
+    }
+    // The stacked weights.
+    let mut gu_codes = Vec::new();
+    let mut gu_scales = Vec::new();
+    let mut d_codes = Vec::new();
+    let mut d_scales = Vec::new();
+    for ew in &w.experts {
+        gu_codes.extend_from_slice(ew.gate.codes.bytes());
+        gu_codes.extend_from_slice(ew.up.codes.bytes());
+        gu_scales.extend(kernel_scales(&[&ew.gate, &ew.up]));
+        d_codes.extend_from_slice(ew.down.codes.bytes());
+        d_scales.extend(kernel_scales(&[&ew.down]));
+    }
+    // The residual streams and their weights.
+    let h0 = Matrix::from_vec(rows, width, g.bf16s(rows * width, 4.0));
+    let beta: Vec<f32> = (0..rows * streams)
+        .map(|_| bf16_round(1.0 + g.bf16(0.9)))
+        .collect();
+    let beta_m = Matrix::from_vec(rows, streams, beta.clone());
+    let mut h1 = h0.clone();
+    combine(&mut h1, &out, &beta_m);
+    let norm = norm_weight(g, width);
+
+    let mut a = Arena::default();
+    let logits_at = a.put(&bits(&logits.data));
+    let ids_at = a.put(&vec![-9i32; pairs]);
+    let wts_at = a.put(&vec![f32::NAN; pairs]);
+    let x_at = a.put(&bits(&x.data));
+    let row_of_at = a.put(&row_of);
+    let xc_at = a.put(&vec![0x77u8; m_pad * hidden]);
+    let xs_at = a.put(&vec![-1.0f32; (hidden / 128) * m_pad]);
+    let guw_at = a.put(&gu_codes);
+    let gus_at = a.put(&gu_scales);
+    let gu_at = a.put(&vec![0x3f3fu16; m_pad * gu_w]);
+    let hc_at = a.put(&vec![0x66u8; m_pad * inter]);
+    let hs_at = a.put(&vec![-2.0f32; (inter / 128) * m_pad]);
+    let dw_at = a.put(&d_codes);
+    let ds_at = a.put(&d_scales);
+    let y_at = a.put(&vec![0x5555u16; m_pad * y_w]);
+    let z_at = a.put(&bits(&z.data));
+    let sg_at = a.put(&strided_bits(&gate_logit.data, 1, 2));
+    let beta_at = a.put(&bits(&beta));
+    let h_at = a.put(&bits(&h0.data));
+    let norm_at = a.put(&norm);
+    let hn_at = a.put(&vec![0x1111u16; rows * width]);
+    let status = a.put(&[0u32]);
+    let mut job = Job::new(label, a);
+    job.calls.push(Call::Route(RouteParams {
+        logits: logits_at,
+        experts: ids_at,
+        weights: wts_at,
+        rows: u32_of(rows),
+        num_experts: u32_of(experts),
+        top_k: u32_of(top_k),
+        logits_stride: u32_of(experts),
+        norm_topk: 1,
+        reserved: 0,
+    }));
+    job.calls.push(Call::QuantGather(QuantGatherParams {
+        x: x_at,
+        row_of: row_of_at,
+        codes: xc_at,
+        scales: xs_at,
+        status,
+        rows: u32_of(rows),
+        k: u32_of(hidden),
+        top_k: u32_of(top_k),
+        x_stride: u32_of(hidden),
+        m_pad: u32_of(m_pad),
+        reserved: 0,
+    }));
+    job.calls.push(Call::Lin8Expert(Lin8ExpertParams {
+        a: xc_at,
+        a_scales: xs_at,
+        w: guw_at,
+        w_scales: gus_at,
+        row_of: row_of_at,
+        experts: ids_at,
+        out: gu_at,
+        status,
+        pairs: u32_of(pairs),
+        n: u32_of(2 * inter),
+        k: u32_of(hidden),
+        m_pad: u32_of(m_pad),
+        out_stride: u32_of(gu_w),
+        num_experts: u32_of(experts),
+    }));
+    job.calls.push(Call::SwigluQuant(SwigluQuantParams {
+        gu: gu_at,
+        row_of: row_of_at,
+        codes: hc_at,
+        scales: hs_at,
+        status,
+        pairs: u32_of(pairs),
+        inter: u32_of(inter),
+        gu_stride: u32_of(gu_w),
+        m_pad: u32_of(m_pad),
+    }));
+    job.calls.push(Call::Lin8Expert(Lin8ExpertParams {
+        a: hc_at,
+        a_scales: hs_at,
+        w: dw_at,
+        w_scales: ds_at,
+        row_of: row_of_at,
+        experts: ids_at,
+        out: y_at,
+        status,
+        pairs: u32_of(pairs),
+        n: u32_of(hidden),
+        k: u32_of(inter),
+        m_pad: u32_of(m_pad),
+        out_stride: u32_of(y_w),
+        num_experts: u32_of(experts),
+    }));
+    job.calls.push(Call::MoeFinalize(MoeFinalizeParams {
+        h: h_at,
+        y: y_at,
+        row_of: row_of_at,
+        weights: wts_at,
+        z: z_at,
+        gate: sg_at,
+        beta: beta_at,
+        norm: norm_at,
+        hn: hn_at,
+        status,
+        rows: u32_of(rows),
+        streams: u32_of(streams),
+        hidden: u32_of(hidden),
+        top_k: u32_of(top_k),
+        h_stride: u32_of(width),
+        y_stride: u32_of(y_w),
+        z_stride: u32_of(hidden),
+        gate_stride: 2,
+        beta_stride: u32_of(streams),
+        hn_stride: u32_of(width),
+        m_pad: u32_of(m_pad),
+        eps: EPS,
+    }));
+    job.expect("experts", ids_at, &ids);
+    job.expect("weights", wts_at, &route_w);
+    job.expect("x codes", xc_at, &x_codes);
+    job.expect("x scales", xs_at, &x_scales);
+    job.expect("gate and up", gu_at, &gu);
+    job.expect("h codes", hc_at, &h_codes);
+    job.expect("h scales", hs_at, &h_scales);
+    job.expect("expert outputs", y_at, &y);
+    job.expect("H", h_at, &bits(&h1.data));
+    let mut hn = Vec::new();
+    for r in 0..rows {
+        hn.extend(bits(&zrms_grouped(h1.row(r), &norm, hidden, EPS)));
+    }
+    job.expect("Hn", hn_at, &hn);
+    job.expect("status", status, &[0u32]);
+    job
+}
+
+/// The block output's sum alone over expert outputs that cancel: large terms of both
+/// signs around small ones, so that any order of the sum other than rank order from +0
+/// differs. The expectation is `moe`'s step 3 and 4 (`routed`, `σ`, the output) and
+/// `combine`, written out.
+pub fn moe_sum_order(g: &mut Lcg) -> Job {
+    let (rows, hidden, top_k, streams) = (5usize, 256usize, 6usize, 2usize);
+    let width = streams * hidden;
+    let m_pad = rows * top_k + 3;
+    let mut y = vec![0.0f32; m_pad * hidden];
+    for v in &mut y {
+        *v = g.bf16(4.0);
+    }
+    let row_of: Vec<i32> = (0..rows * top_k)
+        .map(|i| i32::try_from((i * 7) % (rows * top_k)).unwrap())
+        .collect();
+    for r in 0..rows {
+        for i in 0..hidden {
+            #[allow(clippy::cast_precision_loss)]
+            let big = (1u32 << (18 + (i % 8))) as f32;
+            let sign = if g.below(2) == 0 { 1.0 } else { -1.0 };
+            let at = |j: usize| usize::try_from(row_of[r * top_k + j]).unwrap() * hidden + i;
+            y[at(0)] = sign * big;
+            y[at(2)] = -sign * big;
+        }
+    }
+    let weights: Vec<f32> = (0..rows * top_k)
+        .map(|j| if j % 3 == 0 { 1.0 } else { g.bf16(1.0) })
+        .collect();
+    let z = g.bf16s(rows * hidden, 2.0);
+    let gate = g.bf16s(rows, 3.0);
+    let beta: Vec<f32> = (0..rows * streams)
+        .map(|_| bf16_round(1.0 + g.bf16(0.9)))
+        .collect();
+    let h0 = g.bf16s(rows * width, 4.0);
+    let mut out = Matrix::zeros(rows, hidden);
+    for r in 0..rows {
+        let sigma = bf16_round(sigmoid32(gate[r]));
+        for i in 0..hidden {
+            let terms: Vec<f32> = (0..top_k)
+                .map(|j| {
+                    let src = usize::try_from(row_of[r * top_k + j]).unwrap();
+                    bf16_round(y[src * hidden + i] * weights[r * top_k + j])
+                })
+                .collect();
+            let routed = bf16_round(eidola_engine_model::rounding::pinned_sum(&terms));
+            out.row_mut(r)[i] = bf16_round(routed + bf16_round(sigma * z[r * hidden + i]));
+        }
+    }
+    let mut h1 = Matrix::from_vec(rows, width, h0.clone());
+    combine(
+        &mut h1,
+        &out,
+        &Matrix::from_vec(rows, streams, beta.clone()),
+    );
+    let mut a = Arena::default();
+    let h_at = a.put(&bits(&h0));
+    let y_at = a.put(&bits(&y));
+    let row_of_at = a.put(&row_of);
+    let w_at = a.put(&weights);
+    let z_at = a.put(&bits(&z));
+    let gate_at = a.put(&bits(&gate));
+    let beta_at = a.put(&bits(&beta));
+    let status = a.put(&[0u32]);
+    let mut job = Job::new("moe, the output's sum over cancelling experts", a);
+    job.calls.push(Call::MoeFinalize(MoeFinalizeParams {
+        h: h_at,
+        y: y_at,
+        row_of: row_of_at,
+        weights: w_at,
+        z: z_at,
+        gate: gate_at,
+        beta: beta_at,
+        status,
+        rows: u32_of(rows),
+        streams: u32_of(streams),
+        hidden: u32_of(hidden),
+        top_k: u32_of(top_k),
+        h_stride: u32_of(width),
+        y_stride: u32_of(hidden),
+        z_stride: u32_of(hidden),
+        gate_stride: 1,
+        beta_stride: u32_of(streams),
+        m_pad: u32_of(m_pad),
+        eps: EPS,
+        ..MoeFinalizeParams::default()
+    }));
+    job.expect("H", h_at, &bits(&h1.data));
+    job.expect("status", status, &[0u32]);
+    job
+}
+
+/// Pairs placed past the experts' rows: each kernel leaves their rows unwritten and
+/// raises the status.
+pub fn moe_bad_pairs() -> Job {
+    let (rows, hidden, top_k, m_pad) = (2usize, 128usize, 2usize, 256usize);
+    let mut a = Arena::default();
+    let x_at = a.put(&bits(&vec![0.5f32; rows * hidden]));
+    let row_of_at = a.put(&[0i32, 300, -1, 5]);
+    let codes = a.put(&vec![0x77u8; m_pad * hidden]);
+    let scales = a.put(&vec![-1.0f32; m_pad]);
+    let status = a.put(&[0x1u32]);
+    let mut job = Job::new("moe, pairs past the rows", a);
+    job.calls.push(Call::QuantGather(QuantGatherParams {
+        x: x_at,
+        row_of: row_of_at,
+        codes,
+        scales,
+        status,
+        rows: u32_of(rows),
+        k: u32_of(hidden),
+        top_k: u32_of(top_k),
+        x_stride: u32_of(hidden),
+        m_pad: u32_of(m_pad),
+        reserved: 0,
+    }));
+    let (c, s) = act_quant_row(&vec![0.5f32; hidden]);
+    let mut want_c = vec![0x77u8; m_pad * hidden];
+    let mut want_s = vec![-1.0f32; m_pad];
+    for r in [0usize, 5] {
+        want_c[r * hidden..(r + 1) * hidden].copy_from_slice(&c);
+        want_s[r] = s[0];
+    }
+    job.expect("codes", codes, &want_c);
+    job.expect("scales", scales, &want_s);
+    job.expect("status", status, &[0x1 | STATUS_BAD_PAIR]);
+    job
+}
+
+/// Every `qwen4_moe` case.
+pub fn moe_cases(seed: u64) -> Vec<Job> {
+    let mut g = Lcg(seed);
+    let mut jobs = router(&mut g);
+    jobs.push(moe_block(&mut g, 256, 256, 12, 4, 7));
+    jobs.push(moe_block(&mut g, 2048, 512, 16, 8, 3));
+    jobs.push(moe_block(&mut g, 128, 384, 3, 3, 40));
+    jobs.push(moe_sum_order(&mut g));
+    jobs.push(moe_bad_pairs());
     jobs
 }

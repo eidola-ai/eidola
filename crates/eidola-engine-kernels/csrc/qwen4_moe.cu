@@ -1,0 +1,76 @@
+// The Qwen4 mixture of experts' kernels: the router, the quantisers of the
+// experts' inputs, the exact profile's expert GEMM, and the block output fused
+// into the residual combine and the next norm. Each entry is its body in
+// `qwen4_moe.cuh` placed on a grid; the permutation between the router and the
+// quantiser is `eidola_moe_permute` (`engine_ops.cu`). The router divides and
+// takes exponentials, and the norm a square root, so the fused multiply-adds
+// in this image's SASS are ptxas's expansions of those; its PTX holds none
+// (`tests/manifest.rs`).
+//
+// Grids (x, y):
+//
+// - `eidola_qwen4_route`: ⌈rows / 128⌉, a thread a row.
+// - `eidola_qwen4_quant_gather`: ⌈rows · k / 128 / 4⌉, a warp a (row,
+//   128-block), numbered row by row.
+// - `eidola_qwen4_swiglu_quant`: ⌈pairs · inter / 128 / 4⌉, a warp a (pair,
+//   128-block), numbered pair by pair.
+// - `eidola_qwen4_lin8_expert`: (n / 128, ⌈pairs / 8⌉), a thread an output of
+//   eight pairs.
+// - `eidola_qwen4_moe_finalize`: (streams, rows), a block a stream of a row.
+
+#include "eidola_kernel.cuh"
+#include "qwen4_moe.cuh"
+
+namespace {
+constexpr uint32_t kWarps = q4k::kBlockThreads / q4k::kWarp;
+}
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_route(const __grid_constant__ Qw4RouteParams p) {
+  q4k::route_thread(p, blockIdx.x * q4k::kBlockThreads + threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_route, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4RouteParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_quant_gather(const __grid_constant__ Qw4QuantGatherParams p) {
+  __shared__ q4k::QuantShared sh[kWarps];
+  const uint32_t w = threadIdx.x / q4k::kWarp;
+  const uint64_t item = static_cast<uint64_t>(blockIdx.x) * kWarps + w;
+  const uint32_t kb = p.k / QW_BLOCK;
+  // Uniform across the warp: the item is the warp's.
+  if (item >= static_cast<uint64_t>(p.rows) * kb) return;
+  q4k::quant_gather_item(p, static_cast<uint32_t>(item / kb), static_cast<uint32_t>(item % kb),
+                         qwk::WarpPar{}, sh[w]);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_quant_gather, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4QuantGatherParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_swiglu_quant(const __grid_constant__ Qw4SwigluQuantParams p) {
+  __shared__ q4k::QuantShared sh[kWarps];
+  const uint32_t w = threadIdx.x / q4k::kWarp;
+  const uint64_t item = static_cast<uint64_t>(blockIdx.x) * kWarps + w;
+  const uint32_t kb = p.inter / QW_BLOCK;
+  // Uniform across the warp: the item is the warp's.
+  if (item >= static_cast<uint64_t>(p.pairs) * kb) return;
+  q4k::swiglu_quant_item(p, static_cast<uint32_t>(item / kb), static_cast<uint32_t>(item % kb),
+                         qwk::WarpPar{}, sh[w]);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_swiglu_quant, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4SwigluQuantParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_lin8_expert(const __grid_constant__ Qw4Lin8ExpertParams p) {
+  q4k::lin8_expert_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_lin8_expert, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4Lin8ExpertParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kUnitThreads)
+    eidola_qwen4_moe_finalize(const __grid_constant__ Qw4MoeFinalizeParams p) {
+  __shared__ q4k::MixInShared sh;
+  q4k::moe_finalize_block(p, blockIdx.y, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize, q4k::kUnitThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MoeFinalizeParams));

@@ -219,6 +219,126 @@ pub fn dn_widen_grid(p: &DnWidenParams) -> Result<[u32; 3]> {
     items_grid(u64::from(p.heads), BLOCK_THREADS, "dn widen: heads")
 }
 
+/// Warps of a CTA of the per-block quantisers, a (row, 128-block) each.
+const QUANT_WARPS: u32 = BLOCK_THREADS / 32;
+/// Pairs a thread of the expert GEMM takes (`kExpertPairs`).
+const EXPERT_PAIRS: u32 = 8;
+const BLOCK: u32 = 128;
+
+pub fn route_grid(p: &RouteParams) -> Result<[u32; 3]> {
+    ensure(
+        p.logits != 0 && p.experts != 0 && p.weights != 0,
+        "route: null",
+    )?;
+    ensure(
+        (1..=EXPERTS_MAX).contains(&p.num_experts)
+            && (1..=TOP_K_MAX.min(p.num_experts)).contains(&p.top_k),
+        "route: experts",
+    )?;
+    ensure(
+        p.logits_stride >= p.num_experts && p.norm_topk <= 1 && p.reserved == 0,
+        "route: stride",
+    )?;
+    items_grid(u64::from(p.rows), BLOCK_THREADS, "route: rows")
+}
+
+pub fn quant_gather_grid(p: &QuantGatherParams) -> Result<[u32; 3]> {
+    ensure(
+        p.x != 0 && p.row_of != 0 && p.codes != 0 && p.scales != 0 && p.status != 0,
+        "quant gather: null",
+    )?;
+    ensure(
+        p.k > 0 && p.k.is_multiple_of(BLOCK) && p.x_stride >= p.k,
+        "quant gather: whole 128-blocks",
+    )?;
+    ensure(
+        (1..=TOP_K_MAX).contains(&p.top_k) && p.m_pad > 0 && p.reserved == 0,
+        "quant gather: pairs",
+    )?;
+    items_grid(
+        u64::from(p.rows) * u64::from(p.k / BLOCK),
+        QUANT_WARPS,
+        "quant gather: blocks",
+    )
+}
+
+pub fn swiglu_quant_grid(p: &SwigluQuantParams) -> Result<[u32; 3]> {
+    ensure(
+        p.gu != 0 && p.row_of != 0 && p.codes != 0 && p.scales != 0 && p.status != 0,
+        "swiglu quant: null",
+    )?;
+    ensure(
+        p.inter > 0
+            && p.inter.is_multiple_of(BLOCK)
+            && u64::from(p.gu_stride) >= 2 * u64::from(p.inter),
+        "swiglu quant: whole 128-blocks",
+    )?;
+    ensure(p.m_pad > 0, "swiglu quant: rows")?;
+    items_grid(
+        u64::from(p.pairs) * u64::from(p.inter / BLOCK),
+        QUANT_WARPS,
+        "swiglu quant: blocks",
+    )
+}
+
+pub fn lin8_expert_grid(p: &Lin8ExpertParams) -> Result<[u32; 3]> {
+    ensure(
+        p.a != 0
+            && p.a_scales != 0
+            && p.w != 0
+            && p.w_scales != 0
+            && p.row_of != 0
+            && p.experts != 0
+            && p.out != 0
+            && p.status != 0,
+        "lin8 expert: null",
+    )?;
+    ensure(
+        p.n > 0
+            && p.k > 0
+            && p.n.is_multiple_of(BLOCK)
+            && p.k.is_multiple_of(BLOCK)
+            && p.out_stride >= p.n,
+        "lin8 expert: whole 128-blocks",
+    )?;
+    ensure(p.m_pad > 0 && p.num_experts > 0, "lin8 expert: rows")?;
+    rows_grid(p.n / BLOCK, p.pairs.div_ceil(EXPERT_PAIRS))
+}
+
+pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
+    ensure(
+        p.h != 0
+            && p.y != 0
+            && p.row_of != 0
+            && p.weights != 0
+            && p.z != 0
+            && p.gate != 0
+            && p.beta != 0
+            && p.status != 0,
+        "moe finalize: null",
+    )?;
+    let w = width(p.streams, p.hidden, "moe finalize: widths")?;
+    ensure(
+        p.h_stride >= w
+            && p.y_stride >= p.hidden
+            && p.z_stride >= p.hidden
+            && p.gate_stride >= 1
+            && p.beta_stride >= p.streams,
+        "moe finalize: strides",
+    )?;
+    ensure(
+        (1..=TOP_K_MAX).contains(&p.top_k) && p.m_pad > 0,
+        "moe finalize: pairs",
+    )?;
+    if p.hn != 0 {
+        ensure(
+            p.norm != 0 && p.hn_stride >= w && eps_ok(p.eps),
+            "moe finalize: norm",
+        )?;
+    }
+    rows_grid(p.streams, p.rows)
+}
+
 /// Whether a grid launches anything: a launch over no rows is none.
 fn empty(grid: [u32; 3], rows: u32) -> bool {
     rows == 0 || grid.contains(&0)
@@ -283,6 +403,57 @@ impl Qwen4Ops {
     }
 }
 
+/// The `qwen4_moe` image on a device: the router, the experts' quantisers and exact GEMM,
+/// and the block output's sum into the residual streams.
+pub struct Qwen4Moe {
+    _module: KernelModule,
+    route: Kernel,
+    quant_gather: Kernel,
+    swiglu_quant: Kernel,
+    lin8_expert: Kernel,
+    moe_finalize: Kernel,
+}
+
+impl Qwen4Moe {
+    pub const IMAGE: &'static str = "qwen4_moe";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4Moe> {
+        Qwen4Moe::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4Moe> {
+        let i = Self::IMAGE;
+        Ok(Qwen4Moe {
+            route: bound::<RouteParams>(&m, i, "eidola_qwen4_route", BLOCK_THREADS)?,
+            quant_gather: bound::<QuantGatherParams>(
+                &m,
+                i,
+                "eidola_qwen4_quant_gather",
+                BLOCK_THREADS,
+            )?,
+            swiglu_quant: bound::<SwigluQuantParams>(
+                &m,
+                i,
+                "eidola_qwen4_swiglu_quant",
+                BLOCK_THREADS,
+            )?,
+            lin8_expert: bound::<Lin8ExpertParams>(
+                &m,
+                i,
+                "eidola_qwen4_lin8_expert",
+                BLOCK_THREADS,
+            )?,
+            moe_finalize: bound::<MoeFinalizeParams>(
+                &m,
+                i,
+                "eidola_qwen4_moe_finalize",
+                UNIT_THREADS,
+            )?,
+            _module: m,
+        })
+    }
+}
+
 macro_rules! launcher {
     ($(#[$doc:meta])* $name:ident, $kernel:ident, $params:ty, $grid:ident, $rows:expr) => {
         $(#[$doc])*
@@ -329,6 +500,24 @@ impl Qwen4Ops {
     launcher!(
         /// The DeltaNet's gate parameters widened to f32.
         dn_widen, dn_widen, DnWidenParams, dn_widen_grid, |p| p.heads);
+}
+
+impl Qwen4Moe {
+    launcher!(
+        /// The router over rows `0 .. p.rows`.
+        route, route, RouteParams, route_grid, |p| p.rows);
+    launcher!(
+        /// The experts' input quantised into its pairs' rows.
+        quant_gather, quant_gather, QuantGatherParams, quant_gather_grid, |p| p.rows);
+    launcher!(
+        /// The experts' SwiGLU, quantised.
+        swiglu_quant, swiglu_quant, SwigluQuantParams, swiglu_quant_grid, |p| p.pairs);
+    launcher!(
+        /// The exact profile's expert GEMM over the pairs.
+        lin8_expert, lin8_expert, Lin8ExpertParams, lin8_expert_grid, |p| p.pairs);
+    launcher!(
+        /// The block output summed into the residual streams, and their next norm.
+        moe_finalize, moe_finalize, MoeFinalizeParams, moe_finalize_grid, |p| p.rows);
 }
 
 #[cfg(test)]
@@ -403,6 +592,45 @@ mod tests {
             reserved: 0,
         };
         assert_eq!(dn_norm_grid(&norm).unwrap(), [24, 1, 1]);
+        let route = RouteParams {
+            logits: 1,
+            experts: 2,
+            weights: 3,
+            rows: 300,
+            num_experts: 256,
+            top_k: 8,
+            logits_stride: 256,
+            norm_topk: 1,
+            reserved: 0,
+        };
+        assert_eq!(route_grid(&route).unwrap(), [3, 1, 1]);
+        assert!(route_grid(&RouteParams { top_k: 17, ..route }).is_err());
+        assert!(
+            route_grid(&RouteParams {
+                num_experts: 257,
+                logits_stride: 257,
+                ..route
+            })
+            .is_err()
+        );
+        let expert = Lin8ExpertParams {
+            a: 1,
+            a_scales: 2,
+            w: 3,
+            w_scales: 4,
+            row_of: 5,
+            experts: 6,
+            out: 7,
+            status: 8,
+            pairs: 17,
+            n: 1024,
+            k: 2048,
+            m_pad: 4096,
+            out_stride: 1024,
+            num_experts: 256,
+        };
+        assert_eq!(lin8_expert_grid(&expert).unwrap(), [8, 3, 1]);
+        assert!(lin8_expert_grid(&Lin8ExpertParams { k: 2000, ..expert }).is_err());
         assert!(dn_norm_grid(&DnNormParams { v_dim: 129, ..norm }).is_err());
     }
 }

@@ -530,20 +530,33 @@ fn qwen_kernels_fuse_nothing() {
 #[test]
 fn qwen4_kernels_fuse_nothing() {
     let manifest = Manifest::embedded();
-    let images: [(&str, bool, &[&str]); 1] = [(
-        "qwen4_ops",
-        true,
-        &[
-            "eidola_qwen4_dn_norm",
-            "eidola_qwen4_dn_widen",
-            "eidola_qwen4_mix_act",
-            "eidola_qwen4_mix_in",
-            "eidola_qwen4_mix_out",
-            "eidola_qwen4_ngram_gate",
-            "eidola_qwen4_ngram_gather",
-            "eidola_qwen4_ngram_inject",
-        ],
-    )];
+    let images: [(&str, bool, &[&str]); 2] = [
+        (
+            "qwen4_ops",
+            true,
+            &[
+                "eidola_qwen4_dn_norm",
+                "eidola_qwen4_dn_widen",
+                "eidola_qwen4_mix_act",
+                "eidola_qwen4_mix_in",
+                "eidola_qwen4_mix_out",
+                "eidola_qwen4_ngram_gate",
+                "eidola_qwen4_ngram_gather",
+                "eidola_qwen4_ngram_inject",
+            ],
+        ),
+        (
+            "qwen4_moe",
+            true,
+            &[
+                "eidola_qwen4_lin8_expert",
+                "eidola_qwen4_moe_finalize",
+                "eidola_qwen4_quant_gather",
+                "eidola_qwen4_route",
+                "eidola_qwen4_swiglu_quant",
+            ],
+        ),
+    ];
     for arch in ["sm_100a", "sm_103a", "sm_100f"] {
         for (name, divides, entries) in images {
             let cubin = manifest

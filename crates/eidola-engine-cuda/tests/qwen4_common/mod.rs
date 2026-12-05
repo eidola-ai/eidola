@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 
 use eidola_engine_cuda::launch::dptr;
 use eidola_engine_cuda::qwen4::abi::*;
-use eidola_engine_cuda::qwen4::kernels::{self as k, Qwen4Ops};
+use eidola_engine_cuda::qwen4::kernels::{self as k, Qwen4Moe, Qwen4Ops};
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 
 /// The address a job's parameters give its buffer's first byte.
@@ -35,6 +35,11 @@ pub enum Call {
     MixOut(MixOutParams),
     DnNorm(DnNormParams),
     DnWiden(DnWidenParams),
+    Route(RouteParams),
+    QuantGather(QuantGatherParams),
+    SwigluQuant(SwigluQuantParams),
+    Lin8Expert(Lin8ExpertParams),
+    MoeFinalize(MoeFinalizeParams),
 }
 
 fn at(a: u64, from: u64, to: u64) -> u64 {
@@ -53,6 +58,11 @@ impl Call {
             Call::MixOut(p) => k::mix_out_grid(p),
             Call::DnNorm(p) => k::dn_norm_grid(p),
             Call::DnWiden(p) => k::dn_widen_grid(p),
+            Call::Route(p) => k::route_grid(p),
+            Call::QuantGather(p) => k::quant_gather_grid(p),
+            Call::SwigluQuant(p) => k::swiglu_quant_grid(p),
+            Call::Lin8Expert(p) => k::lin8_expert_grid(p),
+            Call::MoeFinalize(p) => k::moe_finalize_grid(p),
         }
         .unwrap_or_else(|e| panic!("{self:?}: {e}"))
     }
@@ -71,6 +81,11 @@ impl Call {
             Call::MixOut(x) => ("qwen4_host_mix_out", p(x)),
             Call::DnNorm(x) => ("qwen4_host_dn_norm", p(x)),
             Call::DnWiden(x) => ("qwen4_host_dn_widen", p(x)),
+            Call::Route(x) => ("qwen4_host_route", p(x)),
+            Call::QuantGather(x) => ("qwen4_host_quant_gather", p(x)),
+            Call::SwigluQuant(x) => ("qwen4_host_swiglu_quant", p(x)),
+            Call::Lin8Expert(x) => ("qwen4_host_lin8_expert", p(x)),
+            Call::MoeFinalize(x) => ("qwen4_host_moe_finalize", p(x)),
         }
     }
 
@@ -143,6 +158,52 @@ impl Call {
                 dt_bias: m(p.dt_bias),
                 exp_a_log: m(p.exp_a_log),
                 dt_bias_f32: m(p.dt_bias_f32),
+                ..p
+            }),
+            Call::Route(p) => Call::Route(RouteParams {
+                logits: m(p.logits),
+                experts: m(p.experts),
+                weights: m(p.weights),
+                ..p
+            }),
+            Call::QuantGather(p) => Call::QuantGather(QuantGatherParams {
+                x: m(p.x),
+                row_of: m(p.row_of),
+                codes: m(p.codes),
+                scales: m(p.scales),
+                status: m(p.status),
+                ..p
+            }),
+            Call::SwigluQuant(p) => Call::SwigluQuant(SwigluQuantParams {
+                gu: m(p.gu),
+                row_of: m(p.row_of),
+                codes: m(p.codes),
+                scales: m(p.scales),
+                status: m(p.status),
+                ..p
+            }),
+            Call::Lin8Expert(p) => Call::Lin8Expert(Lin8ExpertParams {
+                a: m(p.a),
+                a_scales: m(p.a_scales),
+                w: m(p.w),
+                w_scales: m(p.w_scales),
+                row_of: m(p.row_of),
+                experts: m(p.experts),
+                out: m(p.out),
+                status: m(p.status),
+                ..p
+            }),
+            Call::MoeFinalize(p) => Call::MoeFinalize(MoeFinalizeParams {
+                h: m(p.h),
+                y: m(p.y),
+                row_of: m(p.row_of),
+                weights: m(p.weights),
+                z: m(p.z),
+                gate: m(p.gate),
+                beta: m(p.beta),
+                norm: m(p.norm),
+                hn: m(p.hn),
+                status: m(p.status),
                 ..p
             }),
         }
@@ -399,6 +460,7 @@ pub fn setup(test: &str) -> Option<Setup> {
 pub struct Ops {
     pub arch: ImageArch,
     pub ops: Qwen4Ops,
+    pub moe: Qwen4Moe,
 }
 
 impl Ops {
@@ -410,6 +472,7 @@ impl Ops {
         Ops {
             arch,
             ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
+            moe: Qwen4Moe::from_module(module(Qwen4Moe::IMAGE)).unwrap(),
         }
     }
 
@@ -419,7 +482,7 @@ impl Ops {
     ///
     /// The call's arrays must be live device memory holding what its parameters say.
     pub unsafe fn launch(&self, gpu: &Gpu, call: &Call) {
-        let o = &self.ops;
+        let (o, e) = (&self.ops, &self.moe);
         // SAFETY: the caller's contract.
         unsafe {
             match call {
@@ -431,6 +494,11 @@ impl Ops {
                 Call::MixOut(p) => o.mix_out(gpu, p),
                 Call::DnNorm(p) => o.dn_norm(gpu, p),
                 Call::DnWiden(p) => o.dn_widen(gpu, p),
+                Call::Route(p) => e.route(gpu, p),
+                Call::QuantGather(p) => e.quant_gather(gpu, p),
+                Call::SwigluQuant(p) => e.swiglu_quant(gpu, p),
+                Call::Lin8Expert(p) => e.lin8_expert(gpu, p),
+                Call::MoeFinalize(p) => e.moe_finalize(gpu, p),
             }
         }
         .unwrap_or_else(|e| panic!("{call:?}: {e}"));

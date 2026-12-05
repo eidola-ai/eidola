@@ -18,3 +18,16 @@ fn qwen4_ops_kernels_equal_the_model_crate_on_the_device() {
         println!("{arch:?}: {} qwen4_ops jobs match", jobs.len());
     }
 }
+
+#[test]
+fn qwen4_moe_kernels_equal_the_model_crate_on_the_device() {
+    let Some(su) = setup("qwen4_moe_kernels_equal_the_model_crate_on_the_device") else {
+        return;
+    };
+    let jobs = cases::moe_cases(0x40e);
+    for &arch in &su.archs {
+        let ops = Ops::load(&su.gpu, &su.dir, arch);
+        run_on_device(&su.gpu, &ops, &jobs);
+        println!("{arch:?}: {} qwen4_moe jobs match", jobs.len());
+    }
+}
