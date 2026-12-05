@@ -619,6 +619,52 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
         jobs.push(job);
     }
 
+    // The final mixer: no injection weight, so no β columns and no β output.
+    {
+        let fw = MixerWeights {
+            norm: w.norm.clone(),
+            down: bf16_matrix(rank, width, &down),
+            up: bf16_matrix(width, rank, &up),
+            inject: None,
+        };
+        let fin = mix(&fw, &h, hidden, EPS);
+        assert_eq!(fin.beta.cols, 0);
+        let mut a = Arena::default();
+        let x_at = a.put(&strided_bits(&dn.data, rank, rank + 4));
+        let a_at = a.put(&vec![0x2222u16; rows * rank]);
+        let u_at = a.put(&strided_bits(&u.data, width, width + 2));
+        let hn_at = a.put(&bits(&hn.data));
+        let xo = a.put(&vec![0x4444u16; rows * hidden]);
+        let act = MixActParams {
+            x: x_at,
+            a: a_at,
+            rows: u32_of(rows),
+            rank: u32_of(rank),
+            inject: 0,
+            streams: u32_of(streams),
+            x_stride: u32_of(rank + 4),
+            a_stride: u32_of(rank),
+            ..MixActParams::default()
+        };
+        let out = MixOutParams {
+            u: u_at,
+            hn: hn_at,
+            x: xo,
+            rows: u32_of(rows),
+            streams: u32_of(streams),
+            hidden: u32_of(hidden),
+            u_stride: u32_of(width + 2),
+            hn_stride: u32_of(width),
+            x_stride: u32_of(hidden),
+        };
+        let mut job = Job::new(format!("{label}: the final mixer, without injection"), a);
+        job.calls.push(Call::MixAct(act));
+        job.calls.push(Call::MixOut(out));
+        job.expect("a", a_at, &a_want);
+        job.expect("x", xo, &bits(&fin.x.data));
+        jobs.push(job);
+    }
+
     // Steps 2 and 5 from a split GEMM's partial sums.
     {
         let splits = 3;

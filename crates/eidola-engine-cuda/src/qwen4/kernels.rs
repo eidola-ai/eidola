@@ -159,9 +159,10 @@ pub fn mix_in_grid(p: &MixInParams) -> Result<[u32; 3]> {
 }
 
 pub fn mix_act_grid(p: &MixActParams) -> Result<[u32; 3]> {
-    ensure(p.a != 0 && p.beta != 0, "mix act: null")?;
+    // The final mixers have no injection: no β columns and no β output.
+    ensure(p.a != 0 && (p.inject == 0 || p.beta != 0), "mix act: null")?;
     ensure(
-        (1..=STREAMS_MAX).contains(&p.streams) && p.rank > 0 && p.inject > 0,
+        (1..=STREAMS_MAX).contains(&p.streams) && p.rank > 0,
         "mix act: widths",
     )?;
     let width = p
