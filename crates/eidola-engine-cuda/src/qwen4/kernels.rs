@@ -449,8 +449,7 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
             && p.table_stride > 0
             && p.score_stride > 0
             && p.root.is_finite()
-            && p.root > 0.0
-            && p.reserved == 0,
+            && p.root > 0.0,
         "index score: geometry",
     )?;
     rows_grid(score_ctas(p.heads, p.score_stride, p.rows), p.rows)
@@ -597,6 +596,8 @@ impl Qwen4Ops {
 
     pub fn from_module(m: KernelModule) -> Result<Qwen4Ops> {
         let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
         Ok(Qwen4Ops {
             ngram_gather: bound::<NgramGatherParams>(
                 &m,
@@ -643,6 +644,8 @@ impl Qwen4Moe {
 
     pub fn from_module(m: KernelModule) -> Result<Qwen4Moe> {
         let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
         Ok(Qwen4Moe {
             route: bound::<RouteParams>(&m, i, "eidola_qwen4_route", ROUTE_THREADS)?,
             quant_gather: bound::<QuantGatherParams>(
@@ -697,6 +700,8 @@ impl Qwen4Index {
 
     pub fn from_module(m: KernelModule) -> Result<Qwen4Index> {
         let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
         Ok(Qwen4Index {
             index_raw: bound::<IndexKeyParams>(&m, i, "eidola_qwen4_index_raw", BLOCK_THREADS)?,
             index_compress: bound::<IndexKeyParams>(
@@ -997,7 +1002,7 @@ mod tests {
             group: 4,
             score_stride: 1000,
             root: 128f32.sqrt(),
-            reserved: 0,
+            budget: 0,
         };
         // Four heads: four groups a block; 250 blocks cover 1,000 groups, under the
         // launch's 1,024 at 7 rows (147 a row); at 300 rows four a row.

@@ -313,14 +313,28 @@ DS_DEV void moe_finalize_block(const Qw4MoeFinalizeParams& p, uint32_t row, cons
   for (uint32_t s0 = 0; s0 < p.streams; s0 += group) {
     const uint32_t g = ds::min_u32(group, p.streams - s0);
     const uint64_t w0 = static_cast<uint64_t>(s0) * n;
+    // `kMixBatch` elements a thread at a time, every load ahead of the stores.
     par.run([&](uint32_t t) {
       uint16_t* h = p.h + static_cast<uint64_t>(row) * p.h_stride + w0;
       const uint16_t* beta = p.beta + static_cast<uint64_t>(row) * p.beta_stride + s0;
-      for (uint32_t x = t; x < g * n; x += T) {
-        const float y = value(sh.y[x % n]);
-        const uint16_t v = store(ds::bf16_round(value(h[x]) + ds::bf16_round(y * value(beta[x / n]))));
-        h[x] = v;
-        sh.row[x] = v;
+      for (uint32_t x0 = t; x0 < g * n; x0 += T * kMixBatch) {
+        uint16_t hv[kMixBatch];
+        uint16_t bv[kMixBatch];
+        for (uint32_t b = 0; b < kMixBatch; ++b) {
+          const uint32_t x = x0 + b * T;
+          if (x < g * n) {
+            hv[b] = h[x];
+            bv[b] = beta[x / n];
+          }
+        }
+        for (uint32_t b = 0; b < kMixBatch; ++b) {
+          const uint32_t x = x0 + b * T;
+          if (x >= g * n) continue;
+          const float y = value(sh.y[x % n]);
+          const uint16_t v = store(ds::bf16_round(value(hv[b]) + ds::bf16_round(y * value(bv[b]))));
+          h[x] = v;
+          sh.row[x] = v;
+        }
       }
     });
     if (p.hn == nullptr) continue;

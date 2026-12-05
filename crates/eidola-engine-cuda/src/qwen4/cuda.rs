@@ -37,6 +37,22 @@ struct Fast {
     _modules: Vec<KernelModule>,
 }
 
+/// Qwen4's build of the f32 BF16 GEMM ([`GemmKind::Bf16`] and its splits): the shared
+/// instance, waiting on the grids before it, so that, as every CUTLASS GEMM Qwen4 runs,
+/// it is a programmatic dependent launch ([`Gemm::dependent_from_module`]).
+pub const BF16_IMAGE: &str = "qwen4_cutlass_bf16_gemm";
+
+/// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
+/// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
+pub const DEPENDENT_IMAGES: [&str; 6] = [
+    "qwen4_ops",
+    "qwen4_moe",
+    "qwen4_index",
+    BF16_IMAGE,
+    "cutlass_bf16_gemm_bf16out",
+    "cutlass_fp8_blockwise_grouped",
+];
+
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
 /// images, each loaded and verified.
 pub fn open(ordinal: usize, dir: &KernelDir) -> Result<CudaDevice> {
@@ -51,13 +67,16 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
     let fast = match profile {
         QwenProfile::Exact => None,
         QwenProfile::Fast => {
-            let f32_out = KernelModule::load(gpu, dir, GemmKind::Bf16.kernel().0)?;
+            let f32_out = KernelModule::load(gpu, dir, BF16_IMAGE)?;
             let bf16_out = KernelModule::load(gpu, dir, GemmKind::Bf16Out.kernel().0)?;
             let grouped = KernelModule::load(gpu, dir, GROUPED_KERNEL.0)?;
+            let dep = |kind: GemmKind, m: &KernelModule, image: &str| {
+                Gemm::dependent_from_module(kind, m, image)
+            };
             Some(Fast {
-                bf16: Gemm::from_module(GemmKind::Bf16, &f32_out)?,
-                bf16_out: Gemm::from_module(GemmKind::Bf16Out, &bf16_out)?,
-                bf16_split: Gemm::from_module(GemmKind::Bf16Split(1), &f32_out)?,
+                bf16: dep(GemmKind::Bf16, &f32_out, BF16_IMAGE)?,
+                bf16_out: dep(GemmKind::Bf16Out, &bf16_out, GemmKind::Bf16Out.kernel().0)?,
+                bf16_split: dep(GemmKind::Bf16Split(1), &f32_out, BF16_IMAGE)?,
                 grouped: GroupedGemm::from_module(&grouped)?,
                 permute: EngineOps::load(gpu, dir)?,
                 _modules: vec![f32_out, bf16_out, grouped],
@@ -195,7 +214,9 @@ impl Qwen4Kernels for CudaDevice {
     /// grouped GEMM.
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
         let f = fast(self)?;
-        let p = groups_params(&[(g.gemm, g.arrays)], g.ends, g.status, g.num_experts)?;
+        let mut gemms = vec![(g.gemm, g.arrays)];
+        gemms.extend(g.then);
+        let p = groups_params(&gemms, g.ends, g.status, g.num_experts)?;
         let args = GroupedArgs {
             groups: g.num_experts,
             arrays: g.arrays,
@@ -204,7 +225,9 @@ impl Qwen4Kernels for CudaDevice {
         // SAFETY: the caller's arrays scratch holds `num_experts` groups' arrays; the
         // groups name the caller's operands over their placed rows.
         unsafe {
-            images(self)?.moe.moe_groups(self.gpu(), &p)?;
+            if !g.written {
+                images(self)?.moe.moe_groups(self.gpu(), &p)?;
+            }
             f.grouped.launch(self.gpu(), &args)
         }
     }
@@ -239,5 +262,29 @@ impl Qwen4Kernels for CudaDevice {
             unsafe { x.attend_pages(self.gpu(), &p.params(first, chunk.min(p.rows - first)))? };
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eidola_engine_kernels::Manifest;
+
+    /// Every image Qwen4 launches as a programmatic dependent launch waits on the grids
+    /// before it, on every target.
+    #[test]
+    fn dependent_images_wait_on_their_grids() {
+        let manifest = Manifest::embedded();
+        for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+            for image in DEPENDENT_IMAGES {
+                let cubin = manifest.cubin(image, arch).expect("cubin");
+                assert!(
+                    cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+                    "{image} {arch}"
+                );
+            }
+        }
+        assert_eq!(GROUPED_KERNEL.0, DEPENDENT_IMAGES[5]);
+        assert_eq!(GemmKind::Bf16Out.kernel().0, DEPENDENT_IMAGES[4]);
     }
 }

@@ -1750,7 +1750,7 @@ fn index_chain(
             group: u32_of(group),
             score_stride: u32_of(score_stride),
             root,
-            reserved: 0,
+            budget: u32_of(ig.budget),
         }));
         calls.push(Call::IndexSelect(IndexSelectParams {
             scores: scores_at,
@@ -1778,7 +1778,10 @@ fn index_chain(
                 dim,
                 n,
             );
-            scores[r * score_stride..r * score_stride + n].copy_from_slice(&s);
+            // A dense row (its complete groups within the budget) is not scored.
+            if n > ig.budget {
+                scores[r * score_stride..r * score_stride + n].copy_from_slice(&s);
+            }
             let want = groups_of(&sel[r], group);
             let chosen: Vec<usize> = want
                 .iter()
@@ -2317,7 +2320,7 @@ pub fn index_unmapped(g: &mut Lcg) -> Job {
         group: u32_of(group),
         score_stride: 4,
         root: 128f32.sqrt(),
-        reserved: 0,
+        budget: 0,
     }));
     // Row 0 (position 11) writes nothing: its block is unmapped. Row 1 (position 3)
     // writes its raw key at slot 3 and closes group 0.

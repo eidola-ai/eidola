@@ -220,6 +220,9 @@ DS_FN float mix_source(const Qw4MixInParams& p, uint32_t row, uint32_t i) {
 }
 
 // Block (row, stream `s`).
+// Elements a thread loads before it stores any (`mix_in_block`, `moe_finalize_block`).
+constexpr uint32_t kMixBatch = 8;
+
 template <class P>
 DS_DEV void mix_in_block(const Qw4MixInParams& p, uint32_t row, uint32_t s, const P& par,
                          MixInShared& sh) {
@@ -228,16 +231,29 @@ DS_DEV void mix_in_block(const Qw4MixInParams& p, uint32_t row, uint32_t s, cons
   uint16_t* h = p.h + static_cast<uint64_t>(row) * p.h_stride + w0;
   const bool combine = p.source != QW4_MIX_NONE;
   constexpr uint32_t T = kUnitThreads;
+  // A thread's elements `kMixBatch` at a time: every load of a batch ahead of its
+  // stores, which the compiler would otherwise order after the previous store to `h`.
   par.run([&](uint32_t t) {
     const float beta = combine ? value(p.beta[static_cast<uint64_t>(row) * p.beta_stride + s]) : 0.0f;
-    for (uint32_t i = t; i < n; i += T) {
-      uint16_t x = h[i];
-      if (combine) {
-        const float y = mix_source(p, row, i);
-        x = store(ds::bf16_round(value(x) + ds::bf16_round(y * beta)));
-        h[i] = x;
+    for (uint32_t i0 = t; i0 < n; i0 += T * kMixBatch) {
+      uint16_t x[kMixBatch];
+      float y[kMixBatch];
+      for (uint32_t b = 0; b < kMixBatch; ++b) {
+        const uint32_t i = i0 + b * T;
+        if (i < n) {
+          x[b] = h[i];
+          y[b] = combine ? mix_source(p, row, i) : 0.0f;
+        }
       }
-      sh.row[i] = x;
+      for (uint32_t b = 0; b < kMixBatch; ++b) {
+        const uint32_t i = i0 + b * T;
+        if (i >= n) continue;
+        if (combine) {
+          x[b] = store(ds::bf16_round(value(x[b]) + ds::bf16_round(y[b] * beta)));
+          h[i] = x[b];
+        }
+        sh.row[i] = x[b];
+      }
     }
   });
   if (p.hn == nullptr) return;

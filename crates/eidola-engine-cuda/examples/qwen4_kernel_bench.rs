@@ -27,6 +27,11 @@
 //!   the same size (128 gate parameters widened), launched as Qwen4 launches every
 //!   kernel, with programmatic dependent launch (`"pdl":true`).
 //!
+//! - `gemm_chain`: 80 dependent one-row f32 BF16 GEMMs a graph, the shared instance
+//!   launched plainly (`"pdl":false`) against Qwen4's build launched as a programmatic
+//!   dependent launch (`"pdl":true`), alone and each after a small Qwen4 kernel
+//!   (`"between":"dn_widen"`), so that a launch's prologue overlapping the kernel before
+//!   it shows ([`gemm_chain`]);
 //! - `q4_route`, `q4_moe_finalize`, `q4_index_score`, `q4_index_select`, `q4_list_pages`
 //!   and `q4_gemm_bf16` (each BF16 projection shape of a layer): Qwen4's own kernels at
 //!   1, 64 and 256 rows (the GEMMs also 16), each launch inside a replayed graph
@@ -53,7 +58,7 @@ use eidola_engine_cuda::memory::{DeviceMemory, GpuMemory};
 use eidola_engine_cuda::mimo::attention::{
     AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
 };
-use eidola_engine_cuda::mimo::gemm::GemmKind;
+use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind};
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen::abi::LinearParams;
 use eidola_engine_cuda::qwen::abi::WidenParams;
@@ -62,6 +67,7 @@ use eidola_engine_cuda::qwen::kernels::QwenKernels;
 use eidola_engine_cuda::qwen4::abi::{
     DnWidenParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams, RouteParams,
 };
+use eidola_engine_cuda::qwen4::cuda::BF16_IMAGE;
 use eidola_engine_cuda::qwen4::cutlass::bf16_kind;
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
@@ -136,6 +142,7 @@ fn main() {
     let dir = KernelDir::new(dir);
     launch_chain(&dir, if quick { 3 } else { 20 });
     qwen4_kernels(&dir, if quick { 3 } else { 20 });
+    gemm_chain(&dir, if quick { 3 } else { 20 });
     let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
     let ops = KernelModule::load(&gpu, &dir, OPS_IMAGE).unwrap_or_else(|e| fail(e));
     let rec = KernelModule::load(&gpu, &dir, REC_IMAGE).unwrap_or_else(|e| fail(e));
@@ -669,7 +676,7 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             group,
             score_stride: groups,
             root: (dim as f32).sqrt(),
-            reserved: 0,
+            budget,
         };
         // SAFETY: each row's table, blocks, query and scores.
         let us = replayed(&q4, it, 20, &mut |_| {
@@ -783,6 +790,74 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
                 "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"rows\":{rows},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
                 w_bytes as f64 / 6.5e6
             );
+        }
+    }
+}
+
+/// Chains of one-row GEMMs, 80 a graph: per launch, the shared f32 BF16 instance
+/// launched plainly and Qwen4's build of it launched dependent, at three weight shapes
+/// (each launch its own weight copy, out of cache), alone and after a small Qwen4 kernel
+/// each.
+fn gemm_chain(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let shared =
+        KernelModule::load(gpu, dir, GemmKind::Bf16.kernel().0).unwrap_or_else(|e| fail(e));
+    let own = KernelModule::load(gpu, dir, BF16_IMAGE).unwrap_or_else(|e| fail(e));
+    let plain = Gemm::from_module(GemmKind::Bf16, &shared).unwrap_or_else(|e| fail(e));
+    let dependent =
+        Gemm::dependent_from_module(GemmKind::Bf16, &own, BF16_IMAGE).unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &q4,
+        keep: Vec::new(),
+    };
+    let pool_bytes = 320usize << 20;
+    let pool = a.noise(pool_bytes, 41);
+    let x = a.noise(8192 * 2, 42);
+    let out = a.zeroed(8192 * 4);
+    let wp = DnWidenParams {
+        a_log: a.noise(128 * 2, 43),
+        dt_bias: a.noise(128 * 2, 44),
+        exp_a_log: a.zeroed(128 * 4),
+        dt_bias_f32: a.zeroed(128 * 4),
+        heads: 128,
+        reserved: 0,
+    };
+    let ok = |r: eidola_engine_cuda::Result<()>| r.unwrap_or_else(|e| fail(e));
+    for (name, n, k) in [
+        ("mixer_out", 8192u32, 256u32),
+        ("shared_down", 2048, 512),
+        ("moe_in", 1288, 2048),
+    ] {
+        let w_bytes = (n as usize * k as usize * 2).next_multiple_of(256);
+        let copies = pool_bytes / w_bytes;
+        for (pdl, gemm) in [(false, &plain), (true, &dependent)] {
+            for between in [false, true] {
+                let us = replayed(&q4, it, 80, &mut |i| {
+                    let args = GemmArgs {
+                        m: 1,
+                        n,
+                        k,
+                        a: x,
+                        b: pool + ((i % copies) * w_bytes) as u64,
+                        d: out,
+                        sfa: 0,
+                        sfb: 0,
+                        alpha: 1.0,
+                    };
+                    if between {
+                        // SAFETY: 128 values of each widened.
+                        ok(unsafe { q4.q4_dn_widen(&wp) });
+                    }
+                    // SAFETY: one row of x, a weight copy inside the pool, one row out.
+                    ok(unsafe { gemm.launch(gpu, &args) });
+                });
+                let between = if between { "dn_widen" } else { "none" };
+                println!(
+                    "{{\"bench\":\"gemm_chain\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"pdl\":{pdl},\"between\":\"{between}\",\"us_per_gemm\":{us:.2}}}"
+                );
+            }
         }
     }
 }

@@ -5,7 +5,7 @@
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
-//!         [--max-model-len N] [--kv-blocks N] [--state-buffers N]
+//!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--layers N]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -36,7 +36,10 @@
 //! tables a step builds. Prompts come from `--prompts` (`{"b": [[ids]],
 //! "conversations": [{"first": [ids], "later": [[ids]]}]}`, text tokenised as the
 //! reference's runs were: acceptance of drafts depends on the text), else seeded random
-//! ids below the model's vocabulary. One executor and engine serve every concurrency in
+//! ids below the model's vocabulary. `--layers N` keeps only the checkpoint's first `N`
+//! layers (the model crate's truncation): the step's cost a layer of each kind, from runs
+//! at counts that differ by one layer of that kind (the fourth is the first attention
+//! layer), its tokens meaningless. One executor and engine serve every concurrency in
 //! turn. Each run is one JSON line: output and input tokens per second, the time to the
 //! first token, the decode rate per stream, the drafted tokens per step, the steps each
 //! path ran, and the CUDA executor's graph captures and steps that fit a rung but ran
@@ -221,6 +224,7 @@ struct Bench {
     prompts: Option<serde_json::Value>,
     vocab: u32,
     out: PathBuf,
+    layers: Option<usize>,
 }
 
 fn ids_of(v: &serde_json::Value) -> Vec<u32> {
@@ -402,7 +406,7 @@ fn serve<E: Executor>(
         let mut line = json!({
             "workload": b.workload, "executor": b.executor, "profile": b.profile.name(),
             "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
-            "step_tokens": b.step_tokens, "max_model_len": b.max_model_len,
+            "step_tokens": b.step_tokens, "max_model_len": b.max_model_len, "layers": b.layers,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
             "wall_seconds": wall, "output_tokens": output, "input_tokens": input,
             "output_tokens_per_second": output as f64 / wall,
@@ -437,7 +441,7 @@ fn main() {
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
-             [--state-buffers N]",
+             [--state-buffers N] [--layers N]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -508,7 +512,13 @@ fn main() {
 
     let t = Instant::now();
     let store = Arc::new(WeightSet::open_dir(&ckpt).unwrap_or_else(|e| fail(e)));
-    let cfg = config_of(&store).unwrap_or_else(|e| fail(e));
+    let layers: Option<usize> = opt
+        .get("layers")
+        .map(|s| s.parse().unwrap_or_else(|_| fail("layers")));
+    let mut cfg = config_of(&store).unwrap_or_else(|e| fail(e));
+    if let Some(n) = layers {
+        cfg = cfg.truncated(n).unwrap_or_else(|e| fail(e));
+    }
     let vocab = u32::try_from(cfg.vocab_size).unwrap_or_else(|_| fail("vocabulary"));
     let model = Arc::new(Qwen4Model::new(
         Qwen4Weights::load(store, cfg).unwrap_or_else(|e| fail(e)),
@@ -548,6 +558,7 @@ fn main() {
         prompts,
         vocab,
         out,
+        layers,
     };
     if executor == "cuda" {
         let blocks = kv_gb * 1e9 / block_bytes(&model, block_size, draft > 0) as f64;

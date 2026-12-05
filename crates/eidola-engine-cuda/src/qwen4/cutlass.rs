@@ -11,10 +11,10 @@ use crate::{CudaError, Result};
 
 /// The BF16 projections whose f32 parts their consumer sums in split order, by
 /// weight shape `(n, k)`, and their splits: the attention and DeltaNet output
-/// projections (`[2048, 4096]`), the mixer's stacked down‖inject
-/// (`[260, 8192]`), and the shared expert's down (`[2048, 512]`).
-pub const BF16_SPLITS: [((u32, u32), u32); 3] =
-    [((2048, 4096), 4), ((260, 8192), 16), ((2048, 512), 1)];
+/// projections (`[2048, 4096]`) and the mixer's stacked down‖inject
+/// (`[260, 8192]`). The shared expert's down (`[2048, 512]`), read as BF16, runs on the
+/// BF16-output instance, its every element the f32 product rounded once.
+pub const BF16_SPLITS: [((u32, u32), u32); 2] = [((2048, 4096), 4), ((260, 8192), 16)];
 
 /// The BF16 GEMM a weight of shape `(n, k)` runs on: a split product into f32
 /// parts for the shapes of [`BF16_SPLITS`]; else the BF16-output instance, which reads
@@ -143,6 +143,11 @@ pub struct PermuteArgs {
 /// the groups the placement's expert ends (`ends`, [`PermuteArgs`]) describe for the
 /// first `num_experts` experts, the status word, and the GPU's group arrays
 /// (`GroupArrays::bytes` for `num_experts` groups) and workspace (`workspace_bytes`).
+///
+/// The arrays are written by the launch before the GEMM's (`eidola_qwen4_moe_groups`),
+/// with those of `then`, a later GEMM over the same groups, alongside; a GEMM whose
+/// arrays an earlier one wrote so (`written`) launches the GEMM alone. Arrays name
+/// operands, never read them, so they may be written before the operands are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertGemmArgs {
     pub gemm: ExpertGemm,
@@ -151,6 +156,8 @@ pub struct ExpertGemmArgs {
     pub status: u64,
     pub arrays: u64,
     pub workspace: u64,
+    pub then: Option<(ExpertGemm, u64)>,
+    pub written: bool,
 }
 
 /// Each expert's row count from the placement's end rows: expert `e`'s run starts at

@@ -590,6 +590,8 @@ impl GemmKind {
 pub struct Gemm {
     kind: GemmKind,
     kernel: Kernel,
+    /// Launched as a programmatic dependent launch ([`Gemm::dependent_from_module`]).
+    dependent: bool,
 }
 
 impl Gemm {
@@ -604,7 +606,37 @@ impl Gemm {
                 kernel.meta().params_bytes
             )));
         }
-        Ok(Gemm { kind, kernel })
+        Ok(Gemm {
+            kind,
+            kernel,
+            dependent: false,
+        })
+    }
+
+    /// The GEMM of `kind` from `image`, a build of the kind's instance whose every grid
+    /// waits on the grids before it (`griddepcontrol.wait` ahead of its first global
+    /// read, CUTLASS's grid-dependency control), launched as a programmatic dependent
+    /// launch: its prologue overlaps the kernel before it, and what it computes is the
+    /// kind's. The manifest records the wait (`grid_sass`).
+    pub fn dependent_from_module(
+        kind: GemmKind,
+        module: &KernelModule,
+        image: &str,
+    ) -> Result<Gemm> {
+        let (_, entry) = kind.kernel();
+        module.expect_waits()?;
+        let kernel = module.bound_kernel(image, entry)?;
+        if kernel.meta().params_bytes as usize != PARAMS_BYTES {
+            return Err(CudaError::new(format!(
+                "{kind:?} in {image}: the image's Params is {} bytes, the host mirror {PARAMS_BYTES}",
+                kernel.meta().params_bytes
+            )));
+        }
+        Ok(Gemm {
+            kind,
+            kernel,
+            dependent: true,
+        })
     }
 
     pub fn kind(&self) -> GemmKind {
@@ -649,7 +681,14 @@ impl Gemm {
         let (mut params, grid) = kind.params_with(a, gpu.info().sm_count, |s| s.encode())?;
         let mut args = [params.as_mut_ptr() as *mut c_void];
         // SAFETY: the single argument is the kernel's by-value Params, whose
-        // size the launch contract confirmed; operands are the caller's.
-        unsafe { self.kernel.launch(gpu.stream(), grid, &mut args) }
+        // size the launch contract confirmed; operands are the caller's. A dependent
+        // kernel waits on the grids before it (`dependent_from_module`).
+        unsafe {
+            if self.dependent {
+                self.kernel.launch_dependent(gpu.stream(), grid, &mut args)
+            } else {
+                self.kernel.launch(gpu.stream(), grid, &mut args)
+            }
+        }
     }
 }

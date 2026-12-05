@@ -15,6 +15,15 @@
       "flags": ["-std=c++17", "-O3", "--expt-relaxed-constexpr"],
       "includes": ["cutlass/include"]
     },
+    "cutlass_pdl": {
+      "flags": [
+        "-std=c++17",
+        "-O3",
+        "--expt-relaxed-constexpr",
+        "-DCUTLASS_ENABLE_GDC_FOR_SM100=1"
+      ],
+      "includes": ["cutlass/include"]
+    },
     "deepgemm": {
       "flags": [
         "-std=c++20",
@@ -58,8 +67,9 @@
     { "name": "cutlass_bf16_gemm", "source": "cutlass_bf16_gemm.cu", "profile": "cutlass" },
     { "name": "cutlass_fp8_blockwise_swap", "source": "cutlass_fp8_blockwise_swap.cu", "profile": "cutlass" },
     { "name": "cutlass_fp8_blockwise_split", "source": "cutlass_fp8_blockwise_split.cu", "profile": "cutlass" },
-    { "name": "cutlass_fp8_blockwise_grouped", "source": "cutlass_fp8_blockwise_grouped.cu", "profile": "cutlass" },
-    { "name": "cutlass_bf16_gemm_bf16out", "source": "cutlass_bf16_gemm_bf16out.cu", "profile": "cutlass" },
+    { "name": "cutlass_fp8_blockwise_grouped", "source": "cutlass_fp8_blockwise_grouped.cu", "profile": "cutlass_pdl" },
+    { "name": "cutlass_bf16_gemm_bf16out", "source": "cutlass_bf16_gemm_bf16out.cu", "profile": "cutlass_pdl" },
+    { "name": "qwen4_cutlass_bf16_gemm", "source": "cutlass_bf16_gemm.cu", "profile": "cutlass_pdl" },
     {
       "name": "deepgemm_fp8_fp4_grouped",
       "source": "deepgemm_fp8_fp4_grouped.cu",

@@ -718,3 +718,49 @@ fn qwen_fast_images_hold_their_entries() {
         }
     }
 }
+
+/// The images `eidola-engine-cuda` launches as programmatic dependent launches (Qwen4's
+/// own and its CUTLASS instances, `cutlass_pdl` builds) wait on the grids before them in
+/// every target; the CUTLASS images Qwen4 shares with Qwen3.8 and MiMo, launched plainly,
+/// carry no grid-dependency instructions.
+#[test]
+fn dependent_launches_wait_on_their_grids() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        for name in [
+            "qwen4_ops",
+            "qwen4_moe",
+            "qwen4_index",
+            "qwen4_cutlass_bf16_gemm",
+            "cutlass_bf16_gemm_bf16out",
+            "cutlass_fp8_blockwise_grouped",
+        ] {
+            let cubin = manifest
+                .cubin(name, arch)
+                .unwrap_or_else(|| panic!("no cubin {name} {arch}"));
+            assert!(
+                cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+                "{name} {arch} never waits"
+            );
+        }
+        for name in [
+            "cutlass_bf16_gemm",
+            "cutlass_fp8_blockwise_gemm",
+            "cutlass_fp8_blockwise_swap",
+            "cutlass_fp8_blockwise_split",
+        ] {
+            let cubin = manifest
+                .cubin(name, arch)
+                .unwrap_or_else(|| panic!("no cubin {name} {arch}"));
+            assert!(cubin.grid_sass.is_empty(), "{name} {arch}");
+        }
+        for name in [
+            "qwen4_cutlass_bf16_gemm",
+            "cutlass_bf16_gemm_bf16out",
+            "cutlass_fp8_blockwise_grouped",
+        ] {
+            let cubin = manifest.cubin(name, arch).expect("cubin");
+            assert_eq!(cubin.profile, "cutlass_pdl", "{name}");
+        }
+    }
+}
