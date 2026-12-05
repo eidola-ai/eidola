@@ -11,10 +11,10 @@ use crate::{CudaError, Result};
 
 /// The BF16 projections whose f32 parts their consumer sums in split order, by
 /// weight shape `(n, k)`, and their splits: the attention and DeltaNet output
-/// projections (`[2048, 4096]`), the mixer's stacked down‖inject
-/// (`[260, 8192]`), and the shared expert's down (`[2048, 512]`).
-pub const BF16_SPLITS: [((u32, u32), u32); 3] =
-    [((2048, 4096), 4), ((260, 8192), 16), ((2048, 512), 1)];
+/// projections (`[2048, 4096]`) and the mixer's stacked down‖inject
+/// (`[260, 8192]`). The shared expert's down (`[2048, 512]`), read as BF16, runs on the
+/// BF16-output instance, its every element the f32 product rounded once.
+pub const BF16_SPLITS: [((u32, u32), u32); 2] = [((2048, 4096), 4), ((260, 8192), 16)];
 
 /// The BF16 GEMM a weight of shape `(n, k)` runs on: a split product into f32
 /// parts for the shapes of [`BF16_SPLITS`]; else the BF16-output instance, which reads
