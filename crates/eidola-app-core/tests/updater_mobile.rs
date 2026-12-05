@@ -7,8 +7,9 @@
 //! Two halves, as the desktop's install suite is split:
 //!
 //! - **Verification** runs for real against the captured `v0.0.8` release
-//!   (its genuine CI-signed manifest and a throwaway-key attestation, the
-//!   fixtures `tests/updates_check.rs` uses), so `prepare` is shown to be
+//!   (its manifest, CI-signed by the local P-384 Fulcio leaf, and a
+//!   throwaway-key attestation, the fixtures `tests/updates_check.rs`
+//!   uses), so `prepare` is shown to be
 //!   `verify_release` and nothing less. That release predates the mobile
 //!   bundle and its manifest is schema 1, outside the accepted set, so the
 //!   furthest a genuine release gets is that refusal, which the bundle
@@ -884,7 +885,6 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
 // ---------------------------------------------------------------------------
 
 const FIXTURE_MANIFEST: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
-const FIXTURE_BUNDLE: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json.sigstore");
 const FIXTURE_ATTESTATION: &[u8] = include_bytes!("fixtures/v0.0.8/attestation-throwaway.json");
 const FIXTURE_ATTESTATION_BUNDLE: &[u8] =
     include_bytes!("fixtures/v0.0.8/attestation-throwaway.bundle.json");
@@ -942,9 +942,10 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
         .respond_with(ResponseTemplate::new(200).set_body_json(index))
         .mount(&server)
         .await;
+    let ci_bundle = release_chain::ci_sign(FIXTURE_MANIFEST, "v0.0.8");
     for (name, bytes) in [
         ("artifact-manifest.json", manifest),
-        ("artifact-manifest.json.sigstore", FIXTURE_BUNDLE),
+        ("artifact-manifest.json.sigstore", ci_bundle.as_slice()),
         ("attestation-throwaway.json", FIXTURE_ATTESTATION),
         (
             "attestation-throwaway.bundle.json",

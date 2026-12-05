@@ -1,77 +1,120 @@
-//! Real-bytes fixture test for the CI Sigstore verifier.
+//! Fixture tests for the CI Sigstore verifier, end to end through the
+//! `hashedrekord` body parser that `ci_sigstore::tests`' placeholder
+//! bundles never reach.
 //!
-//! The unit tests in `ci_sigstore::tests` use a `minimal_bundle` with a
-//! placeholder `canonicalizedBody: "AAA="` that never reaches the
-//! `hashedrekord` body parser. That left a real schema-drift bug
-//! invisible: `HashedRekordBody.api_version` was missing
-//! `#[serde(rename = "apiVersion")]`, so any actual Rekor entry would
-//! fail to deserialize with `missing field `api_version``. This fixture
-//! covers that gap by driving `verify_ci_signature` end-to-end against
-//! captured release bytes from a real `v*` tag.
-//!
-//! When iterating on the verifier, edit-compile-test against this file:
+//! - v0.0.8's captured bundle, from the public Fulcio and Rekor: a P-256
+//!   leaf signing SHA-256, which this build refuses, at its digest and (with
+//!   the digest relabelled) at its curve, after the real Fulcio chain walk.
+//! - A synthetic bundle in the shape the signing workflow now asks cosign
+//!   for (P-384 leaf, SHA-384) from a local CA and log, which verifies.
 //!
 //!     cargo test -p eidola-app-core --test ci_sigstore_fixture
-//!
-//! No network, no Rekor writes, no `release-tool` rebuild loop.
-//!
-//! To refresh or add fixtures:
-//!
-//!     gh release download v0.0.X -R eidola-ai/eidola \
-//!       -p artifact-manifest.json -p artifact-manifest.json.sigstore \
-//!       -D crates/eidola-app-core/tests/fixtures/v0.0.X/
+
+#[path = "support/release_chain.rs"]
+mod release_chain;
 
 use eidola_app_core::updater::{ci_sigstore, trust};
 
 /// The CI identity clients pinned when v0.0.8 was signed.
 const V0_0_8_IDENTITY_PATTERN: &str =
     "https://github.com/eidola-ai/eidola/.github/workflows/tinfoil-build.yml@refs/tags/v*";
+const MANIFEST: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
+const BUNDLE: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json.sigstore");
 
+/// v0.0.8's real bundle: a P-256 Fulcio leaf signing SHA-256, cosign's
+/// default. Refused at its digest.
 #[test]
-fn verifies_v0_0_8_release_bundle() {
-    let manifest = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
-    let bundle = include_bytes!("fixtures/v0.0.8/artifact-manifest.json.sigstore");
-
+fn the_v0_0_8_bundle_is_refused_for_signing_sha256() {
     let trust = trust::load().expect("loading embedded sigstore trust root");
-    // The identity v0.0.8 was signed under. The embedded pin has since
-    // moved to the dedicated signing workflow; see the test below.
-    let verified = ci_sigstore::verify_ci_signature_with(
-        manifest,
-        bundle,
+    let err = ci_sigstore::verify_ci_signature_with(
+        MANIFEST,
+        BUNDLE,
         &trust,
         V0_0_8_IDENTITY_PATTERN,
         "https://token.actions.githubusercontent.com",
     )
-    .expect("verify_ci_signature against real v0.0.8 fixture");
+    .expect_err("a SHA-256 CI signature must be refused");
+    assert!(err.to_string().contains("expected `SHA2_384`"), "{err}");
+}
 
-    // The identity/issuer assertions are the same ones the embedded trust
-    // root globs against; reasserting them here catches any silent
-    // weakening of those checks.
+/// The same real bundle with its digest relabelled as SHA-384 reaches the
+/// chain walk: the genuine Fulcio chain verifies, and the genuine P-256
+/// leaf is then refused for its curve, before any signature is checked.
+#[test]
+fn a_real_p256_fulcio_leaf_is_refused_for_its_curve() {
+    use base64::Engine;
+    use sha2::{Digest, Sha384};
+    let mut bundle: serde_json::Value = serde_json::from_slice(BUNDLE).unwrap();
+    bundle["messageSignature"]["messageDigest"] = serde_json::json!({
+        "algorithm": "SHA2_384",
+        "digest": base64::engine::general_purpose::STANDARD.encode(Sha384::digest(MANIFEST)),
+    });
+    let trust = trust::load().expect("loading embedded sigstore trust root");
+    let err = ci_sigstore::verify_ci_signature_with(
+        MANIFEST,
+        &serde_json::to_vec(&bundle).unwrap(),
+        &trust,
+        V0_0_8_IDENTITY_PATTERN,
+        "https://token.actions.githubusercontent.com",
+    )
+    .expect_err("a P-256 leaf must be refused");
     assert!(
-        verified.ci_identity.contains("tinfoil-build.yml"),
-        "expected CI identity to reference the tinfoil-build.yml workflow, got: {}",
-        verified.ci_identity
-    );
-    assert_eq!(
-        verified.ci_issuer,
-        "https://token.actions.githubusercontent.com"
-    );
-    assert!(
-        verified.rekor_log_index > 0,
-        "rekor log index should be set"
+        err.to_string().contains("leaf cert key is ECDSA P-256"),
+        "{err}"
     );
 }
 
-/// The embedded pin names the dedicated signing workflow, so a genuine
-/// signature minted by the release workflow, which also runs the
-/// provider's tooling, no longer verifies.
-#[test]
-fn the_embedded_pin_refuses_the_release_workflow_s_signature() {
-    let manifest = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
-    let bundle = include_bytes!("fixtures/v0.0.8/artifact-manifest.json.sigstore");
+/// The embedded trust root with the local Fulcio CA and log added.
+fn local_trust() -> trust::TrustedRoot {
+    let mut pins = eidola_app_core::updater::ReleasePins::embedded();
+    release_chain::pin(&mut pins);
+    let mut trust = trust::load().expect("loading embedded sigstore trust root");
+    let log = pins.test_rekor_key.unwrap();
+    trust.rekor_keys.push(trust::RekorKey {
+        log_id: {
+            use sha2::Digest;
+            sha2::Sha256::digest(&log).into()
+        },
+        spki_der: log,
+        key_details: trust::KeyDetails::Ed25519,
+        valid_from: 0,
+        valid_until: None,
+    });
+    trust.fulcio_cas.insert(
+        0,
+        trust::FulcioCa {
+            cert_chain_der: vec![pins.test_fulcio_root.unwrap()],
+            valid_from: 0,
+            valid_until: None,
+        },
+    );
+    trust
+}
 
-    let trust = trust::load().expect("loading embedded sigstore trust root");
-    let err = ci_sigstore::verify_ci_signature(manifest, bundle, &trust)
+/// The shape the signing workflow now produces: a P-384 Fulcio leaf signing
+/// SHA-384. Synthetic: a local CA and log stand in for Fulcio and Rekor,
+/// so what this proves is the verifier's side; that the public Fulcio and
+/// Rekor issue and log this shape is shown only by a release run.
+#[test]
+fn a_p384_leaf_signing_sha384_verifies() {
+    let bundle = release_chain::ci_sign(MANIFEST, "v0.0.8");
+    let verified = ci_sigstore::verify_ci_signature_with(
+        MANIFEST,
+        &bundle,
+        &local_trust(),
+        V0_0_8_IDENTITY_PATTERN,
+        "https://token.actions.githubusercontent.com",
+    )
+    .expect("a P-384/SHA-384 CI signature verifies");
+    assert_eq!(verified.ci_identity, release_chain::ci_identity("v0.0.8"));
+    assert_eq!(
+        verified.manifest_sha256,
+        <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(MANIFEST))
+    );
+
+    // The embedded pin names the dedicated signing workflow, so the same
+    // signature under the retired workflow's identity does not satisfy it.
+    let err = ci_sigstore::verify_ci_signature(MANIFEST, &bundle, &local_trust())
         .expect_err("a tinfoil-build.yml signature must not satisfy the embedded pin");
     assert!(
         err.to_string()

@@ -1,10 +1,14 @@
-//! Local, deterministic signing keys for release-statement tests. The CI
-//! manifest and human prose keep their real v0.0.8 signatures and log proofs.
+//! Local, deterministic signing keys for release tests: the release
+//! statement's signer, a transparency log, and a Fulcio CA issuing the CI
+//! workflow an ECDSA P-384 leaf. The human prose keeps its real v0.0.8
+//! signature and log proof. The real chain, signature, digest, SET and
+//! inclusion checks run over all of it.
+#![allow(dead_code)]
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePublicKey};
 use eidola_app_core::updater::{ReleaseIndex, ReleasePins};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 
 fn signer() -> SigningKey {
     SigningKey::from_bytes(&[17; 32])
@@ -23,10 +27,12 @@ fn b64(bytes: impl AsRef<[u8]>) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// Trust the local release signer, log and Fulcio CA.
 pub fn pin(pins: &mut ReleasePins) {
     pins.trusted_attestant_fingerprints
         .push(hex::encode(Sha256::digest(der(&signer()))));
     pins.test_rekor_key = Some(der(&log()));
+    pins.test_fulcio_root = Some(fulcio_root_der());
 }
 
 pub fn upgrade(index: &mut Value, manifest: &[u8], signature_url: String) {
@@ -85,4 +91,222 @@ fn signed_blob(bytes: &[u8]) -> Vec<u8> {
         },
         "messageSignature": {"messageDigest": {"algorithm": "SHA2_256", "digest": b64(digest)}, "signature": b64(sig.to_bytes())},
     })).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// CI: a Fulcio CA, its leaf for the signing workflow, and the bundle cosign
+// writes for `artifact-manifest.json`
+// ---------------------------------------------------------------------------
+
+/// The workflow identity the leaf names, under `tag`: the one v0.0.8's
+/// clients pinned, so a test context's CI pin is unchanged.
+pub fn ci_identity(tag: &str) -> String {
+    format!(
+        "https://github.com/eidola-ai/eidola/.github/workflows/tinfoil-build.yml@refs/tags/{tag}"
+    )
+}
+pub const CI_ISSUER: &str = "https://token.actions.githubusercontent.com";
+/// Rekor's `integratedTime` for every local entry, inside the leaf's
+/// validity.
+const INTEGRATED_TIME: u64 = 1_800_000_000;
+
+fn p384_key(seed: u8) -> p384::ecdsa::SigningKey {
+    let mut scalar = [0u8; 48];
+    scalar[47] = seed;
+    p384::ecdsa::SigningKey::from_slice(&scalar).unwrap()
+}
+fn fulcio_root_key() -> p384::ecdsa::SigningKey {
+    p384_key(41)
+}
+fn p384_spki(key: &p384::ecdsa::SigningKey) -> Vec<u8> {
+    use p384::pkcs8::EncodePublicKey as _;
+    key.verifying_key()
+        .to_public_key_der()
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+}
+fn sign_p384(key: &p384::ecdsa::SigningKey, prehash: &[u8]) -> Vec<u8> {
+    use p384::ecdsa::signature::hazmat::PrehashSigner as _;
+    let sig: p384::ecdsa::Signature = key.sign_prehash(prehash).unwrap();
+    sig.to_der().as_bytes().to_vec()
+}
+
+/// A certificate for `subject_spki`, signed by the root key with
+/// ecdsa-with-SHA384.
+fn certificate(
+    subject: &str,
+    subject_spki: &[u8],
+    not_before: u64,
+    not_after: u64,
+    extensions: Option<Vec<x509_cert::ext::Extension>>,
+) -> Vec<u8> {
+    use der::{Decode, Encode};
+    use std::str::FromStr;
+    let time = |t: u64| {
+        x509_cert::time::Time::UtcTime(
+            der::asn1::UtcTime::from_unix_duration(std::time::Duration::from_secs(t)).unwrap(),
+        )
+    };
+    let algorithm = spki::AlgorithmIdentifierOwned {
+        oid: const_oid::db::rfc5912::ECDSA_WITH_SHA_384,
+        parameters: None,
+    };
+    let tbs = x509_cert::TbsCertificate {
+        version: x509_cert::Version::V3,
+        serial_number: x509_cert::serial_number::SerialNumber::new(&[1]).unwrap(),
+        signature: algorithm.clone(),
+        issuer: x509_cert::name::Name::from_str("CN=local fulcio").unwrap(),
+        validity: x509_cert::time::Validity {
+            not_before: time(not_before),
+            not_after: time(not_after),
+        },
+        subject: x509_cert::name::Name::from_str(subject).unwrap(),
+        subject_public_key_info: spki::SubjectPublicKeyInfoOwned::from_der(subject_spki).unwrap(),
+        issuer_unique_id: None,
+        subject_unique_id: None,
+        extensions,
+    };
+    let signature = sign_p384(&fulcio_root_key(), &Sha384::digest(tbs.to_der().unwrap()));
+    x509_cert::Certificate {
+        tbs_certificate: tbs,
+        signature_algorithm: algorithm,
+        signature: der::asn1::BitString::from_bytes(&signature).unwrap(),
+    }
+    .to_der()
+    .unwrap()
+}
+
+/// The local Fulcio root: self-signed, P-384.
+pub fn fulcio_root_der() -> Vec<u8> {
+    certificate(
+        "CN=local fulcio",
+        &p384_spki(&fulcio_root_key()),
+        0,
+        2_000_000_000,
+        None,
+    )
+}
+
+/// A Fulcio leaf for `identity` over `leaf_spki`, valid around
+/// [`INTEGRATED_TIME`].
+pub fn fulcio_leaf_der(identity: &str, leaf_spki: &[u8]) -> Vec<u8> {
+    use der::Encode;
+    let san = x509_cert::ext::pkix::SubjectAltName(vec![
+        x509_cert::ext::pkix::name::GeneralName::UniformResourceIdentifier(
+            der::asn1::Ia5String::new(identity).unwrap(),
+        ),
+    ]);
+    let extensions = vec![
+        x509_cert::ext::Extension {
+            extn_id: const_oid::db::rfc5280::ID_CE_SUBJECT_ALT_NAME,
+            critical: true,
+            extn_value: der::asn1::OctetString::new(san.to_der().unwrap()).unwrap(),
+        },
+        // Fulcio's OIDC issuer extension (v1): the raw issuer URL.
+        x509_cert::ext::Extension {
+            extn_id: const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.1"),
+            critical: false,
+            extn_value: der::asn1::OctetString::new(CI_ISSUER.as_bytes()).unwrap(),
+        },
+    ];
+    certificate(
+        "CN=sigstore",
+        leaf_spki,
+        INTEGRATED_TIME - 60,
+        INTEGRATED_TIME + 540,
+        Some(extensions),
+    )
+}
+
+/// The CI workflow's bundle for `manifest` under `tag`: a P-384 leaf, its
+/// signature over SHA-384, logged.
+pub fn ci_sign(manifest: &[u8], tag: &str) -> Vec<u8> {
+    let leaf_key = p384_key(43);
+    let digest = Sha384::digest(manifest);
+    ci_bundle(
+        &fulcio_leaf_der(&ci_identity(tag), &p384_spki(&leaf_key)),
+        "sha384",
+        "SHA2_384",
+        &digest,
+        &sign_p384(&leaf_key, &digest),
+    )
+}
+
+/// A CI bundle for any leaf, digest and signature, logged in the local
+/// log, for tests of what the verifier refuses.
+pub fn ci_bundle(
+    leaf_der: &[u8],
+    body_algorithm: &str,
+    bundle_algorithm: &str,
+    digest: &[u8],
+    signature: &[u8],
+) -> Vec<u8> {
+    let pem = format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        b64(leaf_der)
+    );
+    let body = serde_json::to_vec(&json!({
+        "apiVersion": "0.0.1", "kind": "hashedrekord", "spec": {
+            "data": {"hash": {"algorithm": body_algorithm, "value": hex::encode(digest)}},
+            "signature": {"content": b64(signature), "publicKey": {"content": b64(pem)}},
+        }
+    }))
+    .unwrap();
+    let body_b64 = b64(&body);
+    let log_id = Sha256::digest(der(&log()));
+    let set = serde_json::to_vec(&json!({
+        "body": body_b64, "integratedTime": INTEGRATED_TIME,
+        "logID": hex::encode(log_id), "logIndex": 0,
+    }))
+    .unwrap();
+    let mut leaf = vec![0];
+    leaf.extend_from_slice(&body);
+    serde_json::to_vec(&json!({
+        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+        "verificationMaterial": {
+            "certificate": {"rawBytes": b64(leaf_der)},
+            "tlogEntries": [{
+                "logIndex": "0", "logId": {"keyId": b64(log_id)},
+                "kindVersion": {"kind": "hashedrekord", "version": "0.0.1"},
+                "integratedTime": INTEGRATED_TIME.to_string(),
+                "inclusionPromise": {"signedEntryTimestamp": b64(log().sign(&set).to_bytes())},
+                "inclusionProof": {"logIndex": "0", "rootHash": b64(Sha256::digest(leaf)), "treeSize": "1", "hashes": []},
+                "canonicalizedBody": body_b64,
+            }],
+        },
+        "messageSignature": {"messageDigest": {"algorithm": bundle_algorithm, "digest": b64(digest)}, "signature": b64(signature)},
+    })).unwrap()
+}
+
+/// [`ci_bundle`] for a P-256 leaf, cosign's default curve, declaring and
+/// signing SHA-384, so that only the leaf's curve is wrong.
+pub fn ci_sign_p256(manifest: &[u8], tag: &str) -> Vec<u8> {
+    use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+    use p256::pkcs8::EncodePublicKey as _;
+    let key = p256::ecdsa::SigningKey::from_slice(&[43; 32]).unwrap();
+    let spki = key.verifying_key().to_public_key_der().unwrap();
+    let digest = Sha384::digest(manifest);
+    let sig: p256::ecdsa::Signature = key.sign_prehash(&digest).unwrap();
+    ci_bundle(
+        &fulcio_leaf_der(&ci_identity(tag), spki.as_bytes()),
+        "sha384",
+        "SHA2_384",
+        &digest,
+        sig.to_der().as_bytes(),
+    )
+}
+
+/// The P-384 leaf's signature over SHA-256, declared as SHA-384 with the
+/// right SHA-384 digest: what a verifier that prehashes P-384 with SHA-256
+/// would accept.
+pub fn ci_sign_p384_over_sha256(manifest: &[u8], tag: &str) -> Vec<u8> {
+    let leaf_key = p384_key(43);
+    ci_bundle(
+        &fulcio_leaf_der(&ci_identity(tag), &p384_spki(&leaf_key)),
+        "sha384",
+        "SHA2_384",
+        &Sha384::digest(manifest),
+        &sign_p384(&leaf_key, &Sha256::digest(manifest)),
+    )
 }
