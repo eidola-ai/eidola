@@ -714,7 +714,8 @@ const SPARSE_MOE_TABLE_RING_MIN: u64 = 1 << 20;
 /// `KV_BLOCK_SIZE`, the tail `T` = `B − 1 + k`, `G` the groups of a
 /// `MAX_MODEL_LEN` sequence:
 ///
-/// - a pass's rows `R` = max(`N`, `S(k + 3)`): per row the streams, the
+/// - a pass's rows `R` = max(`N`, `S`) (a step's drafts count among its
+///   `N` tokens): per row the streams, the
 ///   mixers', blocks', DeltaNet's, n-gram's, attention's and the experts'
 ///   rows (the routed pairs, by the larger of the profiles' paddings: the
 ///   fast one's a block more an expert of
@@ -733,8 +734,9 @@ const SPARSE_MOE_TABLE_RING_MIN: u64 = 1 << 20;
 /// - the table ring, twice the largest step's program, allocated once at
 ///   that size: the target's pass over `N` rows (a page table of `G` entries
 ///   and a KV table a row), the drafter's over `N` rows (two a row, one a
-///   closing group) and each chain depth's over `S`, the target's over the
-///   drafts; and the decode rungs' one table, the largest rung's program;
+///   closing group) and each chain depth's over `S`; and the decode rungs'
+///   one table, the largest rung's program (the target over its rows and
+///   their drafts);
 /// - `RECURRENT_SCRATCH_FIXED_BYTES` (64 KiB),
 ///   [`SPARSE_MOE_FAST_FIXED_BYTES`], and half the largest buffer but the
 ///   ring: a buffer's replacement is allocated before the one it replaces is
@@ -755,7 +757,7 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         d.value_dim(),
         d.vocab,
     );
-    let r = n.max(s.saturating_mul(k + 3)).max(1);
+    let r = n.max(s).max(1);
     let staged = n.saturating_add(s.saturating_mul(k)).max(1);
     let conv_rows = staged.saturating_add(3 * s).max(4);
     let ng_rows = staged.saturating_add(d.ngram_history * s);
@@ -896,8 +898,7 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
     if k > 0 {
         step_words = step_words
             .saturating_add(drafter(r, r / d.index_group + s))
-            .saturating_add(k.saturating_mul(drafter(s, s)))
-            .saturating_add(target(s * (k + 3)));
+            .saturating_add(k.saturating_mul(drafter(s, s)));
     }
     let ring =
         (2 * step_words.saturating_mul(4).next_multiple_of(256)).max(SPARSE_MOE_TABLE_RING_MIN);
@@ -916,11 +917,9 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
             rungs.push(cap);
         }
         for rows in rungs {
-            let mut words = target(rows);
+            let mut words = target(rows * (1 + w));
             if k > 0 {
-                words = words
-                    .saturating_add(drafter(rows, rows).saturating_mul(1 + w))
-                    .saturating_add(target(rows * w.max(1)));
+                words = words.saturating_add(drafter(rows, rows).saturating_mul(w.max(1)));
             }
             rung_table = rung_table.max(words.saturating_mul(4));
         }
@@ -2741,10 +2740,10 @@ mod tests {
     /// three drafts, blocks of 16. Beside the KV budget is the fixed 4 GiB,
     /// 257 seats of about 84.7 MB (a 66.2 MB live image, 18 positions of
     /// tail, four kept rows), the RoPE tables and the step scratch of either
-    /// profile (about 22.3 GB: a table ring of about 7 GB, the decode rungs' 1.3 GB
-    /// table, and the buffers); a 77 GiB budget then holds the state pool's
-    /// 769 buffers (one snapshot a seat) and about 1,170,000 positions of KV
-    /// at 433,152 bytes a block. Three
+    /// profile (about 21.0 GB: a table ring of about 5.7 GB, the decode
+    /// rungs' 1.0 GB table, and the buffers); a 78 GiB budget then holds the
+    /// state pool's 769 buffers (one snapshot a seat) and about 1,210,000
+    /// positions of KV at 433,152 bytes a block. Three
     /// snapshots a seat would leave the KV short of one sequence.
     #[test]
     fn qwen4_fits_one_b200_at_256_seats() {
@@ -2764,17 +2763,17 @@ mod tests {
         assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 84_679_680);
         assert_eq!(sparse_moe_pad_blocks(&sizing), 1);
         let reserve = cuda_device_reserve_bytes(shape, &sizing);
-        assert_eq!(reserve / 100_000_000, 484, "{reserve}");
+        assert_eq!(reserve / 100_000_000, 471, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
-        assert_eq!(scratch / 100_000_000, 222, "{scratch}");
+        assert_eq!(scratch / 100_000_000, 209, "{scratch}");
         // Every file of the repository at its revision.
         let pack = 60_201_793_333;
-        let budget = 77u64 << 30;
+        let budget = 78u64 << 30;
         assert_eq!(sparse_moe_state_buffers(&sizing, &DS_CACHE), 769);
         let blocks = (budget - 769 * dims.state_image_bytes())
             / sparse_moe_kv_block_bytes(&dims, &sizing)
             - sparse_moe_pad_blocks(&sizing);
-        assert_eq!(blocks * 16 / 10_000, 117, "{blocks}");
+        assert_eq!(blocks * 16 / 10_000, 121, "{blocks}");
         assert!(budget >= cuda_kv_min_bytes(shape, &sizing, &DS_CACHE));
         let check = |budget: u64, host: u64, memory: u64, gpu: &SupportedGpu| {
             check_resources(

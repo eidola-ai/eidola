@@ -2478,7 +2478,7 @@ mod tests {
             draft_tokens: 3,
             max_requests: 256,
         };
-        let budget = 77u64 << 30;
+        let budget = 78u64 << 30;
         let pools = derive_qwen4_pools(&dims, budget, &sizing, &cache(true)).unwrap();
         assert_eq!(pools.state_buffers, 1 + 256 * 3);
         let block = 16 * (20_480 + 3_200) + 16 * (2_048 + 320) + 16_384;
@@ -2486,7 +2486,7 @@ mod tests {
         let states = 769 * 66_191_360u64;
         // Less the pad block.
         assert_eq!(u64::from(pools.kv_blocks), (budget - states) / block - 1);
-        assert_eq!(pools.kv_blocks, 73_361);
+        assert_eq!(pools.kv_blocks, 75_840);
         let undrafted = Sizing {
             draft_tokens: 0,
             ..sizing
@@ -2685,7 +2685,7 @@ mod tests {
             draft_tokens: 3,
             max_requests: 256,
         };
-        let budget = 77u64 << 30;
+        let budget = 78u64 << 30;
         let cfg = qwen4_config(
             &config,
             &sizing,

@@ -104,10 +104,9 @@ pub(super) fn rung_table_bytes(d: &Dims, cfg: &Qwen4CudaExecutorConfig) -> usize
         .unwrap_or(4)
 }
 
-/// The most any pass of `cfg` needs of the scratch: an eager step's (its rows at most a
-/// bucket's tokens; its sequences at most a bucket's; the target's second pass over every
-/// sequence's drafts and three rows more; the drafter's rows; each staged position's fold
-/// at most the strategy's), and every decode rung's.
+/// The most any pass of `cfg` needs of the scratch: an eager step's (its rows, drafts
+/// included, at most a bucket's tokens; its sequences at most a bucket's; the drafter's
+/// rows; each staged position's fold at most the strategy's), and every decode rung's.
 pub(super) fn need_bound(d: &Dims, cfg: &Qwen4CudaExecutorConfig, fast: bool) -> Result<Need> {
     let n = cfg.buckets.iter().map(|b| b.max_tokens).max().unwrap_or(0) as usize;
     let s = cfg.buckets.iter().map(|b| b.max_seqs).max().unwrap_or(0) as usize;
@@ -118,15 +117,14 @@ pub(super) fn need_bound(d: &Dims, cfg: &Qwen4CudaExecutorConfig, fast: bool) ->
         StateStrategy::Lagging => (cfg.block_size - 1) as usize + k,
     };
     let drafting = k > 0;
-    let rows_b = if drafting { s * (k + 3) } else { 0 };
-    let staged = (n + s * fold).max(s * k);
+    let staged = n + s * fold;
     let mut need = Need {
-        rows: n.max(rows_b),
+        rows: n.max(s),
         staged,
-        conv_rows: (staged + 3 * s).max(s * k + 3 * s),
-        ng_rows: (staged + h * s).max(s * k + h * s),
+        conv_rows: staged + 3 * s,
+        ng_rows: staged + h * s,
         head: s * (k + 1),
-        close: if drafting { n.max(s * k) } else { 0 },
+        close: if drafting { n.max(s) } else { 0 },
         samples: s * (k + 1),
         drafting: if drafting { s } else { 0 },
         pad: 0,
@@ -169,9 +167,8 @@ fn drafter_words(d: &Dims, cfg: &Qwen4CudaExecutorConfig, rows: usize, closes: u
 }
 
 /// The most words an eager step's program holds, `need` its passes' bound: the target
-/// over its host tokens, the drafter over its host positions (closing a group every
-/// `group` positions and one a sequence), each depth of the chain, and the target over
-/// the drafts.
+/// over its host tokens and drafts, the drafter over its host positions (closing a group
+/// every `group` positions and one a sequence) and each depth of the chain.
 pub(super) fn step_table_words(d: &Dims, cfg: &Qwen4CudaExecutorConfig, need: &Need) -> usize {
     let s = cfg.buckets.iter().map(|b| b.max_seqs).max().unwrap_or(0) as usize;
     let k = cfg.draft_tokens as usize;
@@ -179,7 +176,6 @@ pub(super) fn step_table_words(d: &Dims, cfg: &Qwen4CudaExecutorConfig, need: &N
     if k > 0 {
         words += drafter_words(d, cfg, need.rows, need.rows / d.group as usize + s);
         words += k * drafter_words(d, cfg, s, s);
-        words += target_words(d, cfg, s * (k + 3));
     }
     words
 }
@@ -192,11 +188,9 @@ pub(super) fn rung_table_words(
     w: u32,
 ) -> usize {
     let (r, w) = (rows as usize, w as usize);
-    let mut words = target_words(d, cfg, r);
+    let mut words = target_words(d, cfg, r * (1 + w));
     if cfg.draft_tokens > 0 {
-        words += drafter_words(d, cfg, r, r);
-        words += w * drafter_words(d, cfg, r, r);
-        words += target_words(d, cfg, r * w.max(1));
+        words += w.max(1) * drafter_words(d, cfg, r, r);
     }
     words
 }
