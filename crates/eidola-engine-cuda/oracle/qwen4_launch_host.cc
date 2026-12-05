@@ -1,0 +1,95 @@
+// The Qwen4 kernels' bodies (`eidola-engine-kernels`' `csrc/qwen4_*.cuh`, the
+// C++ a GPU compiles) as a host library: one function per entry, each
+// repeating its kernel's entry over the grid the Rust wrapper computed. Blocks
+// and threads run in descending order and shared memory starts as garbage, so
+// a body that reads what another thread writes inside a phase, or reads shared
+// memory it never wrote, shows up. Dev-only: built by the crate's tests with
+// the system C++ compiler at `-ffp-contract=off`; never part of the engine.
+
+#include <cstdint>
+#include <cstring>
+#include <memory>
+
+#include "qwen4_ops.cuh"
+
+namespace {
+
+constexpr uint8_t kGarbage = 0xa5;
+
+template <class S>
+void garbage(S* s) {
+  std::memset(static_cast<void*>(s), kGarbage, sizeof(S));
+}
+
+const ds::Par kParUnit{q4k::kUnitThreads, true};
+
+template <class F>
+void element_grid(uint32_t gx, uint32_t gy, uint32_t threads, F f) {
+  for (uint32_t y = gy; y-- > 0;)
+    for (uint32_t x = gx; x-- > 0;)
+      for (uint32_t t = threads; t-- > 0;) f(x, y, t);
+}
+
+}  // namespace
+
+extern "C" {
+
+void qwen4_host_ngram_gather(const Qw4NgramGatherParams* p, uint32_t gx, uint32_t gy) {
+  element_grid(gx, gy, q4k::kElementThreads,
+               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::ngram_gather_thread(*p, x, y, t); });
+}
+
+void qwen4_host_ngram_gate(const Qw4NgramGateParams* p, uint32_t gx, uint32_t gy) {
+  auto sh = std::make_unique<q4k::NgramGateShared>();
+  for (uint32_t y = gy; y-- > 0;)
+    for (uint32_t x = gx; x-- > 0;) {
+      garbage(sh.get());
+      q4k::ngram_gate_block(*p, y, x, kParUnit, *sh);
+    }
+}
+
+void qwen4_host_ngram_inject(const Qw4NgramInjectParams* p, uint32_t gx, uint32_t gy) {
+  element_grid(gx, gy, q4k::kElementThreads,
+               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::ngram_inject_thread(*p, x, y, t); });
+}
+
+void qwen4_host_mix_in(const Qw4MixInParams* p, uint32_t gx, uint32_t gy) {
+  auto sh = std::make_unique<q4k::MixInShared>();
+  for (uint32_t y = gy; y-- > 0;)
+    for (uint32_t x = gx; x-- > 0;) {
+      garbage(sh.get());
+      q4k::mix_in_block(*p, y, x, kParUnit, *sh);
+    }
+}
+
+void qwen4_host_mix_act(const Qw4MixActParams* p, uint32_t gx, uint32_t gy) {
+  element_grid(gx, gy, q4k::kElementThreads,
+               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_act_thread(*p, x, y, t); });
+}
+
+void qwen4_host_mix_out(const Qw4MixOutParams* p, uint32_t gx, uint32_t gy) {
+  element_grid(gx, gy, q4k::kElementThreads,
+               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_out_thread(*p, x, y, t); });
+}
+
+// `eidola_qwen4_dn_norm`'s entry: a warp a (row, head), four a CTA, numbered
+// row by row over the grid's x.
+void qwen4_host_dn_norm(const QwDnNormParams* p, uint32_t gx, uint32_t) {
+  qwk::DnNormShared sh[qwk::kDnNormItems];
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(&sh);
+    for (uint32_t w = qwk::kDnNormItems; w-- > 0;) {
+      const uint64_t item = static_cast<uint64_t>(x) * qwk::kDnNormItems + w;
+      if (item >= static_cast<uint64_t>(p->rows) * p->v_heads) continue;
+      q4k::dn_norm_item(*p, static_cast<uint32_t>(item / p->v_heads),
+                        static_cast<uint32_t>(item % p->v_heads), qwk::WarpPar{}, sh[w]);
+    }
+  }
+}
+
+void qwen4_host_dn_widen(const Qw4DnWidenParams* p, uint32_t gx, uint32_t) {
+  for (uint32_t x = gx; x-- > 0;)
+    for (uint32_t t = q4k::kBlockThreads; t-- > 0;) q4k::dn_widen_thread(*p, x, t);
+}
+
+}  // extern "C"

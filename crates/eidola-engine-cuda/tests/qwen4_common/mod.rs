@@ -1,0 +1,496 @@
+//! What the Qwen4 kernel tests share: a case as one buffer holding every array its
+//! launches name, the launches' parameter structs addressed into it, and the bytes the
+//! model crate's reference expects where the kernels write. A job runs unchanged on the
+//! host, through the kernels' bodies compiled with the system C++ compiler
+//! (`oracle/qwen4_launch_host.cc`), and on a device (the buffer uploaded, the addresses
+//! moved to it). Either run also requires every byte outside the outputs to be as it was.
+#![allow(dead_code)]
+
+pub mod cases;
+
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use eidola_engine_cuda::launch::dptr;
+use eidola_engine_cuda::qwen4::abi::*;
+use eidola_engine_cuda::qwen4::kernels::{self as k, Qwen4Ops};
+use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
+
+/// The address a job's parameters give its buffer's first byte.
+pub const BASE: u64 = 1 << 40;
+/// Bytes between arrays, never written.
+const GAP: usize = 24;
+const GAP_FILL: u8 = 0xc7;
+
+/// One kernel launch.
+#[derive(Clone, Copy, Debug)]
+pub enum Call {
+    NgramGather(NgramGatherParams),
+    NgramGate(NgramGateParams),
+    NgramInject(NgramInjectParams),
+    MixIn(MixInParams),
+    MixAct(MixActParams),
+    MixOut(MixOutParams),
+    DnNorm(DnNormParams),
+    DnWiden(DnWidenParams),
+}
+
+fn at(a: u64, from: u64, to: u64) -> u64 {
+    if a == 0 { 0 } else { a - from + to }
+}
+
+impl Call {
+    /// The grid the wrapper launches it over.
+    pub fn grid(&self) -> [u32; 3] {
+        match self {
+            Call::NgramGather(p) => k::ngram_gather_grid(p),
+            Call::NgramGate(p) => k::ngram_gate_grid(p),
+            Call::NgramInject(p) => k::ngram_inject_grid(p),
+            Call::MixIn(p) => k::mix_in_grid(p),
+            Call::MixAct(p) => k::mix_act_grid(p),
+            Call::MixOut(p) => k::mix_out_grid(p),
+            Call::DnNorm(p) => k::dn_norm_grid(p),
+            Call::DnWiden(p) => k::dn_widen_grid(p),
+        }
+        .unwrap_or_else(|e| panic!("{self:?}: {e}"))
+    }
+
+    /// The host library's function for it, and its parameters' address.
+    fn host(&self) -> (&'static str, *const c_void) {
+        fn p<T>(x: &T) -> *const c_void {
+            (x as *const T).cast()
+        }
+        match self {
+            Call::NgramGather(x) => ("qwen4_host_ngram_gather", p(x)),
+            Call::NgramGate(x) => ("qwen4_host_ngram_gate", p(x)),
+            Call::NgramInject(x) => ("qwen4_host_ngram_inject", p(x)),
+            Call::MixIn(x) => ("qwen4_host_mix_in", p(x)),
+            Call::MixAct(x) => ("qwen4_host_mix_act", p(x)),
+            Call::MixOut(x) => ("qwen4_host_mix_out", p(x)),
+            Call::DnNorm(x) => ("qwen4_host_dn_norm", p(x)),
+            Call::DnWiden(x) => ("qwen4_host_dn_widen", p(x)),
+        }
+    }
+
+    /// The launch with its arrays in a buffer at `base`.
+    pub fn moved_to(&self, base: u64) -> Call {
+        let m = |a: u64| at(a, BASE, base);
+        match *self {
+            Call::NgramGather(p) => Call::NgramGather(NgramGatherParams {
+                tokens: m(p.tokens),
+                context: m(p.context),
+                table: m(p.table),
+                multipliers: m(p.multipliers),
+                sizes: m(p.sizes),
+                offsets: m(p.offsets),
+                out: m(p.out),
+                status: m(p.status),
+                ..p
+            }),
+            Call::NgramGate(p) => Call::NgramGate(NgramGateParams {
+                key: m(p.key),
+                value: m(p.value),
+                h: m(p.h),
+                norm_key: m(p.norm_key),
+                norm_query: m(p.norm_query),
+                norm_conv: m(p.norm_conv),
+                window: m(p.window),
+                g: m(p.g),
+                conv: m(p.conv),
+                ..p
+            }),
+            Call::NgramInject(p) => Call::NgramInject(NgramInjectParams {
+                conv: m(p.conv),
+                window: m(p.window),
+                conv_w: m(p.conv_w),
+                g: m(p.g),
+                h: m(p.h),
+                ..p
+            }),
+            Call::MixIn(p) => Call::MixIn(MixInParams {
+                h: m(p.h),
+                y: m(p.y),
+                y_parts: m(p.y_parts),
+                beta: m(p.beta),
+                norm: m(p.norm),
+                hn: m(p.hn),
+                ..p
+            }),
+            Call::MixAct(p) => Call::MixAct(MixActParams {
+                x: m(p.x),
+                parts: m(p.parts),
+                a: m(p.a),
+                beta: m(p.beta),
+                ..p
+            }),
+            Call::MixOut(p) => Call::MixOut(MixOutParams {
+                u: m(p.u),
+                hn: m(p.hn),
+                x: m(p.x),
+                ..p
+            }),
+            Call::DnNorm(p) => Call::DnNorm(DnNormParams {
+                o: m(p.o),
+                z: m(p.z),
+                weight: m(p.weight),
+                out: m(p.out),
+                ..p
+            }),
+            Call::DnWiden(p) => Call::DnWiden(DnWidenParams {
+                a_log: m(p.a_log),
+                dt_bias: m(p.dt_bias),
+                exp_a_log: m(p.exp_a_log),
+                dt_bias_f32: m(p.dt_bias_f32),
+                ..p
+            }),
+        }
+    }
+}
+
+pub trait Word: Copy {
+    fn put(self, out: &mut Vec<u8>);
+}
+macro_rules! word {
+    ($($t:ty),*) => {$(
+        impl Word for $t {
+            fn put(self, out: &mut Vec<u8>) {
+                out.extend(self.to_le_bytes());
+            }
+        }
+    )*};
+}
+word!(u8, u16, u32, i32, u64, f32);
+
+pub fn le_bytes<T: Word>(data: &[T]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for x in data {
+        x.put(&mut out);
+    }
+    out
+}
+
+/// The buffer of a job under construction.
+#[derive(Default)]
+pub struct Arena {
+    pub bytes: Vec<u8>,
+}
+
+impl Arena {
+    /// Appends `data` behind a gap, at a multiple of 16, and returns its address.
+    pub fn put<T: Word>(&mut self, data: &[T]) -> u64 {
+        let at = (self.bytes.len() + GAP).next_multiple_of(16);
+        self.bytes.resize(at, GAP_FILL);
+        self.bytes.extend_from_slice(&le_bytes(data));
+        BASE + at as u64
+    }
+
+    /// Appends `n` bytes of `fill`, an output's contents before the launches.
+    pub fn space(&mut self, n: usize, fill: u8) -> u64 {
+        let at = (self.bytes.len() + GAP).next_multiple_of(16);
+        self.bytes.resize(at, GAP_FILL);
+        self.bytes.resize(at + n, fill);
+        BASE + at as u64
+    }
+}
+
+/// Bytes a job must leave at an address.
+pub struct Output {
+    pub what: String,
+    pub at: usize,
+    pub want: Vec<u8>,
+}
+
+/// Launches over one buffer, and what they must leave in it.
+pub struct Job {
+    pub label: String,
+    pub calls: Vec<Call>,
+    pub arena: Vec<u8>,
+    pub outputs: Vec<Output>,
+}
+
+impl Job {
+    pub fn new(label: impl Into<String>, mut arena: Arena) -> Job {
+        let end = (arena.bytes.len() + GAP).next_multiple_of(16);
+        arena.bytes.resize(end, GAP_FILL);
+        Job {
+            label: label.into(),
+            calls: Vec::new(),
+            arena: arena.bytes,
+            outputs: Vec::new(),
+        }
+    }
+
+    pub fn expect<T: Word>(&mut self, what: impl Into<String>, addr: u64, want: &[T]) {
+        self.outputs.push(Output {
+            what: what.into(),
+            at: usize::try_from(addr - BASE).unwrap(),
+            want: le_bytes(want),
+        });
+    }
+
+    /// Requires `got` (the buffer after the launches) to hold every expected output and,
+    /// everywhere else, exactly what the buffer held before.
+    pub fn verify(&self, got: &[u8], run: &str) {
+        assert_eq!(got.len(), self.arena.len(), "{} ({run})", self.label);
+        let mut written = vec![false; got.len()];
+        for o in &self.outputs {
+            let range = o.at..o.at + o.want.len();
+            if let Some(i) = (0..o.want.len()).find(|i| got[o.at + i] != o.want[*i]) {
+                let lo = i - i % 4;
+                let hi = (lo + 8).min(o.want.len());
+                panic!(
+                    "{} ({run}): {} differs at byte {i} of {}: got {:02x?}, want {:02x?}",
+                    self.label,
+                    o.what,
+                    o.want.len(),
+                    &got[o.at + lo..o.at + hi],
+                    &o.want[lo..hi]
+                );
+            }
+            written[range].fill(true);
+        }
+        if let Some(i) = (0..got.len()).find(|i| !written[*i] && got[*i] != self.arena[*i]) {
+            panic!(
+                "{} ({run}): byte {i} of the buffer changed outside every output",
+                self.label
+            );
+        }
+    }
+}
+
+// ---- the host run ----
+
+/// The kernels' bodies compiled for the host, or `None` (after saying why) without a C++
+/// compiler. Built once per test process, always afresh.
+pub fn library() -> Option<Arc<libloading::Library>> {
+    static BUILT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let out = BUILT
+        .get_or_init(|| {
+            let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
+            if Command::new(&cxx).arg("--version").output().is_err() {
+                eprintln!("no C++ compiler ({cxx}): the kernel bodies did not run on the host");
+                return None;
+            }
+            let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+                "libqwen4_launch_host-{}-{nanos}.{}",
+                std::process::id(),
+                std::env::consts::DLL_EXTENSION
+            ));
+            let status = Command::new(&cxx)
+                // No contraction, as the device build.
+                .args([
+                    "-std=c++17",
+                    "-O2",
+                    "-ffp-contract=off",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-shared",
+                    "-fPIC",
+                ])
+                .arg("-I")
+                .arg(crate_dir.join("../eidola-engine-kernels/csrc"))
+                .arg(crate_dir.join("oracle/qwen4_launch_host.cc"))
+                .arg(crate_dir.join("oracle/qwen_launch_host.cc"))
+                .arg("-o")
+                .arg(&out)
+                .status()
+                .expect("run the C++ compiler");
+            assert!(status.success(), "{cxx} failed on the host bodies");
+            Some(out)
+        })
+        .clone()?;
+    // SAFETY: a library this test process just built from the crate's own source; it has
+    // no initialisers.
+    Some(Arc::new(
+        unsafe { libloading::Library::new(&out) }.expect("load the kernel bodies"),
+    ))
+}
+
+type HostFn = unsafe extern "C" fn(*const c_void, u32, u32);
+
+/// Calls host function `symbol` with `params` over the grid `(gx, gy)`.
+///
+/// # Safety
+///
+/// `symbol` takes a `P`, and every address of `params` is a host buffer holding what it
+/// names.
+pub unsafe fn call_host<P>(lib: &libloading::Library, symbol: &str, params: &P, gx: u32, gy: u32) {
+    let name = format!("{symbol}\0");
+    // SAFETY: the caller's contract.
+    unsafe {
+        let f: libloading::Symbol<HostFn> = lib.get(name.as_bytes()).expect("a host body");
+        f((params as *const P).cast(), gx, gy);
+    }
+}
+
+/// Runs every job on the host and verifies each. Returns `false` without a C++ compiler.
+pub fn run_on_host(jobs: &[Job]) -> bool {
+    let Some(lib) = library() else {
+        return false;
+    };
+    for job in jobs {
+        // 16-aligned host memory holding the job's buffer.
+        let mut words = vec![0u128; job.arena.len().div_ceil(16)];
+        // SAFETY: `words` is at least `arena.len()` bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), job.arena.len())
+        };
+        bytes.copy_from_slice(&job.arena);
+        let base = bytes.as_mut_ptr() as u64;
+        for call in &job.calls {
+            let grid = call.grid();
+            let moved = call.moved_to(base);
+            let (symbol, params) = moved.host();
+            let name = format!("{symbol}\0");
+            // SAFETY: every array of the call lies in `bytes`, which outlives it.
+            unsafe {
+                let f: libloading::Symbol<HostFn> = lib.get(name.as_bytes()).expect("a host body");
+                f(params, grid[0], grid[1]);
+            }
+        }
+        // SAFETY: as above.
+        let got =
+            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), job.arena.len()) };
+        job.verify(got, "host");
+    }
+    true
+}
+
+// ---- the device run ----
+
+/// A device test's device, kernel directory and the image architectures it runs (the
+/// device's own and the family image), or `None` after saying loudly why it does not run.
+pub struct Setup {
+    pub gpu: Gpu,
+    pub dir: KernelDir,
+    pub archs: Vec<ImageArch>,
+}
+
+pub fn setup(test: &str) -> Option<Setup> {
+    if !Gpu::available() {
+        eprintln!("SKIPPED {test}: no CUDA device on this machine (a GPU session runs it)");
+        return None;
+    }
+    let Some(dir) = std::env::var_os("EIDOLA_ENGINE_KERNELS_DIR") else {
+        eprintln!("SKIPPED {test}: EIDOLA_ENGINE_KERNELS_DIR is not set");
+        return None;
+    };
+    let gpu = Gpu::open(0).expect("open device 0");
+    let exact = gpu.image_arch()?;
+    let mut archs = vec![exact];
+    if exact != ImageArch::Sm100f {
+        archs.push(ImageArch::Sm100f);
+    }
+    Some(Setup {
+        gpu,
+        dir: KernelDir::new(dir),
+        archs,
+    })
+}
+
+/// The kernels of one image architecture.
+pub struct Ops {
+    pub arch: ImageArch,
+    pub ops: Qwen4Ops,
+}
+
+impl Ops {
+    pub fn load(gpu: &Gpu, dir: &KernelDir, arch: ImageArch) -> Ops {
+        let module = |name: &str| {
+            KernelModule::load_from(gpu, dir, name, ImageSource::Cubin(arch))
+                .unwrap_or_else(|e| panic!("{name} {arch:?}: {e}"))
+        };
+        Ops {
+            arch,
+            ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
+        }
+    }
+
+    /// Launches `call` through the library's wrapper.
+    ///
+    /// # Safety
+    ///
+    /// The call's arrays must be live device memory holding what its parameters say.
+    pub unsafe fn launch(&self, gpu: &Gpu, call: &Call) {
+        let o = &self.ops;
+        // SAFETY: the caller's contract.
+        unsafe {
+            match call {
+                Call::NgramGather(p) => o.ngram_gather(gpu, p),
+                Call::NgramGate(p) => o.ngram_gate(gpu, p),
+                Call::NgramInject(p) => o.ngram_inject(gpu, p),
+                Call::MixIn(p) => o.mix_in(gpu, p),
+                Call::MixAct(p) => o.mix_act(gpu, p),
+                Call::MixOut(p) => o.mix_out(gpu, p),
+                Call::DnNorm(p) => o.dn_norm(gpu, p),
+                Call::DnWiden(p) => o.dn_widen(gpu, p),
+            }
+        }
+        .unwrap_or_else(|e| panic!("{call:?}: {e}"));
+    }
+}
+
+/// Runs every job on the device with one image's kernels and verifies each.
+pub fn run_on_device(gpu: &Gpu, ops: &Ops, jobs: &[Job]) {
+    let s = gpu.stream();
+    for job in jobs {
+        let buffer = s.clone_htod(&job.arena).unwrap();
+        let base = dptr(&buffer, s);
+        for call in &job.calls {
+            // SAFETY: every array of the call lies in `buffer` (the job's buffer, moved),
+            // which lives until the read-back below has synchronised.
+            unsafe { ops.launch(gpu, &call.moved_to(base)) };
+        }
+        let got = s.clone_dtoh(&buffer).unwrap();
+        job.verify(&got, &format!("device, {:?}", ops.arch));
+    }
+}
+
+/// A seeded LCG, drawing from the state's high bits.
+pub struct Lcg(pub u64);
+
+impl Lcg {
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0
+    }
+
+    /// Uniform in [-1, 1).
+    pub fn f32(&mut self) -> f32 {
+        let top = u32::try_from(self.next_u64() >> 40).unwrap();
+        // 24 bits: exact in f32.
+        #[allow(clippy::cast_precision_loss)]
+        let v = top as f32 / (1u32 << 24) as f32;
+        v * 2.0 - 1.0
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        (self.next_u64() >> 33) % n
+    }
+
+    /// A BF16 value of magnitude up to `scale`.
+    pub fn bf16(&mut self, scale: f32) -> f32 {
+        eidola_engine_model::rounding::bf16_round(self.f32() * scale)
+    }
+
+    pub fn bf16s(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        (0..n).map(|_| self.bf16(scale)).collect()
+    }
+}
+
+/// The stored bits of BF16 values.
+pub fn bits(x: &[f32]) -> Vec<u16> {
+    x.iter()
+        .map(|&v| eidola_engine_cuda::bf16::from_f32(v))
+        .collect()
+}

@@ -39,6 +39,7 @@ pub mod ops;
 pub(crate) mod pools;
 pub mod profile;
 pub mod qwen;
+pub mod qwen4;
 pub mod qwen_sampler;
 pub mod rungs;
 pub mod sampler;

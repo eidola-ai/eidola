@@ -91,6 +91,7 @@
         "eidola_fa2_merge_states_bf16_d256_meta":
           "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj"
       }
-    }
+    },
+    { "name": "qwen4_ops", "source": "qwen4_ops.cu", "profile": "exact" }
   ]
 }

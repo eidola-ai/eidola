@@ -1,0 +1,189 @@
+//! The Qwen4 kernels' parameter structs: `repr(C)` mirrors of `eidola-engine-kernels`'
+//! `csrc/qwen4_abi.cuh`, which is normative and states what each kernel computes and how
+//! its arrays are laid out. A device address is a `u64`. Names are the header's without
+//! their `Qw4` / `QW4_` prefix.
+//!
+//! Every struct's size, alignment and field offsets are asserted at compile time against
+//! the numbers the header asserts.
+
+macro_rules! layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {
+        const _: () = {
+            assert!(std::mem::size_of::<$t>() == $size);
+            assert!(std::mem::align_of::<$t>() == 8);
+            $(assert!(std::mem::offset_of!($t, $field) == $offset);)*
+        };
+    };
+}
+
+/// Status bit: an n-gram head named a row at or past the table's rows.
+pub const STATUS_BAD_ROW: u32 = 0x800;
+/// Most tokens an n-gram hashes together.
+pub const NGRAM_MAX: u32 = 4;
+/// Most residual streams a mixer weighs.
+pub const STREAMS_MAX: u32 = 8;
+/// Most taps of the n-gram injection's convolution.
+pub const TAPS_MAX: u32 = 8;
+/// Widest stream the per-stream kernels stage.
+pub const HIDDEN_MAX: u32 = 4096;
+
+/// [`MixInParams::source`]: no block output (the norm alone).
+pub const MIX_NONE: u32 = 0;
+/// [`MixInParams::source`]: the block output as BF16 rows.
+pub const MIX_BF16: u32 = 1;
+/// [`MixInParams::source`]: a split GEMM's partial sums.
+pub const MIX_PARTS: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NgramGatherParams {
+    pub tokens: u64,
+    pub context: u64,
+    pub table: u64,
+    pub multipliers: u64,
+    pub sizes: u64,
+    pub offsets: u64,
+    pub out: u64,
+    pub status: u64,
+    pub table_rows: u64,
+    pub rows: u32,
+    pub ngram_size: u32,
+    pub heads_per_ngram: u32,
+    pub head_dim: u32,
+    pub out_stride: u32,
+    pub reset_token: u32,
+    pub scale: f32,
+    pub reserved: u32,
+}
+layout!(NgramGatherParams, 104, { table_rows: 64, rows: 72, scale: 96 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NgramGateParams {
+    pub key: u64,
+    pub value: u64,
+    pub h: u64,
+    pub norm_key: u64,
+    pub norm_query: u64,
+    pub norm_conv: u64,
+    pub window: u64,
+    pub g: u64,
+    pub conv: u64,
+    pub rows: u32,
+    pub streams: u32,
+    pub hidden: u32,
+    pub key_stride: u32,
+    pub value_stride: u32,
+    pub h_stride: u32,
+    pub g_stride: u32,
+    pub taps: u32,
+    pub dilation: u32,
+    pub eps: f32,
+}
+layout!(NgramGateParams, 112, { rows: 72, eps: 108 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NgramInjectParams {
+    pub conv: u64,
+    pub window: u64,
+    pub conv_w: u64,
+    pub g: u64,
+    pub h: u64,
+    pub rows: u32,
+    pub width: u32,
+    pub taps: u32,
+    pub dilation: u32,
+    pub g_stride: u32,
+    pub h_stride: u32,
+}
+layout!(NgramInjectParams, 64, { rows: 40, h_stride: 60 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MixInParams {
+    pub h: u64,
+    pub y: u64,
+    pub y_parts: u64,
+    pub beta: u64,
+    pub norm: u64,
+    pub hn: u64,
+    pub rows: u32,
+    pub streams: u32,
+    pub hidden: u32,
+    pub source: u32,
+    pub h_stride: u32,
+    pub y_stride: u32,
+    pub beta_stride: u32,
+    pub hn_stride: u32,
+    pub splits: u32,
+    pub part_rows: u32,
+    pub eps: f32,
+    pub reserved: u32,
+}
+layout!(MixInParams, 96, { rows: 48, eps: 88 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MixActParams {
+    pub x: u64,
+    pub parts: u64,
+    pub a: u64,
+    pub beta: u64,
+    pub rows: u32,
+    pub rank: u32,
+    pub inject: u32,
+    pub streams: u32,
+    pub x_stride: u32,
+    pub a_stride: u32,
+    pub beta_stride: u32,
+    pub splits: u32,
+    pub part_rows: u32,
+    pub reserved: u32,
+}
+layout!(MixActParams, 72, { rows: 32, part_rows: 64 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MixOutParams {
+    pub u: u64,
+    pub hn: u64,
+    pub x: u64,
+    pub rows: u32,
+    pub streams: u32,
+    pub hidden: u32,
+    pub u_stride: u32,
+    pub hn_stride: u32,
+    pub x_stride: u32,
+}
+layout!(MixOutParams, 48, { rows: 24, x_stride: 44 });
+
+/// The DeltaNet's gated norm (`QwDnNormParams`, which `eidola_qwen4_dn_norm` takes with
+/// a sigmoid gate in place of SiLU).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DnNormParams {
+    pub o: u64,
+    pub z: u64,
+    pub weight: u64,
+    pub out: u64,
+    pub rows: u32,
+    pub v_heads: u32,
+    pub v_dim: u32,
+    pub z_stride: u32,
+    pub eps: f32,
+    pub reserved: u32,
+}
+layout!(DnNormParams, 56, { rows: 32, eps: 48 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DnWidenParams {
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub exp_a_log: u64,
+    pub dt_bias_f32: u64,
+    pub heads: u32,
+    pub reserved: u32,
+}
+layout!(DnWidenParams, 40, { heads: 32 });
