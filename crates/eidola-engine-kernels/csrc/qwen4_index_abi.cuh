@@ -110,3 +110,89 @@ struct Qw4IndexSelectParams {
 QW_ABI_STRUCT(Qw4IndexSelectParams, 64);
 QW_ABI_FIELD(Qw4IndexSelectParams, rows, 40);
 QW_ABI_FIELD(Qw4IndexSelectParams, list_stride, 56);
+
+// The keys a selection names (`attention_mix`'s attended positions): for a row
+// at entry `t` whose list (`Qw4IndexSelectParams`' output) holds `count`
+// groups, key `i` is entry `list[i / group] · group + i % group`, for every
+// `i` below `(count − 1) · group + min(group, t + 1 − list[count − 1] · group)`
+// (each group whole but the last, which stops at `t`); ascending entries. Its
+// KV lies at storage position `entry + key_off` of the KV pool
+// (`QwKvWriteParams`' layout, `block_size` positions a block), which the
+// row's table maps a unit of `unit` positions at a time: logical unit `j`
+// (positions `j · unit ..`) is `tables[row · table_stride + j]`, the unit
+// `block · (block_size / unit) + (position % block_size) / unit` (a block
+// table at `unit = block_size`, the group page table at `unit = group`). A
+// list not of that form (empty, longer than `list_stride`, not strictly
+// ascending, a group past `t`) or a key whose unit the table does not map raises QW4_STATUS_BAD_INDEX and reads nothing.
+
+// The exact attention core (`attention::attend`, `QwAttnParams`' arithmetic)
+// of every (row, query head) over the keys its selection names, in their
+// order; query head `h` reads KV head `h / (q_heads / kv_heads)`. `scores` is
+// scratch of `rows · q_heads · score_stride` f32, `score_stride` at least the
+// keys of every row. A row whose selection is refused is written +0.
+struct Qw4AttendListParams {
+  const uint16_t* q;          // [rows, q_stride], head h at h · q_head_stride
+  const uint16_t* pool;       // the KV pool
+  const int32_t* tables;      // [rows, table_stride]
+  const int32_t* groups;      // [rows, list_stride]
+  const uint32_t* counts;     // [rows]
+  const uint32_t* entries;    // [rows]: the query's entry `t`
+  uint16_t* out;              // [rows, out_stride], head h at h · head_dim
+  float* scores;
+  uint32_t* status;           // QW4_STATUS_BAD_INDEX
+  uint32_t rows;
+  uint32_t q_heads;
+  uint32_t kv_heads;
+  uint32_t head_dim;
+  uint32_t q_stride;
+  uint32_t q_head_stride;
+  uint32_t out_stride;
+  uint32_t table_stride;
+  uint32_t list_stride;
+  uint32_t group;
+  uint32_t unit;
+  uint32_t block_size;
+  uint32_t layer;
+  uint32_t layers;
+  uint32_t score_stride;
+  uint32_t key_off;
+  float scale;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4AttendListParams, 144);
+QW_ABI_FIELD(Qw4AttendListParams, rows, 72);
+QW_ABI_FIELD(Qw4AttendListParams, scale, 136);
+
+// The paged view of the same keys for FlashInfer's FA2: row `r`'s pages of
+// `page_size` keys, `⌈keys / page_size⌉` of them, into
+// `indices[indptr[r] ..]`. A page of the layer's K plane (V plane, a plane
+// later) holding pool rows `(block · layers · 2 · block_size + offset)
+// .. + page_size` from the layer's base (`layer · 2 · block_size` rows into
+// block 0) is page `(block · layers · 2 · block_size + offset) / page_size`,
+// where `offset` is the first key's position within its block: the target's
+// page-size-`group` view of the pool and the drafter's page-size-1 view.
+// `page_size` divides `group`, `unit` and `key_off`, so a page's keys are
+// consecutive positions of one unit. A row whose page count is not
+// `indptr[r + 1] − indptr[r]` raises QW4_STATUS_BAD_INDEX and writes nothing.
+struct Qw4ListPagesParams {
+  const int32_t* tables;      // [rows, table_stride]
+  const int32_t* groups;      // [rows, list_stride]
+  const uint32_t* counts;     // [rows]
+  const uint32_t* entries;    // [rows]
+  const uint32_t* indptr;     // [rows + 1]: the plan's first page of each row
+  uint32_t* indices;          // the plan's page list
+  uint32_t* status;           // QW4_STATUS_BAD_INDEX
+  uint32_t rows;
+  uint32_t table_stride;
+  uint32_t list_stride;
+  uint32_t group;
+  uint32_t unit;
+  uint32_t block_size;
+  uint32_t layers;
+  uint32_t key_off;
+  uint32_t page_size;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4ListPagesParams, 96);
+QW_ABI_FIELD(Qw4ListPagesParams, rows, 56);
+QW_ABI_FIELD(Qw4ListPagesParams, reserved, 92);

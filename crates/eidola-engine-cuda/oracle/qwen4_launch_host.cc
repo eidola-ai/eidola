@@ -175,4 +175,23 @@ void qwen4_host_index_select(const Qw4IndexSelectParams* p, uint32_t gx, uint32_
   }
 }
 
+void qwen4_host_attend_list(const Qw4AttendListParams* p, uint32_t gx, uint32_t gy) {
+  auto sh = std::make_unique<q4k::ListAttnShared>();
+  const ds::Par par{q4k::kElementThreads, true};
+  for (uint32_t y = gy; y-- > 0;)
+    for (uint32_t x = gx; x-- > 0;) {
+      garbage(sh.get());
+      q4k::attend_list_block(*p, y, x, par, *sh);
+    }
+}
+
+void qwen4_host_list_pages(const Qw4ListPagesParams* p, uint32_t gx, uint32_t) {
+  auto sh = std::make_unique<q4k::ListPagesShared>();
+  const ds::Par par{q4k::kBlockThreads, true};
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(sh.get());
+    q4k::list_pages_block(*p, x, par, *sh);
+  }
+}
+
 }  // extern "C"
