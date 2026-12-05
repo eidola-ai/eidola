@@ -339,6 +339,86 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     rows_grid(p.streams, p.rows)
 }
 
+/// Threads of the indexer's selection block (`kSelectThreads`).
+pub const SELECT_THREADS: u32 = 512;
+
+/// The X region's geometry, shared by the indexer's kernels.
+fn index_region(dim: u32, group: u32, block_size: u32, layer: u32, layers: u32) -> bool {
+    (1..=INDEX_DIM_MAX).contains(&dim)
+        && (1..=INDEX_GROUP_MAX).contains(&group)
+        && block_size > 0
+        && block_size.is_multiple_of(group)
+        && layer < layers
+}
+
+fn index_key_ok(p: &IndexKeyParams, what: &str) -> Result<()> {
+    ensure(
+        p.raw != 0
+            && p.x != 0
+            && p.tables != 0
+            && p.positions != 0
+            && p.norm != 0
+            && p.rope_cos != 0
+            && p.rope_sin != 0
+            && p.status != 0,
+        what,
+    )?;
+    ensure(
+        index_region(p.dim, p.group, p.block_size, p.layer, p.layers)
+            && p.raw_stride >= p.dim
+            && p.table_stride > 0
+            && p.rotary.is_multiple_of(2)
+            && p.rotary <= p.dim
+            && eps_ok(p.eps),
+        what,
+    )
+}
+
+pub fn index_raw_grid(p: &IndexKeyParams) -> Result<[u32; 3]> {
+    index_key_ok(p, "index raw: geometry")?;
+    rows_grid(p.dim.div_ceil(BLOCK_THREADS), p.rows)
+}
+
+pub fn index_compress_grid(p: &IndexKeyParams) -> Result<[u32; 3]> {
+    index_key_ok(p, "index compress: geometry")?;
+    items_grid(u64::from(p.rows), BLOCK_THREADS, "index compress: rows")
+}
+
+pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
+    ensure(
+        p.q != 0 && p.x != 0 && p.tables != 0 && p.positions != 0 && p.scores != 0 && p.status != 0,
+        "index score: null",
+    )?;
+    ensure(
+        index_region(p.dim, p.group, p.block_size, p.layer, p.layers)
+            && (1..=INDEX_HEADS_MAX).contains(&p.heads)
+            && u64::from(p.q_stride) >= u64::from(p.heads) * u64::from(p.dim)
+            && p.table_stride > 0
+            && p.score_stride > 0
+            && p.root.is_finite()
+            && p.root > 0.0
+            && p.reserved == 0,
+        "index score: geometry",
+    )?;
+    rows_grid(p.score_stride.div_ceil(BLOCK_THREADS), p.rows)
+}
+
+pub fn index_select_grid(p: &IndexSelectParams) -> Result<[u32; 3]> {
+    ensure(
+        p.scores != 0 && p.positions != 0 && p.groups != 0 && p.counts != 0 && p.status != 0,
+        "index select: null",
+    )?;
+    ensure(
+        p.group > 0
+            && p.budget > 0
+            && p.list_stride > p.budget
+            && p.score_stride > 0
+            && p.reserved == 0,
+        "index select: geometry",
+    )?;
+    items_grid(u64::from(p.rows), 1, "index select: rows")
+}
+
 /// Whether a grid launches anything: a launch over no rows is none.
 fn empty(grid: [u32; 3], rows: u32) -> bool {
     rows == 0 || grid.contains(&0)
@@ -454,6 +534,50 @@ impl Qwen4Moe {
     }
 }
 
+/// The `qwen4_index` image on a device: the sparse-attention indexer's keys, scores and
+/// selection.
+pub struct Qwen4Index {
+    _module: KernelModule,
+    index_raw: Kernel,
+    index_compress: Kernel,
+    index_score: Kernel,
+    index_select: Kernel,
+}
+
+impl Qwen4Index {
+    pub const IMAGE: &'static str = "qwen4_index";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4Index> {
+        Qwen4Index::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4Index> {
+        let i = Self::IMAGE;
+        Ok(Qwen4Index {
+            index_raw: bound::<IndexKeyParams>(&m, i, "eidola_qwen4_index_raw", BLOCK_THREADS)?,
+            index_compress: bound::<IndexKeyParams>(
+                &m,
+                i,
+                "eidola_qwen4_index_compress",
+                BLOCK_THREADS,
+            )?,
+            index_score: bound::<IndexScoreParams>(
+                &m,
+                i,
+                "eidola_qwen4_index_score",
+                BLOCK_THREADS,
+            )?,
+            index_select: bound::<IndexSelectParams>(
+                &m,
+                i,
+                "eidola_qwen4_index_select",
+                SELECT_THREADS,
+            )?,
+            _module: m,
+        })
+    }
+}
+
 macro_rules! launcher {
     ($(#[$doc:meta])* $name:ident, $kernel:ident, $params:ty, $grid:ident, $rows:expr) => {
         $(#[$doc])*
@@ -518,6 +642,21 @@ impl Qwen4Moe {
     launcher!(
         /// The block output summed into the residual streams, and their next norm.
         moe_finalize, moe_finalize, MoeFinalizeParams, moe_finalize_grid, |p| p.rows);
+}
+
+impl Qwen4Index {
+    launcher!(
+        /// The rows' raw index keys into the X region.
+        index_raw, index_raw, IndexKeyParams, index_raw_grid, |p| p.rows);
+    launcher!(
+        /// The group keys the rows close, after [`Qwen4Index::index_raw`] over the same rows.
+        index_compress, index_compress, IndexKeyParams, index_compress_grid, |p| p.rows);
+    launcher!(
+        /// The rows' scores of their complete groups.
+        index_score, index_score, IndexScoreParams, index_score_grid, |p| p.rows);
+    launcher!(
+        /// The groups each row reads, after [`Qwen4Index::index_score`].
+        index_select, index_select, IndexSelectParams, index_select_grid, |p| p.rows);
 }
 
 #[cfg(test)]
@@ -631,6 +770,85 @@ mod tests {
         };
         assert_eq!(lin8_expert_grid(&expert).unwrap(), [8, 3, 1]);
         assert!(lin8_expert_grid(&Lin8ExpertParams { k: 2000, ..expert }).is_err());
+        let key = IndexKeyParams {
+            raw: 1,
+            x: 2,
+            tables: 3,
+            positions: 4,
+            norm: 5,
+            rope_cos: 6,
+            rope_sin: 7,
+            status: 8,
+            rows: 300,
+            dim: 128,
+            raw_stride: 640,
+            table_stride: 64,
+            layer: 3,
+            layers: 10,
+            block_size: 64,
+            group: 4,
+            rotary: 64,
+            eps: 1e-6,
+        };
+        assert_eq!(index_raw_grid(&key).unwrap(), [1, 300, 1]);
+        assert_eq!(index_compress_grid(&key).unwrap(), [3, 1, 1]);
+        assert!(
+            index_raw_grid(&IndexKeyParams {
+                block_size: 66,
+                ..key
+            })
+            .is_err()
+        );
+        assert!(index_raw_grid(&IndexKeyParams { dim: 129, ..key }).is_err());
+        let score = IndexScoreParams {
+            q: 1,
+            x: 2,
+            tables: 3,
+            positions: 4,
+            scores: 5,
+            status: 6,
+            rows: 7,
+            heads: 4,
+            dim: 128,
+            q_stride: 512,
+            table_stride: 64,
+            layer: 0,
+            layers: 10,
+            block_size: 64,
+            group: 4,
+            score_stride: 1000,
+            root: 128f32.sqrt(),
+            reserved: 0,
+        };
+        assert_eq!(index_score_grid(&score).unwrap(), [8, 7, 1]);
+        assert!(
+            index_score_grid(&IndexScoreParams {
+                q_stride: 511,
+                ..score
+            })
+            .is_err()
+        );
+        let select = IndexSelectParams {
+            scores: 1,
+            positions: 2,
+            groups: 3,
+            counts: 4,
+            status: 5,
+            rows: 9,
+            group: 4,
+            budget: 512,
+            score_stride: 1000,
+            list_stride: 513,
+            reserved: 0,
+        };
+        assert_eq!(index_select_grid(&select).unwrap(), [9, 1, 1]);
+        assert!(
+            index_select_grid(&IndexSelectParams {
+                list_stride: 512,
+                ..select
+            })
+            .is_err()
+        );
         assert!(dn_norm_grid(&DnNormParams { v_dim: 129, ..norm }).is_err());
     }
 }

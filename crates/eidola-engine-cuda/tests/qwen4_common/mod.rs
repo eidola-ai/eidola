@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 
 use eidola_engine_cuda::launch::dptr;
 use eidola_engine_cuda::qwen4::abi::*;
-use eidola_engine_cuda::qwen4::kernels::{self as k, Qwen4Moe, Qwen4Ops};
+use eidola_engine_cuda::qwen4::kernels::{self as k, Qwen4Index, Qwen4Moe, Qwen4Ops};
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 
 /// The address a job's parameters give its buffer's first byte.
@@ -40,6 +40,10 @@ pub enum Call {
     SwigluQuant(SwigluQuantParams),
     Lin8Expert(Lin8ExpertParams),
     MoeFinalize(MoeFinalizeParams),
+    IndexRaw(IndexKeyParams),
+    IndexCompress(IndexKeyParams),
+    IndexScore(IndexScoreParams),
+    IndexSelect(IndexSelectParams),
 }
 
 fn at(a: u64, from: u64, to: u64) -> u64 {
@@ -63,6 +67,10 @@ impl Call {
             Call::SwigluQuant(p) => k::swiglu_quant_grid(p),
             Call::Lin8Expert(p) => k::lin8_expert_grid(p),
             Call::MoeFinalize(p) => k::moe_finalize_grid(p),
+            Call::IndexRaw(p) => k::index_raw_grid(p),
+            Call::IndexCompress(p) => k::index_compress_grid(p),
+            Call::IndexScore(p) => k::index_score_grid(p),
+            Call::IndexSelect(p) => k::index_select_grid(p),
         }
         .unwrap_or_else(|e| panic!("{self:?}: {e}"))
     }
@@ -86,6 +94,10 @@ impl Call {
             Call::SwigluQuant(x) => ("qwen4_host_swiglu_quant", p(x)),
             Call::Lin8Expert(x) => ("qwen4_host_lin8_expert", p(x)),
             Call::MoeFinalize(x) => ("qwen4_host_moe_finalize", p(x)),
+            Call::IndexRaw(x) => ("qwen4_host_index_raw", p(x)),
+            Call::IndexCompress(x) => ("qwen4_host_index_compress", p(x)),
+            Call::IndexScore(x) => ("qwen4_host_index_score", p(x)),
+            Call::IndexSelect(x) => ("qwen4_host_index_select", p(x)),
         }
     }
 
@@ -206,7 +218,40 @@ impl Call {
                 status: m(p.status),
                 ..p
             }),
+            Call::IndexRaw(p) => Call::IndexRaw(key_moved(&p, m)),
+            Call::IndexCompress(p) => Call::IndexCompress(key_moved(&p, m)),
+            Call::IndexScore(p) => Call::IndexScore(IndexScoreParams {
+                q: m(p.q),
+                x: m(p.x),
+                tables: m(p.tables),
+                positions: m(p.positions),
+                scores: m(p.scores),
+                status: m(p.status),
+                ..p
+            }),
+            Call::IndexSelect(p) => Call::IndexSelect(IndexSelectParams {
+                scores: m(p.scores),
+                positions: m(p.positions),
+                groups: m(p.groups),
+                counts: m(p.counts),
+                status: m(p.status),
+                ..p
+            }),
         }
+    }
+}
+
+fn key_moved(p: &IndexKeyParams, m: impl Fn(u64) -> u64) -> IndexKeyParams {
+    IndexKeyParams {
+        raw: m(p.raw),
+        x: m(p.x),
+        tables: m(p.tables),
+        positions: m(p.positions),
+        norm: m(p.norm),
+        rope_cos: m(p.rope_cos),
+        rope_sin: m(p.rope_sin),
+        status: m(p.status),
+        ..*p
     }
 }
 
@@ -461,6 +506,7 @@ pub struct Ops {
     pub arch: ImageArch,
     pub ops: Qwen4Ops,
     pub moe: Qwen4Moe,
+    pub index: Qwen4Index,
 }
 
 impl Ops {
@@ -473,6 +519,7 @@ impl Ops {
             arch,
             ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
             moe: Qwen4Moe::from_module(module(Qwen4Moe::IMAGE)).unwrap(),
+            index: Qwen4Index::from_module(module(Qwen4Index::IMAGE)).unwrap(),
         }
     }
 
@@ -482,7 +529,7 @@ impl Ops {
     ///
     /// The call's arrays must be live device memory holding what its parameters say.
     pub unsafe fn launch(&self, gpu: &Gpu, call: &Call) {
-        let (o, e) = (&self.ops, &self.moe);
+        let (o, e, x) = (&self.ops, &self.moe, &self.index);
         // SAFETY: the caller's contract.
         unsafe {
             match call {
@@ -499,6 +546,10 @@ impl Ops {
                 Call::SwigluQuant(p) => e.swiglu_quant(gpu, p),
                 Call::Lin8Expert(p) => e.lin8_expert(gpu, p),
                 Call::MoeFinalize(p) => e.moe_finalize(gpu, p),
+                Call::IndexRaw(p) => x.index_raw(gpu, p),
+                Call::IndexCompress(p) => x.index_compress(gpu, p),
+                Call::IndexScore(p) => x.index_score(gpu, p),
+                Call::IndexSelect(p) => x.index_select(gpu, p),
             }
         }
         .unwrap_or_else(|e| panic!("{call:?}: {e}"));

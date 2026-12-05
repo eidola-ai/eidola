@@ -530,7 +530,7 @@ fn qwen_kernels_fuse_nothing() {
 #[test]
 fn qwen4_kernels_fuse_nothing() {
     let manifest = Manifest::embedded();
-    let images: [(&str, bool, &[&str]); 2] = [
+    let images: [(&str, bool, &[&str]); 3] = [
         (
             "qwen4_ops",
             true,
@@ -554,6 +554,16 @@ fn qwen4_kernels_fuse_nothing() {
                 "eidola_qwen4_quant_gather",
                 "eidola_qwen4_route",
                 "eidola_qwen4_swiglu_quant",
+            ],
+        ),
+        (
+            "qwen4_index",
+            true,
+            &[
+                "eidola_qwen4_index_compress",
+                "eidola_qwen4_index_raw",
+                "eidola_qwen4_index_score",
+                "eidola_qwen4_index_select",
             ],
         ),
     ];

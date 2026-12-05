@@ -4,20 +4,24 @@
 
 use std::sync::Arc;
 
+use eidola_engine_model::attention::{apply_rope, inv_freq_of, rope_cos_sin};
 use eidola_engine_model::deltanet::gated_norm_with;
 use eidola_engine_model::linear::{
     Bf16Matrix, Fp8Linear, Stored, act_quant, lin8_rows, linear_bf16_dense, linear_bf16_rows,
 };
 use eidola_engine_model::numeric::fp8_e4m3_to_f32;
-use eidola_engine_model::qwen4::config::{MoeSpec, NgramSpec};
+use eidola_engine_model::qwen4::attention::{
+    AttentionState, AttentionWeights, Geometry, attention_mix, select_groups, selected_positions,
+};
+use eidola_engine_model::qwen4::config::{AttentionSpec, IndexerSpec, MoeSpec, NgramSpec};
 use eidola_engine_model::qwen4::mixer::{MixerWeights, combine, mix};
 use eidola_engine_model::qwen4::moe::{ExpertWeights, MoeWeights, moe, route};
 use eidola_engine_model::qwen4::ngram::{
     InjectWeights, NgramState, inject, layer_multipliers, row_ids, table_layout,
 };
-use eidola_engine_model::qwen4::norm::zrms_grouped;
-use eidola_engine_model::rounding::{bf16_round, exp32, sigmoid32, silu32};
-use eidola_engine_model::tensor::Matrix;
+use eidola_engine_model::qwen4::norm::{zrms, zrms_grouped, zrms_into};
+use eidola_engine_model::rounding::{bf16_round, exp32, pinned_sum, sigmoid32, silu32};
+use eidola_engine_model::tensor::{Matrix, dot};
 
 use eidola_engine_cuda::mimo::engine_ops::expert_placement;
 
@@ -314,8 +318,7 @@ fn inject_job(label: &str, c: &InjectCase, g: &mut Lcg) -> Job {
                     .zip(&qn[rr.clone()])
                     .map(|(a, b)| bf16_round(a * b))
                     .collect();
-                let d =
-                    bf16_round(bf16_round(eidola_engine_model::rounding::pinned_sum(&p)) / root);
+                let d = bf16_round(bf16_round(pinned_sum(&p)) / root);
                 let mag = bf16_round(bf16_round(d.abs().max(1e-6)).sqrt());
                 let sign = if d > 0.0 {
                     1.0
@@ -1325,7 +1328,7 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
                     bf16_round(y[src * hidden + i] * weights[r * top_k + j])
                 })
                 .collect();
-            let routed = bf16_round(eidola_engine_model::rounding::pinned_sum(&terms));
+            let routed = bf16_round(pinned_sum(&terms));
             out.row_mut(r)[i] = bf16_round(routed + bf16_round(sigma * z[r * hidden + i]));
         }
     }
@@ -1418,5 +1421,610 @@ pub fn moe_cases(seed: u64) -> Vec<Job> {
     jobs.push(moe_block(&mut g, 128, 384, 3, 3, 40));
     jobs.push(moe_sum_order(&mut g));
     jobs.push(moe_bad_pairs());
+    jobs
+}
+
+// ---- the sparse-attention indexer ----
+
+/// The geometry of an indexer case: the X region's and the attention's.
+struct IndexGeometry {
+    hidden: usize,
+    heads: usize,
+    dim: usize,
+    group: usize,
+    budget: usize,
+    rotary: usize,
+    block_size: usize,
+    layer: usize,
+    layers: usize,
+}
+
+impl IndexGeometry {
+    fn per_block(&self) -> usize {
+        (self.block_size + self.block_size / self.group) * self.dim
+    }
+    fn base(&self, block: usize) -> usize {
+        (block * self.layers + self.layer) * self.per_block()
+    }
+}
+
+/// The groups a model selection reads, in its order: each position's group once
+/// (the selected groups ascending, then the open group).
+fn groups_of(positions: &[usize], group: usize) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    for &p in positions {
+        let g = i32::try_from(p / group).unwrap();
+        if out.last() != Some(&g) {
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// The model's group scores of a query at `t` (`attention_mix`'s scoring, from its
+/// state's keys).
+fn model_scores(q: &[f32], keys: &[f32], heads: usize, dim: usize, n: usize) -> Vec<f32> {
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let root = (dim as f64).sqrt() as f32;
+    (0..n)
+        .map(|gi| {
+            let kg = &keys[gi * dim..(gi + 1) * dim];
+            let terms: Vec<f32> = (0..heads)
+                .map(|h| dot(&q[h * dim..(h + 1) * dim], kg).max(0.0))
+                .collect();
+            pinned_sum(&terms) / root
+        })
+        .collect()
+}
+
+/// The indexer through `attention_mix` over steps of `chunks` rows: per step the raw
+/// keys, the compression, the scores and the selection, against the model's state
+/// (raw keys and group keys) and selections. Logical blocks map to physical blocks in
+/// reverse, so groups and steps cross blocks. With `cancel`, each block input is one
+/// column, `2^25, 1, −2^25, 1` by position within the group of four, and each raw key
+/// element that column times a weight in `[0.5, 1)`: the group's sum is the weight in
+/// position order and +0 in any other.
+#[allow(clippy::too_many_lines)]
+fn index_chain(
+    g: &mut Lcg,
+    label: &str,
+    ig: &IndexGeometry,
+    chunks: &[usize],
+    cancel: bool,
+) -> Job {
+    let (hidden, heads, dim, group) = (ig.hidden, ig.heads, ig.dim, ig.group);
+    let att = AttentionSpec {
+        num_q_heads: 2,
+        num_kv_heads: 1,
+        head_dim: 64,
+        rotary_dim: ig.rotary,
+        rope_theta: 1e7,
+        softmax_scale: 0.125,
+    };
+    let ix = IndexerSpec {
+        num_heads: heads,
+        head_dim: dim,
+        group,
+        budget_groups: ig.budget,
+    };
+    let inv_freq = inv_freq_of(att.rope_theta, att.rotary_dim);
+    let w = AttentionWeights {
+        q_proj: bf16_matrix(4 * 64, hidden, &g.bf16s(4 * 64 * hidden, 0.1)),
+        k_proj: bf16_matrix(64, hidden, &g.bf16s(64 * hidden, 0.1)),
+        v_proj: bf16_matrix(64, hidden, &g.bf16s(64 * hidden, 0.1)),
+        o_proj: bf16_matrix(hidden, 2 * 64, &g.bf16s(hidden * 2 * 64, 0.1)),
+        q_norm: norm_weight(g, 64),
+        k_norm: norm_weight(g, 64),
+        index_qk_proj: {
+            let mut qk = g.bf16s((heads + 1) * dim * hidden, 0.1);
+            if cancel {
+                for i in 0..dim {
+                    qk[(heads * dim + i) * hidden] = bf16_round(0.5 + g.f32() * 0.5);
+                }
+            }
+            bf16_matrix((heads + 1) * dim, hidden, &qk)
+        },
+        index_q_norm: norm_weight(g, dim),
+        index_k_norm: norm_weight(g, dim),
+    };
+    let geo = Geometry {
+        attention: &att,
+        indexer: &ix,
+        inv_freq: &inv_freq,
+        eps: EPS,
+    };
+    let total: usize = chunks.iter().sum();
+    let blocks = total.div_ceil(ig.block_size);
+    let physical = |b: usize| blocks - 1 - b;
+    let table: Vec<i32> = (0..blocks)
+        .map(|b| i32::try_from(physical(b)).unwrap())
+        .collect();
+    let mut cos = Vec::new();
+    let mut sin = Vec::new();
+    for p in 0..total {
+        let (c, s) = rope_cos_sin(&inv_freq, p);
+        cos.extend(c);
+        sin.extend(s);
+    }
+    let x_fill = 0x2b2bu16;
+    let x_len = (blocks * ig.layers) * ig.per_block();
+    let mut a = Arena::default();
+    let x_at = a.put(&vec![x_fill; x_len]);
+    let norm_at = a.put(&w.index_k_norm);
+    let cos_at = a.put(&cos);
+    let sin_at = a.put(&sin);
+    let status = a.put(&[0u32]);
+    let mut state = AttentionState::default();
+    let mut start = 0;
+    let mut steps = Vec::new();
+    for &rows in chunks {
+        let x = if cancel {
+            let mut x = Matrix::zeros(rows, hidden);
+            for r in 0..rows {
+                x.row_mut(r)[0] = [33_554_432.0, 1.0, -33_554_432.0, 1.0][(start + r) % 4];
+            }
+            x
+        } else {
+            Matrix::from_vec(rows, hidden, g.bf16s(rows * hidden, 2.0))
+        };
+        let qk = linear_bf16_rows(&x, &w.index_qk_proj);
+        let mut q = vec![0.0f32; rows * heads * dim];
+        for r in 0..rows {
+            let (c, s) = rope_cos_sin(&inv_freq, start + r);
+            for h in 0..heads {
+                let qh = &mut q[(r * heads + h) * dim..(r * heads + h + 1) * dim];
+                zrms_into(&qk.row(r)[h * dim..(h + 1) * dim], &w.index_q_norm, EPS, qh);
+                apply_rope(qh, &c, &s);
+            }
+        }
+        let (_, sel) = attention_mix(&geo, &w, &mut state, &x, start);
+        steps.push((start, rows, qk, q, sel, state.index_keys.clone()));
+        start += rows;
+    }
+    // The arrays of each step.
+    let mut calls = Vec::new();
+    let mut expects = Vec::new();
+    for (start, rows, qk, q, sel, keys) in &steps {
+        let (start, rows) = (*start, *rows);
+        let positions: Vec<u32> = (start..start + rows).map(u32_of).collect();
+        let tables: Vec<i32> = (0..rows).flat_map(|_| table.clone()).collect();
+        let raw_stride = (heads + 1) * dim + 8;
+        let mut raw = vec![0x7777u16; rows * raw_stride];
+        for r in 0..rows {
+            raw[r * raw_stride..r * raw_stride + dim]
+                .copy_from_slice(&bits(&qk.row(r)[heads * dim..]));
+        }
+        let score_stride = (start + rows) / group + 3;
+        let list_stride = ig.budget + 2;
+        let pos_at = a.put(&positions);
+        let tab_at = a.put(&tables);
+        let raw_at = a.put(&raw);
+        let q_at = a.put(&bits(q));
+        let scores_at = a.put(&vec![f32::NAN; rows * score_stride]);
+        let list_at = a.put(&vec![-9i32; rows * list_stride]);
+        let counts_at = a.put(&vec![77u32; rows]);
+        let key = IndexKeyParams {
+            raw: raw_at,
+            x: x_at,
+            tables: tab_at,
+            positions: pos_at,
+            norm: norm_at,
+            rope_cos: cos_at,
+            rope_sin: sin_at,
+            status,
+            rows: u32_of(rows),
+            dim: u32_of(dim),
+            raw_stride: u32_of(raw_stride),
+            table_stride: u32_of(blocks),
+            layer: u32_of(ig.layer),
+            layers: u32_of(ig.layers),
+            block_size: u32_of(ig.block_size),
+            group: u32_of(group),
+            rotary: u32_of(ig.rotary),
+            eps: EPS,
+        };
+        calls.push(Call::IndexRaw(key));
+        calls.push(Call::IndexCompress(key));
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        let root = (dim as f64).sqrt() as f32;
+        calls.push(Call::IndexScore(IndexScoreParams {
+            q: q_at,
+            x: x_at,
+            tables: tab_at,
+            positions: pos_at,
+            scores: scores_at,
+            status,
+            rows: u32_of(rows),
+            heads: u32_of(heads),
+            dim: u32_of(dim),
+            q_stride: u32_of(heads * dim),
+            table_stride: u32_of(blocks),
+            layer: u32_of(ig.layer),
+            layers: u32_of(ig.layers),
+            block_size: u32_of(ig.block_size),
+            group: u32_of(group),
+            score_stride: u32_of(score_stride),
+            root,
+            reserved: 0,
+        }));
+        calls.push(Call::IndexSelect(IndexSelectParams {
+            scores: scores_at,
+            positions: pos_at,
+            groups: list_at,
+            counts: counts_at,
+            status,
+            rows: u32_of(rows),
+            group: u32_of(group),
+            budget: u32_of(ig.budget),
+            score_stride: u32_of(score_stride),
+            list_stride: u32_of(list_stride),
+            reserved: 0,
+        }));
+        let mut scores = vec![f32::NAN; rows * score_stride];
+        let mut list = vec![-1i32; rows * list_stride];
+        let mut counts = Vec::new();
+        for r in 0..rows {
+            let t = start + r;
+            let n = (t + 1) / group;
+            let s = model_scores(
+                &q[r * heads * dim..(r + 1) * heads * dim],
+                keys,
+                heads,
+                dim,
+                n,
+            );
+            scores[r * score_stride..r * score_stride + n].copy_from_slice(&s);
+            let want = groups_of(&sel[r], group);
+            let chosen: Vec<usize> = want
+                .iter()
+                .map(|&g| usize::try_from(g).unwrap())
+                .filter(|&g| g < n)
+                .collect();
+            assert_eq!(
+                selected_positions(&chosen, group, t),
+                sel[r],
+                "the groups read are the model's positions"
+            );
+            list[r * list_stride..r * list_stride + want.len()].copy_from_slice(&want);
+            counts.push(u32_of(want.len()));
+        }
+        expects.push(("scores", scores_at, le_bytes(&scores)));
+        expects.push(("groups", list_at, le_bytes(&list)));
+        expects.push(("counts", counts_at, le_bytes(&counts)));
+    }
+    // The region the model's state gives: every position's raw key and every complete
+    // group's key.
+    let mut want_x = vec![x_fill; x_len];
+    for (start, rows, qk, ..) in &steps {
+        for r in 0..*rows {
+            let p = start + r;
+            let at = ig.base(physical(p / ig.block_size)) + (p % ig.block_size) * dim;
+            want_x[at..at + dim].copy_from_slice(&bits(&qk.row(r)[heads * dim..]));
+        }
+    }
+    for (gi, k) in state.index_keys.chunks_exact(dim).enumerate() {
+        let p = gi * group;
+        let at = ig.base(physical(p / ig.block_size))
+            + ig.block_size * dim
+            + (p % ig.block_size / group) * dim;
+        want_x[at..at + dim].copy_from_slice(&bits(k));
+    }
+    let mut job = Job::new(label, a);
+    job.calls = calls;
+    job.expect("X region", x_at, &want_x);
+    for (name, at, bytes) in expects {
+        job.expect(name, at, &bytes);
+    }
+    job.expect("status", status, &[0u32]);
+    job
+}
+
+/// The selection alone over `scores` (one row per entry of `positions`, each row the
+/// prefix of `scores` its complete groups reach), against `select_groups` and the open
+/// group.
+fn select_job(label: &str, scores: &[f32], positions: &[u32], group: usize, budget: usize) -> Job {
+    let rows = positions.len();
+    let stride = scores.len() + 5;
+    let list_stride = budget + 1;
+    let mut all = Vec::new();
+    for _ in 0..rows {
+        all.extend_from_slice(scores);
+        all.extend([f32::NAN; 5]);
+    }
+    let mut a = Arena::default();
+    let scores_at = a.put(&all);
+    let pos_at = a.put(positions);
+    let list_at = a.put(&vec![-9i32; rows * list_stride]);
+    let counts_at = a.put(&vec![77u32; rows]);
+    let status = a.put(&[0u32]);
+    let mut job = Job::new(label, a);
+    job.calls.push(Call::IndexSelect(IndexSelectParams {
+        scores: scores_at,
+        positions: pos_at,
+        groups: list_at,
+        counts: counts_at,
+        status,
+        rows: u32_of(rows),
+        group: u32_of(group),
+        budget: u32_of(budget),
+        score_stride: u32_of(stride),
+        list_stride: u32_of(list_stride),
+        reserved: 0,
+    }));
+    let mut list = vec![-1i32; rows * list_stride];
+    let mut counts = Vec::new();
+    for (r, &t) in positions.iter().enumerate() {
+        if t == u32::MAX {
+            counts.push(0);
+            continue;
+        }
+        let t = usize::try_from(t).unwrap();
+        let n = (t + 1) / group;
+        let mut want: Vec<i32> = select_groups(&scores[..n], budget)
+            .into_iter()
+            .map(|g| i32::try_from(g).unwrap())
+            .collect();
+        if (t + 1) % group != 0 {
+            want.push(i32::try_from(n).unwrap());
+        }
+        list[r * list_stride..r * list_stride + want.len()].copy_from_slice(&want);
+        counts.push(u32_of(want.len()));
+    }
+    job.expect("groups", list_at, &list);
+    job.expect("counts", counts_at, &counts);
+    job.expect("status", status, &[0u32]);
+    job
+}
+
+/// Selections whose ties and near ties every byte of the radix decides.
+pub fn index_selections(g: &mut Lcg) -> Vec<Job> {
+    let (group, budget) = (4usize, 512usize);
+    let n = 2_000;
+    // Positions: dense (n ≤ budget), at the budget and one past, closing and open
+    // groups, the whole row, and a row that selects nothing.
+    let positions: Vec<u32> = [
+        0usize,
+        2,
+        3,
+        4 * 512 - 1,
+        4 * 512,
+        4 * 513 - 1,
+        4 * 513 + 2,
+        4 * 1000 + 1,
+        4 * n - 1,
+        4 * n - 2,
+    ]
+    .into_iter()
+    .map(u32_of)
+    .chain([u32::MAX])
+    .collect();
+    let mut jobs = Vec::new();
+    let mut add = |label: &str, scores: Vec<f32>| {
+        jobs.push(select_job(label, &scores, &positions, group, budget));
+    };
+    add("select, random", (0..n).map(|_| g.f32() * 4.0).collect());
+    add("select, all equal", vec![1.5f32; n]);
+    add("select, all +0", vec![0.0f32; n]);
+    let mut one = vec![0.25f32; n];
+    one[n / 2] = 3.0;
+    add("select, one distinct", one);
+    // Keys that share their top bytes and differ in a lower one, each byte in turn,
+    // with runs of equals across the threshold.
+    for byte in 0..4u32 {
+        let base = 0x3f80_0000u32 | 0x0055_5555;
+        let scores: Vec<f32> = (0..n)
+            .map(|i| {
+                let d = u32::try_from(g.below(3)).unwrap();
+                let bits = (base & !(0xff << (8 * byte))) | ((0x40 + d) << (8 * byte));
+                let _ = i;
+                f32::from_bits(bits)
+            })
+            .collect();
+        add(&format!("select, ties in byte {byte}"), scores);
+    }
+    // Many values, few distinct: wide histograms with heavy bins.
+    add(
+        "select, coarse",
+        (0..n)
+            .map(|_| f32::from(u8::try_from(g.below(7)).unwrap()) * 0.5)
+            .collect(),
+    );
+    // Infinities and the largest finite scores.
+    let mut wide: Vec<f32> = (0..n).map(|_| g.f32() * 1e30).collect();
+    for i in (0..n).step_by(97) {
+        wide[i] = f32::INFINITY;
+    }
+    for i in (5..n).step_by(89) {
+        wide[i] = f32::MAX;
+    }
+    add("select, infinities", wide);
+    jobs
+}
+
+/// A group whose block the table does not map: no key written, the group scored +0,
+/// and the status raised.
+pub fn index_unmapped(g: &mut Lcg) -> Job {
+    let (dim, heads, group, bs) = (128usize, 2usize, 4usize, 8usize);
+    let rows = 2usize;
+    let per_block = (bs + bs / group) * dim;
+    let mut a = Arena::default();
+    let x_at = a.put(&vec![0x2b2bu16; 2 * per_block]);
+    // Positions 11 (block 1, unmapped) and 3.
+    let pos_at = a.put(&[11u32, 3]);
+    let tab_at = a.put(&[0i32, -1, 0, -1]);
+    let raw = bits(&g.bf16s(rows * dim, 1.0));
+    let raw_at = a.put(&raw);
+    let norm = norm_weight(g, dim);
+    let norm_at = a.put(&norm);
+    let cos_at = a.put(&vec![1.0f32; 16 * 64]);
+    let sin_at = a.put(&vec![0.0f32; 16 * 64]);
+    let qf = g.bf16s(rows * heads * dim, 1.0);
+    let q_at = a.put(&bits(&qf));
+    let scores_at = a.put(&vec![f32::NAN; rows * 4]);
+    let status = a.put(&[0u32]);
+    let mut job = Job::new("index, an unmapped block", a);
+    let key = IndexKeyParams {
+        raw: raw_at,
+        x: x_at,
+        tables: tab_at,
+        positions: pos_at,
+        norm: norm_at,
+        rope_cos: cos_at,
+        rope_sin: sin_at,
+        status,
+        rows: u32_of(rows),
+        dim: u32_of(dim),
+        raw_stride: u32_of(dim),
+        table_stride: 2,
+        layer: 0,
+        layers: 1,
+        block_size: u32_of(bs),
+        group: u32_of(group),
+        rotary: 64,
+        eps: EPS,
+    };
+    job.calls.push(Call::IndexRaw(key));
+    job.calls.push(Call::IndexCompress(key));
+    job.calls.push(Call::IndexScore(IndexScoreParams {
+        q: q_at,
+        x: x_at,
+        tables: tab_at,
+        positions: pos_at,
+        scores: scores_at,
+        status,
+        rows: u32_of(rows),
+        heads: u32_of(heads),
+        dim: u32_of(dim),
+        q_stride: u32_of(heads * dim),
+        table_stride: 2,
+        layer: 0,
+        layers: 1,
+        block_size: u32_of(bs),
+        group: u32_of(group),
+        score_stride: 4,
+        root: 128f32.sqrt(),
+        reserved: 0,
+    }));
+    // Row 0 (position 11) writes nothing: its block is unmapped. Row 1 (position 3)
+    // writes its raw key at slot 3 and closes group 0.
+    let mut want_x = vec![0x2b2bu16; 2 * per_block];
+    want_x[3 * dim..4 * dim].copy_from_slice(&raw[dim..]);
+    let mut v: Vec<f32> = (0..dim)
+        .map(|i| {
+            let terms = [
+                f32::from_bits(u32::from(0x2b2bu16) << 16),
+                f32::from_bits(u32::from(0x2b2bu16) << 16),
+                f32::from_bits(u32::from(0x2b2bu16) << 16),
+                f32::from_bits(u32::from(raw[dim + i]) << 16),
+            ];
+            bf16_round(pinned_sum(&terms) / 4.0)
+        })
+        .collect();
+    v = zrms(&v, &norm, EPS);
+    want_x[bs * dim..bs * dim + dim].copy_from_slice(&bits(&v));
+    // Row 0 scores group 0 (row 1's key) and group 1 (never written) in block 0, and
+    // group 2 in the unmapped block +0.
+    let mut keys = v.clone();
+    keys.extend(vec![f32::from_bits(u32::from(0x2b2bu16) << 16); dim]);
+    let s0 = model_scores(&qf[..heads * dim], &keys, heads, dim, 2);
+    let s1 = model_scores(&qf[heads * dim..], &v, heads, dim, 1);
+    let mut scores = vec![f32::NAN; rows * 4];
+    scores[..2].copy_from_slice(&s0);
+    scores[2] = 0.0;
+    scores[4] = s1[0];
+    job.expect("X region", x_at, &want_x);
+    job.expect("scores", scores_at, &scores);
+    job.expect("status", status, &[STATUS_BAD_INDEX]);
+    job
+}
+
+/// A raw key whose block the table does not map: nothing written, the status raised.
+pub fn index_raw_unmapped(g: &mut Lcg) -> Job {
+    let (dim, bs) = (128usize, 8usize);
+    let per_block = (bs + bs / 4) * dim;
+    let mut a = Arena::default();
+    let x_at = a.put(&vec![0x2b2bu16; per_block]);
+    let pos_at = a.put(&[10u32]);
+    let tab_at = a.put(&[0i32, -1]);
+    let raw_at = a.put(&bits(&g.bf16s(dim, 1.0)));
+    let norm_at = a.put(&norm_weight(g, dim));
+    let cos_at = a.put(&vec![1.0f32; 16 * 64]);
+    let sin_at = a.put(&vec![0.0f32; 16 * 64]);
+    let status = a.put(&[0u32]);
+    let mut job = Job::new("index, a raw key in an unmapped block", a);
+    job.calls.push(Call::IndexRaw(IndexKeyParams {
+        raw: raw_at,
+        x: x_at,
+        tables: tab_at,
+        positions: pos_at,
+        norm: norm_at,
+        rope_cos: cos_at,
+        rope_sin: sin_at,
+        status,
+        rows: 1,
+        dim: u32_of(dim),
+        raw_stride: u32_of(dim),
+        table_stride: 2,
+        layer: 0,
+        layers: 1,
+        block_size: u32_of(bs),
+        group: 4,
+        rotary: 64,
+        eps: EPS,
+    }));
+    job.expect("status", status, &[STATUS_BAD_INDEX]);
+    job
+}
+
+/// Every `qwen4_index` case.
+pub fn index_cases(seed: u64) -> Vec<Job> {
+    let mut g = Lcg(seed);
+    let model = IndexGeometry {
+        hidden: 128,
+        heads: 4,
+        dim: 128,
+        group: 4,
+        budget: 3,
+        rotary: 64,
+        block_size: 8,
+        layer: 1,
+        layers: 3,
+    };
+    let mut jobs = vec![
+        index_chain(
+            &mut g,
+            "index, prefill then decode",
+            &model,
+            &[13, 1, 1, 2, 27],
+            false,
+        ),
+        index_chain(
+            &mut g,
+            "index, cancelling raw keys",
+            &model,
+            &[6, 1, 13],
+            true,
+        ),
+        index_chain(
+            &mut g,
+            "index, groups of 3 in blocks of 6",
+            &IndexGeometry {
+                group: 3,
+                budget: 2,
+                block_size: 6,
+                heads: 3,
+                dim: 96,
+                rotary: 32,
+                layer: 0,
+                layers: 1,
+                ..model
+            },
+            &[1, 1, 1, 30, 4],
+            false,
+        ),
+    ];
+    jobs.extend(index_selections(&mut g));
+    jobs.push(index_unmapped(&mut g));
+    jobs.push(index_raw_unmapped(&mut g));
     jobs
 }

@@ -1,5 +1,6 @@
 //! The Qwen4 kernels' parameter structs: `repr(C)` mirrors of `eidola-engine-kernels`'
-//! `csrc/qwen4_abi.cuh` and `csrc/qwen4_moe_abi.cuh`, which are normative and state what
+//! `csrc/qwen4_abi.cuh`, `csrc/qwen4_moe_abi.cuh` and `csrc/qwen4_index_abi.cuh`, which
+//! are normative and state what
 //! each kernel computes and how its arrays are laid out. A device address is a `u64`.
 //! Names are the headers' without their `Qw4` / `QW4_` prefix.
 //!
@@ -289,3 +290,75 @@ pub struct MoeFinalizeParams {
     pub eps: f32,
 }
 layout!(MoeFinalizeParams, 128, { rows: 80, eps: 124 });
+
+/// Status bit: an indexer row's block unmapped, or its score or list row too short.
+pub const STATUS_BAD_INDEX: u32 = 0x2000;
+/// Most index heads, the widest index head, and most positions a group compresses.
+pub const INDEX_HEADS_MAX: u32 = 16;
+pub const INDEX_DIM_MAX: u32 = 128;
+pub const INDEX_GROUP_MAX: u32 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IndexKeyParams {
+    pub raw: u64,
+    pub x: u64,
+    pub tables: u64,
+    pub positions: u64,
+    pub norm: u64,
+    pub rope_cos: u64,
+    pub rope_sin: u64,
+    pub status: u64,
+    pub rows: u32,
+    pub dim: u32,
+    pub raw_stride: u32,
+    pub table_stride: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub block_size: u32,
+    pub group: u32,
+    pub rotary: u32,
+    pub eps: f32,
+}
+layout!(IndexKeyParams, 104, { rows: 64, eps: 100 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IndexScoreParams {
+    pub q: u64,
+    pub x: u64,
+    pub tables: u64,
+    pub positions: u64,
+    pub scores: u64,
+    pub status: u64,
+    pub rows: u32,
+    pub heads: u32,
+    pub dim: u32,
+    pub q_stride: u32,
+    pub table_stride: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub block_size: u32,
+    pub group: u32,
+    pub score_stride: u32,
+    pub root: f32,
+    pub reserved: u32,
+}
+layout!(IndexScoreParams, 96, { rows: 48, root: 88 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexSelectParams {
+    pub scores: u64,
+    pub positions: u64,
+    pub groups: u64,
+    pub counts: u64,
+    pub status: u64,
+    pub rows: u32,
+    pub group: u32,
+    pub budget: u32,
+    pub score_stride: u32,
+    pub list_stride: u32,
+    pub reserved: u32,
+}
+layout!(IndexSelectParams, 64, { rows: 40, list_stride: 56 });

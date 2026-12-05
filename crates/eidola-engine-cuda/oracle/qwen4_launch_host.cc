@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 
+#include "qwen4_index.cuh"
 #include "qwen4_moe.cuh"
 #include "qwen4_ops.cuh"
 
@@ -141,6 +142,31 @@ void qwen4_host_moe_finalize(const Qw4MoeFinalizeParams* p, uint32_t gx, uint32_
       garbage(sh.get());
       q4k::moe_finalize_block(*p, y, x, kParUnit, *sh);
     }
+}
+
+void qwen4_host_index_raw(const Qw4IndexKeyParams* p, uint32_t gx, uint32_t gy) {
+  element_grid(gx, gy, q4k::kBlockThreads,
+               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::index_raw_thread(*p, x, y, t); });
+}
+
+void qwen4_host_index_compress(const Qw4IndexKeyParams* p, uint32_t gx, uint32_t) {
+  for (uint32_t x = gx; x-- > 0;)
+    for (uint32_t t = q4k::kBlockThreads; t-- > 0;)
+      q4k::index_compress_thread(*p, x * q4k::kBlockThreads + t);
+}
+
+void qwen4_host_index_score(const Qw4IndexScoreParams* p, uint32_t gx, uint32_t gy) {
+  element_grid(gx, gy, q4k::kBlockThreads,
+               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::index_score_thread(*p, x, y, t); });
+}
+
+void qwen4_host_index_select(const Qw4IndexSelectParams* p, uint32_t gx, uint32_t) {
+  auto sh = std::make_unique<q4k::SelectShared>();
+  const ds::Par par{q4k::kSelectThreads, true};
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(sh.get());
+    q4k::index_select_block(*p, x, par, *sh);
+  }
 }
 
 }  // extern "C"

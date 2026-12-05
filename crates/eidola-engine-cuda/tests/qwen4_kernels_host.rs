@@ -107,3 +107,11 @@ fn qwen4_moe_bodies_equal_the_model_crate() {
         println!("{} qwen4_moe jobs match the reference", jobs.len());
     }
 }
+
+#[test]
+fn qwen4_index_bodies_equal_the_model_crate() {
+    let jobs = cases::index_cases(0x1d7);
+    if run_on_host(&jobs) {
+        println!("{} qwen4_index jobs match the reference", jobs.len());
+    }
+}
