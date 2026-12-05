@@ -64,7 +64,7 @@ use crate::live_state::{SlotRec, Src, StateStrategy, source};
 use crate::memory::Alloc;
 use crate::mimo::attention::{PassCaps, Reduction};
 pub use crate::mimo::graph::{CudaGraphs, DecodePath};
-use crate::pools::{KvPool, Maintained, PoolCounts, Pools};
+use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
 use crate::profile::QwenProfile;
 use crate::rungs::{DecodeStats, Rung, StepTable, pick_rung};
 use crate::sampler::SampleRow;
@@ -243,17 +243,16 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             let block_bytes = layers * 2 * bs as usize * w * 2;
             // One pad block past the seam's ids, for padding rows.
             let data = Alloc::new(&dev, (cfg.num_blocks as usize + 1) * block_bytes)?;
-            let tap_bytes = dims.hidden as usize * 2;
-            let taps = if g == DRAFTER {
-                Some(Alloc::new(&dev, (cfg.num_blocks as usize + 1) * tap_bytes)?)
+            let planes = if g == DRAFTER {
+                let tap_bytes = dims.hidden as usize * 2;
+                vec![Plane::new(&dev, cfg.num_blocks as usize + 1, tap_bytes)?]
             } else {
-                None
+                Vec::new()
             };
             pools.push(KvPool {
                 data,
                 block_bytes,
-                taps,
-                tap_bytes,
+                planes,
                 layers: u32of(layers, "layers")?,
             });
         }
