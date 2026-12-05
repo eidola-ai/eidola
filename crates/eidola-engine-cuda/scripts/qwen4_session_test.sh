@@ -114,6 +114,38 @@ SERVE_ARGS="--kv-blocks 75840 --state-buffers 769" dry sizing qwen4_perf_session
 check "SERVE_ARGS reach the bench" grep -q -- "serve_b.jsonl B --executor cuda .* --kv-blocks 75840 --state-buffers 769$" "$T/log-sizing"
 check "SERVE_ARGS reach the profile" grep -q -- "serve_b_d0_c256.jsonl B .* --kv-blocks 75840 --state-buffers 769$" "$T/log-sizing"
 
+# The node check's client: it asks for the stream with its usage (the only answer the node
+# gives) and joins it back, padding and all; an error event or a cut stream is a failure.
+cat > "$T/stream.py" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import qwen4_node as q
+sent = {}
+def fake(method, url, token, body=None, headers=None, timeout=3600):
+    sent.update(body)
+    return 200, sent["reply"]
+q.request = fake
+def chat(reply):
+    sent.clear()
+    sent["reply"] = reply
+    return q.Node("http://n", "t", "w", "m").chat("hi", 8)
+ok = (b'data: {"choices":[{"delta":{"reasoning_content":"thi"},"finish_reason":null}]}\n\n'
+      b':      \n\ndata: {"choices":[{"delta":{"reasoning_content":"nk"},"finish_reason":null}]}  \n\n'
+      b'data: {"choices":[{"delta":{"content":"Paris"},"finish_reason":"stop"}]}\n\n'
+      b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\n'
+      b'data: [DONE]\n\n\n\n')
+r = chat(ok)
+assert sent["stream"] is True and sent["stream_options"] == {"include_usage": True}, sent
+assert (r["status"], r["reasoning"], r["content"], r["finish"]) == (200, "think", "Paris", "stop"), r
+assert (r["prompt_tokens"], r["completion_tokens"]) == (5, 3), r
+r = chat(b'data: {"choices":[{"delta":{"content":"P"}}]}\n\nevent: error\ndata: {"error":{"type":"x"}}\n\n')
+assert r["status"] is None and r["error"] == {"error": {"type": "x"}}, r
+r = chat(b'data: {"choices":[{"delta":{"content":"P"}}]}\n\n')
+assert r["status"] is None and "without [DONE]" in r["error"]["error"]["message"], r
+print("stream ok")
+EOF
+check "the node check streams and joins the node's answer" python3 -I "$T/stream.py" "$HERE"
+
 ! dry unknown qwen4_probe_session.sh nonesuch
 check "an unknown step fails" grep -q "unknown step nonesuch" "$T/log-unknown"
 
