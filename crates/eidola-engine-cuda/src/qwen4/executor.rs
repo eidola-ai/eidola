@@ -1865,11 +1865,20 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     /// How uniform decode steps run. `Replay` needs a device that captures its launches.
+    /// Off the eager path the scratch is grown at once to every rung's needs, so no rung's
+    /// step moves a buffer another rung's graph holds.
     pub fn set_decode_path(&mut self, path: DecodePath) -> Result<()> {
         if path == DecodePath::Replay && !self.dev.q4_graphs() {
             return Err(CudaError::new(
                 "this device captures no graphs of Qwen4's launches",
             ));
+        }
+        if path != DecodePath::Eager {
+            let need = self
+                .rungs
+                .iter()
+                .fold(Need::default(), |n, r| n.max(r.need));
+            self.reserve(&need)?;
         }
         self.path = path;
         Ok(())
@@ -1889,6 +1898,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// Rungs captured so far (again each time a scratch buffer has moved).
     pub fn graph_captures(&self) -> u64 {
         self.captures
+    }
+
+    /// Rungs holding graphs: [`Qwen4CudaExecutor::graph_captures`] past it counts the
+    /// rungs captured again.
+    pub fn captured_rungs(&self) -> u64 {
+        self.rungs.iter().filter(|r| !r.graphs.is_empty()).count() as u64
     }
 
     /// The rungs: `(draft width, rows)`.

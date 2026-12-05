@@ -116,6 +116,56 @@ fn steady_decode_steps_do_not_drain_the_device() {
     }
 }
 
+/// Replaying graphs, a request decoding alone, then beside a second request's prefill and
+/// decode, then alone again: no rung is captured twice, the scratch having been grown to
+/// every rung's needs when the path was chosen.
+#[test]
+fn rungs_are_captured_once() {
+    if let Some(lib) = qwen4_common::library() {
+        pair::on_path(DecodePath::Replay, || {
+            let mut h = pair::Harness::new(
+                pair::host_device(lib.clone()),
+                &pair::Geometry::plain(3),
+                pair::sched(256, true),
+            );
+            let mut rng = pair::TestRng(11);
+            let greedy = eidola_engine::sampling::SamplingParams::greedy;
+            let private = || eidola_engine::engine::CacheScope::Private;
+            h.submit(pair::request(
+                1,
+                rng.tokens(9, pair::VOCAB),
+                greedy(),
+                48,
+                private(),
+            ));
+            for _ in 0..4 {
+                h.step();
+                h.now += 1;
+            }
+            h.submit(pair::request(
+                2,
+                rng.tokens(5, pair::VOCAB),
+                greedy(),
+                8,
+                private(),
+            ));
+            h.run();
+            let ex = &h.pair().cuda;
+            assert!(ex.decode_stats().replay >= 10, "{:?}", ex.decode_stats());
+            assert!(
+                ex.captured_rungs() >= 2,
+                "{} rungs ran",
+                ex.captured_rungs()
+            );
+            assert_eq!(
+                ex.graph_captures(),
+                ex.captured_rungs(),
+                "a rung was captured again"
+            );
+        });
+    }
+}
+
 /// Uniform decode steps padded to their rungs (padding rows on the pad slot, every list
 /// at the rung's reservation, the rung's own table), launched directly and replayed from
 /// the graphs the host device captures (its calls, run again with the arguments of the
