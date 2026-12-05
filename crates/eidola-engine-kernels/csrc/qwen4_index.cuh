@@ -113,6 +113,9 @@ DS_DEV void index_score_block(const Qw4IndexScoreParams& p, uint32_t bx, uint32_
   par.run([&](uint32_t t) {
     if (bx == 0 && t == 0 && n > p.score_stride) ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
   });
+  // A dense row: its complete groups fit the budget, so the selection takes them all
+  // without reading a score (`index_select_block`).
+  if (n <= p.budget) return;
   for (uint32_t first = bx * per; first < limit; first += ctas * per) {
     par.run([&](uint32_t t) {
       const uint32_t slot = t / lanes;
@@ -268,11 +271,13 @@ DS_DEV void index_select_block(const Qw4IndexSelectParams& p, uint32_t row, cons
   const uint32_t threshold = sh.prefix;
   const uint32_t take_ties = all ? 0 : sh.rest;
   const uint32_t run = (n + T - 1) / T;
+  // A dense row (`all`) takes every group in order and reads no score; the scores
+  // stage may not have written them (`index_score_block`'s budget).
   par.run([&](uint32_t t) {
     const uint64_t lo = static_cast<uint64_t>(t) * run;
     uint32_t above = 0, ties = 0;
     for (uint64_t i = lo; i < lo + run && i < n; ++i) {
-      const uint32_t k = order_key(scores[i]);
+      const uint32_t k = all ? 0u : order_key(scores[i]);
       if (all || k > threshold) {
         ++above;
       } else if (k == threshold) {
@@ -309,7 +314,7 @@ DS_DEV void index_select_block(const Qw4IndexSelectParams& p, uint32_t row, cons
     uint32_t at = sh.above[t] + ds::min_u32(ties, take_ties);
     const uint64_t lo = static_cast<uint64_t>(t) * run;
     for (uint64_t i = lo; i < lo + run && i < n; ++i) {
-      const uint32_t k = order_key(scores[i]);
+      const uint32_t k = all ? 0u : order_key(scores[i]);
       const bool take = all || k > threshold || (k == threshold && ties < take_ties);
       if (!all && k == threshold) ++ties;
       if (take) list[at++] = static_cast<int32_t>(i);

@@ -82,7 +82,7 @@ struct Qw4IndexScoreParams {
   uint32_t group;
   uint32_t score_stride;
   float root;                 // `√dim`, rounded to f32
-  uint32_t reserved;
+  uint32_t budget;            // rows whose complete groups fit it are not scored
 };
 QW_ABI_STRUCT(Qw4IndexScoreParams, 96);
 QW_ABI_FIELD(Qw4IndexScoreParams, rows, 48);

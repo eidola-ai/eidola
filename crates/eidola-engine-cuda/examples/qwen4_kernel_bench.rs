@@ -669,7 +669,7 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             group,
             score_stride: groups,
             root: (dim as f32).sqrt(),
-            reserved: 0,
+            budget,
         };
         // SAFETY: each row's table, blocks, query and scores.
         let us = replayed(&q4, it, 20, &mut |_| {

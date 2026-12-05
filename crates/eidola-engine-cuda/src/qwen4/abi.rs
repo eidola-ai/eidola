@@ -377,7 +377,9 @@ pub struct IndexScoreParams {
     pub group: u32,
     pub score_stride: u32,
     pub root: f32,
-    pub reserved: u32,
+    /// Rows whose complete groups fit it (dense rows) are not scored: the selection
+    /// takes their groups without reading a score. 0 scores every row with a group.
+    pub budget: u32,
 }
 layout!(IndexScoreParams, 96, { rows: 48, root: 88 });
 

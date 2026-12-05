@@ -449,8 +449,7 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
             && p.table_stride > 0
             && p.score_stride > 0
             && p.root.is_finite()
-            && p.root > 0.0
-            && p.reserved == 0,
+            && p.root > 0.0,
         "index score: geometry",
     )?;
     rows_grid(score_ctas(p.heads, p.score_stride, p.rows), p.rows)
@@ -1003,7 +1002,7 @@ mod tests {
             group: 4,
             score_stride: 1000,
             root: 128f32.sqrt(),
-            reserved: 0,
+            budget: 0,
         };
         // Four heads: four groups a block; 250 blocks cover 1,000 groups, under the
         // launch's 1,024 at 7 rows (147 a row); at 300 rows four a row.
