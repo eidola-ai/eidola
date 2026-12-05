@@ -33,7 +33,7 @@ Across the entire serving path, identity is enforced structurally:
 
 The weights hash is deliberately simple to compute without Eidola's code:
 
-1. Collect the covered files at the top level of the model's weights directory: every `.safetensors` shard, plus `config.json`, `tokenizer.json`, and — when present — `chat_template.jinja`, `generation_config.json`, and `model.safetensors.index.json`. Subdirectories are not read by the engine and are excluded.
+1. Collect the covered files at the top level of the model's weights directory: every `.safetensors` shard, plus `config.json`, its tokenizer (`tokenizer.json`, or a tiktoken vocabulary `tiktoken.model`), and — when present — `chat_template.jinja`, `generation_config.json`, and `model.safetensors.index.json`. Beside a `tiktoken.model`, `tokenizer_config.json` (its special tokens) is covered too; elsewhere it is not. Subdirectories are not read by the engine and are excluded.
 2. Compute the lowercase hex SHA-256 of each covered file and build a manifest with one line per file in standard `sha256sum` format: `<sha256>  <filename>\n` (two spaces between hash and name), sorted by filename in ASCII byte order. (Filenames are restricted to ASCII letters, digits, `.`, `_`, and `-`, never starting with `.` or `-`, so standard shell tools reproduce the manifest identically.)
 3. Take the lowercase hex SHA-256 of that manifest's bytes. That digest is the **weights hash**.
 

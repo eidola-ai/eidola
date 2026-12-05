@@ -40,7 +40,7 @@ cached_input_per_m = 0.45              # optional: a prompt token declared cache
 status = "current"                     # or "deprecated" with retire_after = "YYYY-MM-DD", or "retired"
 ```
 
-The build refuses: a hash listed twice; a tag on two files; a tag outside `[A-Za-z0-9._-]+`; a `files` list that is not exactly the files the engine hashes (every `*.safetensors` shard, `config.json`, `tokenizer.json`, `chat_template.jinja`, `generation_config.json`, and `model.safetensors.index.json` when present) or whose aggregate is not `sha256`; an architecture that is not implemented; a token-priced row without `max_output_tokens`; a `cached_input_per_m` above `input_per_m` or beside `per_request`; a served (current or deprecated) row without an engine pin for its hash, or a pin without one; a `cached_input_per_m` on weights whose deployments keep no prompt cache; a retired row that is still pinned.
+The build refuses: a hash listed twice; a tag on two files; a tag outside `[A-Za-z0-9._-]+`; a `files` list that is not exactly the files the engine hashes (every `*.safetensors` shard and `config.json`; `tokenizer.json`, `chat_template.jinja`, `generation_config.json`, `model.safetensors.index.json` and `tiktoken.model` when present, and `tokenizer_config.json` beside a `tiktoken.model`; each architecture requires the ones its engine reads) or whose aggregate is not `sha256`; an architecture that is not implemented; a token-priced row without `max_output_tokens`; a `cached_input_per_m` above `input_per_m` or beside `per_request`; a served (current or deprecated) row without an engine pin for its hash, or a pin without one; a `cached_input_per_m` on weights whose deployments keep no prompt cache; a retired row that is still pinned.
 
 ## Lifecycle
 

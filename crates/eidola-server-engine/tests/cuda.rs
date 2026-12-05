@@ -94,8 +94,11 @@ fn flash_shaped_dir() -> &'static (PathBuf, String) {
             dir.join("config.json"),
         )
         .unwrap();
+        // The chat files the dev model holds (no tiktoken vocabulary).
         for name in eidola_server_engine::model::CHAT_FILES {
-            std::fs::copy(model_dir().join(name), dir.join(name)).unwrap();
+            if model_dir().join(name).exists() {
+                std::fs::copy(model_dir().join(name), dir.join(name)).unwrap();
+            }
         }
         let mut shard = 2u64.to_le_bytes().to_vec();
         shard.extend_from_slice(b"{}");
@@ -1241,6 +1244,16 @@ fn the_shared_rule_counts_the_executors_attention_chunks() {
     use eidola_engine_cuda::fa2_d256::{PARTIAL_KEYS, SPLIT_KEYS};
     assert_eq!(u64::from(SPLIT_KEYS), RECURRENT_SPLIT_KEYS);
     assert_eq!(u64::from(PARTIAL_KEYS), RECURRENT_PARTIAL_KEYS);
+}
+
+/// The sparse-MoE scratch rule counts the sampler's work areas at the executor's own row
+/// sizes.
+#[test]
+fn the_sparse_moe_rule_counts_the_samplers_work_rows() {
+    use eidola_common::engine_deployment::{ACCEPT_WORK_ROW_BYTES, SAMPLE_WORK_ROW_BYTES};
+    use eidola_engine_cuda::qwen_sampler::{ACCEPT_WORK_ROW, SAMPLE_WORK_ROW};
+    assert_eq!(SAMPLE_WORK_ROW as u64, SAMPLE_WORK_ROW_BYTES);
+    assert_eq!(ACCEPT_WORK_ROW as u64, ACCEPT_WORK_ROW_BYTES);
 }
 
 // ---------------------------------------------------------------------------------------

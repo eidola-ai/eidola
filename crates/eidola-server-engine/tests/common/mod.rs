@@ -178,6 +178,52 @@ pub fn qwen_env_map() -> HashMap<&'static str, String> {
     map
 }
 
+pub const QWEN4_MODEL_ID: &str = "qwen4-test";
+
+/// The Qwen4 dev model directory (built once, cached under the target directory).
+pub fn qwen4_model_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-dev-model-qwen4");
+        fixture::ensure_qwen4_dev_model(&dir).expect("build the Qwen4 dev model");
+        dir
+    })
+}
+
+/// The Qwen4 dev model's weights hash, computed independently of the crate.
+pub fn qwen4_weights_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| fixture::weights_hash_of(qwen4_model_dir()))
+}
+
+/// The Qwen4 dev model, verified and loaded once per test binary.
+pub fn qwen4_loaded() -> Arc<LoadedModel> {
+    static MODEL: OnceLock<Arc<LoadedModel>> = OnceLock::new();
+    MODEL
+        .get_or_init(|| {
+            Arc::new(
+                LoadedModel::load(
+                    qwen4_model_dir(),
+                    qwen4_weights_hash(),
+                    WeightsStorage::DevWritable,
+                    ExecutorKind::Cpu,
+                )
+                .unwrap(),
+            )
+        })
+        .clone()
+}
+
+/// A complete, valid environment for the Qwen4 dev model: [`env_map`] with its
+/// directory, hash and id.
+pub fn qwen4_env_map() -> HashMap<&'static str, String> {
+    let mut map = env_map();
+    map.insert(env::MODEL_ID, QWEN4_MODEL_ID.to_string());
+    map.insert(env::WEIGHTS_DIR, qwen4_model_dir().display().to_string());
+    map.insert(env::WEIGHTS_SHA256, qwen4_weights_hash().to_string());
+    map
+}
+
 pub const QWEN35_MODEL_ID: &str = "qwen35-test";
 
 /// The Qwen3.5 dev model directory (built once, cached under the target directory).
@@ -320,6 +366,18 @@ impl TestNode {
         }
         let config = config_from(&map).unwrap();
         let node = eidola_server_engine::start(config, qwen_loaded()).unwrap();
+        Self::serve(node).await
+    }
+
+    /// Starts a node over the shared Qwen4 dev model, with `overrides` applied to
+    /// [`qwen4_env_map`].
+    pub async fn start_qwen4(overrides: &[(&'static str, &str)]) -> TestNode {
+        let mut map = qwen4_env_map();
+        for (k, v) in overrides {
+            map.insert(k, v.to_string());
+        }
+        let config = config_from(&map).unwrap();
+        let node = eidola_server_engine::start(config, qwen4_loaded()).unwrap();
         Self::serve(node).await
     }
 

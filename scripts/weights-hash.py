@@ -6,9 +6,11 @@ Python standard library only (3.11 or later, for tomllib).
 
     weights-hash.py hash DIR
         Print the weights hash of a weights directory: every *.safetensors
-        file, config.json, tokenizer.json, chat_template.jinja,
-        generation_config.json, and model.safetensors.index.json when
-        present. This is what an Eidola engine computes when it starts.
+        file, config.json, and when present tokenizer.json,
+        chat_template.jinja, generation_config.json,
+        model.safetensors.index.json, tiktoken.model, and
+        tokenizer_config.json beside a tiktoken.model. This is what an
+        Eidola engine computes when it starts.
 
     weights-hash.py verify CATALOG.toml DIR
         Check DIR against a catalog file (models/<family>/<label>.toml, or the
@@ -38,19 +40,27 @@ import sys
 import urllib.parse
 import urllib.request
 
-REQUIRED = ["config.json", "tokenizer.json"]
+REQUIRED = ["config.json"]
+# A tokenizer: one of these at least.
+TOKENIZERS = ["tokenizer.json", "tiktoken.model"]
 OPTIONAL = ["model.safetensors.index.json", "chat_template.jinja", "generation_config.json"]
+TIKTOKEN = "tiktoken.model"
+# Covered only beside a tiktoken.model.
+TIKTOKEN_CONFIG = "tokenizer_config.json"
 SHARD_SUFFIX = ".safetensors"
 SAFE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 CHUNK = 1 << 24
 
 
-def covered(name):
+def covered(name, names):
+    """Whether the hash covers `name` in a directory holding `names`."""
     return (
         (name.endswith(SHARD_SUFFIX) and len(name) > len(SHARD_SUFFIX))
         or name in REQUIRED
+        or name in TOKENIZERS
         or name in OPTIONAL
+        or (name == TIKTOKEN_CONFIG and TIKTOKEN in names)
     )
 
 
@@ -75,13 +85,16 @@ def file_sha256(path):
 
 def directory_hash(directory):
     """The weights hash of a directory, as the engine computes it."""
-    names = sorted(n for n in os.listdir(directory) if covered(n))
+    present = os.listdir(directory)
+    names = sorted(n for n in present if covered(n, present))
     for name in names:
         if not SAFE_NAME.match(name):
             raise SystemExit(f"{name!r}: the engine refuses a file name outside [A-Za-z0-9_][A-Za-z0-9._-]*")
     for name in REQUIRED:
         if name not in names:
             raise SystemExit(f"{directory}: {name} is missing")
+    if not any(n in names for n in TOKENIZERS):
+        raise SystemExit(f"{directory}: no tokenizer ({' or '.join(TOKENIZERS)})")
     if not any(n.endswith(SHARD_SUFFIX) for n in names):
         raise SystemExit(f"{directory}: no *{SHARD_SUFFIX} shard")
     return aggregate([(n, file_sha256(os.path.join(directory, n))) for n in names])
@@ -121,11 +134,13 @@ def verify(catalog, directory):
     if len(set(names)) != len(names):
         fail("a file is listed twice")
     for name in names:
-        if not SAFE_NAME.match(name) or not covered(name):
+        if not SAFE_NAME.match(name) or not covered(name, names):
             fail(f"{name!r} is not a file the weights hash covers")
     for name in REQUIRED:
         if name not in names:
             fail(f"{name} is not listed")
+    if not any(n in names for n in TOKENIZERS):
+        fail(f"no tokenizer ({' or '.join(TOKENIZERS)}) is listed")
 
     listed = aggregate([(name, digest) for name, _, digest in rows])
     if listed == sha256:
@@ -148,7 +163,8 @@ def verify(catalog, directory):
         else:
             print(f"ok   {name}")
 
-    extra = sorted(n for n in os.listdir(directory) if covered(n) and n not in names)
+    present = os.listdir(directory)
+    extra = sorted(n for n in present if covered(n, present) and n not in names)
     for name in extra:
         fail(f"{name}: present but not listed; the engine would hash it")
 
@@ -169,7 +185,8 @@ def download(catalog, directory):
         raise SystemExit(f"revision {revision!r} is not a 40-hex-digit commit")
     os.makedirs(directory, exist_ok=True)
     allowed = {name for name, _, _ in rows}
-    if any(covered(name) and name not in allowed for name in os.listdir(directory)):
+    present = os.listdir(directory) + list(allowed)
+    if any(covered(name, present) and name not in allowed for name in os.listdir(directory)):
         raise SystemExit(f"{directory} contains covered files outside the catalog")
     for name, size, digest in rows:
         if not SAFE_NAME.match(name):

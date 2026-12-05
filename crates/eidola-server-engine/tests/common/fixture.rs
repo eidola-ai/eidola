@@ -99,6 +99,19 @@ fn qwen_input_files() -> Vec<PathBuf> {
     ]
 }
 
+/// Every input file of the Qwen4 derivation.
+fn qwen4_input_files() -> Vec<PathBuf> {
+    let tiny = crates_dir().join("eidola-engine-model/tests/fixtures/qwen4_tiny");
+    let chat = crates_dir().join("eidola-engine-chat/tests/fixtures/qwen4");
+    vec![
+        tiny.join("config.json"),
+        tiny.join("model.safetensors"),
+        chat.join("tiktoken.model.gz"),
+        chat.join("tokenizer_config.json"),
+        chat.join("generation_config.json"),
+    ]
+}
+
 /// Every input file of the Qwen3.5 derivation.
 fn qwen35_input_files() -> Vec<PathBuf> {
     let tiny = crates_dir().join("eidola-engine-model/tests/fixtures/qwen_tiny_bf16_tied");
@@ -187,6 +200,15 @@ pub fn ensure_qwen_dev_model(out: &Path) -> std::io::Result<()> {
         &qwen_input_files(),
     )?;
     ensure_built(out, &fingerprint, write_qwen_dev_model)
+}
+
+/// [`ensure_dev_model`] for the Qwen4 dev model.
+pub fn ensure_qwen4_dev_model(out: &Path) -> std::io::Result<()> {
+    let fingerprint = fingerprint_of(
+        "eidola-server-engine qwen4 dev model v1",
+        &qwen4_input_files(),
+    )?;
+    ensure_built(out, &fingerprint, write_qwen4_dev_model)
 }
 
 /// [`ensure_dev_model`] for the Qwen3.5 dev model.
@@ -330,6 +352,64 @@ pub fn write_qwen_dev_model(out: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Writes the Qwen4 dev model into `out`: the model crate's tiny Qwen4 with its embedding
+/// and head widened to the released vocabulary ([`QWEN_VOCAB`], the vision placeholders'
+/// head rows zero), the released token ids in its configuration, and the released
+/// tokenizer (`tiktoken.model`, `tokenizer_config.json`) and generation config.
+pub fn write_qwen4_dev_model(out: &Path) -> std::io::Result<()> {
+    let tiny = crates_dir().join("eidola-engine-model/tests/fixtures/qwen4_tiny");
+    let chat = crates_dir().join("eidola-engine-chat/tests/fixtures/qwen4");
+    std::fs::create_dir_all(out)?;
+
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(tiny.join("config.json"))?)?;
+    config["text_config"]["vocab_size"] = QWEN_VOCAB.into();
+    config["text_config"]["bos_token_id"] = QWEN_ENDOFTEXT.into();
+    config["text_config"]["eos_token_id"] = QWEN_ENDOFTEXT.into();
+    config["image_token_id"] = QWEN_IMAGE_TOKEN.into();
+    config["video_token_id"] = QWEN_VIDEO_TOKEN.into();
+    config["vision_start_token_id"] = QWEN_VISION_START.into();
+    config["vision_end_token_id"] = QWEN_VISION_END.into();
+    std::fs::write(out.join("config.json"), canonical_json(&config, true))?;
+
+    let vision = [
+        QWEN_VISION_START,
+        QWEN_VISION_END,
+        QWEN_IMAGE_TOKEN,
+        QWEN_VIDEO_TOKEN,
+    ]
+    .map(|t| t as usize);
+    let mut file = widened_safetensors(
+        &tiny.join("model.safetensors"),
+        &QWEN_WIDENED,
+        QWEN_VOCAB,
+        &[("lm_head.weight", &vision)],
+    )?;
+    // The n-gram hash's multipliers are bounded by the vocabulary: the stored ones are
+    // the widened vocabulary's (one injection, at index 0; the configuration's seed).
+    let seed = config["text_config"]["seed"].as_u64().unwrap_or(1234);
+    let ngram = config["text_config"]["ngram_size"].as_u64().unwrap() as usize;
+    let multipliers: Vec<u8> = qwen4_layer_multipliers(QWEN_VOCAB as u64, ngram, 0, seed)
+        .iter()
+        .flat_map(|m| (*m as i64).to_le_bytes())
+        .collect();
+    overwrite_tensor(
+        &mut file,
+        "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+        &multipliers,
+    );
+    std::fs::write(out.join("model.safetensors"), file)?;
+
+    let mut tiktoken = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(chat.join("tiktoken.model.gz"))?)
+        .read_to_end(&mut tiktoken)?;
+    std::fs::write(out.join("tiktoken.model"), tiktoken)?;
+    for name in ["tokenizer_config.json", "generation_config.json"] {
+        std::fs::copy(chat.join(name), out.join(name))?;
+    }
+    Ok(())
+}
+
 /// Writes the Qwen3.5 dev model into `out` (module docs).
 pub fn write_qwen35_dev_model(out: &Path) -> std::io::Result<()> {
     let tiny = crates_dir().join("eidola-engine-model/tests/fixtures/qwen_tiny_bf16_tied");
@@ -453,6 +533,34 @@ fn widened_safetensors(
     Ok(file)
 }
 
+/// Qwen4's n-gram hash multipliers for injection `index`: odd numbers below 2^63 over the
+/// vocabulary, from SplitMix64 of the seed (the released checkpoint's `layer_multipliers`).
+fn qwen4_layer_multipliers(vocab: u64, ngram_size: usize, index: u64, seed: u64) -> Vec<u64> {
+    const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mix = |v: u64| {
+        let v = v.wrapping_add(GAMMA);
+        let v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        v ^ (v >> 31)
+    };
+    let half = (((1u64 << 63) - 1) / vocab / 2).max(1);
+    let base = seed.wrapping_add(10_007u64.wrapping_mul(index));
+    (0..ngram_size as u64)
+        .map(|i| 2 * (mix(base.wrapping_add(GAMMA.wrapping_mul(i + 1))) % half) + 1)
+        .collect()
+}
+
+/// Overwrites the data of tensor `name` in the safetensors `file` with `bytes`, its size.
+fn overwrite_tensor(file: &mut [u8], name: &str, bytes: &[u8]) {
+    let header_len = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&file[8..8 + header_len]).unwrap();
+    let offsets = header[name]["data_offsets"].as_array().unwrap();
+    let start = 8 + header_len + offsets[0].as_u64().unwrap() as usize;
+    let end = 8 + header_len + offsets[1].as_u64().unwrap() as usize;
+    assert_eq!(end - start, bytes.len(), "{name}");
+    file[start..end].copy_from_slice(bytes);
+}
+
 /// `value` serialized with every object's keys sorted, at every depth.
 ///
 /// `serde_json::Map` keeps insertion order when anything else in the build enables
@@ -496,10 +604,12 @@ impl serde::Serialize for SortedKeys<'_> {
 }
 
 /// The weights hash of `dir`, computed independently of the crate: `sha256sum`-style
-/// lines for every hashed file, sorted by name, hashed.
+/// lines for every hashed file, sorted by name, hashed. `tokenizer_config.json` is hashed
+/// beside a `tiktoken.model` only.
 pub fn weights_hash_of(dir: &Path) -> String {
     use sha2::{Digest, Sha256};
     let mut files = BTreeMap::new();
+    let tiktoken = dir.join("tiktoken.model").exists();
     for entry in std::fs::read_dir(dir).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         let hashed = name.ends_with(".safetensors")
@@ -509,8 +619,10 @@ pub fn weights_hash_of(dir: &Path) -> String {
                 "tokenizer.json",
                 "chat_template.jinja",
                 "generation_config.json",
+                "tiktoken.model",
             ]
-            .contains(&name.as_str());
+            .contains(&name.as_str())
+            || (tiktoken && name == "tokenizer_config.json");
         if hashed {
             let digest = Sha256::digest(std::fs::read(dir.join(&name)).unwrap());
             files.insert(name, hex::encode(digest));
