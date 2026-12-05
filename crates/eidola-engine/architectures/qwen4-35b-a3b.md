@@ -2,7 +2,7 @@
 
 `Qwen/Qwen4-35B-A3B-FP8`, text only, on one Blackwell GPU. The architecture is `eidola_common::architecture::Architecture::Qwen4Moe35BA3B`.
 
-**Status: the reference forward is exact against the pinned released modelling code on a synthetic fixture, and the CPU executor equals it bit for bit through the real scheduler; neither has run the released checkpoint.** The variant is a stub: `Architecture::shape` panics for it, and no catalog row or deployment may name it.
+**Status: the reference forward is exact against the pinned released modelling code on a synthetic fixture, and the CPU executor equals it bit for bit through the real scheduler; neither has run the released checkpoint.** The node serves it on the CPU executor (exact on a synthetic dev model, end to end) and on the CUDA executor's exact profile; it is in the catalog with a committed one-B200 deployment whose weights pack is not yet built, so it is not pinned.
 
 ## The model
 
@@ -42,15 +42,15 @@ Verified (`tests/qwen4_engine.rs`, `tests/qwen4_memory.rs`), on the synthetic fi
 
 | Crate | Qwen4 code |
 |---|---|
-| `eidola-common` | `architecture.rs` (`Qwen4Moe35BA3B`, a stub); then its `Shape`, `engine_deployment` (one device) and `weights_manifest` (required files) |
+| `eidola-common` | `architecture.rs` (`Qwen4Moe35BA3B`, its `Shape` and `SparseMoeDims`), `engine_deployment` (one device: the sparse-MoE sizing rules), `weights_manifest` (required files; `tiktoken.model`, and `tokenizer_config.json` beside it) |
 | `eidola-engine` | no code of its own: Qwen3.8's `StateSpec` with two groups and `token_history`; `mock::qwen4_like_spec`; `tests/qwen4_state.rs` |
 | `eidola-engine-model` | `src/qwen4/`; `tests/qwen4_*`; `tests/fixtures/qwen4_tiny/`; `tests/data/qwen4-35b-a3b.config.json`; `golden/qwen4/` (pinned reference tooling, upstream hashes, health check) |
 | `eidola-engine-chat` | `src/qwen4/` (the encoding, reasoning efforts, parsers); `tests/qwen4_*`; `tests/fixtures/qwen4/`; `dev/qwen4_*` |
 | `eidola-engine-cpu` | `src/qwen4/` (`Qwen4CpuExecutor`, its state layout, `Qwen4DenseOracle`); with Qwen3.8, the shared `src/state.rs` (state buffers and slot tails) and the indexer width in `src/pool.rs`; `tests/qwen4_engine.rs`, `tests/qwen4_memory.rs`, `tests/qwen4_common/` |
 | `eidola-engine-kernels` | `csrc/qwen4_*` and their `kernels.json` entries; `tests/qwen4_*` |
 | `eidola-engine-cuda` | `src/qwen4/`; with Qwen3.8, the shared root `profile.rs`, `memory.rs`, `pools.rs`, `live_state.rs`, `rungs.rs`, `deltanet.rs`, `qwen_sampler.rs`, `fa2_d256.rs` and `grid.rs`; `oracle/qwen4_*`; `tests/qwen4_*`; `examples/qwen4_*`; `scripts/qwen4_*` |
-| `eidola-server-engine` | the Qwen4 arms in `lib.rs`, `cuda.rs`, `model.rs`, `pipeline.rs`; `tests/qwen4*.rs` |
-| `models/`, `deploy/engine/` | a catalog row and a one-B200 deployment, when the engine serves it |
+| `eidola-server-engine` | the Qwen4 arms in `lib.rs`, `cuda.rs`, `model.rs`, `pipeline.rs`; `tests/qwen4.rs`, its dev model in `tests/common/` |
+| `models/`, `deploy/engine/` | `models/qwen/qwen4-35b-a3b.toml`; `deploy/engine/qwen4-35b-a3b/b200x1/` |
 
 Code another architecture already has and this one needs unchanged (the DeltaNet token recurrence, the FP8 block-scaled GEMM, the grouped expert GEMM, top-k selection) is shared by moving it to the crate's root, with the owning architecture's suites unchanged, rather than called across architecture modules.
 
@@ -60,6 +60,15 @@ Code another architecture already has and this one needs unchanged (the DeltaNet
 
 Verified (`golden/qwen4/README.md`): on a synthetic fixture in the checkpoint's formats with ties, a sharp router, end-of-sequence resets and contexts past the indexer's budget planted, the forward equals the pinned Transformers reference bit for bit (logits, every layer's streams, routes, selections and caches, the drafter's steps) as one call, one token per call, in chunks, and resumed from saved state. The released checkpoint's goldens, health check and GPU flip-rate measurement are prepared and not yet run.
 
+## The node
+
+`eidola-server-engine` reads a `qwen4_moe` `config.json` as this architecture (a released shape, or a development model narrower than its hidden size), and the tokenizer from `tiktoken.model` and `tokenizer_config.json`, whose pinned hashes the chat crate checks; both are in the weights hash. Requests are rendered by the chat crate's Qwen4 encoder, and the output parser reads the generated ids, so a control token is never recovered from text; the final end-of-sequence id ends the parse and is not pushed to it.
+
+- **Reasoning effort.** The node's request subset carries no effort, thinking switch or `preserve_thinking`, so every prompt renders at the encoder's defaults: thinking on at effort `high`, every past turn's reasoning kept (so a new turn's prompt extends the last one's, and its cached prefix holds). When the subset carries OpenAI's `reasoning_effort`, it maps `none` to thinking off, `minimal` and `low` to `low`, `medium` and `high` to `high`, and `xhigh` to `xhigh`.
+- **Refused:** stop sequences (the parsed output has no text position to end at), continuing a final assistant message (the encoder strips a past answer's outer whitespace and has no continuation mode, so no answer is continuable), and images.
+- **The CUDA profile.** The node opens the exact profile; the fast profile is refused when opening a device, and decode graphs, which the exact profile does not capture, are refused at boot.
+- **Sizing.** One snapshot a seat: `1 + S × (2 + 1)` state buffers of 66,191,360 bytes. A KV block holds every attention layer's K, V and indexer keys, and, when drafting, the drafter's and its tap; the pad blocks and the executor's scratch are the shared rules in `engine_deployment`.
+
 ## Outstanding work
 
-The reference forward's run on the released checkpoint (goldens, health, the GPU comparison), the chat format, the CUDA executor and its kernels, the variant's `Shape`, the node, a catalog row and a deployment, and speed measured against a reference serving stack on the same GPU.
+The reference forward's run on the released checkpoint (goldens, health, the GPU comparison), the CUDA fast profile and its kernels (and the scratch bound it needs), the node end to end on a B200, the weights pack and the deployment's pin, and speed measured against a reference serving stack on the same GPU.
