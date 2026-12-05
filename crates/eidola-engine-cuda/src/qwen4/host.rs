@@ -2,12 +2,26 @@
 //! function, then the host function the device was given for `qwen4_<family>` (the
 //! kernels' own bodies compiled for the host, `oracle/qwen4_launch_host.cc`, in the
 //! tests).
+//!
+//! The fast profile's BF16 GEMMs have no host body. A device planning as the fast
+//! profile does ([`HostDevice::planning_fast`]) refuses what the GPU's forms refuse and
+//! computes each as the exact linear: its rows, or for a split of `s` parts each value
+//! `v` of those rows as `(2 − s) · v` in the first part and `v` in every other, so that a
+//! consumer's sum of the parts is exactly `v` and a consumer that misses a part or
+//! misreads its rows does not get it. The fast profile's launches then compute the exact
+//! profile's values, which is what its plans' tests compare.
 
 use super::abi::*;
+use super::cutlass::gemm_args;
 use super::device::Qwen4Kernels;
 use super::kernels::*;
-use crate::Result;
+use crate::mimo::gemm::GemmKind;
+use crate::qwen::QwenDevice;
+use crate::qwen::QwenProfile;
+use crate::qwen::abi::LinearParams;
 use crate::qwen::host::HostDevice;
+use crate::qwen::kernels::linear_grid;
+use crate::{CudaError, Result};
 
 impl Qwen4Kernels for HostDevice {
     unsafe fn q4_ngram_gather(&self, p: &NgramGatherParams) -> Result<()> {
@@ -111,5 +125,38 @@ impl Qwen4Kernels for HostDevice {
             return Ok(());
         }
         self.run("qwen4_index_select", p, index_select_grid(p))
+    }
+    unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()> {
+        if p.rows == 0 {
+            return Ok(());
+        }
+        gemm_args(p, kind)?;
+        if self.profile() != QwenProfile::Fast {
+            return Err(CudaError::new("the fast BF16 GEMMs are the fast profile's"));
+        }
+        let GemmKind::Bf16Split(splits) = kind else {
+            return self.run("linear", p, linear_grid(p));
+        };
+        let (rows, n) = (p.rows as usize, p.n as usize);
+        let mut out = vec![0u16; rows * n];
+        let q = LinearParams {
+            out: out.as_mut_ptr() as u64,
+            out_f32: 0,
+            ..*p
+        };
+        self.run("linear", &q, linear_grid(&q))?;
+        // SAFETY: the caller's `splits · rows · n` f32 at `p.out`.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(p.out as *mut f32, splits as usize * rows * n)
+        };
+        // Small multiples of a BF16 value, and their running sums, are exact in f32.
+        let first = 2.0 - splits as f32;
+        for (j, part) in dst.chunks_exact_mut(rows * n).enumerate() {
+            let m = if j == 0 { first } else { 1.0 };
+            for (d, &v) in part.iter_mut().zip(&out) {
+                *d = m * f32::from_bits(u32::from(v) << 16);
+            }
+        }
+        Ok(())
     }
 }

@@ -8,7 +8,9 @@
 
 use super::abi::*;
 use crate::Result;
+use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
+use crate::qwen::abi::LinearParams;
 
 /// The Qwen4 kernel families, one launch each. Every launch runs its family's grid
 /// function ([`super::kernels`]) first; a launch over no rows launches nothing.
@@ -53,6 +55,12 @@ pub trait Qwen4Kernels {
     unsafe fn q4_index_score(&self, p: &IndexScoreParams) -> Result<()>;
     /// The groups each row reads.
     unsafe fn q4_index_select(&self, p: &IndexSelectParams) -> Result<()>;
+    /// The fast profile's BF16 GEMM of `p` (dense rows) on the form `kind`
+    /// ([`super::cutlass::bf16_kind`], [`super::cutlass::gemm_args`]):
+    /// [`GemmKind::Bf16Out`] writes BF16 rows; [`GemmKind::Bf16`] f32 rows;
+    /// [`GemmKind::Bf16Split`]`(s)` `s` arrays of `rows · n` f32 from `p.out`, array `j`
+    /// the product over K's `j`-th `k / s` columns, which its consumer sums in order.
+    unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()>;
 }
 
 /// A device the Qwen4 executor runs on.

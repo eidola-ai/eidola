@@ -3,10 +3,13 @@
 //! exact profile runs ([`open`]).
 
 use super::abi::*;
+use super::cutlass::gemm_args;
 use super::device::Qwen4Kernels;
 use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Ops};
-use crate::module::KernelDir;
+use crate::mimo::gemm::{Gemm, GemmKind};
+use crate::module::{KernelDir, KernelModule};
 use crate::qwen::QwenProfile;
+use crate::qwen::abi::LinearParams;
 use crate::qwen::cuda::CudaDevice;
 use crate::{CudaError, Result};
 
@@ -15,17 +18,46 @@ pub struct Images {
     ops: Qwen4Ops,
     moe: Qwen4Moe,
     index: Qwen4Index,
+    fast: Option<Fast>,
+}
+
+/// The fast profile's BF16 GEMMs: f32 out, BF16 out, and f32 parts of a split K.
+struct Fast {
+    bf16: Gemm,
+    bf16_out: Gemm,
+    bf16_split: Gemm,
+    _modules: Vec<KernelModule>,
 }
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
 /// images, each loaded and verified.
 pub fn open(ordinal: usize, dir: &KernelDir) -> Result<CudaDevice> {
-    let mut dev = CudaDevice::open(ordinal, dir, QwenProfile::Exact)?;
+    open_profile(ordinal, dir, QwenProfile::Exact)
+}
+
+/// GPU `ordinal` in `profile`, as [`open`] with, in the fast profile, the CUTLASS GEMMs
+/// and FA2 the fast profile runs.
+pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Result<CudaDevice> {
+    let mut dev = CudaDevice::open(ordinal, dir, profile)?;
     let gpu = dev.gpu();
+    let fast = match profile {
+        QwenProfile::Exact => None,
+        QwenProfile::Fast => {
+            let f32_out = KernelModule::load(gpu, dir, GemmKind::Bf16.kernel().0)?;
+            let bf16_out = KernelModule::load(gpu, dir, GemmKind::Bf16Out.kernel().0)?;
+            Some(Fast {
+                bf16: Gemm::from_module(GemmKind::Bf16, &f32_out)?,
+                bf16_out: Gemm::from_module(GemmKind::Bf16Out, &bf16_out)?,
+                bf16_split: Gemm::from_module(GemmKind::Bf16Split(1), &f32_out)?,
+                _modules: vec![f32_out, bf16_out],
+            })
+        }
+    };
     let images = Images {
         ops: Qwen4Ops::load(gpu, dir)?,
         moe: Qwen4Moe::load(gpu, dir)?,
         index: Qwen4Index::load(gpu, dir)?,
+        fast,
     };
     dev.qwen4 = Some(Box::new(images));
     Ok(dev)
@@ -105,5 +137,24 @@ impl Qwen4Kernels for CudaDevice {
     unsafe fn q4_index_select(&self, p: &IndexSelectParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.index.index_select(self.gpu(), p) }
+    }
+    unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()> {
+        if p.rows == 0 {
+            return Ok(());
+        }
+        let a = gemm_args(p, kind)?;
+        let f = images(self)?
+            .fast
+            .as_ref()
+            .ok_or_else(|| CudaError::new("the fast BF16 GEMMs are the fast profile's"))?;
+        // SAFETY: the caller's rows, weight and outputs, dense (checked).
+        unsafe {
+            match kind {
+                GemmKind::Bf16 => f.bf16.launch(self.gpu(), &a),
+                GemmKind::Bf16Out => f.bf16_out.launch(self.gpu(), &a),
+                GemmKind::Bf16Split(s) => f.bf16_split.launch_splits(self.gpu(), s, &a),
+                _ => Err(CudaError::new("not a BF16 GEMM")),
+            }
+        }
     }
 }

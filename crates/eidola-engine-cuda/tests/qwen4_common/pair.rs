@@ -22,7 +22,7 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
-use eidola_engine_cuda::qwen::host::HostDevice;
+use eidola_engine_cuda::qwen::host::{HostDevice, HostLaunch};
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
 use eidola_engine_cuda::qwen4::executor::{
     Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
@@ -166,8 +166,18 @@ fn derive_fixture() -> PathBuf {
 /// Qwen4 families (`qwen4_<family>`) through `qwen4_host_<family>`, the rest through
 /// `qwen_host_<family>`.
 pub fn host_device(lib: Arc<libloading::Library>) -> HostDevice {
+    HostDevice::new(host_launch(lib))
+}
+
+/// [`host_device`] planning as the fast profile does
+/// ([`HostDevice::planning_fast`]): every fast form computes the exact profile's values.
+pub fn host_device_fast(lib: Arc<libloading::Library>) -> HostDevice {
+    HostDevice::planning_fast(host_launch(lib))
+}
+
+fn host_launch(lib: Arc<libloading::Library>) -> Box<HostLaunch> {
     type HostFn = unsafe extern "C" fn(*const c_void, u32, u32);
-    HostDevice::new(Box::new(move |family, params, gx, gy| {
+    Box::new(move |family, params, gx, gy| {
         let name = match family.strip_prefix("qwen4_") {
             Some(f) => format!("qwen4_host_{f}\0"),
             None => format!("qwen_host_{family}\0"),
@@ -179,7 +189,7 @@ pub fn host_device(lib: Arc<libloading::Library>) -> HostDevice {
                 lib.get(name.as_bytes()).expect("a host body per family");
             f(params, gx, gy);
         }
-    }))
+    })
 }
 
 /// Deterministic test RNG (SplitMix64).
@@ -268,8 +278,33 @@ pub fn cuda_config(g: &Geometry) -> Qwen4CudaExecutorConfig {
         draft_tokens: g.k,
         sampleable_vocab_size: SAMPLEABLE,
         strategy: g.strategy,
+        bf16_splits: tiny_splits(),
         record: true,
     }
+}
+
+/// Split shapes for the tiny model's projections, so that its fast plans read split
+/// products as the released model's do: each block's output projection in 2 parts, each
+/// mixer's `down`‖injection in 4.
+pub fn tiny_splits() -> Vec<((u32, u32), u32)> {
+    let m = fixture();
+    let c = m.config();
+    let u = |x: usize| u32::try_from(x).expect("a small width");
+    let hidden = u(c.hidden_size);
+    vec![
+        (
+            (hidden, u(c.deltanet.num_v_heads * c.deltanet.v_head_dim)),
+            2,
+        ),
+        (
+            (hidden, u(c.attention.num_q_heads * c.attention.head_dim)),
+            2,
+        ),
+        (
+            (u(c.mixer_rank + c.streams), u(c.streams * c.hidden_size)),
+            4,
+        ),
+    ]
 }
 
 pub fn sched(chunk: u32, speculative: bool) -> SchedulerConfig {

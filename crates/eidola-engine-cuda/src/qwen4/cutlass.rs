@@ -2,24 +2,64 @@
 //! fixed by its weight's shape, and the expert GEMM's groups over the experts'
 //! row space.
 
-use crate::mimo::gemm::GemmKind;
+use crate::mimo::gemm::{GemmArgs, GemmKind};
 use crate::mimo::gemm_grouped::Group;
+use crate::qwen::abi::LinearParams;
 use crate::{CudaError, Result};
 
 /// The BF16 projections whose f32 parts their consumer sums in split order, by
 /// weight shape `(n, k)`, and their splits: the attention and DeltaNet output
 /// projections (`[2048, 4096]`), the mixer's stacked down‖inject
 /// (`[260, 8192]`), and the shared expert's down (`[2048, 512]`).
-const SPLITS: [((u32, u32), u32); 3] = [((2048, 4096), 4), ((260, 8192), 16), ((2048, 512), 1)];
+pub const BF16_SPLITS: [((u32, u32), u32); 3] =
+    [((2048, 4096), 4), ((260, 8192), 16), ((2048, 512), 1)];
 
 /// The BF16 GEMM a weight of shape `(n, k)` runs on: a split product into f32
-/// parts for the shapes listed above, else the BF16-output instance. The choice
-/// depends on the weight alone, never on the row count.
+/// parts for the shapes of [`BF16_SPLITS`]; else the BF16-output instance, which reads
+/// whole 8-row groups of the weight, or for a weight it cannot read (`n` not a
+/// multiple of 8) one split, f32 rows its consumer rounds. The choice depends on
+/// the weight alone, never on the row count.
 pub fn bf16_kind(n: u32, k: u32) -> GemmKind {
-    SPLITS
-        .iter()
-        .find(|&&(shape, _)| shape == (n, k))
-        .map_or(GemmKind::Bf16Out, |&(_, s)| GemmKind::Bf16Split(s))
+    bf16_kind_in(&BF16_SPLITS, n, k)
+}
+
+/// [`bf16_kind`] with the split shapes `splits` in place of [`BF16_SPLITS`].
+pub fn bf16_kind_in(splits: &[((u32, u32), u32)], n: u32, k: u32) -> GemmKind {
+    match splits.iter().find(|&&(shape, _)| shape == (n, k)) {
+        Some(&(_, s)) => GemmKind::Bf16Split(s),
+        None if !n.is_multiple_of(8) => GemmKind::Bf16Split(1),
+        None => GemmKind::Bf16Out,
+    }
+}
+
+/// The GEMM arguments of the fast BF16 linear `p` on the form `kind`
+/// ([`crate::qwen4::device::Qwen4Kernels::q4_gemm_bf16`]), refused unless its rows are
+/// dense, its output is the form's (BF16 rows for [`GemmKind::Bf16Out`], f32 for
+/// [`GemmKind::Bf16`] and the split's parts) and CUTLASS accepts the shape.
+pub fn gemm_args(p: &LinearParams, kind: GemmKind) -> Result<GemmArgs> {
+    let f32_out = match kind {
+        GemmKind::Bf16Out => false,
+        GemmKind::Bf16 | GemmKind::Bf16Split(_) => true,
+        k => return Err(CudaError::new(format!("{k:?} is not a BF16 GEMM"))),
+    };
+    if p.x_stride != p.k || p.out_stride != p.n || (p.out_f32 != 0) != f32_out {
+        return Err(CudaError::new(format!(
+            "the fast BF16 GEMM {kind:?} reads and writes dense rows of its form: {p:?}"
+        )));
+    }
+    let a = GemmArgs {
+        m: p.rows,
+        n: p.n,
+        k: p.k,
+        a: p.x,
+        b: p.w,
+        d: p.out,
+        sfa: 0,
+        sfb: 0,
+        alpha: 1.0,
+    };
+    kind.check(&a)?;
+    Ok(a)
 }
 
 /// Rows each expert's run starts on in the experts' row space (the permutation's

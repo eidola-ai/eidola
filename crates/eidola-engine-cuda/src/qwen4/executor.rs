@@ -48,13 +48,16 @@ use eidola_engine_model::qwen4::config::LayerKind;
 use eidola_engine_model::qwen4::ngram::advance_context;
 
 use super::abi::{HIDDEN_MAX, TAPS_MAX};
+use super::cutlass::bf16_kind_in;
 use super::device::Qwen4Device;
-use super::weights::{Bf16W, BlockW, DevWeights};
+use super::weights::{Bf16W, BlockW, DevWeights, LayerW, MixerW};
 use crate::deltanet::KEY_DIM;
 pub use crate::live_state::StateStrategy;
 use crate::live_state::{SlotRec, Src, source};
 use crate::memory::Alloc;
+use crate::mimo::gemm::{GemmArgs, GemmKind};
 use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
+use crate::qwen::QwenProfile;
 use crate::qwen::abi::{NORM_MAX, ROPE_MAX};
 use crate::{CudaError, Result, narrow};
 use plan::{DraftRow, Run};
@@ -84,6 +87,10 @@ pub struct Qwen4CudaExecutorConfig {
     pub draft_tokens: u32,
     pub sampleable_vocab_size: u32,
     pub strategy: StateStrategy,
+    /// The fast profile's split BF16 projections by weight shape `(n, k)`
+    /// ([`super::cutlass::bf16_kind_in`]); the model's are
+    /// [`super::cutlass::BF16_SPLITS`].
+    pub bf16_splits: Vec<((u32, u32), u32)>,
     /// Records each drafting row's drafts and the drafter's logits each was drawn from
     /// ([`Qwen4CudaExecutor::take_records`]), for the tests against the reference
     /// executor's records.
@@ -206,9 +213,69 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     slots: Vec<SlotRec>,
     steps: u64,
     scratch: Scratch,
+    /// Whether the device computes the fast profile: its dense linears on CUTLASS.
+    fast: bool,
+    /// f32 values a row of the widest split product takes (the fast profile's).
+    parts_width: usize,
     had_rows: bool,
     idle_scrubs: u64,
     records: Vec<Qwen4DraftRecord>,
+}
+
+/// Every BF16 weight a linear reads, but the head.
+fn linears(w: &DevWeights) -> Vec<&Bf16W> {
+    fn mixer(m: &MixerW) -> [&Bf16W; 2] {
+        [&m.down, &m.up]
+    }
+    fn layer(l: &LayerW) -> Vec<&Bf16W> {
+        let mut v: Vec<&Bf16W> = Vec::new();
+        if let Some(n) = &l.ngram {
+            v.extend([&n.key, &n.value]);
+        }
+        v.extend(mixer(&l.attn_mixer));
+        v.extend(match &l.block {
+            BlockW::DeltaNet(d) => [&d.proj, &d.out],
+            BlockW::Attention(a) => [&a.proj, &a.o],
+        });
+        v.extend(mixer(&l.mlp_mixer));
+        v.extend([&l.moe.proj, &l.moe.shared_down]);
+        v
+    }
+    let mut v: Vec<&Bf16W> = w.layers.iter().flat_map(layer).collect();
+    v.extend(mixer(&w.final_mixer));
+    if let Some(m) = &w.mtp {
+        v.extend([&m.fc_embedding, &m.fc_hidden]);
+        v.extend(layer(&m.layer));
+        v.extend(mixer(&m.final_mixer));
+    }
+    v
+}
+
+/// In the fast profile, refuses a weight its GEMM form cannot read (the head on the f32
+/// instance), and returns the f32 values a row of the widest split product takes.
+fn check_fast(w: &DevWeights, splits: &[((u32, u32), u32)]) -> Result<usize> {
+    let args = |b: &Bf16W| GemmArgs {
+        m: 1,
+        n: b.n,
+        k: b.k,
+        a: 0,
+        b: 0,
+        d: 0,
+        sfa: 0,
+        sfb: 0,
+        alpha: 1.0,
+    };
+    GemmKind::Bf16.check(&args(&w.head))?;
+    let mut width = 0;
+    for b in linears(w) {
+        let kind = bf16_kind_in(splits, b.n, b.k);
+        kind.check(&args(b))
+            .map_err(|e| CudaError::new(format!("a [{}, {}] weight on {kind:?}: {e}", b.n, b.k)))?;
+        if let GemmKind::Bf16Split(s) = kind {
+            width = width.max(s as usize * b.n as usize);
+        }
+    }
+    Ok(width)
 }
 
 fn ex(e: CudaError) -> ExecutorError {
@@ -435,7 +502,15 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let mut dims = dims;
         dims.groups = n32(width) * bs / dims.group;
         let scratch = Scratch::new(&dev)?;
+        let fast = dev.profile() == QwenProfile::Fast;
+        let parts_width = if fast {
+            check_fast(&weights, &cfg.bf16_splits)?
+        } else {
+            0
+        };
         Ok(Self {
+            fast,
+            parts_width,
             tables: vec![vec![vec![NULL_BLOCK; width]; groups]; slots_n],
             slots: vec![SlotRec::default(); slots_n],
             dev,

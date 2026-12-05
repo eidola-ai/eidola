@@ -43,3 +43,15 @@ fn drafts_across_flushes_match_the_reference() {
         scenarios::drafts_across_flushes(&|| pair::host_device(lib.clone()));
     }
 }
+
+/// The fast profile's launches (its dense linears on their GEMM forms, split products
+/// read as parts, the router's padded weight) planned on the host, each fast form
+/// computing the exact profile's values: the scenarios equal the reference executor's.
+#[test]
+fn fast_profile_plans_match_the_reference() {
+    if let Some(lib) = qwen4_common::library() {
+        scenarios::one_request(pair::host_device_fast(lib.clone()));
+        scenarios::chunkings(&|| pair::host_device_fast(lib.clone()));
+        scenarios::drafts_across_flushes(&|| pair::host_device_fast(lib.clone()));
+    }
+}

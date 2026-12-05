@@ -19,16 +19,18 @@ use eidola_engine::spec::NULL_BLOCK;
 
 use super::super::abi::{
     IndexKeyParams, IndexScoreParams, IndexSelectParams, Lin8ExpertParams, MIX_BF16, MIX_NONE,
-    MixActParams, MixInParams, MixOutParams, MoeFinalizeParams, NgramGateParams, NgramGatherParams,
-    NgramInjectParams, QuantGatherParams, RouteParams, SwigluQuantParams,
+    MIX_PARTS, MixActParams, MixInParams, MixOutParams, MoeFinalizeParams, NgramGateParams,
+    NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SwigluQuantParams,
 };
-use super::super::weights::{AttentionW, BlockW, DeltaNetW, LayerW, MixerW, MoeW, NgramW};
+use super::super::cutlass::bf16_kind_in;
+use super::super::weights::{AttentionW, Bf16W, BlockW, DeltaNetW, LayerW, MixerW, MoeW, NgramW};
 use super::*;
 use crate::deltanet::{DN_SHORT_RUN, DnPrepParams, DnRecParams};
 use crate::memory::{Alloc, DeviceMemory};
+use crate::mimo::gemm::GemmKind;
 use crate::qwen::abi::{
     AttnParams, COPY_BUFFERS, COPY_GROUPS, CopyGroup, CopyParams, EmbedParams, GATE_SIGMOID,
-    GATE_SWIGLU, GateParams, KvWriteParams, LinearParams, NormParams, WidenParams,
+    GATE_SWIGLU, GateParams, KvWriteParams, LinearParams, NormParams, RoundParams, WidenParams,
 };
 use crate::qwen::kernels::{AcceptLaunch, SampleArgs};
 use crate::qwen_sampler::{accept_work_bytes, sample_work_bytes};
@@ -65,6 +67,22 @@ impl Grow {
 
     pub(super) fn range(&self) -> (u64, usize) {
         (self.a.addr, self.a.bytes)
+    }
+}
+
+/// Where a projection's consumer reads it: BF16 rows, or the fast profile's split
+/// products, `splits` arrays of `rows` f32 rows it sums in order.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Out {
+    Bf16(u64),
+    Parts { at: u64, splits: u32, rows: u32 },
+}
+
+/// The weight whose product is a block's output.
+fn block_out(b: &BlockW) -> &Bf16W {
+    match b {
+        BlockW::DeltaNet(w) => &w.out,
+        BlockW::Attention(w) => &w.o,
     }
 }
 
@@ -163,6 +181,8 @@ pub(super) enum B {
     Zn,
     /// The read-back: the status word, the plain draws, accepted tokens, their counts.
     Rb,
+    /// The fast profile's split products, `[splits][rows][n]` f32.
+    Parts,
     /// The pass table and the attention's gather table.
     Tb,
     Tl,
@@ -512,6 +532,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             (B::Zc, 3 * cd * 4),
             (B::Zn, d.ng_hist.max(1) as usize * sw * 4),
             (B::Rb, (1 + n.samples + n.drafting * (k1 + 1)) * 4),
+            (B::Parts, r * self.parts_width * 4),
             (B::Tb, 0),
             (B::Tl, late_words(chunk, lcap) * 4),
         ];
@@ -724,8 +745,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     // ---- the kernels' launches ----
 
+    /// `rows` rows of `x` through `w` into `out`, BF16 rows or (`out_f32`) f32 rows: in the
+    /// fast profile on the weight's GEMM form, a split of one rounded through the parts.
     fn linear(&self, x: u64, rows: usize, w: &Bf16W, out: u64, out_f32: bool) -> Result<()> {
-        let p = LinearParams {
+        let mut p = LinearParams {
             x,
             w: w.w,
             out,
@@ -736,8 +759,78 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             out_stride: w.n,
             out_f32: u32::from(out_f32),
         };
-        // SAFETY: `rows` rows of `x` and of `out` at the weight's widths.
-        unsafe { self.dev.linear(&p, None) }
+        if !self.fast {
+            // SAFETY: `rows` rows of `x` and of `out` at the weight's widths.
+            return unsafe { self.dev.linear(&p, None) };
+        }
+        match (out_f32, self.kind_of(w)) {
+            (true, _) => unsafe { self.dev.q4_gemm_bf16(&p, GemmKind::Bf16) },
+            (false, GemmKind::Bf16Split(1)) => {
+                p.out = self.s(B::Parts);
+                p.out_f32 = 1;
+                let r = RoundParams {
+                    x: p.out,
+                    out,
+                    rows: p.rows,
+                    width: w.n,
+                    x_stride: w.n,
+                    out_stride: w.n,
+                    out_f32: 0,
+                    reserved: 0,
+                };
+                // SAFETY: `rows` rows of `x`, of the parts (`reserve`) and of `out`.
+                unsafe {
+                    self.dev.q4_gemm_bf16(&p, GemmKind::Bf16Split(1))?;
+                    self.dev.round(&r)
+                }
+            }
+            (false, GemmKind::Bf16Split(_)) => Err(CudaError::new(
+                "a split projection's consumer reads its parts (`project`)",
+            )),
+            // SAFETY: `rows` rows of `x` and of `out` at the weight's widths.
+            (false, kind) => unsafe { self.dev.q4_gemm_bf16(&p, kind) },
+        }
+    }
+
+    /// The fast profile's GEMM form of `w`.
+    fn kind_of(&self, w: &Bf16W) -> GemmKind {
+        bf16_kind_in(&self.cfg.bf16_splits, w.n, w.k)
+    }
+
+    /// Where [`Self::project`] leaves `rows` rows of `w`'s product, given BF16 rows at
+    /// `bf16`: there, or in the fast profile's split shapes the parts in [`B::Parts`].
+    pub(super) fn out_of(&self, w: &Bf16W, bf16: u64, rows: usize) -> Out {
+        match self.kind_of(w) {
+            GemmKind::Bf16Split(splits) if self.fast && splits > 1 => Out::Parts {
+                at: self.s(B::Parts),
+                splits,
+                rows: n32(rows),
+            },
+            _ => Out::Bf16(bf16),
+        }
+    }
+
+    /// `rows` rows of `x` through `w`, where [`Self::out_of`] says.
+    fn project(&self, x: u64, rows: usize, w: &Bf16W, bf16: u64) -> Result<Out> {
+        let out = self.out_of(w, bf16, rows);
+        let Out::Parts { at, splits, .. } = out else {
+            self.linear(x, rows, w, bf16, false)?;
+            return Ok(out);
+        };
+        let p = LinearParams {
+            x,
+            w: w.w,
+            out: at,
+            rows: n32(rows),
+            n: w.n,
+            k: w.k,
+            x_stride: w.k,
+            out_stride: w.n,
+            out_f32: 1,
+        };
+        // SAFETY: `rows` rows of `x`; the parts hold `splits · rows · n` f32 (`reserve`).
+        unsafe { self.dev.q4_gemm_bf16(&p, GemmKind::Bf16Split(splits))? };
+        Ok(out)
     }
 
     /// The zero-centred norm of `rows` rows of `units` units of `n` at `x` into `out`
@@ -798,7 +891,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// `H ← bf16(H + bf16(y ⊙ β))` when `y` is given, then the streams' norm by `norm`
     /// into the mixer's normed streams.
-    fn mix_in(&self, h: u64, y: Option<(u64, u64)>, norm: u64, rows: usize) -> Result<()> {
+    fn mix_in(&self, h: u64, y: Option<(Out, u64)>, norm: u64, rows: usize) -> Result<()> {
         let d = &self.dims;
         let mut p = MixInParams {
             h,
@@ -814,11 +907,21 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             ..MixInParams::default()
         };
         if let Some((y, beta)) = y {
-            p.y = y;
             p.beta = beta;
-            p.source = MIX_BF16;
-            p.y_stride = d.hidden;
             p.beta_stride = d.streams;
+            match y {
+                Out::Bf16(y) => {
+                    p.y = y;
+                    p.source = MIX_BF16;
+                    p.y_stride = d.hidden;
+                }
+                Out::Parts { at, splits, rows } => {
+                    p.y_parts = at;
+                    p.source = MIX_PARTS;
+                    p.splits = splits;
+                    p.part_rows = rows;
+                }
+            }
         }
         // SAFETY: `rows` rows of each.
         unsafe { self.dev.q4_mix_in(&p) }
@@ -829,9 +932,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     fn mixer(&self, m: &MixerW, rows: usize, x: u64, beta: Option<u64>) -> Result<()> {
         let d = &self.dims;
         let width = m.rank + m.inject;
-        self.linear(self.s(B::Hn), rows, &m.down, self.s(B::Mx), false)?;
-        let a = MixActParams {
-            x: self.s(B::Mx),
+        let mut a = MixActParams {
             a: self.s(B::Ma),
             beta: if m.inject > 0 { beta.unwrap_or(0) } else { 0 },
             rows: n32(rows),
@@ -843,6 +944,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             beta_stride: m.inject,
             ..MixActParams::default()
         };
+        match self.project(self.s(B::Hn), rows, &m.down, self.s(B::Mx))? {
+            Out::Bf16(x) => a.x = x,
+            Out::Parts { at, splits, rows } => {
+                a.parts = at;
+                a.splits = splits;
+                a.part_rows = rows;
+            }
+        }
         // SAFETY: `rows` rows of each.
         unsafe { self.dev.q4_mix_act(&a)? };
         self.linear(self.s(B::Ma), rows, &m.up, self.s(B::Mu), false)?;
@@ -1177,7 +1286,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         };
         // SAFETY: `t` rows of each.
         unsafe { self.dev.q4_dn_norm(&p)? };
-        self.linear(self.s(B::Nrm), t, &w.out, self.s(B::Y), false)
+        self.project(self.s(B::Nrm), t, &w.out, self.s(B::Y))
+            .map(|_| ())
     }
 
     /// One sparse-attention layer of group `group` over `rows` block inputs in `X`: its
@@ -1362,7 +1472,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         };
         // SAFETY: `rows` rows of each.
         unsafe { self.dev.gate(&gp)? };
-        self.linear(self.s(B::Ag), rows, &w.o, self.s(B::Y), false)
+        self.project(self.s(B::Ag), rows, &w.o, self.s(B::Y))
+            .map(|_| ())
     }
 
     /// The exact attention core of every row over the positions its selection names: the
@@ -1485,7 +1596,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     ai += 1;
                 }
             }
-            self.mix_in(h, Some((self.s(B::Y), self.s(B::Ba))), lw.mlp_mixer.norm, t)?;
+            let y = self.out_of(block_out(&lw.block), self.s(B::Y), t);
+            self.mix_in(h, Some((y, self.s(B::Ba))), lw.mlp_mixer.norm, t)?;
             self.mixer(&lw.mlp_mixer, t, self.s(B::X), Some(self.s(B::Bm)))?;
             let next = match layers.get(l + 1) {
                 Some(n) if n.ngram.is_some() => None,
@@ -1567,7 +1679,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let lw: &LayerW = &m.layer;
         self.mix_in(
             dh,
-            Some((self.s(B::De1), self.s(B::Ones))),
+            Some((Out::Bf16(self.s(B::De1)), self.s(B::Ones))),
             lw.attn_mixer.norm,
             r,
         )?;
@@ -1579,12 +1691,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         if at.kv_only {
             return Ok(());
         }
-        self.mix_in(
-            dh,
-            Some((self.s(B::Y), self.s(B::Ba))),
-            lw.mlp_mixer.norm,
-            r,
-        )?;
+        let y = self.out_of(&w.o, self.s(B::Y), r);
+        self.mix_in(dh, Some((y, self.s(B::Ba))), lw.mlp_mixer.norm, r)?;
         self.mixer(&lw.mlp_mixer, r, self.s(B::X), Some(self.s(B::Bm)))?;
         self.moe(&lw.moe, r, dh, Some(m.final_mixer.norm), a(at.ident))?;
         self.mixer(&m.final_mixer, r, self.s(B::Dxf), None)?;

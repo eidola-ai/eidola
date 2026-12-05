@@ -77,6 +77,9 @@ fn bf16_split_is_fixed_by_the_weight_shape() {
                 .unwrap_or_else(|e| panic!("{shape:?} at {m} rows: {e}"));
         }
     }
+    // A shape the BF16-output instance cannot read runs one split.
+    assert_eq!(bf16_kind(20, 512), GemmKind::Bf16Split(1));
+    assert_eq!(bf16_kind(24, 512), GemmKind::Bf16Out);
     // A split that does not divide K into 16-byte rows is refused.
     assert!(
         GemmKind::Bf16Split(3)
