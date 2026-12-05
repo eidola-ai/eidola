@@ -18,12 +18,15 @@ use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::*;
+use super::list::{ListAttnArgs, ListPagesArgs, list_pages};
 use crate::mimo::engine_ops::{expert_placement, permute_grid};
 use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
 use crate::qwen::QwenProfile;
+use crate::qwen::abi::AttnParams;
 use crate::qwen::abi::LinearParams;
 use crate::qwen::host::HostDevice;
+use crate::qwen::kernels::QwenKernels;
 use crate::qwen::kernels::linear_grid;
 use crate::{CudaError, Result};
 
@@ -226,5 +229,112 @@ impl Qwen4Kernels for HostDevice {
     }
     fn q4_grouped_workspace(&self) -> usize {
         0
+    }
+    unsafe fn q4_list_pages(&self, p: &ListPagesArgs) -> Result<()> {
+        let rows = p.rows as usize;
+        // SAFETY: the caller's arrays.
+        unsafe {
+            let indptr = std::slice::from_raw_parts(p.indptr as *const u32, rows + 1);
+            list_pages(
+                p,
+                std::slice::from_raw_parts(p.groups as *const i32, rows * p.list_stride as usize),
+                std::slice::from_raw_parts(p.counts as *const u32, rows),
+                std::slice::from_raw_parts(p.positions as *const u32, rows),
+                std::slice::from_raw_parts(p.tables as *const i32, rows * p.table_stride as usize),
+                indptr,
+                std::slice::from_raw_parts_mut(p.indices as *mut u32, indptr[rows] as usize),
+            )
+        }
+    }
+    /// The pass checked as a GPU would launch it, then every request's queries through
+    /// the exact attention, each over its keys gathered from the request's pages in order.
+    unsafe fn q4_fa2(&self, a: &ListAttnArgs) -> Result<()> {
+        let f = &a.fa2;
+        // SAFETY: the caller's view.
+        unsafe { self.fa2(f)? };
+        let (v, l) = (&f.view, &f.layer);
+        let (nq, hd) = (f.num_qo_heads, a.head_dim);
+        // SAFETY: a sink per query head.
+        let sinks = unsafe { std::slice::from_raw_parts(l.sink as *const f32, nq as usize) };
+        if sinks.iter().any(|&s| s != f32::NEG_INFINITY) {
+            return Err(CudaError::new("FA2 sinks other than -inf"));
+        }
+        let kvw = (l.num_kv_heads * hd) as usize;
+        let ps = l.page_size as usize;
+        let n_req = v.shape.num_requests as usize;
+        // SAFETY: the view's arrays, of their requests' lengths.
+        let (q_indptr, indptr, last) = unsafe {
+            (
+                std::slice::from_raw_parts(v.q_indptr as *const u32, n_req + 1),
+                std::slice::from_raw_parts(v.indptr as *const u32, n_req + 1),
+                std::slice::from_raw_parts(v.last_page_len as *const u32, n_req),
+            )
+        };
+        let row_bytes = u64::from(nq * hd) * 2;
+        for i in 0..n_req {
+            let (ql, qh) = (q_indptr[i], q_indptr[i + 1]);
+            let (lo, hi) = (indptr[i] as usize, indptr[i + 1] as usize);
+            if qh == ql || hi == lo {
+                continue;
+            }
+            // SAFETY: the request's pages.
+            let pages =
+                unsafe { std::slice::from_raw_parts((v.indices as *const u32).add(lo), hi - lo) };
+            let kv_len = (hi - lo - 1) * ps + last[i] as usize;
+            let n = (qh - ql) as usize;
+            for j in 0..n {
+                let kl = kv_len + j + 1 - n;
+                let mut pool = vec![0u16; 2 * kl * kvw];
+                for x in 0..kl {
+                    let page = u64::from(pages[x / ps]);
+                    let at = |base: u64, stride: u32| {
+                        base + 2 * (page * u64::from(stride) + (x % ps * kvw) as u64)
+                    };
+                    // SAFETY: the page's position rows of K and V.
+                    unsafe {
+                        let k = std::slice::from_raw_parts(
+                            at(l.k_base, l.k_page_stride) as *const u16,
+                            kvw,
+                        );
+                        let val = std::slice::from_raw_parts(
+                            at(l.v_base, l.v_page_stride) as *const u16,
+                            kvw,
+                        );
+                        pool[x * kvw..(x + 1) * kvw].copy_from_slice(k);
+                        pool[(kl + x) * kvw..(kl + x + 1) * kvw].copy_from_slice(val);
+                    }
+                }
+                let kl32 = u32::try_from(kl).map_err(|_| CudaError::new("keys past u32"))?;
+                let tables = [0u32];
+                let positions = [kl32 - 1];
+                let mut scores = vec![0f32; nq as usize * kl];
+                let qr = u64::from(ql) + j as u64;
+                let p = AttnParams {
+                    q: f.q + qr * row_bytes,
+                    pool: pool.as_ptr() as u64,
+                    tables: tables.as_ptr() as u64,
+                    positions: positions.as_ptr() as u64,
+                    out: f.o + qr * row_bytes,
+                    scores: scores.as_mut_ptr() as u64,
+                    rows: 1,
+                    q_heads: nq,
+                    kv_heads: l.num_kv_heads,
+                    head_dim: hd,
+                    q_stride: nq * hd,
+                    q_head_stride: hd,
+                    out_stride: nq * hd,
+                    table_stride: 1,
+                    layer: 0,
+                    layers: 1,
+                    block_size: kl32,
+                    score_stride: kl32,
+                    key_first: 0,
+                    scale: f.scale,
+                };
+                // SAFETY: this query's gathered keys, its own scores, the caller's rows.
+                unsafe { self.attention(&p)? };
+            }
+        }
+        Ok(())
     }
 }

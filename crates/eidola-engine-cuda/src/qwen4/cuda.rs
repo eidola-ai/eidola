@@ -6,6 +6,8 @@ use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Ops};
+use super::list::{ListAttnArgs, ListPagesArgs, list_pages};
+use crate::fa2_d256::HEAD_DIM;
 use crate::memory::DeviceMemory;
 use crate::mimo::engine_ops::EngineOps;
 use crate::mimo::gemm::{Gemm, GemmKind};
@@ -16,6 +18,7 @@ use crate::module::{KernelDir, KernelModule};
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::LinearParams;
 use crate::qwen::cuda::CudaDevice;
+use crate::qwen::kernels::QwenKernels;
 use crate::{CudaError, Result};
 
 /// The Qwen4 images on a device.
@@ -215,5 +218,47 @@ impl Qwen4Kernels for CudaDevice {
     }
     fn q4_grouped_workspace(&self) -> usize {
         usize::try_from(workspace_bytes(self.gpu().info().sm_count)).unwrap_or(usize::MAX)
+    }
+    /// The selection read back (the stream drained), the pages computed on the host and
+    /// written on the stream.
+    unsafe fn q4_list_pages(&self, p: &ListPagesArgs) -> Result<()> {
+        let rows = p.rows as usize;
+        let read = |addr: u64, n: usize| -> Result<Vec<u32>> {
+            let mut b = vec![0u8; n * 4];
+            // SAFETY: the caller's array of `n` words.
+            unsafe { self.download(addr, &mut b)? };
+            Ok(b.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        };
+        let signed = |v: Vec<u32>| -> Vec<i32> { v.into_iter().map(u32::cast_signed).collect() };
+        let groups = signed(read(p.groups, rows * p.list_stride as usize)?);
+        let counts = read(p.counts, rows)?;
+        let positions = read(p.positions, rows)?;
+        let tables = signed(read(p.tables, rows * p.table_stride as usize)?);
+        let indptr = read(p.indptr, rows + 1)?;
+        let mut indices = vec![0u32; indptr[rows] as usize];
+        list_pages(
+            p,
+            &groups,
+            &counts,
+            &positions,
+            &tables,
+            &indptr,
+            &mut indices,
+        )?;
+        let bytes: Vec<u8> = indices.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // SAFETY: the caller's indices hold `indptr[rows]` words.
+        unsafe { self.upload(p.indices, &bytes) }
+    }
+    unsafe fn q4_fa2(&self, a: &ListAttnArgs) -> Result<()> {
+        if a.head_dim != HEAD_DIM {
+            return Err(CudaError::new(format!(
+                "FA2 attends at head dimension {HEAD_DIM}, not {}",
+                a.head_dim
+            )));
+        }
+        // SAFETY: the caller's.
+        unsafe { self.fa2(&a.fa2) }
     }
 }

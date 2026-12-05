@@ -729,7 +729,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let runs = [run];
         self.reserve(&self.need_of(&runs, 0, 0, 0))?;
         self.zero_status()?;
-        let (at, words) = self.target_at(&runs);
+        let (at, words) = self.target_at(&runs)?;
         let tb = self.upload_table(B::Tb, &words)?;
         self.fold_program(&at, tb)?;
         self.check_status("state save")?;
@@ -1128,7 +1128,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.zero_status()?;
 
         // The target over the host tokens, and the head over the sampled rows.
-        let (at, words) = self.target_at(&runs_a);
+        let (at, words) = self.target_at(&runs_a)?;
         let tb = self.upload_table(B::Tb, &words)?;
         self.target_forward(&at, tb)?;
         self.head(&head_a, 0)?;
@@ -1257,7 +1257,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     kv: true,
                 });
             }
-            let (at, words) = self.target_at(&runs_b);
+            let (at, words) = self.target_at(&runs_b)?;
             let tb = self.upload_table(B::Tb, &words)?;
             self.target_forward(&at, tb)?;
             let head_b: Vec<u32> = (0..t).collect();

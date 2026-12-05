@@ -4,11 +4,13 @@
 //!
 //! Every per-pass value the launches read (token ids, positions, KV targets, page tables,
 //! DeltaNet sequences, copy items, sample rows) is packed into a table of 32-bit words
-//! ([`Words`]) and uploaded once before the pass. A sparse-attention layer reads its
-//! selection back (the groups each row reads, `eidola_qwen4_index_select`'s output), gathers
-//! the selected keys and values into a scratch pool of one block a row, and runs the
-//! exact attention core over it, a row's list in ascending position: the order the
-//! reference attends in.
+//! ([`Words`]) and uploaded once before the pass. In the exact profile a sparse-attention
+//! layer reads its selection back (the groups each row reads,
+//! `eidola_qwen4_index_select`'s output), gathers the selected keys and values into a
+//! scratch pool of one block a row, and runs the exact attention core over it, a row's
+//! list in ascending position: the order the reference attends in. In the fast profile
+//! the pass's FA2 plan over the rows' lists is in its table, and each layer writes its
+//! selection's pages into it and runs FA2 ([`super::list`]).
 //!
 //! The scratch buffers grow to what a pass needs ([`Grow`]); a buffer they replace is
 //! zeroed first, and the idle scrub zeroes them all.
@@ -23,12 +25,15 @@ use super::super::abi::{
     NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SwigluQuantParams,
 };
 use super::super::cutlass::{ExpertGemm, ExpertGemmArgs, PermuteArgs, bf16_kind_in};
+use super::super::list::{ListAttnArgs, ListPagesArgs, list_layer, partials_per_query};
 use super::super::weights::{
     AttentionW, Bf16W, BlockW, DeltaNetW, ExpertsW, LayerW, MixerW, MoeW, NgramW,
 };
 use super::*;
 use crate::deltanet::{DN_SHORT_RUN, DnPrepParams, DnRecParams};
+use crate::fa2_d256::Fa2Args;
 use crate::memory::{Alloc, DeviceMemory};
+use crate::mimo::attention::{Partials, PassCaps, PlanView};
 use crate::mimo::engine_ops::{PERMUTE_SCRATCH_WORDS, psum_rows};
 use crate::mimo::gemm::GemmKind;
 use crate::mimo::gemm_grouped::GroupArrays;
@@ -195,6 +200,11 @@ pub(super) enum B {
     Place,
     Groups,
     Gws,
+    /// The fast attention's partial states (BF16 outputs, f32 log-sum-exps) and its
+    /// sinks (`-inf`, none).
+    PartV,
+    PartS,
+    Sink,
     /// The pass table and the attention's gather table.
     Tb,
     Tl,
@@ -221,9 +231,9 @@ pub(super) struct Need {
 /// The scratch.
 pub(super) struct Scratch {
     bufs: Vec<Grow>,
-    /// Whether [`B::Ones`] holds its ones: not on a new buffer nor after an idle scrub,
-    /// which zero it like every other.
-    ones: bool,
+    /// Whether [`B::Ones`] holds its ones and [`B::Sink`] its `-inf`s: not on a new
+    /// buffer nor after an idle scrub, which zero them like every other.
+    constants: bool,
 }
 
 impl Scratch {
@@ -232,7 +242,7 @@ impl Scratch {
             bufs: (0..BUFFERS)
                 .map(|_| Grow::new(dev))
                 .collect::<Result<_>>()?,
-            ones: false,
+            constants: false,
         })
     }
 
@@ -244,9 +254,9 @@ impl Scratch {
         self.bufs.iter().map(Grow::range).collect()
     }
 
-    /// Marks [`B::Ones`] zero, after a scrub of every range.
+    /// Marks [`B::Ones`] and [`B::Sink`] zero, after a scrub of every range.
     pub(super) fn scrubbed(&mut self) {
-        self.ones = false;
+        self.constants = false;
     }
 }
 
@@ -388,6 +398,31 @@ pub(super) struct AttnAt {
     pub slots: Vec<Slot>,
     pub entries: Vec<u32>,
     pub key_off: u32,
+    /// The fast profile's: each row's KV blocks `[rows, kv_table_width]`, and the FA2
+    /// pass over the rows' lists.
+    pub kv: Arr,
+    pub list: Option<ListAt>,
+}
+
+/// The fast attention's FA2 pass in a pass table: its reservation, the first row its
+/// merge writes, its page size, and its arrays (a `PaddedPass`'s, the page indices
+/// written by each layer).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ListAt {
+    pub caps: PassCaps,
+    pub out_row: u32,
+    pub page_size: u32,
+    pub q_indptr: Arr,
+    pub indices: Arr,
+    pub indptr: Arr,
+    pub last_page_len: Arr,
+    pub request_indices: Arr,
+    pub qo_tile_indices: Arr,
+    pub kv_tile_indices: Arr,
+    pub o_indptr: Arr,
+    pub merge_indptr: Arr,
+    /// The work-item count, then the KV chunk size.
+    pub counts: Arr,
 }
 
 /// A target pass's arrays.
@@ -471,6 +506,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let chunk = r.min(ATTN_CHUNK);
         let lcap = d.list_cap() as usize;
         let kvw = d.kv_width() as usize;
+        let qw = (d.q_heads * d.head_dim) as usize;
+        let (fast, exact) = (usize::from(self.fast), usize::from(!self.fast));
+        let partials = r * partials_per_query(d.list_cap()) as usize;
         let cd = d.conv_dim() as usize;
         let vdim = d.value_dim() as usize;
         let depth = self.cfg.draft_tokens as usize;
@@ -516,8 +554,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             (B::Cnt, r * 4),
             (B::Ao, r * (d.q_heads * d.head_dim) as usize * 2),
             (B::Ag, r * (d.q_heads * d.head_dim) as usize * 2),
-            (B::Scr, chunk * 2 * lcap * kvw * 2),
-            (B::Asc, chunk * d.q_heads as usize * lcap * 4),
+            (B::Scr, exact * chunk * 2 * lcap * kvw * 2),
+            (B::Asc, exact * chunk * d.q_heads as usize * lcap * 4),
             (
                 B::Xst,
                 n.close.max(1) * (d.group + 1) as usize * d.ix_dim as usize * 2,
@@ -585,22 +623,29 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             (B::Zn, d.ng_hist.max(1) as usize * sw * 4),
             (B::Rb, (1 + n.samples + n.drafting * (k1 + 1)) * 4),
             (B::Parts, r * self.parts_width * 4),
+            (B::PartV, fast * partials * qw * 2),
+            (B::PartS, fast * partials * d.q_heads as usize * 4),
+            (B::Sink, fast * d.q_heads as usize * 4),
             (B::Tb, 0),
-            (B::Tl, late_words(chunk, lcap) * 4),
+            (B::Tl, exact * late_words(chunk, lcap) * 4),
         ];
         for (b, bytes) in sizes {
-            if self.scratch.bufs[b as usize].ensure(&self.dev, bytes)? && b == B::Ones {
-                self.scratch.ones = false;
+            if self.scratch.bufs[b as usize].ensure(&self.dev, bytes)?
+                && matches!(b, B::Ones | B::Sink)
+            {
+                self.scratch.constants = false;
             }
         }
-        if !self.scratch.ones {
-            let g = &self.scratch.bufs[B::Ones as usize];
-            let ones: Vec<u8> = (0..g.range().1 / 2)
-                .flat_map(|_| 0x3f80u16.to_le_bytes())
-                .collect();
-            // SAFETY: the whole buffer.
-            unsafe { self.dev.upload(g.addr(), &ones)? };
-            self.scratch.ones = true;
+        if !self.scratch.constants {
+            let fill = |b: B, unit: &[u8]| -> Result<()> {
+                let g = &self.scratch.bufs[b as usize];
+                let bytes: Vec<u8> = unit.iter().copied().cycle().take(g.range().1).collect();
+                // SAFETY: the whole buffer.
+                unsafe { self.dev.upload(g.addr(), &bytes) }
+            };
+            fill(B::Ones, &0x3f80u16.to_le_bytes())?;
+            fill(B::Sink, &f32::NEG_INFINITY.to_le_bytes())?;
+            self.scratch.constants = true;
         }
         Ok(())
     }
@@ -1552,7 +1597,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             self.dev.q4_index_score(&score)?;
             self.dev.q4_index_select(&select)?;
         }
-        self.attend_selected(rows, group, layer, at)?;
+        if self.fast {
+            self.attend_list(rows, group, layer, at, tb)?;
+        } else {
+            self.attend_selected(rows, group, layer, at)?;
+        }
         let gp = GateParams {
             a: self.s(B::Ao),
             g: proj + u64::from(hd) * 2,
@@ -1570,6 +1619,106 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         unsafe { self.dev.gate(&gp)? };
         self.project(self.s(B::Ag), rows, &w.o, self.s(B::Y))
             .map(|_| ())
+    }
+
+    /// The fast attention core of every row over its list: the selection's pages written
+    /// into the pass's FA2 plan, then FA2.
+    fn attend_list(
+        &self,
+        rows: usize,
+        group: usize,
+        layer: u32,
+        at: &AttnAt,
+        tb: u64,
+    ) -> Result<()> {
+        let d = &self.dims;
+        let l = at
+            .list
+            .as_ref()
+            .ok_or_else(|| CudaError::new("a fast attention pass without its plan"))?;
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        let pool = &self.pools.kv[group];
+        let bs = self.cfg.block_size;
+        let pages = ListPagesArgs {
+            groups: self.s(B::Gr),
+            counts: self.s(B::Cnt),
+            positions: a(at.epos),
+            tables: a(at.kv),
+            indptr: a(l.indptr),
+            indices: a(l.indices),
+            rows: n32(rows),
+            list_stride: d.list_stride(),
+            table_stride: self.kv_table_width(),
+            group: d.group,
+            key_off: at.key_off,
+            page_size: l.page_size,
+            block_size: bs,
+            layers: pool.layers,
+        };
+        let view = PlanView {
+            shape: l.caps.shape,
+            out_row: l.out_row,
+            q_indptr: a(l.q_indptr),
+            indices: a(l.indices),
+            indptr: a(l.indptr),
+            last_page_len: a(l.last_page_len),
+            request_indices: a(l.request_indices),
+            qo_tile_indices: a(l.qo_tile_indices),
+            kv_tile_indices: a(l.kv_tile_indices),
+            o_indptr: a(l.o_indptr),
+            merge_indptr: a(l.merge_indptr),
+            work_items: a(l.counts),
+            kv_chunk_size: a(l.counts) + 4,
+        };
+        let partial_rows = self.buf_bytes(B::PartS) / (d.q_heads as usize * 4);
+        let args = ListAttnArgs {
+            fa2: Fa2Args {
+                view,
+                layer: list_layer(
+                    pool.data.addr,
+                    layer,
+                    bs,
+                    l.page_size,
+                    d.kv_width(),
+                    d.kv_heads,
+                    self.s(B::Sink),
+                ),
+                num_qo_heads: d.q_heads,
+                q: self.s(B::Q),
+                o: self.s(B::Ao),
+                partials: Partials {
+                    v: self.s(B::PartV),
+                    s: self.s(B::PartS),
+                    rows: n32(partial_rows),
+                    heads: d.q_heads,
+                },
+                scale: d.scale,
+            },
+            head_dim: d.head_dim,
+        };
+        // SAFETY: the table holds the pass's plan over these rows' lists, the selection
+        // the rows' groups; the pool covers every listed block.
+        unsafe {
+            self.dev.q4_list_pages(&pages)?;
+            self.dev.q4_fa2(&args)
+        }
+    }
+
+    /// Blocks a row's KV table holds: every position a list can name, past the drafter's
+    /// shift.
+    pub(super) fn kv_table_width(&self) -> u32 {
+        (self.dims.table_width() * self.dims.group + 1).div_ceil(self.cfg.block_size)
+    }
+
+    /// A slot's KV blocks in `group` ([`Self::kv_table_width`]), `-1` where none is mapped.
+    pub(super) fn kv_table(&self, slot: Slot, group: usize) -> Vec<i32> {
+        let t = &self.tables[slot as usize][group];
+        (0..self.kv_table_width() as usize)
+            .map(|j| match t.get(j) {
+                Some(&b) if b != NULL_BLOCK => i32::try_from(b).expect("a block id"),
+                _ => -1,
+            })
+            .collect()
     }
 
     /// The exact attention core of every row over the positions its selection names: the

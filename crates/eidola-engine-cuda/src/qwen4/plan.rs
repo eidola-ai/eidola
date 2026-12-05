@@ -3,9 +3,12 @@
 //! keep the recurrences' inputs, the attention's positions and page tables), packed into
 //! one table per pass ([`program::Words`]), and the launches that take such a table.
 
-use super::program::{AttnAt, DrafterAt, Item, TargetAt, Words, ident};
+use super::super::list::{list_len, partials_per_query};
+use super::program::{AttnAt, DrafterAt, Item, ListAt, TargetAt, Words, ident};
 use super::*;
 use crate::deltanet::{DnSeq, SEQ_WRITES};
+use crate::fa2_d256::{Fa2Geometry, fa2_plan, own_passes};
+use crate::mimo::attention::AttnRequest;
 use crate::qwen::abi::NO_TARGET;
 use crate::sampler::SampleRow;
 
@@ -130,7 +133,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     /// A target pass over `runs`, its token rows consecutive from 0.
-    pub(super) fn target_at(&self, runs: &[Run]) -> (TargetAt, Words) {
+    pub(super) fn target_at(&self, runs: &[Run]) -> Result<(TargetAt, Words)> {
         let bs = self.cfg.block_size;
         let rpi = self.conv_rows_per_image();
         let nrpi = self.ng_rows_per_image();
@@ -262,6 +265,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.epos = a.rope;
         a.tx = w.pod(&tx);
         a.ts = a.tx;
+        self.list_at(&mut w, &mut a, TARGET)?;
         let at = TargetAt {
             rows,
             tokens: w.pod(&tokens),
@@ -281,11 +285,71 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             ident: w.pod(&ident(rows * self.dims.top_k as usize)),
             attn: a,
         };
-        (at, w)
+        Ok((at, w))
+    }
+
+    /// The fast profile's FA2 pass over the rows' lists ([`super::super::list`]), its
+    /// arrays and the rows' KV tables into `w`: one request a row, planned from its list's
+    /// length, its pages left for each layer to write. The target's pages are its groups;
+    /// the drafter's keys sit one past its groups, a page a position.
+    fn list_at(&self, w: &mut Words, a: &mut AttnAt, group: usize) -> Result<()> {
+        if !self.fast || a.entries.is_empty() {
+            return Ok(());
+        }
+        let d = &self.dims;
+        let g = d.group;
+        let page_size = if a.key_off.is_multiple_of(g) { g } else { 1 };
+        let requests: Vec<AttnRequest> = a
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(r, &e)| {
+                let n = list_len(e, g, d.budget);
+                AttnRequest {
+                    q_start: n32(r),
+                    qo_len: 1,
+                    pages: vec![0; n.div_ceil(page_size) as usize],
+                    kv_start: 0,
+                    kv_len: n,
+                }
+            })
+            .collect();
+        let geo = Fa2Geometry {
+            group_size: d.q_heads / d.kv_heads,
+            page_size,
+            partial_rows: n32(a.entries.len()) * partials_per_query(d.list_cap()),
+        };
+        let plan = fa2_plan(&requests, &geo)?;
+        let [pass] = own_passes(&plan)?[..] else {
+            return Err(CudaError::new("a fast attention of more than one pass"));
+        };
+        let p = plan.padded_pass(0, &pass.caps)?;
+        let kv: Vec<i32> = a
+            .slots
+            .iter()
+            .flat_map(|&s| self.kv_table(s, group))
+            .collect();
+        a.kv = w.pod(&kv);
+        a.list = Some(ListAt {
+            caps: pass.caps,
+            out_row: pass.out_row,
+            page_size,
+            q_indptr: w.pod(&p.q_indptr),
+            indices: w.pod(&p.indices),
+            indptr: w.pod(&p.indptr),
+            last_page_len: w.pod(&p.last_page_len),
+            request_indices: w.pod(&p.request_indices),
+            qo_tile_indices: w.pod(&p.qo_tile_indices),
+            kv_tile_indices: w.pod(&p.kv_tile_indices),
+            o_indptr: w.pod(&p.o_indptr),
+            merge_indptr: w.pod(&p.merge_indptr),
+            counts: w.pod(&[p.work_items, plan.split_keys()]),
+        });
+        Ok(())
     }
 
     /// A drafter pass over `rows`, consecutive from 0.
-    fn drafter_at(&self, rows: &[DraftRow], kv_only: bool) -> (DrafterAt, Words) {
+    fn drafter_at(&self, rows: &[DraftRow], kv_only: bool) -> Result<(DrafterAt, Words)> {
         let bs = self.cfg.block_size;
         let g = self.dims.group;
         let tw = self.dims.table_width() as usize;
@@ -343,6 +407,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.stage_out = w.items(&stage_out);
         a.ctab = w.pod(&ctab);
         a.cpos = w.pod(&cpos);
+        self.list_at(&mut w, &mut a, DRAFTER)?;
         let at = DrafterAt {
             rows: rows.len(),
             tokens: w.pod(&tokens),
@@ -352,12 +417,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             kv_only,
             head: w.items(&head),
         };
-        (at, w)
+        Ok((at, w))
     }
 
     /// The drafter over `rows`; unless `kv_only`, its logits at the rows' head rows.
     pub(super) fn drafter_rows(&mut self, rows: &[DraftRow], kv_only: bool) -> Result<()> {
-        let (at, words) = self.drafter_at(rows, kv_only);
+        let (at, words) = self.drafter_at(rows, kv_only)?;
         let tb = self.upload_table(B::Tb, &words)?;
         self.drafter_forward(&at, tb)
     }

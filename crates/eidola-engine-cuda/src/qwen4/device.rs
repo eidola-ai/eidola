@@ -8,6 +8,7 @@
 
 use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs};
+use super::list::{ListAttnArgs, ListPagesArgs};
 use crate::Result;
 use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
@@ -70,6 +71,12 @@ pub trait Qwen4Kernels {
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()>;
     /// The bytes [`ExpertGemmArgs::workspace`] holds on this device.
     fn q4_grouped_workspace(&self) -> usize;
+    /// The page indices of every query's selection for its FA2 request
+    /// ([`ListPagesArgs`]).
+    unsafe fn q4_list_pages(&self, p: &ListPagesArgs) -> Result<()>;
+    /// The fast profile's attention over the queries' lists: one FA2 pass
+    /// ([`ListAttnArgs`]).
+    unsafe fn q4_fa2(&self, a: &ListAttnArgs) -> Result<()>;
 }
 
 /// A device the Qwen4 executor runs on.
