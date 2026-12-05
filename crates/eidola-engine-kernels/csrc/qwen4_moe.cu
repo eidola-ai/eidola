@@ -105,7 +105,9 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
 EIDOLA_KERNEL_META(eidola_qwen4_lin8_expert, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4Lin8ExpertParams));
 
-extern "C" __global__ void __launch_bounds__(q4k::kFinalizeThreads)
+// Two blocks a multiprocessor (64 registers a thread), so that 256 rows run at
+// once.
+extern "C" __global__ void __launch_bounds__(q4k::kFinalizeThreads, 2)
     eidola_qwen4_moe_finalize(const __grid_constant__ Qw4MoeFinalizeParams p) {
   q4k::pdl_enter();
   __shared__ q4k::FinalizeShared sh;

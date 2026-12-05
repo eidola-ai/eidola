@@ -481,6 +481,11 @@ pub unsafe fn call_host<P>(lib: &libloading::Library, symbol: &str, params: &P, 
 
 /// Runs every job on the host and verifies each. Returns `false` without a C++ compiler.
 pub fn run_on_host(jobs: &[Job]) -> bool {
+    run_on_host_with(jobs, Call::grid)
+}
+
+/// [`run_on_host`] with each call over the grid `grid` gives it.
+pub fn run_on_host_with(jobs: &[Job], grid: impl Fn(&Call) -> [u32; 3]) -> bool {
     let Some(lib) = library() else {
         return false;
     };
@@ -494,7 +499,7 @@ pub fn run_on_host(jobs: &[Job]) -> bool {
         bytes.copy_from_slice(&job.arena);
         let base = bytes.as_mut_ptr() as u64;
         for call in &job.calls {
-            let grid = call.grid();
+            let grid = grid(call);
             let moved = call.moved_to(base);
             let (symbol, params) = moved.host();
             let name = format!("{symbol}\0");

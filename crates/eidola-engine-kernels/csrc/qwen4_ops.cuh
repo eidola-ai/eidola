@@ -220,7 +220,7 @@ DS_FN float mix_source(const Qw4MixInParams& p, uint32_t row, uint32_t i) {
 }
 
 // Block (row, stream `s`).
-// Elements a thread loads before it stores any (`mix_in_block`, `moe_finalize_block`).
+// Elements a thread loads before it stores any (`mix_in_block`).
 constexpr uint32_t kMixBatch = 8;
 
 template <class P>
@@ -269,8 +269,15 @@ DS_DEV void mix_in_block(const Qw4MixInParams& p, uint32_t row, uint32_t s, cons
   });
   par.run([&](uint32_t t) {
     uint16_t* hn = p.hn + static_cast<uint64_t>(row) * p.hn_stride + w0;
-    for (uint32_t i = t; i < n; i += T) {
-      hn[i] = store(ds::rms_element(value(sh.row[i]), sh.r, p.norm[w0 + i]));
+    // The norm's weights `kMixBatch` at a time ahead of the batch's stores; past the
+    // row a lane reloads the last weight, and stores nothing.
+    for (uint32_t i0 = t; i0 < n; i0 += T * kMixBatch) {
+      float w[kMixBatch];
+      for (uint32_t b = 0; b < kMixBatch; ++b) w[b] = p.norm[w0 + ds::min_u32(i0 + b * T, n - 1)];
+      for (uint32_t b = 0; b < kMixBatch; ++b) {
+        const uint32_t i = i0 + b * T;
+        if (i < n) hn[i] = store(ds::rms_element(value(sh.row[i]), sh.r, w[b]));
+      }
     }
   });
 }

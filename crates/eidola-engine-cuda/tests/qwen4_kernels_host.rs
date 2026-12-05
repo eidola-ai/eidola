@@ -115,3 +115,24 @@ fn qwen4_index_bodies_equal_the_model_crate() {
         println!("{} qwen4_index jobs match the reference", jobs.len());
     }
 }
+
+/// A row's scores do not depend on how many blocks share its groups: the index jobs
+/// again with every score launch on one block a row, which then takes each of its
+/// passes in turn (the wide prefill's rows more than one).
+#[test]
+fn index_scores_do_not_depend_on_the_blocks_a_row_takes() {
+    let jobs = cases::index_cases(0x1d7);
+    let one_block = |c: &Call| match c {
+        Call::IndexScore(_) => {
+            let [_, y, z] = c.grid();
+            [1, y, z]
+        }
+        _ => c.grid(),
+    };
+    if run_on_host_with(&jobs, one_block) {
+        println!(
+            "{} qwen4_index jobs match on one score block a row",
+            jobs.len()
+        );
+    }
+}

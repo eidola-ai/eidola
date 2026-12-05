@@ -472,12 +472,18 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
 /// Threads of the indexer's score block (`kScoreThreads`).
 const SCORE_THREADS: u32 = 256;
 
-/// Blocks a row's scores take: as many as cover its widest row of groups, a block
-/// scoring `256 / (16 · heads)` at a time, but no more than about 1,024 over the
-/// launch (at least four a row), each block striding over its row's groups. A group's
-/// score does not depend on which block computes it.
+/// Groups a score block holds at once (`score_batch`): 16 slots of `min(4, 16 / heads)`
+/// groups each.
+fn score_pass(heads: u32) -> u32 {
+    16 * (16 / heads).min(4)
+}
+
+/// Blocks a row's scores take: as many as cover its widest row of groups a pass each
+/// ([`score_pass`]), but no more than about 1,024 over the launch (at least four a
+/// row), each block taking the row's passes in turn. A group's score does not depend
+/// on which block computes it.
 fn score_ctas(heads: u32, score_stride: u32, rows: u32) -> u32 {
-    let per = SCORE_THREADS / (16 * heads);
+    let per = score_pass(heads);
     score_stride
         .div_ceil(per)
         .min(1024u32.div_ceil(rows.max(1)).max(4))
@@ -1029,21 +1035,22 @@ mod tests {
             root: 128f32.sqrt(),
             budget: 0,
         };
-        // Four heads: four groups a block; 250 blocks cover 1,000 groups, under the
+        // Four heads: 64 groups a pass; 16 blocks cover 1,000 groups, under the
         // launch's 1,024 at 7 rows (147 a row); at 300 rows four a row.
-        assert_eq!(index_score_grid(&score).unwrap(), [147, 7, 1]);
+        assert_eq!(index_score_grid(&score).unwrap(), [16, 7, 1]);
         assert_eq!(
             index_score_grid(&IndexScoreParams {
                 score_stride: 40,
                 ..score
             })
             .unwrap(),
-            [10, 7, 1]
+            [1, 7, 1]
         );
         assert_eq!(
             index_score_grid(&IndexScoreParams { rows: 300, ..score }).unwrap(),
             [4, 300, 1]
         );
+        // Sixteen heads: 16 groups a pass.
         assert_eq!(
             index_score_grid(&IndexScoreParams {
                 heads: 16,
@@ -1052,7 +1059,7 @@ mod tests {
                 ..score
             })
             .unwrap(),
-            [1000, 1, 1]
+            [63, 1, 1]
         );
         assert!(
             index_score_grid(&IndexScoreParams {

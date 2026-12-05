@@ -83,21 +83,45 @@ DS_FN void index_compress_thread(const Qw4IndexKeyParams& p, uint32_t row) {
 
 // ---- the scores ----
 
-// A block of 256 threads scores `256 / (16 · heads)` groups at a time, lane
-// `j < 16` of a (group, head) summing the products `≡ j (mod 16)` of the full
-// 16-wide chunks (`tensor::dot`'s lanes) and lane 0 the tail; then each
-// (group, head) the pinned tree over its lanes, and each group its heads in the
-// pinned order. Block `bx` of `ctas` takes the row's group slots `bx`,
-// `bx + ctas`, ….
+// A block of 256 threads scores `16 · B` groups a pass, `B = min(4, 16 /
+// heads)`: thread (slot, `j < 16`) takes groups `slot`, `slot + 16`, … of the
+// pass, every head of each, lane `j` of a (group, head) summing the products
+// `≡ j (mod 16)` of the full 16-wide chunks (`tensor::dot`'s lanes) and lane 0
+// the tail; then each (group, head) the pinned tree over its lanes, and each
+// group its heads in the pinned order. A thread reads its groups' table
+// entries together and then their keys together, so a pass costs two round
+// trips to memory whatever `B`; the query, one per row, is staged once. Block
+// `bx` of `ctas` takes the row's passes `bx`, `bx + ctas`, ….
 constexpr uint32_t kScoreThreads = 256;
-static_assert(kScoreThreads >= 16 * QW4_INDEX_HEADS_MAX, "a group's lanes in one block");
+// Groups a thread holds in one pass.
+constexpr uint32_t kScoreBatch = 4;
+// A lane's elements of a key's full chunks.
+constexpr uint32_t kScoreLane = QW4_INDEX_DIM_MAX / 16;
+static_assert(QW4_INDEX_HEADS_MAX <= 16, "a pass's (group, head) pairs one a thread");
+
+DS_FN uint32_t score_batch(uint32_t heads) {
+  const uint32_t b = 16 / heads;
+  return b < kScoreBatch ? b : kScoreBatch;
+}
 
 struct ScoreShared {
-  float acc[kScoreThreads];
-  float tail[kScoreThreads / 16];
-  float term[kScoreThreads / 16];
-  int32_t block[kScoreThreads / 16];
+  uint16_t q[QW4_INDEX_HEADS_MAX * QW4_INDEX_DIM_MAX];
+  // Pair `(16 · b + slot) · heads + h`'s lanes, tail and term.
+  float acc[16 * 16 * 16];
+  float tail[16 * 16];
+  float term[16 * 16];
+  int32_t block[16 * kScoreBatch];
 };
+
+// Group `g`'s compressed key, in its table's block `b`.
+DS_FN const uint16_t* score_key(const Qw4IndexScoreParams& p, int32_t b, uint32_t g) {
+  const uint32_t at = g * p.group;
+  return p.x +
+         index_block_base(static_cast<uint32_t>(b), p.layer, p.layers, p.block_size, p.group,
+                          p.dim) +
+         static_cast<uint64_t>(p.block_size) * p.dim +
+         static_cast<uint64_t>(at % p.block_size / p.group) * p.dim;
+}
 
 template <class P>
 DS_DEV void index_score_block(const Qw4IndexScoreParams& p, uint32_t bx, uint32_t ctas,
@@ -105,8 +129,9 @@ DS_DEV void index_score_block(const Qw4IndexScoreParams& p, uint32_t bx, uint32_
   if (row >= p.rows) return;
   const uint32_t pos = p.positions[row];
   const uint32_t n = pos == QW_NO_TARGET ? 0 : (pos + 1) / p.group;
-  const uint32_t lanes = 16 * p.heads;
-  const uint32_t per = kScoreThreads / lanes;
+  const uint32_t heads = p.heads;
+  const uint32_t batch = score_batch(heads);
+  const uint32_t per = 16 * batch;
   const uint32_t limit = ds::min_u32(n, p.score_stride);
   const uint32_t full = p.dim & ~15u;
   const uint16_t* q = p.q + static_cast<uint64_t>(row) * p.q_stride;
@@ -116,52 +141,75 @@ DS_DEV void index_score_block(const Qw4IndexScoreParams& p, uint32_t bx, uint32_
   // A dense row: its complete groups fit the budget, so the selection takes them all
   // without reading a score (`index_select_block`).
   if (n <= p.budget) return;
+  par.run([&](uint32_t t) {
+    for (uint32_t i = t; i < heads * p.dim; i += kScoreThreads) {
+      sh.q[i / p.dim * QW4_INDEX_DIM_MAX + i % p.dim] = q[i];
+    }
+  });
   for (uint32_t first = bx * per; first < limit; first += ctas * per) {
     par.run([&](uint32_t t) {
-      const uint32_t slot = t / lanes;
-      const uint32_t g = first + slot;
-      if (slot >= per || g >= limit) return;
-      const uint32_t h = t % lanes / 16;
+      const uint32_t slot = t / 16;
       const uint32_t j = t % 16;
-      const uint32_t at = g * p.group;
-      const int32_t b = p.tables[static_cast<uint64_t>(row) * p.table_stride + at / p.block_size];
-      if (t % lanes == 0) {
-        sh.block[slot] = b;
-        if (b < 0) ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
+      int32_t blocks[kScoreBatch];
+      for (uint32_t b = 0; b < kScoreBatch; ++b) {
+        const uint32_t g = first + 16 * b + slot;
+        blocks[b] = -1;
+        if (b < batch && g < limit) {
+          blocks[b] = p.tables[static_cast<uint64_t>(row) * p.table_stride +
+                               g * p.group / p.block_size];
+        }
       }
-      if (b < 0) return;
-      const uint16_t* key = p.x +
-                            index_block_base(static_cast<uint32_t>(b), p.layer, p.layers,
-                                             p.block_size, p.group, p.dim) +
-                            static_cast<uint64_t>(p.block_size) * p.dim +
-                            static_cast<uint64_t>(at % p.block_size / p.group) * p.dim;
-      const uint16_t* qh = q + static_cast<uint64_t>(h) * p.dim;
-      float acc = 0.0f;
-      for (uint32_t i = j; i < full; i += 16) {
-        acc = acc + qwk::bf16_in(qh, i) * qwk::bf16_in(key, i);
+      uint16_t key[kScoreBatch][kScoreLane];
+      for (uint32_t b = 0; b < kScoreBatch; ++b) {
+        const uint32_t g = first + 16 * b + slot;
+        if (b >= batch || g >= limit) continue;
+        if (j == 0) {
+          sh.block[16 * b + slot] = blocks[b];
+          if (blocks[b] < 0) ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
+        }
+        if (blocks[b] < 0) continue;
+        const uint16_t* k = score_key(p, blocks[b], g);
+        for (uint32_t m = 0; m < kScoreLane; ++m) {
+          if (j + 16 * m < full) key[b][m] = k[j + 16 * m];
+        }
       }
-      sh.acc[t] = acc;
-      if (j == 0) {
-        float tail = 0.0f;
-        for (uint32_t i = full; i < p.dim; ++i) tail = tail + qwk::bf16_in(qh, i) * qwk::bf16_in(key, i);
-        sh.tail[t / 16] = tail;
+      for (uint32_t b = 0; b < kScoreBatch; ++b) {
+        const uint32_t g = first + 16 * b + slot;
+        if (b >= batch || g >= limit || blocks[b] < 0) continue;
+        const uint32_t pair0 = (16 * b + slot) * heads;
+        for (uint32_t h = 0; h < heads; ++h) {
+          const uint16_t* qh = sh.q + h * QW4_INDEX_DIM_MAX;
+          float acc = 0.0f;
+          for (uint32_t m = 0; m < kScoreLane; ++m) {
+            const uint32_t i = j + 16 * m;
+            if (i < full) acc = acc + qwk::bf16_in(qh, i) * ds::bf16_value(key[b][m]);
+          }
+          sh.acc[(pair0 + h) * 16 + j] = acc;
+          if (j == 0) {
+            const uint16_t* k = score_key(p, blocks[b], g);
+            float tail = 0.0f;
+            for (uint32_t i = full; i < p.dim; ++i) {
+              tail = tail + qwk::bf16_in(qh, i) * qwk::bf16_in(k, i);
+            }
+            sh.tail[pair0 + h] = tail;
+          }
+        }
       }
     });
     par.run([&](uint32_t t) {
-      if (t >= per * p.heads) return;
-      const uint32_t slot = t / p.heads;
-      if (first + slot >= limit || sh.block[slot] < 0) return;
-      const uint32_t lane0 = slot * lanes + t % p.heads * 16;
+      if (t >= per * heads) return;
+      const uint32_t gs = t / heads;
+      if (first + gs >= limit || sh.block[gs] < 0) return;
       float acc[16];
-      for (uint32_t j = 0; j < 16; ++j) acc[j] = sh.acc[lane0 + j];
-      const float d = ds::pinned_reduce(acc, sh.tail[lane0 / 16]);
+      for (uint32_t j = 0; j < 16; ++j) acc[j] = sh.acc[t * 16 + j];
+      const float d = ds::pinned_reduce(acc, sh.tail[t]);
       sh.term[t] = d > 0.0f ? d : 0.0f;
     });
     par.run([&](uint32_t t) {
       const uint32_t g = first + t;
       if (t >= per || g >= limit) return;
       float* score = p.scores + static_cast<uint64_t>(row) * p.score_stride + g;
-      *score = sh.block[t] < 0 ? 0.0f : ds::pinned_sum(sh.term + t * p.heads, p.heads) / p.root;
+      *score = sh.block[t] < 0 ? 0.0f : ds::pinned_sum(sh.term + t * heads, heads) / p.root;
     });
   }
 }
