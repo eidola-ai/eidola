@@ -21,6 +21,13 @@ A token moves through four steps:
 3. **Double-spend prevention.** Because the gateway cannot recognize tokens, it stops you from spending the same token twice by recording every revealed nullifier in its database *before* serving the request. A second attempt with the same nullifier is rejected.
 4. **Change as a fresh token.** Spending a token consumes it completely. When your request finishes, the gateway returns a **refund** message carrying any unused portion of the charge. Your app combines that refund with secret state it kept from the spend to construct a brand-new successor token — with a fresh serial number and balance the gateway has never seen — holding whatever balance remained plus the unused change.
 
+### What the cryptography rests on
+
+The ACT draft specifies the ristretto255 group; Eidola runs the same construction over the NIST P-384 elliptic curve, with its own encodings and domain separation. Its two security properties rest on different things:
+
+- **Unlinkability rests on no hardness assumption.** The blinded issuance request, the re-randomized signature in each spend, and the zero-knowledge proofs are statistically independent of which token they came from, given good randomness on your device. No amount of computing power, a future quantum computer included, links them: records kept today stay unlinkable however cryptography fares.
+- **Unforgeability rests on the discrete logarithm problem in P-384.** Anyone who could compute discrete logarithms in the group could forge tokens or spend proofs and so mint credit; the construction's security proof assumes a close relative of that problem (the q-strong Diffie–Hellman assumption) is hard. Breaking it would be a loss to Eidola, never a loss of privacy for you.
+
 ### Why price is the only defense
 
 An ordinary AI service can see which account is making every request. If someone abuses it, the service can rate-limit that account, ban it, investigate its history, or issue manual refunds after reading the logs.
