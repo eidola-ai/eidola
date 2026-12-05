@@ -2,7 +2,7 @@
 
 `Qwen/Qwen4-35B-A3B-FP8`, text only, on one Blackwell GPU. The architecture is `eidola_common::architecture::Architecture::Qwen4Moe35BA3B`.
 
-**Status: the reference forward is exact against the pinned released modelling code on a synthetic fixture, and the CPU executor equals it bit for bit through the real scheduler; neither has run the released checkpoint.** The node serves it on the CPU executor (exact on a synthetic dev model, end to end) and on the CUDA executor's exact profile; it is in the catalog with a committed one-B200 deployment whose weights pack is not yet built, so it is not pinned.
+**Status: the reference forward is exact against the pinned released modelling code on a synthetic fixture, and the CPU executor equals it bit for bit through the real scheduler; neither has run the released checkpoint.** The node serves it on the CPU executor (exact on a synthetic dev model, end to end) and on the CUDA executor's fast profile; it is in the catalog with a committed one-B200 deployment whose weights pack is not yet built, so it is not pinned.
 
 ## The model
 
@@ -66,9 +66,10 @@ Verified (`golden/qwen4/README.md`): on a synthetic fixture in the checkpoint's 
 
 - **Reasoning effort.** The node's request subset carries no effort, thinking switch or `preserve_thinking`, so every prompt renders at the encoder's defaults: thinking on at effort `high`, every past turn's reasoning kept (so a new turn's prompt extends the last one's, and its cached prefix holds). When the subset carries OpenAI's `reasoning_effort`, it maps `none` to thinking off, `minimal` and `low` to `low`, `medium` and `high` to `high`, and `xhigh` to `xhigh`.
 - **Refused:** stop sequences (the parsed output has no text position to end at), continuing a final assistant message (the encoder strips a past answer's outer whitespace and has no continuation mode, so no answer is continuable), and images.
-- **The CUDA profile.** The node opens the exact profile; the fast profile is refused when opening a device, and decode graphs, which the exact profile does not capture, are refused at boot.
-- **Sizing.** One snapshot a seat: `1 + S × (2 + 1)` state buffers of 66,191,360 bytes. A KV block holds every attention layer's K, V and indexer keys, and, when drafting, the drafter's and its tap; the pad blocks and the executor's scratch are the shared rules in `engine_deployment`.
+- **The CUDA profile.** The node runs the fast profile, as Qwen3.8's, with the model's split BF16 projections and decode graphs as `CUDA_GRAPHS` says (on in the deployment).
+- **Sizing.** One snapshot a seat: `1 + S × (2 + 1)` state buffers of 66,191,360 bytes. A KV block holds every attention layer's K, V and indexer keys, and, when drafting, the drafter's and its tap; the pad blocks are the shared rule in `engine_deployment`.
+- **Step scratch.** The executor's bound (`qwen4::executor::scratch_bound`) is computed, with no device, from the functions it sizes its scratch with, and the executor holds every pass's needs and every table it uploads to it. The node refuses a KV budget that leaves no room for it, and the shared rule (`sparse_moe_step_scratch_bytes`) bounds it in either profile. Every pass row carries a page table and a KV table as wide as the longest sequence, so at the whole context the tables are most of it: at the deployment's sizing, of the fast profile's 29.1 GB, an 8 GiB table ring and half again while it grows, and 3.3 GB of decode rungs' tables.
 
 ## Outstanding work
 
-The reference forward's run on the released checkpoint (goldens, health, the GPU comparison), the CUDA fast profile and its kernels (and the scratch bound it needs), the node end to end on a B200, the weights pack and the deployment's pin, and speed measured against a reference serving stack on the same GPU.
+The reference forward's run on the released checkpoint (goldens, health, the GPU comparison), the node end to end on a B200 (`qwen4_perf_session.sh`'s `node_equal` and `node_serve`), the weights pack and the deployment's pin, and speed measured against a reference serving stack on the same GPU.

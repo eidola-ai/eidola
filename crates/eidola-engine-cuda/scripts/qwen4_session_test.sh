@@ -68,6 +68,26 @@ done
 check "it would run the pinned reference" grep -q "golden/qwen4/full_session.sh setup pinned" "$T/log-named"
 check "it would run the kernel bench" grep -q "example qwen4_kernel_bench" "$T/log-named"
 
+rc=0
+dry node qwen4_perf_session.sh node_equal node_serve || rc=$?
+check "the node steps dry-run" [ "$rc" -eq 0 ]
+check "it would run the node's device test on the checkpoint" grep -q -- "EIDOLA_TEST_QWEN4_WEIGHTS=$T/work-node/checkpoint EIDOLA_TEST_QWEN4_WEIGHTS_SHA256=[0-9a-f]\{64\} EIDOLA_ENGINE_CUDA_GRAPHS=on cargo test --release --locked -p eidola-server-engine --features cuda --test cuda real_qwen4_serves_what_the_executor_computes" "$T/log-node"
+check "it would build the node" grep -q -- "cargo build --release --locked -p eidola-server-engine --features cuda --bin eidola-server-engine" "$T/log-node"
+for v in EIDOLA_ENV_PREFIX=ENGINE_ ENGINE_EXECUTOR=cuda ENGINE_CUDA_GRAPHS=on ENGINE_MAX_SEQS=256 \
+    ENGINE_MAX_MODEL_LEN=262144 ENGINE_KV_BLOCK_SIZE=16 ENGINE_DRAFT_TOKENS=3 \
+    "ENGINE_KV_DEVICE_BYTES=$(sed -n 's/^ *- ENGINE_KV_DEVICE_BYTES: "\([0-9]*\)"$/\1/p' "$HERE/../../../deploy/engine/qwen4-35b-a3b/b200x1/tinfoil-config.yml")" \
+    "ENGINE_WEIGHTS_DIR=$T/work-node/checkpoint" "ENGINE_KERNELS_DIR=$T/kernels" \
+    ENGINE_WEIGHTS_STORAGE=dev-writable ENGINE_GPU_CC=not-required ENGINE_BIND_ADDR=127.0.0.1:8091; do
+    check "the node would boot with $v" grep -q -- " $v " "$T/log-node"
+done
+check "it would boot the node's binary" grep -q "release/eidola-server-engine$" "$T/log-node"
+check "it would check the node through its API" grep -q -- "qwen4_node.py check --config .*tinfoil-config.yml --base http://127.0.0.1:8091 " "$T/log-node"
+check "it marks nothing" [ -z "$(ls "$T/work-node/out/done")" ]
+NODE_SET="KV_HOST_BYTES=0 MAX_SEQS=192" NODE_BURST=8 GPU_CC=required dry node_set qwen4_perf_session.sh node_serve || true
+check "NODE_SET reaches the node" grep -q -- " ENGINE_KV_HOST_BYTES=0 .* ENGINE_MAX_SEQS=192\| ENGINE_MAX_SEQS=192 .* ENGINE_KV_HOST_BYTES=0" "$T/log-node_set"
+check "GPU_CC reaches the node" grep -q -- " ENGINE_GPU_CC=required " "$T/log-node_set"
+check "NODE_BURST reaches the check" grep -q -- "--burst 8$" "$T/log-node_set"
+
 CONCURRENCY=1,8 MTP_DEPTH=2 WHOLE_PATH=direct dry env qwen4_perf_session.sh serve_b_mtp whole_health || true
 check "CONCURRENCY and MTP_DEPTH reach the bench" grep -q -- "serve_b_mtp.jsonl B --executor cuda --draft 2 --graphs on --profile fast --concurrency 1.,8$" "$T/log-env"
 check "WHOLE_PATH reaches the whole-model checks" grep -q -- "--example qwen4_whole -- health .* --path direct" "$T/log-env"
