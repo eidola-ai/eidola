@@ -1,8 +1,9 @@
 //! The CUTLASS GEMMs' launch parameters, built in Rust.
 //!
-//! The CUTLASS kernels (`cutlass_fp8_blockwise_gemm`, `cutlass_bf16_gemm`, the
-//! swapped FP8 instances of `cutlass_fp8_blockwise_swap`, and the split FP8
-//! instances of `cutlass_fp8_blockwise_split`) take CUTLASS 3.x's
+//! The CUTLASS kernels (`cutlass_fp8_blockwise_gemm`, `cutlass_bf16_gemm`,
+//! `cutlass_bf16_gemm_bf16out`, the swapped FP8 instances of
+//! `cutlass_fp8_blockwise_swap`, and the split FP8 instances of
+//! `cutlass_fp8_blockwise_split`) take CUTLASS 3.x's
 //! `GemmUniversal::Params` by value: 2048 bytes holding the
 //! problem shape, the mainloop's TMA descriptors (and, for the blockwise
 //! kernel, its scale-factor pointers and layouts), the epilogue's scalar and
@@ -23,7 +24,7 @@ use crate::mimo::tma::{TmaL2, TmaSpec, TmaSwizzle, TmaType};
 use crate::module::{Kernel, KernelModule};
 use crate::{CudaError, Gpu, Result};
 
-/// `sizeof(GemmKernel::Params)` for both kernels.
+/// `sizeof(GemmKernel::Params)` for every kernel here.
 pub const PARAMS_BYTES: usize = 2048;
 
 /// Which CUTLASS GEMM.
@@ -36,6 +37,15 @@ pub enum GemmKind {
     Fp8Blockwise,
     /// `D (f32) = alpha · A · Bᵀ`: BF16 A `[M, K]` and B `[N, K]`.
     Bf16,
+    /// [`GemmKind::Bf16`]'s product rounded once to BF16 in the epilogue
+    /// (`cutlass_bf16_gemm_bf16out`): `D (bf16) = bf16(alpha · A · Bᵀ)`.
+    Bf16Out,
+    /// [`GemmKind::Bf16`] over `splits` equal ranges of K at once, on the same
+    /// image through CUTLASS's L mode: `D[s]` (f32 `[M, N]`, the ranges' arrays
+    /// one after another) is `alpha` times the product of K columns
+    /// `s · K/splits .. (s + 1) · K/splits` of A and B, as for
+    /// [`GemmKind::Fp8Split`].
+    Bf16Split(u32),
     /// [`GemmKind::Fp8Blockwise`]'s product with the same operands and scale
     /// arrays, computed transposed (`cutlass_fp8_blockwise_swap`): CUTLASS's A
     /// is the weight, its B the `M` activation rows, tiled 16, 32 or 64 rows at
@@ -136,7 +146,10 @@ impl GemmKind {
                 "cutlass_fp8_blockwise_gemm",
                 "eidola_cutlass_fp8_blockwise_gemm_bf16",
             ),
-            GemmKind::Bf16 => ("cutlass_bf16_gemm", "eidola_cutlass_bf16_gemm_f32"),
+            GemmKind::Bf16 | GemmKind::Bf16Split(_) => {
+                ("cutlass_bf16_gemm", "eidola_cutlass_bf16_gemm_f32")
+            }
+            GemmKind::Bf16Out => ("cutlass_bf16_gemm_bf16out", "eidola_cutlass_bf16_gemm_bf16"),
             GemmKind::Fp8Swap(t) => (
                 "cutlass_fp8_blockwise_swap",
                 match t {
@@ -160,7 +173,7 @@ impl GemmKind {
     /// Batches of CUTLASS's problem (its L): a split kind's ranges of K, else 1.
     pub fn splits(self) -> u32 {
         match self {
-            GemmKind::Fp8Split(_, s) => s,
+            GemmKind::Fp8Split(_, s) | GemmKind::Bf16Split(s) => s,
             _ => 1,
         }
     }
@@ -315,7 +328,7 @@ impl GemmKind {
                     }
                 }
             }
-            GemmKind::Bf16 => [
+            GemmKind::Bf16 | GemmKind::Bf16Out => [
                 spec(
                     TmaType::Bf16,
                     a.a,
@@ -332,15 +345,51 @@ impl GemmKind {
                     [64, 128, 1],
                     TmaSwizzle::B128,
                 ),
-                spec(
-                    TmaType::F32,
-                    a.d,
-                    [n, m, 1],
-                    4 * n,
-                    [32, 128, 1],
-                    TmaSwizzle::B128,
-                ),
+                if self == GemmKind::Bf16 {
+                    spec(
+                        TmaType::F32,
+                        a.d,
+                        [n, m, 1],
+                        4 * n,
+                        [32, 128, 1],
+                        TmaSwizzle::B128,
+                    )
+                } else {
+                    spec(
+                        TmaType::Bf16,
+                        a.d,
+                        [n, m, 1],
+                        2 * n,
+                        [32, 128, 1],
+                        TmaSwizzle::B64,
+                    )
+                },
             ],
+            GemmKind::Bf16Split(splits) => {
+                // As the split FP8 kind: each batch `k / splits` columns of the same
+                // rows, its output the next array (a zero output step for one batch).
+                let s = u64::from(splits.max(1));
+                let ks = k / s;
+                let operand = |addr, rows| TmaSpec {
+                    dtype: TmaType::Bf16,
+                    addr,
+                    dims: vec![ks, rows, s],
+                    strides: vec![2 * k, 2 * ks],
+                    box_dims: vec![64, 128, 1],
+                    swizzle: TmaSwizzle::B128,
+                    l2: TmaL2::B128,
+                };
+                let out = TmaSpec {
+                    dtype: TmaType::F32,
+                    addr: a.d,
+                    dims: vec![n, m, s],
+                    strides: vec![4 * n, if s > 1 { 4 * n * m } else { 0 }],
+                    box_dims: vec![32, 128, 1],
+                    swizzle: TmaSwizzle::B128,
+                    l2: TmaL2::B128,
+                };
+                [operand(a.a, m), operand(a.b, n), out]
+            }
         }
     }
 
@@ -361,7 +410,19 @@ impl GemmKind {
                     && a.m > 0
                     && a.n > 0
             }
-            GemmKind::Bf16 => a.k.is_multiple_of(8) && a.n.is_multiple_of(8) && a.m > 0 && a.k > 0,
+            GemmKind::Bf16 | GemmKind::Bf16Out => {
+                a.k.is_multiple_of(8) && a.n.is_multiple_of(8) && a.m > 0 && a.k > 0
+            }
+            // Every range's rows 16-byte aligned in BF16, the f32 output's rows
+            // in f32.
+            GemmKind::Bf16Split(splits) => {
+                splits > 0
+                    && a.k.is_multiple_of(8 * splits)
+                    && a.n.is_multiple_of(4)
+                    && a.m > 0
+                    && a.n > 0
+                    && a.k > 0
+            }
             // Every range a whole number of 128-wide scale blocks; the unswapped
             // instance's rows a multiple of 4, as for its BF16 form.
             GemmKind::Fp8Split(t, splits) => {
@@ -503,7 +564,9 @@ impl GemmKind {
                 }
                 put32(&mut p, OFF_ALPHA, 1.0f32.to_bits());
             }
-            GemmKind::Bf16 => put32(&mut p, OFF_ALPHA, a.alpha.to_bits()),
+            GemmKind::Bf16 | GemmKind::Bf16Out | GemmKind::Bf16Split(_) => {
+                put32(&mut p, OFF_ALPHA, a.alpha.to_bits())
+            }
         }
         // Scheduler: tiles (M, N, L), FastDivmod(cluster m = 1), FastDivmod(
         // cluster n = 1), swizzle divmod unused (divisor 0), raster order,
@@ -567,14 +630,13 @@ impl Gemm {
     ///
     /// As [`Gemm::launch`], `D` holding `splits` arrays of `M × N` f32.
     pub unsafe fn launch_splits(&self, gpu: &Gpu, splits: u32, a: &GemmArgs) -> Result<()> {
-        let GemmKind::Fp8Split(t, _) = self.kind else {
-            return Err(CudaError::new(format!(
-                "{:?} is not a split GEMM",
-                self.kind
-            )));
+        let kind = match self.kind {
+            GemmKind::Fp8Split(t, _) => GemmKind::Fp8Split(t, splits),
+            GemmKind::Bf16Split(_) => GemmKind::Bf16Split(splits),
+            k => return Err(CudaError::new(format!("{k:?} is not a split GEMM"))),
         };
         // SAFETY: the caller's.
-        unsafe { self.launch_as(gpu, GemmKind::Fp8Split(t, splits), a) }
+        unsafe { self.launch_as(gpu, kind, a) }
     }
 
     /// # Safety
