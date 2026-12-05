@@ -7,7 +7,8 @@
 //
 // What it checks: it includes the kernels crate's own CUTLASS translation units
 // (csrc/cutlass_fp8_blockwise_gemm.cu, csrc/cutlass_bf16_gemm.cu,
-// csrc/cutlass_fp8_blockwise_swap.cu, csrc/cutlass_fp8_blockwise_split.cu), so its types
+// csrc/cutlass_fp8_blockwise_swap.cu, csrc/cutlass_fp8_blockwise_split.cu,
+// csrc/cutlass_bf16_gemm_bf16out.cu, csrc/cutlass_fp8_blockwise_grouped.cu), so its types
 // are exactly the AOT kernels' types, and for a list of problem shapes and
 // fixed fake device addresses runs CUTLASS's own host path
 // (`GemmKernel::to_underlying_arguments`, `get_grid_shape`, `can_implement`,
@@ -61,6 +62,8 @@ CUresult oracle_encode(CUtensorMap* map, CUtensorMapDataType dtype, cuuint32_t r
 #include "cutlass_fp8_blockwise_gemm.cu"
 #include "cutlass_fp8_blockwise_swap.cu"
 #include "cutlass_fp8_blockwise_split.cu"
+#include "cutlass_bf16_gemm_bf16out.cu"
+#include "cutlass_fp8_blockwise_grouped.cu"
 
 #undef cuTensorMapEncodeTiled
 
@@ -135,6 +138,10 @@ __attribute__((noinline)) static void scribble(unsigned char v) {
   for (size_t i = 0; i < sizeof junk; ++i) junk[i] = v;
 }
 
+// The workspace a kernel's Params point into (the grouped kernel's descriptor
+// copies); the dense kernels take none.
+static void* g_workspace = nullptr;
+
 template <class Kernel>
 __attribute__((noinline)) static typename Kernel::Params build(typename Kernel::Arguments const& args,
                                                                int depth) {
@@ -142,7 +149,7 @@ __attribute__((noinline)) static typename Kernel::Params build(typename Kernel::
   pad[0] = static_cast<unsigned char>(depth);
   if (depth > 0) return build<Kernel>(args, depth - 1);
   (void)pad[0];
-  return Kernel::to_underlying_arguments(args, nullptr);
+  return Kernel::to_underlying_arguments(args, g_workspace);
 }
 
 // Build Params into storage pre-filled with `fill` (guaranteed copy elision
@@ -155,6 +162,12 @@ static void build_into(unsigned char* storage, unsigned char fill, unsigned char
   scribble(scratch);
   new (storage) typename Kernel::Params(build<Kernel>(args, depth));
 }
+
+// Extra members a grouped record leads with (its group count and the layout of
+// its per-group arrays), and where its Params put each descriptor.
+static std::string g_lead;
+template <class Params>
+static std::string (*g_descriptors)(Params const&) = nullptr;
 
 template <class Kernel>
 static void emit(const char* name, int m, int n, int k, double alpha,
@@ -173,13 +186,16 @@ static void emit(const char* name, int m, int n, int k, double alpha,
   for (size_t i = 0; i < sizeof(Params); ++i) mask += (s1[i] == s2[i] && s1[i] == s3[i]) ? '1' : '0';
   const dim3 grid = Kernel::get_grid_shape(params);
   const char* base = reinterpret_cast<const char*>(&params);
-  printf("{\"kernel\":\"%s\",\"m\":%d,\"n\":%d,\"k\":%d,\"splits\":%d,\"alpha\":%.17g,"
+  std::string lead = g_lead;
+  if (g_descriptors<Params>) lead += g_descriptors<Params>(params);
+  printf("{%s\"kernel\":\"%s\",\"m\":%d,\"n\":%d,\"k\":%d,\"splits\":%d,\"alpha\":%.17g,"
          "\"can_implement\":%s,"
          "\"workspace\":%zu,\"grid\":[%u,%u,%u],\"params_bytes\":%zu,"
          "\"offsets\":{\"problem_shape\":%td,\"mainloop\":%td,\"epilogue\":%td,\"scheduler\":%td,"
          "\"hw_info\":%td,\"sizeof_mainloop\":%zu,\"sizeof_epilogue\":%zu,\"sizeof_scheduler\":%zu},"
          "\"params\":\"%s\",\"defined\":\"%s\",\"driver\":%s,\"encodes\":%s}\n",
-         name, m, n, k, splits, alpha, ok ? "true" : "false", ws, grid.x, grid.y, grid.z, sizeof(params),
+         lead.c_str(), name, m, n, k, splits, alpha, ok ? "true" : "false", ws, grid.x, grid.y,
+         grid.z, sizeof(params),
          reinterpret_cast<const char*>(&params.problem_shape) - base,
          reinterpret_cast<const char*>(&params.mainloop) - base,
          reinterpret_cast<const char*>(&params.epilogue) - base,
@@ -189,10 +205,12 @@ static void emit(const char* name, int m, int n, int k, double alpha,
          kDriver ? "true" : "false", enc.c_str());
 }
 
+static int g_sm_count = 148;
+
 static cutlass::KernelHardwareInfo hw() {
   cutlass::KernelHardwareInfo h;
   h.device_id = 0;
-  h.sm_count = 148;
+  h.sm_count = g_sm_count;
   return h;
 }
 
@@ -309,6 +327,141 @@ static void fp8_split(const char* name, int m, int n, int k, int splits) {
   emit<K>(name, m, n, k, 1.0, args, splits);
 }
 
+// The dense BF16 GEMM with a BF16 result (`cutlass_bf16_gemm_bf16out`), as `bf16`.
+static void bf16_out(int m, int n, int k, float alpha) {
+  using K = EidolaBf16GemmBf16;
+  using namespace eidola_bf16_gemm_bf16out;
+  using StrideA = typename K::StrideA;
+  using StrideB = typename K::StrideB;
+  using StrideD = typename K::StrideD;
+  using StrideC = typename K::StrideC;
+  auto sa = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, 1));
+  auto sb = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, 1));
+  auto sd = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(m, n, 1));
+  auto sc = cutlass::make_cute_packed_stride(StrideC{}, cute::make_shape(m, n, 1));
+  typename K::Arguments args{
+      cutlass::gemm::GemmUniversalMode::kGemm,
+      {m, n, k, 1},
+      {reinterpret_cast<ElementA*>(kA), sa, reinterpret_cast<ElementB*>(kB), sb},
+      {{alpha, 0.0f}, nullptr, sc, reinterpret_cast<ElementD*>(kD), sd},
+      hw()};
+  emit<K>("bf16_out", m, n, k, alpha, args);
+}
+
+// The dense f32 BF16 GEMM split over K as the split FP8 GEMM is: `k / splits`
+// columns a batch (CUTLASS's L), each batch's A and B `k / splits` elements
+// further along the same rows (row stride `k`), its output the next `[m, n]`.
+static void bf16_split(int m, int n, int k, int splits) {
+  using K = EidolaBf16Gemm;
+  using namespace eidola_bf16_gemm;
+  using StrideA = typename K::StrideA;
+  using StrideB = typename K::StrideB;
+  using StrideD = typename K::StrideD;
+  using StrideC = typename K::StrideC;
+  const int ks = k / splits;
+  auto sa = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, ks, splits));
+  auto sb = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, ks, splits));
+  cute::get<0>(sa) = k;
+  cute::get<2>(sa) = ks;
+  cute::get<0>(sb) = k;
+  cute::get<2>(sb) = ks;
+  auto sd = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(m, n, splits));
+  auto sc = cutlass::make_cute_packed_stride(StrideC{}, cute::make_shape(m, n, splits));
+  typename K::Arguments args{
+      cutlass::gemm::GemmUniversalMode::kGemm,
+      {m, n, ks, splits},
+      {reinterpret_cast<ElementA*>(kA), sa, reinterpret_cast<ElementB*>(kB), sb},
+      {{1.0f, 0.0f}, nullptr, sc, reinterpret_cast<ElementD*>(kD), sd},
+      hw()};
+  emit<K>("bf16_split", m, n, k, 1.0, args, splits);
+}
+
+// The grouped FP8 GEMM (`cutlass_fp8_blockwise_grouped`) over `groups`
+// experts at `sm_count` SMs. Every per-group array (problem shapes, pointers,
+// strides, scale layouts) is a device array, so the Params hold only their
+// addresses (here inside one buffer at 0x7f5000000000), the group count, the
+// workspace and the SM count; `n` and `k` name the case. The record leads with
+// the group count, the SM count, each descriptor's offset in Params (A, B,
+// their fallbacks, D), and one group's array entries as CUTLASS builds them
+// for a group of `rows` rows (the weight `[n, k]`, the rows' activations,
+// scales and output packed).
+template <class Params>
+static std::string grouped_descriptors(Params const& p) {
+  const char* base = reinterpret_cast<const char*>(&p);
+  auto off = [&](const void* d) { return reinterpret_cast<const char*>(d) - base; };
+  char buf[256];
+  snprintf(buf, sizeof buf, "\"descriptors\":[%td,%td,%td,%td,%td],",
+           off(p.mainloop.tma_load_a.get_tma_descriptor()),
+           off(p.mainloop.tma_load_b.get_tma_descriptor()),
+           off(p.mainloop.tma_load_a_fallback.get_tma_descriptor()),
+           off(p.mainloop.tma_load_b_fallback.get_tma_descriptor()),
+           off(p.epilogue.tma_store_d.get_tma_descriptor()));
+  return buf;
+}
+
+static void fp8_grouped(int groups, int n, int k, int rows, int sm_count) {
+  using K = EidolaFp8Grouped32;
+  using namespace eidola_fp8_blockwise_grouped;
+  using Shape3 = typename ProblemShape::UnderlyingProblemShape;
+  using StrideA = typename K::InternalStrideA;
+  using StrideB = typename K::InternalStrideB;
+  using StrideD = typename K::InternalStrideD;
+  using StrideC = typename K::InternalStrideC;
+  // The arrays lie in one buffer in this order, each starting 16-byte aligned
+  // (the layout the host writes them in).
+  const size_t sizes[] = {sizeof(Shape3),    sizeof(void*), sizeof(StrideA),   sizeof(void*),
+                          sizeof(StrideB),   sizeof(void*), sizeof(LayoutSFA), sizeof(void*),
+                          sizeof(LayoutSFB), sizeof(void*), sizeof(StrideD)};
+  uint64_t at[11];
+  uint64_t off = 0;
+  for (int i = 0; i < 11; ++i) {
+    at[i] = 0x7f5000000000ull + off;
+    off = (off + sizes[i] * groups + 15) / 16 * 16;
+  }
+  const uint64_t kShapes = at[0], kPtrA = at[1], kStrA = at[2], kPtrB = at[3], kStrB = at[4],
+                 kPtrSFA = at[5], kLaySFA = at[6], kPtrSFB = at[7], kLaySFB = at[8],
+                 kPtrD = at[9], kStrD = at[10], kWork = 0x7e0000000000ull;
+  g_sm_count = sm_count;
+  typename K::Arguments args;
+  args.mode = cutlass::gemm::GemmUniversalMode::kGrouped;
+  args.problem_shape = {groups, reinterpret_cast<Shape3*>(kShapes), nullptr};
+  args.mainloop.ptr_A = reinterpret_cast<ElementA const**>(kPtrA);
+  args.mainloop.dA = reinterpret_cast<StrideA*>(kStrA);
+  args.mainloop.ptr_B = reinterpret_cast<ElementB const**>(kPtrB);
+  args.mainloop.dB = reinterpret_cast<StrideB*>(kStrB);
+  args.mainloop.ptr_SFA = reinterpret_cast<float const**>(kPtrSFA);
+  args.mainloop.layout_SFA = reinterpret_cast<LayoutSFA*>(kLaySFA);
+  args.mainloop.ptr_SFB = reinterpret_cast<float const**>(kPtrSFB);
+  args.mainloop.layout_SFB = reinterpret_cast<LayoutSFB*>(kLaySFB);
+  args.epilogue.ptr_C = nullptr;
+  args.epilogue.dC = reinterpret_cast<StrideC*>(0);
+  args.epilogue.ptr_D = reinterpret_cast<ElementD**>(kPtrD);
+  args.epilogue.dD = reinterpret_cast<StrideD*>(kStrD);
+  args.hw_info = hw();
+
+  const Shape3 shape = cute::make_shape(n, rows, k);
+  const StrideA sa = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(n, k, 1));
+  const StrideB sb = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(rows, k, 1));
+  const StrideD sd = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(n, rows, 1));
+  const LayoutSFA lsfa = ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(n, rows, k, 1));
+  const LayoutSFB lsfb = ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(n, rows, k, 1));
+  char buf[1024];
+  snprintf(buf, sizeof buf,
+           "\"groups\":%d,\"sm_count\":%d,\"group\":{\"rows\":%d,\"shape\":\"%s\","
+           "\"stride_a\":\"%s\",\"stride_b\":\"%s\",\"stride_d\":\"%s\",\"layout_sfa\":\"%s\","
+           "\"layout_sfb\":\"%s\"},",
+           groups, sm_count, rows, hex(shape).c_str(), hex(sa).c_str(), hex(sb).c_str(),
+           hex(sd).c_str(), hex(lsfa).c_str(), hex(lsfb).c_str());
+  g_lead = buf;
+  g_descriptors<typename K::Params> = grouped_descriptors<typename K::Params>;
+  g_workspace = reinterpret_cast<void*>(kWork);
+  emit<K>("fp8_grouped32", 0, n, k, 1.0, args);
+  g_workspace = nullptr;
+  g_descriptors<typename K::Params> = nullptr;
+  g_lead.clear();
+  g_sm_count = 148;
+}
+
 int main() {
 #if !defined(EIDOLA_ORACLE_NO_DRIVER)
   if (cuInit(0) != CUDA_SUCCESS) {
@@ -362,5 +515,17 @@ int main() {
              {128, 1024, 640, 5}})
       fp8_split<EidolaFp8SplitWide, WC, false>("fp8_split128", m, n, k, s);
   }
+  for (auto [m, n, k, a] : std::vector<std::tuple<int, int, int, float>>{
+           {1, 9856, 2048, 1.0f}, {37, 9856, 2048, 1.0f}, {300, 2048, 4096, 1.0f},
+           {4, 2048, 512, 0.5f}, {2048, 1024, 2048, 1.0f}, {64, 128, 64, 1.0f},
+           {3, 260, 2048, 1.0f}})
+    bf16_out(m, n, k, a);
+  for (auto [m, n, k, s] : std::vector<std::tuple<int, int, int, int>>{
+           {1, 2048, 4096, 4}, {37, 2048, 4096, 4}, {300, 260, 8192, 16}, {4, 2048, 512, 1},
+           {2048, 2048, 4096, 4}})
+    bf16_split(m, n, k, s);
+  for (auto [g, n, k, rows, sms] : std::vector<std::tuple<int, int, int, int, int>>{
+           {256, 1024, 2048, 37, 148}, {256, 2048, 512, 300, 148}, {3, 256, 128, 1, 132}})
+    fp8_grouped(g, n, k, rows, sms);
   return 0;
 }
