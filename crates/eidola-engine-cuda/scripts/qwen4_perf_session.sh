@@ -10,7 +10,7 @@
 #          whole_compare whole_health whole_generate serve_b serve_b_mtp
 #          serve_c serve_c_mtp summary
 #   named only: pinned serve_depths serve_b_eager serve_profile qwen4_bench
-#               node_equal node_serve
+#               mma_probe node_equal node_serve
 #
 # - `fetch`, `tokens`, `pinned`: the model crate's golden/qwen4/full_session.sh
 #   on this machine: the checkpoint into $CHECKPOINT (every file hashed against
@@ -44,6 +44,9 @@
 # - `serve_profile` (named only): Nsight Systems over workload B at
 #   concurrency 1 and 64 drafting three: $OUT/nsys;
 # - `qwen4_bench` (named only): as in qwen4_probe_session.sh;
+# - `mma_probe` (named only): whether a tensor-core product's bits depend on
+#   its tiling (`examples/qwen4_mma_probe.rs`), a verdict a line:
+#   $OUT/mma_probe.jsonl;
 # - `node_equal` (named only): eidola-server-engine's device test
 #   `real_qwen4_serves_what_the_executor_computes`, the node booted on
 #   $CHECKPOINT in its profile with three drafts and graphs on, its answers to
@@ -122,6 +125,17 @@ qwen4_bench() {
     (cd "$REPO" && cargo run --release --locked -p eidola-engine-cuda --example qwen4_kernel_bench -- \
         "$KERNELS") | tee "$OUT/qwen4_bench.txt"
     grep '^{' "$OUT/qwen4_bench.txt" > "$OUT/qwen4_bench.jsonl" || die "the bench printed no measurement"
+}
+
+mma_probe() {
+    if [ -n "$DRY_RUN" ]; then
+        (cd "$REPO" && x cargo run --release --locked -p eidola-engine-cuda --example qwen4_mma_probe -- "$KERNELS")
+        return 0
+    fi
+    (cd "$REPO" && cargo run --release --locked -p eidola-engine-cuda --example qwen4_mma_probe -- \
+        "$KERNELS") > "$OUT/mma_probe.jsonl"
+    cat "$OUT/mma_probe.jsonl"
+    grep -q '"line":"summary"' "$OUT/mma_probe.jsonl" || die "the probe printed no summary"
 }
 
 # serve <name> <workload> <draft> <graphs> [concurrency, by default $CONCURRENCY]
@@ -233,4 +247,4 @@ node_serve() {
 
 UNMARKED=" setup build kernels_build fetch summary "
 main "facts setup build kernels_build kernels fetch tokens device_suites whole_compare whole_health whole_generate serve_b serve_b_mtp serve_c serve_c_mtp summary" \
-    "pinned serve_depths serve_b_eager serve_profile qwen4_bench node_equal node_serve" "$@"
+    "pinned serve_depths serve_b_eager serve_profile qwen4_bench mma_probe node_equal node_serve" "$@"

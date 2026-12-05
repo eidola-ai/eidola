@@ -55,7 +55,7 @@ check "the reference's pinned golden is named only" bash -c "! grep -q 'full_ses
 check "it marks nothing" [ -z "$(ls "$T/work-perf/out/done")" ]
 
 rc=0
-dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_depths pinned qwen4_bench || rc=$?
+dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_depths pinned qwen4_bench mma_probe || rc=$?
 check "the named-only steps dry-run" [ "$rc" -eq 0 ]
 check "the eager step turns graphs off" grep -q -- "serve_b_eager.jsonl B --executor cuda --draft 3 --graphs off" "$T/log-named"
 check "the profile runs the built bench" grep -q "release/examples/qwen4_serve_bench" "$T/log-named"
@@ -67,6 +67,7 @@ for d in 1 2; do
 done
 check "it would run the pinned reference" grep -q "golden/qwen4/full_session.sh setup pinned" "$T/log-named"
 check "it would run the kernel bench" grep -q "example qwen4_kernel_bench" "$T/log-named"
+check "it would run the tensor-core probe" grep -q "example qwen4_mma_probe" "$T/log-named"
 
 rc=0
 dry node qwen4_perf_session.sh node_equal node_serve || rc=$?

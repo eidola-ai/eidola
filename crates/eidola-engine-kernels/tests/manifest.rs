@@ -719,6 +719,47 @@ fn qwen_fast_images_hold_their_entries() {
     }
 }
 
+/// The tensor-core equality probe (`examples/qwen4_mma_probe.rs` in
+/// `eidola-engine-cuda`) holds both tensor-core paths: tcgen05's 16-bit and f8f6f4
+/// MMAs, one CTA and a pair, beside `mma.sync`; it takes no part in a launch chain
+/// (no grid-dependency instructions) and fuses nothing of its own.
+#[test]
+fn the_mma_probe_spans_both_tensor_core_paths() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_mma_probe";
+        assert!(mma(manifest, name, arch, "UTCHMMA") > 0, "{arch}");
+        assert!(mma(manifest, name, arch, "UTCQMMA") > 0, "{arch}");
+        assert!(mma(manifest, name, arch, "HMMA") > 0, "{arch}");
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "cutlass");
+        assert!(cubin.grid_sass.is_empty(), "{arch}");
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        let mut want: Vec<String> = ["bf16", "e4m3"]
+            .iter()
+            .flat_map(|t| {
+                let shapes: &[&str] = if *t == "bf16" {
+                    &[
+                        "m64n8", "m64n64", "m64n256", "m128n16", "m128n64", "m128n128", "m128n256",
+                    ]
+                } else {
+                    &["m64n8", "m128n16", "m128n128", "m128n256"]
+                };
+                shapes
+                    .iter()
+                    .map(move |s| format!("eidola_qwen4_probe_{t}_{s}"))
+                    .chain([
+                        format!("eidola_qwen4_probe_{t}_pair_m256n128"),
+                        format!("eidola_qwen4_probe_{t}_sync"),
+                    ])
+            })
+            .collect();
+        want.sort_unstable();
+        assert_eq!(symbols, want, "{arch}");
+    }
+}
+
 /// The images `eidola-engine-cuda` launches as programmatic dependent launches (Qwen4's
 /// own and its CUTLASS instances, `cutlass_pdl` builds) wait on the grids before them in
 /// every target; the CUTLASS images Qwen4 shares with Qwen3.8 and MiMo, launched plainly,

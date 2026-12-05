@@ -106,6 +106,7 @@
     },
     { "name": "qwen4_ops", "source": "qwen4_ops.cu", "profile": "exact" },
     { "name": "qwen4_moe", "source": "qwen4_moe.cu", "profile": "exact" },
-    { "name": "qwen4_index", "source": "qwen4_index.cu", "profile": "exact" }
+    { "name": "qwen4_index", "source": "qwen4_index.cu", "profile": "exact" },
+    { "name": "qwen4_mma_probe", "source": "qwen4_mma_probe.cu", "profile": "cutlass" }
   ]
 }
