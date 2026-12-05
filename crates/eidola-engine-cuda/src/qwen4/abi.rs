@@ -399,57 +399,48 @@ pub struct IndexSelectParams {
 layout!(IndexSelectParams, 64, { rows: 40, list_stride: 56 });
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct AttendListParams {
-    pub q: u64,
-    pub pool: u64,
-    pub tables: u64,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListPagesParams {
     pub groups: u64,
     pub counts: u64,
-    pub entries: u64,
-    pub out: u64,
+    pub positions: u64,
+    pub tables: u64,
+    pub indptr: u64,
+    pub indices: u64,
+    pub rows: u32,
+    pub list_stride: u32,
+    pub table_stride: u32,
+    pub group: u32,
+    pub key_off: u32,
+    pub page_size: u32,
+    pub block_size: u32,
+    pub layers: u32,
+    pub status: u64,
+}
+layout!(ListPagesParams, 88, { rows: 48, status: 80 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AttendPagesParams {
+    pub q: u64,
+    pub o: u64,
+    pub k_base: u64,
+    pub v_base: u64,
+    pub indptr: u64,
+    pub indices: u64,
+    pub last_page_len: u64,
     pub scores: u64,
     pub status: u64,
+    pub pool_rows: u64,
     pub rows: u32,
     pub q_heads: u32,
     pub kv_heads: u32,
     pub head_dim: u32,
-    pub q_stride: u32,
-    pub q_head_stride: u32,
-    pub out_stride: u32,
-    pub table_stride: u32,
-    pub list_stride: u32,
-    pub group: u32,
-    pub unit: u32,
-    pub block_size: u32,
-    pub layer: u32,
-    pub layers: u32,
-    pub score_stride: u32,
-    pub key_off: u32,
+    pub k_page_stride: u32,
+    pub v_page_stride: u32,
+    pub page_size: u32,
+    pub list_cap: u32,
     pub scale: f32,
     pub reserved: u32,
 }
-layout!(AttendListParams, 144, { rows: 72, scale: 136 });
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ListPagesParams {
-    pub tables: u64,
-    pub groups: u64,
-    pub counts: u64,
-    pub entries: u64,
-    pub indptr: u64,
-    pub indices: u64,
-    pub status: u64,
-    pub rows: u32,
-    pub table_stride: u32,
-    pub list_stride: u32,
-    pub group: u32,
-    pub unit: u32,
-    pub block_size: u32,
-    pub layers: u32,
-    pub key_off: u32,
-    pub page_size: u32,
-    pub reserved: u32,
-}
-layout!(ListPagesParams, 96, { rows: 56, reserved: 92 });
+layout!(AttendPagesParams, 120, { pool_rows: 72, rows: 80, scale: 112 });

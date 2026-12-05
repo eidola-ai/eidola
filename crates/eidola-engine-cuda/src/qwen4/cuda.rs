@@ -110,12 +110,4 @@ impl Qwen4Kernels for CudaDevice {
         // SAFETY: the caller's.
         unsafe { images(self)?.index.index_select(self.gpu(), p) }
     }
-    unsafe fn q4_attend_list(&self, p: &AttendListParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { images(self)?.index.attend_list(self.gpu(), p) }
-    }
-    unsafe fn q4_list_pages(&self, p: &ListPagesParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { images(self)?.index.list_pages(self.gpu(), p) }
-    }
 }

@@ -561,7 +561,7 @@ fn qwen4_kernels_fuse_nothing() {
             "qwen4_index",
             true,
             &[
-                "eidola_qwen4_attend_list",
+                "eidola_qwen4_attend_pages",
                 "eidola_qwen4_index_compress",
                 "eidola_qwen4_index_raw",
                 "eidola_qwen4_index_score",

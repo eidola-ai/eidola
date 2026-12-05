@@ -1752,7 +1752,7 @@ fn index_chain(
             let sel_at = SelectionAt {
                 groups: list_at,
                 counts: counts_at,
-                entries: pos_at,
+                positions: pos_at,
                 status,
                 list_stride,
             };
@@ -1771,15 +1771,14 @@ fn index_chain(
                 "{label}: the core reproduces attention_mix"
             );
             let lcap = ig.budget * group + group;
+            let pages = kv.pages_call(&mut a, view, &sel_at, sel, rows, ig);
             let (attend_call, out_at, scores_at) =
-                kv.attend_call(&mut a, &att, &sel_at, qa, rows, lcap, ig);
+                kv.attend_call(&mut a, &att, view, &pages, &sel_at, qa, rows, lcap, ig);
+            calls.push(pages.call);
+            expects.push(("pages", pages.indices, le_bytes(&pages.want)));
             calls.push(attend_call);
             expects.push(("attention", out_at, le_bytes(&bits(&core))));
             scratch.push((scores_at, rows * nq * lcap * 4));
-            let (pages_call, indices_at, indices) =
-                kv.pages_call(&mut a, view, &sel_at, sel, rows, ig);
-            calls.push(pages_call);
-            expects.push(("pages", indices_at, le_bytes(&indices)));
         }
     }
     // The region the model's state gives: every position's raw key and every complete
@@ -1814,12 +1813,11 @@ fn index_chain(
 
 /// How a chain's attention reads its keys: each entry's key and value at storage
 /// position `entry + key_off` of the layer's KV pool, the pool's logical blocks mapped
-/// to physical ones in reverse and every other row of it NaN; the rows' table maps a
-/// group of positions at a time (`group_table`, the executor's page table) or a block;
-/// FA2's pages are `page_size` keys (the target's group, the drafter's one position).
+/// to physical ones in reverse through the rows' block table and every other row of it
+/// NaN; the list view's pages are `page_size` keys (the target's group, the drafter's
+/// one position).
 struct KvView {
     key_off: usize,
-    group_table: bool,
     page_size: usize,
 }
 
@@ -1827,9 +1825,19 @@ struct KvView {
 struct SelectionAt {
     groups: u64,
     counts: u64,
-    entries: u64,
+    positions: u64,
     status: u64,
     list_stride: usize,
+}
+
+/// The list view's pages of a step's rows: the call writing them, the plan's arrays
+/// and the pages it writes.
+struct PagesAt {
+    call: Call,
+    indptr: u64,
+    indices: u64,
+    last: u64,
+    want: Vec<u32>,
 }
 
 /// The query heads and gates `attention_mix` computes for rows at `start ..`.
@@ -1894,13 +1902,13 @@ fn attended(
 }
 
 /// A layer's KV pool holding `keys` and `values` (`width` per entry) as [`KvView`]
-/// lays them out, and the table its rows read it through.
+/// lays them out, and the block table its rows read it through.
 struct KvPool {
     at: u64,
     table: Vec<i32>,
-    unit: usize,
     blocks: usize,
     key_off: usize,
+    width: usize,
 }
 
 impl KvPool {
@@ -1919,9 +1927,9 @@ impl KvPool {
         let mut kv = KvPool {
             at: 0,
             table: Vec::new(),
-            unit: if view.group_table { ig.group } else { bs },
             blocks,
             key_off: view.key_off,
+            width,
         };
         let mut pool = vec![0x7fc1u16; blocks * ig.layers * 2 * bs * width];
         for x in 0..entries {
@@ -1933,12 +1941,8 @@ impl KvPool {
                 .copy_from_slice(&bits(&values[x * width..(x + 1) * width]));
         }
         kv.at = a.put(&pool);
-        let unit = kv.unit;
-        kv.table = (0..stored.div_ceil(unit))
-            .map(|j| {
-                let pos = j * unit;
-                i32::try_from(kv.physical(pos / bs) * (bs / unit) + pos % bs / unit).unwrap()
-            })
+        kv.table = (0..blocks)
+            .map(|j| i32::try_from(kv.physical(j)).unwrap())
             .chain([-1, -1])
             .collect();
         kv
@@ -1949,7 +1953,7 @@ impl KvPool {
     }
 
     /// Entry `x`'s K row counted from layer 0's base in block 0, less the layer's own
-    /// offset: FA2's row of it from the layer's base.
+    /// offset: the view's row of it from the layer's base.
     fn row(&self, ig: &IndexGeometry, x: usize) -> usize {
         let bs = ig.block_size;
         let pos = x + self.key_off;
@@ -1961,58 +1965,18 @@ impl KvPool {
         a.put(&all)
     }
 
-    /// The exact attention over the selection, its output and scores' addresses.
-    #[allow(clippy::too_many_arguments)]
-    fn attend_call(
-        &self,
-        a: &mut Arena,
-        att: &AttentionSpec,
-        sel: &SelectionAt,
-        q: &[f32],
-        rows: usize,
-        lcap: usize,
-        ig: &IndexGeometry,
-    ) -> (Call, u64, u64) {
-        let (nq, nkv, d) = (att.num_q_heads, att.num_kv_heads, att.head_dim);
-        let q_at = a.put(&bits(q));
-        let tables = self.tables(a, rows);
-        let out_at = a.put(&vec![0x5555u16; rows * nq * d]);
-        let scores_at = a.space(rows * nq * lcap * 4, 0x3c);
-        let call = Call::AttendList(AttendListParams {
-            q: q_at,
-            pool: self.at,
-            tables,
-            groups: sel.groups,
-            counts: sel.counts,
-            entries: sel.entries,
-            out: out_at,
-            scores: scores_at,
-            status: sel.status,
-            rows: u32_of(rows),
-            q_heads: u32_of(nq),
-            kv_heads: u32_of(nkv),
-            head_dim: u32_of(d),
-            q_stride: u32_of(nq * d),
-            q_head_stride: u32_of(d),
-            out_stride: u32_of(nq * d),
-            table_stride: u32_of(self.table.len()),
-            list_stride: u32_of(sel.list_stride),
-            group: u32_of(ig.group),
-            unit: u32_of(self.unit),
-            block_size: u32_of(ig.block_size),
-            layer: u32_of(ig.layer),
-            layers: u32_of(ig.layers),
-            score_stride: u32_of(lcap),
-            key_off: u32_of(self.key_off),
-            scale: att.softmax_scale,
-            reserved: 0,
-        });
-        (call, out_at, scores_at)
+    /// The layer's K plane in block 0 (its V plane a plane later) and the pool rows
+    /// from it.
+    fn layer_base(&self, ig: &IndexGeometry) -> (u64, u64) {
+        let bs = ig.block_size;
+        let k_base = self.at + (ig.layer * 2 * bs * self.width * 2) as u64;
+        let rows = (self.blocks * ig.layers * 2 * bs - ig.layer * 2 * bs) as u64;
+        (k_base, rows)
     }
 
-    /// The FA2 pages of the selection (`sel`, the positions each row reads) after
-    /// three words before the first row, with every page's keys checked to be the
-    /// row's keys in order; the call, the list's address and its bytes.
+    /// The pages of the selection (`sel`, the positions each row reads) after three
+    /// words before the first row, with every page's keys checked to be the row's keys
+    /// in order.
     fn pages_call(
         &self,
         a: &mut Arena,
@@ -2021,10 +1985,11 @@ impl KvPool {
         sel: &[Vec<usize>],
         rows: usize,
         ig: &IndexGeometry,
-    ) -> (Call, u64, Vec<u32>) {
+    ) -> PagesAt {
         let ps = view.page_size;
         let mut indptr = vec![3u32];
         let mut indices = vec![0xeeee_eeeeu32; 3];
+        let mut last = Vec::new();
         for keys in sel {
             for k in 0..keys.len().div_ceil(ps) {
                 let first = self.row(ig, keys[k * ps]);
@@ -2038,33 +2003,84 @@ impl KvPool {
                 assert_eq!(page * ps + i % ps, self.row(ig, x), "key {i}");
             }
             indptr.push(u32_of(indices.len()));
+            last.push(u32_of(keys.len() - (keys.len() - 1) / ps * ps));
         }
         indices.extend([0xeeee_eeeeu32; 2]);
         let indptr_at = a.put(&indptr);
         let mut before = indices.clone();
         before[3..indices.len() - 2].fill(0xeeee_eeee);
         let indices_at = a.put(&before);
+        let last_at = a.put(&last);
         let tables = self.tables(a, rows);
         let call = Call::ListPages(ListPagesParams {
-            tables,
             groups: at.groups,
             counts: at.counts,
-            entries: at.entries,
+            positions: at.positions,
+            tables,
             indptr: indptr_at,
             indices: indices_at,
-            status: at.status,
             rows: u32_of(rows),
-            table_stride: u32_of(self.table.len()),
             list_stride: u32_of(at.list_stride),
+            table_stride: u32_of(self.table.len()),
             group: u32_of(ig.group),
-            unit: u32_of(self.unit),
-            block_size: u32_of(ig.block_size),
-            layers: u32_of(ig.layers),
             key_off: u32_of(self.key_off),
             page_size: u32_of(ps),
+            block_size: u32_of(ig.block_size),
+            layers: u32_of(ig.layers),
+            status: at.status,
+        });
+        PagesAt {
+            call,
+            indptr: indptr_at,
+            indices: indices_at,
+            last: last_at,
+            want: indices,
+        }
+    }
+
+    /// The exact attention over the rows' pages, its output and scores' addresses.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_call(
+        &self,
+        a: &mut Arena,
+        att: &AttentionSpec,
+        view: &KvView,
+        pages: &PagesAt,
+        sel: &SelectionAt,
+        q: &[f32],
+        rows: usize,
+        lcap: usize,
+        ig: &IndexGeometry,
+    ) -> (Call, u64, u64) {
+        let (nq, nkv, d) = (att.num_q_heads, att.num_kv_heads, att.head_dim);
+        let q_at = a.put(&bits(q));
+        let out_at = a.put(&vec![0x5555u16; rows * nq * d]);
+        let scores_at = a.space(rows * nq * lcap * 4, 0x3c);
+        let (k_base, pool_rows) = self.layer_base(ig);
+        let stride = u32_of(view.page_size * nkv * d);
+        let call = Call::AttendPages(AttendPagesParams {
+            q: q_at,
+            o: out_at,
+            k_base,
+            v_base: k_base + (ig.block_size * self.width * 2) as u64,
+            indptr: pages.indptr,
+            indices: pages.indices,
+            last_page_len: pages.last,
+            scores: scores_at,
+            status: sel.status,
+            pool_rows,
+            rows: u32_of(rows),
+            q_heads: u32_of(nq),
+            kv_heads: u32_of(nkv),
+            head_dim: u32_of(d),
+            k_page_stride: stride,
+            v_page_stride: stride,
+            page_size: u32_of(view.page_size),
+            list_cap: u32_of(lcap),
+            scale: att.softmax_scale,
             reserved: 0,
         });
-        (call, indices_at, indices)
+        (call, out_at, scores_at)
     }
 }
 
@@ -2384,19 +2400,16 @@ pub fn index_cases(seed: u64) -> Vec<Job> {
 
 /// The attention over the indexer's selections: through `attention_mix` over prefill
 /// and decode steps (rows in the dense regime, at the budget, one past and far past,
-/// with and without an open group) in the target's view (group page table, pages of a
-/// group) and the drafter's (entries one position on, a block table, pages of one
-/// key), groups of three; at the model's budget of 512 groups; and the selections
-/// refused.
+/// with and without an open group) in the target's view (pages of a group) and the
+/// drafter's (entries one position on, pages of one key), groups of three; at the
+/// model's budget of 512 groups; and the selections and pages refused.
 fn attend_cases(g: &mut Lcg, model: &IndexGeometry) -> Vec<Job> {
     let target = KvView {
         key_off: 0,
-        group_table: true,
         page_size: model.group,
     };
     let drafter = KvView {
         key_off: 1,
-        group_table: false,
         page_size: 1,
     };
     let steps = [13usize, 1, 1, 2, 27];
@@ -2435,7 +2448,6 @@ fn attend_cases(g: &mut Lcg, model: &IndexGeometry) -> Vec<Job> {
             false,
             Some(&KvView {
                 key_off: 0,
-                group_table: true,
                 page_size: 3,
             }),
         ),
@@ -2491,36 +2503,39 @@ fn attend_wide(g: &mut Lcg) -> Job {
     let mut a = Arena::default();
     let view = KvView {
         key_off: 0,
-        group_table: true,
         page_size: 4,
     };
     let kv = KvPool::new(&mut a, &ig, &view, &keys, &values, width);
     let at = SelectionAt {
         groups: a.put(&list),
         counts: a.put(&counts),
-        entries: a.put(&entries.map(u32_of)),
+        positions: a.put(&entries.map(u32_of)),
         status: a.put(&[0u32]),
         list_stride,
     };
     let lcap = ig.budget * ig.group + ig.group;
-    let (attend_call, out_at, scores_at) = kv.attend_call(&mut a, &att, &at, &q, rows, lcap, &ig);
-    let (pages_call, indices_at, indices) = kv.pages_call(&mut a, &view, &at, &sel, rows, &ig);
+    let pages = kv.pages_call(&mut a, &view, &at, &sel, rows, &ig);
+    let (attend_call, out_at, scores_at) =
+        kv.attend_call(&mut a, &att, &view, &pages, &at, &q, rows, lcap, &ig);
     let core = attended(&att, &keys, &values, &q, &sel);
     let mut job = Job::new("attend, the model's budget", a);
-    job.calls = vec![attend_call, pages_call];
+    job.expect("pages", pages.indices, &pages.want);
+    job.calls = vec![pages.call, attend_call];
     job.expect("attention", out_at, &bits(&core));
-    job.expect("pages", indices_at, &indices);
     job.scratch(scores_at, rows * 4 * lcap * 4);
     job.expect("status", at.status, &[0u32]);
     job
 }
 
-/// Selections the attention refuses, each row raising the status and reading nothing:
-/// an empty list, one descending, one naming a group past its entry, one naming a
-/// group twice, one longer than its stride, and one whose key the table does not map;
-/// their outputs +0 and their pages unwritten. Beside them a row the
-/// attention takes whose page count the plan gives wrong (its pages refused alone),
-/// and a row both take.
+/// Selections and pages refused, each raising the status. The pages refuse an empty
+/// list, one descending, one naming a group past its entry, one naming a group twice,
+/// one longer than its stride, one whose key the table does not map, one whose page
+/// count the plan gives wrong, and one whose page is past 32 bits, writing none of
+/// their pages; the attention then
+/// refuses those rows, their pages unwritten (past the pool), and beside them rows
+/// whose pages were written but whose last page is empty or past its size, whose keys
+/// are past the list's capacity, or whose pages lie past the pool. Refused rows are
+/// written +0; one row both take.
 fn attend_refused(g: &mut Lcg) -> Job {
     let ig = IndexGeometry {
         hidden: 0,
@@ -2546,89 +2561,121 @@ fn attend_refused(g: &mut Lcg) -> Job {
     let keys = g.bf16s(total * width, 2.0);
     let values = g.bf16s(total * width, 1.0);
     let ls = 4usize;
-    // (entry, count, list): entries 0 .. 3 of `list` are written, the rest −1.
-    let lists: [(usize, u32, [i32; 4]); 8] = [
-        (9, 0, [-1; 4]),
-        (9, 2, [2, 1, -1, -1]),
-        (5, 2, [0, 2, -1, -1]),
-        (9, 3, [0, 2, 2, -1]),
-        (17, 5, [0, 1, 2, 4]),
-        (38, 2, [0, 9, -1, -1]),
-        (21, 3, [1, 3, 5, -1]),
-        (13, 3, [0, 2, 3, -1]),
+    // (entry, count, list, pages the plan gives, last page's keys): entries 0 .. 3 of
+    // `list` are written, the rest −1. Each refused list's plan is the pages its keys
+    // would fill, so the list is refused for itself.
+    let lists: [(usize, u32, [i32; 4], u32, u32); 13] = [
+        (9, 0, [-1; 4], 1, 2),
+        (9, 2, [2, 1, -1, -1], 2, 4),
+        (5, 2, [0, 2, -1, -1], 2, 4),
+        (9, 3, [0, 2, 2, -1], 3, 2),
+        (25, 5, [0, 1, 2, 3], 5, 2),
+        (38, 2, [5, 9, -1, -1], 2, 3),
+        (21, 3, [1, 3, 5, -1], 4, 2),
+        (13, 3, [0, 2, 3, -1], 3, 2),
+        (13, 3, [0, 2, 3, -1], 3, 0),
+        (13, 3, [0, 2, 3, -1], 3, 5),
+        (25, 4, [0, 1, 2, 6], 4, 2),
+        (5, 2, [0, 1, -1, -1], 2, 2),
+        (5, 2, [0, 1, -1, -1], 2, 2),
     ];
     let rows = lists.len();
     let mut list = Vec::new();
-    for (_, _, l) in &lists {
+    let mut indptr = vec![0u32];
+    for (_, _, l, pages, _) in &lists {
         list.extend_from_slice(l);
+        indptr.push(indptr.last().unwrap() + pages);
     }
     let q = g.bf16s(rows * 2 * 64, 1.0);
     let mut a = Arena::default();
     let view = KvView {
         key_off: 0,
-        group_table: true,
         page_size: 4,
     };
-    let mut kv = KvPool::new(&mut a, &ig, &view, &keys, &values, width);
-    // Unit 9 (positions 36 ..) unmapped: row 5's group 9.
-    kv.table[9] = -1;
+    let kv = KvPool::new(&mut a, &ig, &view, &keys, &values, width);
+    // Row 5's block 4 (positions 32 ..) unmapped, its group 9 there; row 11's block 0
+    // mapped to the block just past the pool, row 12's to one whose pages are past
+    // 32 bits.
+    let mut tables = Vec::new();
+    for r in 0..rows {
+        let mut t = kv.table.clone();
+        match r {
+            5 => t[4] = -1,
+            11 => t[0] = i32::try_from(kv.blocks).unwrap(),
+            12 => t[0] = i32::MAX,
+            _ => {}
+        }
+        tables.extend(t);
+    }
     let at = SelectionAt {
         groups: a.put(&list),
         counts: a.put(&lists.map(|l| l.1)),
-        entries: a.put(&lists.map(|l| u32_of(l.0))),
+        positions: a.put(&lists.map(|l| u32_of(l.0))),
         status: a.put(&[0u32]),
         list_stride: ls,
     };
-    let lcap = 16;
-    let (attend_call, out_at, scores_at) = kv.attend_call(&mut a, &att, &at, &q, rows, lcap, &ig);
-    // The two rows taken, as the model would read them.
-    let taken = |r: usize| {
-        let (t, c, l) = lists[r];
-        let groups: Vec<usize> = l[..c as usize]
-            .iter()
-            .map(|&x| usize::try_from(x).unwrap())
-            .filter(|&x| (x + 1) * 4 <= t + 1)
-            .collect();
-        selected_positions(&groups, 4, t)
-    };
-    let sel: Vec<Vec<usize>> = (0..rows)
-        .map(|r| if r >= 6 { taken(r) } else { Vec::new() })
-        .collect();
-    let mut core = attended(&att, &keys, &values, &q, &sel);
-    core[..6 * 2 * 64].fill(0.0);
-    // Pages: row 5's 2 (refused: unmapped); row 6's 3 (groups 1 and 3, the open
-    // group 5 at 20 ..= 21) where the plan gives 4; row 7's 3 (groups 0 and 2, the
-    // open group 3 at 12 ..= 13).
-    let indptr_at = a.put(&[0u32, 0, 0, 0, 0, 0, 2, 6, 9]);
-    let mut want = vec![0xeeee_eeeeu32; 11];
-    for (i, x) in [0usize, 8, 12].into_iter().enumerate() {
-        want[6 + i] = u32_of(kv.row(&ig, x) / 4);
+    let lcap = 13;
+    // The pages written: rows 7 to 9 (groups 0 and 2, the open group 3 at 12 ..= 13),
+    // row 10 (groups 0 to 2, the open group 6 at 24 ..= 25), row 11 (group 0, the open
+    // group 1 at 4 ..= 5) from the block past the pool.
+    let n = indptr[rows] as usize;
+    let mut want = vec![0xeeee_eeeeu32; n];
+    let page = |x: usize| u32_of(kv.row(&ig, x) / 4);
+    for &lo in &indptr[7..10] {
+        let lo = lo as usize;
+        want[lo..lo + 3].copy_from_slice(&[page(0), page(8), page(12)]);
     }
-    let indices_at = a.put(&[0xeeee_eeeeu32; 11]);
-    let tables = kv.tables(&mut a, rows);
-    let pages_call = Call::ListPages(ListPagesParams {
-        tables,
-        groups: at.groups,
-        counts: at.counts,
-        entries: at.entries,
+    let lo = indptr[10] as usize;
+    want[lo..lo + 4].copy_from_slice(&[page(0), page(4), page(8), page(24)]);
+    let lo = indptr[11] as usize;
+    let past = u32_of(kv.blocks * 16);
+    want[lo..lo + 2].copy_from_slice(&[past / 4, (past + 4) / 4]);
+    let indptr_at = a.put(&indptr);
+    let indices_at = a.put(&vec![0xeeee_eeeeu32; n]);
+    let pages = PagesAt {
+        call: Call::ListPages(ListPagesParams {
+            groups: at.groups,
+            counts: at.counts,
+            positions: at.positions,
+            tables: a.put(&tables),
+            indptr: indptr_at,
+            indices: indices_at,
+            rows: u32_of(rows),
+            list_stride: u32_of(ls),
+            table_stride: u32_of(kv.table.len()),
+            group: 4,
+            key_off: 0,
+            page_size: 4,
+            block_size: 8,
+            layers: 1,
+            status: at.status,
+        }),
         indptr: indptr_at,
         indices: indices_at,
-        status: at.status,
-        rows: u32_of(rows),
-        table_stride: u32_of(kv.table.len()),
-        list_stride: u32_of(ls),
-        group: 4,
-        unit: 4,
-        block_size: 8,
-        layers: 1,
-        key_off: 0,
-        page_size: 4,
-        reserved: 0,
-    });
-    let mut job = Job::new("attend, refused selections", a);
-    job.calls = vec![attend_call, pages_call];
+        last: a.put(&lists.map(|l| l.4)),
+        want,
+    };
+    let (attend_call, out_at, scores_at) =
+        kv.attend_call(&mut a, &att, &view, &pages, &at, &q, rows, lcap, &ig);
+    let sel: Vec<Vec<usize>> = (0..rows)
+        .map(|r| {
+            if r == 7 {
+                selected_positions(&[0, 2], 4, 13)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let mut core = attended(&att, &keys, &values, &q, &sel);
+    for (r, o) in core.chunks_exact_mut(2 * 64).enumerate() {
+        if r != 7 {
+            o.fill(0.0);
+        }
+    }
+    let mut job = Job::new("attend, refused selections and pages", a);
+    job.calls = vec![pages.call, attend_call];
+    job.expect("pages", pages.indices, &pages.want);
     job.expect("attention", out_at, &bits(&core));
-    job.expect("pages", indices_at, &want);
     job.scratch(scores_at, rows * 2 * lcap * 4);
     job.expect("status", at.status, &[STATUS_BAD_INDEX]);
     job

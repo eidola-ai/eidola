@@ -262,66 +262,107 @@ DS_FN uint32_t list_position(const int32_t* list, uint32_t i, uint32_t group, ui
   return static_cast<uint32_t>(list[i / group]) * group + i % group + key_off;
 }
 
-// The pool block and offset within it of storage position `pos` through the
-// row's `table`, or false where the table does not map it.
-DS_FN bool list_place(const int32_t* table, uint32_t table_stride, uint32_t unit, uint32_t bs,
-                      uint32_t pos, uint32_t* block, uint32_t* offset) {
-  const uint32_t j = pos / unit;
-  if (j >= table_stride || table[j] < 0) return false;
-  const uint32_t u = static_cast<uint32_t>(table[j]);
-  const uint32_t per = bs / unit;
-  *block = u / per;
-  *offset = (u % per) * unit + pos % unit;
+// The page of the list view holding storage position `pos` through the row's
+// block `table`, or false where the table does not map it or the page is past
+// 32 bits.
+DS_FN bool list_page(const Qw4ListPagesParams& p, const int32_t* table, uint32_t pos,
+                     uint32_t* page) {
+  const uint32_t j = pos / p.block_size;
+  if (j >= p.table_stride || table[j] < 0) return false;
+  const uint64_t row0 = static_cast<uint64_t>(table[j]) * p.layers * 2u * p.block_size +
+                        pos % p.block_size;
+  const uint64_t id = row0 / p.page_size;
+  if (id > 0xffffffffull) return false;
+  *page = static_cast<uint32_t>(id);
   return true;
 }
 
-struct ListAttnShared {
+struct ListPagesShared {
+  uint32_t pages;
+  uint32_t bad;
+};
+
+// Block `row`: the row's pages into the plan's page list.
+template <class P>
+DS_DEV void list_pages_block(const Qw4ListPagesParams& p, uint32_t row, const P& par,
+                             ListPagesShared& sh) {
+  const int32_t* list = p.groups + static_cast<uint64_t>(row) * p.list_stride;
+  const int32_t* table = p.tables + static_cast<uint64_t>(row) * p.table_stride;
+  const uint32_t threads = kBlockThreads;
+  par.run([&](uint32_t t) {
+    if (t == 0) {
+      const uint32_t keys =
+          list_keys(list, p.counts[row], p.list_stride, p.positions[row], p.group);
+      const uint32_t pages = (keys + p.page_size - 1) / p.page_size;
+      const bool fits = keys > 0 && p.indptr[row + 1] >= p.indptr[row] &&
+                        p.indptr[row + 1] - p.indptr[row] == pages;
+      sh.pages = fits ? pages : 0;
+      sh.bad = fits ? 0u : 1u;
+    }
+  });
+  par.run([&](uint32_t t) {
+    for (uint32_t k = t; k < sh.pages; k += threads) {
+      uint32_t page = 0;
+      if (!list_page(p, table, list_position(list, k * p.page_size, p.group, p.key_off), &page)) {
+        sh.bad = 1u;
+      }
+    }
+  });
+  par.run([&](uint32_t t) {
+    if (t == 0 && sh.bad != 0) {
+      sh.pages = 0;
+      ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
+    }
+  });
+  par.run([&](uint32_t t) {
+    uint32_t* out = p.indices + p.indptr[row];
+    for (uint32_t k = t; k < sh.pages; k += threads) {
+      uint32_t page = 0;
+      list_page(p, table, list_position(list, k * p.page_size, p.group, p.key_off), &page);
+      out[k] = page;
+    }
+  });
+}
+
+struct PagesAttnShared {
   float m;
   float denom;
   uint32_t keys;
   uint32_t bad;
 };
 
-// Key `i`'s K (or V, with `values`) of KV head `g` of the row's list.
-DS_FN const uint16_t* list_kv(const Qw4AttendListParams& p, const int32_t* list,
-                              const int32_t* table, uint32_t i, uint32_t g, bool values) {
-  uint32_t block = 0;
-  uint32_t offset = 0;
-  list_place(table, p.table_stride, p.unit, p.block_size,
-             list_position(list, i, p.group, p.key_off), &block, &offset);
-  const uint32_t width = p.kv_heads * p.head_dim;
-  return p.pool + qwk::kv_block_base(block, p.layer, p.layers, p.block_size, width) +
-         (values ? static_cast<uint64_t>(p.block_size) * width : 0) +
-         static_cast<uint64_t>(offset) * width + static_cast<uint64_t>(g) * p.head_dim;
+// Pool row (from either base) of key `i` of a row whose pages start at `pages`.
+DS_FN uint64_t pages_row(const Qw4AttendPagesParams& p, const uint32_t* pages, uint32_t i) {
+  return static_cast<uint64_t>(pages[i / p.page_size]) * p.page_size + i % p.page_size;
 }
 
-// Block (row, query head): `qwk::attn_block` over the keys the row's
-// selection names.
+// Block (row, query head): `qwk::attn_block` over the keys of the row's pages,
+// in order.
 template <class P>
-DS_DEV void attend_list_block(const Qw4AttendListParams& p, uint32_t row, uint32_t head,
-                              const P& par, ListAttnShared& sh) {
+DS_DEV void attend_pages_block(const Qw4AttendPagesParams& p, uint32_t row, uint32_t head,
+                               const P& par, PagesAttnShared& sh) {
   const uint32_t g = head / (p.q_heads / p.kv_heads);
-  const int32_t* list = p.groups + static_cast<uint64_t>(row) * p.list_stride;
-  const int32_t* table = p.tables + static_cast<uint64_t>(row) * p.table_stride;
-  const uint16_t* q = p.q + static_cast<uint64_t>(row) * p.q_stride +
-                      static_cast<uint64_t>(head) * p.q_head_stride;
-  float* s = p.scores + (static_cast<uint64_t>(row) * p.q_heads + head) * p.score_stride;
+  const uint32_t width = p.kv_heads * p.head_dim;
+  const uint64_t q_row = static_cast<uint64_t>(p.q_heads) * p.head_dim;
+  const uint16_t* q = p.q + row * q_row + static_cast<uint64_t>(head) * p.head_dim;
+  float* s = p.scores + (static_cast<uint64_t>(row) * p.q_heads + head) * p.list_cap;
   const uint32_t threads = kElementThreads;
   par.run([&](uint32_t t) {
     if (t == 0) {
-      const uint32_t keys = list_keys(list, p.counts[row], p.list_stride, p.entries[row], p.group);
-      sh.keys = keys <= p.score_stride ? keys : 0;
+      const uint32_t lo = p.indptr[row];
+      const uint32_t hi = p.indptr[row + 1];
+      const uint32_t last = p.last_page_len[row];
+      const uint64_t keys = hi > lo && last >= 1 && last <= p.page_size
+                                ? static_cast<uint64_t>(hi - lo - 1) * p.page_size + last
+                                : 0;
+      sh.keys = keys <= p.list_cap ? static_cast<uint32_t>(keys) : 0;
       sh.bad = sh.keys == 0 ? 1u : 0u;
     }
   });
+  const uint32_t* pages = p.indices + p.indptr[row];
   par.run([&](uint32_t t) {
     for (uint32_t i = t; i < sh.keys; i += threads) {
-      uint32_t block = 0;
-      uint32_t offset = 0;
-      if (!list_place(table, p.table_stride, p.unit, p.block_size,
-                      list_position(list, i, p.group, p.key_off), &block, &offset)) {
-        sh.bad = 1u;
-      }
+      if (pages_row(p, pages, i) >= p.pool_rows) sh.bad = 1u;
     }
   });
   par.run([&](uint32_t t) {
@@ -331,9 +372,11 @@ DS_DEV void attend_list_block(const Qw4AttendListParams& p, uint32_t row, uint32
     }
   });
   const uint32_t& visible = sh.keys;
+  const uint64_t kv_off = static_cast<uint64_t>(g) * p.head_dim;
   par.run([&](uint32_t t) {
     for (uint32_t i = t; i < visible; i += threads) {
-      s[i] = qwk::pinned_dot_bf16(q, list_kv(p, list, table, i, g, false), p.head_dim) * p.scale;
+      const uint16_t* k = p.k_base + pages_row(p, pages, i) * width + kv_off;
+      s[i] = qwk::pinned_dot_bf16(q, k, p.head_dim) * p.scale;
     }
   });
   par.run([&](uint32_t t) {
@@ -360,63 +403,10 @@ DS_DEV void attend_list_block(const Qw4AttendListParams& p, uint32_t row, uint32
     if (t >= p.head_dim) return;
     float o = 0.0f;
     for (uint32_t i = 0; i < visible; ++i) {
-      o = o + s[i] * ds::bf16_value(list_kv(p, list, table, i, g, true)[t]);
+      o = o + s[i] * ds::bf16_value((p.v_base + pages_row(p, pages, i) * width + kv_off)[t]);
     }
-    p.out[static_cast<uint64_t>(row) * p.out_stride + static_cast<uint64_t>(head) * p.head_dim +
-          t] = ds::bf16_store(ds::bf16_round(o));
-  });
-}
-
-struct ListPagesShared {
-  uint32_t pages;
-  uint32_t bad;
-};
-
-// Block `row`: the row's pages into the plan's page list.
-template <class P>
-DS_DEV void list_pages_block(const Qw4ListPagesParams& p, uint32_t row, const P& par,
-                             ListPagesShared& sh) {
-  const int32_t* list = p.groups + static_cast<uint64_t>(row) * p.list_stride;
-  const int32_t* table = p.tables + static_cast<uint64_t>(row) * p.table_stride;
-  const uint32_t threads = kBlockThreads;
-  par.run([&](uint32_t t) {
-    if (t == 0) {
-      const uint32_t keys = list_keys(list, p.counts[row], p.list_stride, p.entries[row], p.group);
-      const uint32_t pages = (keys + p.page_size - 1) / p.page_size;
-      const bool fits = keys > 0 && p.indptr[row + 1] >= p.indptr[row] &&
-                        p.indptr[row + 1] - p.indptr[row] == pages;
-      sh.pages = fits ? pages : 0;
-      sh.bad = fits ? 0u : 1u;
-    }
-  });
-  par.run([&](uint32_t t) {
-    for (uint32_t k = t; k < sh.pages; k += threads) {
-      uint32_t block = 0;
-      uint32_t offset = 0;
-      if (!list_place(table, p.table_stride, p.unit, p.block_size,
-                      list_position(list, k * p.page_size, p.group, p.key_off), &block,
-                      &offset)) {
-        sh.bad = 1u;
-      }
-    }
-  });
-  par.run([&](uint32_t t) {
-    if (t == 0 && sh.bad != 0) {
-      sh.pages = 0;
-      ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
-    }
-  });
-  par.run([&](uint32_t t) {
-    uint32_t* out = p.indices + p.indptr[row];
-    for (uint32_t k = t; k < sh.pages; k += threads) {
-      uint32_t block = 0;
-      uint32_t offset = 0;
-      list_place(table, p.table_stride, p.unit, p.block_size,
-                 list_position(list, k * p.page_size, p.group, p.key_off), &block, &offset);
-      const uint64_t row0 =
-          static_cast<uint64_t>(block) * p.layers * 2u * p.block_size + offset;
-      out[k] = static_cast<uint32_t>(row0 / p.page_size);
-    }
+    p.o[row * q_row + static_cast<uint64_t>(head) * p.head_dim + t] =
+        ds::bf16_store(ds::bf16_round(o));
   });
 }
 

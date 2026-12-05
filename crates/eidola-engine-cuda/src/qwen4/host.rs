@@ -118,16 +118,4 @@ impl Qwen4Kernels for HostDevice {
         }
         self.run("qwen4_index_select", p, index_select_grid(p))
     }
-    unsafe fn q4_attend_list(&self, p: &AttendListParams) -> Result<()> {
-        if p.rows == 0 {
-            return Ok(());
-        }
-        self.run("qwen4_attend_list", p, attend_list_grid(p))
-    }
-    unsafe fn q4_list_pages(&self, p: &ListPagesParams) -> Result<()> {
-        if p.rows == 0 {
-            return Ok(());
-        }
-        self.run("qwen4_list_pages", p, list_pages_grid(p))
-    }
 }

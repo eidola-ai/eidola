@@ -466,73 +466,74 @@ pub fn index_select_grid(p: &IndexSelectParams) -> Result<[u32; 3]> {
     items_grid(u64::from(p.rows), 1, "index select: rows")
 }
 
-/// The table a list's keys are placed through: units dividing the block, groups of at
-/// most [`INDEX_GROUP_MAX`] positions.
-fn list_geometry_ok(group: u32, unit: u32, block_size: u32, list_stride: u32) -> bool {
-    (1..=INDEX_GROUP_MAX).contains(&group)
-        && unit > 0
-        && block_size > 0
-        && block_size.is_multiple_of(unit)
-        && list_stride > 0
-}
-
-pub fn attend_list_grid(p: &AttendListParams) -> Result<[u32; 3]> {
-    ensure(
-        [
-            p.q, p.pool, p.tables, p.groups, p.counts, p.entries, p.out, p.scores, p.status,
-        ]
-        .iter()
-        .all(|&a| a != 0),
-        "attend list: null",
-    )?;
-    ensure(
-        p.kv_heads > 0 && p.q_heads.is_multiple_of(p.kv_heads),
-        "attend list: whole query groups",
-    )?;
-    ensure(
-        p.head_dim > 0 && p.head_dim <= ELEMENT_THREADS,
-        "attend list: head dim at most 256",
-    )?;
-    ensure(
-        u64::from(p.q_stride)
-            >= u64::from(p.q_heads - 1) * u64::from(p.q_head_stride) + u64::from(p.head_dim)
-            && u64::from(p.out_stride) >= u64::from(p.q_heads) * u64::from(p.head_dim),
-        "attend list: strides",
-    )?;
-    ensure(
-        list_geometry_ok(p.group, p.unit, p.block_size, p.list_stride)
-            && p.layer < p.layers
-            && p.score_stride > 0
-            && p.reserved == 0,
-        "attend list: layout",
-    )?;
-    ensure(p.scale.is_finite(), "attend list: scale")?;
-    rows_grid(p.q_heads, p.rows)
-}
-
 pub fn list_pages_grid(p: &ListPagesParams) -> Result<[u32; 3]> {
     ensure(
         [
-            p.tables, p.groups, p.counts, p.entries, p.indptr, p.indices, p.status,
+            p.groups,
+            p.counts,
+            p.positions,
+            p.tables,
+            p.indptr,
+            p.indices,
+            p.status,
         ]
         .iter()
         .all(|&a| a != 0),
         "list pages: null",
     )?;
     ensure(
-        list_geometry_ok(p.group, p.unit, p.block_size, p.list_stride)
+        (1..=INDEX_GROUP_MAX).contains(&p.group)
+            && p.block_size > 0
             && p.layers > 0
-            && p.reserved == 0,
+            && p.list_stride > 0
+            && p.table_stride > 0,
         "list pages: layout",
     )?;
     ensure(
         p.page_size > 0
             && p.group.is_multiple_of(p.page_size)
-            && p.unit.is_multiple_of(p.page_size)
+            && p.block_size.is_multiple_of(p.page_size)
             && p.key_off.is_multiple_of(p.page_size),
-        "list pages: a page's keys consecutive in one unit",
+        "list pages: a page's keys consecutive in one block",
     )?;
     items_grid(u64::from(p.rows), 1, "list pages: rows")
+}
+
+pub fn attend_pages_grid(p: &AttendPagesParams) -> Result<[u32; 3]> {
+    ensure(
+        [
+            p.q,
+            p.o,
+            p.k_base,
+            p.v_base,
+            p.indptr,
+            p.indices,
+            p.last_page_len,
+            p.scores,
+            p.status,
+        ]
+        .iter()
+        .all(|&a| a != 0),
+        "attend pages: null",
+    )?;
+    ensure(
+        p.kv_heads > 0 && p.q_heads.is_multiple_of(p.kv_heads),
+        "attend pages: whole query groups",
+    )?;
+    ensure(
+        p.head_dim > 0 && p.head_dim <= ELEMENT_THREADS,
+        "attend pages: head dim at most 256",
+    )?;
+    let width = u64::from(p.kv_heads) * u64::from(p.head_dim);
+    ensure(
+        p.page_size > 0
+            && u64::from(p.k_page_stride) == u64::from(p.page_size) * width
+            && p.v_page_stride == p.k_page_stride,
+        "attend pages: pages of consecutive pool rows",
+    )?;
+    ensure(p.list_cap > 0 && p.reserved == 0, "attend pages: layout")?;
+    ensure(p.scale.is_finite(), "attend pages: scale")?;
+    rows_grid(p.q_heads, p.rows)
 }
 
 /// Whether a grid launches anything: a launch over no rows is none.
@@ -654,16 +655,16 @@ impl Qwen4Moe {
 }
 
 /// The `qwen4_index` image on a device: the sparse-attention indexer's keys, scores and
-/// selection, and the attention over the keys a selection names (exact, or as FA2's
-/// pages).
+/// selection, and the pages of the keys a selection names, for FA2 and for the exact
+/// attention over them in place.
 pub struct Qwen4Index {
     _module: KernelModule,
     index_raw: Kernel,
     index_compress: Kernel,
     index_score: Kernel,
     index_select: Kernel,
-    attend_list: Kernel,
     list_pages: Kernel,
+    attend_pages: Kernel,
 }
 
 impl Qwen4Index {
@@ -695,13 +696,13 @@ impl Qwen4Index {
                 "eidola_qwen4_index_select",
                 SELECT_THREADS,
             )?,
-            attend_list: bound::<AttendListParams>(
+            list_pages: bound::<ListPagesParams>(&m, i, "eidola_qwen4_list_pages", BLOCK_THREADS)?,
+            attend_pages: bound::<AttendPagesParams>(
                 &m,
                 i,
-                "eidola_qwen4_attend_list",
+                "eidola_qwen4_attend_pages",
                 ELEMENT_THREADS,
             )?,
-            list_pages: bound::<ListPagesParams>(&m, i, "eidola_qwen4_list_pages", BLOCK_THREADS)?,
             _module: m,
         })
     }
@@ -807,13 +808,13 @@ impl Qwen4Index {
         /// The groups each row reads, after [`Qwen4Index::index_score`].
         index_select, index_select, IndexSelectParams, index_select_grid, |p| p.rows);
     launcher!(
-        /// The exact attention over the keys each row's selection names, after
-        /// [`Qwen4Index::index_select`].
-        attend_list, attend_list, AttendListParams, attend_list_grid, |p| p.rows);
-    launcher!(
-        /// Each row's FA2 pages of the keys its selection names, after
-        /// [`Qwen4Index::index_select`].
+        /// Each row's pages of the keys its selection names, after
+        /// [`Qwen4Index::index_select`]: FA2's page list, and the exact attention's.
         list_pages, list_pages, ListPagesParams, list_pages_grid, |p| p.rows);
+    launcher!(
+        /// The exact attention of each row over the keys of its pages read in place,
+        /// after [`Qwen4Index::list_pages`].
+        attend_pages, attend_pages, AttendPagesParams, attend_pages_grid, |p| p.rows);
 }
 
 #[cfg(test)]
@@ -1125,89 +1126,22 @@ mod tests {
 
     #[test]
     fn list_grids_refuse_views_the_bodies_cannot_read() {
-        let attend = AttendListParams {
-            q: 1,
-            pool: 2,
-            tables: 3,
-            groups: 4,
-            counts: 5,
-            entries: 6,
-            out: 7,
-            scores: 8,
-            status: 9,
-            rows: 3,
-            q_heads: 16,
-            kv_heads: 2,
-            head_dim: 256,
-            q_stride: 16 * 256,
-            q_head_stride: 256,
-            out_stride: 16 * 256,
-            table_stride: 100,
-            list_stride: 514,
-            group: 4,
-            unit: 4,
-            block_size: 64,
-            layer: 2,
-            layers: 3,
-            score_stride: 2052,
-            key_off: 0,
-            scale: 0.0625,
-            reserved: 0,
-        };
-        assert_eq!(attend_list_grid(&attend).unwrap(), [16, 3, 1]);
-        for bad in [
-            AttendListParams { unit: 3, ..attend },
-            AttendListParams { group: 0, ..attend },
-            AttendListParams {
-                group: 17,
-                ..attend
-            },
-            AttendListParams {
-                kv_heads: 3,
-                ..attend
-            },
-            AttendListParams {
-                head_dim: 257,
-                ..attend
-            },
-            AttendListParams { layer: 3, ..attend },
-            AttendListParams {
-                list_stride: 0,
-                ..attend
-            },
-            AttendListParams {
-                score_stride: 0,
-                ..attend
-            },
-            AttendListParams {
-                scores: 0,
-                ..attend
-            },
-            AttendListParams {
-                scale: f32::NAN,
-                ..attend
-            },
-        ] {
-            assert!(attend_list_grid(&bad).is_err(), "{bad:?}");
-        }
         let pages = ListPagesParams {
-            tables: 1,
-            groups: 2,
-            counts: 3,
-            entries: 4,
+            groups: 1,
+            counts: 2,
+            positions: 3,
+            tables: 4,
             indptr: 5,
             indices: 6,
-            status: 7,
             rows: 5,
-            table_stride: 100,
             list_stride: 514,
+            table_stride: 100,
             group: 4,
-            unit: 64,
-            block_size: 64,
-            layers: 3,
             key_off: 0,
             page_size: 4,
-            reserved: 0,
+            block_size: 64,
+            layers: 3,
+            status: 7,
         };
         assert_eq!(list_pages_grid(&pages).unwrap(), [5, 1, 1]);
         let drafter = ListPagesParams {
@@ -1218,12 +1152,15 @@ mod tests {
         };
         assert!(list_pages_grid(&drafter).is_ok());
         for bad in [
-            // A page whose keys would straddle groups, units or the key offset.
+            // A page whose keys would straddle groups, blocks or the key offset.
             ListPagesParams {
                 page_size: 8,
                 ..pages
             },
-            ListPagesParams { unit: 2, ..pages },
+            ListPagesParams {
+                block_size: 66,
+                ..pages
+            },
             ListPagesParams {
                 key_off: 1,
                 ..pages
@@ -1232,11 +1169,96 @@ mod tests {
                 page_size: 0,
                 ..pages
             },
-            ListPagesParams { unit: 48, ..pages },
+            ListPagesParams { group: 0, ..pages },
+            ListPagesParams {
+                group: 17,
+                page_size: 1,
+                ..pages
+            },
             ListPagesParams { layers: 0, ..pages },
+            ListPagesParams {
+                list_stride: 0,
+                ..pages
+            },
+            ListPagesParams {
+                table_stride: 0,
+                ..pages
+            },
             ListPagesParams { indptr: 0, ..pages },
+            ListPagesParams { status: 0, ..pages },
         ] {
             assert!(list_pages_grid(&bad).is_err(), "{bad:?}");
+        }
+        let attend = AttendPagesParams {
+            q: 1,
+            o: 2,
+            k_base: 3,
+            v_base: 4,
+            indptr: 5,
+            indices: 6,
+            last_page_len: 7,
+            scores: 8,
+            status: 9,
+            pool_rows: 1 << 20,
+            rows: 3,
+            q_heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            k_page_stride: 4 * 512,
+            v_page_stride: 4 * 512,
+            page_size: 4,
+            list_cap: 2052,
+            scale: 0.0625,
+            reserved: 0,
+        };
+        assert_eq!(attend_pages_grid(&attend).unwrap(), [16, 3, 1]);
+        for bad in [
+            AttendPagesParams {
+                kv_heads: 3,
+                ..attend
+            },
+            AttendPagesParams {
+                head_dim: 257,
+                k_page_stride: 4 * 2 * 257,
+                v_page_stride: 4 * 2 * 257,
+                ..attend
+            },
+            // Pages not of consecutive pool rows.
+            AttendPagesParams {
+                k_page_stride: 8 * 512,
+                ..attend
+            },
+            AttendPagesParams {
+                v_page_stride: 8 * 512,
+                ..attend
+            },
+            AttendPagesParams {
+                k_page_stride: 8 * 512,
+                v_page_stride: 8 * 512,
+                ..attend
+            },
+            AttendPagesParams {
+                page_size: 0,
+                ..attend
+            },
+            AttendPagesParams {
+                list_cap: 0,
+                ..attend
+            },
+            AttendPagesParams {
+                scores: 0,
+                ..attend
+            },
+            AttendPagesParams {
+                scale: f32::NAN,
+                ..attend
+            },
+            AttendPagesParams {
+                reserved: 1,
+                ..attend
+            },
+        ] {
+            assert!(attend_pages_grid(&bad).is_err(), "{bad:?}");
         }
     }
 }

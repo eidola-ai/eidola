@@ -46,8 +46,8 @@ pub enum Call {
     IndexCompress(IndexKeyParams),
     IndexScore(IndexScoreParams),
     IndexSelect(IndexSelectParams),
-    AttendList(AttendListParams),
     ListPages(ListPagesParams),
+    AttendPages(AttendPagesParams),
 }
 
 fn at(a: u64, from: u64, to: u64) -> u64 {
@@ -75,8 +75,8 @@ impl Call {
             Call::IndexCompress(p) => k::index_compress_grid(p),
             Call::IndexScore(p) => k::index_score_grid(p),
             Call::IndexSelect(p) => k::index_select_grid(p),
-            Call::AttendList(p) => k::attend_list_grid(p),
             Call::ListPages(p) => k::list_pages_grid(p),
+            Call::AttendPages(p) => k::attend_pages_grid(p),
         }
         .unwrap_or_else(|e| panic!("{self:?}: {e}"))
     }
@@ -104,8 +104,8 @@ impl Call {
             Call::IndexCompress(x) => ("qwen4_host_index_compress", p(x)),
             Call::IndexScore(x) => ("qwen4_host_index_score", p(x)),
             Call::IndexSelect(x) => ("qwen4_host_index_select", p(x)),
-            Call::AttendList(x) => ("qwen4_host_attend_list", p(x)),
             Call::ListPages(x) => ("qwen4_host_list_pages", p(x)),
+            Call::AttendPages(x) => ("qwen4_host_attend_pages", p(x)),
         }
     }
 
@@ -245,25 +245,25 @@ impl Call {
                 status: m(p.status),
                 ..p
             }),
-            Call::AttendList(p) => Call::AttendList(AttendListParams {
-                q: m(p.q),
-                pool: m(p.pool),
-                tables: m(p.tables),
+            Call::ListPages(p) => Call::ListPages(ListPagesParams {
                 groups: m(p.groups),
                 counts: m(p.counts),
-                entries: m(p.entries),
-                out: m(p.out),
-                scores: m(p.scores),
+                positions: m(p.positions),
+                tables: m(p.tables),
+                indptr: m(p.indptr),
+                indices: m(p.indices),
                 status: m(p.status),
                 ..p
             }),
-            Call::ListPages(p) => Call::ListPages(ListPagesParams {
-                tables: m(p.tables),
-                groups: m(p.groups),
-                counts: m(p.counts),
-                entries: m(p.entries),
+            Call::AttendPages(p) => Call::AttendPages(AttendPagesParams {
+                q: m(p.q),
+                o: m(p.o),
+                k_base: m(p.k_base),
+                v_base: m(p.v_base),
                 indptr: m(p.indptr),
                 indices: m(p.indices),
+                last_page_len: m(p.last_page_len),
+                scores: m(p.scores),
                 status: m(p.status),
                 ..p
             }),
@@ -592,8 +592,8 @@ impl Ops {
                 Call::IndexCompress(p) => x.index_compress(gpu, p),
                 Call::IndexScore(p) => x.index_score(gpu, p),
                 Call::IndexSelect(p) => x.index_select(gpu, p),
-                Call::AttendList(p) => x.attend_list(gpu, p),
                 Call::ListPages(p) => x.list_pages(gpu, p),
+                Call::AttendPages(p) => x.attend_pages(gpu, p),
             }
         }
         .unwrap_or_else(|e| panic!("{call:?}: {e}"));

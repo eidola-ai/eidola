@@ -55,10 +55,6 @@ pub trait Qwen4Kernels {
     unsafe fn q4_index_score(&self, p: &IndexScoreParams) -> Result<()>;
     /// The groups each row reads.
     unsafe fn q4_index_select(&self, p: &IndexSelectParams) -> Result<()>;
-    /// The exact attention over the keys each row's selection names.
-    unsafe fn q4_attend_list(&self, p: &AttendListParams) -> Result<()>;
-    /// Each row's FA2 pages of the keys its selection names.
-    unsafe fn q4_list_pages(&self, p: &ListPagesParams) -> Result<()>;
 }
 
 /// A device the Qwen4 executor runs on.
