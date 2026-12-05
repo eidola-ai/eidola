@@ -1,10 +1,15 @@
 // The Qwen4 sparse-attention indexer's kernels: the raw keys into the X
 // region, the group keys compressed from them, the group scores, and the
-// selection of the groups a query reads. Each entry is its body in
+// selection of the groups a query reads; the page list of the keys a
+// selection names, for FA2 and for the exact attention over them in place. Each entry is its body in
 // `qwen4_index.cuh` placed on a grid. The compression divides and takes a
 // square root and the scores divide, so the fused multiply-adds in this
 // image's SASS are ptxas's expansions of those; its PTX holds none
 // (`tests/manifest.rs`).
+//
+// Every entry first waits on the grids before it and then releases the
+// kernel after it (`qwen4_pdl.cuh`): the images are launched with
+// programmatic dependent launch.
 //
 // Grids (x, y):
 //
@@ -13,12 +18,18 @@
 //   after `eidola_qwen4_index_raw` over the same rows.
 // - `eidola_qwen4_index_score`: (⌈score_stride / 128⌉, rows), a thread a group.
 // - `eidola_qwen4_index_select`: rows, a block of 512 a row.
+// - `eidola_qwen4_list_pages`: rows, a block of 128 a row; after
+//   `eidola_qwen4_index_select`.
+// - `eidola_qwen4_attend_pages`: (q_heads, rows), a block of 256 a query head
+//   of a row; after `eidola_qwen4_list_pages`.
 
 #include "eidola_kernel.cuh"
+#include "qwen4_pdl.cuh"
 #include "qwen4_index.cuh"
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_index_raw(const __grid_constant__ Qw4IndexKeyParams p) {
+  q4k::pdl_enter();
   q4k::index_raw_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_index_raw, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
@@ -26,6 +37,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_index_raw, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_index_compress(const __grid_constant__ Qw4IndexKeyParams p) {
+  q4k::pdl_enter();
   q4k::index_compress_thread(p, blockIdx.x * q4k::kBlockThreads + threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_index_compress, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
@@ -33,6 +45,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_index_compress, q4k::kBlockThreads, 1, 1, 0, 1, 
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_index_score(const __grid_constant__ Qw4IndexScoreParams p) {
+  q4k::pdl_enter();
   q4k::index_score_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_index_score, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
@@ -40,8 +53,27 @@ EIDOLA_KERNEL_META(eidola_qwen4_index_score, q4k::kBlockThreads, 1, 1, 0, 1, 1, 
 
 extern "C" __global__ void __launch_bounds__(q4k::kSelectThreads)
     eidola_qwen4_index_select(const __grid_constant__ Qw4IndexSelectParams p) {
+  q4k::pdl_enter();
   __shared__ q4k::SelectShared sh;
   q4k::index_select_block(p, blockIdx.x, ds::Par{}, sh);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_index_select, q4k::kSelectThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4IndexSelectParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_list_pages(const __grid_constant__ Qw4ListPagesParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::ListPagesShared sh;
+  q4k::list_pages_block(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_list_pages, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4ListPagesParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
+    eidola_qwen4_attend_pages(const __grid_constant__ Qw4AttendPagesParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::PagesAttnShared sh;
+  q4k::attend_pages_block(p, blockIdx.y, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_attend_pages, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4AttendPagesParams));

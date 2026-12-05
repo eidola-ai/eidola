@@ -1,25 +1,67 @@
 //! The Qwen4 fast profile's CUTLASS choices: each BF16 projection's split of K,
-//! fixed by its weight's shape, and the expert GEMM's groups over the experts'
-//! row space.
+//! fixed by its weight's shape; the expert GEMM's groups over the experts' row
+//! space; and the launch that writes those groups' arrays on the device.
 
-use crate::mimo::gemm::GemmKind;
+use super::abi::{GROUP_GEMMS_MAX, GroupGemm, MoeGroupsParams};
+use super::kernels::moe_groups_grid;
+use crate::mimo::gemm::{GemmArgs, GemmKind};
 use crate::mimo::gemm_grouped::Group;
+use crate::qwen::abi::LinearParams;
 use crate::{CudaError, Result};
 
 /// The BF16 projections whose f32 parts their consumer sums in split order, by
 /// weight shape `(n, k)`, and their splits: the attention and DeltaNet output
 /// projections (`[2048, 4096]`), the mixer's stacked down‖inject
 /// (`[260, 8192]`), and the shared expert's down (`[2048, 512]`).
-const SPLITS: [((u32, u32), u32); 3] = [((2048, 4096), 4), ((260, 8192), 16), ((2048, 512), 1)];
+pub const BF16_SPLITS: [((u32, u32), u32); 3] =
+    [((2048, 4096), 4), ((260, 8192), 16), ((2048, 512), 1)];
 
 /// The BF16 GEMM a weight of shape `(n, k)` runs on: a split product into f32
-/// parts for the shapes listed above, else the BF16-output instance. The choice
-/// depends on the weight alone, never on the row count.
+/// parts for the shapes of [`BF16_SPLITS`]; else the BF16-output instance, which reads
+/// whole 8-row groups of the weight, or for a weight it cannot read (`n` not a
+/// multiple of 8) one split, f32 rows its consumer rounds. The choice depends on
+/// the weight alone, never on the row count.
 pub fn bf16_kind(n: u32, k: u32) -> GemmKind {
-    SPLITS
-        .iter()
-        .find(|&&(shape, _)| shape == (n, k))
-        .map_or(GemmKind::Bf16Out, |&(_, s)| GemmKind::Bf16Split(s))
+    bf16_kind_in(&BF16_SPLITS, n, k)
+}
+
+/// [`bf16_kind`] with the split shapes `splits` in place of [`BF16_SPLITS`].
+pub fn bf16_kind_in(splits: &[((u32, u32), u32)], n: u32, k: u32) -> GemmKind {
+    match splits.iter().find(|&&(shape, _)| shape == (n, k)) {
+        Some(&(_, s)) => GemmKind::Bf16Split(s),
+        None if !n.is_multiple_of(8) => GemmKind::Bf16Split(1),
+        None => GemmKind::Bf16Out,
+    }
+}
+
+/// The GEMM arguments of the fast BF16 linear `p` on the form `kind`
+/// ([`crate::qwen4::device::Qwen4Kernels::q4_gemm_bf16`]), refused unless its rows are
+/// dense, its output is the form's (BF16 rows for [`GemmKind::Bf16Out`], f32 for
+/// [`GemmKind::Bf16`] and the split's parts) and CUTLASS accepts the shape.
+pub fn gemm_args(p: &LinearParams, kind: GemmKind) -> Result<GemmArgs> {
+    let f32_out = match kind {
+        GemmKind::Bf16Out => false,
+        GemmKind::Bf16 | GemmKind::Bf16Split(_) => true,
+        k => return Err(CudaError::new(format!("{k:?} is not a BF16 GEMM"))),
+    };
+    if p.x_stride != p.k || p.out_stride != p.n || (p.out_f32 != 0) != f32_out {
+        return Err(CudaError::new(format!(
+            "the fast BF16 GEMM {kind:?} reads and writes dense rows of its form: {p:?}"
+        )));
+    }
+    let a = GemmArgs {
+        m: p.rows,
+        n: p.n,
+        k: p.k,
+        a: p.x,
+        b: p.w,
+        d: p.out,
+        sfa: 0,
+        sfb: 0,
+        alpha: 1.0,
+    };
+    kind.check(&a)?;
+    Ok(a)
 }
 
 /// Rows each expert's run starts on in the experts' row space (the permutation's
@@ -76,4 +118,102 @@ impl ExpertGemm {
         }
         Ok(groups)
     }
+}
+
+/// The routed pairs' expert-major placement
+/// ([`crate::qwen4::device::Qwen4Kernels::q4_permute`], MiMo's
+/// `eidola_moe_permute`): for `rows · top_k` pairs whose experts are at `experts`
+/// (i32), each pair's row in the experts' row space at `row_of` (i32), and each
+/// expert's end row at `ends` (256 i32, the psum layout: a run starts at the previous
+/// end rounded up to [`EXPERT_ROW_ALIGN`]), every run within `m_pad` rows. `scratch`
+/// holds `mimo::engine_ops::PERMUTE_SCRATCH_WORDS` words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermuteArgs {
+    pub ends: u64,
+    pub row_of: u64,
+    pub experts: u64,
+    pub scratch: u64,
+    pub rows: u32,
+    pub top_k: u32,
+    pub m_pad: u32,
+}
+
+/// One grouped expert GEMM of a step
+/// ([`crate::qwen4::device::Qwen4Kernels::q4_expert_gemm`]): the layout `gemm` over
+/// the groups the placement's expert ends (`ends`, [`PermuteArgs`]) describe for the
+/// first `num_experts` experts, the status word, and the GPU's group arrays
+/// (`GroupArrays::bytes` for `num_experts` groups) and workspace (`workspace_bytes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertGemmArgs {
+    pub gemm: ExpertGemm,
+    pub ends: u64,
+    pub num_experts: u32,
+    pub status: u64,
+    pub arrays: u64,
+    pub workspace: u64,
+}
+
+/// Each expert's row count from the placement's end rows: expert `e`'s run starts at
+/// expert `e − 1`'s end rounded up to [`EXPERT_ROW_ALIGN`].
+pub fn counts_of_ends(ends: &[i32]) -> Result<Vec<u32>> {
+    let mut start = 0u32;
+    ends.iter()
+        .map(|&end| {
+            let end = u32::try_from(end)
+                .ok()
+                .filter(|&e| e >= start)
+                .ok_or_else(|| {
+                    CudaError::new(format!("an expert ends at {end}, before {start}"))
+                })?;
+            let count = end - start;
+            start = end.next_multiple_of(EXPERT_ROW_ALIGN);
+            Ok(count)
+        })
+        .collect()
+}
+
+/// The launch that writes, on the device, the per-group arrays [`ExpertGemm::groups`]
+/// gives for the permutation's expert counts: each GEMM with the buffer its arrays go
+/// to (`GroupArrays` of `experts` groups), reading the permutation's grouped layout at
+/// `ends` (`experts` words, each expert's end of rows). The GEMMs share the experts'
+/// row space, so their `m_pad`.
+pub fn groups_params(
+    gemms: &[(ExpertGemm, u64)],
+    ends: u64,
+    status: u64,
+    experts: u32,
+) -> Result<MoeGroupsParams> {
+    let Some(&(first, _)) = gemms.first() else {
+        return Err(CudaError::new("no GEMM to write the arrays of"));
+    };
+    if gemms.len() > GROUP_GEMMS_MAX || gemms.iter().any(|(g, _)| g.m_pad != first.m_pad) {
+        return Err(CudaError::new(format!(
+            "{} GEMMs over one row space for one launch",
+            gemms.len()
+        )));
+    }
+    let mut p = MoeGroupsParams {
+        ends,
+        status,
+        experts,
+        m_pad: first.m_pad,
+        gemms: u32::try_from(gemms.len()).unwrap_or(u32::MAX),
+        ..MoeGroupsParams::default()
+    };
+    for (slot, &(g, arrays)) in p.gemm.iter_mut().zip(gemms) {
+        *slot = GroupGemm {
+            w: g.w,
+            w_scales: g.w_scales,
+            a: g.a,
+            a_scales: g.a_scales,
+            out: g.out,
+            arrays,
+            n: g.n,
+            k: g.k,
+            out_stride: g.out_stride,
+            reserved: 0,
+        };
+    }
+    moe_groups_grid(&p)?;
+    Ok(p)
 }
