@@ -7,7 +7,9 @@
 //!   projection's split gives, in each part, the unsplit f32 GEMM over that range of K, so
 //!   its consumer's sum in split order is a pure function of the row; and Qwen4's build
 //!   of the f32 instance, launched dependent, gives the shared one's bytes, unsplit and
-//!   split.
+//!   split, both its entry that prefetches each CTA's weight before the grid-dependency
+//!   wait and its entry without the prefetch (the BF16-output instance, which prefetches
+//!   too, is held to the rounded f32 values above).
 //! - `fast_moe_configs_agree`: over routings with one row in an expert, 300 rows in one
 //!   expert, empty experts and every count of rows sharing a tile, the grouped FP8 GEMM
 //!   gives each routed row the bits the dense swapped GEMM (32-row tile) gives that row
@@ -34,7 +36,7 @@ use eidola_engine_cuda::mimo::gemm_grouped::{
 };
 use eidola_engine_cuda::mimo::support::EXPERTS;
 use eidola_engine_cuda::qwen4::abi::{MoeGroupsParams, STATUS_BAD_GROUPS};
-use eidola_engine_cuda::qwen4::cuda::BF16_IMAGE;
+use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::{
     EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind, counts_of_ends, groups_params,
 };
@@ -752,6 +754,13 @@ fn fast_bf16_configs_agree() {
         let own_module = module(gpu, &su.dir, BF16_IMAGE, arch);
         let own_gemm =
             Gemm::dependent_from_module(GemmKind::Bf16, &own_module, BF16_IMAGE).unwrap();
+        let own_late = Gemm::dependent_from_entry(
+            GemmKind::Bf16,
+            &own_module,
+            BF16_IMAGE,
+            BF16_UNPREFETCHED_ENTRY,
+        )
+        .unwrap();
         let split = Gemm::from_module(GemmKind::Bf16Split(1), &f32_module).unwrap();
         let own_split =
             Gemm::dependent_from_module(GemmKind::Bf16Split(1), &own_module, BF16_IMAGE).unwrap();
@@ -808,6 +817,23 @@ fn fast_bf16_configs_agree() {
             }
             .unwrap();
             assert_eq!(mem.read(own_i), mem.read(d_i), "Qwen4's build, {n} x {k}");
+            let (late_i, late_addr) = mem.put(&vec![0u8; rows_max * np * 4]);
+            // SAFETY: as above, into a buffer of its own.
+            unsafe {
+                own_late.launch(
+                    gpu,
+                    &GemmArgs {
+                        d: late_addr,
+                        ..args
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(
+                mem.read(late_i),
+                mem.read(d_i),
+                "Qwen4's build without the prefetch, {n} x {k}"
+            );
             let d = read_f32(&mem.read(d_i));
             (0..rows_max)
                 .flat_map(|r| d[r * np..r * np + n].to_vec())

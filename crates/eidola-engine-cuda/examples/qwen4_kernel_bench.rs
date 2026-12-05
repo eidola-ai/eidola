@@ -27,11 +27,15 @@
 //!   the same size (128 gate parameters widened), launched as Qwen4 launches every
 //!   kernel, with programmatic dependent launch (`"pdl":true`).
 //!
-//! - `gemm_chain`: 80 dependent one-row f32 BF16 GEMMs a graph, the shared instance
-//!   launched plainly (`"pdl":false`) against Qwen4's build launched as a programmatic
-//!   dependent launch (`"pdl":true`), alone and each after a small Qwen4 kernel
-//!   (`"between":"dn_widen"`), so that a launch's prologue overlapping the kernel before
-//!   it shows ([`gemm_chain`]);
+//! - `gemm_chain`: 80 dependent one-row f32 BF16 GEMMs a graph, each on a weight copy
+//!   the cache does not hold: the shared instance launched plainly (`"pdl":false`)
+//!   against Qwen4's build launched as a programmatic dependent launch (`"pdl":true`),
+//!   its entry that prefetches each CTA's weight before the grid-dependency wait
+//!   (`"prefetch":true`) and its entry without (`"prefetch":false`); alone, each after a
+//!   small Qwen4 kernel (`"between":"dn_widen"`) and each after one row's router
+//!   (`"between":"route"`, one CTA for some microseconds, as a step's small kernels
+//!   before its GEMMs), so that a launch's prologue, and its weight read, overlapping
+//!   the kernel before it shows ([`gemm_chain`]);
 //! - `q4_route`, `q4_moe_finalize`, `q4_index_score`, `q4_index_select`, `q4_list_pages`
 //!   and `q4_gemm_bf16` (each BF16 projection shape of a layer): Qwen4's own kernels at
 //!   1, 64 and 256 rows (the GEMMs also 16), each launch inside a replayed graph
@@ -67,7 +71,7 @@ use eidola_engine_cuda::qwen::kernels::QwenKernels;
 use eidola_engine_cuda::qwen4::abi::{
     DnWidenParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams, RouteParams,
 };
-use eidola_engine_cuda::qwen4::cuda::BF16_IMAGE;
+use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::bf16_kind;
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
@@ -808,6 +812,9 @@ fn gemm_chain(dir: &KernelDir, it: u32) {
     let plain = Gemm::from_module(GemmKind::Bf16, &shared).unwrap_or_else(|e| fail(e));
     let dependent =
         Gemm::dependent_from_module(GemmKind::Bf16, &own, BF16_IMAGE).unwrap_or_else(|e| fail(e));
+    let late =
+        Gemm::dependent_from_entry(GemmKind::Bf16, &own, BF16_IMAGE, BF16_UNPREFETCHED_ENTRY)
+            .unwrap_or_else(|e| fail(e));
     let mut a = Arena {
         d: &q4,
         keep: Vec::new(),
@@ -824,16 +831,32 @@ fn gemm_chain(dir: &KernelDir, it: u32) {
         heads: 128,
         reserved: 0,
     };
+    let rp = RouteParams {
+        logits: a.noise(1288 * 2, 45),
+        experts: a.zeroed(8 * 4),
+        weights: a.zeroed(8 * 4),
+        rows: 1,
+        num_experts: 256,
+        top_k: 8,
+        logits_stride: 1288,
+        norm_topk: 1,
+        reserved: 0,
+    };
     let ok = |r: eidola_engine_cuda::Result<()>| r.unwrap_or_else(|e| fail(e));
     for (name, n, k) in [
         ("mixer_out", 8192u32, 256u32),
         ("shared_down", 2048, 512),
         ("moe_in", 1288, 2048),
+        ("dn_out", 2048, 4096),
     ] {
         let w_bytes = (n as usize * k as usize * 2).next_multiple_of(256);
         let copies = pool_bytes / w_bytes;
-        for (pdl, gemm) in [(false, &plain), (true, &dependent)] {
-            for between in [false, true] {
+        for (pdl, prefetch, gemm) in [
+            (false, false, &plain),
+            (true, false, &late),
+            (true, true, &dependent),
+        ] {
+            for between in ["none", "dn_widen", "route"] {
                 let us = replayed(&q4, it, 80, &mut |i| {
                     let args = GemmArgs {
                         m: 1,
@@ -846,16 +869,18 @@ fn gemm_chain(dir: &KernelDir, it: u32) {
                         sfb: 0,
                         alpha: 1.0,
                     };
-                    if between {
+                    match between {
                         // SAFETY: 128 values of each widened.
-                        ok(unsafe { q4.q4_dn_widen(&wp) });
+                        "dn_widen" => ok(unsafe { q4.q4_dn_widen(&wp) }),
+                        // SAFETY: one row of logits, its experts and weights.
+                        "route" => ok(unsafe { q4.q4_route(&rp) }),
+                        _ => {}
                     }
                     // SAFETY: one row of x, a weight copy inside the pool, one row out.
                     ok(unsafe { gemm.launch(gpu, &args) });
                 });
-                let between = if between { "dn_widen" } else { "none" };
                 println!(
-                    "{{\"bench\":\"gemm_chain\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"pdl\":{pdl},\"between\":\"{between}\",\"us_per_gemm\":{us:.2}}}"
+                    "{{\"bench\":\"gemm_chain\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"pdl\":{pdl},\"prefetch\":{prefetch},\"between\":\"{between}\",\"us_per_gemm\":{us:.2}}}"
                 );
             }
         }

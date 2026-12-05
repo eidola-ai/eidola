@@ -14,6 +14,9 @@
 // asserted by `eidola-engine-cuda`'s `tests/qwen4_cutlass.rs`
 // (`fast_bf16_configs_agree`), so a projection whose consumer wants BF16
 // needs no separate rounding launch.
+//
+// Qwen4 builds it with grid-dependency control, and each CTA prefetches its
+// weight tiles before its wait (`qwen4_weight_prefetch.cuh`).
 
 #include <cute/tensor.hpp>
 #include <cutlass/cutlass.h>
@@ -23,6 +26,7 @@
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
 
 #include "eidola_kernel.cuh"
+#include "qwen4_weight_prefetch.cuh"
 
 #if !defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
 #error "the BF16 GEMM needs a tcgen05 target (sm_100a, sm_103a, or sm_100f)"
@@ -77,6 +81,7 @@ extern "C" __global__ void __launch_bounds__(EidolaBf16GemmBf16::MaxThreadsPerBl
                                              EidolaBf16GemmBf16::MinBlocksPerMultiprocessor)
     eidola_cutlass_bf16_gemm_bf16(CUTLASS_GRID_CONSTANT EidolaBf16GemmBf16::Params const params) {
   extern __shared__ char smem[];
+  q4w::prefetch_weight<EidolaBf16GemmBf16>(params);
   EidolaBf16GemmBf16 op;
   op(params, smem);
 }

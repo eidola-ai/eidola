@@ -42,6 +42,11 @@ struct Fast {
 /// it is a programmatic dependent launch ([`Gemm::dependent_from_module`]).
 pub const BF16_IMAGE: &str = "qwen4_cutlass_bf16_gemm";
 
+/// [`BF16_IMAGE`]'s f32 kernel without the weight prefetch ahead of its grid-dependency
+/// wait (`qwen4_weight_prefetch.cuh`): no step launches it; the tests hold it equal to
+/// the prefetching entry and the kernel bench times the two side by side.
+pub const BF16_UNPREFETCHED_ENTRY: &str = "eidola_cutlass_bf16_gemm_f32_unprefetched";
+
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
 pub const DEPENDENT_IMAGES: [&str; 6] = [

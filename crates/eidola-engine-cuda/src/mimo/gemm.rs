@@ -623,7 +623,18 @@ impl Gemm {
         module: &KernelModule,
         image: &str,
     ) -> Result<Gemm> {
-        let (_, entry) = kind.kernel();
+        Self::dependent_from_entry(kind, module, image, kind.kernel().1)
+    }
+
+    /// [`Gemm::dependent_from_module`] at `entry` of `image`, another entry of the same
+    /// instance (Qwen4's BF16 build carries its kernel without the weight prefetch beside
+    /// it, for the tests and the bench).
+    pub fn dependent_from_entry(
+        kind: GemmKind,
+        module: &KernelModule,
+        image: &str,
+        entry: &str,
+    ) -> Result<Gemm> {
         module.expect_waits()?;
         let kernel = module.bound_kernel(image, entry)?;
         if kernel.meta().params_bytes as usize != PARAMS_BYTES {

@@ -118,11 +118,11 @@
   "inputs": [
     {
       "path": "csrc/cutlass_bf16_gemm.cu",
-      "sha256": "202854c0dae292662ed5f5c9ebc7cac30c3b3ec280fff48d499ef35518765c5e"
+      "sha256": "0bc077fc8f4e28984233371a8e808f3537e005c723ff0ea72ac0214864988d73"
     },
     {
       "path": "csrc/cutlass_bf16_gemm_bf16out.cu",
-      "sha256": "f8d3fe61b28c16018fc6e9f1562513dac323bb1f4788584fd2e6b49d0991d056"
+      "sha256": "bea564bfa606f23888c079e2ae1298ea6515f40900cfc535d9c347dec17ff7c7"
     },
     {
       "path": "csrc/cutlass_fp8_blockwise_gemm.cu",
@@ -289,6 +289,10 @@
       "sha256": "7912d07802f9a39524fc361ddbaccd1bddfc17ee0dc975b072d0db2b30ec7a20"
     },
     {
+      "path": "csrc/qwen4_weight_prefetch.cuh",
+      "sha256": "84bd205e93a36bcf23ba1a784f5217236c5b7415547dd34c82b25ff2b9ebae66"
+    },
+    {
       "path": "csrc/qwen_abi.cuh",
       "sha256": "0e468e886536348980308935206b8397292453527db1b500e16183c09b41eb7a"
     },
@@ -431,8 +435,8 @@
       "source": "csrc/cutlass_bf16_gemm_bf16out.cu",
       "profile": "cutlass_pdl",
       "file": "cubin/cutlass_bf16_gemm_bf16out.sm_100a.cubin",
-      "sha256": "33295121dfb2fea746f240d00be6074288ded7c62ff6b5086d9e1730f07723bf",
-      "size": 67192,
+      "sha256": "93b3c3a089454f7764311e2bdd15f440760e3e8b3b3da7f04ceb704cf7e7ce6d",
+      "size": 70856,
       "entries": [
         {
           "symbol": "eidola_cutlass_bf16_gemm_bf16",
@@ -459,8 +463,8 @@
       "source": "csrc/cutlass_bf16_gemm_bf16out.cu",
       "profile": "cutlass_pdl",
       "file": "cubin/cutlass_bf16_gemm_bf16out.sm_100f.cubin",
-      "sha256": "a9b19509028d9070a565b5b2da872db9e7fc813a2fb6bb7dff9f8f0235c272fc",
-      "size": 67192,
+      "sha256": "4a8869990998e4c160396c9a003c803de1c47f30614f8ef9cb5a616709a33383",
+      "size": 70856,
       "entries": [
         {
           "symbol": "eidola_cutlass_bf16_gemm_bf16",
@@ -487,8 +491,8 @@
       "source": "csrc/cutlass_bf16_gemm_bf16out.cu",
       "profile": "cutlass_pdl",
       "file": "cubin/cutlass_bf16_gemm_bf16out.sm_103a.cubin",
-      "sha256": "8d7e3c6a54356db0055a0ae6c635355db5fbec3d50df27c9b0dec4a6b29f0718",
-      "size": 67192,
+      "sha256": "29061fd4b535e8b7e4962355119c6affe86e4dedd3c53d21aea57c49c4482828",
+      "size": 70856,
       "entries": [
         {
           "symbol": "eidola_cutlass_bf16_gemm_bf16",
@@ -3230,26 +3234,32 @@
       "source": "csrc/cutlass_bf16_gemm.cu",
       "profile": "cutlass_pdl",
       "file": "cubin/qwen4_cutlass_bf16_gemm.sm_100a.cubin",
-      "sha256": "0c65c131fcf74a2d2f56813c7b59fe2397015bf75122fc807f246a42556f136b",
-      "size": 65968,
+      "sha256": "24a40591bedf241bfc415aa707f8b1bd11dd4c616d12a77e8bb1a6097367ff61",
+      "size": 129752,
       "entries": [
         {
           "symbol": "eidola_cutlass_bf16_gemm_f32",
           "demangled": "eidola_cutlass_bf16_gemm_f32",
           "meta": "eidola_cutlass_bf16_gemm_f32_meta"
+        },
+        {
+          "symbol": "eidola_cutlass_bf16_gemm_f32_unprefetched",
+          "demangled": "eidola_cutlass_bf16_gemm_f32_unprefetched",
+          "meta": "eidola_cutlass_bf16_gemm_f32_unprefetched_meta"
         }
       ],
       "meta": [
-        "eidola_cutlass_bf16_gemm_f32_meta"
+        "eidola_cutlass_bf16_gemm_f32_meta",
+        "eidola_cutlass_bf16_gemm_f32_unprefetched_meta"
       ],
       "mma_sass": {
-        "UTCATOMSWS": 3,
-        "UTCBAR": 2,
-        "UTCHMMA": 4
+        "UTCATOMSWS": 6,
+        "UTCBAR": 4,
+        "UTCHMMA": 8
       },
       "grid_sass": {
-        "ACQBULK": 2,
-        "PREEXIT": 1
+        "ACQBULK": 4,
+        "PREEXIT": 2
       }
     },
     {
@@ -3258,26 +3268,32 @@
       "source": "csrc/cutlass_bf16_gemm.cu",
       "profile": "cutlass_pdl",
       "file": "cubin/qwen4_cutlass_bf16_gemm.sm_100f.cubin",
-      "sha256": "fc2da3a812aa55239fe14086c8ff0010550ed48cfefd71c6effc0d94676d977c",
-      "size": 65968,
+      "sha256": "ad2d6c017c4a79b79b79d270a1e8cd0257608dafb1e9cf0cc8800c8b3aa46e55",
+      "size": 129752,
       "entries": [
         {
           "symbol": "eidola_cutlass_bf16_gemm_f32",
           "demangled": "eidola_cutlass_bf16_gemm_f32",
           "meta": "eidola_cutlass_bf16_gemm_f32_meta"
+        },
+        {
+          "symbol": "eidola_cutlass_bf16_gemm_f32_unprefetched",
+          "demangled": "eidola_cutlass_bf16_gemm_f32_unprefetched",
+          "meta": "eidola_cutlass_bf16_gemm_f32_unprefetched_meta"
         }
       ],
       "meta": [
-        "eidola_cutlass_bf16_gemm_f32_meta"
+        "eidola_cutlass_bf16_gemm_f32_meta",
+        "eidola_cutlass_bf16_gemm_f32_unprefetched_meta"
       ],
       "mma_sass": {
-        "UTCATOMSWS": 3,
-        "UTCBAR": 2,
-        "UTCHMMA": 4
+        "UTCATOMSWS": 6,
+        "UTCBAR": 4,
+        "UTCHMMA": 8
       },
       "grid_sass": {
-        "ACQBULK": 2,
-        "PREEXIT": 1
+        "ACQBULK": 4,
+        "PREEXIT": 2
       }
     },
     {
@@ -3286,26 +3302,32 @@
       "source": "csrc/cutlass_bf16_gemm.cu",
       "profile": "cutlass_pdl",
       "file": "cubin/qwen4_cutlass_bf16_gemm.sm_103a.cubin",
-      "sha256": "5a679f4add4a6cd19b83e1eef352ecfa4cac1ef3c98b6461b7b9aefeb178d928",
-      "size": 65968,
+      "sha256": "823a512b2bcc226608a0584af0a74a322e538aa855ac182bf30926ba8bad1d55",
+      "size": 129752,
       "entries": [
         {
           "symbol": "eidola_cutlass_bf16_gemm_f32",
           "demangled": "eidola_cutlass_bf16_gemm_f32",
           "meta": "eidola_cutlass_bf16_gemm_f32_meta"
+        },
+        {
+          "symbol": "eidola_cutlass_bf16_gemm_f32_unprefetched",
+          "demangled": "eidola_cutlass_bf16_gemm_f32_unprefetched",
+          "meta": "eidola_cutlass_bf16_gemm_f32_unprefetched_meta"
         }
       ],
       "meta": [
-        "eidola_cutlass_bf16_gemm_f32_meta"
+        "eidola_cutlass_bf16_gemm_f32_meta",
+        "eidola_cutlass_bf16_gemm_f32_unprefetched_meta"
       ],
       "mma_sass": {
-        "UTCATOMSWS": 3,
-        "UTCBAR": 2,
-        "UTCHMMA": 4
+        "UTCATOMSWS": 6,
+        "UTCBAR": 4,
+        "UTCHMMA": 8
       },
       "grid_sass": {
-        "ACQBULK": 2,
-        "PREEXIT": 1
+        "ACQBULK": 4,
+        "PREEXIT": 2
       }
     },
     {
@@ -5141,8 +5163,8 @@
     {
       "name": "cutlass_bf16_gemm_bf16out",
       "file": "fatbin/cutlass_bf16_gemm_bf16out.fatbin",
-      "sha256": "d26a4660c19009e671152da53e57608f7eaa51740fa0fbc4a653a9fd01004e72",
-      "size": 134616,
+      "sha256": "7be813339eeab9e292c03b6904cdec82287612c248bd726d57e10c06c923ea84",
+      "size": 141944,
       "archs": [
         "sm_100a",
         "sm_103a"
@@ -5341,8 +5363,8 @@
     {
       "name": "qwen4_cutlass_bf16_gemm",
       "file": "fatbin/qwen4_cutlass_bf16_gemm.fatbin",
-      "sha256": "bf1ba8f8a2854bcd42726b20646b63e5ac17d5aa04a413555403c0409d3c02d2",
-      "size": 132168,
+      "sha256": "f2f8e888810650244e338fd849347010e4be9971c755f2110951227c5ba8ae99",
+      "size": 259736,
       "archs": [
         "sm_100a",
         "sm_103a"

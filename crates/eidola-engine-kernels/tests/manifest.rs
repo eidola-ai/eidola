@@ -760,6 +760,36 @@ fn the_mma_probe_spans_both_tensor_core_paths() {
     }
 }
 
+/// Qwen4's build of the f32 BF16 GEMM carries, beside its entry (which prefetches each
+/// CTA's weight before the grid-dependency wait), the same kernel without the prefetch,
+/// for the tests and the bench; the shared build is the one entry, as Qwen3.8 and MiMo
+/// load it.
+#[test]
+fn the_qwen4_bf16_build_carries_its_unprefetched_entry() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        for (name, entries) in [
+            (
+                "qwen4_cutlass_bf16_gemm",
+                &[
+                    "eidola_cutlass_bf16_gemm_f32",
+                    "eidola_cutlass_bf16_gemm_f32_unprefetched",
+                ][..],
+            ),
+            ("cutlass_bf16_gemm", &["eidola_cutlass_bf16_gemm_f32"][..]),
+            (
+                "cutlass_bf16_gemm_bf16out",
+                &["eidola_cutlass_bf16_gemm_bf16"][..],
+            ),
+        ] {
+            let cubin = manifest.cubin(name, arch).expect("cubin");
+            let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+            symbols.sort_unstable();
+            assert_eq!(symbols, entries, "{name} {arch}");
+        }
+    }
+}
+
 /// The images `eidola-engine-cuda` launches as programmatic dependent launches (Qwen4's
 /// own and its CUTLASS instances, `cutlass_pdl` builds) wait on the grids before them in
 /// every target; the CUTLASS images Qwen4 shares with Qwen3.8 and MiMo, launched plainly,
