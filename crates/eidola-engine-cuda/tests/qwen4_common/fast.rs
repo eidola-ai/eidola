@@ -28,7 +28,8 @@ impl<D: Qwen4Device> Solo<D> {
     pub fn new(model: &Arc<Qwen4Model>, dev: D, k: u32, sched: SchedulerConfig) -> Self {
         let mut cfg = cuda_config_for(&Geometry::plain(k), model);
         cfg.record = false;
-        let ex = Qwen4CudaExecutor::new(dev, model, cfg).expect("the executor");
+        let mut ex = Qwen4CudaExecutor::new(dev, model, cfg).expect("the executor");
+        on_thread_path(&mut ex);
         Solo {
             eng: Engine::new(ex, sched).expect("a valid configuration"),
             now: 0,
@@ -42,10 +43,12 @@ impl<D: Qwen4Device> Solo<D> {
     }
 
     pub fn step(&mut self) {
+        let before = rung_steps(self.eng.executor());
         for e in self.eng.step(self.now).expect("step") {
             self.outputs.entry(e.id).or_default().extend(&e.tokens);
         }
         self.now += 1;
+        count_rung_steps(self.eng.executor(), before);
         scan(self.eng.kv(), self.eng.executor());
     }
 

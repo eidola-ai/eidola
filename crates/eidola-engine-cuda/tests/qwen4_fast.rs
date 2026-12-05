@@ -1,7 +1,8 @@
 //! The Qwen4 CUDA executor in its fast profile on a GPU, over the fixture widened to the
 //! fast attention's head width: one greedy request's tokens the same whatever shares its
 //! batch, however chunked, with a cache hit or without, at every draft width and after an
-//! idle scrub, the memory scan after every step (`qwen4_common::fast`). Skipped, saying
+//! idle scrub, the memory scan after every step (`qwen4_common::fast`); eagerly and with
+//! uniform decode steps padded to their rungs. Skipped, saying
 //! why, without a device or `EIDOLA_ENGINE_KERNELS_DIR`.
 
 mod qwen4_common;
@@ -9,6 +10,7 @@ mod qwen4_common;
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
+use eidola_engine_cuda::qwen4::executor::DecodePath;
 use qwen4_common::fast;
 
 fn device(dir: &str) -> CudaDevice {
@@ -36,4 +38,12 @@ fn qwen4_fast_invariance_on_the_device() {
     eprintln!("ok      batch_chunk_and_width");
     fast::hits_and_scrubs(&make);
     eprintln!("ok      hits_and_scrubs");
+    // Uniform decode steps padded to their rungs and launched directly: the launches a
+    // rung's graph will hold once no launch reads back to the host.
+    let n = qwen4_common::pair::on_path(DecodePath::Direct, || {
+        fast::batch_chunk_and_width(&make);
+        fast::hits_and_scrubs(&make);
+    });
+    assert!(n > 0, "no step ran on a rung");
+    eprintln!("ok      the same on rungs, directly ({n} rung steps)");
 }

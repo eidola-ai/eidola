@@ -25,7 +25,7 @@ use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use eidola_engine_cuda::qwen::host::{HostDevice, HostLaunch};
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
 use eidola_engine_cuda::qwen4::executor::{
-    Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
+    CudaGraphs, DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
 };
 use eidola_engine_model::qwen4::{Qwen4Model, load_reference};
 
@@ -375,8 +375,43 @@ pub fn cuda_config_for(g: &Geometry, model: &Qwen4Model) -> Qwen4CudaExecutorCon
         sampleable_vocab_size: SAMPLEABLE,
         strategy: g.strategy,
         bf16_splits: splits_of(model),
+        graphs: CudaGraphs::Off,
         record: true,
     }
+}
+
+thread_local! {
+    static PATH: std::cell::Cell<DecodePath> = const { std::cell::Cell::new(DecodePath::Eager) };
+    static RUNG_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with every device executor this thread's harnesses build taking uniform
+/// decode steps by `path`, and every step that fits a rung held to running on it; the
+/// steps that ran on a rung.
+pub fn on_path(path: DecodePath, f: impl FnOnce()) -> u64 {
+    PATH.set(path);
+    RUNG_STEPS.set(0);
+    f();
+    PATH.set(DecodePath::Eager);
+    RUNG_STEPS.get()
+}
+
+/// The executor on this thread's decode path ([`on_path`]).
+pub fn on_thread_path<D: Qwen4Device>(ex: &mut Qwen4CudaExecutor<D>) {
+    ex.set_decode_path(PATH.get()).expect("the decode path");
+}
+
+/// After a step of `ex`: no step that fit a rung ran eagerly, and the rung steps counted.
+pub fn count_rung_steps<D: Qwen4Device>(ex: &Qwen4CudaExecutor<D>, before: u64) {
+    assert_eq!(ex.rung_misfits(), 0, "a step fit a rung but ran eagerly");
+    let s = ex.decode_stats();
+    RUNG_STEPS.set(RUNG_STEPS.get() + s.direct + s.replay - before);
+}
+
+/// Steps `ex` ran on a rung so far.
+pub fn rung_steps<D: Qwen4Device>(ex: &Qwen4CudaExecutor<D>) -> u64 {
+    let s = ex.decode_stats();
+    s.direct + s.replay
 }
 
 /// Split shapes for the tiny model's projections, so that its fast plans read split
@@ -481,7 +516,9 @@ impl<D: Qwen4Device> Executor for Pair<D> {
         let mut s = step.clone();
         s.return_logits = true;
         let a = self.cpu.execute(&s)?;
+        let before = rung_steps(&self.cuda);
         let b = self.cuda.execute(&s)?;
+        count_rung_steps(&self.cuda, before);
         let n = self.steps;
         assert_eq!(a.num_tokens, b.num_tokens, "step {n}: token counts");
         assert_eq!(a.tokens, b.tokens, "step {n}: tokens");
@@ -593,7 +630,8 @@ impl<D: Qwen4Device> Harness<D> {
         sched: SchedulerConfig,
     ) -> Self {
         let cpu = Qwen4CpuExecutor::new(model.clone(), cpu);
-        let cuda = Qwen4CudaExecutor::new(dev, &model, cuda).expect("the executor");
+        let mut cuda = Qwen4CudaExecutor::new(dev, &model, cuda).expect("the executor");
+        on_thread_path(&mut cuda);
         assert_eq!(
             cpu.spec(),
             cuda.spec(),

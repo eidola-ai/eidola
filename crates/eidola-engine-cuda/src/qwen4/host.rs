@@ -342,6 +342,9 @@ impl Qwen4Kernels for HostDevice {
             Ok(())
         })
     }
+    fn q4_graphs(&self) -> bool {
+        true
+    }
     unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()> {
         if self.record(p, |d, p| unsafe { d.q4_attend_pages(p) }) {
             return Ok(());

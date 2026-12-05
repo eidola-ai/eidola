@@ -79,6 +79,9 @@ pub trait Qwen4Kernels {
     unsafe fn q4_fa2(&self, a: &ListAttnArgs) -> Result<()>;
     /// The exact profile's attention over the queries' lists ([`PagesAttnArgs`]).
     unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()>;
+    /// Whether a graph captured over the executor's launches replays them: no launch
+    /// reads anything back to the host.
+    fn q4_graphs(&self) -> bool;
 }
 
 /// A device the Qwen4 executor runs on.

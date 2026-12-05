@@ -257,6 +257,11 @@ impl Qwen4Kernels for CudaDevice {
     }
     /// The pages read back (the stream drained), every chunk of rows' keys and values
     /// gathered into the scratch pool in list order, and the exact core over it.
+    /// Not yet: the list pages, the exact attention's gather and the grouped GEMM's
+    /// arrays are read back to the host here, until their device kernels land.
+    fn q4_graphs(&self) -> bool {
+        false
+    }
     unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()> {
         let rows = p.rows as usize;
         let indptr = self.read_words(p.indptr, rows + 1)?;

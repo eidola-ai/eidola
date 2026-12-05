@@ -7,6 +7,7 @@
 
 mod qwen4_common;
 
+use eidola_engine_cuda::qwen4::executor::DecodePath;
 use qwen4_common::{pair, scenarios};
 
 #[test]
@@ -71,34 +72,85 @@ fn fast_profile_invariance_on_the_host() {
 }
 
 /// Steady decode steps never drain the device: every table goes up in stream order and
-/// the drafts stay on the device, so the only wait is the read-back's.
+/// the drafts stay on the device, so the only wait is the read-back's; on the eager path
+/// and replaying graphs alike. A rung's graph is captured once and replayed by every
+/// later step on it.
 #[test]
 fn steady_decode_steps_do_not_drain_the_device() {
     if let Some(lib) = qwen4_common::library() {
-        let dev = pair::host_device(lib);
-        let counters = dev.counters();
-        let mut h = pair::Harness::new(dev, &pair::Geometry::plain(3), pair::sched(256, true));
-        let prompt = pair::TestRng(5).tokens(9, pair::VOCAB);
-        h.submit(pair::request(
-            1,
-            prompt,
-            eidola_engine::sampling::SamplingParams::greedy(),
-            40,
-            eidola_engine::engine::CacheScope::Private,
-        ));
-        for _ in 0..3 {
-            h.step();
-            h.now += 1;
+        for path in [DecodePath::Eager, DecodePath::Replay] {
+            pair::on_path(path, || {
+                let dev = pair::host_device(lib.clone());
+                let counters = dev.counters();
+                let mut h =
+                    pair::Harness::new(dev, &pair::Geometry::plain(3), pair::sched(256, true));
+                let prompt = pair::TestRng(5).tokens(9, pair::VOCAB);
+                h.submit(pair::request(
+                    1,
+                    prompt,
+                    eidola_engine::sampling::SamplingParams::greedy(),
+                    40,
+                    eidola_engine::engine::CacheScope::Private,
+                ));
+                for _ in 0..3 {
+                    h.step();
+                    h.now += 1;
+                }
+                let before = counters.synchronizes();
+                for _ in 0..5 {
+                    h.step();
+                    h.now += 1;
+                }
+                assert_eq!(
+                    counters.synchronizes(),
+                    before,
+                    "{path:?}: a decode step drained the device"
+                );
+                let ex = &h.pair().cuda;
+                if path == DecodePath::Replay {
+                    assert!(ex.decode_stats().replay >= 5, "{:?}", ex.decode_stats());
+                    assert_eq!(ex.graph_captures(), 1, "the rung captured again");
+                }
+            });
         }
-        let before = counters.synchronizes();
-        for _ in 0..5 {
-            h.step();
-            h.now += 1;
+    }
+}
+
+/// Uniform decode steps padded to their rungs (padding rows on the pad slot, every list
+/// at the rung's reservation, the rung's own table), launched directly and replayed from
+/// the graphs the host device captures (its calls, run again with the arguments of the
+/// rung's first step): every scenario equals the reference executor's, and no step that
+/// fits a rung runs eagerly.
+#[test]
+fn rung_steps_match_the_reference() {
+    if let Some(lib) = qwen4_common::library() {
+        let mk = || pair::host_device(lib.clone());
+        for path in [DecodePath::Direct, DecodePath::Replay] {
+            let n = pair::on_path(path, || {
+                scenarios::chunkings(&mk);
+                scenarios::drafts_across_flushes(&mk);
+                scenarios::past_the_budget(&mk);
+                scenarios::hits_and_pressure(&mk);
+            });
+            assert!(n >= 100, "{path:?}: {n} rung steps");
         }
-        assert_eq!(
-            counters.synchronizes(),
-            before,
-            "a decode step drained the device"
-        );
+    }
+}
+
+/// [`rung_steps_match_the_reference`] on the planning fast device (FA2 over each rung's
+/// reservation), replaying; and the fast profile's invariance scenarios replaying.
+#[test]
+fn fast_rung_steps_match_the_reference() {
+    if let Some(lib) = qwen4_common::library() {
+        let mk = || pair::host_device_fast(lib.clone());
+        let n = pair::on_path(DecodePath::Replay, || {
+            scenarios::chunkings(&mk);
+            scenarios::drafts_across_flushes(&mk);
+            scenarios::past_the_budget(&mk);
+            scenarios::hits_and_pressure(&mk);
+            qwen4_common::fast::batch_chunk_and_width(&mk);
+            qwen4_common::fast::hits_and_scrubs(&mk);
+        });
+        assert!(n >= 500, "{n} rung steps");
     }
 }

@@ -210,9 +210,11 @@ pub(super) enum B {
     /// The pass table and the attention's gather table.
     Tb,
     Tl,
+    /// The rows a padded list's inert copies copy onto themselves ([`Item::pad`]).
+    Pad,
 }
 
-const BUFFERS: usize = B::Tl as usize + 1;
+const BUFFERS: usize = B::Pad as usize + 1;
 
 /// Table parts in the ring start at multiples of this many bytes.
 const TABLE_ALIGN: usize = 256;
@@ -233,6 +235,25 @@ pub(super) struct Need {
     pub close: usize,
     pub samples: usize,
     pub drafting: usize,
+    /// Inert copies in a padded list.
+    pub pad: usize,
+}
+
+impl Need {
+    /// Each field the larger of the two.
+    pub(super) fn max(self, o: Need) -> Need {
+        Need {
+            rows: self.rows.max(o.rows),
+            staged: self.staged.max(o.staged),
+            conv_rows: self.conv_rows.max(o.conv_rows),
+            ng_rows: self.ng_rows.max(o.ng_rows),
+            head: self.head.max(o.head),
+            close: self.close.max(o.close),
+            samples: self.samples.max(o.samples),
+            drafting: self.drafting.max(o.drafting),
+            pad: self.pad.max(o.pad),
+        }
+    }
 }
 
 /// The scratch.
@@ -243,6 +264,9 @@ pub(super) struct Scratch {
     constants: bool,
     /// The first free byte of the table ring [`B::Tb`].
     table_at: usize,
+    /// Counts the buffers' moves: a graph captured at another count names a buffer that
+    /// has moved.
+    pub(super) generation: u64,
 }
 
 impl Scratch {
@@ -253,6 +277,7 @@ impl Scratch {
                 .collect::<Result<_>>()?,
             constants: false,
             table_at: 0,
+            generation: 0,
         })
     }
 
@@ -271,14 +296,14 @@ impl Scratch {
 }
 
 /// An array of a table: its first word and its length in elements.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Arr {
     pub at: usize,
     pub len: usize,
 }
 
 /// A copy launch's item arrays in a table.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ItemsAt {
     pub src_buf: Arr,
     pub src_row: Arr,
@@ -301,6 +326,18 @@ impl Item {
             dst: (db, dr),
         }
     }
+
+    /// The inert item `i` of a padded list: row `i` of [`B::Pad`] onto itself, a row no
+    /// other item names.
+    pub fn pad(i: usize) -> Item {
+        let i = n32(i);
+        Item::new(buf::PAD, i, buf::PAD, i)
+    }
+}
+
+/// A list past what its rung reserves: the step runs eagerly.
+pub(super) fn past_cap(what: &str, n: usize, cap: usize) -> CudaError {
+    CudaError::new(format!("a rung's {what}: {n} past its {cap}"))
 }
 
 /// A copy group of a launch: its items, its width in words, its buffers (address, rows).
@@ -326,6 +363,37 @@ impl Words {
         }
         self.w.extend(words);
         Arr { at, len: v.len() }
+    }
+
+    /// `v`, then (to `cap`, when given) zeros.
+    pub fn pod_to<T: Copy + Default>(
+        &mut self,
+        v: &[T],
+        cap: Option<usize>,
+        what: &str,
+    ) -> Result<Arr> {
+        let Some(cap) = cap else {
+            return Ok(self.pod(v));
+        };
+        if v.len() > cap {
+            return Err(past_cap(what, v.len(), cap));
+        }
+        let mut p = v.to_vec();
+        p.resize(cap, T::default());
+        Ok(self.pod(&p))
+    }
+
+    /// `it`, then (to `cap`, when given) inert items ([`Item::pad`]).
+    pub fn items_to(&mut self, it: &[Item], cap: Option<usize>, what: &str) -> Result<ItemsAt> {
+        let Some(cap) = cap else {
+            return Ok(self.items(it));
+        };
+        if it.len() > cap {
+            return Err(past_cap(what, it.len(), cap));
+        }
+        let mut p = it.to_vec();
+        p.extend((it.len()..cap).map(Item::pad));
+        Ok(self.items(&p))
     }
 
     pub fn items(&mut self, it: &[Item]) -> ItemsAt {
@@ -381,11 +449,13 @@ pub(super) mod buf {
     /// Words: the drafts' lanes, a pass's table.
     pub const L_LANES: u32 = 0;
     pub const L_TABLE: u32 = 1;
+    /// Every copy launch's last buffer: the pad rows ([`super::B::Pad`]).
+    pub const PAD: u32 = 7;
 }
 
 /// A sparse-attention layer's per-row arrays in a pass table, and what the host keeps to
 /// gather the rows' selections.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct AttnAt {
     /// RoPE positions, KV targets, the raw keys' positions (where they are stored), the
     /// indexer's positions (entries).
@@ -404,9 +474,7 @@ pub(super) struct AttnAt {
     pub ctab: Arr,
     pub cpos: Arr,
     pub close: usize,
-    /// Per row: its slot and its entry; a key at entry `x` is at position `x + key_off`.
-    pub slots: Vec<Slot>,
-    pub entries: Vec<u32>,
+    /// A key at entry `x` is at position `x + key_off`.
     pub key_off: u32,
     /// Each row's KV blocks `[rows, kv_table_width]`, and the rows' lists as pages.
     pub kv: Arr,
@@ -416,7 +484,7 @@ pub(super) struct AttnAt {
 /// The rows' lists as pages in a pass table: the page size, where each row's pages
 /// start, the pages (written by each layer from its selection), each row's last page's
 /// positions; in the fast profile, the rest of the FA2 pass over them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ListAt {
     pub page_size: u32,
     pub indptr: Arr,
@@ -427,7 +495,7 @@ pub(super) struct ListAt {
 
 /// The fast attention's FA2 pass (a `PaddedPass`, one request a row, whose page arrays
 /// are the [`ListAt`]'s): its reservation, the first row its merge writes, its arrays.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Fa2ListAt {
     pub caps: PassCaps,
     pub out_row: u32,
@@ -442,7 +510,7 @@ pub(super) struct Fa2ListAt {
 }
 
 /// A target pass's arrays.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TargetAt {
     pub rows: usize,
     pub tokens: Arr,
@@ -467,7 +535,7 @@ pub(super) struct TargetAt {
 }
 
 /// A drafter pass's arrays.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct DrafterAt {
     pub rows: usize,
     pub tokens: Arr,
@@ -483,7 +551,7 @@ pub(super) struct DrafterAt {
 }
 
 /// A step's sampling arrays.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SampleAt {
     pub plain: Arr,
     pub targets: Arr,
@@ -650,12 +718,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             (B::Sink, fast * d.q_heads as usize * 4),
             (B::Tb, 0),
             (B::Tl, exact * late_words(chunk, lcap) * 4),
+            (B::Pad, n.pad * self.copy_width_max() * 4),
         ];
         for (b, bytes) in sizes {
-            if self.scratch.bufs[b as usize].ensure(&self.dev, bytes)?
-                && matches!(b, B::Ones | B::Sink)
-            {
-                self.scratch.constants = false;
+            if self.scratch.bufs[b as usize].ensure(&self.dev, bytes)? {
+                self.scratch.generation += 1;
+                if matches!(b, B::Ones | B::Sink) {
+                    self.scratch.constants = false;
+                }
             }
         }
         if !self.scratch.constants {
@@ -751,11 +821,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 items: n32(at.items),
                 ..CopyGroup::default()
             };
-            assert!(bufs.len() <= COPY_BUFFERS);
+            assert!(bufs.len() < COPY_BUFFERS);
             for (i, &(addr, rows)) in bufs.iter().enumerate() {
                 g.buf[i] = addr;
                 g.rows[i] = rows;
             }
+            let pad = buf::PAD as usize;
+            g.buf[pad] = self.s(B::Pad);
+            g.rows[pad] = Self::rows_of(self.buf_bytes(B::Pad), width * 4);
             p.groups += 1;
         }
         if p.groups == 0 {
@@ -772,6 +845,22 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             (tb, words as u64),
         ];
         self.copy_groups(tb, &[(it, 1, &bufs)])
+    }
+
+    /// The widest copy group's row, in words.
+    fn copy_width_max(&self) -> usize {
+        let d = &self.dims;
+        [
+            d.conv_dim() as usize,
+            d.sw() as usize,
+            d.value_dim() as usize,
+            2 * d.v_heads as usize,
+            d.hidden as usize,
+            d.ix_dim as usize,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(1)
     }
 
     fn rows_of(bytes: usize, row: usize) -> u64 {
@@ -1769,6 +1858,25 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         rows
     }
 
+    /// A slot's block table in `group`: the pad slot's maps every position to the pad
+    /// block.
+    fn table_of(&self, slot: Slot, group: usize) -> Vec<u32> {
+        if slot == self.pad_slot() {
+            let pads = pad_blocks(self.cfg.block_size, self.cfg.draft_tokens);
+            (0..n32(self.tables[0][group].len()))
+                .map(|j| {
+                    if j < pads {
+                        self.pad_block(j)
+                    } else {
+                        NULL_BLOCK
+                    }
+                })
+                .collect()
+        } else {
+            self.tables[slot as usize][group].clone()
+        }
+    }
+
     /// Blocks a row's KV table holds: every position a list can name, past the drafter's
     /// shift.
     pub(super) fn kv_table_width(&self) -> u32 {
@@ -1777,7 +1885,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// A slot's KV blocks in `group` ([`Self::kv_table_width`]), `-1` where none is mapped.
     pub(super) fn kv_table(&self, slot: Slot, group: usize) -> Vec<i32> {
-        let t = &self.tables[slot as usize][group];
+        let t = &self.table_of(slot, group);
         (0..self.kv_table_width() as usize)
             .map(|j| match t.get(j) {
                 Some(&b) if b != NULL_BLOCK => i32::try_from(b).expect("a block id"),
@@ -2034,7 +2142,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let g = self.dims.group;
         let bs = self.cfg.block_size;
         let per = bs / g;
-        let t = &self.tables[slot as usize][group];
+        let t = &self.table_of(slot, group);
         (0..self.dims.table_width())
             .map(|j| {
                 let pos = j * g;
