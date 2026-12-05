@@ -5,7 +5,7 @@
 //! body's `credentials` member (`eidola_common::spend_credentials`). Nothing
 //! here authenticates an account: the gateway serves none.
 
-use anonymous_credit_tokens::SpendProof;
+use anonymous_credits::p384::SpendProof;
 use eidola_common::refund_key::REFUND_KEY_BYTES;
 use eidola_common::spend_credentials::{
     ACT_L, CredentialWire, CredentialsError, DecodedCredential, decode_credentials,

@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use anonymous_credit_tokens::{IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar};
+use anonymous_credits::p384::{
+    IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar, scalar_from_digest,
+};
 use axum::Json;
 use axum::extract::State;
 use base64::Engine;
@@ -423,7 +425,7 @@ impl LiveSpends {
     pub fn serve(self: &Arc<Self>, act: &crate::auth::ActSpend) -> LiveSpend {
         let entry = (
             hex::encode(act.issuer_key_hash),
-            act.spend_proof.nullifier().as_bytes().to_vec(),
+            act.spend_proof.nullifier().to_bytes().to_vec(),
         );
         *self
             .0
@@ -482,8 +484,8 @@ const SEALED_REFUND_NONCE_LEN: usize = 12;
 ///
 /// Layout: `version (1) || nonce (12) || ciphertext || tag (16)`, the
 /// plaintext being `stage (1) || CBOR` ([`RefundStage`]). The ciphertext is
-/// exactly as long as that, and the CBOR is fixed-size (four 32-byte scalars
-/// and a 32-byte point), so the length says nothing, and a provisional token
+/// exactly as long as that, and the CBOR is fixed-size (four 48-byte scalars
+/// and a 49-byte point), so the length says nothing, and a provisional token
 /// and a final one are the same length.
 pub struct SealedRefundToken(Vec<u8>);
 
@@ -631,7 +633,7 @@ pub async fn store_sealed_refund(
     issuer_key_id: &str,
     refund_cbor: &[u8],
 ) -> Result<(), ServerError> {
-    let nullifier = act.spend_proof.nullifier().as_bytes().to_vec();
+    let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
     let sealed = seal_refund_token(
         &act.refund_key,
         issuer_key_id,
@@ -695,7 +697,7 @@ pub async fn record_spends(
 ) -> Result<Option<Vec<SealedRefundToken>>, ServerError> {
     let nullifiers: Vec<Vec<u8>> = inputs
         .iter()
-        .map(|(act, _)| act.spend_proof.nullifier().as_bytes().to_vec())
+        .map(|(act, _)| act.spend_proof.nullifier().to_bytes().to_vec())
         .collect();
     let sealed = inputs
         .iter()
@@ -845,11 +847,11 @@ pub fn compute_request_context(key_hash: &[u8; 32]) -> Vec<u8> {
     ctx
 }
 
-/// Hash request_context bytes to a Scalar for use as the `ctx` parameter
-/// in ACT cryptographic operations.
+/// The `ctx` scalar of ACT operations under a key: the SHA-256 digest of its
+/// request_context bytes, read as a big-endian integer (always below the
+/// P-384 group order, so distinct digests give distinct scalars).
 pub fn request_context_to_scalar(request_context: &[u8]) -> Scalar {
-    let hash: [u8; 32] = Sha256::digest(request_context).into();
-    Scalar::from_bytes_mod_order(hash)
+    scalar_from_digest(&Sha256::digest(request_context).into())
 }
 
 /// Serialize a TokenChallenge structure.
@@ -1226,7 +1228,7 @@ fn verify_and_refund(
     key: &DecryptedIssuerKey,
     act: &crate::auth::ActSpend,
     t: Scalar,
-) -> Result<anonymous_credit_tokens::Refund, anonymous_credit_tokens::ErrorCode> {
+) -> Result<anonymous_credits::p384::Refund, anonymous_credits::p384::ErrorCode> {
     #[cfg(test)]
     verification_count::record(&act.spend_proof);
     key.secret_key
@@ -1282,7 +1284,7 @@ pub struct SignedRefund {
 impl SignedRefund {
     fn encode(
         act: &crate::auth::ActSpend,
-        refund: anonymous_credit_tokens::Refund,
+        refund: anonymous_credits::p384::Refund,
     ) -> Result<Self, ServerError> {
         let cbor = refund
             .to_cbor()
@@ -1314,7 +1316,7 @@ pub fn verify_and_sign_refused_refund(
     check_presented_context(key, act)?;
     // A charge that does not fit the credential's `L` bits (`ACT_L`) is no
     // valid proof's, and is refused unverified like one.
-    let share = anonymous_credit_tokens::scalar_to_credit::<ACT_L>(&act.spend_proof.charge())
+    let share = anonymous_credits::p384::scalar_to_credit::<ACT_L>(&act.spend_proof.charge())
         .map_err(|_| invalid_spend_proof())?;
     let t = credit_to_scalar::<ACT_L>(share - eidola_common::pricing::refused_charge(share))
         .map_err(|_| invalid_spend_proof())?;
@@ -1356,10 +1358,10 @@ pub(crate) mod verification_count {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    use anonymous_credit_tokens::SpendProof;
+    use anonymous_credits::p384::SpendProof;
 
-    fn counts() -> &'static Mutex<HashMap<[u8; 32], usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
+    fn counts() -> &'static Mutex<HashMap<Vec<u8>, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<Vec<u8>, usize>>> = OnceLock::new();
         COUNTS.get_or_init(Default::default)
     }
 
@@ -1367,7 +1369,7 @@ pub(crate) mod verification_count {
         *counts()
             .lock()
             .unwrap()
-            .entry(proof.nullifier().to_bytes())
+            .entry(proof.nullifier().to_bytes().to_vec())
             .or_default() += 1;
     }
 
@@ -1376,7 +1378,7 @@ pub(crate) mod verification_count {
         counts()
             .lock()
             .unwrap()
-            .get(&proof.nullifier().to_bytes())
+            .get(proof.nullifier().to_bytes().as_slice())
             .copied()
             .unwrap_or(0)
     }
@@ -1445,7 +1447,7 @@ pub fn spawn_key_rotation_task(
 pub struct IssuerKeyResponse {
     /// Issuer key ID: hex-encoded SHA-256(pkI_serialized).
     pub id: String,
-    /// Base64url-encoded CBOR public key (compressed Ristretto255 point).
+    /// Base64url-encoded CBOR public key (compressed SEC1 P-384 point).
     pub public_key: String,
     /// Domain separator used for parameter generation.
     pub domain_separator: String,
@@ -1861,7 +1863,7 @@ pub(crate) async fn recover_presented_refund(
     };
 
     let key_id = hex::encode(act.issuer_key_hash);
-    let nullifier_bytes = act.spend_proof.nullifier().as_bytes().to_vec();
+    let nullifier_bytes = act.spend_proof.nullifier().to_bytes().to_vec();
 
     // Check if the nullifier was already recorded (original request arrived).
     if let Some(sealed) = db::get_refund_token(&state.db_pool, &key_id, &nullifier_bytes).await? {
@@ -2348,7 +2350,7 @@ pub(crate) mod tests {
 
     // --- Key deadlines ---
 
-    use anonymous_credit_tokens::{CreditToken, PreIssuance, PublicKey, scalar_to_credit};
+    use anonymous_credits::p384::{CreditToken, PreIssuance, PublicKey, scalar_to_credit};
 
     const HOUR: Duration = Duration::from_secs(3600);
     pub(crate) const DAY: Duration = Duration::from_secs(86400);
@@ -2408,7 +2410,7 @@ pub(crate) mod tests {
         key: &DecryptedIssuerKey,
         credits: u128,
         charge: u128,
-    ) -> (crate::auth::ActSpend, anonymous_credit_tokens::PreRefund) {
+    ) -> (crate::auth::ActSpend, anonymous_credits::p384::PreRefund) {
         let token = credential(key, credits);
         let (spend_proof, pre_refund) = token
             .prove_spend::<ACT_L>(
@@ -2579,7 +2581,7 @@ pub(crate) mod tests {
         for at in [now, now + HOUR + Duration::from_secs(60)] {
             let (refund_cbor, key_id) = sign_refund(&cache, &act, 7, at).unwrap();
             assert_eq!(key_id, hex::encode(old_hash));
-            let refund = anonymous_credit_tokens::Refund::from_cbor(&refund_cbor).unwrap();
+            let refund = anonymous_credits::p384::Refund::from_cbor(&refund_cbor).unwrap();
             let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
             let token = pre_refund
                 .to_credit_token::<ACT_L>(&params, &act.spend_proof, &refund, &old_public)
@@ -2696,7 +2698,7 @@ pub(crate) mod tests {
 
     // --- Refund-token sealing ---
 
-    use anonymous_credit_tokens::{PreRefund, Refund, SpendProof};
+    use anonymous_credits::p384::{PreRefund, Refund, SpendProof};
 
     /// A real refund for a real spend: a credential of `credits`, spending
     /// `charge` and refunding `t`. Returns what the client holds (the spend
@@ -2764,7 +2766,7 @@ pub(crate) mod tests {
     fn a_sealed_refund_token_opens_to_the_token_the_client_completes() {
         let ck = client_key(7);
         let (sk, params, proof, prerefund, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
 
         let sealed = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
         let (stage, opened) = open_refund_token(&ck, KEY_ID, &nullifier, &sealed).unwrap();
@@ -2786,12 +2788,12 @@ pub(crate) mod tests {
     fn a_sealed_refund_token_opens_only_on_its_own_row() {
         let ck = client_key(7);
         let (_, _, proof, _, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let sealed = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
 
         // Moved to another nullifier under the same key.
         let (_, _, other_proof, _, _) = refund_fixture(1000, 300, 117);
-        let other_nullifier = other_proof.nullifier().as_bytes().to_vec();
+        let other_nullifier = other_proof.nullifier().to_bytes().to_vec();
         assert!(open_refund_token(&ck, KEY_ID, &other_nullifier, &sealed).is_none());
 
         // Moved to the same nullifier value under another issuer key.
@@ -2823,7 +2825,7 @@ pub(crate) mod tests {
         // As wide an amount as `L` allows, so its bytes are distinctive.
         let t: u128 = 0x89ab_cdef;
         let (_, _, proof, _, cbor) = refund_fixture((1 << ACT_L) - 1, t, t);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let t_bytes = credit_to_scalar::<ACT_L>(t).unwrap().to_bytes();
         // The bare token does carry the amount: that is what is being hidden.
         assert!(contains(&cbor, &t_bytes));
@@ -2840,7 +2842,7 @@ pub(crate) mod tests {
         let s0 = seal_refund_token(
             &ck,
             KEY_ID,
-            p0.nullifier().as_bytes(),
+            &p0.nullifier().to_bytes(),
             RefundStage::Final,
             &c0,
         )
@@ -2873,7 +2875,7 @@ pub(crate) mod tests {
     fn a_sealed_refund_token_opens_only_with_its_clients_key() {
         let ck = client_key(7);
         let (_, _, proof, _, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let sealed = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
 
         // A recovery presenting any other key opens nothing.
@@ -2894,7 +2896,7 @@ pub(crate) mod tests {
     fn a_refunds_stage_travels_inside_the_seal() {
         let ck = client_key(7);
         let (_, _, proof, _, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let provisional =
             seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Provisional, &cbor).unwrap();
         let final_ = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
@@ -2919,7 +2921,7 @@ pub(crate) mod tests {
         let hash = add_key(&mut keys, SystemTime::now() + DAY);
         let (act, _) = spend(&keys[&hash], 1000, 300);
         let key_id = hex::encode(act.issuer_key_hash);
-        let nullifier = act.spend_proof.nullifier().as_bytes().to_vec();
+        let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
         let live = Arc::new(LiveSpends::default());
         assert!(!live.is_live(&key_id, &nullifier));
         let first = Arc::new(live.serve(&act));
@@ -2980,7 +2982,7 @@ pub(crate) mod tests {
         );
 
         // Each successor's next spend reveals the same nullifier...
-        let next = |token: &anonymous_credit_tokens::CreditToken| {
+        let next = |token: &anonymous_credits::p384::CreditToken| {
             token
                 .prove_spend::<ACT_L>(&key.params, credit_to_scalar::<ACT_L>(10).unwrap(), OsRng)
                 .unwrap()
@@ -2991,8 +2993,8 @@ pub(crate) mod tests {
         // ...which is what the nullifier table refuses the second time
         // (`db::record_nullifier`: the `(issuer_key_id, value)` primary key).
         let mut recorded = std::collections::HashSet::new();
-        assert!(recorded.insert(next(&from_final).as_bytes().to_vec()));
-        assert!(!recorded.insert(next(&from_provisional).as_bytes().to_vec()));
+        assert!(recorded.insert(next(&from_final).to_bytes().to_vec()));
+        assert!(!recorded.insert(next(&from_provisional).to_bytes().to_vec()));
     }
 
     /// **No forks, for every input.** Each input of a two-input request is
@@ -3048,13 +3050,13 @@ pub(crate) mod tests {
             assert!(complete(&final_cbor, other).is_err());
             // The two successors of this input share one nullifier, which no
             // other input's successor has.
-            let next = |token: &anonymous_credit_tokens::CreditToken| {
+            let next = |token: &anonymous_credits::p384::CreditToken| {
                 token
                     .prove_spend::<ACT_L>(&key.params, Scalar::ZERO, OsRng)
                     .unwrap()
                     .0
                     .nullifier()
-                    .as_bytes()
+                    .to_bytes()
                     .to_vec()
             };
             assert_eq!(next(&from_provisional), next(&from_final));
@@ -3271,7 +3273,7 @@ pub(crate) mod tests {
         drop(settling);
 
         let key_id = hex::encode(hash);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while verification_count::of(&proof) < 2 || state.live_spends.is_live(&key_id, &nullifier) {
             assert!(
@@ -3406,7 +3408,7 @@ pub(crate) mod tests {
                     "SELECT 1 FROM nullifier WHERE issuer_key_id = $1 AND value = $2",
                     &[
                         &hex::encode(act.issuer_key_hash),
-                        &act.spend_proof.nullifier().as_bytes().to_vec(),
+                        &act.spend_proof.nullifier().to_bytes().to_vec(),
                     ],
                 )
                 .await
@@ -3728,7 +3730,7 @@ pub(crate) mod tests {
         };
         let ck = random_key();
         let (_, _, proof, _, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let sealed = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
         let row = sealed.as_bytes();
 
@@ -3866,7 +3868,7 @@ pub(crate) mod tests {
             let answer = &answer;
             async move { answer(proof, refund_key).await.map(|(refund, _)| refund) }
         };
-        let nullifier_of = |proof: &SpendProof<ACT_L>| proof.nullifier().as_bytes().to_vec();
+        let nullifier_of = |proof: &SpendProof<ACT_L>| proof.nullifier().to_bytes().to_vec();
         let client = pool.get().await.unwrap();
         let stored_row = async |nullifier: &[u8]| -> Vec<u8> {
             client
@@ -3882,7 +3884,7 @@ pub(crate) mod tests {
         };
 
         let (proof, prerefund) = spend(5_000, 3_000).await;
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let ck = client_key(7);
 
         // The original request never arrived: the refund of a refused request
@@ -4050,7 +4052,7 @@ pub(crate) mod tests {
         // Another spend whose row exists: the first row's sealed token copied
         // onto it, or a plaintext token, recovers nothing.
         let (other, _) = spend(1000, 50).await;
-        let other_nullifier = other.nullifier().as_bytes().to_vec();
+        let other_nullifier = other.nullifier().to_bytes().to_vec();
         let placeholder = seal_refund_token(
             &client_key(9),
             &key_id,
@@ -4301,7 +4303,7 @@ pub(crate) mod tests {
             let signed = verify_and_sign_refused_refund(&keys, &act, SystemTime::now()).unwrap();
             assert_eq!(verification_count::of(&act.spend_proof), 1);
             assert_eq!(signed.issuer_key_id, hex::encode(hash));
-            let refund = anonymous_credit_tokens::Refund::from_cbor(&signed.cbor).unwrap();
+            let refund = anonymous_credits::p384::Refund::from_cbor(&signed.cbor).unwrap();
             let next = pre_refund
                 .to_credit_token(
                     &key.params,
@@ -4513,7 +4515,7 @@ pub(crate) mod tests {
             assert_eq!(response.issuer_key_id, hex::encode(key_hash));
             assert_eq!(response.credits, 250);
 
-            let issuance = anonymous_credit_tokens::IssuanceResponse::from_cbor(
+            let issuance = anonymous_credits::p384::IssuanceResponse::from_cbor(
                 &URL_SAFE_NO_PAD.decode(&response.issuance_response).unwrap(),
             )
             .unwrap();
@@ -4539,7 +4541,7 @@ pub(crate) mod tests {
             let mut nullifiers = Vec::new();
             for _ in 0..2 {
                 let (result, _) = relayed(&state, relay(&cbor, authorization.clone())).await;
-                let issuance = anonymous_credit_tokens::IssuanceResponse::from_cbor(
+                let issuance = anonymous_credits::p384::IssuanceResponse::from_cbor(
                     &URL_SAFE_NO_PAD
                         .decode(result.unwrap().issuance_response)
                         .unwrap(),

@@ -165,15 +165,15 @@ COMMENT ON COLUMN issuer_key.id IS
     'to identify keys in Token structures and credential requests.';
 
 COMMENT ON COLUMN issuer_key.private_key_enc IS
-    'AES-256-GCM encrypted credential private key (Ristretto255 scalar), as '
+    'AES-256-GCM encrypted credential private key (P-384 scalar), as '
     'nonce || ciphertext+tag. Decrypted only inside the TEE at runtime. The '
     'encryption key is derived from CREDENTIAL_MASTER_KEY and the key id; the '
     'associated data binds the id, public key, domain separator, issue_from, '
     'issue_until and accept_until.';
 
 COMMENT ON COLUMN issuer_key.public_key IS
-    'Credential public key (compressed Ristretto255 point, 32 bytes). Served '
-    'to clients for credential verification.';
+    'Credential public key (CBOR byte string of a compressed SEC1 P-384 '
+    'point, 49 bytes). Served to clients for credential verification.';
 
 COMMENT ON COLUMN issuer_key.domain_separator IS
     'Full domain separator string, e.g., '
@@ -424,7 +424,7 @@ COMMENT ON COLUMN nullifier.issuer_key_id IS
     'Partitions the nullifier space for lifecycle management.';
 
 COMMENT ON COLUMN nullifier.value IS
-    'The raw nullifier scalar (32 bytes for Ristretto255). Revealed in the '
+    'The raw nullifier scalar (48 bytes, big-endian P-384). Revealed in the '
     'clear during the spend proof. Uniqueness within a key is enforced by '
     'the primary key — a duplicate insert fails, indicating a double-spend.';
 

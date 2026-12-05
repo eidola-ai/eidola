@@ -42,7 +42,7 @@ use rt::{SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use anonymous_credit_tokens::{
+use anonymous_credits::p384::{
     CreditToken, IssuanceResponse, Params, PreIssuance, PreRefund, PublicKey, Refund, SpendProof,
     credit_to_scalar, scalar_to_credit,
 };
@@ -5579,7 +5579,7 @@ impl Inner {
             };
             let (Ok(pre_issuance), Ok(issuance_request), Ok(public_key)) = (
                 PreIssuance::from_cbor(&row.data),
-                anonymous_credit_tokens::IssuanceRequest::from_cbor(&row.issuance_request),
+                anonymous_credits::p384::IssuanceRequest::from_cbor(&row.issuance_request),
                 PublicKey::from_cbor(&row.public_key_data),
             ) else {
                 continue;
@@ -23951,7 +23951,7 @@ struct PendingIssuanceRef<'a> {
     id: &'a str,
     issuer_key_id: &'a str,
     pre_issuance: Box<PreIssuance>,
-    issuance_request: Box<anonymous_credit_tokens::IssuanceRequest>,
+    issuance_request: Box<anonymous_credits::p384::IssuanceRequest>,
     request_cbor: &'a [u8],
     credits: i64,
     idempotency_key: &'a [u8; 32],
@@ -24253,17 +24253,16 @@ fn provision_delay(min: std::time::Duration, max: std::time::Duration) -> std::t
 }
 
 /// The request context every credential under the key `key_id` must carry:
-/// `SHA-256(issuer_name ‖ origin_info ‖ issuer_key_id)` reduced to a scalar,
-/// with the credential context empty, exactly as the server derives it.
-fn expected_request_context(key_id: &str) -> Result<anonymous_credit_tokens::Scalar, AppError> {
+/// `SHA-256(issuer_name ‖ origin_info ‖ issuer_key_id)` read as a big-endian
+/// scalar, with the credential context empty, exactly as the server derives it.
+fn expected_request_context(key_id: &str) -> Result<anonymous_credits::p384::Scalar, AppError> {
     let key_hash = hex_decode(key_id)?;
     let mut ctx = Vec::with_capacity(ISSUER_NAME.len() + ORIGIN_INFO.len() + key_hash.len());
     ctx.extend_from_slice(ISSUER_NAME.as_bytes());
     ctx.extend_from_slice(ORIGIN_INFO.as_bytes());
     ctx.extend_from_slice(&key_hash);
-    let digest: [u8; 32] = Sha256::digest(&ctx).into();
-    Ok(anonymous_credit_tokens::Scalar::from_bytes_mod_order(
-        digest,
+    Ok(anonymous_credits::p384::scalar_from_digest(
+        &Sha256::digest(&ctx).into(),
     ))
 }
 
@@ -24289,7 +24288,7 @@ fn check_issued_credential(
         });
     }
     let (probe, _) = token
-        .prove_spend::<ACT_L>(params, anonymous_credit_tokens::Scalar::ZERO, OsRng)
+        .prove_spend::<ACT_L>(params, anonymous_credits::p384::Scalar::ZERO, OsRng)
         .map_err(|e| AppError::Credential {
             message: format!("failed to check the issued credential: {e:?}"),
         })?;
@@ -24801,15 +24800,15 @@ mod tests {
     #[test]
     fn the_refund_recovery_key_is_rebuilt_from_the_stored_pre_refund() {
         let params = Params::new("eidola", "inference", "production", "2026-03-05");
-        let issuer = anonymous_credit_tokens::PrivateKey::random(OsRng);
-        let pre = anonymous_credit_tokens::PreIssuance::random(OsRng);
+        let issuer = anonymous_credits::p384::PrivateKey::random(OsRng);
+        let pre = anonymous_credits::p384::PreIssuance::random(OsRng);
         let request = pre.request(&params, OsRng);
         let response = issuer
             .issue::<ACT_L>(
                 &params,
                 &request,
                 credit_to_scalar::<ACT_L>(1000).unwrap(),
-                anonymous_credit_tokens::Scalar::ZERO,
+                anonymous_credits::p384::Scalar::ZERO,
                 OsRng,
             )
             .unwrap();

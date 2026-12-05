@@ -324,16 +324,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "anonymous-credit-tokens"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fea70ed03c306ceb5073021dc5a54658a28f8101ca10c8264b3b3e30a0a29ee2"
+name = "anonymous-credits"
+version = "0.0.0"
 dependencies = [
+ "anonymous-credits",
  "blake3",
  "ciborium",
  "curve25519-dalek 4.1.3",
  "group 0.13.0",
+ "p384 0.13.1",
+ "proptest",
+ "rand 0.8.8",
+ "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "subtle",
  "zeroize",
 ]
@@ -2299,7 +2303,6 @@ dependencies = [
  "cpufeatures 0.2.17",
  "curve25519-dalek-derive",
  "digest 0.10.7",
- "ff 0.13.1",
  "fiat-crypto 0.2.9",
  "group 0.13.0",
  "rand_core 0.6.4",
@@ -3107,7 +3110,7 @@ dependencies = [
 name = "eidola-app-core"
 version = "0.1.0"
 dependencies = [
- "anonymous-credit-tokens",
+ "anonymous-credits",
  "base64 0.23.1",
  "blake3",
  "bytes",
@@ -3464,7 +3467,7 @@ dependencies = [
 name = "eidola-server-accounts"
 version = "0.0.0"
 dependencies = [
- "anonymous-credit-tokens",
+ "anonymous-credits",
  "axum",
  "base64 0.23.1",
  "bytes",
@@ -3538,7 +3541,7 @@ name = "eidola-server-gateway"
 version = "0.0.0"
 dependencies = [
  "aes-gcm 0.11.1",
- "anonymous-credit-tokens",
+ "anonymous-credits",
  "arc-swap",
  "axum",
  "base64 0.23.1",
