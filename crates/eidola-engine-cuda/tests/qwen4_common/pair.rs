@@ -117,7 +117,9 @@ fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../eidola-engine-model/tests/fixtures/qwen4_tiny")
 }
 
-fn derive_fixture(head_dim: Option<usize>) -> PathBuf {
+/// The derived fixture's directory (`config.json`, `model.safetensors`): [`fixture`]'s,
+/// or with `head_dim` [`fixture_d256`]'s widening to it.
+pub fn derive_fixture(head_dim: Option<usize>) -> PathBuf {
     let src = fixture_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
