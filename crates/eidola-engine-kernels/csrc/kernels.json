@@ -70,6 +70,7 @@
     { "name": "cutlass_fp8_blockwise_grouped", "source": "cutlass_fp8_blockwise_grouped.cu", "profile": "cutlass_pdl" },
     { "name": "cutlass_bf16_gemm_bf16out", "source": "cutlass_bf16_gemm_bf16out.cu", "profile": "cutlass_pdl" },
     { "name": "qwen4_cutlass_bf16_gemm", "source": "cutlass_bf16_gemm.cu", "profile": "cutlass_pdl" },
+    { "name": "qwen4_cutlass_bf16_swap", "source": "cutlass_bf16_gemm_swap.cu", "profile": "cutlass_pdl" },
     {
       "name": "deepgemm_fp8_fp4_grouped",
       "source": "deepgemm_fp8_fp4_grouped.cu",
@@ -106,6 +107,9 @@
     },
     { "name": "qwen4_ops", "source": "qwen4_ops.cu", "profile": "exact" },
     { "name": "qwen4_moe", "source": "qwen4_moe.cu", "profile": "exact" },
-    { "name": "qwen4_index", "source": "qwen4_index.cu", "profile": "exact" }
+    { "name": "qwen4_index", "source": "qwen4_index.cu", "profile": "exact" },
+    { "name": "qwen4_skinny", "source": "qwen4_skinny.cu", "profile": "exact" },
+    { "name": "qwen4_moe_narrow", "source": "qwen4_moe_narrow.cu", "profile": "cutlass_pdl" },
+    { "name": "qwen4_mma_probe", "source": "qwen4_mma_probe.cu", "profile": "cutlass" }
   ]
 }

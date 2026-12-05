@@ -1,0 +1,196 @@
+// Qwen4's BF16 projections at a few rows (up to 8): `D = X · Wᵀ` with the
+// weight's rows as the 16-row side of an `mma.sync` m16n8k16 and the activation
+// rows as its 8-wide side.
+//
+// - `eidola_qwen4_skinny`: (⌈n / 16⌉, splits), one warp a block, each block 16
+//   weight rows over one range of K.
+// - `eidola_qwen4_skinny_reordered`: the same, with the four 16-wide blocks of K
+//   in each stage taken last first. No step launches it: it differs from the
+//   production GEMM only in its order over K, and the device test holds it
+//   unequal, so that the test is seen to depend on that order.
+//
+// Each output element is one f32 accumulator, zero at the start of its range of
+// K, into which the MMA adds the products of each 16-wide block of K in K
+// order: the arithmetic of the CUTLASS instances (`cutlass_bf16_gemm*.cu`),
+// whose tcgen05 MMA adds 16-wide blocks of K in K order into one accumulator.
+// That the two tensor-core paths sum a block alike is a fact of the hardware,
+// not of this source: `eidola-engine-cuda`'s `tests/qwen4_cutlass.rs`
+// (`skinny_gemm_equals_the_production_gemm`) asserts every output's bits equal
+// to the production instance's for each shape and form this kernel serves.
+//
+// A block streams its 16 weight rows and the 8 activation rows through 12
+// stages of shared memory (64 of K a stage: 2 KB of weight and 1 KB of
+// activations, each row's 16-byte chunks swizzled so that `ldmatrix` reads
+// without bank conflicts), eleven stages in flight. The weight is written once,
+// at load, so the block issues its first stages' weight before the
+// grid-dependency wait; it reads the activations, which the kernel before it
+// writes, only after the wait.
+//
+// The weight's rows past `n` are read as its last row and never stored; the
+// activation rows past `rows` are zero. The output is BF16 rows, the sum over
+// the whole of K rounded once (round to nearest even), or one f32 array per
+// range of K.
+
+#include <cuda_bf16.h>
+
+#include "eidola_kernel.cuh"
+#include "qwen4_abi.cuh"
+#include "qwen4_pdl.cuh"
+
+namespace q4s {
+
+constexpr uint32_t kThreads = 32;
+constexpr uint32_t kRows = 8;     // activation rows: the MMA's N
+constexpr uint32_t kCols = 16;    // weight rows a block computes: the MMA's M
+constexpr uint32_t kStageK = 64;  // K a stage holds
+constexpr uint32_t kStages = 12;
+constexpr uint32_t kWeightBytes = kCols * kStageK * 2;
+constexpr uint32_t kStageBytes = kWeightBytes + kRows * kStageK * 2;
+constexpr uint32_t kSmem = kStages * kStageBytes;
+
+// 16 bytes from `src`, or (`fill`) zeros.
+__device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, bool fill = false) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src),
+               "r"(fill ? 0u : 16u)
+               : "memory");
+}
+
+__device__ __forceinline__ void cp_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+// Every group but the newest `kStages - 2` complete.
+__device__ __forceinline__ void cp_wait_oldest() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(kStages - 2) : "memory");
+}
+
+// The 16-byte chunk `cc` of row `r` of a stage's 128-byte rows.
+__device__ __forceinline__ uint32_t chunk_at(uint32_t r, uint32_t cc) {
+  return r * 128 + ((cc ^ (r & 7)) * 16);
+}
+
+// A stage's 16 weight rows × 64 of K from `k0` into `buf`.
+__device__ __forceinline__ void load_weight(uint32_t buf, const Qw4SkinnyParams& p, uint32_t n0,
+                                            uint32_t k0, uint32_t lane) {
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t c = lane + kThreads * i;
+    const uint32_t r = c / 8, cc = c % 8;
+    const uint32_t row = min(n0 + r, p.n - 1);
+    cp_async16(buf + chunk_at(r, cc), p.w + static_cast<uint64_t>(row) * p.k + k0 + 8 * cc);
+  }
+}
+
+// A stage's 8 activation rows × 64 of K from `k0`, after the weight's: zeros past
+// `rows`.
+__device__ __forceinline__ void load_x(uint32_t buf, const Qw4SkinnyParams& p, uint32_t k0,
+                                       uint32_t lane) {
+  for (uint32_t i = 0; i < 2; ++i) {
+    const uint32_t c = lane + kThreads * i;
+    const uint32_t r = c / 8, cc = c % 8;
+    const bool live = r < p.rows;
+    cp_async16(buf + kWeightBytes + chunk_at(r, cc),
+               p.x + static_cast<uint64_t>(live ? r : 0) * p.k + k0 + 8 * cc, !live);
+  }
+}
+
+// The A fragment of the stage's 16-wide block `j` of K: weight rows 0-7 and
+// 8-15 of its K 0-7, then of its K 8-15 (`mma.sync`'s a0..a3).
+__device__ __forceinline__ void load_a(uint32_t buf, uint32_t j, uint32_t lane, uint32_t a[4]) {
+  const uint32_t q = lane >> 3, r = (lane & 7) + 8 * (q & 1);
+  const uint32_t addr = buf + chunk_at(r, 2 * j + (q >> 1));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+               : "r"(addr));
+}
+
+// The B fragment of block `j`: activation rows 0-7 of its K 0-7, then of its K
+// 8-15 (b0, b1), from lanes 0-15's addresses.
+__device__ __forceinline__ void load_b(uint32_t buf, uint32_t j, uint32_t lane, uint32_t b[2]) {
+  const uint32_t q = (lane >> 3) & 1, r = lane & 7;
+  const uint32_t addr = buf + kWeightBytes + chunk_at(r, 2 * j + q);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+               : "=r"(b[0]), "=r"(b[1])
+               : "r"(addr));
+}
+
+__device__ __forceinline__ void mma(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
+      "{%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+template <bool Reordered>
+__device__ __forceinline__ void skinny(const Qw4SkinnyParams& p, uint32_t lane, uint32_t smem) {
+  const uint32_t n0 = blockIdx.x * kCols;
+  const uint32_t split = blockIdx.y;
+  const uint32_t kr = p.k / p.splits;
+  const uint32_t kbase = split * kr;
+  const uint32_t stages = kr / kStageK;
+  // The weight of the first stages before the wait, uncommitted: the first group
+  // holds them with stage 0's activations.
+  for (uint32_t t = 0; t + 1 < kStages && t < stages; ++t) {
+    load_weight(smem + t * kStageBytes, p, n0, kbase + t * kStageK, lane);
+  }
+  q4k::pdl_enter();
+  for (uint32_t t = 0; t + 1 < kStages; ++t) {
+    if (t < stages) load_x(smem + t * kStageBytes, p, kbase + t * kStageK, lane);
+    cp_commit();
+  }
+  float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint32_t s = 0; s < stages; ++s) {
+    cp_wait_oldest();
+    __syncwarp();
+    const uint32_t buf = smem + (s % kStages) * kStageBytes;
+#pragma unroll
+    for (uint32_t jj = 0; jj < 4; ++jj) {
+      const uint32_t j = Reordered ? 3 - jj : jj;
+      uint32_t a[4], b[2];
+      load_a(buf, j, lane, a);
+      load_b(buf, j, lane, b);
+      mma(c, a, b[0], b[1]);
+    }
+    __syncwarp();
+    // Stage `s + kStages - 1` into the buffer the previous stage read.
+    const uint32_t t = s + kStages - 1;
+    if (t < stages) {
+      const uint32_t next = smem + (t % kStages) * kStageBytes;
+      load_weight(next, p, n0, kbase + t * kStageK, lane);
+      load_x(next, p, kbase + t * kStageK, lane);
+    }
+    cp_commit();
+  }
+  const uint32_t gid = lane >> 2, tig = lane & 3;
+  // c0, c1: weight row `gid`, activation rows `2 tig`, `2 tig + 1`; c2, c3: weight
+  // row `gid + 8`.
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t col = n0 + gid + 8 * (i >> 1);
+    const uint32_t row = 2 * tig + (i & 1);
+    if (col >= p.n || row >= p.rows) continue;
+    const uint64_t at = static_cast<uint64_t>(row) * p.n + col;
+    if (p.out_f32 != 0) {
+      static_cast<float*>(p.out)[static_cast<uint64_t>(split) * p.rows * p.n + at] = c[i];
+    } else {
+      static_cast<uint16_t*>(p.out)[at] = __bfloat16_as_ushort(__float2bfloat16_rn(c[i]));
+    }
+  }
+}
+
+}  // namespace q4s
+
+extern "C" __global__ void __launch_bounds__(q4s::kThreads)
+    eidola_qwen4_skinny(const __grid_constant__ Qw4SkinnyParams p) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  q4s::skinny<false>(p, threadIdx.x, static_cast<uint32_t>(__cvta_generic_to_shared(smem)));
+}
+EIDOLA_KERNEL_META(eidola_qwen4_skinny, q4s::kThreads, 1, 1, q4s::kSmem, 1, 1, 1,
+                   sizeof(Qw4SkinnyParams));
+
+extern "C" __global__ void __launch_bounds__(q4s::kThreads)
+    eidola_qwen4_skinny_reordered(const __grid_constant__ Qw4SkinnyParams p) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  q4s::skinny<true>(p, threadIdx.x, static_cast<uint32_t>(__cvta_generic_to_shared(smem)));
+}
+EIDOLA_KERNEL_META(eidola_qwen4_skinny_reordered, q4s::kThreads, 1, 1, q4s::kSmem, 1, 1, 1,
+                   sizeof(Qw4SkinnyParams));

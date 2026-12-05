@@ -196,3 +196,14 @@ struct Qw4MoeGroupsParams {
 QW_ABI_STRUCT(Qw4MoeGroupsParams, 160);
 QW_ABI_FIELD(Qw4MoeGroupsParams, gemm, 16);
 QW_ABI_FIELD(Qw4MoeGroupsParams, experts, 144);
+
+// The experts' input quantiser and the grouped GEMM's per-group arrays in one
+// launch (`eidola_qwen4_quant_gather_groups`): what `gather` and `groups` each
+// write, alone. The two read and write disjoint arrays, both after the
+// permutation.
+struct Qw4GatherGroupsParams {
+  Qw4QuantGatherParams gather;
+  Qw4MoeGroupsParams groups;
+};
+QW_ABI_STRUCT(Qw4GatherGroupsParams, 224);
+QW_ABI_FIELD(Qw4GatherGroupsParams, groups, 64);

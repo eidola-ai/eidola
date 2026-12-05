@@ -55,7 +55,7 @@ check "the reference's pinned golden is named only" bash -c "! grep -q 'full_ses
 check "it marks nothing" [ -z "$(ls "$T/work-perf/out/done")" ]
 
 rc=0
-dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_drafts serve_shapes pinned qwen4_bench device_kernels device_regressions || rc=$?
+dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_drafts serve_shapes pinned qwen4_bench device_kernels device_regressions mma_probe || rc=$?
 check "the named-only steps dry-run" [ "$rc" -eq 0 ]
 check "the eager step turns graphs off" grep -q -- "serve_b_eager.jsonl B --executor cuda --draft 3 --graphs off" "$T/log-named"
 check "the profile runs the built bench" grep -q "release/examples/qwen4_serve_bench" "$T/log-named"
@@ -78,6 +78,7 @@ check "it would run the pinned reference" grep -q "golden/qwen4/full_session.sh 
 check "it would run the kernel bench" grep -q "example qwen4_kernel_bench" "$T/log-named"
 check "it would run Qwen4's kernel suites" grep -q -- "--test qwen4_ops --test qwen4_cutlass -- --nocapture" "$T/log-named"
 check "it would run the shared code's regressions" grep -q -- "--test qwen_ops --test qwen_tiny --test qwen_fast .* --test mimo_drafting .* --test deepseek_tiny -- --nocapture" "$T/log-named"
+check "it would run the tensor-core probe" grep -q "example qwen4_mma_probe" "$T/log-named"
 
 rc=0
 dry node qwen4_perf_session.sh node_equal node_serve || rc=$?

@@ -553,6 +553,7 @@ fn qwen4_kernels_fuse_nothing() {
                 "eidola_qwen4_moe_finalize",
                 "eidola_qwen4_moe_groups",
                 "eidola_qwen4_quant_gather",
+                "eidola_qwen4_quant_gather_groups",
                 "eidola_qwen4_route",
                 "eidola_qwen4_swiglu_quant",
             ],
@@ -608,7 +609,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 8 + 6 + 6);
+    assert_eq!(waiting, 8 + 7 + 6);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -719,6 +720,140 @@ fn qwen_fast_images_hold_their_entries() {
     }
 }
 
+/// Qwen4's expert GEMM at a few rows an expert (`qwen4_moe_narrow`): FP8 tcgen05
+/// (`UTCQMMA`), no warp-level MMA, each entry a programmatic dependent launch, and the
+/// two entries of another arithmetic the device test holds unequal beside the product.
+#[test]
+fn the_narrow_expert_gemm_is_tcgen05() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_moe_narrow";
+        assert!(mma(manifest, name, arch, "UTCQMMA") > 0, "{arch}");
+        assert_eq!(mma(manifest, name, arch, "HMMA"), 0, "{arch}");
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "cutlass_pdl");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_moe_narrow",
+                "eidola_qwen4_moe_narrow_reversed",
+                "eidola_qwen4_moe_narrow_unfused"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// Qwen4's BF16 projections at a few rows (`qwen4_skinny`): `mma.sync` (`HMMA`), no
+/// tcgen05, each entry a programmatic dependent launch, and the reordered entry the
+/// device test holds unequal beside the production one.
+#[test]
+fn the_skinny_gemm_is_the_mma_sync_path() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_skinny";
+        assert!(mma(manifest, name, arch, "HMMA") > 0, "{arch}");
+        assert_eq!(mma(manifest, name, arch, "UTC"), 0, "{arch}");
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            ["eidola_qwen4_skinny", "eidola_qwen4_skinny_reordered"],
+            "{arch}"
+        );
+    }
+}
+
+/// The tensor-core equality probe (`examples/qwen4_mma_probe.rs` in
+/// `eidola-engine-cuda`) holds both tensor-core paths: tcgen05's 16-bit and f8f6f4
+/// MMAs, one CTA and a pair, beside `mma.sync`; it takes no part in a launch chain
+/// (no grid-dependency instructions) and fuses nothing of its own.
+#[test]
+fn the_mma_probe_spans_both_tensor_core_paths() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_mma_probe";
+        assert!(mma(manifest, name, arch, "UTCHMMA") > 0, "{arch}");
+        assert!(mma(manifest, name, arch, "UTCQMMA") > 0, "{arch}");
+        assert!(mma(manifest, name, arch, "HMMA") > 0, "{arch}");
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "cutlass");
+        assert!(cubin.grid_sass.is_empty(), "{arch}");
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        let mut want: Vec<String> = ["bf16", "e4m3"]
+            .iter()
+            .flat_map(|t| {
+                let shapes: &[&str] = if *t == "bf16" {
+                    &[
+                        "m64n8", "m64n64", "m64n256", "m128n16", "m128n64", "m128n128", "m128n256",
+                    ]
+                } else {
+                    &["m64n8", "m128n16", "m128n128", "m128n256"]
+                };
+                shapes
+                    .iter()
+                    .map(move |s| format!("eidola_qwen4_probe_{t}_{s}"))
+                    .chain([
+                        format!("eidola_qwen4_probe_{t}_pair_m256n128"),
+                        format!("eidola_qwen4_probe_{t}_sync"),
+                    ])
+            })
+            .collect();
+        want.sort_unstable();
+        assert_eq!(symbols, want, "{arch}");
+    }
+}
+
+/// Qwen4's build of the f32 BF16 GEMM carries, beside its entry (which prefetches each
+/// CTA's weight before the grid-dependency wait), the same kernel without the prefetch,
+/// for the tests and the bench; the shared build is the one entry, as Qwen3.8 and MiMo
+/// load it. The swapped BF16 build carries its two outputs' instances.
+#[test]
+fn the_qwen4_bf16_build_carries_its_unprefetched_entry() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        for (name, entries) in [
+            (
+                "qwen4_cutlass_bf16_gemm",
+                &[
+                    "eidola_cutlass_bf16_gemm_f32",
+                    "eidola_cutlass_bf16_gemm_f32_unprefetched",
+                ][..],
+            ),
+            ("cutlass_bf16_gemm", &["eidola_cutlass_bf16_gemm_f32"][..]),
+            (
+                "cutlass_bf16_gemm_bf16out",
+                &["eidola_cutlass_bf16_gemm_bf16"][..],
+            ),
+            (
+                "qwen4_cutlass_bf16_swap",
+                &[
+                    "eidola_cutlass_bf16_swap16_bf16",
+                    "eidola_cutlass_bf16_swap16_f32",
+                ][..],
+            ),
+        ] {
+            let cubin = manifest.cubin(name, arch).expect("cubin");
+            let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+            symbols.sort_unstable();
+            assert_eq!(symbols, entries, "{name} {arch}");
+        }
+    }
+}
+
 /// The images `eidola-engine-cuda` launches as programmatic dependent launches (Qwen4's
 /// own and its CUTLASS instances, `cutlass_pdl` builds) wait on the grids before them in
 /// every target; the CUTLASS images Qwen4 shares with Qwen3.8 and MiMo, launched plainly,
@@ -732,6 +867,7 @@ fn dependent_launches_wait_on_their_grids() {
             "qwen4_moe",
             "qwen4_index",
             "qwen4_cutlass_bf16_gemm",
+            "qwen4_cutlass_bf16_swap",
             "cutlass_bf16_gemm_bf16out",
             "cutlass_fp8_blockwise_grouped",
         ] {
@@ -756,6 +892,7 @@ fn dependent_launches_wait_on_their_grids() {
         }
         for name in [
             "qwen4_cutlass_bf16_gemm",
+            "qwen4_cutlass_bf16_swap",
             "cutlass_bf16_gemm_bf16out",
             "cutlass_fp8_blockwise_grouped",
         ] {

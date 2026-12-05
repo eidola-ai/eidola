@@ -24,8 +24,10 @@ fn setup() -> Option<(Gpu, KernelDir)> {
 /// instances included) and its launch contract reads back, from the exact
 /// cubin, the family cubin and the fatbin. The contracts also pin the
 /// device-side requirements `check_device` holds: the largest launch's shared
-/// memory is exactly `REQUIRED_SMEM_PER_BLOCK`, and only the expert path
-/// launches clusters (DeepGEMM's instances and the router).
+/// memory is exactly `REQUIRED_SMEM_PER_BLOCK`, and of the serving images only
+/// the expert path launches clusters (DeepGEMM's instances and the router). The
+/// tensor-core probe (`qwen4_mma_probe`), which serves nothing, runs its CTA
+/// pairs as clusters of two.
 #[test]
 fn every_entry_and_contract_resolves() {
     use eidola_engine_cuda::mimo::support::REQUIRED_SMEM_PER_BLOCK;
@@ -48,10 +50,14 @@ fn every_entry_and_contract_resolves() {
                     largest = (smem, entry.symbol.clone());
                 }
                 if meta.cluster != [1, 1, 1] {
+                    let probe_pair = fatbin.name == "qwen4_mma_probe"
+                        && entry.symbol.contains("_pair_")
+                        && meta.cluster == [2, 1, 1];
                     assert!(
                         fatbin.name == "deepgemm_fp8_fp4_grouped"
                             || (fatbin.name == "engine_ops"
-                                && entry.symbol == "eidola_router_topk"),
+                                && entry.symbol == "eidola_router_topk")
+                            || probe_pair,
                         "{}",
                         entry.symbol
                     );

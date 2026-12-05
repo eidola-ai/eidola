@@ -27,15 +27,19 @@
 //!   the same size (128 gate parameters widened), launched as Qwen4 launches every
 //!   kernel, with programmatic dependent launch (`"pdl":true`).
 //!
-//! - `gemm_chain`: 80 dependent one-row f32 BF16 GEMMs a graph, the shared instance
-//!   launched plainly (`"pdl":false`) against Qwen4's build launched as a programmatic
-//!   dependent launch (`"pdl":true`), alone and each after a small Qwen4 kernel
-//!   (`"between":"dn_widen"`), so that a launch's prologue overlapping the kernel before
-//!   it shows ([`gemm_chain`]);
-//! - `q4_route`, `q4_moe_finalize`, `q4_index_score`, `q4_index_select`, `q4_list_pages`
-//!   and `q4_gemm_bf16` (each BF16 projection shape of a layer): Qwen4's own kernels at
-//!   1, 64 and 256 rows (the GEMMs also 16), each launch inside a replayed graph
-//!   ([`qwen4_kernels`]).
+//! - `gemm_chain`: 80 dependent one-row f32 BF16 GEMMs a graph, each on a weight copy
+//!   the cache does not hold: the shared instance launched plainly (`"pdl":false`)
+//!   against Qwen4's build launched as a programmatic dependent launch (`"pdl":true`),
+//!   its entry that prefetches each CTA's weight before the grid-dependency wait
+//!   (`"prefetch":true`) and its entry without (`"prefetch":false`); alone, each after a
+//!   small Qwen4 kernel (`"between":"dn_widen"`) and each after one row's router
+//!   (`"between":"route"`, one CTA for some microseconds, as a step's small kernels
+//!   before its GEMMs), so that a launch's prologue, and its weight read, overlapping
+//!   the kernel before it shows ([`gemm_chain`]);
+//! - `q4_route`, `q4_moe_finalize`, `q4_index_score`, `q4_index_select`, `q4_list_pages`,
+//!   `q4_expert_gemm` and `q4_gemm_bf16` (each BF16 projection shape of a layer): Qwen4's
+//!   own kernels at 1, 64 and 256 rows (the GEMMs also others), each launch inside a
+//!   replayed graph ([`qwen4_kernels`]).
 //!
 //! Wall time of launches queued back to back, the stream drained before and after. The
 //! device is opened from the crate's root modules (`GpuMemory`, `DeltaNetKernels`,
@@ -59,16 +63,20 @@ use eidola_engine_cuda::mimo::attention::{
     AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
 };
 use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind};
+use eidola_engine_cuda::mimo::gemm_grouped::GroupArrays;
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen::abi::LinearParams;
 use eidola_engine_cuda::qwen::abi::WidenParams;
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen::kernels::QwenKernels;
 use eidola_engine_cuda::qwen4::abi::{
-    DnWidenParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams, RouteParams,
+    DnWidenParams, GatherGroupsParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams,
+    QuantGatherParams, RouteParams,
 };
-use eidola_engine_cuda::qwen4::cuda::BF16_IMAGE;
-use eidola_engine_cuda::qwen4::cutlass::bf16_kind;
+use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_UNPREFETCHED_ENTRY};
+use eidola_engine_cuda::qwen4::cutlass::{
+    ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind, bf16_route, groups_params,
+};
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
@@ -568,15 +576,22 @@ const Q4_ROWS: [u32; 3] = [1, 64, 256];
 /// step runs them) at 1, 64 and 256 rows of one decode position:
 ///
 /// - `q4_route`: 256 experts, top 8, normalised;
+/// - `q4_gather_groups`: the experts' input quantiser (2,048 wide, top 8) and the grouped
+///   GEMM's arrays for an expert MLP's two GEMMs over 256 experts, as two launches
+///   (`"fused":false`) and as the one that runs both (`"fused":true`);
+/// - `q4_expert_gemm`: an expert MLP's gate‖up and down over 256 experts of 512, top 8,
+///   at 1 to 64 rows, each launch of a graph its own random routing, on the kernel its
+///   band gives (`"route"`, `EXPERT_ROW_BANDS`);
 /// - `q4_moe_finalize`: four streams of 2,048, top 8, with the next norm;
 /// - `q4_index_score`, `q4_index_select`, `q4_list_pages`: every row at entry 8,191 (2,048
 ///   groups of four, the budget's 512 picked), four heads of 128, each row's X region
 ///   and KV blocks its own;
-/// - `q4_gemm_bf16`: each BF16 projection shape of a layer on its fast form, at 1, 16, 64
-///   and 256 rows, 80 launches a graph cycling through 320 MB of weight copies, so that
-///   no launch finds its weight in cache. With each, the CTAs CUTLASS's 128 × 128 tile
-///   gives the shape and the weight's read at the copy bandwidth (`roofline_us`,
-///   6.5 TB/s).
+/// - `q4_gemm_bf16`: each BF16 projection shape of a layer on its fast form, at 1 to 256
+///   rows (and 64 and 1 again at the end, `"order"`), 80 launches a graph cycling
+///   through 320 MB of weight copies, so that no launch finds its weight in cache.
+///   With each, the kernel it ran on (`"instance"`, `BF16_ROW_BANDS`),
+///   the CTAs CUTLASS's 128 × 128 tile gives the shape and the weight's read at the
+///   copy bandwidth (`roofline_us`, 6.5 TB/s).
 fn qwen4_kernels(dir: &KernelDir, it: u32) {
     let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
         .unwrap_or_else(|e| fail(e));
@@ -604,6 +619,165 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
         // SAFETY: `rows` rows of logits, experts and weights.
         let us = replayed(&q4, it, 20, &mut |_| ok(unsafe { q4.q4_route(&p) }));
         println!("{{\"bench\":\"q4_route\",\"rows\":{rows},\"us\":{us:.2}}}");
+    }
+
+    // The experts' input quantiser and the grouped GEMM's arrays. The arrays kernel
+    // only writes addresses into the operands, so the weights and outputs are small.
+    let (hidden_k, inter) = (2048u32, 768u32);
+    let array_bytes = GroupArrays { groups: experts }
+        .bytes()
+        .next_multiple_of(256);
+    let ends = a.zeroed(experts as usize * 4);
+    let (w, w_scales, out) = (a.zeroed(256), a.zeroed(256), a.zeroed(256));
+    for rows in Q4_ROWS {
+        let pairs = rows * top_k;
+        let m_pad = pairs.next_multiple_of(128);
+        let row_of: Vec<i32> = (0..pairs)
+            .map(|i| i32::try_from((i * 7) % pairs).unwrap_or(0))
+            .collect();
+        let gather = QuantGatherParams {
+            x: a.noise((rows * hidden_k) as usize * 2, 12),
+            row_of: a.put(&bytes_of(&row_of)),
+            codes: a.zeroed((m_pad * hidden_k) as usize),
+            scales: a.zeroed((hidden_k / 128 * m_pad) as usize * 4),
+            status,
+            rows,
+            k: hidden_k,
+            top_k,
+            x_stride: hidden_k,
+            m_pad,
+            reserved: 0,
+        };
+        let gemm = |n: u32, k: u32| ExpertGemm {
+            n,
+            k,
+            w,
+            w_scales,
+            a: gather.codes,
+            a_scales: gather.scales,
+            m_pad,
+            out,
+            out_stride: n,
+        };
+        let arrays = a.zeroed(2 * array_bytes);
+        let groups = groups_params(
+            &[
+                (gemm(2 * inter, hidden_k), arrays),
+                (gemm(hidden_k, inter), arrays + array_bytes as u64),
+            ],
+            ends,
+            status,
+            experts,
+        )
+        .unwrap_or_else(|e| fail(e));
+        let both = GatherGroupsParams { gather, groups };
+        for fused in [false, true] {
+            // SAFETY: the rows, pairs and arrays above; every expert's run empty.
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                if fused {
+                    ok(q4.q4_quant_gather_groups(&both));
+                } else {
+                    ok(q4.q4_quant_gather(&gather));
+                    ok(q4.q4_moe_groups(&groups));
+                }
+            });
+            println!(
+                "{{\"bench\":\"q4_gather_groups\",\"rows\":{rows},\"fused\":{fused},\"us\":{us:.2}}}"
+            );
+        }
+    }
+
+    // The expert GEMMs over 256 experts of 512 (top 8), gate‖up then down, on the kernel
+    // each band gives: every launch of a graph its own routing, so that its experts'
+    // weights are not in the cache from the launch before.
+    let moe_inter = 512u32;
+    let launches = 20usize;
+    let shapes = [
+        ("gate_up", 2 * moe_inter, hidden_k),
+        ("down", hidden_k, moe_inter),
+    ];
+    let weights: Vec<(u64, u64)> = shapes
+        .iter()
+        .map(|&(_, n, k)| {
+            (
+                a.zeroed((experts * n * k) as usize),
+                a.zeroed((experts * (k / 128) * (n / 128)) as usize * 4),
+            )
+        })
+        .collect();
+    let workspace = a.zeroed(q4.q4_grouped_workspace());
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for rows in [1u32, 2, 4, 8, 16, 32, 64] {
+        let pairs = rows * top_k;
+        // Each launch's routing: every row's top 8 distinct experts, drawn at random.
+        let mut placements = Vec::with_capacity(launches);
+        for _ in 0..launches {
+            let mut counts = vec![0u32; experts as usize];
+            for _ in 0..rows {
+                let mut picked = Vec::with_capacity(top_k as usize);
+                while picked.len() < top_k as usize {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let e = ((seed >> 33) % u64::from(experts)) as usize;
+                    if !picked.contains(&e) {
+                        picked.push(e);
+                    }
+                }
+                for e in picked {
+                    counts[e] += 1;
+                }
+            }
+            let mut ends = Vec::with_capacity(counts.len());
+            let mut start = 0u32;
+            for &c in &counts {
+                ends.push(i32::try_from(start + c).unwrap_or(i32::MAX));
+                start += c.next_multiple_of(128);
+            }
+            placements.push((a.put(&bytes_of(&ends)), start.max(128)));
+        }
+        for (si, &(name, n, k)) in shapes.iter().enumerate() {
+            let (w, w_scales) = weights[si];
+            let args: Vec<ExpertGemmArgs> = placements
+                .iter()
+                .map(|&(ends, m_pad)| ExpertGemmArgs {
+                    gemm: ExpertGemm {
+                        n,
+                        k,
+                        w,
+                        w_scales,
+                        a: a.zeroed((m_pad * k) as usize),
+                        a_scales: a.zeroed((k / 128 * m_pad) as usize * 4),
+                        m_pad,
+                        out: a.zeroed((m_pad * n) as usize * 2),
+                        out_stride: n,
+                    },
+                    ends,
+                    num_experts: experts,
+                    status,
+                    arrays: a.zeroed(array_bytes),
+                    workspace,
+                    then: None,
+                    written: true,
+                    rows,
+                    pairs,
+                })
+                .collect();
+            let route = args[0].route();
+            if route == ExpertRoute::Grouped {
+                for g in &args {
+                    // SAFETY: the placement's ends and this GEMM's arrays.
+                    ok(unsafe { q4.q4_moe_groups(&g.groups_params().unwrap_or_else(|e| fail(e))) });
+                }
+            }
+            // SAFETY: each launch's operands, placement and arrays above.
+            let us = replayed(&q4, it, launches, &mut |i| {
+                ok(unsafe { q4.q4_expert_gemm(&args[i]) })
+            });
+            println!(
+                "{{\"bench\":\"q4_expert_gemm\",\"gemm\":\"{name}\",\"n\":{n},\"k\":{k},\"rows\":{rows},\"route\":\"{route:?}\",\"us\":{us:.2}}}"
+            );
+        }
     }
 
     // The MoE's finalize: the block output once a row, every stream combined from it.
@@ -769,7 +943,13 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
         };
         let w_bytes = (n as usize * k as usize * 2).next_multiple_of(256);
         let copies = pool_bytes / w_bytes;
-        for rows in [1u32, 16, 64, 256] {
+        // Every row count a projection's tile of 128 takes, in order and then 64 and 1
+        // again (`"order"`), so that a dependence on the rows shows apart from drift
+        // over the run.
+        for (order, rows) in [1u32, 2, 8, 16, 32, 48, 64, 96, 128, 256, 64, 1]
+            .into_iter()
+            .enumerate()
+        {
             let p = LinearParams {
                 x,
                 w: pool,
@@ -791,8 +971,9 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
                 ok(unsafe { q4.q4_gemm_bf16(&p, kind) });
             });
             let ctas = n.div_ceil(128) * rows.div_ceil(128) * splits;
+            let instance = bf16_route(kind, n, k, rows);
             println!(
-                "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"rows\":{rows},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
+                "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"instance\":\"{instance:?}\",\"rows\":{rows},\"order\":{order},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
                 w_bytes as f64 / 6.5e6
             );
         }
@@ -813,6 +994,9 @@ fn gemm_chain(dir: &KernelDir, it: u32) {
     let plain = Gemm::from_module(GemmKind::Bf16, &shared).unwrap_or_else(|e| fail(e));
     let dependent =
         Gemm::dependent_from_module(GemmKind::Bf16, &own, BF16_IMAGE).unwrap_or_else(|e| fail(e));
+    let late =
+        Gemm::dependent_from_entry(GemmKind::Bf16, &own, BF16_IMAGE, BF16_UNPREFETCHED_ENTRY)
+            .unwrap_or_else(|e| fail(e));
     let mut a = Arena {
         d: &q4,
         keep: Vec::new(),
@@ -829,16 +1013,32 @@ fn gemm_chain(dir: &KernelDir, it: u32) {
         heads: 128,
         reserved: 0,
     };
+    let rp = RouteParams {
+        logits: a.noise(1288 * 2, 45),
+        experts: a.zeroed(8 * 4),
+        weights: a.zeroed(8 * 4),
+        rows: 1,
+        num_experts: 256,
+        top_k: 8,
+        logits_stride: 1288,
+        norm_topk: 1,
+        reserved: 0,
+    };
     let ok = |r: eidola_engine_cuda::Result<()>| r.unwrap_or_else(|e| fail(e));
     for (name, n, k) in [
         ("mixer_out", 8192u32, 256u32),
         ("shared_down", 2048, 512),
         ("moe_in", 1288, 2048),
+        ("dn_out", 2048, 4096),
     ] {
         let w_bytes = (n as usize * k as usize * 2).next_multiple_of(256);
         let copies = pool_bytes / w_bytes;
-        for (pdl, gemm) in [(false, &plain), (true, &dependent)] {
-            for between in [false, true] {
+        for (pdl, prefetch, gemm) in [
+            (false, false, &plain),
+            (true, false, &late),
+            (true, true, &dependent),
+        ] {
+            for between in ["none", "dn_widen", "route"] {
                 let us = replayed(&q4, it, 80, &mut |i| {
                     let args = GemmArgs {
                         m: 1,
@@ -851,16 +1051,18 @@ fn gemm_chain(dir: &KernelDir, it: u32) {
                         sfb: 0,
                         alpha: 1.0,
                     };
-                    if between {
+                    match between {
                         // SAFETY: 128 values of each widened.
-                        ok(unsafe { q4.q4_dn_widen(&wp) });
+                        "dn_widen" => ok(unsafe { q4.q4_dn_widen(&wp) }),
+                        // SAFETY: one row of logits, its experts and weights.
+                        "route" => ok(unsafe { q4.q4_route(&rp) }),
+                        _ => {}
                     }
                     // SAFETY: one row of x, a weight copy inside the pool, one row out.
                     ok(unsafe { gemm.launch(gpu, &args) });
                 });
-                let between = if between { "dn_widen" } else { "none" };
                 println!(
-                    "{{\"bench\":\"gemm_chain\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"pdl\":{pdl},\"between\":\"{between}\",\"us_per_gemm\":{us:.2}}}"
+                    "{{\"bench\":\"gemm_chain\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"pdl\":{pdl},\"prefetch\":{prefetch},\"between\":\"{between}\",\"us_per_gemm\":{us:.2}}}"
                 );
             }
         }

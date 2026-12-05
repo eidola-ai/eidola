@@ -78,6 +78,13 @@ name = "qwen4_serve_bench"
 path = "examples/qwen4_serve_bench.rs"
 test = true
 
+# The tensor-core equality probe's host side (lane layouts, comparisons, scale orders)
+# is unit-tested with the crate.
+[[example]]
+name = "qwen4_mma_probe"
+path = "examples/qwen4_mma_probe.rs"
+test = true
+
 [[test]]
 name = "deepseek_staged"
 path = "tests/deepseek_staged.rs"

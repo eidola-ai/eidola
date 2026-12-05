@@ -3,9 +3,11 @@
 //! exact profile runs ([`open`]).
 
 use super::abi::*;
-use super::cutlass::{ExpertGemmArgs, PermuteArgs, gemm_args, groups_params};
+use super::cutlass::{
+    Bf16Route, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_route, gemm_args, skinny_params,
+};
 use super::device::Qwen4Kernels;
-use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Ops};
+use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::fa2_d256::HEAD_DIM;
 use crate::mimo::engine_ops::EngineOps;
@@ -26,13 +28,18 @@ pub struct Images {
     fast: Option<Fast>,
 }
 
-/// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K;
-/// the grouped FP8 expert GEMM and MiMo's placement of routed pairs.
+/// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
+/// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM, its
+/// narrow form for few rows, and MiMo's placement of routed pairs.
 struct Fast {
     bf16: Gemm,
     bf16_out: Gemm,
     bf16_split: Gemm,
+    swap: Gemm,
+    swap_split: Gemm,
+    skinny: Qwen4Skinny,
     grouped: GroupedGemm,
+    narrow: Qwen4Narrow,
     permute: EngineOps,
     _modules: Vec<KernelModule>,
 }
@@ -42,15 +49,27 @@ struct Fast {
 /// it is a programmatic dependent launch ([`Gemm::dependent_from_module`]).
 pub const BF16_IMAGE: &str = "qwen4_cutlass_bf16_gemm";
 
+/// [`BF16_IMAGE`]'s f32 kernel without the weight prefetch ahead of its grid-dependency
+/// wait (`qwen4_weight_prefetch.cuh`): no step launches it; the tests hold it equal to
+/// the prefetching entry and the kernel bench times the two side by side.
+pub const BF16_UNPREFETCHED_ENTRY: &str = "eidola_cutlass_bf16_gemm_f32_unprefetched";
+
+/// Qwen4's swapped BF16 GEMMs ([`GemmKind::Bf16Swap`], [`GemmKind::Bf16SwapSplit`]),
+/// a band of the fast profile's BF16 projections ([`bf16_route`]).
+pub const BF16_SWAP_IMAGE: &str = "qwen4_cutlass_bf16_swap";
+
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
-pub const DEPENDENT_IMAGES: [&str; 6] = [
+pub const DEPENDENT_IMAGES: [&str; 9] = [
     "qwen4_ops",
     "qwen4_moe",
     "qwen4_index",
     BF16_IMAGE,
     "cutlass_bf16_gemm_bf16out",
     "cutlass_fp8_blockwise_grouped",
+    BF16_SWAP_IMAGE,
+    Qwen4Skinny::IMAGE,
+    Qwen4Narrow::IMAGE,
 ];
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
@@ -69,6 +88,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
         QwenProfile::Fast => {
             let f32_out = KernelModule::load(gpu, dir, BF16_IMAGE)?;
             let bf16_out = KernelModule::load(gpu, dir, GemmKind::Bf16Out.kernel().0)?;
+            let swap = KernelModule::load(gpu, dir, BF16_SWAP_IMAGE)?;
             let grouped = KernelModule::load(gpu, dir, GROUPED_KERNEL.0)?;
             let dep = |kind: GemmKind, m: &KernelModule, image: &str| {
                 Gemm::dependent_from_module(kind, m, image)
@@ -77,9 +97,13 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 bf16: dep(GemmKind::Bf16, &f32_out, BF16_IMAGE)?,
                 bf16_out: dep(GemmKind::Bf16Out, &bf16_out, GemmKind::Bf16Out.kernel().0)?,
                 bf16_split: dep(GemmKind::Bf16Split(1), &f32_out, BF16_IMAGE)?,
+                swap: dep(GemmKind::Bf16Swap, &swap, BF16_SWAP_IMAGE)?,
+                swap_split: dep(GemmKind::Bf16SwapSplit(1), &swap, BF16_SWAP_IMAGE)?,
+                skinny: Qwen4Skinny::load(gpu, dir)?,
                 grouped: GroupedGemm::from_module(&grouped)?,
+                narrow: Qwen4Narrow::load(gpu, dir)?,
                 permute: EngineOps::load(gpu, dir)?,
-                _modules: vec![f32_out, bf16_out, grouped],
+                _modules: vec![f32_out, bf16_out, swap, grouped],
             })
         }
     };
@@ -163,6 +187,10 @@ impl Qwen4Kernels for CudaDevice {
         // SAFETY: the caller's.
         unsafe { images(self)?.moe.moe_groups(self.gpu(), p) }
     }
+    unsafe fn q4_quant_gather_groups(&self, p: &GatherGroupsParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { images(self)?.moe.quant_gather_groups(self.gpu(), p) }
+    }
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.index.index_raw(self.gpu(), p) }
@@ -183,14 +211,25 @@ impl Qwen4Kernels for CudaDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        let a = gemm_args(p, kind)?;
+        // The form's arguments, checked whichever kernel runs it.
+        gemm_args(p, kind)?;
         let f = fast(self)?;
+        let kind = match bf16_route(kind, p.n, p.k, p.rows) {
+            // SAFETY: the caller's rows, weight and outputs, dense (checked).
+            Bf16Route::Skinny => {
+                return unsafe { f.skinny.skinny(self.gpu(), &skinny_params(p, kind)) };
+            }
+            Bf16Route::Cutlass(k) => k,
+        };
+        let a = gemm_args(p, kind)?;
         // SAFETY: the caller's rows, weight and outputs, dense (checked).
         unsafe {
             match kind {
                 GemmKind::Bf16 => f.bf16.launch(self.gpu(), &a),
                 GemmKind::Bf16Out => f.bf16_out.launch(self.gpu(), &a),
                 GemmKind::Bf16Split(s) => f.bf16_split.launch_splits(self.gpu(), s, &a),
+                GemmKind::Bf16Swap => f.swap.launch(self.gpu(), &a),
+                GemmKind::Bf16SwapSplit(s) => f.swap_split.launch_splits(self.gpu(), s, &a),
                 _ => Err(CudaError::new("not a BF16 GEMM")),
             }
         }
@@ -214,9 +253,16 @@ impl Qwen4Kernels for CudaDevice {
     /// grouped GEMM.
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
         let f = fast(self)?;
-        let mut gemms = vec![(g.gemm, g.arrays)];
-        gemms.extend(g.then);
-        let p = groups_params(&gemms, g.ends, g.status, g.num_experts)?;
+        if let ExpertRoute::Narrow { slots } = g.route() {
+            let mut p = g.narrow_params(slots);
+            let [w_map, a_map] = g.narrow_maps();
+            p.w_map = w_map.encode()?;
+            p.a_map = a_map.encode()?;
+            // SAFETY: the caller's operands over the placement's runs, which the kernel
+            // reads from `ends` and bounds by `m_pad`.
+            return unsafe { f.narrow.narrow(self.gpu(), &p) };
+        }
+        let p = g.groups_params()?;
         let args = GroupedArgs {
             groups: g.num_experts,
             arrays: g.arrays,
@@ -286,5 +332,7 @@ mod tests {
         }
         assert_eq!(GROUPED_KERNEL.0, DEPENDENT_IMAGES[5]);
         assert_eq!(GemmKind::Bf16Out.kernel().0, DEPENDENT_IMAGES[4]);
+        assert_eq!(GemmKind::Bf16Swap.kernel().0, DEPENDENT_IMAGES[6]);
+        assert_eq!(GemmKind::Bf16SwapSplit(4).kernel().0, DEPENDENT_IMAGES[6]);
     }
 }

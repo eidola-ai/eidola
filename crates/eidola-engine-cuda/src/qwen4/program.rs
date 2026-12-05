@@ -20,11 +20,12 @@ use eidola_engine::sampling::Stream;
 use eidola_engine::spec::NULL_BLOCK;
 
 use super::super::abi::{
-    IndexKeyParams, IndexScoreParams, IndexSelectParams, Lin8ExpertParams, MIX_BF16, MIX_NONE,
-    MIX_PARTS, MixActParams, MixInParams, MixOutParams, MoeFinalizeParams, NgramGateParams,
-    NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SwigluQuantParams,
+    GatherGroupsParams, IndexKeyParams, IndexScoreParams, IndexSelectParams, Lin8ExpertParams,
+    MIX_BF16, MIX_NONE, MIX_PARTS, MixActParams, MixInParams, MixOutParams, MoeFinalizeParams,
+    NgramGateParams, NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams,
+    SwigluQuantParams,
 };
-use super::super::cutlass::{ExpertGemm, ExpertGemmArgs, PermuteArgs, bf16_kind_in};
+use super::super::cutlass::{ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_kind_in};
 use super::super::list::{
     Gather, ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_layer, partials_per_query,
 };
@@ -1298,7 +1299,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     m_pad,
                 })?;
             }
-            self.dev.q4_quant_gather(&QuantGatherParams {
+            let gather = QuantGatherParams {
                 x: self.s(B::X),
                 row_of,
                 codes: self.s(B::Codes),
@@ -1310,9 +1311,19 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 x_stride: d.hidden,
                 m_pad,
                 reserved: 0,
-            })?;
-            // The down GEMM's arrays are written with the gate and up's.
+            };
+            // The down GEMM's arrays are written with the gate and up's, both in the
+            // quantiser's launch; the narrow GEMM reads the placement and needs none.
             let down = Some((&w.down, self.s(B::Ey)));
+            match self.expert_args(&w.gate_up, self.s(B::Gu), m_pad, pairs, down, false) {
+                Some(g) if g.route() == ExpertRoute::Grouped => {
+                    self.dev.q4_quant_gather_groups(&GatherGroupsParams {
+                        gather,
+                        groups: g.groups_params()?,
+                    })?
+                }
+                _ => self.dev.q4_quant_gather(&gather)?,
+            }
             self.experts(&w.gate_up, row_of, self.s(B::Gu), pairs, m_pad, down, false)?;
             self.dev.q4_swiglu_quant(&SwigluQuantParams {
                 gu: self.s(B::Gu),
@@ -1369,10 +1380,53 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         unsafe { self.dev.q4_moe_finalize(&f) }
     }
 
+    /// The fast profile's grouped expert GEMM of `w` into `out` over the placed rows, the
+    /// gate and up's (`second` false, its arrays first in `Groups`, `then` the down's) or
+    /// the down's (`second`, its arrays next); `None` in the exact profile. The arrays of
+    /// both are written by the experts' input quantiser's launch.
+    fn expert_args(
+        &self,
+        w: &ExpertsW,
+        out: u64,
+        m_pad: u32,
+        pairs: u32,
+        then: Option<(&ExpertsW, u64)>,
+        second: bool,
+    ) -> Option<ExpertGemmArgs> {
+        if !self.fast {
+            return None;
+        }
+        let e = self.dims.experts;
+        let gemm_of = |w: &ExpertsW, out: u64| ExpertGemm {
+            n: w.n,
+            k: w.k,
+            w: w.codes,
+            w_scales: w.scales,
+            a: self.s(B::Codes),
+            a_scales: self.s(B::Scales),
+            m_pad,
+            out,
+            out_stride: w.n,
+        };
+        let first = self.s(B::Groups);
+        let next = first + GroupArrays { groups: e }.bytes().next_multiple_of(256) as u64;
+        Some(ExpertGemmArgs {
+            gemm: gemm_of(w, out),
+            ends: self.s(B::Ends),
+            num_experts: e,
+            status: self.status_addr(),
+            arrays: if second { next } else { first },
+            workspace: self.s(B::Gws),
+            then: then.map(|(w, out)| (gemm_of(w, out), next)),
+            written: true,
+            rows: pairs / self.dims.top_k.max(1),
+            pairs,
+        })
+    }
+
     /// One expert GEMM over the pairs' rows of `Codes` (scales `Scales`) into `out`:
-    /// pair by pair (exact), or grouped over the placement's expert runs (fast). In the
-    /// fast profile its group arrays are the first of `Groups`, written with those of
-    /// `then` (the second) by its launch; or (`second`) the second, already written.
+    /// pair by pair (exact), or grouped over the placement's expert runs (fast,
+    /// [`Self::expert_args`], its arrays already written).
     ///
     /// # Safety
     ///
@@ -1390,33 +1444,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         second: bool,
     ) -> Result<()> {
         let e = self.dims.experts;
-        if self.fast {
-            let gemm_of = |w: &ExpertsW, out: u64| ExpertGemm {
-                n: w.n,
-                k: w.k,
-                w: w.codes,
-                w_scales: w.scales,
-                a: self.s(B::Codes),
-                a_scales: self.s(B::Scales),
-                m_pad,
-                out,
-                out_stride: w.n,
-            };
-            let first = self.s(B::Groups);
-            let next = first + GroupArrays { groups: e }.bytes().next_multiple_of(256) as u64;
+        if let Some(g) = self.expert_args(w, out, m_pad, pairs, then, second) {
             // SAFETY: the caller's rows; the arrays and workspace are the step's.
-            return unsafe {
-                self.dev.q4_expert_gemm(&ExpertGemmArgs {
-                    gemm: gemm_of(w, out),
-                    ends: self.s(B::Ends),
-                    num_experts: e,
-                    status: self.status_addr(),
-                    arrays: if second { next } else { first },
-                    workspace: self.s(B::Gws),
-                    then: then.map(|(w, out)| (gemm_of(w, out), next)),
-                    written: second,
-                })
-            };
+            return unsafe { self.dev.q4_expert_gemm(&g) };
         }
         // SAFETY: the caller's rows.
         unsafe {

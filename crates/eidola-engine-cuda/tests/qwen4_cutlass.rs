@@ -7,7 +7,24 @@
 //!   projection's split gives, in each part, the unsplit f32 GEMM over that range of K, so
 //!   its consumer's sum in split order is a pure function of the row; and Qwen4's build
 //!   of the f32 instance, launched dependent, gives the shared one's bytes, unsplit and
-//!   split.
+//!   split, both its entry that prefetches each CTA's weight before the grid-dependency
+//!   wait and its entry without the prefetch (the BF16-output instance, which prefetches
+//!   too, is held to the rounded f32 values above); and at up to 16 rows the swapped
+//!   instances the fast profile runs there give those same bytes: BF16 out, the f32
+//!   product unsplit, and each split's parts.
+//! - `expert_routes_never_give_the_narrow_gemm_more_than_its_tile`: the expert GEMM's
+//!   band sends the narrow GEMM only steps whose experts hold at most its 16 rows, with
+//!   a block for every expert the step's pairs can reach.
+//! - `bf16_routes_follow_the_row_bands`: the kernel each projection runs on is fixed by
+//!   its form and row count (`BF16_ROW_BANDS`).
+//! - `skinny_gemm_equals_the_production_gemm`: at each of 1 to 8 rows the skinny `mma.sync`
+//!   GEMM gives the production CUTLASS instance's bytes for every shape and form it
+//!   serves: BF16 out, the f32 product, and each split's parts; and its entry over a
+//!   reordered K does not, so the comparison is seen to depend on the order over K.
+//! - `narrow_expert_gemm_equals_the_grouped_gemm`: with up to 16 rows an expert, the
+//!   narrow tcgen05 expert GEMM gives the grouped instance's bytes for every routed row
+//!   of the experts' shapes, its launch over the experts with rows or over every expert;
+//!   and its entries promoting unfused or over a reversed K do not.
 //! - `fast_moe_configs_agree`: over routings with one row in an expert, 300 rows in one
 //!   expert, empty experts and every count of rows sharing a tile, the grouped FP8 GEMM
 //!   gives each routed row the bits the dense swapped GEMM (32-row tile) gives that row
@@ -15,7 +32,8 @@
 //!   experts; and it writes no row outside the groups.
 //! - `device_group_arrays_on_the_device`: the grouped GEMM's per-group arrays written on
 //!   the device from the permutation's layout are the bytes the host writes from the
-//!   expert counts.
+//!   expert counts; and the launch that writes them in the experts' input quantiser's
+//!   launch writes every byte the two launches write alone.
 //!
 //! Skipped, saying so, without a device or `EIDOLA_ENGINE_KERNELS_DIR`. Without one, the
 //! host checks below hold the plan: each projection's split, fixed by its weight's shape,
@@ -28,25 +46,33 @@ use cudarc::driver::CudaSlice;
 use eidola_engine_cuda::bf16;
 use eidola_engine_cuda::launch::dptr;
 use eidola_engine_cuda::mimo::engine_ops::{expert_placement, psum_rows};
-use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind, SwapTile};
+use eidola_engine_cuda::mimo::gemm::{BF16_SWAP_ROWS, Gemm, GemmArgs, GemmKind, SwapTile};
 use eidola_engine_cuda::mimo::gemm_grouped::{
     GROUPED_KERNEL, Group, GroupArray, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
 };
 use eidola_engine_cuda::mimo::support::EXPERTS;
-use eidola_engine_cuda::qwen4::abi::{MoeGroupsParams, STATUS_BAD_GROUPS};
-use eidola_engine_cuda::qwen4::cuda::BF16_IMAGE;
-use eidola_engine_cuda::qwen4::cutlass::{
-    EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind, counts_of_ends, groups_params,
+use eidola_engine_cuda::qwen4::abi::SkinnyParams;
+use eidola_engine_cuda::qwen4::abi::{
+    GatherGroupsParams, MoeGroupsParams, QuantGatherParams, STATUS_BAD_GROUPS,
 };
-use eidola_engine_cuda::qwen4::kernels::{Qwen4Moe, moe_groups_grid};
+use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_SWAP_IMAGE, BF16_UNPREFETCHED_ENTRY};
+use eidola_engine_cuda::qwen4::cutlass::{
+    Bf16Route, EXPERT_ROW_ALIGN, ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind, bf16_route,
+    counts_of_ends, groups_params,
+};
+use eidola_engine_cuda::qwen4::kernels::{
+    NARROW_ROWS, Qwen4Moe, Qwen4Narrow, Qwen4Skinny, moe_groups_grid, quant_gather_grid,
+    quant_gather_groups_grid,
+};
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 use qwen4_common::{Lcg, bits, setup};
 
 // ---- host checks ----
 
-/// The BF16 projections' shapes `(n, k)` with BF16 output, and those whose f32 parts
-/// their consumer sums, with their splits.
-const BF16_OUT_SHAPES: [(u32, u32); 7] = [
+/// The BF16 projections' shapes `(n, k)` with BF16 output (or, the head, f32), and
+/// those whose f32 parts their consumer sums, with their splits: every shape of the
+/// released model's fast BF16 path.
+const BF16_OUT_SHAPES: [(u32, u32); 11] = [
     (12352, 2048),
     (10240, 2048),
     (9856, 2048),
@@ -56,8 +82,112 @@ const BF16_OUT_SHAPES: [(u32, u32); 7] = [
     (1288, 2048),
     // The shared expert's down.
     (2048, 512),
+    // The n-gram injection's key and value (the value's shape also the drafter's two
+    // input projections).
+    (8192, 2048),
+    (2048, 2048),
+    // The final mixer's down, which has no injection rows.
+    (256, 8192),
+    // The head, over the vocabulary.
+    (248_320, 2048),
 ];
 const SPLIT_SHAPES: [((u32, u32), u32); 2] = [((2048, 4096), 4), ((260, 8192), 16)];
+
+/// The route of each projection shape is a function of its form and the row count
+/// alone, by the bands: the skinny GEMM to 8 rows, the swapped instance of the form to
+/// 16, the form's own past that.
+#[test]
+fn bf16_routes_follow_the_row_bands() {
+    let shapes = BF16_OUT_SHAPES
+        .iter()
+        .chain(SPLIT_SHAPES.iter().map(|(s, _)| s));
+    for &(n, k) in shapes {
+        for kind in [GemmKind::Bf16, bf16_kind(n, k)] {
+            for rows in 1..=8 {
+                assert_eq!(
+                    bf16_route(kind, n, k, rows),
+                    Bf16Route::Skinny,
+                    "{n}x{k} {kind:?}"
+                );
+            }
+            let swapped = match kind {
+                GemmKind::Bf16Out => GemmKind::Bf16Swap,
+                GemmKind::Bf16 => GemmKind::Bf16SwapSplit(1),
+                GemmKind::Bf16Split(s) => GemmKind::Bf16SwapSplit(s),
+                k => panic!("{k:?}"),
+            };
+            for rows in 9..=16 {
+                assert_eq!(bf16_route(kind, n, k, rows), Bf16Route::Cutlass(swapped));
+            }
+            for rows in [17, 64, 2048] {
+                assert_eq!(bf16_route(kind, n, k, rows), Bf16Route::Cutlass(kind));
+            }
+        }
+    }
+    // A K the skinny GEMM's stages do not divide, and a BF16 output the swapped
+    // instance cannot store, fall through to the next band.
+    assert_eq!(
+        bf16_route(GemmKind::Bf16Out, 2048, 4104, 1),
+        Bf16Route::Cutlass(GemmKind::Bf16Swap)
+    );
+    assert_eq!(
+        bf16_route(GemmKind::Bf16Split(4), 2048, 4096 + 128, 1),
+        Bf16Route::Cutlass(GemmKind::Bf16SwapSplit(4))
+    );
+    assert_eq!(
+        bf16_route(GemmKind::Bf16Out, 260, 8192, 12),
+        Bf16Route::Cutlass(GemmKind::Bf16Out)
+    );
+}
+
+/// The narrow expert GEMM takes an expert's rows in one 16-wide MMA tile, and a step's
+/// rows put at most one row each on an expert (a row's experts are distinct): the band
+/// sends it only steps of at most 16 rows, so that no expert it is given holds more,
+/// and gives it a block for every expert a step's pairs can reach.
+#[test]
+fn expert_routes_never_give_the_narrow_gemm_more_than_its_tile() {
+    assert_eq!(NARROW_ROWS, 16, "the narrow kernel's MMA N");
+    let top_k = 8u32;
+    for (n, k) in [(1024u32, 2048u32), (2048, 512)] {
+        for experts in [8u32, 256] {
+            for rows in 0..=600u32 {
+                let pairs = rows * top_k;
+                let args = ExpertGemmArgs {
+                    gemm: ExpertGemm {
+                        n,
+                        k,
+                        w: 0,
+                        w_scales: 0,
+                        a: 0,
+                        a_scales: 0,
+                        m_pad: pairs
+                            .next_multiple_of(EXPERT_ROW_ALIGN)
+                            .max(EXPERT_ROW_ALIGN),
+                        out: 0,
+                        out_stride: n,
+                    },
+                    ends: 0,
+                    num_experts: experts,
+                    status: 0,
+                    arrays: 0,
+                    workspace: 0,
+                    then: None,
+                    written: true,
+                    rows,
+                    pairs,
+                };
+                match args.route() {
+                    ExpertRoute::Narrow { slots } => {
+                        assert!(rows <= NARROW_ROWS, "{rows} rows went narrow");
+                        assert!(slots >= pairs.min(experts), "{rows} rows, {slots} slots");
+                        assert!(slots <= experts);
+                    }
+                    ExpertRoute::Grouped => assert!(rows > NARROW_ROWS, "{rows} rows went grouped"),
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn bf16_split_is_fixed_by_the_weight_shape() {
@@ -530,6 +660,139 @@ fn device_group_arrays_equal_the_host_write() {
     println!("{} layouts' arrays match", cases.len());
 }
 
+/// A groups case's buffer with the experts' input quantiser's arrays after it: `rows`
+/// rows of 256 BF16 inputs, each to eight distinct rows of the case's row space, and the
+/// codes and scales of the whole row space (unwritten rows keep [`SENTINEL`]).
+struct FusedBuffer {
+    groups: GroupsBuffer,
+    bytes: Vec<u8>,
+    x: usize,
+    row_of: usize,
+    codes: usize,
+    scales: usize,
+    rows: u32,
+}
+
+impl FusedBuffer {
+    const K: u32 = 256;
+    const TOP_K: u32 = 8;
+
+    fn new(case: &GroupsCase, g: &mut Lcg) -> FusedBuffer {
+        let groups = GroupsBuffer::new(case);
+        let mut bytes = groups.bytes.clone();
+        let mut put = |data: &[u8]| {
+            let at = (bytes.len() + 64).next_multiple_of(16);
+            bytes.resize(at, SENTINEL);
+            bytes.extend_from_slice(data);
+            at
+        };
+        let rows = (case.m_pad / Self::TOP_K).min(37);
+        let mut order: Vec<i32> = (0..i32::try_from(case.m_pad).unwrap()).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, usize::try_from(g.below(i as u64 + 1)).unwrap());
+        }
+        let pairs = (rows * Self::TOP_K) as usize;
+        let k = Self::K as usize;
+        let m_pad = case.m_pad as usize;
+        let x = put(&le(
+            &bits(&g.bf16s(rows as usize * k, 2.0)),
+            u16::to_le_bytes,
+        ));
+        let row_of = put(&le(&order[..pairs], i32::to_le_bytes));
+        let codes = put(&vec![SENTINEL; m_pad * k]);
+        let scales = put(&vec![SENTINEL; k / 128 * m_pad * 4]);
+        let end = bytes.len() + 64;
+        bytes.resize(end, SENTINEL);
+        FusedBuffer {
+            groups,
+            bytes,
+            x,
+            row_of,
+            codes,
+            scales,
+            rows,
+        }
+    }
+
+    fn gather(&self, case: &GroupsCase, base: u64) -> QuantGatherParams {
+        QuantGatherParams {
+            x: base + self.x as u64,
+            row_of: base + self.row_of as u64,
+            codes: base + self.codes as u64,
+            scales: base + self.scales as u64,
+            status: base + self.groups.status as u64,
+            rows: self.rows,
+            k: Self::K,
+            top_k: Self::TOP_K,
+            x_stride: Self::K,
+            m_pad: case.m_pad,
+            reserved: 0,
+        }
+    }
+
+    fn fused(&self, case: &GroupsCase, base: u64) -> GatherGroupsParams {
+        GatherGroupsParams {
+            gather: self.gather(case, base),
+            groups: self.groups.params(case, base),
+        }
+    }
+
+    /// Requires `fused` (the buffer after the one launch) to equal `alone` (after the
+    /// two), whose quantiser wrote its rows' codes.
+    fn verify(&self, case: &GroupsCase, fused: &[u8], alone: &[u8], run: &str) {
+        let codes = &alone[self.codes..self.codes + (case.m_pad * Self::K) as usize];
+        assert!(
+            codes.iter().any(|&b| b != SENTINEL),
+            "{} ({run}): the quantiser wrote nothing",
+            case.label
+        );
+        same(&format!("{} ({run}): one launch", case.label), fused, alone);
+    }
+}
+
+/// `eidola_qwen4_quant_gather_groups` runs `eidola_qwen4_quant_gather`'s blocks and then
+/// `eidola_qwen4_moe_groups`'s: on the host, over every layout, the buffer after it is
+/// the buffer after the two alone.
+#[test]
+fn the_fused_launch_writes_what_the_two_write_alone() {
+    let Some(lib) = qwen4_common::library() else {
+        return;
+    };
+    let mut g = Lcg(0x6a7);
+    let cases = groups_cases();
+    for case in &cases {
+        let buf = FusedBuffer::new(case, &mut g);
+        let run = |fused: bool| -> Vec<u8> {
+            let mut words = vec![0u128; buf.bytes.len().div_ceil(16)];
+            // SAFETY: `words` is at least `bytes.len()` bytes.
+            let host = unsafe {
+                std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), buf.bytes.len())
+            };
+            host.copy_from_slice(&buf.bytes);
+            let base = host.as_mut_ptr() as u64;
+            // SAFETY: every address of the parameters lies in `host`.
+            unsafe {
+                if fused {
+                    let p = buf.fused(case, base);
+                    let grid = quant_gather_groups_grid(&p).unwrap();
+                    let call = "qwen4_host_quant_gather_groups";
+                    qwen4_common::call_host(&lib, call, &p, grid[0], grid[1]);
+                } else {
+                    let p = buf.gather(case, base);
+                    let grid = quant_gather_grid(&p).unwrap();
+                    qwen4_common::call_host(&lib, "qwen4_host_quant_gather", &p, grid[0], grid[1]);
+                    let p = buf.groups.params(case, base);
+                    let grid = moe_groups_grid(&p).unwrap();
+                    qwen4_common::call_host(&lib, "qwen4_host_moe_groups", &p, grid[0], grid[1]);
+                }
+            }
+            host.to_vec()
+        };
+        buf.verify(case, &run(true), &run(false), "host");
+    }
+    println!("{} layouts: one launch writes the two's bytes", cases.len());
+}
+
 // ---- on a device ----
 
 /// Device buffers kept alive for a case.
@@ -729,6 +992,225 @@ fn fast_moe_configs_agree() {
     }
 }
 
+#[test]
+fn narrow_expert_gemm_equals_the_grouped_gemm() {
+    let Some(su) = setup("narrow_expert_gemm_equals_the_grouped_gemm") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    let sm_count = gpu.info().sm_count;
+    for &arch in &su.archs {
+        let grouped =
+            GroupedGemm::from_module(&module(gpu, &su.dir, GROUPED_KERNEL.0, arch)).unwrap();
+        let narrow =
+            Qwen4Narrow::from_module(module(gpu, &su.dir, Qwen4Narrow::IMAGE, arch)).unwrap();
+        let mut g = Lcg(0x4a77);
+        let (mut checked, mut unfused_differs, mut reversed_differs) = (0usize, 0usize, 0usize);
+        // The routed experts' gate‖up and down shapes, and a small one at 256 experts.
+        for &(n, k, experts) in &[
+            (1024u32, 2048u32, 24usize),
+            (2048, 512, 24),
+            (256, 128, 256),
+        ] {
+            let (nu, ku) = (n as usize, k as usize);
+            let (kb, nb) = (ku / 128, nu / 128);
+            let nr = NARROW_ROWS as usize;
+            // Each expert's row count, from the rows' top 8 (distinct experts a row).
+            let counts_of = |rows: &[Vec<usize>]| -> Vec<u32> {
+                let mut counts = vec![0u32; experts];
+                for picked in rows {
+                    for &e in picked {
+                        counts[e] += 1;
+                    }
+                }
+                counts
+            };
+            let all: Vec<usize> = (0..experts).collect();
+            // (the step's rows, each expert's row count).
+            let mut routings: Vec<(u32, Vec<u32>)> = Vec::new();
+            // One row's experts, a row each, the first and last among them.
+            routings.push((
+                1,
+                (0..experts)
+                    .map(|e| u32::from(e % 3 == 0 || e + 1 == experts))
+                    .collect(),
+            ));
+            // Every count of rows an expert holds, 1 through 16.
+            routings.push((
+                NARROW_ROWS,
+                (0..experts)
+                    .map(|e| u32::try_from(e % (nr + 1)).unwrap())
+                    .collect(),
+            ));
+            // A drafted step: four sequences of four rows (a token and three drafts),
+            // each sequence's rows choosing among ten experts, so that its rows share
+            // experts.
+            let drafted: Vec<Vec<usize>> = (0..16)
+                .map(|r| {
+                    let pool: Vec<usize> = (0..10).map(|j| ((r / 4) * 5 + j) % experts).collect();
+                    pick8(&mut g, &pool)
+                })
+                .collect();
+            routings.push((16, counts_of(&drafted)));
+            // The band's edge: 16 rows, every one on the same expert.
+            let edge: Vec<Vec<usize>> = (0..16)
+                .map(|_| {
+                    let mut picked = pick8(&mut g, &all);
+                    if !picked.contains(&(experts / 2)) {
+                        picked[0] = experts / 2;
+                    }
+                    picked
+                })
+                .collect();
+            let edge_counts = counts_of(&edge);
+            assert_eq!(edge_counts[experts / 2], NARROW_ROWS);
+            routings.push((16, edge_counts));
+            // Random steps of 1 to 16 rows.
+            for _ in 0..2 {
+                let rows = 1 + usize::try_from(g.below(16)).unwrap();
+                let step: Vec<Vec<usize>> = (0..rows).map(|_| pick8(&mut g, &all)).collect();
+                routings.push((u32::try_from(rows).unwrap(), counts_of(&step)));
+            }
+            let mut mem = Mem::new(gpu);
+            let w = fp8_codes(&mut g, experts * nu * ku);
+            let ws = scales(&mut g, experts * kb * nb, 1e-3);
+            let (_, w_addr) = mem.put(&w);
+            let (_, ws_addr) = mem.put(&le(&ws, f32::to_le_bytes));
+            for (ri, (step_rows, counts)) in routings.iter().enumerate() {
+                let rows_used: u32 = counts
+                    .iter()
+                    .map(|&c| c.next_multiple_of(EXPERT_ROW_ALIGN))
+                    .sum();
+                let m_pad = rows_used + EXPERT_ROW_ALIGN;
+                let mp = m_pad as usize;
+                let a = fp8_codes(&mut g, mp * ku);
+                let a_scales = scales(&mut g, kb * mp, 1.0 / 448.0);
+                let (_, a_addr) = mem.put(&a);
+                let (_, as_addr) = mem.put(&le(&a_scales, f32::to_le_bytes));
+                let mut ends = Vec::with_capacity(experts);
+                let mut start = 0u32;
+                for &c in counts {
+                    ends.push(i32::try_from(start + c).unwrap());
+                    start += c.next_multiple_of(EXPERT_ROW_ALIGN);
+                }
+                let (_, ends_addr) = mem.put(&le(&ends, i32::to_le_bytes));
+                let (status_i, status_addr) = mem.put(&[0u8; 4]);
+                let (ref_i, ref_addr) = mem.put(&vec![SENTINEL; mp * nu * 2]);
+                let plan = |out| ExpertGemm {
+                    n,
+                    k,
+                    w: w_addr,
+                    w_scales: ws_addr,
+                    a: a_addr,
+                    a_scales: as_addr,
+                    m_pad,
+                    out,
+                    out_stride: n,
+                };
+                let groups = plan(ref_addr).groups(counts).unwrap();
+                let arrays = GroupArrays {
+                    groups: u32::try_from(experts).unwrap(),
+                };
+                let (_, arrays_addr) = mem.put(&arrays.write(&groups).unwrap());
+                let (_, work_addr) = mem.put(&vec![
+                    0u8;
+                    usize::try_from(workspace_bytes(sm_count))
+                        .unwrap()
+                ]);
+                let args = GroupedArgs {
+                    groups: arrays.groups,
+                    arrays: arrays_addr,
+                    workspace: work_addr,
+                };
+                // SAFETY: the arrays name only this case's buffers, which cover every
+                // group's rows; the workspace is this launch's alone.
+                unsafe { grouped.launch(gpu, &args) }.unwrap();
+                let with_rows = u32::try_from(counts.iter().filter(|&&c| c > 0).count()).unwrap();
+                let pairs: u32 = counts.iter().sum();
+                let expert_args = |out| ExpertGemmArgs {
+                    gemm: plan(out),
+                    ends: ends_addr,
+                    num_experts: u32::try_from(experts).unwrap(),
+                    status: status_addr,
+                    arrays: 0,
+                    workspace: 0,
+                    then: None,
+                    written: true,
+                    rows: *step_rows,
+                    pairs,
+                };
+                assert_eq!(
+                    expert_args(0).route(),
+                    ExpertRoute::Narrow {
+                        slots: pairs.clamp(1, u32::try_from(experts).unwrap())
+                    }
+                );
+                // The experts with rows exactly, and every expert (blocks past them idle).
+                let slots = if ri % 2 == 0 {
+                    with_rows.max(1)
+                } else {
+                    u32::try_from(experts).unwrap()
+                };
+                let mut run = |entry: usize| -> Vec<u8> {
+                    let (out_i, out_addr) = mem.put(&vec![SENTINEL; mp * nu * 2]);
+                    let ea = expert_args(out_addr);
+                    let mut p = ea.narrow_params(slots);
+                    let [w_map, a_map] = ea.narrow_maps();
+                    p.w_map = w_map.encode().unwrap();
+                    p.a_map = a_map.encode().unwrap();
+                    // SAFETY: this case's operands, placement and output.
+                    unsafe {
+                        match entry {
+                            0 => narrow.narrow(gpu, &p),
+                            1 => narrow.narrow_unfused(gpu, &p),
+                            _ => narrow.narrow_reversed(gpu, &p),
+                        }
+                    }
+                    .unwrap();
+                    mem.read(out_i)
+                };
+                let got = run(0);
+                let unfused = run(1);
+                let reversed = run(2);
+                let want = mem.read(ref_i);
+                same(
+                    &format!("{arch:?} narrow {n}x{k} over {experts} experts, counts {counts:?}"),
+                    &got,
+                    &want,
+                );
+                assert_eq!(mem.read(status_i), [0u8; 4], "{arch:?} status");
+                checked += usize::try_from(pairs).unwrap();
+                unfused_differs += usize::from(unfused != want);
+                reversed_differs += usize::from(reversed != want);
+            }
+        }
+        assert!(
+            unfused_differs > 0,
+            "{arch:?}: the unfused promotion gave the grouped bytes"
+        );
+        assert!(
+            reversed_differs > 0,
+            "{arch:?}: the reversed K gave the grouped bytes"
+        );
+        println!(
+            "{arch:?}: {checked} routed rows of the narrow GEMM equal the grouped GEMM's; \
+             {unfused_differs} unfused and {reversed_differs} reversed cases differ"
+        );
+    }
+}
+
+/// Eight distinct experts of `pool`, drawn at random (a row's top 8).
+fn pick8(g: &mut Lcg, pool: &[usize]) -> Vec<usize> {
+    let mut picked = Vec::with_capacity(8);
+    while picked.len() < 8 {
+        let e = pool[usize::try_from(g.below(pool.len() as u64)).unwrap()];
+        if !picked.contains(&e) {
+            picked.push(e);
+        }
+    }
+    picked
+}
+
 /// Expert `e`'s weight scales (`[k / 128][n / 128]` each).
 fn ws_addr_of(base: u64, e: usize, kb: usize, nb: usize) -> u64 {
     base + (4 * e * kb * nb) as u64
@@ -752,6 +1234,13 @@ fn fast_bf16_configs_agree() {
         let own_module = module(gpu, &su.dir, BF16_IMAGE, arch);
         let own_gemm =
             Gemm::dependent_from_module(GemmKind::Bf16, &own_module, BF16_IMAGE).unwrap();
+        let own_late = Gemm::dependent_from_entry(
+            GemmKind::Bf16,
+            &own_module,
+            BF16_IMAGE,
+            BF16_UNPREFETCHED_ENTRY,
+        )
+        .unwrap();
         let split = Gemm::from_module(GemmKind::Bf16Split(1), &f32_module).unwrap();
         let own_split =
             Gemm::dependent_from_module(GemmKind::Bf16Split(1), &own_module, BF16_IMAGE).unwrap();
@@ -760,6 +1249,14 @@ fn fast_bf16_configs_agree() {
             &module(gpu, &su.dir, "cutlass_bf16_gemm_bf16out", arch),
         )
         .unwrap();
+        // The swapped instances, as the fast profile launches them.
+        let swap_module = module(gpu, &su.dir, BF16_SWAP_IMAGE, arch);
+        let swap_out =
+            Gemm::dependent_from_module(GemmKind::Bf16Swap, &swap_module, BF16_SWAP_IMAGE).unwrap();
+        let swap_split =
+            Gemm::dependent_from_module(GemmKind::Bf16SwapSplit(1), &swap_module, BF16_SWAP_IMAGE)
+                .unwrap();
+        let swapped = |rows: usize| rows <= BF16_SWAP_ROWS as usize;
         let mut g = Lcg(0xb16);
         let rows_max = 300usize;
         // Rows alone and in batches, at several offsets into the 300.
@@ -770,6 +1267,7 @@ fn fast_bf16_configs_agree() {
             (3, 77),
             (37, 150),
             (128, 1),
+            (16, 40),
         ];
         let mut checked = 0usize;
         // The f32 GEMM of rows `0..rows_max` of `a` against `b` (`[n, k]`, BF16): its
@@ -808,6 +1306,23 @@ fn fast_bf16_configs_agree() {
             }
             .unwrap();
             assert_eq!(mem.read(own_i), mem.read(d_i), "Qwen4's build, {n} x {k}");
+            let (late_i, late_addr) = mem.put(&vec![0u8; rows_max * np * 4]);
+            // SAFETY: as above, into a buffer of its own.
+            unsafe {
+                own_late.launch(
+                    gpu,
+                    &GemmArgs {
+                        d: late_addr,
+                        ..args
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(
+                mem.read(late_i),
+                mem.read(d_i),
+                "Qwen4's build without the prefetch, {n} x {k}"
+            );
             let d = read_f32(&mem.read(d_i));
             (0..rows_max)
                 .flat_map(|r| d[r * np..r * np + n].to_vec())
@@ -819,10 +1334,8 @@ fn fast_bf16_configs_agree() {
             let mut mem = Mem::new(gpu);
             let a = bits(&g.bf16s(rows_max * ku, 2.0));
             let b = bits(&g.bf16s(nu * ku, 0.05));
-            let want: Vec<u16> = f32_ref(&mut mem, &a, &b, nu, ku)
-                .into_iter()
-                .map(bf16::from_f32)
-                .collect();
+            let want_f32 = f32_ref(&mut mem, &a, &b, nu, ku);
+            let want: Vec<u16> = want_f32.iter().copied().map(bf16::from_f32).collect();
             let (_, a_addr) = mem.put(&le(&a, u16::to_le_bytes));
             let (_, b_addr) = mem.put(&le(&b, u16::to_le_bytes));
             for &(rows, first) in &runs {
@@ -846,6 +1359,33 @@ fn fast_bf16_configs_agree() {
                     &le(&want[first * nu..(first + rows) * nu], u16::to_le_bytes),
                 );
                 checked += 1;
+                if !swapped(rows) {
+                    continue;
+                }
+                let (s_i, s_addr) = mem.put(&vec![SENTINEL; rows * nu * 2]);
+                // SAFETY: as above, into a buffer of its own.
+                unsafe { swap_out.launch(gpu, &GemmArgs { d: s_addr, ..args }) }.unwrap();
+                same(
+                    &format!(
+                        "{arch:?} swapped BF16 out {n}x{k}: rows {first}..{}",
+                        first + rows
+                    ),
+                    &mem.read(s_i),
+                    &le(&want[first * nu..(first + rows) * nu], u16::to_le_bytes),
+                );
+                let (f_i, f_addr) = mem.put(&vec![SENTINEL; rows * nu * 4]);
+                // SAFETY: as above, `rows · n` f32 outputs.
+                unsafe { swap_split.launch_splits(gpu, 1, &GemmArgs { d: f_addr, ..args }) }
+                    .unwrap();
+                same(
+                    &format!(
+                        "{arch:?} swapped f32 {n}x{k}: rows {first}..{}",
+                        first + rows
+                    ),
+                    &mem.read(f_i),
+                    &le(&want_f32[first * nu..(first + rows) * nu], f32::to_le_bytes),
+                );
+                checked += 2;
             }
         }
         for ((n, k), splits) in SPLIT_SHAPES {
@@ -896,6 +1436,20 @@ fn fast_bf16_configs_agree() {
                 }
                 .unwrap();
                 assert_eq!(mem.read(own_i), mem.read(d_i), "Qwen4's split build");
+                if swapped(rows) {
+                    let (s_i, s_addr) = mem.put(&vec![SENTINEL; s * rows * nu * 4]);
+                    // SAFETY: as above, into a buffer of its own.
+                    unsafe {
+                        swap_split.launch_splits(gpu, splits, &GemmArgs { d: s_addr, ..args })
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        mem.read(s_i),
+                        mem.read(d_i),
+                        "the swapped split, {rows} rows"
+                    );
+                    checked += 1;
+                }
                 let want: Vec<f32> = parts
                     .iter()
                     .flat_map(|p| p[first * nu..(first + rows) * nu].to_vec())
@@ -912,6 +1466,130 @@ fn fast_bf16_configs_agree() {
             }
         }
         println!("{arch:?}: {checked} BF16 GEMM runs equal their f32 reference");
+    }
+}
+
+#[test]
+fn skinny_gemm_equals_the_production_gemm() {
+    let Some(su) = setup("skinny_gemm_equals_the_production_gemm") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    // Every row count the skinny band takes, each at an offset into the 8 rows of `a`
+    // (the last of them alone too).
+    let runs: Vec<(usize, usize)> = (1..=8usize)
+        .map(|r| (r, if r % 2 == 1 { 8 - r } else { 0 }))
+        .chain([(1, 0)])
+        .collect();
+    let rows_max = 8usize;
+    for &arch in &su.archs {
+        let skinny =
+            Qwen4Skinny::from_module(module(gpu, &su.dir, Qwen4Skinny::IMAGE, arch)).unwrap();
+        let f32_module = module(gpu, &su.dir, BF16_IMAGE, arch);
+        let f32_gemm =
+            Gemm::dependent_from_module(GemmKind::Bf16, &f32_module, BF16_IMAGE).unwrap();
+        let split =
+            Gemm::dependent_from_module(GemmKind::Bf16Split(1), &f32_module, BF16_IMAGE).unwrap();
+        let out_gemm = Gemm::from_module(
+            GemmKind::Bf16Out,
+            &module(gpu, &su.dir, "cutlass_bf16_gemm_bf16out", arch),
+        )
+        .unwrap();
+        let mut g = Lcg(0x5c1);
+        let mut checked = 0usize;
+        let mut reordered_differs = 0usize;
+        // Every shape the skinny GEMM serves, in every form the fast profile runs it on:
+        // BF16 out (where the production instance takes `n`), the f32 product, one
+        // split's parts, and the shape's own split's parts.
+        let shapes = BF16_OUT_SHAPES
+            .iter()
+            .map(|&s| (s, None))
+            .chain(SPLIT_SHAPES.iter().map(|&(s, splits)| (s, Some(splits))));
+        for ((n, k), splits) in shapes {
+            let (nu, ku) = (n as usize, k as usize);
+            let mut mem = Mem::new(gpu);
+            let a = bits(&g.bf16s(rows_max * ku, 2.0));
+            let b = bits(&g.bf16s(nu * ku, 0.05));
+            let (_, a_addr) = mem.put(&le(&a, u16::to_le_bytes));
+            let (_, b_addr) = mem.put(&le(&b, u16::to_le_bytes));
+            for &(rows, first) in &runs {
+                let x = a_addr + (first * ku * 2) as u64;
+                let args = |d| GemmArgs {
+                    m: u32::try_from(rows).unwrap(),
+                    n,
+                    k,
+                    a: x,
+                    b: b_addr,
+                    d,
+                    sfa: 0,
+                    sfb: 0,
+                    alpha: 1.0,
+                };
+                let params = |out, out_f32, splits| SkinnyParams {
+                    x,
+                    w: b_addr,
+                    out,
+                    rows: u32::try_from(rows).unwrap(),
+                    n,
+                    k,
+                    splits,
+                    out_f32,
+                    reserved: 0,
+                };
+                // (form, the production instance, the skinny GEMM's `out_f32` and splits,
+                // bytes an element).
+                let mut forms: Vec<(&str, GemmKind, u32, u32, usize)> = Vec::new();
+                if n.is_multiple_of(8) {
+                    forms.push(("BF16 out", GemmKind::Bf16Out, 0, 1, 2));
+                }
+                forms.push(("f32", GemmKind::Bf16, 1, 1, 4));
+                forms.push(("one split", GemmKind::Bf16Split(1), 1, 1, 4));
+                if let Some(s) = splits {
+                    forms.push(("split parts", GemmKind::Bf16Split(s), 1, s, 4));
+                }
+                for (form, production, out_f32, s, width) in forms {
+                    let bytes = s as usize * rows * nu * width;
+                    let (want_i, want_addr) = mem.put(&vec![SENTINEL; bytes]);
+                    // SAFETY: `rows` rows of A from `first`, the weight, the output's
+                    // `bytes` (`s` arrays of `rows · n` for the parts).
+                    unsafe {
+                        match production {
+                            GemmKind::Bf16Out => out_gemm.launch(gpu, &args(want_addr)),
+                            GemmKind::Bf16 => f32_gemm.launch(gpu, &args(want_addr)),
+                            _ => split.launch_splits(gpu, s, &args(want_addr)),
+                        }
+                    }
+                    .unwrap();
+                    let (got_i, got_addr) = mem.put(&vec![SENTINEL; bytes]);
+                    // SAFETY: as above, into a buffer of its own.
+                    unsafe { skinny.skinny(gpu, &params(got_addr, out_f32, s)) }.unwrap();
+                    same(
+                        &format!(
+                            "{arch:?} skinny {form} {n}x{k}: rows {first}..{}",
+                            first + rows
+                        ),
+                        &mem.read(got_i),
+                        &mem.read(want_i),
+                    );
+                    checked += 1;
+                    if out_f32 == 1 {
+                        let (re_i, re_addr) = mem.put(&vec![SENTINEL; bytes]);
+                        // SAFETY: as above.
+                        unsafe { skinny.skinny_reordered(gpu, &params(re_addr, out_f32, s)) }
+                            .unwrap();
+                        reordered_differs += usize::from(mem.read(re_i) != mem.read(want_i));
+                    }
+                }
+            }
+        }
+        assert!(
+            reordered_differs > 0,
+            "{arch:?}: the reordered K gave the production bytes in every case"
+        );
+        println!(
+            "{arch:?}: {checked} skinny GEMM runs equal the production GEMM; \
+             {reordered_differs} runs over a reordered K differ"
+        );
     }
 }
 
@@ -934,6 +1612,28 @@ fn device_group_arrays_on_the_device() {
             unsafe { moe.moe_groups(gpu, &p) }.unwrap();
             let got = s.clone_dtoh(&dev).unwrap();
             buf.verify(case, &got, &format!("device, {arch:?}"));
+        }
+        let mut g = Lcg(0x6a7);
+        for case in &cases {
+            let buf = FusedBuffer::new(case, &mut g);
+            let alone = s.clone_htod(&buf.bytes).unwrap();
+            let base = dptr(&alone, s);
+            // SAFETY: every address of the parameters lies in `alone`, which outlives
+            // the read-back.
+            unsafe {
+                moe.quant_gather(gpu, &buf.gather(case, base)).unwrap();
+                moe.moe_groups(gpu, &buf.groups.params(case, base)).unwrap();
+            }
+            let fused = s.clone_htod(&buf.bytes).unwrap();
+            let base = dptr(&fused, s);
+            // SAFETY: as above, in `fused`.
+            unsafe { moe.quant_gather_groups(gpu, &buf.fused(case, base)) }.unwrap();
+            buf.verify(
+                case,
+                &s.clone_dtoh(&fused).unwrap(),
+                &s.clone_dtoh(&alone).unwrap(),
+                &format!("device, {arch:?}"),
+            );
         }
     }
 }

@@ -355,6 +355,20 @@ pub fn moe_groups_grid(p: &MoeGroupsParams) -> Result<[u32; 3]> {
     Ok([x, p.gemms, 1])
 }
 
+/// [`quant_gather_grid`]'s blocks, then [`moe_groups_grid`]'s, numbered GEMM by GEMM,
+/// in one row; a quantiser over no rows launches only the arrays' blocks.
+pub fn quant_gather_groups_grid(p: &GatherGroupsParams) -> Result<[u32; 3]> {
+    quant_gather_grid(&p.gather)?;
+    let [per, gemms, _] = moe_groups_grid(&p.groups)?;
+    let gather =
+        (u64::from(p.gather.rows) * u64::from(p.gather.k / BLOCK)).div_ceil(u64::from(QUANT_WARPS));
+    let x = u32::try_from(gather + u64::from(per) * u64::from(gemms))
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("quant gather groups: blocks"))?;
+    Ok([x, 1, 1])
+}
+
 /// Threads of the MoE finalize's block, a row's (`kFinalizeThreads`).
 const FINALIZE_THREADS: u32 = 512;
 
@@ -469,12 +483,18 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
 /// Threads of the indexer's score block (`kScoreThreads`).
 const SCORE_THREADS: u32 = 256;
 
-/// Blocks a row's scores take: as many as cover its widest row of groups, a block
-/// scoring `256 / (16 · heads)` at a time, but no more than about 1,024 over the
-/// launch (at least four a row), each block striding over its row's groups. A group's
-/// score does not depend on which block computes it.
+/// Groups a score block holds at once (`score_batch`): 16 slots of `min(4, 16 / heads)`
+/// groups each.
+fn score_pass(heads: u32) -> u32 {
+    16 * (16 / heads).min(4)
+}
+
+/// Blocks a row's scores take: as many as cover its widest row of groups a pass each
+/// ([`score_pass`]), but no more than about 1,024 over the launch (at least four a
+/// row), each block taking the row's passes in turn. A group's score does not depend
+/// on which block computes it.
 fn score_ctas(heads: u32, score_stride: u32, rows: u32) -> u32 {
-    let per = SCORE_THREADS / (16 * heads);
+    let per = score_pass(heads);
     score_stride
         .div_ceil(per)
         .min(1024u32.div_ceil(rows.max(1)).max(4))
@@ -569,6 +589,59 @@ pub fn attend_pages_grid(p: &AttendPagesParams) -> Result<[u32; 3]> {
 }
 
 /// Whether a grid launches anything: a launch over no rows is none.
+/// Activation rows the skinny GEMM takes at most (`q4s::kRows`), the weight rows of its
+/// block (`kCols`), the K of a stage of its pipeline (`kStageK`) and its block.
+pub const SKINNY_ROWS: u32 = 8;
+const SKINNY_COLS: u32 = 16;
+pub const SKINNY_STAGE_K: u32 = 64;
+const SKINNY_THREADS: u32 = 32;
+
+/// Threads of a narrow expert GEMM block, the weight rows each takes, and the most
+/// rows of one expert it takes.
+const NARROW_THREADS: u32 = 128;
+pub const NARROW_TILE_N: u32 = 128;
+pub const NARROW_ROWS: u32 = 16;
+
+/// The narrow expert GEMM's grid: the weight's 128-row tiles by the launch's slots.
+pub fn narrow_grid(p: &MoeNarrowParams) -> Result<[u32; 3]> {
+    ensure(
+        p.w_scales != 0 && p.a_scales != 0 && p.out != 0 && p.ends != 0 && p.status != 0,
+        "narrow experts: null",
+    )?;
+    ensure(
+        p.n > 0
+            && p.n.is_multiple_of(NARROW_TILE_N)
+            && p.k > 0
+            && p.k.is_multiple_of(BLOCK)
+            && p.k / BLOCK <= NARROW_K_BLOCKS_MAX
+            && p.out_stride >= p.n
+            && p.m_pad > 0
+            && (1..=EXPERTS_MAX).contains(&p.experts),
+        "narrow experts: shape",
+    )?;
+    ensure(
+        (1..=p.experts).contains(&p.slots) && p.slots <= MAX_GRID_Y,
+        "narrow experts: slots",
+    )?;
+    Ok([p.n / NARROW_TILE_N, p.slots, 1])
+}
+
+/// A block a 16 weight rows over one range of K: `(⌈n / 16⌉, splits)`. Refused unless
+/// each range of K is whole stages, and a BF16 output is one range.
+pub fn skinny_grid(p: &SkinnyParams) -> Result<[u32; 3]> {
+    ensure(p.x != 0 && p.w != 0 && p.out != 0, "skinny: null")?;
+    ensure(p.rows <= SKINNY_ROWS, "skinny: more rows than its tile")?;
+    ensure(
+        p.n > 0 && p.splits > 0 && p.splits <= MAX_GRID_Y && (p.out_f32 != 0 || p.splits == 1),
+        "skinny: form",
+    )?;
+    ensure(
+        p.k > 0 && p.k.is_multiple_of(p.splits * SKINNY_STAGE_K),
+        "skinny: K in whole stages",
+    )?;
+    Ok([p.n.div_ceil(SKINNY_COLS), p.splits, 1])
+}
+
 fn empty(grid: [u32; 3], rows: u32) -> bool {
     rows == 0 || grid.contains(&0)
 }
@@ -636,7 +709,7 @@ impl Qwen4Ops {
 
 /// The `qwen4_moe` image on a device: the router, the experts' quantisers and exact GEMM,
 /// the block output's sum into the residual streams, and the grouped expert GEMM's
-/// per-group arrays.
+/// per-group arrays, alone and in the launch of the experts' input quantiser.
 pub struct Qwen4Moe {
     _module: KernelModule,
     route: Kernel,
@@ -645,6 +718,7 @@ pub struct Qwen4Moe {
     lin8_expert: Kernel,
     moe_finalize: Kernel,
     moe_groups: Kernel,
+    quant_gather_groups: Kernel,
 }
 
 impl Qwen4Moe {
@@ -685,6 +759,12 @@ impl Qwen4Moe {
                 FINALIZE_THREADS,
             )?,
             moe_groups: bound::<MoeGroupsParams>(&m, i, "eidola_qwen4_moe_groups", BLOCK_THREADS)?,
+            quant_gather_groups: bound::<GatherGroupsParams>(
+                &m,
+                i,
+                "eidola_qwen4_quant_gather_groups",
+                BLOCK_THREADS,
+            )?,
             _module: m,
         })
     }
@@ -740,6 +820,38 @@ impl Qwen4Index {
                 i,
                 "eidola_qwen4_attend_pages",
                 ELEMENT_THREADS,
+            )?,
+            _module: m,
+        })
+    }
+}
+
+/// The `qwen4_skinny` image on a device: the BF16 projections of up to 8 rows on
+/// `mma.sync`, and the same kernel over a reordered K that only the device test launches.
+pub struct Qwen4Skinny {
+    _module: KernelModule,
+    skinny: Kernel,
+    skinny_reordered: Kernel,
+}
+
+impl Qwen4Skinny {
+    pub const IMAGE: &'static str = "qwen4_skinny";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4Skinny> {
+        Qwen4Skinny::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4Skinny> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        Ok(Qwen4Skinny {
+            skinny: bound::<SkinnyParams>(&m, i, "eidola_qwen4_skinny", SKINNY_THREADS)?,
+            skinny_reordered: bound::<SkinnyParams>(
+                &m,
+                i,
+                "eidola_qwen4_skinny_reordered",
+                SKINNY_THREADS,
             )?,
             _module: m,
         })
@@ -830,6 +942,64 @@ impl Qwen4Moe {
     launcher!(
         /// The grouped expert GEMM's per-group arrays from the permutation's layout.
         moe_groups, moe_groups, MoeGroupsParams, moe_groups_grid, |p| p.experts);
+    launcher!(
+        /// [`Qwen4Moe::quant_gather`] and [`Qwen4Moe::moe_groups`] in one launch.
+        quant_gather_groups, quant_gather_groups, GatherGroupsParams, quant_gather_groups_grid,
+        |p| p.groups.experts);
+}
+
+/// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), and
+/// its two entries of another arithmetic for the device test.
+pub struct Qwen4Narrow {
+    _module: KernelModule,
+    narrow: Kernel,
+    narrow_unfused: Kernel,
+    narrow_reversed: Kernel,
+}
+
+impl Qwen4Narrow {
+    pub const IMAGE: &'static str = "qwen4_moe_narrow";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4Narrow> {
+        Qwen4Narrow::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4Narrow> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        let entry = |symbol| bound::<MoeNarrowParams>(&m, i, symbol, NARROW_THREADS);
+        Ok(Qwen4Narrow {
+            narrow: entry("eidola_qwen4_moe_narrow")?,
+            narrow_unfused: entry("eidola_qwen4_moe_narrow_unfused")?,
+            narrow_reversed: entry("eidola_qwen4_moe_narrow_reversed")?,
+            _module: m,
+        })
+    }
+}
+
+impl Qwen4Narrow {
+    launcher!(
+        /// Each routed expert's rows of `p.a_map` through its weight into `p.out`.
+        narrow, narrow, MoeNarrowParams, narrow_grid, |p| p.slots);
+    launcher!(
+        /// [`Qwen4Narrow::narrow`] promoting by `acc + d · s` rounded twice: not the
+        /// product's arithmetic, for the device test alone.
+        narrow_unfused, narrow_unfused, MoeNarrowParams, narrow_grid, |p| p.slots);
+    launcher!(
+        /// [`Qwen4Narrow::narrow`] over the blocks of K last first: not the product's
+        /// order, for the device test alone.
+        narrow_reversed, narrow_reversed, MoeNarrowParams, narrow_grid, |p| p.slots);
+}
+
+impl Qwen4Skinny {
+    launcher!(
+        /// `p.rows` rows of `p.x` through the weight `p.w`.
+        skinny, skinny, SkinnyParams, skinny_grid, |p| p.rows);
+    launcher!(
+        /// [`Qwen4Skinny::skinny`] with each stage's blocks of K last first: not the
+        /// product's order, for the device test alone.
+        skinny_reordered, skinny_reordered, SkinnyParams, skinny_grid, |p| p.rows);
 }
 
 impl Qwen4Index {
@@ -1032,21 +1202,22 @@ mod tests {
             })
             .is_err()
         );
-        // Four heads: four groups a block; 250 blocks cover 1,000 groups, under the
+        // Four heads: 64 groups a pass; 16 blocks cover 1,000 groups, under the
         // launch's 1,024 at 7 rows (147 a row); at 300 rows four a row.
-        assert_eq!(index_score_grid(&score).unwrap(), [147, 7, 1]);
+        assert_eq!(index_score_grid(&score).unwrap(), [16, 7, 1]);
         assert_eq!(
             index_score_grid(&IndexScoreParams {
                 score_stride: 40,
                 ..score
             })
             .unwrap(),
-            [10, 7, 1]
+            [1, 7, 1]
         );
         assert_eq!(
             index_score_grid(&IndexScoreParams { rows: 300, ..score }).unwrap(),
             [4, 300, 1]
         );
+        // Sixteen heads: 16 groups a pass.
         assert_eq!(
             index_score_grid(&IndexScoreParams {
                 heads: 16,
@@ -1055,7 +1226,7 @@ mod tests {
                 ..score
             })
             .unwrap(),
-            [1000, 1, 1]
+            [63, 1, 1]
         );
         assert!(
             index_score_grid(&IndexScoreParams {
@@ -1168,6 +1339,46 @@ mod tests {
             ..p
         };
         assert_eq!(moe_groups_grid(&two).unwrap(), [2, 2, 1]);
+        // The quantiser's blocks (a 2,048-wide row is 16 items, four a block), then
+        // the arrays' two blocks for each GEMM.
+        let gather = QuantGatherParams {
+            x: 256,
+            row_of: 8,
+            codes: 512,
+            scales: 16,
+            status: 24,
+            rows: 1,
+            k: 2048,
+            top_k: 8,
+            x_stride: 2048,
+            m_pad: 512,
+            reserved: 0,
+        };
+        let fused = GatherGroupsParams {
+            gather,
+            groups: two,
+        };
+        assert_eq!(quant_gather_groups_grid(&fused).unwrap(), [8, 1, 1]);
+        let rows = |rows| GatherGroupsParams {
+            gather: QuantGatherParams { rows, ..gather },
+            ..fused
+        };
+        assert_eq!(quant_gather_groups_grid(&rows(0)).unwrap(), [4, 1, 1]);
+        assert_eq!(quant_gather_groups_grid(&rows(3)).unwrap(), [16, 1, 1]);
+        assert!(
+            quant_gather_groups_grid(&GatherGroupsParams {
+                groups: MoeGroupsParams { gemms: 0, ..two },
+                ..fused
+            })
+            .is_err()
+        );
+        assert!(
+            quant_gather_groups_grid(&GatherGroupsParams {
+                gather: QuantGatherParams { x: 260, ..gather },
+                ..fused
+            })
+            .is_err()
+        );
         let with = |g: GroupGemm| MoeGroupsParams {
             gemm: [g, GroupGemm::default()],
             ..p

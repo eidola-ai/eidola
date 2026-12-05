@@ -2457,7 +2457,8 @@ pub fn index_cases(seed: u64) -> Vec<Job> {
             None,
         ),
     ];
-    // A prefill wide enough that each row's scores stride over four blocks; and five
+    // A prefill wide enough that each row's scores take two passes of a block (on one
+    // block a row, `index_scores_do_not_depend_on_the_blocks_a_row_takes`); and five
     // heads of 72 (each head's dot with a tail past its 16-wide chunks).
     jobs.push(index_chain(
         &mut g,

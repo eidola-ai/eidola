@@ -10,8 +10,8 @@
 #          whole_compare whole_health whole_generate serve_b serve_b_mtp
 #          serve_c serve_c_mtp summary
 #   named only: pinned device_kernels device_regressions serve_drafts
-#               serve_shapes serve_b_eager serve_profile qwen4_bench node_equal
-#               node_serve
+#               serve_shapes serve_b_eager serve_profile qwen4_bench mma_probe
+#               node_equal node_serve
 #
 # - `fetch`, `tokens`, `pinned`: the model crate's golden/qwen4/full_session.sh
 #   on this machine: the checkpoint into $CHECKPOINT (every file hashed against
@@ -59,6 +59,9 @@
 #   (`workload:draft:concurrency`, by default B:3:1 B:3:64 B:0:1 B:0:256
 #   C:0:64 C:3:64): $OUT/nsys/serve_<workload>_d<draft>_c<concurrency>;
 # - `qwen4_bench` (named only): as in qwen4_probe_session.sh;
+# - `mma_probe` (named only): whether a tensor-core product's bits depend on
+#   its tiling (`examples/qwen4_mma_probe.rs`), a verdict a line:
+#   $OUT/mma_probe.jsonl;
 # - `node_equal` (named only): eidola-server-engine's device test
 #   `real_qwen4_serves_what_the_executor_computes`, the node booted on
 #   $CHECKPOINT in its profile with three drafts and graphs on, its answers to
@@ -153,6 +156,23 @@ qwen4_bench() {
     (cd "$REPO" && cargo run --release --locked -p eidola-engine-cuda --example qwen4_kernel_bench -- \
         "$KERNELS") | tee "$OUT/qwen4_bench.txt"
     grep '^{' "$OUT/qwen4_bench.txt" > "$OUT/qwen4_bench.jsonl" || die "the bench printed no measurement"
+}
+
+# The probe's CTA pairs run last; a run that ends in them (a fault, or a hang cut
+# off after $PROBE_MINUTES) keeps every line before, and the step passes when the
+# one-CTA phase finished.
+mma_probe() {
+    (cd "$REPO" && x cargo build --release --locked -p eidola-engine-cuda --example qwen4_mma_probe)
+    local bin="$CARGO_TARGET_DIR/release/examples/qwen4_mma_probe" rc=0
+    if [ -n "$DRY_RUN" ]; then
+        x timeout "${PROBE_MINUTES:-10}m" "$bin" "$KERNELS"
+        return 0
+    fi
+    timeout "${PROBE_MINUTES:-10}m" "$bin" "$KERNELS" > "$OUT/mma_probe.jsonl" || rc=$?
+    cat "$OUT/mma_probe.jsonl"
+    [ "$rc" -eq 0 ] || say "mma_probe: the probe exited $rc"
+    grep -q '"line":"summary","phase":"one CTA"' "$OUT/mma_probe.jsonl" ||
+        die "the probe did not finish its one-CTA phase"
 }
 
 # serve <name> <workload> <draft> <graphs> [concurrency, by default $CONCURRENCY]
@@ -288,4 +308,4 @@ node_serve() {
 
 UNMARKED=" setup build kernels_build fetch summary "
 main "facts setup build kernels_build kernels fetch tokens device_suites whole_compare whole_health whole_generate serve_b serve_b_mtp serve_c serve_c_mtp summary" \
-    "pinned device_kernels device_regressions serve_drafts serve_shapes serve_b_eager serve_profile qwen4_bench node_equal node_serve" "$@"
+    "pinned device_kernels device_regressions serve_drafts serve_shapes serve_b_eager serve_profile qwen4_bench mma_probe node_equal node_serve" "$@"
