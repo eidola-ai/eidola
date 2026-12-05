@@ -200,6 +200,22 @@ fn drafts_accepted_and_rejected_in_every_pattern_match_the_oracle() {
         for (c, n) in counts.iter_mut().zip(sum.accepted_counts) {
             *c += n;
         }
+        // The engine's counts by depth are the oracle's.
+        let stats = h.eng.stats();
+        for (d, &(drafted, accepted)) in sum.by_depth.iter().enumerate() {
+            assert_eq!(
+                stats.drafted_by_depth[d] as usize,
+                drafted,
+                "depth {}",
+                d + 1
+            );
+            assert_eq!(
+                stats.accepted_by_depth[d] as usize,
+                accepted,
+                "depth {}",
+                d + 1
+            );
+        }
     }
     assert!(
         counts[..4].iter().all(|&n| n > 0),

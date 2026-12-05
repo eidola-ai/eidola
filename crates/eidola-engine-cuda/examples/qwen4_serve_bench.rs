@@ -6,7 +6,7 @@
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
 //!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
-//!         [--host-state-buffers N] [--layers N]
+//!         [--host-state-buffers N] [--layers N] [--output-spread S]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -18,6 +18,11 @@
 //!   tokens, 27.5 a generated token, and three quarters of all input is a previous
 //!   turn's prompt (the prefix cache's to hit, with the output after it). Sampled at temperature 1,
 //!   top-p 0.95, top-k 20, a seed per turn.
+//!
+//! Every request of a workload generates its whole output, so the requests of a run start
+//! and end together, turn by turn. `--output-spread S` gives each request instead an
+//! output of `out - S` to `out + S` tokens (uniform, fixed by its seed; the mean is
+//! unchanged), so they start and end apart, as served traffic does.
 //!
 //! `--executor` picks what serves: `cuda` (the default) is the CUDA executor on GPU 0 in
 //! `--profile`, its uniform decode steps replayed from graphs (`--graphs on`, the
@@ -47,16 +52,16 @@
 //! at counts that differ by one layer of that kind (the fourth is the first attention
 //! layer), its tokens meaningless. One executor and engine serve every concurrency in
 //! turn. Each run is one JSON line: output and input tokens per second, the time to the
-//! first token, the decode rate per stream, the drafted tokens per step, the steps each
-//! path ran, and the CUDA executor's graph captures and steps that fit a rung but ran
-//! eagerly.
+//! first token, the decode rate per stream, the drafted tokens per step, the drafts
+//! proposed and accepted at each depth and the share accepted, the steps each path ran,
+//! and the CUDA executor's graph captures and steps that fit a rung but ran eagerly.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use eidola_engine::engine::{CacheScope, Engine, Request, SchedulerConfig};
+use eidola_engine::engine::{CacheScope, DRAFT_DEPTHS, Engine, Request, SchedulerConfig};
 use eidola_engine::executor::Executor;
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
@@ -99,10 +104,23 @@ impl Workload {
         (self.per_concurrent * c).max(self.at_least)
     }
 
-    /// The longest sequence a turn reaches: the last turn's prompt and its output.
-    fn longest(&self) -> usize {
-        self.prompt * self.turns + self.out as usize
+    /// The longest sequence a turn reaches: the last turn's prompt and its output, each
+    /// turn's output at most `spread` longer than the workload's.
+    fn longest(&self, spread: u32) -> usize {
+        self.prompt * self.turns + self.out as usize + self.turns * spread as usize
     }
+}
+
+/// A request's output length: `out` with no spread, else `out - spread ..= out + spread`
+/// by its `seed`.
+fn output_of(out: u32, spread: u32, seed: u64) -> u32 {
+    if spread == 0 {
+        return out;
+    }
+    let mixed = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    #[allow(clippy::cast_possible_truncation)]
+    let offset = (mixed % (2 * u64::from(spread) + 1)) as u32;
+    out - spread + offset
 }
 
 fn load_workload(name: &str) -> Result<Workload, String> {
@@ -231,6 +249,7 @@ struct Bench {
     vocab: u32,
     out: PathBuf,
     layers: Option<usize>,
+    output_spread: u32,
 }
 
 fn ids_of(v: &serde_json::Value) -> Vec<u32> {
@@ -346,7 +365,7 @@ fn serve<E: Executor>(
                     id,
                     prompt: p.prompt.clone(),
                     sampling,
-                    max_tokens: wl.out,
+                    max_tokens: output_of(wl.out, b.output_spread, seed),
                     required_cached_tokens: 0,
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Keyed(key),
@@ -419,6 +438,7 @@ fn serve<E: Executor>(
             "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
             "step_tokens": b.step_tokens, "max_model_len": b.max_model_len, "layers": b.layers,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
+            "output_spread": b.output_spread,
             "wall_seconds": wall, "output_tokens": output, "input_tokens": input,
             "output_tokens_per_second": output as f64 / wall,
             "input_tokens_per_second": input as f64 / wall,
@@ -449,6 +469,24 @@ fn serve<E: Executor>(
         if let (Some(l), serde_json::Value::Object(x)) = (line.as_object_mut(), pressure) {
             l.extend(x);
         }
+        // The drafts by depth from 1: proposed, accepted, and the share accepted.
+        let depths = (b.draft as usize).min(DRAFT_DEPTHS);
+        let by = |now: &[u64], then: &[u64]| -> Vec<u64> {
+            now[..depths].iter().zip(then).map(|(n, t)| n - t).collect()
+        };
+        let drafted = by(&core.drafted_by_depth, &core0.drafted_by_depth);
+        let accepted = by(&core.accepted_by_depth, &core0.accepted_by_depth);
+        #[allow(clippy::cast_precision_loss)]
+        let share: Vec<f64> = drafted
+            .iter()
+            .zip(&accepted)
+            .map(|(&d, &a)| if d == 0 { 0.0 } else { a as f64 / d as f64 })
+            .collect();
+        if let Some(l) = line.as_object_mut() {
+            l.insert("drafted_by_depth".into(), json!(drafted));
+            l.insert("accepted_by_depth".into(), json!(accepted));
+            l.insert("acceptance_by_depth".into(), json!(share));
+        }
         if let (Some(l), serde_json::Value::Object(x)) =
             (line.as_object_mut(), extra(eng.executor()))
         {
@@ -469,7 +507,8 @@ fn main() {
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
-             [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N]",
+             [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N] \
+             [--output-spread S]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -553,12 +592,20 @@ fn main() {
     ));
     let max_c = conc.iter().copied().max().unwrap_or(1);
     let seats = u32::try_from(max_c.max(2)).unwrap_or_else(|_| fail("concurrency"));
+    let output_spread: u32 = opt
+        .get("output-spread")
+        .map_or(Ok(0), |s| s.parse())
+        .unwrap_or_else(|_| fail("output-spread"));
+    if output_spread >= wl.out {
+        fail("output-spread must be below the workload's output");
+    }
+    let longest = wl.longest(output_spread);
     let max_model_len = match opt.get("max-model-len") {
         Some(n) => n.parse().unwrap_or_else(|_| fail("max-model-len")),
-        None => u32::try_from(wl.longest().next_power_of_two().max(2048))
+        None => u32::try_from(longest.next_power_of_two().max(2048))
             .unwrap_or_else(|_| fail("a sequence length")),
     };
-    if (max_model_len as usize) < wl.longest() {
+    if (max_model_len as usize) < longest {
         fail("max-model-len below the workload's longest sequence");
     }
     let block_size = 16u32;
@@ -592,6 +639,7 @@ fn main() {
         vocab,
         out,
         layers,
+        output_spread,
     };
     if executor == "cuda" {
         let blocks = kv_gb * 1e9 / block_bytes(&model, block_size, draft > 0) as f64;
@@ -736,7 +784,28 @@ mod tests {
         assert_eq!(input / c.turns, 7040);
         assert!((input as f64 / (c.turns * out) as f64 - 27.5).abs() < 1e-9);
         assert!((reused as f64 / input as f64 - 0.75).abs() < 1e-9);
-        assert_eq!(c.longest(), prompts[c.turns - 1] + out);
+        assert_eq!(c.longest(0), prompts[c.turns - 1] + out);
+        // Each turn's output up to the spread longer, the next turn's prompt with it.
+        assert_eq!(c.longest(16), prompts[c.turns - 1] + out + 16 * c.turns);
+    }
+
+    /// A spread output stays within `out ± spread`, is fixed by the seed, reaches both
+    /// ends, and keeps the mean over the bench's seeds; no spread is the workload's own.
+    #[test]
+    fn a_spread_output_keeps_the_mean() {
+        assert!((0..1000).all(|seed| output_of(256, 0, seed) == 256));
+        let outs: Vec<u32> = (0..64u64)
+            .flat_map(|conv| (0..7u64).map(move |turn| 7919 * 64 + 31 * conv + turn))
+            .map(|seed| output_of(256, 192, seed))
+            .collect();
+        assert!(outs.iter().all(|o| (64..=448).contains(o)));
+        assert_eq!(output_of(256, 192, 99), output_of(256, 192, 99));
+        let mut all: Vec<u32> = (0..20_000).map(|s| output_of(256, 192, s)).collect();
+        all.sort_unstable();
+        assert_eq!((all[0], all[all.len() - 1]), (64, 448));
+        #[allow(clippy::cast_precision_loss)]
+        let mean = outs.iter().map(|&o| f64::from(o)).sum::<f64>() / outs.len() as f64;
+        assert!((mean - 256.0).abs() < 12.0, "{mean}");
     }
 
     #[test]

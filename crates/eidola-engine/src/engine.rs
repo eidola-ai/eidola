@@ -224,6 +224,10 @@ struct Planned {
     entry: SeqEntry,
 }
 
+/// Draft depths [`Stats`] counts one by one, from 1; a deeper draft counts in its totals
+/// only.
+pub const DRAFT_DEPTHS: usize = 8;
+
 /// Counters for tests and content-free metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -235,6 +239,12 @@ pub struct Stats {
     pub drafted: u64,
     /// Drafted tokens accepted.
     pub accepted: u64,
+    /// Drafted tokens proposed at each depth (index 0 is depth 1): the drafting rows that
+    /// drafted that deep.
+    pub drafted_by_depth: [u64; DRAFT_DEPTHS],
+    /// Drafted tokens accepted at each depth: the drafting rows that accepted that many
+    /// drafts or more.
+    pub accepted_by_depth: [u64; DRAFT_DEPTHS],
     /// Requests refused at first admission for a short prefix-cache hit.
     pub prefix_refusals: u64,
     /// Steps that ran at least one sequence.
@@ -996,8 +1006,15 @@ impl<E: Executor> Engine<E> {
             let produced = out.row(row).to_vec();
             let e = p.entry;
             if e.sample && e.num_drafts > 0 {
+                let accepted = produced.len() - 1;
                 self.stats.drafted += e.num_drafts as u64;
-                self.stats.accepted += produced.len() as u64 - 1;
+                self.stats.accepted += accepted as u64;
+                for depth in 0..(e.num_drafts as usize).min(DRAFT_DEPTHS) {
+                    self.stats.drafted_by_depth[depth] += 1;
+                    if depth < accepted {
+                        self.stats.accepted_by_depth[depth] += 1;
+                    }
+                }
             }
             let id = p.id;
             let seq = self.seqs.get_mut(&id).expect("planned sequence");
