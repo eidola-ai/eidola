@@ -2,7 +2,7 @@
 
 `Qwen/Qwen4-35B-A3B-FP8`, text only, on one Blackwell GPU. The architecture is `eidola_common::architecture::Architecture::Qwen4Moe35BA3B`.
 
-**Status: not started.** The variant is a stub: `Architecture::shape` panics for it, and no catalog row or deployment may name it. Nothing below is implemented or verified yet.
+**Status: the reference forward is written and exact against the pinned released modelling code on a synthetic fixture; not yet run on the released checkpoint.** The variant is a stub: `Architecture::shape` panics for it, and no catalog row or deployment may name it.
 
 ## The model
 
@@ -44,6 +44,12 @@ As for the other architectures, each level is held to the one before it:
 
 Code another architecture already has and this one needs unchanged (the DeltaNet token recurrence, the FP8 block-scaled GEMM, the grouped expert GEMM, top-k selection) is shared by moving it to the crate's root, with the owning architecture's suites unchanged, rather than called across architecture modules.
 
+## The reference forward
+
+`eidola-engine-model`'s `qwen4` module reads the released `config.json` (unknown keys and unsupported values refused) and runs the text model and the drafter in f32 with the released model's BF16 rounding points, over any contiguous range of positions with carried state. Where the modelling code leaves the arithmetic open the forward fixes it: sums in the crate's pinned order, deterministic transcendentals, FP8 activation scales `amax / 448`, the DeltaNet as its token recurrence, BF16 keys and indexer keys, the routed experts' weighted outputs summed in f32 in router-rank order with one rounding, and router and indexer ties to the lower index. The drafter follows vLLM's without reusing the first step's indexer selection in later steps.
+
+Verified (`golden/qwen4/README.md`): on a synthetic fixture in the checkpoint's formats with ties, a sharp router, end-of-sequence resets and contexts past the indexer's budget planted, the forward equals the pinned Transformers reference bit for bit (logits, every layer's streams, routes, selections and caches, the drafter's steps) as one call, one token per call, in chunks, and resumed from saved state. The released checkpoint's goldens, health check and GPU flip-rate measurement are prepared and not yet run.
+
 ## Outstanding work
 
-Everything: the reference forward and its health check, the chat format, the serving core's state for this architecture, the CPU and CUDA executors and their kernels, the node, a catalog row and a deployment, and speed measured against a reference serving stack on the same GPU.
+The reference forward's run on the released checkpoint (goldens, health, the GPU comparison), the chat format, the serving core's state for this architecture, the CPU and CUDA executors and their kernels, the node, a catalog row and a deployment, and speed measured against a reference serving stack on the same GPU.
