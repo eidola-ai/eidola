@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tinfoil_shim_mock::{Misbinding, RunningShim, ShimConfig};
+use tinfoil_shim_mock::{LeafCurve, Misbinding, RunningShim, ServerTls, ShimConfig};
 use tinfoil_verifier::pipe::{AttestingPipe, TcpDialer};
 use tinfoil_verifier::{AllowedMeasurement, AttestingClientConfig, Error, SevSnpPin};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -56,17 +56,24 @@ async fn upstream() -> SocketAddr {
 }
 
 async fn shim(misbind: Option<Misbinding>) -> RunningShim {
+    shim_with_tls(misbind, ServerTls::default()).await
+}
+
+async fn shim_with_tls(misbind: Option<Misbinding>, server_tls: ServerTls) -> RunningShim {
     let upstream = upstream().await;
-    tinfoil_shim_mock::start(ShimConfig {
-        upstream_url: format!("http://{upstream}"),
-        listen_addr: "127.0.0.1:0".parse().unwrap(),
-        measurement: MEASUREMENT.to_vec(),
-        host_data: [0; 32],
-        cert_dir: cert_dir(),
-        gpus: 0,
-        extra_tls_names: Vec::new(),
-        misbind,
-    })
+    tinfoil_shim_mock::start_with_tls(
+        ShimConfig {
+            upstream_url: format!("http://{upstream}"),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            measurement: MEASUREMENT.to_vec(),
+            host_data: [0; 32],
+            cert_dir: cert_dir(),
+            gpus: 0,
+            extra_tls_names: Vec::new(),
+            misbind,
+        },
+        server_tls,
+    )
     .await
     .expect("start shim")
 }
@@ -334,4 +341,74 @@ async fn the_direct_dialer_reports_a_refused_connection_as_refused() {
         std::io::ErrorKind::ConnectionRefused,
         "{error}"
     );
+}
+
+/// A pinned enclave whose TLS server cannot complete a TLS 1.3, secp384r1,
+/// `ecdsa_secp384r1_sha384` handshake is refused by both transports before
+/// any attestation request is sent.
+async fn assert_tls_refused(server_tls: ServerTls) {
+    let shim = shim_with_tls(None, server_tls.clone()).await;
+    let pins = [pin(MEASUREMENT)];
+    let passed = Arc::new(Mutex::new(0));
+
+    let err = over_pipe(&shim, &pins, passed.clone()).await.unwrap_err();
+    assert!(matches!(err, Error::Connect(_)), "{server_tls:?}: {err}");
+    let native = over_reqwest(&shim, &pins, passed.clone()).await;
+    assert!(native.is_err(), "{server_tls:?}: {native:?}");
+    assert_eq!(*passed.lock().unwrap(), 0);
+    assert_eq!(shim.attestations(), 0);
+}
+
+#[tokio::test]
+async fn a_p384_tls13_enclave_is_accepted_with_only_secp384r1_on_offer() {
+    let shim = shim_with_tls(
+        None,
+        ServerTls {
+            kx_groups: Some(vec![rustls::NamedGroup::secp384r1]),
+            ..ServerTls::default()
+        },
+    )
+    .await;
+    let pins = [pin(MEASUREMENT)];
+    let passed = Arc::new(Mutex::new(0));
+    let answer = over_pipe(&shim, &pins, passed.clone()).await.unwrap();
+    assert!(answer.contains(UPSTREAM_BODY), "{answer}");
+    let native = over_reqwest(&shim, &pins, passed.clone()).await;
+    assert_eq!(native.as_deref(), Ok(UPSTREAM_BODY));
+}
+
+#[tokio::test]
+async fn an_enclave_offering_only_x25519_is_refused() {
+    assert_tls_refused(ServerTls {
+        kx_groups: Some(vec![rustls::NamedGroup::X25519]),
+        ..ServerTls::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_enclave_offering_only_p256_is_refused() {
+    assert_tls_refused(ServerTls {
+        kx_groups: Some(vec![rustls::NamedGroup::secp256r1]),
+        ..ServerTls::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_enclave_speaking_only_tls12_is_refused() {
+    assert_tls_refused(ServerTls {
+        tls12_only: true,
+        ..ServerTls::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_enclave_with_a_p256_leaf_is_refused() {
+    assert_tls_refused(ServerTls {
+        leaf: LeafCurve::P256,
+        ..ServerTls::default()
+    })
+    .await;
 }

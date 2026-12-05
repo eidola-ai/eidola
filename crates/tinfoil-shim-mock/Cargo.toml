@@ -23,8 +23,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-rustcrypto = "0.1.0-pre.0"
 
-# The TLS leaf's ephemeral ECDSA P-256 key (every certificate is built with
-# x509-cert below)
+# The TLS leaf's ephemeral ECDSA key: P-384 as the production shim's, or
+# P-256 for refusal tests (every certificate is built with x509-cert below)
 p256 = { version = "0.13", features = ["ecdsa", "arithmetic", "pkcs8"] }
 
 # Mock SEV-SNP certificate chain (RSA-PSS SHA-384)
@@ -36,7 +36,7 @@ spki = "0.7"
 # Attestation chain self-verification (same crate the verifier uses)
 sev = { version = "9", default-features = false, features = ["snp", "crypto_nossl"] }
 
-# Mock attestation report (ECDSA P-384)
+# Mock attestation report and the TLS leaf (ECDSA P-384)
 p384 = { version = "0.13", features = ["ecdsa", "arithmetic", "pkcs8"] }
 
 # Connection handling

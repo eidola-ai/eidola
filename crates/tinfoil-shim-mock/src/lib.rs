@@ -1085,16 +1085,31 @@ fn load_or_create_tls_ca(
 
 /// Generate an ephemeral TLS leaf signed by the TLS-CA using RSA PKCS#1 v1.5
 /// SHA-384. Returns `(leaf_der, leaf_private_key_der)`. The leaf's SPKI is a
-/// fresh ECDSA P-256 key generated for this boot only.
+/// fresh ECDSA key on `curve`, generated for this boot only.
 fn build_tls_leaf(
     tls_ca: &PersistedTlsCa,
     dns_names: &[&str],
+    curve: LeafCurve,
 ) -> Result<
     (Vec<u8>, rustls::pki_types::PrivateKeyDer<'static>),
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    let tls_key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-    let tls_spki_der = p256::pkcs8::EncodePublicKey::to_public_key_der(tls_key.verifying_key())?;
+    let (tls_spki_der, pkcs8) = match curve {
+        LeafCurve::P384 => {
+            let key = p384::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+            (
+                p384::pkcs8::EncodePublicKey::to_public_key_der(key.verifying_key())?,
+                p384::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?,
+            )
+        }
+        LeafCurve::P256 => {
+            let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+            (
+                p256::pkcs8::EncodePublicKey::to_public_key_der(key.verifying_key())?,
+                p256::pkcs8::EncodePrivateKey::to_pkcs8_der(&key)?,
+            )
+        }
+    };
     let tls_spki = SubjectPublicKeyInfoOwned::from_der(tls_spki_der.as_bytes())?;
 
     let leaf_subject = x509_cert::name::Name::from_str("CN=tinfoil-shim-mock")?;
@@ -1116,7 +1131,6 @@ fn build_tls_leaf(
         )?),
     )?;
 
-    let pkcs8 = p256::pkcs8::EncodePrivateKey::to_pkcs8_der(&tls_key)?;
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_bytes().to_vec()),
     );
@@ -1150,6 +1164,27 @@ pub struct ShimConfig {
     pub extra_tls_names: Vec<String>,
     /// Break one binding in every document served (tests of refusals).
     pub misbind: Option<Misbinding>,
+}
+
+/// The TLS server a shim runs, for tests of what a client refuses. The
+/// default is the production shim's shape: a P-384 leaf, TLS 1.2 and 1.3,
+/// and every key-exchange group the process-default provider has.
+#[derive(Clone, Debug, Default)]
+pub struct ServerTls {
+    /// The leaf key's curve.
+    pub leaf: LeafCurve,
+    /// Key-exchange groups to offer; `None` keeps the provider's.
+    pub kx_groups: Option<Vec<rustls::NamedGroup>>,
+    /// Serve TLS 1.2 only.
+    pub tls12_only: bool,
+}
+
+/// The curve of a shim's TLS leaf key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeafCurve {
+    #[default]
+    P384,
+    P256,
 }
 
 /// A shim serving in this process. Dropping it stops the listener and every
@@ -1200,6 +1235,14 @@ pub fn ensure_persistent_material(cert_dir: &Path) -> Result<(), BoxError> {
 
 /// Build a shim's attestation material and start serving it.
 pub async fn start(config: ShimConfig) -> Result<RunningShim, BoxError> {
+    start_with_tls(config, ServerTls::default()).await
+}
+
+/// [`start`], with the TLS server shaped by `server_tls`.
+pub async fn start_with_tls(
+    config: ShimConfig,
+    server_tls: ServerTls,
+) -> Result<RunningShim, BoxError> {
     let ShimConfig {
         upstream_url,
         listen_addr,
@@ -1281,7 +1324,7 @@ pub async fn start(config: ShimConfig) -> Result<RunningShim, BoxError> {
 
     let mut tls_names = vec!["localhost", "server", "shim"];
     tls_names.extend(extra_tls_names.iter().map(String::as_str));
-    let (tls_cert_der, tls_key_der) = build_tls_leaf(&tls_ca, &tls_names)?;
+    let (tls_cert_der, tls_key_der) = build_tls_leaf(&tls_ca, &tls_names, server_tls.leaf)?;
     if !extra_tls_names.is_empty() {
         info!("TLS leaf also issued for: {}", extra_tls_names.join(", "));
     }
@@ -1346,15 +1389,25 @@ pub async fn start(config: ShimConfig) -> Result<RunningShim, BoxError> {
         .fallback(handle_proxy)
         .with_state(state);
 
-    let signing_key = rustls::crypto::CryptoProvider::get_default()
+    let mut provider = rustls::crypto::CryptoProvider::get_default()
         .ok_or("no rustls crypto provider is installed")?
-        .key_provider
-        .load_private_key(key_der)?;
+        .as_ref()
+        .clone();
+    if let Some(groups) = &server_tls.kx_groups {
+        provider.kx_groups.retain(|g| groups.contains(&g.name()));
+    }
+    let signing_key = provider.key_provider.load_private_key(key_der)?;
 
     let certified_key = CertifiedKey::new(vec![cert_der], signing_key);
     let resolver = DevCertResolver(ArcSwap::new(Arc::new(certified_key)));
 
-    let tls_config = rustls::ServerConfig::builder()
+    let versions: &[&rustls::SupportedProtocolVersion] = if server_tls.tls12_only {
+        &[&rustls::version::TLS12]
+    } else {
+        rustls::DEFAULT_VERSIONS
+    };
+    let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(resolver));
 
