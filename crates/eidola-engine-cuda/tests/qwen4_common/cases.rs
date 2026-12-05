@@ -2440,6 +2440,29 @@ pub fn index_cases(seed: u64) -> Vec<Job> {
             None,
         ),
     ];
+    // A prefill wide enough that each row's scores stride over four blocks; and five
+    // heads of 72 (each head's dot with a tail past its 16-wide chunks).
+    jobs.push(index_chain(
+        &mut g,
+        "index, a wide prefill",
+        &model,
+        &[300, 1],
+        false,
+        None,
+    ));
+    jobs.push(index_chain(
+        &mut g,
+        "index, five heads of 72",
+        &IndexGeometry {
+            heads: 5,
+            dim: 72,
+            rotary: 24,
+            ..model
+        },
+        &[9, 1, 22],
+        false,
+        None,
+    ));
     jobs.extend(index_selections(&mut g));
     jobs.push(index_unmapped(&mut g));
     jobs.push(index_raw_unmapped(&mut g));

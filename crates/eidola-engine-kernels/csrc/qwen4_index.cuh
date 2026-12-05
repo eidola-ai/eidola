@@ -83,34 +83,84 @@ DS_FN void index_compress_thread(const Qw4IndexKeyParams& p, uint32_t row) {
 
 // ---- the scores ----
 
-// Group `bx · 128 + t` of row `row`.
-DS_FN void index_score_thread(const Qw4IndexScoreParams& p, uint32_t bx, uint32_t row,
-                              uint32_t t) {
+// A block of 256 threads scores `256 / (16 · heads)` groups at a time, lane
+// `j < 16` of a (group, head) summing the products `≡ j (mod 16)` of the full
+// 16-wide chunks (`tensor::dot`'s lanes) and lane 0 the tail; then each
+// (group, head) the pinned tree over its lanes, and each group its heads in the
+// pinned order. Block `bx` of `ctas` takes the row's group slots `bx`,
+// `bx + ctas`, ….
+constexpr uint32_t kScoreThreads = 256;
+static_assert(kScoreThreads >= 16 * QW4_INDEX_HEADS_MAX, "a group's lanes in one block");
+
+struct ScoreShared {
+  float acc[kScoreThreads];
+  float tail[kScoreThreads / 16];
+  float term[kScoreThreads / 16];
+  int32_t block[kScoreThreads / 16];
+};
+
+template <class P>
+DS_DEV void index_score_block(const Qw4IndexScoreParams& p, uint32_t bx, uint32_t ctas,
+                              uint32_t row, const P& par, ScoreShared& sh) {
   if (row >= p.rows) return;
-  const uint32_t g = bx * kBlockThreads + t;
   const uint32_t pos = p.positions[row];
   const uint32_t n = pos == QW_NO_TARGET ? 0 : (pos + 1) / p.group;
-  if (g == 0 && n > p.score_stride) ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
-  if (g >= n || g >= p.score_stride) return;
-  float* score = p.scores + static_cast<uint64_t>(row) * p.score_stride + g;
-  const uint32_t first = g * p.group;
-  const int32_t b = index_block(p.tables, p.table_stride, row, first, p.block_size, p.status);
-  if (b < 0) {
-    *score = 0.0f;
-    return;
-  }
-  const uint16_t* key = p.x +
-                        index_block_base(static_cast<uint32_t>(b), p.layer, p.layers,
-                                         p.block_size, p.group, p.dim) +
-                        static_cast<uint64_t>(p.block_size) * p.dim +
-                        static_cast<uint64_t>(first % p.block_size / p.group) * p.dim;
+  const uint32_t lanes = 16 * p.heads;
+  const uint32_t per = kScoreThreads / lanes;
+  const uint32_t limit = ds::min_u32(n, p.score_stride);
+  const uint32_t full = p.dim & ~15u;
   const uint16_t* q = p.q + static_cast<uint64_t>(row) * p.q_stride;
-  float terms[QW4_INDEX_HEADS_MAX];
-  for (uint32_t h = 0; h < p.heads; ++h) {
-    const float d = qwk::pinned_dot_bf16(q + static_cast<uint64_t>(h) * p.dim, key, p.dim);
-    terms[h] = d > 0.0f ? d : 0.0f;
+  par.run([&](uint32_t t) {
+    if (bx == 0 && t == 0 && n > p.score_stride) ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
+  });
+  for (uint32_t first = bx * per; first < limit; first += ctas * per) {
+    par.run([&](uint32_t t) {
+      const uint32_t slot = t / lanes;
+      const uint32_t g = first + slot;
+      if (slot >= per || g >= limit) return;
+      const uint32_t h = t % lanes / 16;
+      const uint32_t j = t % 16;
+      const uint32_t at = g * p.group;
+      const int32_t b = p.tables[static_cast<uint64_t>(row) * p.table_stride + at / p.block_size];
+      if (t % lanes == 0) {
+        sh.block[slot] = b;
+        if (b < 0) ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
+      }
+      if (b < 0) return;
+      const uint16_t* key = p.x +
+                            index_block_base(static_cast<uint32_t>(b), p.layer, p.layers,
+                                             p.block_size, p.group, p.dim) +
+                            static_cast<uint64_t>(p.block_size) * p.dim +
+                            static_cast<uint64_t>(at % p.block_size / p.group) * p.dim;
+      const uint16_t* qh = q + static_cast<uint64_t>(h) * p.dim;
+      float acc = 0.0f;
+      for (uint32_t i = j; i < full; i += 16) {
+        acc = acc + qwk::bf16_in(qh, i) * qwk::bf16_in(key, i);
+      }
+      sh.acc[t] = acc;
+      if (j == 0) {
+        float tail = 0.0f;
+        for (uint32_t i = full; i < p.dim; ++i) tail = tail + qwk::bf16_in(qh, i) * qwk::bf16_in(key, i);
+        sh.tail[t / 16] = tail;
+      }
+    });
+    par.run([&](uint32_t t) {
+      if (t >= per * p.heads) return;
+      const uint32_t slot = t / p.heads;
+      if (first + slot >= limit || sh.block[slot] < 0) return;
+      const uint32_t lane0 = slot * lanes + t % p.heads * 16;
+      float acc[16];
+      for (uint32_t j = 0; j < 16; ++j) acc[j] = sh.acc[lane0 + j];
+      const float d = ds::pinned_reduce(acc, sh.tail[lane0 / 16]);
+      sh.term[t] = d > 0.0f ? d : 0.0f;
+    });
+    par.run([&](uint32_t t) {
+      const uint32_t g = first + t;
+      if (t >= per || g >= limit) return;
+      float* score = p.scores + static_cast<uint64_t>(row) * p.score_stride + g;
+      *score = sh.block[t] < 0 ? 0.0f : ds::pinned_sum(sh.term + t * p.heads, p.heads) / p.root;
+    });
   }
-  *score = ds::pinned_sum(terms, p.heads) / p.root;
 }
 
 // ---- the selection ----
@@ -125,12 +175,21 @@ DS_FN uint32_t order_key(float x) {
 
 struct SelectShared {
   uint32_t hist[256];
+  // Each bucket's count with every bucket above it, a halving scan's two
+  // buffers.
+  uint32_t from[2][256];
   // Per thread, over its run of groups: how many rank above the threshold and
-  // how many equal it; then the same counts over the runs before it.
+  // how many equal it; then the same counts over the runs before it, a
+  // doubling scan's two buffers each.
   uint32_t above[kSelectThreads];
   uint32_t ties[kSelectThreads];
+  uint32_t above_scan[2][kSelectThreads];
+  uint32_t ties_scan[2][kSelectThreads];
   uint32_t prefix;
   uint32_t rest;
+  // A pass's bucket and the count above it.
+  uint32_t pick;
+  uint32_t pick_above;
   uint32_t all;
   uint32_t total;
 };
@@ -171,16 +230,36 @@ DS_DEV void index_select_block(const Qw4IndexSelectParams& p, uint32_t row, cons
           if (pass == 0 || k >> (shift + 8) == prefix) ds::count_add(&sh.hist[(k >> shift) & 255u], 1);
         }
       });
+      // The first bucket from the top whose count with those above it reaches
+      // `rest`: each bucket's count from the top by a doubling scan, then the
+      // one bucket that reaches `rest` with the buckets above it short of it.
       par.run([&](uint32_t t) {
-        if (t != 0) return;
-        uint32_t above = 0;
-        for (uint32_t b = 256; b-- > 0;) {
-          if (above + sh.hist[b] >= sh.rest) {
-            sh.prefix = sh.prefix << 8 | b;
-            sh.rest -= above;
-            break;
+        if (t < 256) sh.from[0][t] = sh.hist[t];
+      });
+      uint32_t cur = 0;
+      for (uint32_t d = 1; d < 256; d <<= 1) {
+        par.run([&](uint32_t t) {
+          if (t < 256) {
+            sh.from[cur ^ 1][t] = sh.from[cur][t] + (t + d < 256 ? sh.from[cur][t + d] : 0u);
           }
-          above += sh.hist[b];
+        });
+        cur ^= 1;
+      }
+      // The one bucket writes itself and the count above it; the prefix and
+      // `rest` move after the barrier, every thread having read `rest`.
+      par.run([&](uint32_t t) {
+        if (t >= 256) return;
+        const uint32_t through = sh.from[cur][t];
+        const uint32_t above = through - sh.hist[t];
+        if (through >= sh.rest && above < sh.rest) {
+          sh.pick = t;
+          sh.pick_above = above;
+        }
+      });
+      par.run([&](uint32_t t) {
+        if (t == 0) {
+          sh.prefix = sh.prefix << 8 | sh.pick;
+          sh.rest -= sh.pick_above;
         }
       });
     }
@@ -203,17 +282,26 @@ DS_DEV void index_select_block(const Qw4IndexSelectParams& p, uint32_t row, cons
     sh.above[t] = above;
     sh.ties[t] = ties;
   });
+  // The counts over the runs before each thread's: an inclusive doubling scan
+  // over the threads, less the thread's own.
   par.run([&](uint32_t t) {
-    if (t != 0) return;
-    uint32_t above = 0, ties = 0;
-    for (uint32_t u = 0; u < T; ++u) {
-      const uint32_t a = sh.above[u], e = sh.ties[u];
-      sh.above[u] = above;
-      sh.ties[u] = ties;
-      above += a;
-      ties += e;
+    sh.above_scan[0][t] = sh.above[t];
+    sh.ties_scan[0][t] = sh.ties[t];
+  });
+  uint32_t cur = 0;
+  for (uint32_t d = 1; d < T; d <<= 1) {
+    par.run([&](uint32_t t) {
+      sh.above_scan[cur ^ 1][t] = sh.above_scan[cur][t] + (t >= d ? sh.above_scan[cur][t - d] : 0u);
+      sh.ties_scan[cur ^ 1][t] = sh.ties_scan[cur][t] + (t >= d ? sh.ties_scan[cur][t - d] : 0u);
+    });
+    cur ^= 1;
+  }
+  par.run([&](uint32_t t) {
+    sh.above[t] = sh.above_scan[cur][t] - sh.above[t];
+    sh.ties[t] = sh.ties_scan[cur][t] - sh.ties[t];
+    if (t == T - 1) {
+      sh.total = sh.above_scan[cur][t] + ds::min_u32(sh.ties_scan[cur][t], take_ties);
     }
-    sh.total = above + ds::min_u32(ties, take_ties);
   });
   int32_t* list = p.groups + static_cast<uint64_t>(row) * p.list_stride;
   par.run([&](uint32_t t) {
@@ -239,21 +327,23 @@ DS_DEV void index_select_block(const Qw4IndexSelectParams& p, uint32_t row, cons
 
 // ---- the keys a selection names ----
 
-// The keys row `list` (its `count` groups) names for a query at entry `t`, or
-// 0 when the list is not one the selection writes. Groups strictly ascending,
-// the last at most `t`, leave every group but the last whole.
+// Whether group `e` of a list of `count` keeps the list one the selection
+// writes: strictly above the group before it (the first at least 0), and its
+// first entry at most `t`.
+DS_FN bool list_entry_ok(const int32_t* list, uint32_t e, uint32_t t, uint32_t group) {
+  const int32_t gid = list[e];
+  const int64_t prev = e == 0 ? -1 : list[e - 1];
+  return gid > prev && static_cast<uint64_t>(gid) * group <= t;
+}
+
+// The keys a list of `count` groups whose entries are all `list_entry_ok`
+// names for a query at entry `t`: every group but the last whole, the last up
+// to `t`. A count of 0 or past `list_stride` names none.
 DS_FN uint32_t list_keys(const int32_t* list, uint32_t count, uint32_t list_stride, uint32_t t,
                          uint32_t group) {
   if (count == 0 || count > list_stride) return 0;
-  int64_t prev = -1;
-  for (uint32_t e = 0; e < count; ++e) {
-    const int32_t gid = list[e];
-    if (gid <= prev) return 0;
-    const uint64_t first = static_cast<uint64_t>(gid) * group;
-    if (first > t) return 0;
-    prev = gid;
-  }
-  const uint64_t tail = static_cast<uint64_t>(t) + 1 - static_cast<uint64_t>(prev) * group;
+  const uint64_t last = static_cast<uint64_t>(list[count - 1]);
+  const uint64_t tail = static_cast<uint64_t>(t) + 1 - last * group;
   return (count - 1) * group + static_cast<uint32_t>(tail < group ? tail : group);
 }
 
@@ -289,10 +379,20 @@ DS_DEV void list_pages_block(const Qw4ListPagesParams& p, uint32_t row, const P&
   const int32_t* list = p.groups + static_cast<uint64_t>(row) * p.list_stride;
   const int32_t* table = p.tables + static_cast<uint64_t>(row) * p.table_stride;
   const uint32_t threads = kBlockThreads;
+  const uint32_t count = p.counts[row];
+  const uint32_t entry = p.positions[row];
+  par.run([&](uint32_t t) {
+    if (t == 0) sh.bad = 0;
+  });
+  par.run([&](uint32_t t) {
+    for (uint32_t e = t; e < count && e < p.list_stride; e += threads) {
+      if (!list_entry_ok(list, e, entry, p.group)) sh.bad = 1u;
+    }
+  });
   par.run([&](uint32_t t) {
     if (t == 0) {
       const uint32_t keys =
-          list_keys(list, p.counts[row], p.list_stride, p.positions[row], p.group);
+          sh.bad != 0 ? 0 : list_keys(list, count, p.list_stride, entry, p.group);
       const uint32_t pages = (keys + p.page_size - 1) / p.page_size;
       const bool fits = keys > 0 && p.indptr[row + 1] >= p.indptr[row] &&
                         p.indptr[row + 1] - p.indptr[row] == pages;

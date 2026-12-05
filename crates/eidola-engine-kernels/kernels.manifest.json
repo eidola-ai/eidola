@@ -239,11 +239,11 @@
     },
     {
       "path": "csrc/qwen4_index.cu",
-      "sha256": "2a006d9cc53d5490e9680fa9a9233c8a13b08ad620fd4565c936419371a26cf1"
+      "sha256": "7c4c2efd873daf4eb8536ce42315b08c06dd40119153db623de713006f6bc18a"
     },
     {
       "path": "csrc/qwen4_index.cuh",
-      "sha256": "911e730abffde0f8872bbb1b79bfd6461e9c359e983fe7bace5fa3e83c59c6b1"
+      "sha256": "4495c27f9d4b05376245bad630a40b6a017ec07a2fcc06894d8968f230fd773a"
     },
     {
       "path": "csrc/qwen4_index_abi.cuh",
@@ -3110,8 +3110,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_100a.cubin",
-      "sha256": "2cd8ddbb2d481498e52ae6e3a137a855cd7973d6f5c45a39094ff92b156eb448",
-      "size": 150056,
+      "sha256": "19e26e61f9360e32efacc9a640e61192031485d24441dfabae2402f8408aeea9",
+      "size": 152400,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_pages",
@@ -3156,7 +3156,7 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 713,
+        "ptx_rounded": 698,
         "sass_fma": 70
       }
     },
@@ -3166,8 +3166,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_100f.cubin",
-      "sha256": "98b41d19bc287f3487ffa895bdc677526562812ff221291abace70d1c358854f",
-      "size": 150056,
+      "sha256": "39eb70d0c8475943fd556ec6ec3040bc83e2d05d2929fbc54c317bca3e83082a",
+      "size": 152400,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_pages",
@@ -3212,7 +3212,7 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 713,
+        "ptx_rounded": 698,
         "sass_fma": 70
       }
     },
@@ -3222,8 +3222,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_103a.cubin",
-      "sha256": "d0e5eef3380d347e8681b67bea63e3e2d786313bce3a9e77b92c2582152ec98c",
-      "size": 152792,
+      "sha256": "fb9fe53b30380bdfd64810eaf240f24fc6516fead1127924cc16c17c3d3ea9c3",
+      "size": 155008,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_pages",
@@ -3268,7 +3268,7 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 713,
+        "ptx_rounded": 698,
         "sass_fma": 70
       }
     },
@@ -4747,8 +4747,8 @@
     {
       "name": "qwen4_index",
       "file": "fatbin/qwen4_index.fatbin",
-      "sha256": "0b93537e92af1497b448e8e712cd296719d1b617782de0dd782a5209da547c89",
-      "size": 303080,
+      "sha256": "3bf2fda4b1e3f13b74b1b4ee8ffb1df42eaa41f0af5426c2a3b7224e283a24ef",
+      "size": 307640,
       "archs": [
         "sm_100a",
         "sm_103a"

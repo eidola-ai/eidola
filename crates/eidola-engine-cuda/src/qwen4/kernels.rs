@@ -453,7 +453,22 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
             && p.reserved == 0,
         "index score: geometry",
     )?;
-    rows_grid(p.score_stride.div_ceil(BLOCK_THREADS), p.rows)
+    rows_grid(score_ctas(p.heads, p.score_stride, p.rows), p.rows)
+}
+
+/// Threads of the indexer's score block (`kScoreThreads`).
+const SCORE_THREADS: u32 = 256;
+
+/// Blocks a row's scores take: as many as cover its widest row of groups, a block
+/// scoring `256 / (16 · heads)` at a time, but no more than about 1,024 over the
+/// launch (at least four a row), each block striding over its row's groups. A group's
+/// score does not depend on which block computes it.
+fn score_ctas(heads: u32, score_stride: u32, rows: u32) -> u32 {
+    let per = SCORE_THREADS / (16 * heads);
+    score_stride
+        .div_ceil(per)
+        .min(1024u32.div_ceil(rows.max(1)).max(4))
+        .max(1)
 }
 
 pub fn index_select_grid(p: &IndexSelectParams) -> Result<[u32; 3]> {
@@ -694,7 +709,7 @@ impl Qwen4Index {
                 &m,
                 i,
                 "eidola_qwen4_index_score",
-                BLOCK_THREADS,
+                SCORE_THREADS,
             )?,
             index_select: bound::<IndexSelectParams>(
                 &m,
@@ -984,7 +999,31 @@ mod tests {
             root: 128f32.sqrt(),
             reserved: 0,
         };
-        assert_eq!(index_score_grid(&score).unwrap(), [8, 7, 1]);
+        // Four heads: four groups a block; 250 blocks cover 1,000 groups, under the
+        // launch's 1,024 at 7 rows (147 a row); at 300 rows four a row.
+        assert_eq!(index_score_grid(&score).unwrap(), [147, 7, 1]);
+        assert_eq!(
+            index_score_grid(&IndexScoreParams {
+                score_stride: 40,
+                ..score
+            })
+            .unwrap(),
+            [10, 7, 1]
+        );
+        assert_eq!(
+            index_score_grid(&IndexScoreParams { rows: 300, ..score }).unwrap(),
+            [4, 300, 1]
+        );
+        assert_eq!(
+            index_score_grid(&IndexScoreParams {
+                heads: 16,
+                q_stride: 16 * 128,
+                rows: 1,
+                ..score
+            })
+            .unwrap(),
+            [1000, 1, 1]
+        );
         assert!(
             index_score_grid(&IndexScoreParams {
                 q_stride: 511,

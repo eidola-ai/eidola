@@ -166,8 +166,13 @@ void qwen4_host_index_compress(const Qw4IndexKeyParams* p, uint32_t gx, uint32_t
 }
 
 void qwen4_host_index_score(const Qw4IndexScoreParams* p, uint32_t gx, uint32_t gy) {
-  element_grid(gx, gy, q4k::kBlockThreads,
-               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::index_score_thread(*p, x, y, t); });
+  auto sh = std::make_unique<q4k::ScoreShared>();
+  const ds::Par par{q4k::kScoreThreads, true};
+  for (uint32_t y = gy; y-- > 0;)
+    for (uint32_t x = gx; x-- > 0;) {
+      garbage(sh.get());
+      q4k::index_score_block(*p, x, gx, y, par, *sh);
+    }
 }
 
 void qwen4_host_index_select(const Qw4IndexSelectParams* p, uint32_t gx, uint32_t) {
