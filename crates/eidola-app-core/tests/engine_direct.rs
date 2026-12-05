@@ -56,7 +56,7 @@ fn core_for_shim(
     catalog: eidola_app_core::direct_engine::EngineCatalog,
     rows: &'static [eidola_app_core::model_catalog::CatalogRow],
 ) -> AppCore {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core");
     core.test_set_engine_catalog(catalog);
     core.test_set_model_catalog(rows);

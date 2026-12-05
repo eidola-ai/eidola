@@ -103,12 +103,11 @@ pub fn tls_connector(database_ssl_cert: Option<&str>) -> Result<MakeRustlsConnec
         }
     }
 
-    let config =
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("database TLS configuration: {e}"))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(eidola_tls::provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("database TLS configuration: {e}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
     Ok(MakeRustlsConnect::new(config))
 }
 

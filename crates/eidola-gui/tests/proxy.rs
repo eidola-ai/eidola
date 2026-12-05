@@ -33,7 +33,7 @@ use backing::Backing;
 /// each own the core, and a closed listener's tasks end on a tokio worker some
 /// time after `close` returns. Nothing here reaches the network.
 fn core() -> (Arc<AppCore>, Backing) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let config_dir = dir.path().to_path_buf();
     let data_dir = dir.path().join("data");

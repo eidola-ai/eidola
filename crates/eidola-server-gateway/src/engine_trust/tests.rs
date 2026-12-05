@@ -258,7 +258,7 @@ fn an_empty_pin_set_is_valid() {
 }
 
 async fn verifier_accepts(pins: &[AllowedMeasurement]) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let mut tls_roots = rustls::RootCertStore::empty();
     tls_roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     tinfoil_verifier::attesting_client(tinfoil_verifier::AttestingClientConfig {

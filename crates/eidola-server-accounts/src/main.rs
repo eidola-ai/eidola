@@ -27,7 +27,7 @@ use tracing::{error, info, warn};
 
 #[tokio::main]
 async fn main() {
-    let _ = rustls_rustcrypto::provider().install_default();
+    let _ = eidola_tls::provider().install_default();
     let env = match Env::from_process() {
         Ok(env) => env,
         Err(e) => {

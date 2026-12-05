@@ -650,7 +650,7 @@ mod tests {
     /// names another dialer — or another endpoint or trust bundle.
     #[tokio::test]
     async fn a_client_built_under_another_dialer_is_retired_at_checkout() {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let db = turso::Builder::new_local(":memory:").build().await.unwrap();
         let conn = db.connect().unwrap();
         // The lineage's stored key, as a claim leaves it (the table's own

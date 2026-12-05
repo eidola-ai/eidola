@@ -650,7 +650,7 @@ mod native {
         user_agent: Option<&'static str>,
         redirects: Redirects,
     ) -> reqwest::Result<reqwest::Client> {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store())
             .with_no_client_auth();
@@ -667,7 +667,7 @@ mod native {
     pub(super) fn update_client() -> reqwest::Result<reqwest::Client> {
         // Idempotent — AppCore::new normally installs this; for standalone
         // updater callers (tests, future binaries) this is the safety net.
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store())
             .with_no_client_auth();

@@ -13749,7 +13749,7 @@ impl AppCore {
         let http_override = http_override.map(|client| client.with_durability(durability));
         #[cfg(not(feature = "test-support"))]
         let _ = durability;
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let runtime = rt::new_runtime().map_err(|e| AppError::Internal {
             message: format!("failed to create tokio runtime: {e}"),
         })?;
@@ -24853,7 +24853,7 @@ mod tests {
     /// carries any of it. Printed, the spend is nothing.
     #[test]
     fn a_spend_travels_only_in_the_sent_body() {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let spend = PresentedSpend::new(&[7u8; 32], b"spend-proof", b"pre-refund");
         let fill = PresentedSpend::new(&[8u8; 32], b"fill-proof", b"fill-pre-refund");
         let key_text = String::from_utf8(

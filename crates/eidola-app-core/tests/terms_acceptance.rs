@@ -221,7 +221,7 @@ fn terms_server(core: &AppCore, required: &[(&str, i64)]) -> TermsServer {
 impl Harness {
     /// A server whose gate requires exactly `required`.
     fn start(required: &[(&str, i64)]) -> Self {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = tempfile::tempdir().expect("tempdir");
         let client = reqwest::Client::builder().build().expect("plain client");
         let core = AppCore::with_test_http_client(
@@ -364,7 +364,7 @@ fn acceptance_submits_the_presented_snapshot_not_a_fresh_read() {
 #[test]
 fn a_creation_landing_after_its_setup_was_left() {
     for created in [true, false] {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = tempfile::tempdir().expect("tempdir");
         let client = reqwest::Client::builder().build().expect("plain client");
         let core = AppCore::with_test_http_client(

@@ -118,7 +118,7 @@ gpui-base = "=0.12.0"
 # install the crypto provider (mirrors app-core's own test setup).
 tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.1.0-pre.0"
+eidola-tls = { path = "../eidola-tls" }
 
 [[test]]
 name = "record_perf"

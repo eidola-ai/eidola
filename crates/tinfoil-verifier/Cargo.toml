@@ -44,7 +44,7 @@ getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 # The provider attested connections are built on (`tls`), independent of the
 # process default.
-rustls-rustcrypto = "0.1.0-pre.0"
+eidola-tls = { path = "../eidola-tls" }
 
 # Hashing. Pinned to 0.10 because the rsa crate's `VerifyingKey<D>`
 # bounds require `D: rsa::sha2::Digest`, which only resolves when our

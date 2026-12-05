@@ -265,7 +265,7 @@ async fn stripe(responses: HashMap<String, Value>) -> (StripeClient, Provider) {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     (
         StripeClient::new("sk_test".into()).with_base_url(format!("http://{address}")),
         provider,

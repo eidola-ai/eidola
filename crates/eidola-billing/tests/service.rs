@@ -194,7 +194,7 @@ impl Fixture {
         let http = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let _ = rustls_rustcrypto::provider().install_default();
+        let _ = eidola_tls::provider().install_default();
         let stripe = StripeClient::new("test".into()).with_base_url(format!("http://{addr}"));
         let service = Arc::new(BillingService::new(pool.clone(), stripe.clone()));
         service.reconcile_account(account).await.unwrap();

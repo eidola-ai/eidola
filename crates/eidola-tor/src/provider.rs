@@ -2,22 +2,23 @@
 //!
 //! Arti's rustls runtime reads `CryptoProvider::get_default()` and panics if
 //! there is none, so the provider must be installed before a `TorClient` is
-//! built. Eidola's provider is RustCrypto's (`rustls-rustcrypto`), as for
-//! every other TLS connection it makes.
+//! built. Eidola's provider is `eidola_tls::provider()`, as for every other
+//! unattested TLS connection it makes, so Tor's link TLS offers its hybrid
+//! post-quantum groups first.
 
 use rustls::crypto::CryptoProvider;
 
 use crate::TorError;
 
-/// Install `rustls-rustcrypto` as the process-default provider, or check that
-/// the one already installed is the same.
+/// Install `eidola_tls::provider()` as the process-default provider, or check
+/// that the one already installed is the same.
 ///
 /// Providers have no identity, so "the same" means offering the same cipher
 /// suites, key-exchange groups and signature schemes, in the same order: a
 /// provider that differs in any of them is a different backend, and Tor's TLS
 /// is refused rather than run on it.
 pub(crate) fn ensure() -> Result<(), TorError> {
-    let ours = rustls_rustcrypto::provider();
+    let ours = eidola_tls::provider();
     if CryptoProvider::get_default().is_none() {
         // Losing a race with another installer is fine: what matters is what
         // ends up installed, checked below.
@@ -47,20 +48,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rustcrypto_is_the_same_as_itself() {
+    fn ours_is_the_same_as_itself() {
         assert!(same_provider(
-            &rustls_rustcrypto::provider(),
-            &rustls_rustcrypto::provider()
+            &eidola_tls::provider(),
+            &eidola_tls::provider()
         ));
     }
 
     #[test]
+    fn stock_rustcrypto_is_different() {
+        assert!(!same_provider(
+            &rustls_rustcrypto_groups_only(),
+            &eidola_tls::provider()
+        ));
+    }
+
+    /// Our provider with the stock RustCrypto groups (no hybrids).
+    fn rustls_rustcrypto_groups_only() -> CryptoProvider {
+        let mut provider = eidola_tls::provider();
+        provider.kx_groups.retain(|g| u16::from(g.name()) < 0x0100);
+        provider
+    }
+
+    #[test]
     fn a_provider_offering_less_is_different() {
-        let ours = rustls_rustcrypto::provider();
-        let mut fewer = rustls_rustcrypto::provider();
+        let ours = eidola_tls::provider();
+        let mut fewer = eidola_tls::provider();
         fewer.cipher_suites.truncate(1);
         assert!(!same_provider(&fewer, &ours));
-        let mut fewer = rustls_rustcrypto::provider();
+        let mut fewer = eidola_tls::provider();
         fewer.kx_groups.truncate(1);
         assert!(!same_provider(&fewer, &ours));
     }
