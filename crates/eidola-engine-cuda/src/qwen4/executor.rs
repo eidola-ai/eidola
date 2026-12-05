@@ -1230,7 +1230,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     cap.div_ceil(page_size),
                     cap,
                     crate::fa2_d256::MAX_TILE,
-                    crate::fa2_d256::SPLIT_KEYS,
+                    crate::fa2_d256::LIST_SPLIT_KEYS,
                 )?)
             } else {
                 None

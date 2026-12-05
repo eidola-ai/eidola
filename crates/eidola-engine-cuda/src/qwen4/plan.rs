@@ -9,7 +9,7 @@ use super::program::{
 };
 use super::*;
 use crate::deltanet::{DnSeq, SEQ_WRITES};
-use crate::fa2_d256::{Fa2Geometry, fa2_plan, own_passes};
+use crate::fa2_d256::{Fa2Geometry, LIST_SPLIT_KEYS, fa2_plan_split, own_passes};
 use crate::mimo::attention::{AttnRequest, PassCaps};
 use crate::qwen::abi::NO_TARGET;
 use crate::sampler::SampleRow;
@@ -462,7 +462,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             page_size,
             partial_rows: n32(entries.len()) * partials_per_query(d.list_cap()),
         };
-        let plan = fa2_plan(&requests, &geo)?;
+        let plan = fa2_plan_split(&requests, &geo, LIST_SPLIT_KEYS)?;
         let [pass] = own_passes(&plan)?[..] else {
             return Err(CudaError::new("a fast attention of more than one pass"));
         };

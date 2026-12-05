@@ -9,10 +9,10 @@
 //! closed groups, at most the budget, then the open group. So the host plans every pass
 //! from the positions it already holds, and only the page indices come from the
 //! selection, written by [`crate::qwen4::device::Qwen4Kernels::q4_list_pages`]
-//! ([`ListPagesArgs`]). The 64-key tiles and 512-key splits fall at fixed list indices, so
+//! ([`ListPagesArgs`]). The 64-key tiles and the splits ([`LIST_SPLIT_KEYS`]) fall at fixed list indices, so
 //! a query's bits are a function of its list alone.
 
-use super::super::fa2_d256::{Fa2Args, SPLIT_KEYS};
+use super::super::fa2_d256::{Fa2Args, LIST_SPLIT_KEYS};
 use super::abi::{AttendPagesParams, ListPagesParams};
 use crate::mimo::attention::AttnLayer;
 use crate::{CudaError, Result};
@@ -23,10 +23,10 @@ pub fn list_len(entry: u32, group: u32, budget: u32) -> u32 {
     group * ((entry + 1) / group).min(budget) + (entry + 1) % group
 }
 
-/// The partial rows one query's FA2 request writes at most: one per 512 keys of its
-/// longest list.
+/// The partial rows one query's FA2 request writes at most: one per
+/// [`LIST_SPLIT_KEYS`] keys of its longest list.
 pub fn partials_per_query(list_cap: u32) -> u32 {
-    list_cap.div_ceil(SPLIT_KEYS)
+    list_cap.div_ceil(LIST_SPLIT_KEYS)
 }
 
 /// The page indices of every query's list, for its FA2 request:
