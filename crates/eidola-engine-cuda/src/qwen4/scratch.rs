@@ -138,11 +138,9 @@ pub(super) fn need_bound(d: &Dims, cfg: &Qwen4CudaExecutorConfig, fast: bool) ->
     Ok(need)
 }
 
-/// Words a pass table holds per row: its positions, targets, table, lists' pages (one
-/// per selected position at most), row copies and the rest.
-fn row_words(d: &Dims) -> usize {
-    2 * d.list_cap() as usize + 1024
-}
+/// Words a pass table holds per row: its positions, targets, table, where its list's
+/// pages start, row copies and the rest.
+const ROW_WORDS: usize = 1024;
 
 /// Words of a sequence's KV table: a word a block of the longest sequence, and one more.
 fn kv_words(d: &Dims, cfg: &Qwen4CudaExecutorConfig) -> usize {
@@ -158,10 +156,7 @@ const PASS_ALIGN_WORDS: usize = 64 * 64;
 /// A target pass over `rows` rows of `seqs` sequences: a page table and a KV table a
 /// sequence, and the rest.
 fn target_words(d: &Dims, cfg: &Qwen4CudaExecutorConfig, rows: usize, seqs: usize) -> usize {
-    rows * row_words(d)
-        + seqs * (d.groups as usize + kv_words(d, cfg))
-        + PASS_WORDS
-        + PASS_ALIGN_WORDS
+    rows * ROW_WORDS + seqs * (d.groups as usize + kv_words(d, cfg)) + PASS_WORDS + PASS_ALIGN_WORDS
 }
 
 /// A drafter pass over `rows` rows of `seqs` sequences closing `closes` groups: a page
@@ -174,7 +169,7 @@ fn drafter_words(
     seqs: usize,
     closes: usize,
 ) -> usize {
-    rows * row_words(d)
+    rows * ROW_WORDS
         + seqs * (d.groups as usize + 1 + kv_words(d, cfg))
         + d.groups as usize
         + closes

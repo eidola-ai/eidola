@@ -68,7 +68,6 @@ pub(super) struct ListCaps {
     pub width: u32,
     /// The pass's sequences, a page table (and a KV table) each.
     pub seqs: usize,
-    pub pages: usize,
     pub fa2: Option<PassCaps>,
 }
 
@@ -475,10 +474,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 .iter()
                 .map(|&n| n - (n - 1) / page_size * page_size)
                 .collect();
-            let pages = vec![0u32; *indptr.last().unwrap_or(&0) as usize];
             a.list = Some(ListAt {
                 page_size,
-                indices: w.pod_to(&pages, caps.map(|c| c.pages), "list pages")?,
                 indptr: w.pod(&indptr),
                 last_page_len: w.pod(&last),
                 fa2: None,
@@ -518,7 +515,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.list = Some(ListAt {
             page_size,
             indptr: w.pod(&p.indptr),
-            indices: w.pod_to(&p.indices, caps.map(|_| pass_caps.pages as usize), "pages")?,
             last_page_len: w.pod(&p.last_page_len),
             fa2: Some(Fa2ListAt {
                 caps: pass_caps,

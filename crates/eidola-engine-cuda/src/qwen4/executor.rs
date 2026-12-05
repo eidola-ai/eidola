@@ -525,7 +525,6 @@ fn rung_caps_of(
         Ok(ListCaps {
             width: d.table_width(),
             seqs: r,
-            pages: rows as usize * cap.div_ceil(page_size) as usize,
             fa2,
         })
     };

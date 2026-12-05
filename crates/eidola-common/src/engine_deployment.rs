@@ -680,10 +680,10 @@ pub const SPARSE_MOE_SPLIT_PARTS: u64 = 4;
 /// workspace (on any supported GPU), the attention's sinks.
 pub const SPARSE_MOE_FAST_FIXED_BYTES: u64 = 8 << 20;
 
-/// Words a sparse-MoE pass table holds per row besides twice the selection's
-/// positions: its positions, targets, table, row copies and the rest
-/// (`qwen4::scratch`'s `row_words`); a sequence's page and KV tables are its
-/// rows' together.
+/// Words a sparse-MoE pass table holds per row: its positions, targets,
+/// table, where its list's pages start, row copies and the rest
+/// (`qwen4::scratch`'s `ROW_WORDS`); a sequence's page and KV tables are its
+/// rows' together, and its list's pages are written into the step scratch.
 pub const SPARSE_MOE_TABLE_ROW_WORDS: u64 = 1024;
 
 /// Words a sparse-MoE pass table holds besides its rows', its alignment in
@@ -811,13 +811,14 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         (1, vd * 4),
         (1, vd * 2),
         (1, d.ngram_width * 2),
-        // Kr, Q, Iq, Sc, Gr, Cnt, Ao, Ag.
+        // Kr, Q, Iq, Sc, Gr, Cnt, Pg, Ao, Ag.
         (1, kvw * 2),
         (3, qw * 2),
         (1, d.index_heads * d.index_dim * 2),
         (1, groups.saturating_mul(4)),
         (1, (d.index_budget + 1) * 4),
         (1, 4),
+        (1, lcap * 4),
         // Exp, Ew, RowOf, Sh, Ld.
         (3, d.top_k * 4),
         (1, d.shared_width * 2),
@@ -878,7 +879,7 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
     add(s.saturating_mul(pad_per_row).saturating_mul(copy_width * 4));
     // The tables.
     let kv_words = u64::from(sizing.max_model_len).div_ceil(b) + 1;
-    let row_words = 2 * lcap + SPARSE_MOE_TABLE_ROW_WORDS;
+    let row_words = SPARSE_MOE_TABLE_ROW_WORDS;
     let target = |rows: u64, seqs: u64| {
         rows.saturating_mul(row_words)
             .saturating_add(seqs.saturating_mul(groups + kv_words))
@@ -2736,8 +2737,8 @@ mod tests {
     /// three drafts, blocks of 16. Beside the KV budget is the fixed 4 GiB,
     /// 257 seats of about 84.7 MB (a 66.2 MB live image, 18 positions of
     /// tail, four kept rows), the RoPE tables and the step scratch of either
-    /// profile (about 15.4 GB: a table ring of about 1.0 GB, the decode
-    /// rungs' 0.4 GB table, and the buffers); an 83 GiB budget then holds the
+    /// profile (about 15.3 GB: a table ring of about 0.9 GB, the decode
+    /// rungs' 0.3 GB table, and the buffers); an 83 GiB budget then holds the
     /// state pool's 321 buffers (a base a seat and a pooled margin of 64) and
     /// about 2,510,000 positions of KV at 433,152 bytes a block. Three
     /// snapshots a seat would leave the KV short of one sequence.
@@ -2759,9 +2760,9 @@ mod tests {
         assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 84_679_680);
         assert_eq!(sparse_moe_pad_blocks(&sizing), 1);
         let reserve = cuda_device_reserve_bytes(shape, &sizing);
-        assert_eq!(reserve / 100_000_000, 416, "{reserve}");
+        assert_eq!(reserve / 100_000_000, 414, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
-        assert_eq!(scratch / 100_000_000, 154, "{scratch}");
+        assert_eq!(scratch / 100_000_000, 152, "{scratch}");
         // Every file of the repository at its revision.
         let pack = 60_201_793_333;
         let budget = 83u64 << 30;

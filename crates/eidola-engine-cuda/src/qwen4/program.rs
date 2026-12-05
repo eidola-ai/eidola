@@ -152,7 +152,8 @@ pub(super) enum B {
     NgC,
     NgG,
     /// The attention's rotated keys, queries, index queries, scores, selections and
-    /// their counts, its core's output and the gated output, the gathered keys and
+    /// their counts, their pages (each row's at most a page a selected position, written
+    /// by each layer), its core's output and the gated output, the gathered keys and
     /// values, the core's scores, the drafter's compression staging.
     Kr,
     Q,
@@ -160,6 +161,7 @@ pub(super) enum B {
     Sc,
     Gr,
     Cnt,
+    Pg,
     Ao,
     Ag,
     Scr,
@@ -420,6 +422,7 @@ pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize)
         (B::Sc, r * d.table_width() as usize * 4),
         (B::Gr, r * d.list_stride() as usize * 4),
         (B::Cnt, r * 4),
+        (B::Pg, r * lcap * 4),
         (B::Ao, r * (d.q_heads * d.head_dim) as usize * 2),
         (B::Ag, r * (d.q_heads * d.head_dim) as usize * 2),
         (B::Scr, exact * chunk * 2 * lcap * kvw * 2),
@@ -680,13 +683,12 @@ pub(super) struct AttnAt {
 }
 
 /// The rows' lists as pages in a pass table: the page size, where each row's pages
-/// start, the pages (written by each layer from its selection), each row's last page's
-/// positions; in the fast profile, the rest of the FA2 pass over them.
+/// start in [`B::Pg`] (which each layer writes from its selection), each row's last
+/// page's positions; in the fast profile, the rest of the FA2 pass over them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ListAt {
     pub page_size: u32,
     pub indptr: Arr,
-    pub indices: Arr,
     pub last_page_len: Arr,
     pub fa2: Option<Fa2ListAt>,
 }
@@ -1861,7 +1863,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             tables: a(at.kv),
             row_table: a(at.row_table),
             indptr: a(l.indptr),
-            indices: a(l.indices),
+            indices: self.s(B::Pg),
             rows: n32(rows),
             list_stride: d.list_stride(),
             table_stride: at.kv_width,
@@ -1890,7 +1892,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 o: self.s(B::Ao),
                 layer: view_layer,
                 indptr: a(l.indptr),
-                indices: a(l.indices),
+                indices: self.s(B::Pg),
                 last_page_len: a(l.last_page_len),
                 status: self.status_addr(),
                 rows: n32(rows),
@@ -1915,7 +1917,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             shape: f.caps.shape,
             out_row: f.out_row,
             q_indptr: a(f.q_indptr),
-            indices: a(l.indices),
+            indices: self.s(B::Pg),
             indptr: a(l.indptr),
             last_page_len: a(l.last_page_len),
             request_indices: a(f.request_indices),
