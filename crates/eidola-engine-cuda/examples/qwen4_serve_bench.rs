@@ -1,7 +1,7 @@
 //! The released Qwen4 checkpoint served through the engine (dev-only): the throughput and
 //! latency workloads a reference serving stack is measured on.
 //!
-//!     qwen4_serve_bench <kernel dir> <checkpoint dir> <out.jsonl> <B|C>
+//!     qwen4_serve_bench <kernel dir> <checkpoint dir> <out.jsonl> <B|C|L>
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
@@ -19,6 +19,13 @@
 //!   tokens, 27.5 a generated token, and three quarters of all input is a previous
 //!   turn's prompt (the prefix cache's to hit, with the output after it). Sampled at temperature 1,
 //!   top-p 0.95, top-k 20, a seed per turn.
+//! - **L**: long contexts: unique prompts of four lengths (3,700 to 30,900 tokens) and ten
+//!   output lengths (25 to 16,384 tokens, one for each tenth of the outputs), the length
+//!   mix of a long-context quality set (prompts of 4k to 32k, thinking at effort high) as
+//!   the node served it. Request `i` takes the `i mod 4`-th prompt length and the
+//!   `(i div 4) mod 10`-th output length; `max(40, 6c)` requests at concurrency `c`,
+//!   sampled as C. Its prompts are seeded ids, so drafts are accepted at another rate than
+//!   over the set's text.
 //!
 //! Every request of a workload generates its whole output, so the requests of a run start
 //! and end together, turn by turn. `--output-spread S` gives each request instead an
@@ -89,9 +96,16 @@ const WORKLOADS: &str = include_str!("../scripts/qwen4_workloads.json");
 /// One workload of the file.
 #[derive(Debug)]
 struct Workload {
-    /// A unique prompt's tokens (B), or a turn's tokens past the last (C).
+    /// A unique prompt's tokens (B), or a turn's tokens past the last (C); the first of
+    /// `prompts`.
     prompt: usize,
+    /// The output's tokens; the first of `outs`.
     out: u32,
+    /// The prompt lengths requests take in turn (one but in L).
+    prompts: Vec<usize>,
+    /// The output lengths requests take in turn, each over every prompt length (one but
+    /// in L).
+    outs: Vec<u32>,
     turns: usize,
     concurrency: Vec<usize>,
     per_concurrent: usize,
@@ -107,10 +121,28 @@ impl Workload {
         (self.per_concurrent * c).max(self.at_least)
     }
 
+    /// Request (or conversation) `i`'s prompt length: a unique prompt's, or a turn's past
+    /// the last.
+    fn prompt_of(&self, i: usize) -> usize {
+        self.prompts[i % self.prompts.len()]
+    }
+
+    /// Request (or conversation) `i`'s output length before any spread.
+    fn out_of(&self, i: usize) -> u32 {
+        self.outs[(i / self.prompts.len()) % self.outs.len()]
+    }
+
+    /// The shortest output a request takes, which a spread must stay below.
+    fn shortest_out(&self) -> u32 {
+        self.outs.iter().copied().min().unwrap_or(self.out)
+    }
+
     /// The longest sequence a turn reaches: the last turn's prompt and its output, each
     /// turn's output at most `spread` longer than the workload's.
     fn longest(&self, spread: u32) -> usize {
-        self.prompt * self.turns + self.out as usize + self.turns * spread as usize
+        let prompt = self.prompts.iter().copied().max().unwrap_or(self.prompt);
+        let out = self.outs.iter().copied().max().unwrap_or(self.out);
+        prompt * self.turns + out as usize + self.turns * spread as usize
     }
 }
 
@@ -151,14 +183,39 @@ fn load_workload(name: &str) -> Result<Workload, String> {
                 .ok_or("qwen4_workloads.json: a concurrency")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let out = u32::try_from(count("output_tokens")?).map_err(|e| e.to_string())?;
+    // A count, or a list of counts that requests take in turn.
+    let counts = |k: &str| -> Result<Vec<usize>, String> {
+        let one = |v: &serde_json::Value| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("qwen4_workloads.json: {name}.{k}: counts above 0"))
+        };
+        match w[k].as_array() {
+            Some(list) if !list.is_empty() => list.iter().map(one).collect(),
+            Some(_) => Err(format!("qwen4_workloads.json: {name}.{k} is empty")),
+            None => one(&w[k]).map(|n| vec![n]),
+        }
+    };
+    let prompts = counts(if conversation {
+        "turn_tokens"
+    } else {
+        "prompt_tokens"
+    })?;
+    let outs = counts("output_tokens")?
+        .into_iter()
+        .map(|n| u32::try_from(n).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if conversation && (prompts.len() > 1 || outs.len() > 1) {
+        return Err(format!(
+            "qwen4_workloads.json: {name}: a conversation takes one turn and output length"
+        ));
+    }
     let wl = Workload {
-        prompt: count(if conversation {
-            "turn_tokens"
-        } else {
-            "prompt_tokens"
-        })?,
-        out,
+        prompt: prompts[0],
+        out: outs[0],
+        prompts,
+        outs,
         turns: if conversation { count("turns")? } else { 1 },
         concurrency,
         per_concurrent: count(if conversation {
@@ -329,7 +386,7 @@ fn serve<E: Executor>(
                         .collect();
                     (ids_of(&cv["first"]), rest)
                 }
-                (None, false) => (rng.ids(wl.prompt, b.vocab), Vec::new()),
+                (None, false) => (rng.ids(wl.prompt_of(conv), b.vocab), Vec::new()),
                 (None, true) => (
                     rng.ids(wl.prompt, b.vocab),
                     (1..wl.turns)
@@ -370,7 +427,7 @@ fn serve<E: Executor>(
                     id,
                     prompt: p.prompt.clone(),
                     sampling,
-                    max_tokens: output_of(wl.out, b.output_spread, seed),
+                    max_tokens: output_of(wl.out_of(p.conv), b.output_spread, seed),
                     required_cached_tokens: 0,
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Keyed(key),
@@ -509,7 +566,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
         fail(
-            "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C> \
+            "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C|L> \
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
@@ -567,6 +624,9 @@ fn main() {
         serde_json::from_slice(&std::fs::read(p).unwrap_or_else(|e| fail(e)))
             .unwrap_or_else(|e| fail(e))
     });
+    if prompts.is_some() && wl.prompts.len() > 1 {
+        fail("--prompts: a workload of several prompt lengths takes seeded ids");
+    }
     let path = match opt.get("path").map(String::as_str) {
         None if graphs == CudaGraphs::On => DecodePath::Replay,
         None => DecodePath::Eager,
@@ -602,8 +662,8 @@ fn main() {
         .get("output-spread")
         .map_or(Ok(0), |s| s.parse())
         .unwrap_or_else(|_| fail("output-spread"));
-    if output_spread >= wl.out {
-        fail("output-spread must be below the workload's output");
+    if output_spread >= wl.shortest_out() {
+        fail("output-spread must be below the workload's shortest output");
     }
     let draft_context_limit: Option<u64> = opt
         .get("draft-context-limit")
@@ -816,6 +876,29 @@ mod tests {
         #[allow(clippy::cast_precision_loss)]
         let mean = outs.iter().map(|&o| f64::from(o)).sum::<f64>() / outs.len() as f64;
         assert!((mean - 256.0).abs() < 12.0, "{mean}");
+    }
+
+    /// Workload L: every prompt length with every output length, the mix's means, and its
+    /// longest sequence.
+    #[test]
+    fn the_long_context_workload_covers_its_length_mix() {
+        let l = load_workload("L").expect("L");
+        assert_eq!(l.turns, 1);
+        assert_eq!(l.prompts, [3700, 7500, 15_400, 30_900]);
+        assert_eq!(l.outs, [25, 41, 62, 90, 139, 276, 667, 2445, 8616, 16_384]);
+        assert_eq!((l.runs_at(1), l.runs_at(64)), (40, 384));
+        let pairs: std::collections::BTreeSet<(usize, u32)> =
+            (0..40).map(|i| (l.prompt_of(i), l.out_of(i))).collect();
+        assert_eq!(pairs.len(), 40);
+        assert_eq!((l.prompt_of(41), l.out_of(41)), (7500, 25));
+        assert_eq!(l.shortest_out(), 25);
+        assert_eq!(l.longest(0), 30_900 + 16_384);
+        #[allow(clippy::cast_precision_loss)]
+        let mean_out = (0..40).map(|i| f64::from(l.out_of(i))).sum::<f64>() / 40.0;
+        assert!((mean_out - 2874.5).abs() < 1e-9, "{mean_out}");
+        // B and C keep their one length.
+        let b = load_workload("B").expect("B");
+        assert_eq!((b.prompt_of(5), b.out_of(5)), (1024, 256));
     }
 
     #[test]
