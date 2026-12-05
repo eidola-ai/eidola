@@ -210,6 +210,61 @@ pub fn mixed_widths<D: Qwen4Device>(make: &dyn Fn() -> D) {
     }
 }
 
+/// The draft context limit toggling mid-sequence: a short greedy sequence drafts alone,
+/// decodes without drafts while a long one and a sampled one decode beside it (their
+/// contexts past the limit), and drafts again once they have finished, its uniform steps
+/// on the drafting rungs and on the rungs without drafts alike. Every step equals the
+/// reference's, and the greedy sequences' outputs are the ones they have without
+/// speculation.
+pub fn context_gated<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let g = SamplingParams::greedy();
+    let mut rng = TestRng(23);
+    let short = rng.tokens(3, VOCAB);
+    let long = rng.tokens(40, VOCAB);
+    let other = rng.tokens(9, VOCAB);
+    let mut outputs = Vec::new();
+    for speculative in [false, true] {
+        let k = if speculative { 3 } else { 0 };
+        let mut s = sched(256, speculative);
+        s.draft_context_limit = Some(48);
+        let mut h = Harness::new(make(), &Geometry::plain(k), s);
+        h.submit(request(0, short.clone(), g, 30, CacheScope::Private));
+        let mut drafted = Vec::new();
+        let mut step = |h: &mut Harness<D>| {
+            let before = h.eng.stats();
+            h.step();
+            h.now += 1;
+            let after = h.eng.stats();
+            let gated = after.context_gated_steps > before.context_gated_steps;
+            let drafts = after.drafted > before.drafted;
+            assert!(!(gated && drafts), "a step past the limit drafted");
+            if gated || drafts {
+                drafted.push(drafts);
+            }
+        };
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        h.submit(request(1, long.clone(), g, 6, CacheScope::Private));
+        h.submit(request(2, other.clone(), params(2), 5, CacheScope::Private));
+        while h.eng.unfinished() > 0 {
+            step(&mut h);
+        }
+        h.flush();
+        if speculative {
+            let gated = drafted.iter().position(|d| !d).expect("a gated step");
+            assert!(drafted[..gated].iter().any(|d| *d), "{drafted:?}");
+            assert!(drafted[gated..].iter().any(|d| *d), "{drafted:?}");
+            assert!(h.pair().compared_drafts > 0);
+        } else {
+            assert!(drafted.is_empty());
+        }
+        assert_eq!(h.outputs[&2].len(), 5);
+        outputs.push((h.outputs[&0].clone(), h.outputs[&1].clone()));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
 /// A full bucket of drafting requests (32 prompts of eight tokens in one step, every one
 /// drafting after it) at a context of 16,384 positions in blocks of four: every row's
 /// page and KV tables are wide, and each step's tables stay within the bound the

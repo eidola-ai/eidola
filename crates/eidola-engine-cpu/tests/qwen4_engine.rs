@@ -106,6 +106,63 @@ fn a_request_alone_and_beside_others_computes_the_same_bits() {
     crowd.check_all(true);
 }
 
+/// The draft context limit toggling mid-sequence: a short greedy sequence drafts alone,
+/// decodes without drafts while a long one and a sampled one decode beside it (their
+/// contexts past the limit), and drafts again once they have finished. Every row and
+/// stored state equals the oracle bit for bit, and the greedy sequences' outputs are the
+/// ones they have without speculation.
+#[test]
+fn context_gated_drafting_matches_the_oracle() {
+    let g = SamplingParams::greedy();
+    let mut rng = TestRng(23);
+    let short = rng.tokens(3, VOCAB);
+    let long = rng.tokens(40, VOCAB);
+    let other = rng.tokens(9, VOCAB);
+    let mut outputs = Vec::new();
+    for speculative in [false, true] {
+        let mut s = sched(speculative);
+        s.draft_context_limit = Some(48);
+        let k = if speculative { 3 } else { 0 };
+        let mut h = Harness::fixture(512, 64, k, s);
+        h.submit(request(0, short.clone(), g, 30, CacheScope::Private));
+        let mut drafted = Vec::new();
+        let mut step = |h: &mut Harness| {
+            let before = h.eng.stats();
+            h.step();
+            h.now += 1;
+            let after = h.eng.stats();
+            let gated = after.context_gated_steps > before.context_gated_steps;
+            let drafts = after.drafted > before.drafted;
+            assert!(!(gated && drafts), "a step past the limit drafted");
+            if gated || drafts {
+                drafted.push(drafts);
+            }
+        };
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        h.submit(request(1, long.clone(), g, 6, CacheScope::Private));
+        h.submit(request(2, other.clone(), params(2), 5, keyed(2)));
+        while h.eng.unfinished() > 0 {
+            step(&mut h);
+        }
+        h.flush();
+        let sum = h.check_all(speculative);
+        assert!(sum.states > 0);
+        if speculative {
+            assert!(sum.chain_rows > 0);
+            let gated = drafted.iter().position(|d| !d).expect("a gated step");
+            assert!(drafted[..gated].iter().any(|d| *d), "{drafted:?}");
+            assert!(drafted[gated..].iter().any(|d| *d), "{drafted:?}");
+        } else {
+            assert!(drafted.is_empty());
+        }
+        outputs.push((h.outputs[&0].clone(), h.outputs[&1].clone()));
+        assert_eq!(h.eng.kv_keys_held(), 0);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
 #[test]
 fn hits_at_every_snapshot_match_the_oracle() {
     let g = SamplingParams::greedy();

@@ -7,6 +7,7 @@
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
 //!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
 //!         [--host-state-buffers N] [--layers N] [--output-spread S]
+//!         [--draft-context-limit N]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -23,6 +24,8 @@
 //! and end together, turn by turn. `--output-spread S` gives each request instead an
 //! output of `out - S` to `out + S` tokens (uniform, fixed by its seed; the mean is
 //! unchanged), so they start and end apart, as served traffic does.
+//! `--draft-context-limit N` drafts a step only while its decode rows' contexts sum to at
+//! most `N` positions, as a node's `DRAFT_CONTEXT_LIMIT` (by default every step drafts).
 //!
 //! `--executor` picks what serves: `cuda` (the default) is the CUDA executor on GPU 0 in
 //! `--profile`, its uniform decode steps replayed from graphs (`--graphs on`, the
@@ -250,6 +253,7 @@ struct Bench {
     out: PathBuf,
     layers: Option<usize>,
     output_spread: u32,
+    draft_context_limit: Option<u64>,
 }
 
 fn ids_of(v: &serde_json::Value) -> Vec<u32> {
@@ -284,6 +288,7 @@ fn serve<E: Executor>(
             speculative: b.draft > 0,
             cache: CachePolicy::default(),
             sweep_interval_ms: 1000,
+            draft_context_limit: b.draft_context_limit,
         },
     )
     .unwrap_or_else(|e| fail(format!("{e:?}")));
@@ -438,7 +443,7 @@ fn serve<E: Executor>(
             "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
             "step_tokens": b.step_tokens, "max_model_len": b.max_model_len, "layers": b.layers,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
-            "output_spread": b.output_spread,
+            "output_spread": b.output_spread, "draft_context_limit": b.draft_context_limit,
             "wall_seconds": wall, "output_tokens": output, "input_tokens": input,
             "output_tokens_per_second": output as f64 / wall,
             "input_tokens_per_second": input as f64 / wall,
@@ -457,6 +462,7 @@ fn serve<E: Executor>(
         let (core, tier) = (eng.stats(), eng.kv().tier_stats());
         let pressure = json!({
             "preemptions": core.preemptions - core0.preemptions,
+            "context_gated_steps": core.context_gated_steps - core0.context_gated_steps,
             "prefill_tokens": core.prefill_tokens - core0.prefill_tokens,
             "prefix_hit_tokens": core.prefix_hit_tokens - core0.prefix_hit_tokens,
             "prefix_miss_tokens": core.prefix_miss_tokens - core0.prefix_miss_tokens,
@@ -508,7 +514,7 @@ fn main() {
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
              [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N] \
-             [--output-spread S]",
+             [--output-spread S] [--draft-context-limit N]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -599,6 +605,9 @@ fn main() {
     if output_spread >= wl.out {
         fail("output-spread must be below the workload's output");
     }
+    let draft_context_limit: Option<u64> = opt
+        .get("draft-context-limit")
+        .map(|n| n.parse().unwrap_or_else(|_| fail("draft-context-limit")));
     let longest = wl.longest(output_spread);
     let max_model_len = match opt.get("max-model-len") {
         Some(n) => n.parse().unwrap_or_else(|_| fail("max-model-len")),
@@ -640,6 +649,7 @@ fn main() {
         out,
         layers,
         output_spread,
+        draft_context_limit,
     };
     if executor == "cuda" {
         let blocks = kv_gb * 1e9 / block_bytes(&model, block_size, draft > 0) as f64;

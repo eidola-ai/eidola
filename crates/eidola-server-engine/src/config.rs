@@ -103,6 +103,9 @@ pub struct Config {
     /// Host memory for the prefix cache's host tier, in bytes (0: none); each executor
     /// derives its host block counts from it.
     pub kv_host_bytes: u64,
+    /// The most context, summed over a step's decode rows, a step drafts at (`None`:
+    /// every step drafts).
+    pub draft_context_limit: Option<u64>,
 }
 
 /// A refused configuration. Names the variable and the problem, never its value (one of
@@ -181,6 +184,7 @@ impl Config {
             sizing: measured.sizing,
             cache: measured.cache,
             kv_host_bytes: measured.kv_host_bytes,
+            draft_context_limit: measured.draft_context_limit,
         })
     }
 }
