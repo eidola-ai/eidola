@@ -17,21 +17,29 @@ and the Rust forward reproduces it bit for bit.
 | `Tensor.sum`, `Tensor.mean` (float, over one dim) | f32 in the pinned order; a mean divides that sum by the count |
 | `F.softmax` (the router) | f32: the maximum subtracted, `exp`, the normaliser in the pinned order, each term divided by it |
 | `torch.topk`, `select_topk_indices` | the largest values, ties to the lower index (a stable descending sort) |
-| `torch.rsqrt` | `1 / sqrt(x)`, two correctly rounded f32 operations |
+| `torch.sqrt`, `Tensor.sqrt` (f32; BF16 through f32) | correctly rounded: an f64 candidate corrected by exact comparison with the squared midpoints to its f32 neighbours. PyTorch's own runs through MKL on x86, which is not correctly rounded and differs by CPU |
+| `torch.rsqrt`, `Tensor.rsqrt` | `1 / sqrt(x)`, two correctly rounded f32 operations |
+| `Tensor.pow`, `Tensor.__pow__` (float) | the exponent 2 only, as `x · x` |
 | `Tensor.exp`, `sigmoid`, `F.silu`, `F.softplus` | f64 from `det_exp` / `det_ln`, rounded to f32 (then to the input dtype); softplus is `x` above 20 |
 | `Tensor.cos`, `Tensor.sin` | `det_sin_cos` of the f32 argument in f64, rounded to f32 |
 | `scalar ** tensor` (the RoPE frequencies) | `det_exp(e · det_ln(base))`, rounded to f32 |
 | `eager_attention_forward` | per query and head, over the keys its mask allows (the indexer's selection) in ascending position: scores are pinned-order dots times the scale; minus their maximum, `exp`, normaliser summed left to right, output `Σ (w / Σw) · v`; rounded once to BF16 |
 | `torch_chunk_gated_delta_rule` | replaced by the model code's own `torch_recurrent_gated_delta_rule`, so every token, prefill included, runs the token recurrence |
 
+`det_exp` scales by powers of two built from their bits, as the engine does,
+not through `torch.ldexp` (a multiplication by `pow(2, n)`).
+
 `check_environment()` refuses to run when a package that would replace the
 model code's own PyTorch paths (FLA, the hub `kernels`, `causal_conv1d`) is
-importable.
+importable. `self_test()`, run by `install()`, checks the pinned square roots
+and the scaling against exact references, and the Python float powers the
+model code computes its scales with, and refuses to run on a mismatch.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import math
 import struct
 
 import torch
@@ -46,8 +54,8 @@ _native = {
     "sigmoid": torch.Tensor.sigmoid,
     "cos": torch.Tensor.cos,
     "sin": torch.Tensor.sin,
-    "rsqrt": torch.rsqrt,
     "sqrt": torch.sqrt,
+    "pow": torch.Tensor.pow,
     "linear": F.linear,
     "conv1d": F.conv1d,
     "matmul": torch.matmul,
@@ -79,9 +87,21 @@ def det_exp(x: torch.Tensor) -> torch.Tensor:
     p = torch.full_like(r, _f64_bits(_EXP_COEFFS[13]))
     for c in reversed(_EXP_COEFFS[:13]):
         p = p * r + _f64_bits(c)
-    out = torch.ldexp(p, n.to(torch.int64))
+    out = scale_pow2(p, n.to(torch.int64))
     out = torch.where(tiny, torch.zeros_like(out), out)
     return torch.where(x > 709.782712893384, torch.full_like(out, torch.inf), out)
+
+
+def _pow2(e: torch.Tensor) -> torch.Tensor:
+    """2^e as f64 from its bits, e in [-1022, 1023]."""
+    return ((e + 1023) << 52).view(F64)
+
+
+def scale_pow2(p: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    """`p · 2^n` for n in [-1022, 1024], as the engine's `det_exp` scales."""
+    n = n.clamp(-1022, 1024)
+    hi = n.clamp(max=1023)
+    return p * _pow2(hi) * _pow2(n - hi)
 
 
 LN2_HI = _f64_bits(0x3FE62E42FEE00000)
@@ -180,7 +200,8 @@ def tensor_exp(self):
 
 
 def sigmoid(self):
-    return _float_out(1.0 / (1.0 + det_exp(-self.to(F64))), self)
+    d = 1.0 + det_exp(-self.to(F64))
+    return _float_out(torch.ones_like(d) / d, self)
 
 
 def silu(x, inplace=False):
@@ -198,9 +219,43 @@ def softplus(x, beta=1.0, threshold=20.0):
     return torch.where(x > 20.0, x, v)
 
 
-def rsqrt(x):
+def sqrt32(x: torch.Tensor) -> torch.Tensor:
+    """Correctly rounded f32 square root. The f64 candidate, rounded to f32,
+    is moved one ulp at a time until `x` lies strictly between the squares of
+    the midpoints to its neighbours: a midpoint has 25 significant bits, so its
+    square is exact in f64, and an f32 never equals one."""
     assert x.dtype == F32
-    return 1.0 / _native["sqrt"](x)
+    pos = (x > 0) & (x < torch.inf)
+    x64 = torch.where(pos, x, torch.ones_like(x)).to(F64)
+    y = _native["sqrt"](x64).to(F32)
+    zero, inf = torch.zeros_like(y), torch.full_like(y, torch.inf)
+    for _ in range(8):
+        y64 = y.to(F64)
+        lo = (y64 + torch.nextafter(y, zero).to(F64)) * 0.5
+        hi = (y64 + torch.nextafter(y, inf).to(F64)) * 0.5
+        down, up = x64 < lo * lo, x64 > hi * hi
+        if not bool((down | up).any()):
+            special = torch.where((x == 0) | (x == torch.inf), x, torch.full_like(x, torch.nan))
+            return torch.where(pos, y, special)
+        y = torch.where(down, torch.nextafter(y, zero), torch.where(up, torch.nextafter(y, inf), y))
+    raise AssertionError("sqrt32 did not converge")
+
+
+def sqrt(x):
+    if x.dtype == BF16:
+        return sqrt32(x.to(F32)).to(BF16)
+    return sqrt32(x)
+
+
+def rsqrt(x):
+    return torch.ones_like(x) / sqrt32(x)
+
+
+def tensor_pow(self, exponent):
+    if not self.is_floating_point():
+        return _native["pow"](self, exponent)
+    assert isinstance(exponent, (int, float)) and exponent == 2, "a power the pins do not cover"
+    return self * self
 
 
 def tensor_cos(self):
@@ -397,6 +452,71 @@ def batched_matmul(x, weight, weight_scale_inv, block_size=None, expert_ids=None
     return out
 
 
+def _f32(v: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", v))[0]
+
+
+def _sqrt_cases() -> torch.Tensor:
+    """f32 inputs whose square roots lie nearest a rounding boundary, with
+    subnormals, binade edges and random bit patterns."""
+    g = torch.Generator().manual_seed(0)
+    y = torch.randint(0x00800000, 0x5F7FFFFF, (40000,), generator=g, dtype=torch.int32).view(F32)
+    mid = (y.to(F64) + torch.nextafter(y, torch.full_like(y, torch.inf)).to(F64)) * 0.5
+    near = (mid * mid).to(F32)
+    near = near[torch.isfinite(near) & (near > 0)]
+    up, down = torch.full_like(near, torch.inf), torch.zeros_like(near)
+    edges = torch.tensor([2.0**e for e in range(-149, 128)], dtype=F32)
+    squares = torch.arange(1, 4097, dtype=F32) ** 2
+    rand = torch.randint(1, 0x7F800000, (40000,), generator=g, dtype=torch.int32).view(F32)
+    sub = torch.randint(1, 0x00800000, (4000,), generator=g, dtype=torch.int32).view(F32)
+    around = torch.cat([edges, squares])
+    x = torch.cat([near, torch.nextafter(near, up), torch.nextafter(near, down), around,
+                   torch.nextafter(around, around * 2), torch.nextafter(around, around * 0), rand, sub,
+                   torch.tensor([torch.finfo(F32).max, torch.finfo(F32).tiny])])
+    return x[(x > 0) & (x < torch.inf)]
+
+
+def _half_powers_exact(d: int) -> bool:
+    """Python's `d ** 0.5` and `d ** -0.5` are correctly rounded."""
+    from fractions import Fraction
+
+    def between(y: float, inside) -> bool:
+        lo, hi = ((Fraction(y) + Fraction(math.nextafter(y, t))) / 2 for t in (0.0, math.inf))
+        return inside(lo) < 0 < inside(hi)
+
+    return between(d**0.5, lambda m: m * m - d) and between(d**-0.5, lambda m: m * m * d - 1)
+
+
+def self_test() -> None:
+    """Refuse to run unless the pinned square roots and the `det_exp` scaling
+    equal exact references here, and Python's `d ** 0.5` and `d ** -0.5`, from
+    which the model code takes its scales, are correctly rounded for the
+    power-of-two dimensions it takes them of (the C library's `pow` is not
+    for every integer)."""
+    x = _sqrt_cases()
+    ref = [_f32(math.sqrt(v)) for v in x.tolist()]  # f64 then f32: innocuous double rounding
+    got = sqrt(x).tolist()
+    bad = sum(a != b for a, b in zip(got, ref))
+    assert bad == 0, f"sqrt: {bad} of {len(ref)} not correctly rounded"
+    inv = [_f32(1.0 / r) for r in ref]
+    bad = sum(a != b for a, b in zip(rsqrt(x).tolist(), inv))
+    assert bad == 0, f"rsqrt: {bad} of {len(inv)} differ from 1 / sqrt"
+    special = torch.tensor([0.0, -0.0, torch.inf, -1.0, -torch.inf, torch.nan])
+    s = sqrt(special)
+    assert s[:3].tolist() == [0.0, -0.0, torch.inf] and math.copysign(1, s[1]) < 0 and bool(s[3:].isnan().all())
+    b = torch.randint(0, 0x7F80, (20000,), generator=torch.Generator().manual_seed(1), dtype=torch.int16).view(BF16)
+    bad = int((sqrt(b) != torch.tensor([_f32(math.sqrt(v)) for v in b.float().tolist()]).to(BF16)).sum())
+    assert bad == 0, f"BF16 sqrt: {bad} not correctly rounded"
+    g = torch.Generator().manual_seed(2)
+    p = torch.rand(20000, generator=g, dtype=F64) * 0.5 + 0.5
+    n = torch.randint(-1022, 1025, (20000,), generator=g)
+    want = [math.ldexp(a, k) for a, k in zip(p.tolist(), n.tolist())]
+    bad = sum(a != b for a, b in zip(scale_pow2(p, n).tolist(), want))
+    assert bad == 0, f"scale_pow2: {bad} differ from ldexp"
+    bad = [d for d in (2**k for k in range(21)) if not _half_powers_exact(d)]
+    assert not bad, f"d ** ±0.5 not correctly rounded for d in {bad}"
+
+
 def check_environment() -> None:
     for name in ("fla", "kernels", "causal_conv1d"):
         if importlib.util.find_spec(name) is not None:
@@ -407,6 +527,7 @@ def install() -> None:
     """Pin the operations listed in the module docstring, process-wide. Call
     before building a model: RoPE frequencies are computed at construction."""
     check_environment()
+    self_test()
     from types import SimpleNamespace
 
     from transformers.integrations import finegrained_fp8
@@ -418,7 +539,12 @@ def install() -> None:
     F.softplus = softplus
     F.softmax = softmax
     torch.sigmoid = sigmoid
+    torch.sqrt = sqrt
     torch.rsqrt = rsqrt
+    torch.Tensor.sqrt = sqrt
+    torch.Tensor.rsqrt = rsqrt
+    torch.Tensor.pow = tensor_pow
+    torch.Tensor.__pow__ = tensor_pow
     torch.matmul = matmul
     torch.topk = topk
     torch.Tensor.sigmoid = sigmoid
