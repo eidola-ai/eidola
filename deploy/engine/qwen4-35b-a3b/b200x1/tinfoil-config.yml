@@ -33,9 +33,8 @@
 # 2,510,000 positions of KV (eidola-common's
 # `qwen4_fits_one_b200_at_256_seats`). A request slot holds
 # 1 GiB of host memory, so 256 of them and the 64 GiB host tier need the VM's
-# 336 GiB. A step drafts only while its decode rows' contexts sum to at most
-# 131,072 positions, past which its drafts cost more time than they save
-# (the architecture notes, "Drafting and context").
+# 336 GiB. Every step drafts: a limit on the context a step drafts at
+# gained nothing measurable (the architecture notes, "Drafting and context").
 #
 # Platform release 0.15.6+gpu was rebuilt from source on 2026-12-04 and every
 # published file was byte-identical (docs/contributing/
@@ -86,7 +85,6 @@ containers:
       - ENGINE_MAX_BATCHED_TOKENS: "2048"
       - ENGINE_MAX_PREFILL_CHUNK: "256"
       - ENGINE_DRAFT_TOKENS: "3"
-      - ENGINE_DRAFT_CONTEXT_LIMIT: "131072"
       - ENGINE_MAX_REQUESTS: "256"
       - ENGINE_PREFIX_CACHE: "true"
       - ENGINE_CACHE_IDLE_TTL_SECS: "900"
