@@ -764,7 +764,7 @@ fn the_mma_probe_spans_both_tensor_core_paths() {
 /// Qwen4's build of the f32 BF16 GEMM carries, beside its entry (which prefetches each
 /// CTA's weight before the grid-dependency wait), the same kernel without the prefetch,
 /// for the tests and the bench; the shared build is the one entry, as Qwen3.8 and MiMo
-/// load it.
+/// load it. The swapped BF16 build carries its two outputs' instances.
 #[test]
 fn the_qwen4_bf16_build_carries_its_unprefetched_entry() {
     let manifest = Manifest::embedded();
@@ -781,6 +781,13 @@ fn the_qwen4_bf16_build_carries_its_unprefetched_entry() {
             (
                 "cutlass_bf16_gemm_bf16out",
                 &["eidola_cutlass_bf16_gemm_bf16"][..],
+            ),
+            (
+                "qwen4_cutlass_bf16_swap",
+                &[
+                    "eidola_cutlass_bf16_swap16_bf16",
+                    "eidola_cutlass_bf16_swap16_f32",
+                ][..],
             ),
         ] {
             let cubin = manifest.cubin(name, arch).expect("cubin");
@@ -804,6 +811,7 @@ fn dependent_launches_wait_on_their_grids() {
             "qwen4_moe",
             "qwen4_index",
             "qwen4_cutlass_bf16_gemm",
+            "qwen4_cutlass_bf16_swap",
             "cutlass_bf16_gemm_bf16out",
             "cutlass_fp8_blockwise_grouped",
         ] {
@@ -828,6 +836,7 @@ fn dependent_launches_wait_on_their_grids() {
         }
         for name in [
             "qwen4_cutlass_bf16_gemm",
+            "qwen4_cutlass_bf16_swap",
             "cutlass_bf16_gemm_bf16out",
             "cutlass_fp8_blockwise_grouped",
         ] {

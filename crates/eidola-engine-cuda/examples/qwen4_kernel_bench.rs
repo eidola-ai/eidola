@@ -74,7 +74,7 @@ use eidola_engine_cuda::qwen4::abi::{
     QuantGatherParams, RouteParams,
 };
 use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_UNPREFETCHED_ENTRY};
-use eidola_engine_cuda::qwen4::cutlass::{ExpertGemm, bf16_kind, groups_params};
+use eidola_engine_cuda::qwen4::cutlass::{ExpertGemm, bf16_instance, bf16_kind, groups_params};
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
@@ -584,8 +584,9 @@ const Q4_ROWS: [u32; 3] = [1, 64, 256];
 /// - `q4_gemm_bf16`: each BF16 projection shape of a layer on its fast form, at 1 to 256
 ///   rows (and 64 and 1 again at the end, `"order"`), 80 launches a graph cycling
 ///   through 320 MB of weight copies, so that no launch finds its weight in cache.
-///   With each, the CTAs CUTLASS's 128 × 128 tile gives the shape and the weight's
-///   read at the copy bandwidth (`roofline_us`, 6.5 TB/s).
+///   With each, the instance it ran on (`"instance"`: up to 16 rows the swapped one),
+///   the CTAs CUTLASS's 128 × 128 tile gives the shape and the weight's read at the
+///   copy bandwidth (`roofline_us`, 6.5 TB/s).
 fn qwen4_kernels(dir: &KernelDir, it: u32) {
     let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
         .unwrap_or_else(|e| fail(e));
@@ -867,8 +868,9 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
                 ok(unsafe { q4.q4_gemm_bf16(&p, kind) });
             });
             let ctas = n.div_ceil(128) * rows.div_ceil(128) * splits;
+            let instance = bf16_instance(kind, n, rows);
             println!(
-                "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"rows\":{rows},\"order\":{order},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
+                "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"instance\":\"{instance:?}\",\"rows\":{rows},\"order\":{order},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
                 w_bytes as f64 / 6.5e6
             );
         }

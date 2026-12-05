@@ -9,7 +9,9 @@
 //!   of the f32 instance, launched dependent, gives the shared one's bytes, unsplit and
 //!   split, both its entry that prefetches each CTA's weight before the grid-dependency
 //!   wait and its entry without the prefetch (the BF16-output instance, which prefetches
-//!   too, is held to the rounded f32 values above).
+//!   too, is held to the rounded f32 values above); and at up to 16 rows the swapped
+//!   instances the fast profile runs there give those same bytes: BF16 out, the f32
+//!   product unsplit, and each split's parts.
 //! - `fast_moe_configs_agree`: over routings with one row in an expert, 300 rows in one
 //!   expert, empty experts and every count of rows sharing a tile, the grouped FP8 GEMM
 //!   gives each routed row the bits the dense swapped GEMM (32-row tile) gives that row
@@ -31,7 +33,7 @@ use cudarc::driver::CudaSlice;
 use eidola_engine_cuda::bf16;
 use eidola_engine_cuda::launch::dptr;
 use eidola_engine_cuda::mimo::engine_ops::{expert_placement, psum_rows};
-use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind, SwapTile};
+use eidola_engine_cuda::mimo::gemm::{BF16_SWAP_ROWS, Gemm, GemmArgs, GemmKind, SwapTile};
 use eidola_engine_cuda::mimo::gemm_grouped::{
     GROUPED_KERNEL, Group, GroupArray, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
 };
@@ -39,7 +41,7 @@ use eidola_engine_cuda::mimo::support::EXPERTS;
 use eidola_engine_cuda::qwen4::abi::{
     GatherGroupsParams, MoeGroupsParams, QuantGatherParams, STATUS_BAD_GROUPS,
 };
-use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_UNPREFETCHED_ENTRY};
+use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_SWAP_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::{
     EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind, counts_of_ends, groups_params,
 };
@@ -907,6 +909,14 @@ fn fast_bf16_configs_agree() {
             &module(gpu, &su.dir, "cutlass_bf16_gemm_bf16out", arch),
         )
         .unwrap();
+        // The swapped instances, as the fast profile launches them.
+        let swap_module = module(gpu, &su.dir, BF16_SWAP_IMAGE, arch);
+        let swap_out =
+            Gemm::dependent_from_module(GemmKind::Bf16Swap, &swap_module, BF16_SWAP_IMAGE).unwrap();
+        let swap_split =
+            Gemm::dependent_from_module(GemmKind::Bf16SwapSplit(1), &swap_module, BF16_SWAP_IMAGE)
+                .unwrap();
+        let swapped = |rows: usize| rows <= BF16_SWAP_ROWS as usize;
         let mut g = Lcg(0xb16);
         let rows_max = 300usize;
         // Rows alone and in batches, at several offsets into the 300.
@@ -917,6 +927,7 @@ fn fast_bf16_configs_agree() {
             (3, 77),
             (37, 150),
             (128, 1),
+            (16, 40),
         ];
         let mut checked = 0usize;
         // The f32 GEMM of rows `0..rows_max` of `a` against `b` (`[n, k]`, BF16): its
@@ -983,10 +994,8 @@ fn fast_bf16_configs_agree() {
             let mut mem = Mem::new(gpu);
             let a = bits(&g.bf16s(rows_max * ku, 2.0));
             let b = bits(&g.bf16s(nu * ku, 0.05));
-            let want: Vec<u16> = f32_ref(&mut mem, &a, &b, nu, ku)
-                .into_iter()
-                .map(bf16::from_f32)
-                .collect();
+            let want_f32 = f32_ref(&mut mem, &a, &b, nu, ku);
+            let want: Vec<u16> = want_f32.iter().copied().map(bf16::from_f32).collect();
             let (_, a_addr) = mem.put(&le(&a, u16::to_le_bytes));
             let (_, b_addr) = mem.put(&le(&b, u16::to_le_bytes));
             for &(rows, first) in &runs {
@@ -1010,6 +1019,33 @@ fn fast_bf16_configs_agree() {
                     &le(&want[first * nu..(first + rows) * nu], u16::to_le_bytes),
                 );
                 checked += 1;
+                if !swapped(rows) {
+                    continue;
+                }
+                let (s_i, s_addr) = mem.put(&vec![SENTINEL; rows * nu * 2]);
+                // SAFETY: as above, into a buffer of its own.
+                unsafe { swap_out.launch(gpu, &GemmArgs { d: s_addr, ..args }) }.unwrap();
+                same(
+                    &format!(
+                        "{arch:?} swapped BF16 out {n}x{k}: rows {first}..{}",
+                        first + rows
+                    ),
+                    &mem.read(s_i),
+                    &le(&want[first * nu..(first + rows) * nu], u16::to_le_bytes),
+                );
+                let (f_i, f_addr) = mem.put(&vec![SENTINEL; rows * nu * 4]);
+                // SAFETY: as above, `rows · n` f32 outputs.
+                unsafe { swap_split.launch_splits(gpu, 1, &GemmArgs { d: f_addr, ..args }) }
+                    .unwrap();
+                same(
+                    &format!(
+                        "{arch:?} swapped f32 {n}x{k}: rows {first}..{}",
+                        first + rows
+                    ),
+                    &mem.read(f_i),
+                    &le(&want_f32[first * nu..(first + rows) * nu], f32::to_le_bytes),
+                );
+                checked += 2;
             }
         }
         for ((n, k), splits) in SPLIT_SHAPES {
@@ -1060,6 +1096,20 @@ fn fast_bf16_configs_agree() {
                 }
                 .unwrap();
                 assert_eq!(mem.read(own_i), mem.read(d_i), "Qwen4's split build");
+                if swapped(rows) {
+                    let (s_i, s_addr) = mem.put(&vec![SENTINEL; s * rows * nu * 4]);
+                    // SAFETY: as above, into a buffer of its own.
+                    unsafe {
+                        swap_split.launch_splits(gpu, splits, &GemmArgs { d: s_addr, ..args })
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        mem.read(s_i),
+                        mem.read(d_i),
+                        "the swapped split, {rows} rows"
+                    );
+                    checked += 1;
+                }
                 let want: Vec<f32> = parts
                     .iter()
                     .flat_map(|p| p[first * nu..(first + rows) * nu].to_vec())

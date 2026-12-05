@@ -3,7 +3,7 @@
 //! exact profile runs ([`open`]).
 
 use super::abi::*;
-use super::cutlass::{ExpertGemmArgs, PermuteArgs, gemm_args};
+use super::cutlass::{ExpertGemmArgs, PermuteArgs, bf16_instance, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Ops};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
@@ -26,12 +26,15 @@ pub struct Images {
     fast: Option<Fast>,
 }
 
-/// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K;
-/// the grouped FP8 expert GEMM and MiMo's placement of routed pairs.
+/// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
+/// each also swapped for few rows; the grouped FP8 expert GEMM and MiMo's placement of
+/// routed pairs.
 struct Fast {
     bf16: Gemm,
     bf16_out: Gemm,
     bf16_split: Gemm,
+    swap: Gemm,
+    swap_split: Gemm,
     grouped: GroupedGemm,
     permute: EngineOps,
     _modules: Vec<KernelModule>,
@@ -47,15 +50,21 @@ pub const BF16_IMAGE: &str = "qwen4_cutlass_bf16_gemm";
 /// the prefetching entry and the kernel bench times the two side by side.
 pub const BF16_UNPREFETCHED_ENTRY: &str = "eidola_cutlass_bf16_gemm_f32_unprefetched";
 
+/// Qwen4's swapped BF16 GEMMs ([`GemmKind::Bf16Swap`], [`GemmKind::Bf16SwapSplit`]),
+/// which the fast profile's BF16 projections run on at up to 16 rows
+/// ([`bf16_instance`]).
+pub const BF16_SWAP_IMAGE: &str = "qwen4_cutlass_bf16_swap";
+
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
-pub const DEPENDENT_IMAGES: [&str; 6] = [
+pub const DEPENDENT_IMAGES: [&str; 7] = [
     "qwen4_ops",
     "qwen4_moe",
     "qwen4_index",
     BF16_IMAGE,
     "cutlass_bf16_gemm_bf16out",
     "cutlass_fp8_blockwise_grouped",
+    BF16_SWAP_IMAGE,
 ];
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
@@ -74,6 +83,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
         QwenProfile::Fast => {
             let f32_out = KernelModule::load(gpu, dir, BF16_IMAGE)?;
             let bf16_out = KernelModule::load(gpu, dir, GemmKind::Bf16Out.kernel().0)?;
+            let swap = KernelModule::load(gpu, dir, BF16_SWAP_IMAGE)?;
             let grouped = KernelModule::load(gpu, dir, GROUPED_KERNEL.0)?;
             let dep = |kind: GemmKind, m: &KernelModule, image: &str| {
                 Gemm::dependent_from_module(kind, m, image)
@@ -82,9 +92,11 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 bf16: dep(GemmKind::Bf16, &f32_out, BF16_IMAGE)?,
                 bf16_out: dep(GemmKind::Bf16Out, &bf16_out, GemmKind::Bf16Out.kernel().0)?,
                 bf16_split: dep(GemmKind::Bf16Split(1), &f32_out, BF16_IMAGE)?,
+                swap: dep(GemmKind::Bf16Swap, &swap, BF16_SWAP_IMAGE)?,
+                swap_split: dep(GemmKind::Bf16SwapSplit(1), &swap, BF16_SWAP_IMAGE)?,
                 grouped: GroupedGemm::from_module(&grouped)?,
                 permute: EngineOps::load(gpu, dir)?,
-                _modules: vec![f32_out, bf16_out, grouped],
+                _modules: vec![f32_out, bf16_out, swap, grouped],
             })
         }
     };
@@ -192,6 +204,9 @@ impl Qwen4Kernels for CudaDevice {
         if p.rows == 0 {
             return Ok(());
         }
+        // The form's arguments, checked whichever instance runs it.
+        gemm_args(p, kind)?;
+        let kind = bf16_instance(kind, p.n, p.rows);
         let a = gemm_args(p, kind)?;
         let f = fast(self)?;
         // SAFETY: the caller's rows, weight and outputs, dense (checked).
@@ -200,6 +215,8 @@ impl Qwen4Kernels for CudaDevice {
                 GemmKind::Bf16 => f.bf16.launch(self.gpu(), &a),
                 GemmKind::Bf16Out => f.bf16_out.launch(self.gpu(), &a),
                 GemmKind::Bf16Split(s) => f.bf16_split.launch_splits(self.gpu(), s, &a),
+                GemmKind::Bf16Swap => f.swap.launch(self.gpu(), &a),
+                GemmKind::Bf16SwapSplit(s) => f.swap_split.launch_splits(self.gpu(), s, &a),
                 _ => Err(CudaError::new("not a BF16 GEMM")),
             }
         }
@@ -293,5 +310,7 @@ mod tests {
         }
         assert_eq!(GROUPED_KERNEL.0, DEPENDENT_IMAGES[5]);
         assert_eq!(GemmKind::Bf16Out.kernel().0, DEPENDENT_IMAGES[4]);
+        assert_eq!(GemmKind::Bf16Swap.kernel().0, DEPENDENT_IMAGES[6]);
+        assert_eq!(GemmKind::Bf16SwapSplit(4).kernel().0, DEPENDENT_IMAGES[6]);
     }
 }

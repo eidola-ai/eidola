@@ -269,6 +269,8 @@ impl CudaDevice {
             GemmKind::Bf16
             | GemmKind::Bf16Out
             | GemmKind::Bf16Split(_)
+            | GemmKind::Bf16Swap
+            | GemmKind::Bf16SwapSplit(_)
             | GemmKind::Fp8Split(..) => {
                 return Err(CudaError::new("not an unsplit FP8 GEMM"));
             }

@@ -4,7 +4,7 @@
 
 use super::abi::{GROUP_GEMMS_MAX, GroupGemm, MoeGroupsParams};
 use super::kernels::moe_groups_grid;
-use crate::mimo::gemm::{GemmArgs, GemmKind};
+use crate::mimo::gemm::{BF16_SWAP_ROWS, GemmArgs, GemmKind};
 use crate::mimo::gemm_grouped::Group;
 use crate::qwen::abi::LinearParams;
 use crate::{CudaError, Result};
@@ -34,14 +34,30 @@ pub fn bf16_kind_in(splits: &[((u32, u32), u32)], n: u32, k: u32) -> GemmKind {
     }
 }
 
+/// The instance a BF16 GEMM of form `kind` runs on at `rows` rows: up to
+/// [`BF16_SWAP_ROWS`] the swapped instance of the same output (whose every element's
+/// bits are the unswapped one's) when it takes the shape, else `kind`'s own.
+pub fn bf16_instance(kind: GemmKind, n: u32, rows: u32) -> GemmKind {
+    if rows > BF16_SWAP_ROWS {
+        return kind;
+    }
+    match kind {
+        GemmKind::Bf16Out if n.is_multiple_of(8) => GemmKind::Bf16Swap,
+        GemmKind::Bf16 => GemmKind::Bf16SwapSplit(1),
+        GemmKind::Bf16Split(s) => GemmKind::Bf16SwapSplit(s),
+        k => k,
+    }
+}
+
 /// The GEMM arguments of the fast BF16 linear `p` on the form `kind`
 /// ([`crate::qwen4::device::Qwen4Kernels::q4_gemm_bf16`]), refused unless its rows are
-/// dense, its output is the form's (BF16 rows for [`GemmKind::Bf16Out`], f32 for
-/// [`GemmKind::Bf16`] and the split's parts) and CUTLASS accepts the shape.
+/// dense, its output is the form's (BF16 rows for [`GemmKind::Bf16Out`] and
+/// [`GemmKind::Bf16Swap`], f32 for [`GemmKind::Bf16`] and the splits' parts) and
+/// CUTLASS accepts the shape.
 pub fn gemm_args(p: &LinearParams, kind: GemmKind) -> Result<GemmArgs> {
     let f32_out = match kind {
-        GemmKind::Bf16Out => false,
-        GemmKind::Bf16 | GemmKind::Bf16Split(_) => true,
+        GemmKind::Bf16Out | GemmKind::Bf16Swap => false,
+        GemmKind::Bf16 | GemmKind::Bf16Split(_) | GemmKind::Bf16SwapSplit(_) => true,
         k => return Err(CudaError::new(format!("{k:?} is not a BF16 GEMM"))),
     };
     if p.x_stride != p.k || p.out_stride != p.n || (p.out_f32 != 0) != f32_out {
