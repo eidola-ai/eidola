@@ -214,7 +214,9 @@ impl Qwen4Kernels for CudaDevice {
     /// grouped GEMM.
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
         let f = fast(self)?;
-        let p = groups_params(&[(g.gemm, g.arrays)], g.ends, g.status, g.num_experts)?;
+        let mut gemms = vec![(g.gemm, g.arrays)];
+        gemms.extend(g.then);
+        let p = groups_params(&gemms, g.ends, g.status, g.num_experts)?;
         let args = GroupedArgs {
             groups: g.num_experts,
             arrays: g.arrays,
@@ -223,7 +225,9 @@ impl Qwen4Kernels for CudaDevice {
         // SAFETY: the caller's arrays scratch holds `num_experts` groups' arrays; the
         // groups name the caller's operands over their placed rows.
         unsafe {
-            images(self)?.moe.moe_groups(self.gpu(), &p)?;
+            if !g.written {
+                images(self)?.moe.moe_groups(self.gpu(), &p)?;
+            }
             f.grouped.launch(self.gpu(), &args)
         }
     }

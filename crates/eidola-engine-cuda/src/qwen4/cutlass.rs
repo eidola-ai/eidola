@@ -143,6 +143,11 @@ pub struct PermuteArgs {
 /// the groups the placement's expert ends (`ends`, [`PermuteArgs`]) describe for the
 /// first `num_experts` experts, the status word, and the GPU's group arrays
 /// (`GroupArrays::bytes` for `num_experts` groups) and workspace (`workspace_bytes`).
+///
+/// The arrays are written by the launch before the GEMM's (`eidola_qwen4_moe_groups`),
+/// with those of `then`, a later GEMM over the same groups, alongside; a GEMM whose
+/// arrays an earlier one wrote so (`written`) launches the GEMM alone. Arrays name
+/// operands, never read them, so they may be written before the operands are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertGemmArgs {
     pub gemm: ExpertGemm,
@@ -151,6 +156,8 @@ pub struct ExpertGemmArgs {
     pub status: u64,
     pub arrays: u64,
     pub workspace: u64,
+    pub then: Option<(ExpertGemm, u64)>,
+    pub written: bool,
 }
 
 /// Each expert's row count from the placement's end rows: expert `e`'s run starts at

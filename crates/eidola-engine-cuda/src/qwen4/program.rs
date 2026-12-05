@@ -418,10 +418,13 @@ pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize)
         (B::RowOf, if p.fast { r * d.top_k as usize * 4 } else { 0 }),
         (B::Ends, if p.fast { EXPERTS * 4 } else { 0 }),
         (B::Place, if p.fast { PERMUTE_SCRATCH_WORDS * 4 } else { 0 }),
+        // The gate and up GEMM's arrays, then the down's.
         (
             B::Groups,
             if p.fast {
-                GroupArrays { groups: d.experts }.bytes()
+                2 * GroupArrays { groups: d.experts }
+                    .bytes()
+                    .next_multiple_of(256)
             } else {
                 0
             },
@@ -1279,7 +1282,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 m_pad,
                 reserved: 0,
             })?;
-            self.experts(&w.gate_up, row_of, self.s(B::Gu), pairs, m_pad)?;
+            // The down GEMM's arrays are written with the gate and up's.
+            let down = Some((&w.down, self.s(B::Ey)));
+            self.experts(&w.gate_up, row_of, self.s(B::Gu), pairs, m_pad, down, false)?;
             self.dev.q4_swiglu_quant(&SwigluQuantParams {
                 gu: self.s(B::Gu),
                 row_of,
@@ -1291,7 +1296,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 gu_stride: 2 * d.inter,
                 m_pad,
             })?;
-            self.experts(&w.down, row_of, self.s(B::Ey), pairs, m_pad)?;
+            self.experts(&w.down, row_of, self.s(B::Ey), pairs, m_pad, None, true)?;
             self.dev.gate(&GateParams {
                 a: proj + u64::from(e + si) * 2,
                 g: proj + u64::from(e) * 2,
@@ -1336,12 +1341,15 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     /// One expert GEMM over the pairs' rows of `Codes` (scales `Scales`) into `out`:
-    /// pair by pair (exact), or grouped over the placement's expert runs (fast).
+    /// pair by pair (exact), or grouped over the placement's expert runs (fast). In the
+    /// fast profile its group arrays are the first of `Groups`, written with those of
+    /// `then` (the second) by its launch; or (`second`) the second, already written.
     ///
     /// # Safety
     ///
-    /// `row_of` holds the step's `pairs` rows below `m_pad`, and `out` `m_pad` rows of
-    /// the weight's `n`.
+    /// `row_of` holds the step's `pairs` rows below `m_pad`, and `out` (and `then`'s)
+    /// `m_pad` rows of the weight's `n`.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn experts(
         &self,
         w: &ExpertsW,
@@ -1349,10 +1357,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         out: u64,
         pairs: u32,
         m_pad: u32,
+        then: Option<(&ExpertsW, u64)>,
+        second: bool,
     ) -> Result<()> {
         let e = self.dims.experts;
         if self.fast {
-            let gemm = ExpertGemm {
+            let gemm_of = |w: &ExpertsW, out: u64| ExpertGemm {
                 n: w.n,
                 k: w.k,
                 w: w.codes,
@@ -1363,15 +1373,19 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 out,
                 out_stride: w.n,
             };
+            let first = self.s(B::Groups);
+            let next = first + GroupArrays { groups: e }.bytes().next_multiple_of(256) as u64;
             // SAFETY: the caller's rows; the arrays and workspace are the step's.
             return unsafe {
                 self.dev.q4_expert_gemm(&ExpertGemmArgs {
-                    gemm,
+                    gemm: gemm_of(w, out),
                     ends: self.s(B::Ends),
                     num_experts: e,
                     status: self.status_addr(),
-                    arrays: self.s(B::Groups),
+                    arrays: if second { next } else { first },
                     workspace: self.s(B::Gws),
+                    then: then.map(|(w, out)| (gemm_of(w, out), next)),
+                    written: second,
                 })
             };
         }
