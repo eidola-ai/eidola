@@ -46,14 +46,17 @@ impl Grow {
         })
     }
 
-    fn ensure<D: DeviceMemory + ?Sized>(&mut self, dev: &D, bytes: usize) -> Result<()> {
+    /// Grows the buffer to hold `bytes`, zeroing the one it replaces; whether it grew (a
+    /// new buffer holds zeros).
+    fn ensure<D: DeviceMemory + ?Sized>(&mut self, dev: &D, bytes: usize) -> Result<bool> {
         if self.a.bytes < bytes {
             // SAFETY: the whole of the old buffer.
             unsafe { dev.zero(self.a.addr, self.a.bytes)? };
             dev.synchronize()?;
             self.a = Alloc::new(dev, bytes.next_power_of_two())?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn addr(&self) -> u64 {
@@ -186,6 +189,9 @@ pub(super) struct Need {
 /// The scratch.
 pub(super) struct Scratch {
     bufs: Vec<Grow>,
+    /// Whether [`B::Ones`] holds its ones: not on a new buffer nor after an idle scrub,
+    /// which zero it like every other.
+    ones: bool,
 }
 
 impl Scratch {
@@ -194,6 +200,7 @@ impl Scratch {
             bufs: (0..BUFFERS)
                 .map(|_| Grow::new(dev))
                 .collect::<Result<_>>()?,
+            ones: false,
         })
     }
 
@@ -203,6 +210,11 @@ impl Scratch {
 
     pub(super) fn ranges(&self) -> Vec<(u64, usize)> {
         self.bufs.iter().map(Grow::range).collect()
+    }
+
+    /// Marks [`B::Ones`] zero, after a scrub of every range.
+    pub(super) fn scrubbed(&mut self) {
+        self.ones = false;
     }
 }
 
@@ -504,16 +516,18 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             (B::Tl, late_words(chunk, lcap) * 4),
         ];
         for (b, bytes) in sizes {
-            let was = self.scratch.bufs[b as usize].addr();
-            self.scratch.bufs[b as usize].ensure(&self.dev, bytes)?;
-            if b == B::Ones && self.scratch.bufs[b as usize].addr() != was {
-                let g = &self.scratch.bufs[b as usize];
-                let ones: Vec<u8> = (0..g.range().1 / 2)
-                    .flat_map(|_| 0x3f80u16.to_le_bytes())
-                    .collect();
-                // SAFETY: the whole buffer.
-                unsafe { self.dev.upload(g.addr(), &ones)? };
+            if self.scratch.bufs[b as usize].ensure(&self.dev, bytes)? && b == B::Ones {
+                self.scratch.ones = false;
             }
+        }
+        if !self.scratch.ones {
+            let g = &self.scratch.bufs[B::Ones as usize];
+            let ones: Vec<u8> = (0..g.range().1 / 2)
+                .flat_map(|_| 0x3f80u16.to_le_bytes())
+                .collect();
+            // SAFETY: the whole buffer.
+            unsafe { self.dev.upload(g.addr(), &ones)? };
+            self.scratch.ones = true;
         }
         Ok(())
     }
@@ -552,6 +566,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     /// Words of `n` from the device at `addr`.
+    /// Row `row` of the drafter head's logits.
+    pub(super) fn drafter_logits(&self, row: usize) -> Result<Vec<f32>> {
+        let vocab = self.dims.vocab as usize;
+        let words = self.read_u32s(self.s(B::Ld) + (row * vocab * 4) as u64, vocab)?;
+        Ok(words.into_iter().map(f32::from_bits).collect())
+    }
+
     pub(super) fn read_u32s(&self, addr: u64, n: usize) -> Result<Vec<u32>> {
         let mut out = vec![0u8; n * 4];
         // SAFETY: the caller's range of a live allocation.

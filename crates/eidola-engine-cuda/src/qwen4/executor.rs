@@ -84,6 +84,19 @@ pub struct Qwen4CudaExecutorConfig {
     pub draft_tokens: u32,
     pub sampleable_vocab_size: u32,
     pub strategy: StateStrategy,
+    /// Records each drafting row's drafts and the drafter's logits each was drawn from
+    /// ([`Qwen4CudaExecutor::take_records`]), for the tests against the reference
+    /// executor's records.
+    pub record: bool,
+}
+
+/// One drafting row of one step (with [`Qwen4CudaExecutorConfig::record`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4DraftRecord {
+    pub slot: Slot,
+    pub drafts: Vec<u32>,
+    /// The drafter's logits each draft was drawn from, one row per draft.
+    pub chain_logits: Vec<Vec<f32>>,
 }
 
 /// The model's dimensions, as the kernels take them.
@@ -195,6 +208,7 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     scratch: Scratch,
     had_rows: bool,
     idle_scrubs: u64,
+    records: Vec<Qwen4DraftRecord>,
 }
 
 fn ex(e: CudaError) -> ExecutorError {
@@ -440,6 +454,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             scratch,
             had_rows: false,
             idle_scrubs: 0,
+            records: Vec::new(),
         })
     }
 
@@ -453,6 +468,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// Rows recorded since the last call.
+    pub fn take_records(&mut self) -> Vec<Qwen4DraftRecord> {
+        std::mem::take(&mut self.records)
     }
 
     /// Bytes of the weights on the device.
@@ -1042,6 +1062,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         // streams at the host positions.
         let dn = n32(nd);
         let mut drafts: Vec<Vec<u32>> = vec![Vec::new(); rows.len()];
+        let mut chain_logits: Vec<Vec<Vec<f32>>> = vec![Vec::new(); nd];
         if drafting {
             if !lead.is_empty() {
                 self.drafter_rows(&lead, dn == 0)?;
@@ -1055,6 +1076,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                         crate::sampler::SampleRow::new(&r.params, r.p() + 1, n32(d))
                     })
                     .collect();
+                if self.cfg.record {
+                    for (d, l) in chain_logits.iter_mut().enumerate() {
+                        l.push(self.drafter_logits(d)?);
+                    }
+                }
                 self.draw(&draws, 0, nd)?;
             }
             let mut keep = Vec::new();
@@ -1103,6 +1129,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                         crate::sampler::SampleRow::new(&r.params, r.p() + 1 + j, row)
                     })
                     .collect();
+                if self.cfg.record {
+                    for (d, &i) in draft_rows.iter().enumerate() {
+                        if rows[i].k > j {
+                            chain_logits[d].push(self.drafter_logits(now[d] as usize)?);
+                        }
+                    }
+                }
                 self.draw(&draws, j as usize, nd)?;
                 prev = now;
             }
@@ -1112,6 +1145,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     drafts[i] = (0..rows[i].k)
                         .map(|j| lanes[(j * dn) as usize + d])
                         .collect();
+                    if self.cfg.record {
+                        self.records.push(Qwen4DraftRecord {
+                            slot: rows[i].slot,
+                            drafts: drafts[i].clone(),
+                            chain_logits: std::mem::take(&mut chain_logits[d]),
+                        });
+                    }
                 }
             }
         }
@@ -1262,6 +1302,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             // SAFETY: ranges of live allocations of this executor.
             unsafe { self.dev.zero(a, n)? };
         }
+        self.scratch.scrubbed();
         self.idle_scrubs += 1;
         self.dev.synchronize()
     }

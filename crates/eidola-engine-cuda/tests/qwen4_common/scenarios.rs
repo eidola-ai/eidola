@@ -89,9 +89,7 @@ pub fn hits_and_pressure<D: Qwen4Device>(make: &dyn Fn() -> D) {
             k: 3,
             strategy: StateStrategy::Live,
         };
-        let mut cpu = cpu_config(&g);
-        cpu.record = tiered;
-        let mut h = Harness::with_configs(make(), cpu, cuda_config(&g), sched(5, true));
+        let mut h = Harness::with_configs(make(), cpu_config(&g), cuda_config(&g), sched(5, true));
         let mut rng = TestRng(7);
         let shared = rng.tokens(14, VOCAB);
         for id in 0..8u64 {
@@ -130,6 +128,35 @@ pub fn hits_and_pressure<D: Qwen4Device>(make: &dyn Fn() -> D) {
                 "the follow-up turn promoted no snapshot"
             );
         }
+    }
+}
+
+/// One executor through several requests, each drafted and flushed (an idle scrub
+/// between them), the first a single token, at one draft (one row a pass from the
+/// start) and at three: every step's drafts and the drafter's logits equal to the
+/// reference executor's, whatever the scratch held before.
+pub fn drafts_across_flushes<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    for k in [1u32, 3] {
+        let mut h = Harness::new(make(), &Geometry::plain(k), sched(256, true));
+        let mut rng = TestRng(57 + u64::from(k));
+        for id in 0..3u64 {
+            let n = if id == 0 { 1 } else { 2 + small(rng.below(6)) };
+            h.run_one(request(
+                id,
+                rng.tokens(n, VOCAB),
+                params(id),
+                6,
+                CacheScope::Private,
+            ));
+            assert!(
+                h.pair().cuda.idle_scrubs() > id,
+                "request {id}: no idle scrub"
+            );
+        }
+        assert!(
+            h.pair().compared_drafts >= 4 * u64::from(k),
+            "{k} drafts: too few drafts compared"
+        );
     }
 }
 

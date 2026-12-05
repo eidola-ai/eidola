@@ -251,7 +251,7 @@ pub fn cpu_config(g: &Geometry) -> Qwen4CpuExecutorConfig {
         buckets: buckets(),
         draft_tokens: g.k,
         sampleable_vocab_size: SAMPLEABLE,
-        record: false,
+        record: true,
     }
 }
 
@@ -268,6 +268,7 @@ pub fn cuda_config(g: &Geometry) -> Qwen4CudaExecutorConfig {
         draft_tokens: g.k,
         sampleable_vocab_size: SAMPLEABLE,
         strategy: g.strategy,
+        record: true,
     }
 }
 
@@ -328,6 +329,9 @@ pub struct Pair<D: Qwen4Device> {
     pub steps: u64,
     pub compared_logits: u64,
     pub compared_images: u64,
+    /// Drafts compared with the reference executor's, each with the drafter's logits it
+    /// was drawn from.
+    pub compared_drafts: u64,
     /// Drafting rows by the tokens they produced (index 1 to `k + 1`).
     pub accepted: [u64; 8],
 }
@@ -363,6 +367,31 @@ impl<D: Qwen4Device> Executor for Pair<D> {
                     "step {n} row {r}: logits of produced token {j}"
                 );
                 self.compared_logits += 1;
+            }
+        }
+        // The drafter's work, which acceptance alone would hide (a rejected draft leaves
+        // the tokens as they were): every drafting row's drafts and the logits each was
+        // drawn from.
+        let want: Vec<_> = self
+            .cpu
+            .take_records()
+            .into_iter()
+            .filter(|r| !r.drafts.is_empty())
+            .collect();
+        let got = self.cuda.take_records();
+        assert_eq!(want.len(), got.len(), "step {n}: drafting rows");
+        for (w, g) in want.iter().zip(&got) {
+            let slot = w.slot;
+            assert_eq!(w.slot, g.slot, "step {n}: drafting rows' order");
+            assert_eq!(w.drafts, g.drafts, "step {n} slot {slot}: drafts");
+            assert_eq!(w.chain_logits.len(), g.chain_logits.len());
+            for (j, (u, v)) in w.chain_logits.iter().zip(&g.chain_logits).enumerate() {
+                assert_eq!(
+                    bits(u),
+                    bits(v),
+                    "step {n} slot {slot}: the drafter's logits for draft {j}"
+                );
+                self.compared_drafts += 1;
             }
         }
         let pool = self.cuda.state_pool_index();
@@ -431,6 +460,7 @@ impl<D: Qwen4Device> Harness<D> {
             steps: 0,
             compared_logits: 0,
             compared_images: 0,
+            compared_drafts: 0,
             accepted: [0; 8],
         };
         Harness {
