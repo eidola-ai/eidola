@@ -69,9 +69,10 @@ use qwen4_common::{Lcg, bits, setup};
 
 // ---- host checks ----
 
-/// The BF16 projections' shapes `(n, k)` with BF16 output, and those whose f32 parts
-/// their consumer sums, with their splits.
-const BF16_OUT_SHAPES: [(u32, u32); 7] = [
+/// The BF16 projections' shapes `(n, k)` with BF16 output (or, the head, f32), and
+/// those whose f32 parts their consumer sums, with their splits: every shape of the
+/// released model's fast BF16 path.
+const BF16_OUT_SHAPES: [(u32, u32); 11] = [
     (12352, 2048),
     (10240, 2048),
     (9856, 2048),
@@ -81,6 +82,14 @@ const BF16_OUT_SHAPES: [(u32, u32); 7] = [
     (1288, 2048),
     // The shared expert's down.
     (2048, 512),
+    // The n-gram injection's key and value (the value's shape also the drafter's two
+    // input projections).
+    (8192, 2048),
+    (2048, 2048),
+    // The final mixer's down, which has no injection rows.
+    (256, 8192),
+    // The head, over the vocabulary.
+    (248_320, 2048),
 ];
 const SPLIT_SHAPES: [((u32, u32), u32); 2] = [((2048, 4096), 4), ((260, 8192), 16)];
 
