@@ -1,0 +1,153 @@
+//! The Qwen4 executor's scenarios against the CPU reference executor (`pair`), generic
+//! over the device: run on the host-compiled kernel bodies (`tests/qwen4_host.rs`) and
+//! on a GPU (`tests/qwen4_tiny.rs`). Each panics on the first disagreement, naming the
+//! step.
+#![allow(dead_code)]
+
+use eidola_engine::engine::CacheScope;
+use eidola_engine::sampling::SamplingParams;
+use eidola_engine_cuda::qwen4::device::Qwen4Device;
+use eidola_engine_cuda::qwen4::executor::StateStrategy;
+
+use super::pair::*;
+
+fn small(x: u64) -> usize {
+    usize::try_from(x).expect("small")
+}
+
+pub fn one_request<D: Qwen4Device>(dev: D) {
+    let mut h = Harness::new(dev, &Geometry::plain(0), sched(256, false));
+    let prompt = TestRng(1).tokens(9, VOCAB);
+    let out = h.run_one(request(
+        1,
+        prompt,
+        SamplingParams::greedy(),
+        6,
+        CacheScope::Private,
+    ));
+    assert_eq!(out.len(), 6);
+    assert!(h.pair().compared_logits >= 6);
+    // The first rowless step after the request scrubbed what its steps left in the
+    // scratch.
+    assert!(h.pair().cuda.idle_scrubs() >= 1, "no idle scrub ran");
+    assert!(h.pair().cuda.scratch_is_zero(), "the idle scrub left data");
+}
+
+/// Mixed requests (private and keyed, every sampling kind) at chunk sizes 1, 3, 4 and
+/// whole, without drafts and with three, under both state strategies: every row's
+/// tokens, logits and stored states equal to the reference executor's.
+pub fn chunkings<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    for (strategy, speculative, chunk) in [
+        (StateStrategy::Live, false, 256),
+        (StateStrategy::Live, false, 3),
+        (StateStrategy::Live, true, 256),
+        (StateStrategy::Live, true, 4),
+        (StateStrategy::Lagging, true, 1),
+        (StateStrategy::Lagging, false, 5),
+    ] {
+        let k = if speculative { 3 } else { 0 };
+        let g = Geometry {
+            strategy,
+            ..Geometry::plain(k)
+        };
+        let mut h = Harness::new(make(), &g, sched(chunk, speculative));
+        let mut rng = TestRng(u64::from(chunk) + 100 * u64::from(speculative));
+        for id in 0..4u64 {
+            let n = 1 + small(rng.below(14));
+            let prompt = rng.tokens(n, VOCAB);
+            let max = 2 + u32::try_from(rng.below(8)).expect("small");
+            let cache = if id % 2 == 0 {
+                CacheScope::Private
+            } else {
+                keyed(u8::try_from(id).expect("small"))
+            };
+            h.submit(request(id, prompt, params(id), max, cache));
+        }
+        h.run();
+        h.flush();
+        let p = h.pair();
+        assert!(p.compared_images > 0, "chunk {chunk}: no state stored");
+        if speculative {
+            assert!(
+                p.accepted[2..].iter().sum::<u64>() > 0,
+                "chunk {chunk}: no draft accepted"
+            );
+        }
+    }
+}
+
+/// Shared prefixes over small pools (hits, preemption, shedding of snapshots), with and
+/// without a host tier, then a follow-up turn hitting a snapshot.
+pub fn hits_and_pressure<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let _guard = super::memlock_guard();
+    for tiered in [false, true] {
+        let g = Geometry {
+            blocks: 40,
+            buffers: 12,
+            host: if tiered { 64 } else { 0 },
+            host_buffers: if tiered { 8 } else { 0 },
+            k: 3,
+            strategy: StateStrategy::Live,
+        };
+        let mut cpu = cpu_config(&g);
+        cpu.record = tiered;
+        let mut h = Harness::with_configs(make(), cpu, cuda_config(&g), sched(5, true));
+        let mut rng = TestRng(7);
+        let shared = rng.tokens(14, VOCAB);
+        for id in 0..8u64 {
+            let mut prompt = shared.clone();
+            let n = 1 + small(rng.below(9));
+            prompt.extend(rng.tokens(n, VOCAB));
+            h.submit(request(
+                id,
+                prompt,
+                params(id),
+                5,
+                keyed(u8::try_from(id % 3).expect("small")),
+            ));
+            if id % 2 == 1 {
+                h.step();
+                h.now += 1;
+            }
+        }
+        h.run();
+        h.flush();
+        let first = h.outputs[&0].clone();
+        let mut turn = shared.clone();
+        turn.extend(first);
+        turn.extend(rng.tokens(3, VOCAB));
+        let mark = h.pair().cpu.transfer_log().len();
+        h.run_one(request(100, turn, SamplingParams::greedy(), 4, keyed(0)));
+        if tiered {
+            let state = h.pair().cuda.state_pool_index();
+            let log = h.pair().cpu.transfer_log();
+            assert!(
+                log[..mark].iter().any(|t| t.1 == state && t.4),
+                "no snapshot demoted to the host tier"
+            );
+            assert!(
+                log[mark..].iter().any(|t| t.1 == state && !t.4),
+                "the follow-up turn promoted no snapshot"
+            );
+        }
+    }
+}
+
+/// Sequences past the indexer's budget (more complete groups than a query selects), so
+/// every sparse-attention row reads a strict selection of its groups, with drafts and
+/// without, prefilled whole and in chunks.
+pub fn past_the_budget<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    for (speculative, chunk) in [(false, 256), (true, 16), (true, 7)] {
+        let k = if speculative { 3 } else { 0 };
+        let mut h = Harness::new(make(), &Geometry::plain(k), sched(chunk, speculative));
+        let mut rng = TestRng(31 + u64::from(chunk));
+        for id in 0..3u64 {
+            let n = 48 + small(rng.below(24));
+            let prompt = rng.tokens(n, VOCAB);
+            h.submit(request(id, prompt, params(id), 12, CacheScope::Private));
+        }
+        h.run();
+        h.flush();
+        assert!(h.pair().compared_logits >= 36);
+    }
+}

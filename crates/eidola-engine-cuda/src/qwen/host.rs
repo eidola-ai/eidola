@@ -70,7 +70,7 @@ impl HostDevice {
         self.mem.live()
     }
 
-    fn run<T>(&self, family: &'static str, p: &T, grid: Result<[u32; 3]>) -> Result<()> {
+    pub(crate) fn run<T>(&self, family: &'static str, p: &T, grid: Result<[u32; 3]>) -> Result<()> {
         self.live()?;
         let g = grid?;
         (self.launch)(family, (p as *const T).cast(), g[0], g[1]);
