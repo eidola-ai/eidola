@@ -53,6 +53,8 @@ impl Run {
 /// profile the FA2 pass's reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ListCaps {
+    /// Groups the rows' page tables cover ([`RungCaps::with_width`]).
+    pub width: u32,
     pub pages: usize,
     pub fa2: Option<PassCaps>,
 }
@@ -91,6 +93,19 @@ pub(super) struct RungCaps {
 }
 
 impl RungCaps {
+    /// `self` with every pass's tables `width` groups wide.
+    pub(super) fn with_width(mut self, width: u32) -> RungCaps {
+        for l in [
+            &mut self.a.list,
+            &mut self.b.list,
+            &mut self.lead.list,
+            &mut self.chain.list,
+        ] {
+            l.width = width;
+        }
+        self
+    }
+
     /// Inert copies the largest padded list may hold, at `group` positions a group.
     pub(super) fn pad(&self, group: usize) -> usize {
         let t = |c: &TargetCaps| {
@@ -255,7 +270,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .filter(|r| r.n() > 0)
             .map(|r| r.start + r.n() - 1)
             .max();
-        (a.width, a.kv_width) = self.pass_widths(last.filter(|_| caps.is_none()));
+        (a.width, a.kv_width) = self.pass_widths(last, caps.map(|c| c.list.width));
         for r in runs {
             let (f, n) = (r.fold(), r.n());
             let page_table = if n > 0 {
@@ -534,7 +549,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             ..AttnAt::default()
         };
         let last = rows.iter().map(|r| r.s).max();
-        (a.width, a.kv_width) = self.pass_widths(last.filter(|_| caps.is_none()));
+        (a.width, a.kv_width) = self.pass_widths(last, caps.map(|c| c.list.width));
         let tw = a.width as usize;
         let mut tables: Option<(Slot, Vec<i32>, Vec<i32>)> = None;
         let (mut rope, mut targets, mut xpos, mut tx, mut ts) =

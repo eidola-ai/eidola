@@ -267,17 +267,23 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     captures: u64,
 }
 
-/// A decode rung: its rows and draft width, what it reserves and needs of the scratch;
-/// once a step has run on it, that step's program (every later step's must equal it but
-/// for its tables' contents), its table and the graphs captured over it (one per run of
-/// launches between the recording executor's read-backs), at the scratch's generation.
+/// A decode rung: its rows and draft width, what it reserves and needs of the scratch
+/// (its tables' width the current step's), and the programs its steps have run.
 struct Rung {
     width: u32,
     rows: u32,
     caps: RungCaps,
     need: Need,
-    ops: Option<Vec<(Op, usize)>>,
-    /// Words of the rung's table, fixed by its first step.
+    progs: Vec<RungProg>,
+}
+
+/// A rung's program at one table width ([`Qwen4CudaExecutor::rung_width`]): that of the
+/// first step at the width (every later step's must equal it but for its tables'
+/// contents), its table's words and the graphs captured over it (one per run of launches
+/// between the recording executor's read-backs), at the scratch's generation.
+struct RungProg {
+    tables: u32,
+    ops: Vec<(Op, usize)>,
     words: usize,
     graphs: Vec<Box<dyn std::any::Any>>,
     generation: u64,
@@ -510,6 +516,7 @@ fn rung_caps_of(
             None
         };
         Ok(ListCaps {
+            width: d.table_width(),
             pages: rows as usize * cap.div_ceil(page_size) as usize,
             fa2,
         })
@@ -1426,10 +1433,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     rows: r,
                     caps,
                     need: self.rung_need(r, w, &caps),
-                    ops: None,
-                    words: 0,
-                    graphs: Vec::new(),
-                    generation: 0,
+                    progs: Vec::new(),
                 });
             }
         }
@@ -1475,26 +1479,32 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         prog: &Program,
         chain_logits: &mut [Vec<Vec<f32>>],
     ) -> Result<()> {
+        let tables = self.rungs[g].caps.a.list.width;
         let rung = &mut self.rungs[g];
-        match &rung.ops {
+        let i = match rung.progs.iter().position(|p| p.tables == tables) {
             None => {
                 debug_assert!(
                     prog.words.len()
                         <= scratch::rung_table_words(&self.dims, &self.cfg, rung.rows, rung.width),
                     "a rung's program past the configuration's bound"
                 );
-                rung.ops = Some(prog.ops.clone());
-                rung.words = prog.words.len();
-                rung.graphs.clear();
+                rung.progs.push(RungProg {
+                    tables,
+                    ops: prog.ops.clone(),
+                    words: prog.words.len(),
+                    graphs: Vec::new(),
+                    generation: 0,
+                });
+                rung.progs.len() - 1
             }
-            Some(ops) if *ops != prog.ops => {
+            Some(i) if rung.progs[i].ops != prog.ops => {
                 self.misfits += 1;
                 self.stats.eager += 1;
                 return self.run_program(prog, chain_logits);
             }
-            Some(_) => {}
-        }
-        if rung.words != prog.words.len() {
+            Some(i) => i,
+        };
+        if rung.progs[i].words != prog.words.len() {
             return Err(CudaError::new(
                 "a rung's program in a table of another size",
             ));
@@ -1508,7 +1518,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             return Err(CudaError::new("a rung's program past the rungs' table"));
         }
         let base = table.addr;
-        // SAFETY: any `u32`'s bytes may be read; the table is the rung's, and the stream
+        // SAFETY: any `u32`'s bytes may be read; the table is the rungs', and the stream
         // has run every launch that read its previous contents before this copy runs.
         unsafe {
             let src =
@@ -1529,8 +1539,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             }
         }
         let generation = self.scratch.generation;
-        if self.rungs[g].graphs.is_empty() || self.rungs[g].generation != generation {
-            self.rungs[g].graphs.clear();
+        let held = &self.rungs[g].progs[i];
+        if held.graphs.is_empty() || held.generation != generation {
             let mut graphs = Vec::new();
             for run in runs.iter().filter(|r| !r.is_empty()) {
                 let this = &*self;
@@ -1542,8 +1552,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 })?;
                 graphs.push(graph);
             }
-            self.rungs[g].graphs = graphs;
-            self.rungs[g].generation = generation;
+            let held = &mut self.rungs[g].progs[i];
+            held.graphs = graphs;
+            held.generation = generation;
             self.captures += 1;
         }
         let records: Vec<&Op> = prog
@@ -1553,12 +1564,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .filter(|op| matches!(op, Op::Record(_)))
             .collect();
         let mut graph = 0;
-        for (i, run) in runs.iter().enumerate() {
+        for (j, run) in runs.iter().enumerate() {
             if !run.is_empty() {
-                self.dev.replay(self.rungs[g].graphs[graph].as_ref())?;
+                self.dev
+                    .replay(self.rungs[g].progs[i].graphs[graph].as_ref())?;
                 graph += 1;
             }
-            if let Some(Op::Record(rows)) = records.get(i) {
+            if let Some(Op::Record(rows)) = records.get(j) {
                 for &(d, row) in rows {
                     chain_logits[d].push(self.drafter_logits(row)?);
                 }
@@ -1591,6 +1603,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             }
             None => rows,
         };
+        if let Some(g) = rung {
+            let k = self.cfg.draft_tokens;
+            let last = rows.iter().map(|r| r.p() + k + 1).max().unwrap_or(0);
+            let width = self.rung_width(last);
+            self.rungs[g].caps = self.rungs[g].caps.with_width(width);
+        }
         let caps = rung.map(|g| self.rungs[g].caps);
         match self.build_and_run(rows, real, rung, caps.as_ref()) {
             Err(e) if rung.is_some() && e.to_string().contains("a rung's ") => {
@@ -2091,10 +2109,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.captures
     }
 
-    /// Rungs holding graphs: [`Qwen4CudaExecutor::graph_captures`] past it counts the
-    /// rungs captured again.
+    /// Rungs' programs holding graphs (one a rung and table width it has met):
+    /// [`Qwen4CudaExecutor::graph_captures`] past it counts those captured again.
     pub fn captured_rungs(&self) -> u64 {
-        self.rungs.iter().filter(|r| !r.graphs.is_empty()).count() as u64
+        self.rungs
+            .iter()
+            .flat_map(|r| &r.progs)
+            .filter(|p| !p.graphs.is_empty())
+            .count() as u64
     }
 
     /// The rungs: `(draft width, rows)`.

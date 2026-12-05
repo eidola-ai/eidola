@@ -73,8 +73,8 @@ fn fast_profile_invariance_on_the_host() {
 
 /// Steady decode steps never drain the device: every table goes up in stream order and
 /// the drafts stay on the device, so the only wait is the read-back's; on the eager path
-/// and replaying graphs alike. A rung's graph is captured once and replayed by every
-/// later step on it.
+/// and replaying graphs alike. A rung's graph is captured once a table width, which
+/// grows with the sequence, and replayed by every later step on it at that width.
 #[test]
 fn steady_decode_steps_do_not_drain_the_device() {
     if let Some(lib) = qwen4_common::library() {
@@ -109,7 +109,12 @@ fn steady_decode_steps_do_not_drain_the_device() {
                 let ex = &h.pair().cuda;
                 if path == DecodePath::Replay {
                     assert!(ex.decode_stats().replay >= 5, "{:?}", ex.decode_stats());
-                    assert_eq!(ex.graph_captures(), 1, "the rung captured again");
+                    assert_eq!(
+                        ex.graph_captures(),
+                        ex.captured_rungs(),
+                        "the rung captured again at a width"
+                    );
+                    assert!(ex.captured_rungs() >= 2, "one table width");
                 }
             });
         }

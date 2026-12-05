@@ -233,6 +233,9 @@ pub(super) const TABLE_ALIGN: usize = 256;
 /// The table ring's least size.
 pub(super) const TABLE_RING_MIN: usize = 1 << 20;
 
+/// The table widths a decode rung's steps take ([`Qwen4CudaExecutor::rung_width`]).
+pub(super) const RUNG_TABLE_WIDTHS: u32 = 6;
+
 /// Rows the sparse attention gathers at once.
 pub(super) const ATTN_CHUNK: usize = 32;
 
@@ -1942,12 +1945,32 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     /// The page tables' and KV tables' widths of a pass whose rows' positions are at most
-    /// `last` (`None`: the configuration's whole context, as a decode rung's tables are):
+    /// `last`: a decode rung's `fixed` groups (its step's [`Self::rung_width`]), else
     /// every group to `last`'s.
-    pub(super) fn pass_widths(&self, last: Option<u32>) -> (u32, u32) {
+    pub(super) fn pass_widths(&self, last: Option<u32>, fixed: Option<u32>) -> (u32, u32) {
         let full = self.dims.table_width();
-        let width = last.map_or(full, |p| (p / self.dims.group + 1).min(full));
+        let width =
+            fixed.unwrap_or_else(|| last.map_or(full, |p| (p / self.dims.group + 1).min(full)));
+        debug_assert!(
+            last.is_none_or(|p| p / self.dims.group < width),
+            "a row past its pass's tables"
+        );
         (width, self.kv_table_width(width))
+    }
+
+    /// The groups a decode rung's tables cover in a step whose positions are at most
+    /// `last`: the least of the whole context halved up to [`RUNG_TABLE_WIDTHS`]` - 1`
+    /// times that holds `last`'s group. Each width a rung meets is captured once.
+    pub(super) fn rung_width(&self, last: u32) -> u32 {
+        let need = last / self.dims.group + 1;
+        let mut width = self.dims.table_width();
+        for _ in 1..RUNG_TABLE_WIDTHS {
+            if width / 2 < need {
+                break;
+            }
+            width /= 2;
+        }
+        width
     }
 
     /// A slot's first `kv_width` KV blocks in `group`, `-1` where none is mapped.
