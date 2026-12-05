@@ -1,23 +1,66 @@
-//! Local, deterministic signing keys for release tests: the release
-//! statement's signer, a transparency log, and a Fulcio CA issuing the CI
-//! workflow an ECDSA P-384 leaf. The human prose keeps its real v0.0.8
-//! signature and log proof. The real chain, signature, digest, SET and
-//! inclusion checks run over all of it.
+//! A local, deterministic attestant, transparency log and Fulcio CA for
+//! release tests. Every human signature (attestation prose and release
+//! statement) is made here, by an attestant holding an ECDSA P-384 and an
+//! ML-DSA-87 key, and the CI workflow's manifest signature comes from an
+//! ECDSA P-384 leaf the local CA issues; all are logged in a throwaway log.
+//! The real chain, signature, digest, SET and inclusion checks run over all
+//! of it.
 #![allow(dead_code)]
+
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePublicKey};
 use eidola_app_core::updater::{ReleaseIndex, ReleasePins};
+use eidola_attestation::attestant_keys::{
+    ATTESTATION_CONTEXT, AttestantKeys, RELEASE_STATEMENT_CONTEXT,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha384};
 
-fn signer() -> SigningKey {
-    SigningKey::from_bytes(&[17; 32])
+/// One signed statement: the Sigstore bundle of the P-384 signature, and
+/// the detached ML-DSA-87 signature.
+pub struct Signed {
+    pub bundle: Vec<u8>,
+    pub ml_dsa: Vec<u8>,
+}
+
+/// The pinned attestant; [`OTHER`] is one no test context pins.
+pub const ATTESTANT: u8 = 17;
+pub const OTHER: u8 = 18;
+
+fn ecdsa_p384(who: u8) -> p384::ecdsa::SigningKey {
+    let mut scalar = [0u8; 48];
+    scalar[47] = who;
+    p384::ecdsa::SigningKey::from_slice(&scalar).unwrap()
+}
+fn ml_dsa(who: u8) -> ml_dsa::SigningKey<ml_dsa::MlDsa87> {
+    ml_dsa::SigningKey::from_seed(&[who; 32].into())
 }
 fn log() -> SigningKey {
     SigningKey::from_bytes(&[29; 32])
 }
-fn der(key: &SigningKey) -> Vec<u8> {
-    key.verifying_key()
+/// Attestant `who`'s P-384 public key, SPKI DER.
+pub fn ecdsa_p384_spki(who: u8) -> Vec<u8> {
+    use p384::pkcs8::EncodePublicKey as _;
+    ecdsa_p384(who)
+        .verifying_key()
+        .to_public_key_der()
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+}
+fn ml_dsa_spki(who: u8) -> Vec<u8> {
+    use ml_dsa::Keypair as _;
+    use ml_dsa::pkcs8::EncodePublicKey as _;
+    ml_dsa(who)
+        .verifying_key()
+        .to_public_key_der()
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+}
+fn log_der() -> Vec<u8> {
+    log()
+        .verifying_key()
         .to_public_key_der()
         .unwrap()
         .as_bytes()
@@ -27,48 +70,122 @@ fn b64(bytes: impl AsRef<[u8]>) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Trust the local release signer, log and Fulcio CA.
+/// The throwaway attestant's pinned keys.
+pub fn attestant() -> AttestantKeys {
+    AttestantKeys::from_spki_der(&ecdsa_p384_spki(ATTESTANT), &ml_dsa_spki(ATTESTANT)).unwrap()
+}
+
+/// `sha256(SPKI DER)` of the throwaway attestant's P-384 key: what its
+/// attestations name.
+pub fn fingerprint() -> String {
+    attestant().ecdsa_p384_fingerprint()
+}
+
+/// Trust the throwaway attestant, log and Fulcio CA.
 pub fn pin(pins: &mut ReleasePins) {
-    pins.trusted_attestant_fingerprints
-        .push(hex::encode(Sha256::digest(der(&signer()))));
-    pins.test_rekor_key = Some(der(&log()));
+    pins.trusted_attestants.push(attestant());
+    pins.test_rekor_key = Some(log_der());
     pins.test_fulcio_root = Some(fulcio_root_der());
 }
 
-pub fn upgrade(index: &mut Value, manifest: &[u8], signature_url: String) {
+/// Raise a release index to the current schema: an artifacts index, a
+/// transition, release signatures at `signature_url` and
+/// `ml_dsa_signature_url`, and each attestation's ML-DSA-87 signature
+/// beside its bundle (`….bundle.json` → `….ml-dsa-87.sig`).
+pub fn upgrade(
+    index: &mut Value,
+    manifest: &[u8],
+    signature_url: String,
+    ml_dsa_signature_url: String,
+) {
     let policy = ReleasePins::embedded().update_policy_sha256;
-    index["schema_version"] = 3.into();
+    index["schema_version"] = eidola_attestation::update_policy::RELEASE_SCHEMA.into();
     index["artifacts"] = json!({});
     index["transition"] = json!({
         "artifact_manifest_sha256": hex::encode(Sha256::digest(manifest)),
         "required_policy_sha256": policy,
         "installed_policy_sha256": policy,
     });
-    index["release_signatures"] = json!([{ "url": signature_url }]);
+    index["release_signatures"] = json!([{
+        "url": signature_url,
+        "ml_dsa_87_signature_url": ml_dsa_signature_url,
+    }]);
+    for attestation in index["human_attestations"].as_array_mut().unwrap() {
+        let bundle_url = attestation["bundle_url"].as_str().unwrap().to_owned();
+        attestation["ml_dsa_87_signature_url"] =
+            bundle_url.replace(".bundle.json", ".ml-dsa-87.sig").into();
+    }
 }
 
-pub fn sign(index: &Value) -> Vec<u8> {
+/// Sign a release index's statement as the pinned attestant.
+pub fn sign(index: &Value) -> Signed {
+    sign_as(ATTESTANT, index)
+}
+
+/// Sign a release index's statement as attestant `who`.
+pub fn sign_as(who: u8, index: &Value) -> Signed {
     let index: ReleaseIndex = serde_json::from_value(index.clone()).unwrap();
     let bytes = eidola_attestation::update_policy::release_statement(&index).unwrap();
-    signed_blob(&bytes)
+    signed_blob(who, &bytes, RELEASE_STATEMENT_CONTEXT)
 }
 
-fn signed_blob(bytes: &[u8]) -> Vec<u8> {
-    let sig = signer().sign(bytes);
+/// Sign an attestation document as the pinned attestant.
+pub fn attest(attestation: &[u8]) -> Signed {
+    signed_blob(ATTESTANT, attestation, ATTESTATION_CONTEXT)
+}
+
+/// Attestant `who`'s P-384 signature (DER) over a caller-chosen prehash.
+pub fn ecdsa_p384_sign_prehash(who: u8, prehash: &[u8]) -> Vec<u8> {
+    use p384::ecdsa::signature::hazmat::PrehashSigner as _;
+    let sig: p384::ecdsa::Signature = ecdsa_p384(who).sign_prehash(prehash).unwrap();
+    sig.to_der().as_bytes().to_vec()
+}
+
+/// Both of attestant `who`'s signatures over `bytes`, the P-384 one logged
+/// as cosign does.
+pub fn signed_blob(who: u8, bytes: &[u8], context: &[u8]) -> Signed {
+    let digest = Sha384::digest(bytes);
+    let signature = ecdsa_p384_sign_prehash(who, &digest);
+    let ml_dsa = ml_dsa(who)
+        .expanded_key()
+        .sign_deterministic(bytes, context)
+        .unwrap()
+        .encode()
+        .to_vec();
+    Signed {
+        bundle: logged_bundle(
+            "sha384",
+            "SHA2_384",
+            &digest,
+            &signature,
+            &ecdsa_p384_spki(who),
+        ),
+        ml_dsa,
+    }
+}
+
+/// A bundle for any digest, signature and key, logged in the throwaway
+/// log, for tests of what the verifier refuses.
+pub fn logged_bundle(
+    body_algorithm: &str,
+    bundle_algorithm: &str,
+    digest: &[u8],
+    signature: &[u8],
+    spki: &[u8],
+) -> Vec<u8> {
     let pem = format!(
         "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
-        b64(der(&signer()))
+        b64(spki)
     );
-    let digest = Sha256::digest(bytes);
     let body = serde_json::to_vec(&json!({
         "apiVersion": "0.0.1", "kind": "hashedrekord", "spec": {
-            "data": {"hash": {"algorithm": "sha256", "value": hex::encode(digest)}},
-            "signature": {"content": b64(sig.to_bytes()), "publicKey": {"content": b64(pem)}},
+            "data": {"hash": {"algorithm": body_algorithm, "value": hex::encode(digest)}},
+            "signature": {"content": b64(signature), "publicKey": {"content": b64(pem)}},
         }
     }))
     .unwrap();
     let body_b64 = b64(&body);
-    let log_id = Sha256::digest(der(&log()));
+    let log_id = Sha256::digest(log_der());
     let set = serde_json::to_vec(&json!({
         "body": body_b64, "integratedTime": 1_800_000_000,
         "logID": hex::encode(log_id), "logIndex": 0,
@@ -89,7 +206,7 @@ fn signed_blob(bytes: &[u8]) -> Vec<u8> {
                 "canonicalizedBody": body_b64,
             }],
         },
-        "messageSignature": {"messageDigest": {"algorithm": "SHA2_256", "digest": b64(digest)}, "signature": b64(sig.to_bytes())},
+        "messageSignature": {"messageDigest": {"algorithm": bundle_algorithm, "digest": b64(digest)}, "signature": b64(signature)},
     })).unwrap()
 }
 
@@ -110,13 +227,8 @@ pub const CI_ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// validity.
 const INTEGRATED_TIME: u64 = 1_800_000_000;
 
-fn p384_key(seed: u8) -> p384::ecdsa::SigningKey {
-    let mut scalar = [0u8; 48];
-    scalar[47] = seed;
-    p384::ecdsa::SigningKey::from_slice(&scalar).unwrap()
-}
 fn fulcio_root_key() -> p384::ecdsa::SigningKey {
-    p384_key(41)
+    ecdsa_p384(41)
 }
 fn p384_spki(key: &p384::ecdsa::SigningKey) -> Vec<u8> {
     use p384::pkcs8::EncodePublicKey as _;
@@ -222,7 +334,7 @@ pub fn fulcio_leaf_der(identity: &str, leaf_spki: &[u8]) -> Vec<u8> {
 /// The CI workflow's bundle for `manifest` under `tag`: a P-384 leaf, its
 /// signature over SHA-384, logged.
 pub fn ci_sign(manifest: &[u8], tag: &str) -> Vec<u8> {
-    let leaf_key = p384_key(43);
+    let leaf_key = ecdsa_p384(43);
     let digest = Sha384::digest(manifest);
     ci_bundle(
         &fulcio_leaf_der(&ci_identity(tag), &p384_spki(&leaf_key)),
@@ -254,7 +366,7 @@ pub fn ci_bundle(
     }))
     .unwrap();
     let body_b64 = b64(&body);
-    let log_id = Sha256::digest(der(&log()));
+    let log_id = Sha256::digest(log_der());
     let set = serde_json::to_vec(&json!({
         "body": body_b64, "integratedTime": INTEGRATED_TIME,
         "logID": hex::encode(log_id), "logIndex": 0,
@@ -301,7 +413,7 @@ pub fn ci_sign_p256(manifest: &[u8], tag: &str) -> Vec<u8> {
 /// right SHA-384 digest: what a verifier that prehashes P-384 with SHA-256
 /// would accept.
 pub fn ci_sign_p384_over_sha256(manifest: &[u8], tag: &str) -> Vec<u8> {
-    let leaf_key = p384_key(43);
+    let leaf_key = ecdsa_p384(43);
     ci_bundle(
         &fulcio_leaf_der(&ci_identity(tag), &p384_spki(&leaf_key)),
         "sha384",

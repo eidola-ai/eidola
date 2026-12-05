@@ -102,7 +102,7 @@ pub struct UpdateFixtures {
     /// The version the verification treats as installed.
     pub installed_version: String,
     /// The pins that release verifies under.
-    pub attestant_fingerprint: String,
+    pub trusted_attestants: Vec<eidola_app_core::updater::TrustedAttestant>,
     pub ci_identity_pattern: String,
     /// A release carrying a bundle that boots, and one carrying a bundle that
     /// never confirms.
@@ -548,7 +548,18 @@ async fn self_update_first<T: Transport>(
         }
     };
     let mut pins = ReleasePins::embedded();
-    pins.trusted_attestant_fingerprints = vec![fixtures.attestant_fingerprint.clone()];
+    pins.trusted_attestants = match fixtures
+        .trusted_attestants
+        .iter()
+        .map(eidola_app_core::updater::AttestantKeys::from_entry)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(attestants) => attestants,
+        Err(e) => {
+            report.check(env, "self-update: fixtures", false, json!(format!("{e:#}")));
+            return None;
+        }
+    };
     pins.ci_identity_pattern = fixtures.ci_identity_pattern.clone();
     let started = (env.now_ms)();
     // The historical fixture predates signed transitions. Exercise its

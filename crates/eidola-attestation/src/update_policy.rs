@@ -8,15 +8,15 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::{ReleaseIndex, TrustConstants};
+use crate::{ReleaseIndex, TrustConstants, TrustedAttestant};
 
-pub const RELEASE_SCHEMA: u32 = 3;
+pub const RELEASE_SCHEMA: u32 = 4;
 
 /// The fields of `trust-constants.json` that update policy covers, and
 /// nothing else.
 #[derive(Debug, Clone)]
 pub struct PolicyInputs {
-    pub trusted_attestant_fingerprints: Vec<String>,
+    pub trusted_attestants: Vec<TrustedAttestant>,
     pub min_human_attestations: u32,
     pub expected_ci_identity_pattern: String,
     pub expected_ci_issuer: String,
@@ -27,7 +27,7 @@ pub struct PolicyInputs {
 impl From<&TrustConstants> for PolicyInputs {
     fn from(c: &TrustConstants) -> Self {
         Self {
-            trusted_attestant_fingerprints: c.trusted_attestant_fingerprints.clone(),
+            trusted_attestants: c.trusted_attestants.clone(),
             min_human_attestations: c.min_human_attestations,
             expected_ci_identity_pattern: c.expected_ci_identity_pattern.clone(),
             expected_ci_issuer: c.expected_ci_issuer.clone(),
@@ -50,7 +50,7 @@ pub fn digest(constants: &PolicyInputs, templates: &[u8], sigstore: &[u8]) -> Re
     #[derive(Serialize)]
     struct Policy<'a> {
         domain: &'static str,
-        attestants: &'a [String],
+        attestants: &'a [TrustedAttestant],
         threshold: u32,
         ci_identity: &'a str,
         ci_issuer: &'a str,
@@ -60,8 +60,8 @@ pub fn digest(constants: &PolicyInputs, templates: &[u8], sigstore: &[u8]) -> Re
         sigstore_sha256: String,
     }
     let policy = Policy {
-        domain: "eidola-update-policy/v2",
-        attestants: &constants.trusted_attestant_fingerprints,
+        domain: "eidola-update-policy/v3",
+        attestants: &constants.trusted_attestants,
         threshold: constants.min_human_attestations,
         ci_identity: &constants.expected_ci_identity_pattern,
         ci_issuer: &constants.expected_ci_issuer,
@@ -140,7 +140,7 @@ mod tests {
         let c = constants();
         let base = digest(&c, b"templates", b"roots").unwrap();
         for field in [
-            "trusted_attestant_fingerprints",
+            "trusted_attestants",
             "min_human_attestations",
             "expected_ci_identity_pattern",
             "expected_ci_issuer",
@@ -150,7 +150,9 @@ mod tests {
             let mut value = serde_json::to_value(&c).unwrap();
             match field {
                 "min_human_attestations" => value[field] = json!(999),
-                "trusted_attestant_fingerprints" => value[field] = json!(["new key"]),
+                "trusted_attestants" => {
+                    value[field] = json!([{"ecdsa_p384_spki": "new", "ml_dsa_87_spki": "key"}])
+                }
                 "supported_release_schema_versions" | "supported_attestation_schema_versions" => {
                     value[field] = json!([999])
                 }
@@ -173,10 +175,10 @@ mod tests {
     #[test]
     fn statement_authenticates_identity_predecessor_manifest_and_policies() {
         let value = json!({
-            "schema_version": 3, "version": "1.0.2", "git_tag": "v1.0.2", "git_commit": "b".repeat(40),
+            "schema_version": 4, "version": "1.0.2", "git_tag": "v1.0.2", "git_commit": "b".repeat(40),
             "released_at": "today", "previous_release": {"version": "1.0.1", "git_commit": "a".repeat(40)},
             "artifact_manifest": {"url": "manifest", "sigstore_bundle_url": "ci"},
-            "human_attestations": [], "artifacts": {}, "release_signatures": [{"url":"sig"}],
+            "human_attestations": [], "artifacts": {}, "release_signatures": [{"url":"sig", "ml_dsa_87_signature_url":"pq"}],
             "transition": {"artifact_manifest_sha256": "c".repeat(64), "required_policy_sha256": "d".repeat(64), "installed_policy_sha256": "e".repeat(64)},
         });
         let statement = |v| release_statement(&serde_json::from_value(v).unwrap()).unwrap();
@@ -187,7 +189,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(base.clone()).unwrap(),
             format!(
-                r#"{{"domain":"eidola-release/v1","schema_version":3,"version":"1.0.2","git_tag":"v1.0.2","git_commit":"{}","previous_release":{{"version":"1.0.1","git_commit":"{}"}},"transition":{{"artifact_manifest_sha256":"{}","required_policy_sha256":"{}","installed_policy_sha256":"{}"}}}}"#,
+                r#"{{"domain":"eidola-release/v1","schema_version":4,"version":"1.0.2","git_tag":"v1.0.2","git_commit":"{}","previous_release":{{"version":"1.0.1","git_commit":"{}"}},"transition":{{"artifact_manifest_sha256":"{}","required_policy_sha256":"{}","installed_policy_sha256":"{}"}}}}"#,
                 "b".repeat(40),
                 "a".repeat(40),
                 "c".repeat(64),
@@ -208,7 +210,7 @@ mod tests {
         ] {
             let mut changed = value.clone();
             *changed.pointer_mut(pointer).unwrap() = if pointer == "/schema_version" {
-                json!(4)
+                json!(5)
             } else if pointer.starts_with("/transition/") {
                 json!("f".repeat(64))
             } else {

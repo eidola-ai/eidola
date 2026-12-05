@@ -54,8 +54,9 @@ use sha2::Digest;
 use crate::error::AppError;
 use crate::trust_root;
 
+pub use eidola_attestation::attestant_keys::AttestantKeys;
 pub use eidola_attestation::{
-    ArtifactManifestRef, HumanAttestationRef, PreviousRelease, ReleaseIndex,
+    ArtifactManifestRef, HumanAttestationRef, PreviousRelease, ReleaseIndex, TrustedAttestant,
 };
 
 pub mod ci_sigstore;
@@ -321,9 +322,9 @@ pub struct ReleasePins {
     pub ci_identity_pattern: String,
     /// OIDC issuer the Fulcio certificate must record.
     pub ci_issuer: String,
-    /// `sha256(SPKI DER)` of every key whose attestation counts.
-    pub trusted_attestant_fingerprints: Vec<String>,
-    /// How many independent attestations a release needs.
+    /// The attestants whose signatures count. Each signs with both keys.
+    pub trusted_attestants: Vec<eidola_attestation::attestant_keys::AttestantKeys>,
+    /// How many independent attestants a release needs.
     pub min_human_attestations: u32,
     /// Identity of this binary's update policy.
     pub update_policy_sha256: String,
@@ -343,10 +344,7 @@ impl ReleasePins {
         Self {
             ci_identity_pattern: trust_root::EXPECTED_CI_IDENTITY_PATTERN.to_string(),
             ci_issuer: trust_root::EXPECTED_CI_ISSUER.to_string(),
-            trusted_attestant_fingerprints: trust_root::TRUSTED_ATTESTANT_FINGERPRINTS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            trusted_attestants: trust_root::trusted_attestants(),
             min_human_attestations: trust_root::MIN_HUMAN_ATTESTATIONS,
             update_policy_sha256: trust_root::UPDATE_POLICY_SHA256.to_string(),
             #[cfg(feature = "test-support")]
@@ -443,14 +441,13 @@ pub struct ReleaseSummary {
 
 /// One verified human attestation, ready to render. The verifier guarantees:
 ///
-/// - The cosign-emitted blob signature over the attestation bytes is
-///   valid under the attestant's pubkey (ECDSA-P256 / ECDSA-P384 /
-///   Ed25519 — dispatched on the SPKI's algorithm OID).
-/// - The signer's pubkey fingerprint (`fingerprint_hex` =
-///   `sha256(PKIX SubjectPublicKeyInfo DER)`) is in this client's
-///   pinned `TRUSTED_ATTESTANT_FINGERPRINTS`.
-/// - The signature was logged in Sigstore Rekor (`rekor_log_index`,
-///   SET-signed by a pinned Rekor key, with a valid inclusion proof).
+/// - The attestation bytes carry both signatures of one pinned attestant:
+///   the cosign-emitted ECDSA-P384 signature over their SHA-384, and the
+///   detached ML-DSA-87 signature. `fingerprint_hex` is
+///   `sha256(PKIX SubjectPublicKeyInfo DER)` of the P-384 key.
+/// - The P-384 signature was logged in Sigstore Rekor (`rekor_log_index`,
+///   SET-signed by a pinned Rekor key, with a valid inclusion proof). The
+///   ML-DSA-87 signature is not logged.
 /// - The attestation's `release_version` / `git_commit` /
 ///   `previous_release_git_commit` match the release index's
 ///   corresponding fields (so this attestation actually pertains to
@@ -1101,19 +1098,30 @@ async fn verify_release_traced(
             format!("{bundle_label} ({} bytes)", bundle_bytes.len()),
         );
 
+        let ml_dsa_label = format!("attestation-{}.ml-dsa-87.sig", human.attestant_id);
+        let ml_dsa_url = human.ml_dsa_87_signature_url.as_deref().ok_or_else(|| {
+            ReleaseCheckError::Rejected(format!(
+                "attestation `{}` has no ML-DSA-87 signature",
+                human.attestant_id
+            ))
+        })?;
+        tracer.log("fetch", format!("{ml_dsa_label} <- {ml_dsa_url}"));
+        let ml_dsa_signature = fetcher.fetch_url(ml_dsa_url, &ml_dsa_label).await?;
+
         tracer.log(
             "verify-human",
             format!(
-                "verifying {} (cosign blob signature + Rekor + templates)",
+                "verifying {} (ECDSA-P384 + Rekor, ML-DSA-87, templates)",
                 human.attestant_id
             ),
         );
         let verified = human_attestation::verify_human_attestation_with(
             &attestation_bytes,
             &bundle_bytes,
+            &ml_dsa_signature,
             release,
             &trust,
-            &pins.trusted_attestant_fingerprints,
+            &pins.trusted_attestants,
         )?;
         // The attestant_id in release.json must match what the
         // attestation prose says — defends against a release manifest
@@ -1200,13 +1208,26 @@ async fn verify_release_traced(
             let bundle = fetcher
                 .fetch_url(&reference.url, "release signature")
                 .await?;
-            let (fingerprint, _) = human_attestation::verify_signed_blob(
+            let ml_dsa_url = reference
+                .ml_dsa_87_signature_url
+                .as_deref()
+                .ok_or_else(|| {
+                    ReleaseCheckError::Rejected(
+                        "a release signature has no ML-DSA-87 signature".into(),
+                    )
+                })?;
+            let ml_dsa_signature = fetcher
+                .fetch_url(ml_dsa_url, "release ML-DSA-87 signature")
+                .await?;
+            let (signer, _) = human_attestation::verify_signed_blob(
                 &statement,
                 &bundle,
+                &ml_dsa_signature,
+                eidola_attestation::attestant_keys::RELEASE_STATEMENT_CONTEXT,
                 &trust,
-                &pins.trusted_attestant_fingerprints,
+                &pins.trusted_attestants,
             )?;
-            if !signers.insert(fingerprint) {
+            if !signers.insert(signer.ecdsa_p384_fingerprint()) {
                 return Err(ReleaseCheckError::Rejected(
                     "release signatures repeat a signing key".into(),
                 ));
@@ -1317,11 +1338,32 @@ fn check_schema_shape(release: &ReleaseIndex) -> Result<(), AppError> {
         )));
     }
 
-    let chained = release.schema_version >= eidola_attestation::update_policy::RELEASE_SCHEMA;
+    const CHAINED_SINCE: u32 = 3;
+    let chained = release.schema_version >= CHAINED_SINCE;
     if chained != release.transition.is_some() || chained != release.release_signatures.is_some() {
-        return Err(refuse(
-            "release transition and signatures must be present exactly from schema 3".into(),
-        ));
+        return Err(refuse(format!(
+            "release transition and signatures must be present exactly from schema {CHAINED_SINCE}"
+        )));
+    }
+    // Each signer's detached ML-DSA-87 signature, beside every P-384 bundle.
+    let post_quantum = release.schema_version >= eidola_attestation::update_policy::RELEASE_SCHEMA;
+    let attestation_urls = release
+        .human_attestations
+        .iter()
+        .map(|a| a.ml_dsa_87_signature_url.is_some());
+    let statement_urls = release
+        .release_signatures
+        .iter()
+        .flatten()
+        .map(|r| r.ml_dsa_87_signature_url.is_some());
+    if attestation_urls
+        .chain(statement_urls)
+        .any(|has| has != post_quantum)
+    {
+        return Err(refuse(format!(
+            "every signature carries an ML-DSA-87 signature exactly from schema {}",
+            eidola_attestation::update_policy::RELEASE_SCHEMA
+        )));
     }
     if chained {
         eidola_attestation::update_policy::release_statement(release)
@@ -1575,9 +1617,11 @@ mod tests {
             }
             None => String::new(),
         };
+        let schema = eidola_attestation::update_policy::RELEASE_SCHEMA;
+        let hash = "a".repeat(64);
         format!(
             r#"{{
-                "schema_version": 1,
+                "schema_version": {schema},
                 "version": "{version}",
                 "git_commit": "9c3a000000000000000000000000000000000001",
                 "git_tag": "v{version}",
@@ -1590,7 +1634,18 @@ mod tests {
                 "human_attestations": [{{
                     "attestant_id": "mike-prince",
                     "url": "https://example/a.json",
-                    "bundle_url": "https://example/a.bundle.json"
+                    "bundle_url": "https://example/a.bundle.json",
+                    "ml_dsa_87_signature_url": "https://example/a.ml-dsa-87.sig"
+                }}],
+                "artifacts": {{}},
+                "transition": {{
+                    "artifact_manifest_sha256": "{hash}",
+                    "required_policy_sha256": "{hash}",
+                    "installed_policy_sha256": "{hash}"
+                }},
+                "release_signatures": [{{
+                    "url": "https://example/r.bundle.json",
+                    "ml_dsa_87_signature_url": "https://example/r.ml-dsa-87.sig"
                 }}]
             }}"#
         )
@@ -1888,32 +1943,39 @@ mod tests {
             .into_bytes()
         }
 
+        /// The shape rules alone: this build supports none of these
+        /// schemas, so the gate refuses them before their shape is read.
+        fn shape(bytes: &[u8]) -> Result<ReleaseIndex, AppError> {
+            let release: ReleaseIndex = serde_json::from_slice(bytes).unwrap();
+            check_schema_shape(&release).map(|()| release)
+        }
+
         const INDEX: &str = r#", "artifacts": {"eidola-gui-macos-universal-zip": {"url": "https://example.com/p.zip"}}"#;
 
         #[test]
         fn schema_1_without_an_index_is_the_shape_releases_emit_today() {
-            let release = parse_and_gate_release(&release(1, ""), "1.0.0")
-                .expect("today's emitted shape must keep verifying");
+            let release =
+                shape(&release(1, "")).expect("today's emitted shape must keep verifying");
             assert!(release.artifacts.is_none());
         }
 
         #[test]
         fn schema_2_with_an_index_is_accepted_before_anything_emits_it() {
-            let release = parse_and_gate_release(&release(2, INDEX), "1.0.0")
+            let release = shape(&release(2, INDEX))
                 .expect("the shape the next rotation emits must already verify");
             assert_eq!(release.artifacts.unwrap().len(), 1);
         }
 
         #[test]
         fn schema_1_carrying_an_index_is_refused() {
-            let err = unwrap_err(parse_and_gate_release(&release(1, INDEX), "1.0.0"));
+            let err = shape(&release(1, INDEX)).unwrap_err();
             let msg = format!("{err}");
             assert!(msg.contains("only from schema 2 on"), "got: {msg}");
         }
 
         #[test]
         fn schema_2_without_an_index_is_refused() {
-            let err = unwrap_err(parse_and_gate_release(&release(2, ""), "1.0.0"));
+            let err = shape(&release(2, "")).unwrap_err();
             let msg = format!("{err}");
             assert!(msg.contains("carries no `artifacts`"), "got: {msg}");
         }
@@ -1921,7 +1983,7 @@ mod tests {
         #[test]
         fn schema_1_carrying_signature_material_is_refused() {
             let extra = r#", "apple_signature_bundle": {"url": "https://example.com/s.zip"}"#;
-            let err = unwrap_err(parse_and_gate_release(&release(1, extra), "1.0.0"));
+            let err = shape(&release(1, extra)).unwrap_err();
             let msg = format!("{err}");
             assert!(msg.contains("apple_signature_bundle"), "got: {msg}");
         }
@@ -1930,8 +1992,7 @@ mod tests {
         fn schema_2_may_omit_signature_material() {
             // A release with no signed macOS installable publishes none;
             // that is an absence, not an omission.
-            parse_and_gate_release(&release(2, INDEX), "1.0.0")
-                .expect("a release without an envelope must still verify");
+            shape(&release(2, INDEX)).expect("a release without an envelope must still verify");
         }
     }
 
@@ -1977,7 +2038,10 @@ mod tests {
     fn release_index_deserializes_minimal_form() {
         let bytes = release_json("0.5.0", None);
         let parsed: ReleaseIndex = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(
+            parsed.schema_version,
+            eidola_attestation::update_policy::RELEASE_SCHEMA
+        );
         assert_eq!(parsed.version, "0.5.0");
         assert!(parsed.previous_release.is_none());
         assert_eq!(parsed.human_attestations.len(), 1);

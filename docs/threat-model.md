@@ -40,7 +40,7 @@ No privacy claim is meaningful without stating *who* you are defending against �
 
 **Capability.** Gains write access to our GitHub repository, CI runners, or the OIDC identity that signs release manifests.
 
-**What stops them.** Your app never accepts a release signed only by CI. Every update also requires [human attestations](releases.md#human-attestations) signed from hardware-held keys (requiring physical presence) whose fingerprints — along with the minimum signer count and exact claim templates — are compiled into the currently installed app. Controlling CI cannot forge a hardware-bound human signature.
+**What stops them.** Your app never accepts a release signed only by CI. Every update also requires [human attestations](releases.md#human-attestations) signed from hardware-held keys (requiring physical presence), each paired with a post-quantum key, whose public keys — along with the minimum signer count and exact claim templates — are compiled into the currently installed app. Controlling CI cannot forge a hardware-bound human signature.
 
 **Residual exposure.** Simultaneously compromising every pinned attestant's hardware key defeats this. Today the required threshold is one attestant while the verifier supports multiple independent signers ([Single attestant and jurisdiction diversity](gaps.md#single-attestant-and-jurisdiction-diversity)).
 

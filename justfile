@@ -595,8 +595,9 @@ release-verify tag:
 
 # Interactive, with the release tool that attests the tag (see
 # release-tool-for): render each claim, prompt to type 'yes' to affirm, sign
-# with cosign (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
-# cosign-supported KMS URI), upload attestation + release.json, mark
+# with cosign v3 (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
+# cosign-supported KMS URI) and the ML-DSA-87 key file, upload attestation +
+# signatures + release.json, mark
 # release as latest. Reads attestant identity from
 # EIDOLA_ATTESTANT_COSIGN_KEY / _ID / _NAME / _JURISDICTION env vars
 # (preferred — set once in your shell profile or .envrc). For local
@@ -606,6 +607,8 @@ release-verify tag:
 # PIN is prompted for automatically when COSIGN_PKCS11_PIN is unset (never
 # put the PIN in the URI — cosign's own prompt fails against a YubiKey, so
 # release-tool supplies it via the env var for the cosign child processes).
+# The attestant's ML-DSA-87 key file comes from EIDOLA_ATTESTANT_ML_DSA_KEY
+# (or --ml-dsa-key); its passphrase is prompted for before any claim.
 # Trailing args are forwarded to `release-tool
 # attest`, so per-invocation overrides also work, e.g.
 #   just release-attest v0.1.1 --cosign-key /path/to/cosign.key \
@@ -620,7 +623,7 @@ release-verify tag:
 # (`pkcs11:slot-id=…`), build cosign from source with the pivkey/pkcs11key
 # tags (cgo, so a C toolchain is required):
 #   CGO_ENABLED=1 go install -tags=pivkey,pkcs11key \
-#       github.com/sigstore/cosign/v2/cmd/cosign@latest
+#       github.com/sigstore/cosign/v3/cmd/cosign@latest
 # (this is the `go install` equivalent of cosign's `cosign-pivkey-pkcs11key`
 # Makefile target) and ensure $(go env GOPATH)/bin precedes Homebrew on
 # PATH. Alternatively use a KMS URI instead: KMS-backed keys (`awskms:`,

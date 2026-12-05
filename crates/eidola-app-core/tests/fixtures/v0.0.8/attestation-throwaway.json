@@ -8,7 +8,7 @@
   "attestant": {
     "id": "throwaway",
     "name": "Throwaway Test Key",
-    "key_fingerprint_sha256": "9f2103792a8007816eb963d1b284d139ac3cf69f3d6ab7cb93878bb654d70915",
+    "key_fingerprint_sha256": "e48c977ba5244d3f28e0834f78d7cf535c821de936f3a53e068f79e856611010",
     "jurisdiction": "the Test Jurisdiction"
   },
   "attested_at": "2026-11-15T00:00:00Z",
@@ -16,7 +16,7 @@
   "apple_signature_bundle_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
   "apple_team_id": null,
   "apple_signing_identifier": "ai.eidola.Eidola",
-  "attestant_statement": "I, Throwaway Test Key, holder of the private key with fingerprint sha256:9f2103792a8007816eb963d1b284d139ac3cf69f3d6ab7cb93878bb654d70915, affirm under penalty of perjury under the laws of the jurisdiction of the Test Jurisdiction that the following claims are true and correct to the best of my knowledge.",
+  "attestant_statement": "I, Throwaway Test Key, holder of the private key with fingerprint sha256:e48c977ba5244d3f28e0834f78d7cf535c821de936f3a53e068f79e856611010, affirm under penalty of perjury under the laws of the jurisdiction of the Test Jurisdiction that the following claims are true and correct to the best of my knowledge.",
   "claims": {
     "no_compelled_subversion": {
       "statement": "I am not currently subject to any legal order, technical capability notice, or other form of legal compulsion that has caused, or that requires me to cause, this release to: (a) weaken any privacy or security guarantee published in docs/privacy-guarantees.md; (b) introduce or preserve any backdoor, covert surveillance mechanism, or covert data path; or (c) misrepresent any of these properties to users."
