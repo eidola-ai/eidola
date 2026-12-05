@@ -9,8 +9,8 @@
 #   steps: facts setup build kernels_build kernels fetch tokens device_suites
 #          whole_compare whole_health whole_generate serve_b serve_b_mtp
 #          serve_c serve_c_mtp summary
-#   named only: pinned serve_depths serve_b_eager serve_profile qwen4_bench
-#               node_equal node_serve
+#   named only: pinned serve_drafts serve_shapes serve_b_eager serve_profile
+#               qwen4_bench node_equal node_serve
 #
 # - `fetch`, `tokens`, `pinned`: the model crate's golden/qwen4/full_session.sh
 #   on this machine: the checkpoint into $CHECKPOINT (every file hashed against
@@ -39,10 +39,17 @@
 #   $MTP_DEPTH (by default 3); `serve_c`, `serve_c_mtp` workload C (7-turn
 #   conversations, each turn 1,760 tokens past the last, 256 out, temperature
 #   1, top-p 0.95, top-k 20): $OUT/serve_*.jsonl, a line a concurrency;
-# - `serve_depths` (named only): B and C at concurrency 64 drafting 1 and 2;
+# - `serve_drafts` (named only): B and C at $SWEEP_CONCURRENCY (by default
+#   64) drafting each of $SWEEP_DRAFTS (by default 0 to 3):
+#   $OUT/serve_{b,c}_d<k>.jsonl;
+# - `serve_shapes` (named only): B and C undrafted at $SWEEP_CONCURRENCY (by
+#   default 64 and 256) at each prefill chunk and step of $SWEEP_SHAPES
+#   (`chunk:step` pairs, by default 256:2048 512:2048 1024:2048 2048:2048
+#   1024:4096 2048:8192): $OUT/serve_{b,c}_p<chunk>_s<step>.jsonl;
 # - `serve_b_eager` (named only): workload B drafting three, graphs off;
-# - `serve_profile` (named only): Nsight Systems over workload B at
-#   concurrency 1 and 64 drafting three: $OUT/nsys;
+# - `serve_profile` (named only): Nsight Systems over each of $PROFILE_RUNS
+#   (`workload:draft:concurrency`, by default B:3:1 B:3:64 B:0:1 B:0:256
+#   C:0:64 C:3:64): $OUT/nsys/serve_<workload>_d<draft>_c<concurrency>;
 # - `qwen4_bench` (named only): as in qwen4_probe_session.sh;
 # - `node_equal` (named only): eidola-server-engine's device test
 #   `real_qwen4_serves_what_the_executor_computes`, the node booted on
@@ -125,11 +132,13 @@ qwen4_bench() {
 }
 
 # serve <name> <workload> <draft> <graphs> [concurrency, by default $CONCURRENCY]
+#       [bench option ...]
 serve() {
     [ -n "$DRY_RUN" ] || [ -f "$CHECKPOINT/config.json" ] ||
         die "no checkpoint in $CHECKPOINT (the fetch step)"
     local args=(--executor cuda --draft "$3" --graphs "$4" --profile fast --concurrency "${5:-$CONCURRENCY}")
     [ -z "$PROMPTS" ] || args+=(--prompts "$PROMPTS")
+    args+=("${@:6}")
     (cd "$REPO" && x cargo run --release --locked -p eidola-engine-cuda --example qwen4_serve_bench -- \
         "$KERNELS" "$CHECKPOINT" "$OUT/$1.jsonl" "$2" "${args[@]}")
     [ -n "$DRY_RUN" ] || [ -s "$OUT/$1.jsonl" ] || die "$1 wrote no measurement"
@@ -139,10 +148,21 @@ serve_b() { serve serve_b B 0 on; }
 serve_b_mtp() { serve serve_b_mtp B "$MTP_DEPTH" on; }
 serve_c() { serve serve_c C 0 on; }
 serve_c_mtp() { serve serve_c_mtp C "$MTP_DEPTH" on; }
-serve_depths() {
-    for d in 1 2; do
-        serve "serve_b_d$d" B "$d" on 64
-        serve "serve_c_d$d" C "$d" on 64
+serve_drafts() {
+    local d
+    for d in ${SWEEP_DRAFTS:-0 1 2 3}; do
+        serve "serve_b_d$d" B "$d" on "${SWEEP_CONCURRENCY:-64}"
+        serve "serve_c_d$d" C "$d" on "${SWEEP_CONCURRENCY:-64}"
+    done
+}
+serve_shapes() {
+    local shape chunk step
+    for shape in ${SWEEP_SHAPES:-256:2048 512:2048 1024:2048 2048:2048 1024:4096 2048:8192}; do
+        chunk="${shape%%:*}" step="${shape##*:}"
+        serve "serve_b_p${chunk}_s$step" B 0 on "${SWEEP_CONCURRENCY:-64,256}" \
+            --prefill-chunk "$chunk" --step-tokens "$step"
+        serve "serve_c_p${chunk}_s$step" C 0 on "${SWEEP_CONCURRENCY:-64,256}" \
+            --prefill-chunk "$chunk" --step-tokens "$step"
     done
 }
 serve_b_eager() { serve serve_b_eager B 3 off; }
@@ -157,11 +177,17 @@ serve_profile() {
         nsys="${nsys:-nsys}"
     fi
     mkdir -p "$OUT/nsys"
-    local bin="$CARGO_TARGET_DIR/release/examples/qwen4_serve_bench"
-    for c in 1 64; do
-        x "$nsys" profile --trace cuda --cuda-graph-trace node -o "$OUT/nsys/serve_b_c$c" -f true \
-            "$bin" "$KERNELS" "$CHECKPOINT" "$OUT/nsys/serve_b_c$c.jsonl" B \
-            --executor cuda --draft 3 --graphs on --concurrency "$c"
+    local bin="$CARGO_TARGET_DIR/release/examples/qwen4_serve_bench" run w d c name prompts=()
+    [ -z "$PROMPTS" ] || prompts=(--prompts "$PROMPTS")
+    for run in ${PROFILE_RUNS:-B:3:1 B:3:64 B:0:1 B:0:256 C:0:64 C:3:64}; do
+        IFS=: read -r w d c <<<"$run"
+        name="serve_$(echo "$w" | tr 'A-Z' 'a-z')_d${d}_c$c"
+        x "$nsys" profile --trace cuda --cuda-graph-trace node -o "$OUT/nsys/$name" -f true \
+            "$bin" "$KERNELS" "$CHECKPOINT" "$OUT/nsys/$name.jsonl" "$w" \
+            --executor cuda --draft "$d" --graphs on --concurrency "$c" ${prompts[@]+"${prompts[@]}"}
+        [ -n "$DRY_RUN" ] || "$nsys" stats --report cuda_gpu_kern_sum,cuda_api_sum --format csv \
+            --output "$OUT/nsys/$name" "$OUT/nsys/$name.nsys-rep" >/dev/null ||
+            echo "nsys stats of $name failed; the report is kept" >&2
     done
 }
 
@@ -233,4 +259,4 @@ node_serve() {
 
 UNMARKED=" setup build kernels_build fetch summary "
 main "facts setup build kernels_build kernels fetch tokens device_suites whole_compare whole_health whole_generate serve_b serve_b_mtp serve_c serve_c_mtp summary" \
-    "pinned serve_depths serve_b_eager serve_profile qwen4_bench node_equal node_serve" "$@"
+    "pinned serve_drafts serve_shapes serve_b_eager serve_profile qwen4_bench node_equal node_serve" "$@"

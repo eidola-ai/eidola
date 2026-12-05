@@ -4,7 +4,7 @@
 //!     qwen4_serve_bench <kernel dir> <checkpoint dir> <out.jsonl> <B|C>
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
-//!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N]
+//!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -25,8 +25,8 @@
 //! checkpoint (the model crate's `tests/fixtures/qwen4_tiny/`) without a GPU. Profile,
 //! graphs and path are recorded in each line.
 //!
-//! The scheduler takes a step of 2,048 tokens and prefill chunks of `--prefill-chunk`
-//! positions (by default 256). Prompts come from `--prompts` (`{"b": [[ids]],
+//! The scheduler takes steps of `--step-tokens` tokens (by default 2,048, the
+//! deployment's) and prefill chunks of `--prefill-chunk` positions (by default 256). Prompts come from `--prompts` (`{"b": [[ids]],
 //! "conversations": [{"first": [ids], "later": [[ids]]}]}`, text tokenised as the
 //! reference's runs were: acceptance of drafts depends on the text), else seeded random
 //! ids below the model's vocabulary. One executor and engine serve every concurrency in
@@ -61,9 +61,6 @@ use serde_json::json;
 
 /// The yardstick workloads.
 const WORKLOADS: &str = include_str!("../scripts/qwen4_workloads.json");
-
-/// Positions a scheduler step takes.
-const STEP_TOKENS: u32 = 2048;
 
 /// One workload of the file.
 #[derive(Debug)]
@@ -211,6 +208,7 @@ struct Bench {
     graphs: CudaGraphs,
     path: DecodePath,
     prefill_chunk: u32,
+    step_tokens: u32,
     executor: String,
     prompts: Option<serde_json::Value>,
     vocab: u32,
@@ -242,7 +240,7 @@ fn serve<E: Executor>(
     let mut eng = Engine::new(
         ex,
         SchedulerConfig {
-            max_batched_tokens: STEP_TOKENS,
+            max_batched_tokens: b.step_tokens,
             max_seqs: seats,
             max_prefill_chunk: b.prefill_chunk,
             eos_token_ids: Vec::new(),
@@ -396,6 +394,7 @@ fn serve<E: Executor>(
         let mut line = json!({
             "workload": b.workload, "executor": b.executor, "profile": b.profile.name(),
             "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
+            "step_tokens": b.step_tokens,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
             "wall_seconds": wall, "output_tokens": output, "input_tokens": input,
             "output_tokens_per_second": output as f64 / wall,
@@ -429,7 +428,7 @@ fn main() {
             "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C> \
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
-             [--prefill-chunk N]",
+             [--prefill-chunk N] [--step-tokens N]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -467,6 +466,13 @@ fn main() {
         .get("prefill-chunk")
         .map_or(Ok(256), |s| s.parse())
         .unwrap_or_else(|_| fail("prefill-chunk"));
+    let step_tokens: u32 = opt
+        .get("step-tokens")
+        .map_or(Ok(2048), |s| s.parse())
+        .unwrap_or_else(|_| fail("step-tokens"));
+    if step_tokens < prefill_chunk {
+        fail("step-tokens below prefill-chunk");
+    }
     let executor = opt
         .get("executor")
         .map_or("cuda", String::as_str)
@@ -518,6 +524,7 @@ fn main() {
         graphs,
         path,
         prefill_chunk,
+        step_tokens,
         executor: executor.clone(),
         prompts,
         vocab,
@@ -537,7 +544,7 @@ fn main() {
             max_model_len,
             buckets: vec![Bucket {
                 max_seqs: seats,
-                max_tokens: STEP_TOKENS,
+                max_tokens: step_tokens,
             }],
             draft_tokens: draft,
             sampleable_vocab_size: vocab,
@@ -575,7 +582,7 @@ fn main() {
         max_model_len,
         buckets: vec![Bucket {
             max_seqs: seats,
-            max_tokens: STEP_TOKENS,
+            max_tokens: step_tokens,
         }],
         draft_tokens: draft,
         sampleable_vocab_size: vocab,
@@ -591,7 +598,7 @@ fn main() {
 
 /// The device bytes of a KV block: the target's attention layers' keys and values and
 /// their indexer keys (each group of positions' raw keys and its compressed one), and the
-/// drafter's layer alike with its kept streams when drafting.
+/// drafter's layer alike with its kept stream (one a block) when drafting.
 fn block_bytes(model: &Qwen4Model, block_size: u32, drafting: bool) -> usize {
     let c = model.config();
     let bs = block_size as usize;
@@ -607,7 +614,7 @@ fn block_bytes(model: &Qwen4Model, block_size: u32, drafting: bool) -> usize {
     };
     let mut b = layer(attn);
     if drafting {
-        b += layer(1) + bs * c.stream_width() * 2;
+        b += layer(1) + c.stream_width() * 2;
     }
     b
 }

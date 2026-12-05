@@ -55,11 +55,20 @@ check "the reference's pinned golden is named only" bash -c "! grep -q 'full_ses
 check "it marks nothing" [ -z "$(ls "$T/work-perf/out/done")" ]
 
 rc=0
-dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_depths pinned qwen4_bench || rc=$?
+dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_drafts serve_shapes pinned qwen4_bench || rc=$?
 check "the named-only steps dry-run" [ "$rc" -eq 0 ]
 check "the eager step turns graphs off" grep -q -- "serve_b_eager.jsonl B --executor cuda --draft 3 --graphs off" "$T/log-named"
 check "the profile runs the built bench" grep -q "release/examples/qwen4_serve_bench" "$T/log-named"
-for d in 1 2; do
+check "it would profile C drafting three at 64" grep -q -- "nsys/serve_c_d3_c64 .*serve_c_d3_c64.jsonl C --executor cuda --draft 3 --graphs on --concurrency 64" "$T/log-named"
+check "it would profile B undrafted at 256" grep -q -- "nsys/serve_b_d0_c256.jsonl B --executor cuda --draft 0 --graphs on --concurrency 256" "$T/log-named"
+for shape in 256:2048 1024:4096 2048:8192; do
+    chunk="${shape%%:*}" step="${shape##*:}"
+    for w in b c; do
+        W=$(echo "$w" | tr bc BC)
+        check "it would serve $w at chunk $chunk, step $step" grep -q -- "serve_${w}_p${chunk}_s$step.jsonl $W --executor cuda --draft 0 --graphs on --profile fast --concurrency 64.,256 --prefill-chunk $chunk --step-tokens $step$" "$T/log-named"
+    done
+done
+for d in 0 1 2 3; do
     for w in b c; do
         W=$(echo "$w" | tr bc BC)
         check "it would serve ${w} drafting $d at 64" grep -q -- "serve_${w}_d$d.jsonl $W --executor cuda --draft $d --graphs on --profile fast --concurrency 64" "$T/log-named"
