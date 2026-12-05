@@ -18,10 +18,10 @@ DS_FN uint64_t index_block_base(uint32_t block, uint32_t layer, uint32_t layers,
   return (static_cast<uint64_t>(block) * layers + layer) * (bs + bs / group) * dim;
 }
 
-// The row's block holding position `pos`, or −1 (the status raised).
-DS_FN int32_t index_block(const int32_t* tables, uint32_t table_stride, uint32_t row,
+// Table `table`'s block holding position `pos`, or −1 (the status raised).
+DS_FN int32_t index_block(const int32_t* tables, uint32_t table_stride, uint32_t table,
                           uint32_t pos, uint32_t bs, uint32_t* status) {
-  const int32_t b = tables[static_cast<uint64_t>(row) * table_stride + pos / bs];
+  const int32_t b = tables[static_cast<uint64_t>(table) * table_stride + pos / bs];
   if (b < 0) ds::status_or(status, QW4_STATUS_BAD_INDEX);
   return b;
 }
@@ -34,7 +34,8 @@ DS_FN void index_raw_thread(const Qw4IndexKeyParams& p, uint32_t bx, uint32_t ro
   if (row >= p.rows || i >= p.dim) return;
   const uint32_t pos = p.positions[row];
   if (pos == QW_NO_TARGET) return;
-  const int32_t b = p.tables[static_cast<uint64_t>(row) * p.table_stride + pos / p.block_size];
+  const int32_t b =
+      p.tables[static_cast<uint64_t>(p.row_table[row]) * p.table_stride + pos / p.block_size];
   if (b < 0) {
     if (i == 0) ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
     return;
@@ -51,7 +52,8 @@ DS_FN void index_compress_thread(const Qw4IndexKeyParams& p, uint32_t row) {
   const uint32_t pos = p.positions[row];
   if (pos == QW_NO_TARGET || (pos + 1) % p.group != 0) return;
   const uint32_t first = pos + 1 - p.group;
-  const int32_t b = index_block(p.tables, p.table_stride, row, first, p.block_size, p.status);
+  const int32_t b = index_block(p.tables, p.table_stride, p.row_table[row], first, p.block_size,
+                                p.status);
   if (b < 0) return;
   const uint64_t base = index_block_base(static_cast<uint32_t>(b), p.layer, p.layers,
                                          p.block_size, p.group, p.dim);
@@ -124,7 +126,8 @@ DS_DEV void index_score_block(const Qw4IndexScoreParams& p, uint32_t bx, uint32_
       const uint32_t h = t % lanes / 16;
       const uint32_t j = t % 16;
       const uint32_t at = g * p.group;
-      const int32_t b = p.tables[static_cast<uint64_t>(row) * p.table_stride + at / p.block_size];
+      const int32_t b =
+          p.tables[static_cast<uint64_t>(p.row_table[row]) * p.table_stride + at / p.block_size];
       if (t % lanes == 0) {
         sh.block[slot] = b;
         if (b < 0) ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
@@ -382,7 +385,7 @@ template <class P>
 DS_DEV void list_pages_block(const Qw4ListPagesParams& p, uint32_t row, const P& par,
                              ListPagesShared& sh) {
   const int32_t* list = p.groups + static_cast<uint64_t>(row) * p.list_stride;
-  const int32_t* table = p.tables + static_cast<uint64_t>(row) * p.table_stride;
+  const int32_t* table = p.tables + static_cast<uint64_t>(p.row_table[row]) * p.table_stride;
   const uint32_t threads = kBlockThreads;
   const uint32_t count = p.counts[row];
   const uint32_t entry = p.positions[row];

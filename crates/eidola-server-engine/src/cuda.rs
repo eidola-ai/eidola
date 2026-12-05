@@ -2463,8 +2463,8 @@ mod tests {
     /// blocks of every group together, less the pad blocks. At the committed deployment's
     /// sizing: 321 buffers of 66,191,360 bytes and blocks of 433,152 (16 positions of 20,480
     /// bytes of K and V and 3,200 of indexer keys; the drafter's 2,048 and 320, and a
-    /// 16,384-byte tap), 144,300 of them drafting and 164,970 of 378,880 not; and its 64 GiB
-    /// host tier in the same mix, 118,400 blocks and 263 buffers drafting, 135,360 and 263
+    /// 16,384-byte tap), 156,694 of them drafting and 179,140 of 378,880 not; and its 64 GiB
+    /// host tier in the same mix, 120,825 blocks and 247 buffers drafting, 138,132 and 247
     /// not.
     #[test]
     fn qwen4_pools_follow_the_documented_rule() {
@@ -2478,7 +2478,7 @@ mod tests {
             draft_tokens: 3,
             max_requests: 256,
         };
-        let budget = 78u64 << 30;
+        let budget = 83u64 << 30;
         let pools = derive_qwen4_pools(&dims, budget, &sizing).unwrap();
         assert_eq!(pools.state_buffers, 1 + 256 + 64);
         let block = 16 * (20_480 + 3_200) + 16 * (2_048 + 320) + 16_384;
@@ -2486,10 +2486,10 @@ mod tests {
         let states = 321 * 66_191_360u64;
         // Less the pad block.
         assert_eq!(u64::from(pools.kv_blocks), (budget - states) / block - 1);
-        assert_eq!(pools.kv_blocks, 144_300);
+        assert_eq!(pools.kv_blocks, 156_694);
         let host_tier = 64u64 << 30;
         let host = derive_qwen4_host_pools(&dims, host_tier, &sizing, pools).unwrap();
-        assert_eq!((host.kv_blocks, host.state_buffers), (118_400, 263));
+        assert_eq!((host.kv_blocks, host.state_buffers), (120_825, 247));
         let undrafted = Sizing {
             draft_tokens: 0,
             ..sizing
@@ -2500,9 +2500,9 @@ mod tests {
             u64::from(pools.kv_blocks),
             (budget - 321 * 66_191_360) / (16 * (20_480 + 3_200)) - 1
         );
-        assert_eq!(pools.kv_blocks, 164_970);
+        assert_eq!(pools.kv_blocks, 179_140);
         let host = derive_qwen4_host_pools(&dims, host_tier, &undrafted, pools).unwrap();
-        assert_eq!((host.kv_blocks, host.state_buffers), (135_360, 263));
+        assert_eq!((host.kv_blocks, host.state_buffers), (138_132, 247));
     }
 
     /// The gateway's shared minimums are exactly the least budgets the node accepts, device
@@ -2688,7 +2688,7 @@ mod tests {
             draft_tokens: 3,
             max_requests: 256,
         };
-        let budget = 78u64 << 30;
+        let budget = 83u64 << 30;
         let cfg =
             qwen4_config(&config, &sizing, budget, 64 << 30, CudaGraphs::On, 248_320).unwrap();
         let scratch = qwen4_scratch_bound(&config, &cfg, 148).unwrap().total();

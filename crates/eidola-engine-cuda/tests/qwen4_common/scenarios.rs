@@ -180,6 +180,36 @@ pub fn past_the_budget<D: Qwen4Device>(make: &dyn Fn() -> D) {
     }
 }
 
+/// Sequences of different widths in one step: a long sequence (past the indexer's
+/// budget) decoding while a short one prefills and then decodes beside it, and a third
+/// joining both, with drafts and without, prefilled whole and in chunks. Each pass's
+/// tables are one a sequence at the widest's width, the short sequence's unmapped past
+/// its blocks; every row reads its own sequence's.
+pub fn mixed_widths<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    for (speculative, chunk) in [(false, 256), (true, 256), (true, 5)] {
+        let k = if speculative { 3 } else { 0 };
+        let mut h = Harness::new(make(), &Geometry::plain(k), sched(chunk, speculative));
+        let mut rng = TestRng(91 + u64::from(chunk) + 7 * u64::from(speculative));
+        for (id, n, max) in [(0u64, 64usize, 12u32), (1, 2, 10), (2, 23, 6)] {
+            h.submit(request(
+                id,
+                rng.tokens(n, VOCAB),
+                params(id),
+                max,
+                CacheScope::Private,
+            ));
+            h.step();
+            h.now += 1;
+        }
+        h.run();
+        h.flush();
+        for (id, max) in [(0u64, 12usize), (1, 10), (2, 6)] {
+            assert_eq!(h.outputs[&id].len(), max, "request {id}");
+        }
+        assert!(h.pair().compared_logits >= 28);
+    }
+}
+
 /// A full bucket of drafting requests (32 prompts of eight tokens in one step, every one
 /// drafting after it) at a context of 16,384 positions in blocks of four: every row's
 /// page and KV tables are wide, and each step's tables stay within the bound the

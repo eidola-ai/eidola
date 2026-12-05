@@ -210,6 +210,24 @@ fn fast_rung_steps_match_the_reference() {
     }
 }
 
+/// Sequences of different widths sharing steps, in both profiles, eagerly and on the
+/// decode rungs: every row reads its own sequence's tables.
+#[test]
+fn sequences_of_different_widths_share_a_step() {
+    if let Some(lib) = qwen4_common::library() {
+        let exact = || pair::host_device(lib.clone());
+        let fast = || pair::host_device_fast(lib.clone());
+        scenarios::mixed_widths(&exact);
+        scenarios::mixed_widths(&fast);
+        for path in [DecodePath::Direct, DecodePath::Replay] {
+            let n = pair::on_path(path, || scenarios::mixed_widths(&exact));
+            assert!(n >= 20, "{path:?}: {n} rung steps");
+        }
+        let n = pair::on_path(DecodePath::Replay, || scenarios::mixed_widths(&fast));
+        assert!(n >= 20, "fast: {n} rung steps");
+    }
+}
+
 /// Wide page and KV tables (a long context in small blocks), in both profiles and on the
 /// decode rungs: every table within the configuration's bound.
 #[test]

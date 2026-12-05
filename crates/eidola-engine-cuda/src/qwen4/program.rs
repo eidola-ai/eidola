@@ -654,20 +654,27 @@ pub(super) struct AttnAt {
     /// blocks its KV table does.
     pub width: u32,
     pub kv_width: u32,
-    /// Page tables `[rows, width]`: where the raw keys of a logical page lie, and where
-    /// the compressed key of each group does.
+    /// Words from one sequence's page table to the next's: the target's `width`, the
+    /// drafter's one more.
+    pub table_stride: u32,
+    /// Page tables `[sequences, table_stride]`: where the raw keys of a logical page lie,
+    /// and where the compressed key of each group does.
     pub tx: Arr,
     pub ts: Arr,
-    /// The drafter's compression: the closing rows' raw keys into the staging, its table
-    /// and positions, the keys out of it.
+    /// `[rows]`: each row's sequence, its row of `tx`, `ts` and `kv`.
+    pub row_table: Arr,
+    /// The drafter's compression: the closing rows' raw keys into the staging, its tables
+    /// (overlapping, a word apart) and each close's of them, its positions, the keys out
+    /// of it.
     pub stage_in: ItemsAt,
     pub stage_out: ItemsAt,
     pub ctab: Arr,
+    pub close_table: Arr,
     pub cpos: Arr,
     pub close: usize,
     /// A key at entry `x` is at position `x + key_off`.
     pub key_off: u32,
-    /// Each row's KV blocks `[rows, kv_width]`, and the rows' lists as pages.
+    /// Each sequence's KV blocks `[sequences, kv_width]`, and the rows' lists as pages.
     pub kv: Arr,
     pub list: Option<ListAt>,
 }
@@ -1678,29 +1685,43 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             block_size: self.cfg.block_size,
             reserved: 0,
         };
-        let key =
-            |x: u64, tables: u64, positions: u64, n: usize, layer, layers, stride| IndexKeyParams {
-                raw: proj + ioff + u64::from(ih * idim) * 2,
-                x,
-                tables,
-                positions,
-                norm: w.index_k_norm,
-                rope_cos: self.weights.rope_cos,
-                rope_sin: self.weights.rope_sin,
-                status,
-                rows: n32(n),
-                dim: idim,
-                raw_stride: pw,
-                table_stride: stride,
-                layer,
-                layers,
-                block_size: g,
-                group: g,
-                rotary: d.rotary,
-                eps: d.eps,
-            };
+        let key = |x: u64,
+                   (tables, row_table): (u64, u64),
+                   positions: u64,
+                   n: usize,
+                   layer,
+                   layers,
+                   stride| IndexKeyParams {
+            raw: proj + ioff + u64::from(ih * idim) * 2,
+            x,
+            tables,
+            row_table,
+            positions,
+            norm: w.index_k_norm,
+            rope_cos: self.weights.rope_cos,
+            rope_sin: self.weights.rope_sin,
+            status,
+            rows: n32(n),
+            dim: idim,
+            raw_stride: pw,
+            table_stride: stride,
+            layer,
+            layers,
+            block_size: g,
+            group: g,
+            rotary: d.rotary,
+            eps: d.eps,
+        };
         let tw = at.width;
-        let raw = key(xplane, a(at.tx), a(at.xpos), rows, layer, pool.layers, tw);
+        let raw = key(
+            xplane,
+            (a(at.tx), a(at.row_table)),
+            a(at.xpos),
+            rows,
+            layer,
+            pool.layers,
+            at.table_stride,
+        );
         // SAFETY: the pass's rows; the targets and pages are blocks the rows' slots alone
         // map.
         unsafe {
@@ -1719,7 +1740,15 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 ),
             ];
             self.copy_groups(tb, &[(&at.stage_in, row, &xb)])?;
-            let c = key(self.s(B::Xst), a(at.ctab), a(at.cpos), at.close, 0, 1, tw);
+            let c = key(
+                self.s(B::Xst),
+                (a(at.ctab), a(at.close_table)),
+                a(at.cpos),
+                at.close,
+                0,
+                1,
+                1,
+            );
             // SAFETY: the staging holds the closing rows' pages.
             unsafe { self.dev.q4_index_compress(&c)? };
             self.copy_groups(tb, &[(&at.stage_out, row, &xb)])?;
@@ -1756,6 +1785,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             q: self.s(B::Iq),
             x: xplane,
             tables: a(at.ts),
+            row_table: a(at.row_table),
             positions: a(at.epos),
             scores: self.s(B::Sc),
             status,
@@ -1763,7 +1793,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             heads: ih,
             dim: idim,
             q_stride: ih * idim,
-            table_stride: tw,
+            table_stride: at.table_stride,
             layer,
             layers: pool.layers,
             block_size: g,
@@ -1829,6 +1859,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             counts: self.s(B::Cnt),
             positions: a(at.epos),
             tables: a(at.kv),
+            row_table: a(at.row_table),
             indptr: a(l.indptr),
             indices: a(l.indices),
             rows: n32(rows),

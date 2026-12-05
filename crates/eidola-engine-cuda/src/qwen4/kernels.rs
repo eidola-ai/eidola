@@ -409,6 +409,7 @@ fn index_key_ok(p: &IndexKeyParams, what: &str) -> Result<()> {
         p.raw != 0
             && p.x != 0
             && p.tables != 0
+            && p.row_table != 0
             && p.positions != 0
             && p.norm != 0
             && p.rope_cos != 0
@@ -439,7 +440,17 @@ pub fn index_compress_grid(p: &IndexKeyParams) -> Result<[u32; 3]> {
 
 pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
     ensure(
-        p.q != 0 && p.x != 0 && p.tables != 0 && p.positions != 0 && p.scores != 0 && p.status != 0,
+        [
+            p.q,
+            p.x,
+            p.tables,
+            p.row_table,
+            p.positions,
+            p.scores,
+            p.status,
+        ]
+        .iter()
+        .all(|&a| a != 0),
         "index score: null",
     )?;
     ensure(
@@ -493,6 +504,7 @@ pub fn list_pages_grid(p: &ListPagesParams) -> Result<[u32; 3]> {
             p.counts,
             p.positions,
             p.tables,
+            p.row_table,
             p.indptr,
             p.indices,
             p.status,
@@ -973,8 +985,16 @@ mod tests {
             group: 4,
             rotary: 64,
             eps: 1e-6,
+            row_table: 9,
         };
         assert_eq!(index_raw_grid(&key).unwrap(), [1, 300, 1]);
+        assert!(
+            index_raw_grid(&IndexKeyParams {
+                row_table: 0,
+                ..key
+            })
+            .is_err()
+        );
         assert_eq!(index_compress_grid(&key).unwrap(), [3, 1, 1]);
         assert!(
             index_raw_grid(&IndexKeyParams {
@@ -1003,7 +1023,15 @@ mod tests {
             score_stride: 1000,
             root: 128f32.sqrt(),
             budget: 0,
+            row_table: 7,
         };
+        assert!(
+            index_score_grid(&IndexScoreParams {
+                row_table: 0,
+                ..score
+            })
+            .is_err()
+        );
         // Four heads: four groups a block; 250 blocks cover 1,000 groups, under the
         // launch's 1,024 at 7 rows (147 a row); at 300 rows four a row.
         assert_eq!(index_score_grid(&score).unwrap(), [147, 7, 1]);
@@ -1192,8 +1220,16 @@ mod tests {
             block_size: 64,
             layers: 3,
             status: 7,
+            row_table: 8,
         };
         assert_eq!(list_pages_grid(&pages).unwrap(), [5, 1, 1]);
+        assert!(
+            list_pages_grid(&ListPagesParams {
+                row_table: 0,
+                ..pages
+            })
+            .is_err()
+        );
         let drafter = ListPagesParams {
             key_off: 1,
             page_size: 1,

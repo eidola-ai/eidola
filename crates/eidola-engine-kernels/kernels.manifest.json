@@ -254,11 +254,11 @@
     },
     {
       "path": "csrc/qwen4_index.cuh",
-      "sha256": "97d80b47ad6fc8940102c35c7e89871209a6c253d19837cef1c653b6e6676183"
+      "sha256": "46c31e665f1b35702b7b5929f894529eb1c37ff0c58d5ce0887e27fcfe2510d8"
     },
     {
       "path": "csrc/qwen4_index_abi.cuh",
-      "sha256": "fc514709d5a48c85c633a6888ae731621befae0c82964b2a5dbb5ff76af79a96"
+      "sha256": "71815aaf399ad0ae9a0ea062f2fabbcec777f82104ce853947b6adb61a02fdf1"
     },
     {
       "path": "csrc/qwen4_moe.cu",
@@ -3310,8 +3310,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_100a.cubin",
-      "sha256": "e9504269a33847dad21d5a5f55d9cbf511f01420de13e07e77b951bf79482b63",
-      "size": 154240,
+      "sha256": "f6c639dbcfe4e9f42db29d24fd57f4dc1eb6ede0f48dcd7f34440ae5b706b281",
+      "size": 154528,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_pages",
@@ -3370,8 +3370,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_100f.cubin",
-      "sha256": "e5e5489f069c8067566c89add61c5345f0f45570e1f505e3871874f739e113a9",
-      "size": 154240,
+      "sha256": "4f4f41bd8025adfec36dabbc5008bb842fc9b201542154b7e2c23e29a48b5323",
+      "size": 154528,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_pages",
@@ -3430,8 +3430,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_103a.cubin",
-      "sha256": "e647ae6cd24a196dfc02177217bd3500cc8c1d16764f42f031daed09e3b22f98",
-      "size": 156848,
+      "sha256": "bebc7c1ee62182bae7fc975987d8786b8019fa99a2ed62dacf17b4117703ff92",
+      "size": 157136,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_pages",
@@ -5014,8 +5014,8 @@
     {
       "name": "qwen4_index",
       "file": "fatbin/qwen4_index.fatbin",
-      "sha256": "f59dc01b2699275098f1a423dd60361755e13df19634d5b49538c9af4c963d8e",
-      "size": 311320,
+      "sha256": "47d490cc8776024301843e448253c8b692b7335d9c3bd165a106e63b4199f456",
+      "size": 311896,
       "archs": [
         "sm_100a",
         "sm_103a"

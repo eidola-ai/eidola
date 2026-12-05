@@ -658,6 +658,9 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             .map(|i| i32::try_from(i).unwrap_or(0))
             .collect();
         let positions = vec![entry; rows as usize];
+        // A sequence a row: row `r` names table `r`.
+        let row_table: Vec<u32> = (0..rows).collect();
+        let row_table = a.put(&bytes_of(&row_table));
         let score = IndexScoreParams {
             q: a.noise((rows * heads * dim) as usize * 2, 21),
             x: a.noise(rows as usize * groups as usize * x_block as usize, 22),
@@ -677,6 +680,7 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             score_stride: groups,
             root: (dim as f32).sqrt(),
             budget,
+            row_table,
         };
         // SAFETY: each row's table, blocks, query and scores.
         let us = replayed(&q4, it, 20, &mut |_| {
@@ -728,6 +732,7 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             block_size: kv_block,
             layers: 1,
             status,
+            row_table,
         };
         // SAFETY: each row's selection, KV table and pages.
         let us = replayed(&q4, it, 20, &mut |_| ok(unsafe { q4.q4_list_pages(&list) }));

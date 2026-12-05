@@ -488,8 +488,8 @@ fn parts_width_of(shapes: &[(u32, u32)], splits: &[((u32, u32), u32)]) -> usize 
 
 /// What a rung of `rows` rows at draft width `w` reserves: a row's most folded
 /// positions (the drafts a live image runs behind, or the whole tail), its most state
-/// writes, a tap and a kept stream, one closing group per drafter row, and every
-/// list's most positions.
+/// writes, a tap and a kept stream, one closing group per drafter row, every list's
+/// most positions, and a sequence's tables a row.
 fn rung_caps_of(
     d: &Dims,
     cfg: &Qwen4CudaExecutorConfig,
@@ -524,6 +524,7 @@ fn rung_caps_of(
         };
         Ok(ListCaps {
             width: d.table_width(),
+            seqs: r,
             pages: rows as usize * cap.div_ceil(page_size) as usize,
             fa2,
         })

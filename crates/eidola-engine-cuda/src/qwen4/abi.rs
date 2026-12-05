@@ -354,8 +354,10 @@ pub struct IndexKeyParams {
     pub group: u32,
     pub rotary: u32,
     pub eps: f32,
+    /// `[rows]`: each row's table, a row of `tables`.
+    pub row_table: u64,
 }
-layout!(IndexKeyParams, 104, { rows: 64, eps: 100 });
+layout!(IndexKeyParams, 112, { rows: 64, eps: 100, row_table: 104 });
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -380,8 +382,10 @@ pub struct IndexScoreParams {
     /// Rows whose complete groups fit it (dense rows) are not scored: the selection
     /// takes their groups without reading a score. 0 scores every row with a group.
     pub budget: u32,
+    /// `[rows]`: each row's table, a row of `tables`.
+    pub row_table: u64,
 }
-layout!(IndexScoreParams, 96, { rows: 48, root: 88 });
+layout!(IndexScoreParams, 104, { rows: 48, root: 88, row_table: 96 });
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -418,8 +422,10 @@ pub struct ListPagesParams {
     pub block_size: u32,
     pub layers: u32,
     pub status: u64,
+    /// `[rows]`: each row's table, a row of `tables`.
+    pub row_table: u64,
 }
-layout!(ListPagesParams, 88, { rows: 48, status: 80 });
+layout!(ListPagesParams, 96, { rows: 48, status: 80, row_table: 88 });
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

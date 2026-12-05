@@ -26,11 +26,11 @@
 #
 # The sizing is the whole 262,144-position context at 256 seats, steps of
 # 2,048 tokens of prefill chunks of 256, three drafts, blocks of 16
-# positions, in the fast profile with decode graphs on: a 78 GiB KV budget
+# positions, in the fast profile with decode graphs on: an 83 GiB KV budget
 # beside the weights and the CUDA executor's reserve (its step scratch at
 # most what the executor's own bound gives), 321 state buffers (a base a
 # seat and a margin of 64 the seats share for snapshots) and about
-# 2,310,000 positions of KV (eidola-common's
+# 2,510,000 positions of KV (eidola-common's
 # `qwen4_fits_one_b200_at_256_seats`). A request slot holds
 # 1 GiB of host memory, so 256 of them and the 64 GiB host tier need the VM's
 # 336 GiB.
@@ -75,7 +75,7 @@ containers:
       - ENGINE_EXECUTOR: "cuda"
       - ENGINE_BIND_ADDR: "0.0.0.0:8080"
       - ENGINE_KV_BLOCK_SIZE: "16"
-      - ENGINE_KV_DEVICE_BYTES: "83751862272"
+      - ENGINE_KV_DEVICE_BYTES: "89120571392"
       - ENGINE_KERNELS_DIR: "/opt/eidola/kernels"
       - ENGINE_CUDA_GRAPHS: "on"
       - ENGINE_GPU_CC: "required"
