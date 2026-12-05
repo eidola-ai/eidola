@@ -1,0 +1,537 @@
+//! The Qwen4 tokenizer: Qwen3.5's byte-level BPE vocabulary loaded as
+//! `tiktoken` loads it (`tiktoken.model`), and the 276 special and reserved
+//! slots after it, exactly as `Qwen4Tokenizer` (`tokenization_qwen4.py`)
+//! builds its `tiktoken.Encoding`.
+//!
+//! - **Ordinary text** ([`Qwen4Tokenizer::encode_ordinary`], the reference's
+//!   `tokenize_segment(text, allow_special=False)`) is split by the
+//!   pre-tokenizer pattern ([`PATTERN`], run by `fancy-regex` as `tiktoken`
+//!   runs it) and each piece is merged by `tiktoken`'s rule: the piece whole if
+//!   it is a token, else repeatedly the adjacent pair whose concatenation has
+//!   the lowest rank, the leftmost among equal ranks. There is no
+//!   normalization, and no special token is ever recognised.
+//! - **Scaffolding** ([`Qwen4Tokenizer::encode_with_specials`],
+//!   `allow_special=True`) also matches every special slot's name as its id,
+//!   leftmost first (the longest of names that start at one place); the text
+//!   between is ordinary.
+//! - **Decoding** concatenates each id's bytes (a special slot's are its name)
+//!   and reads them as UTF-8 with Python's `errors="replace"`, the rule
+//!   [`crate::Detokenizer`] streams.
+//!
+//! Merging keeps the candidate pairs in a heap ordered by (rank, position),
+//! which is the order `tiktoken`'s linear scan picks them in, so a long piece
+//! costs `n log n` rather than `n²`. Nothing derived from encoded text is
+//! cached between calls.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::path::Path;
+
+use aho_corasick::{AhoCorasick, MatchKind};
+use tokenizers::utils::SysRegex;
+
+use crate::error::ChatError;
+use crate::json::{self, Json};
+use crate::prompt::sha256_hex;
+use crate::tokenizer::{GENERATION_CONFIG_FILE, parse_eos_at};
+
+/// The vocabulary file inside the model directory.
+pub const TIKTOKEN_FILE: &str = "tiktoken.model";
+/// The tokenizer configuration inside the model directory: it names the
+/// special slots.
+pub const TOKENIZER_CONFIG_FILE: &str = "tokenizer_config.json";
+
+/// SHA-256 of Qwen4-35B-A3B's `tiktoken.model`.
+pub const QWEN4_TIKTOKEN_SHA256: &str =
+    "8dde380a6405e935f5de16a99eb61c824f3f814dd1ed298784c72babb7a03cdd";
+/// SHA-256 of Qwen4-35B-A3B's `tokenizer_config.json`.
+pub const QWEN4_TOKENIZER_CONFIG_SHA256: &str =
+    "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15";
+
+/// `Qwen4Tokenizer.pat_str`, which the pinned `tokenizer_config.json` also
+/// records as `pretokenize_regex`.
+pub const PATTERN: &str = concat!(
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+",
+    r"|\p{N}",
+    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*",
+    r"|\s*[\r\n]+",
+    r"|\s+(?!\S)",
+    r"|\s+",
+);
+
+/// Base tokens in `tiktoken.model`.
+pub const BASE_TOKENS: u32 = 248_044;
+/// Special and reserved slots after the base tokens.
+pub const SPECIAL_SLOTS: u32 = 276;
+
+/// A Qwen4 tokenizer, loaded from the pinned files.
+pub struct Qwen4Tokenizer {
+    /// Rank (id) of each base token's bytes.
+    ranks: HashMap<Box<[u8]>, u32>,
+    /// The bytes of every id, base tokens then special slots.
+    token_bytes: Vec<Box<[u8]>>,
+    /// Every special slot's name, matched leftmost-longest.
+    specials: AhoCorasick,
+    pattern: SysRegex,
+    eos: Vec<u32>,
+}
+
+impl std::fmt::Debug for Qwen4Tokenizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qwen4Tokenizer")
+            .field("vocab_size", &self.token_bytes.len())
+            .field("eos", &self.eos)
+            .finish_non_exhaustive()
+    }
+}
+
+fn invalid(file: &str, message: impl std::fmt::Display) -> ChatError {
+    ChatError::InvalidArtifact(format!("{file}: {message}"))
+}
+
+impl Qwen4Tokenizer {
+    /// Loads `tiktoken.model`, `tokenizer_config.json` and
+    /// `generation_config.json` (the end-of-sequence ids) from the model
+    /// directory.
+    pub fn from_model_dir(dir: &Path) -> Result<Qwen4Tokenizer, ChatError> {
+        let read = |name: &str| {
+            let path = dir.join(name);
+            std::fs::read(&path).map_err(|e| ChatError::Io {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })
+        };
+        Qwen4Tokenizer::from_bytes(
+            &read(TIKTOKEN_FILE)?,
+            &read(TOKENIZER_CONFIG_FILE)?,
+            &read(GENERATION_CONFIG_FILE)?,
+        )
+    }
+
+    /// Builds the tokenizer from file contents. `tiktoken.model` and
+    /// `tokenizer_config.json` must match their pinned hashes.
+    pub fn from_bytes(
+        tiktoken_model: &[u8],
+        tokenizer_config_json: &[u8],
+        generation_config_json: &[u8],
+    ) -> Result<Qwen4Tokenizer, ChatError> {
+        for (what, bytes, pinned) in [
+            (TIKTOKEN_FILE, tiktoken_model, QWEN4_TIKTOKEN_SHA256),
+            (
+                TOKENIZER_CONFIG_FILE,
+                tokenizer_config_json,
+                QWEN4_TOKENIZER_CONFIG_SHA256,
+            ),
+        ] {
+            let sha256 = sha256_hex(bytes);
+            if sha256 != pinned {
+                return Err(ChatError::UnpinnedArtifact { what, sha256 });
+            }
+        }
+        let eos = parse_eos_at(generation_config_json, GENERATION_CONFIG_FILE, &[])?;
+        Qwen4Tokenizer::build(tiktoken_model, tokenizer_config_json, eos)
+    }
+
+    fn build(
+        tiktoken_model: &[u8],
+        tokenizer_config_json: &[u8],
+        eos: Vec<u32>,
+    ) -> Result<Qwen4Tokenizer, ChatError> {
+        let mut token_bytes = load_tiktoken_bpe(tiktoken_model)?;
+        if token_bytes.len() != BASE_TOKENS as usize {
+            return Err(invalid(
+                TIKTOKEN_FILE,
+                format!("{} base tokens, expected {BASE_TOKENS}", token_bytes.len()),
+            ));
+        }
+        let mut ranks = HashMap::with_capacity(token_bytes.len());
+        for (id, bytes) in token_bytes.iter().enumerate() {
+            if ranks.insert(bytes.clone(), id as u32).is_some() {
+                return Err(invalid(TIKTOKEN_FILE, "a token is listed twice"));
+            }
+        }
+        // Merging falls back to single bytes, so each must be a token.
+        for byte in 0..=255u8 {
+            if !ranks.contains_key([byte].as_slice()) {
+                return Err(invalid(TIKTOKEN_FILE, format!("byte {byte} has no token")));
+            }
+        }
+
+        let config = std::str::from_utf8(tokenizer_config_json)
+            .map_err(|e| invalid(TOKENIZER_CONFIG_FILE, e))
+            .and_then(|text| json::parse(text).map_err(|e| invalid(TOKENIZER_CONFIG_FILE, e)))?;
+        if config.get("pretokenize_regex").and_then(Json::as_str) != Some(PATTERN) {
+            return Err(invalid(
+                TOKENIZER_CONFIG_FILE,
+                "pretokenize_regex is not the pattern this tokenizer implements",
+            ));
+        }
+        // `Qwen4Tokenizer.__init__`: a slot is named by `added_tokens_decoder`,
+        // else `<|reserved_token_{id}|>`.
+        let mut named: HashMap<u32, String> = HashMap::new();
+        for (id, token) in config
+            .get("added_tokens_decoder")
+            .and_then(Json::as_object)
+            .unwrap_or_default()
+        {
+            let id: u32 = id
+                .parse()
+                .map_err(|_| invalid(TOKENIZER_CONFIG_FILE, format!("added token id {id:?}")))?;
+            let Some(content) = token.get("content").and_then(Json::as_str) else {
+                return Err(invalid(
+                    TOKENIZER_CONFIG_FILE,
+                    format!("token {id} has no content"),
+                ));
+            };
+            named.insert(id, content.to_string());
+        }
+        let mut names = Vec::with_capacity(SPECIAL_SLOTS as usize);
+        for id in BASE_TOKENS..BASE_TOKENS + SPECIAL_SLOTS {
+            let name = named
+                .remove(&id)
+                .unwrap_or_else(|| format!("<|reserved_token_{id}|>"));
+            if name.is_empty() || names.contains(&name) {
+                return Err(invalid(
+                    TOKENIZER_CONFIG_FILE,
+                    format!("special slot {id} has an empty or repeated name"),
+                ));
+            }
+            names.push(name);
+        }
+        if let Some(id) = named.keys().next() {
+            return Err(invalid(
+                TOKENIZER_CONFIG_FILE,
+                format!("added token {id} is not a special slot"),
+            ));
+        }
+        token_bytes.extend(names.iter().map(|n| n.as_bytes().into()));
+        let specials = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&names)
+            .map_err(|e| invalid(TOKENIZER_CONFIG_FILE, e))?;
+        let pattern = SysRegex::new(PATTERN).map_err(|e| invalid("pattern", e))?;
+        for &id in &eos {
+            if id as usize >= token_bytes.len() {
+                return Err(invalid(
+                    GENERATION_CONFIG_FILE,
+                    format!("eos id {id} is outside the vocabulary"),
+                ));
+            }
+        }
+        Ok(Qwen4Tokenizer {
+            ranks,
+            token_bytes,
+            specials,
+            pattern,
+            eos,
+        })
+    }
+
+    /// `tokenize_segment(text, allow_special=False)`: ordinary text, in which
+    /// nothing is a special token.
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>, ChatError> {
+        let mut out = Vec::new();
+        self.encode_ordinary_into(text, &mut out, usize::MAX)?;
+        Ok(out)
+    }
+
+    /// `tokenize_segment(text, allow_special=True)`: every special slot's name
+    /// in the text is its id.
+    pub fn encode_with_specials(&self, text: &str) -> Result<Vec<u32>, ChatError> {
+        let mut out = Vec::new();
+        self.encode_with_specials_into(text, &mut out, usize::MAX)?;
+        Ok(out)
+    }
+
+    /// [`Self::encode_with_specials`] onto `out`; `false` once `out` holds
+    /// `limit` ids (the rest of the text is then not encoded).
+    pub(crate) fn encode_with_specials_into(
+        &self,
+        text: &str,
+        out: &mut Vec<u32>,
+        limit: usize,
+    ) -> Result<bool, ChatError> {
+        let mut start = 0;
+        for found in self.specials.find_iter(text) {
+            if !self.encode_ordinary_into(&text[start..found.start()], out, limit)? {
+                return Ok(false);
+            }
+            out.push(BASE_TOKENS + found.pattern().as_u32());
+            if out.len() >= limit {
+                return Ok(false);
+            }
+            start = found.end();
+        }
+        self.encode_ordinary_into(&text[start..], out, limit)
+    }
+
+    /// [`Self::encode_ordinary`] onto `out`; `false` once `out` holds `limit`
+    /// ids (the rest of the text is then not encoded).
+    pub(crate) fn encode_ordinary_into(
+        &self,
+        text: &str,
+        out: &mut Vec<u32>,
+        limit: usize,
+    ) -> Result<bool, ChatError> {
+        // The pattern's last alternatives take any character, so its matches
+        // tile the text. A gap would be text the regex engine gave up on (its
+        // backtracking limit), which must not vanish from the prompt.
+        let mut covered = 0;
+        for (start, end) in self.pattern.find_iter(text) {
+            if start != covered {
+                break;
+            }
+            let piece = &text.as_bytes()[start..end];
+            match self.ranks.get(piece) {
+                Some(&id) => out.push(id),
+                None => byte_pair_encode(piece, &self.ranks, out),
+            }
+            covered = end;
+            if out.len() >= limit {
+                return Ok(false);
+            }
+        }
+        if covered != text.len() {
+            return Err(ChatError::InvalidInput(
+                "tokenization failed: the pre-tokenizer did not cover the text".into(),
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Decodes ids as `tiktoken`'s `decode` does: their bytes, read as UTF-8
+    /// with U+FFFD for what is not. An id past the vocabulary is refused.
+    pub fn decode(&self, ids: &[u32]) -> Result<String, ChatError> {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            bytes.extend_from_slice(self.token_bytes(id).ok_or(ChatError::UnknownToken(id))?);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The bytes of `id` (a special slot's name), or `None` past the
+    /// vocabulary.
+    pub fn token_bytes(&self, id: u32) -> Option<&[u8]> {
+        self.token_bytes.get(id as usize).map(|b| &**b)
+    }
+
+    /// The id of a special slot's name.
+    pub fn special_id(&self, name: &str) -> Option<u32> {
+        (BASE_TOKENS..BASE_TOKENS + SPECIAL_SLOTS)
+            .find(|&id| &*self.token_bytes[id as usize] == name.as_bytes())
+    }
+
+    /// Whether `id` is a special slot (named or reserved).
+    pub fn is_special(&self, id: u32) -> bool {
+        (BASE_TOKENS..BASE_TOKENS + SPECIAL_SLOTS).contains(&id)
+    }
+
+    /// End-of-sequence ids from `generation_config.json`.
+    pub fn eos_token_ids(&self) -> &[u32] {
+        &self.eos
+    }
+
+    pub fn is_eos(&self, id: u32) -> bool {
+        self.eos.contains(&id)
+    }
+
+    /// Every id is defined: 248,320 (base tokens and special slots), the
+    /// sampleable vocabulary.
+    pub fn vocab_size(&self) -> usize {
+        self.token_bytes.len()
+    }
+}
+
+/// `tiktoken.load.load_tiktoken_bpe`: one `base64 rank` per line. The ranks
+/// must be the ids `0..n` in order (`tiktoken` requires them unique, and the
+/// vocabulary's ids are dense).
+fn load_tiktoken_bpe(contents: &[u8]) -> Result<Vec<Box<[u8]>>, ChatError> {
+    let text = std::str::from_utf8(contents).map_err(|e| invalid(TIKTOKEN_FILE, e))?;
+    let mut tokens = Vec::new();
+    for line in text.split('\n').filter(|line| !line.is_empty()) {
+        let bad = || invalid(TIKTOKEN_FILE, format!("line {}", tokens.len() + 1));
+        let (token, rank) = line.split_once(' ').ok_or_else(bad)?;
+        if rank.parse::<usize>().ok() != Some(tokens.len()) {
+            return Err(bad());
+        }
+        tokens.push(base64_decode(token).ok_or_else(bad)?.into());
+    }
+    Ok(tokens)
+}
+
+/// Standard base64 with padding.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let quads = bytes.len() / 4;
+    for (i, quad) in bytes.chunks_exact(4).enumerate() {
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && i + 1 != quads) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &quad[..4 - pad] {
+            n = (n << 6) | value(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let decoded = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        // Padding must not hide set bits.
+        if decoded[3 - pad..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        out.extend_from_slice(&decoded[..3 - pad]);
+    }
+    Some(out)
+}
+
+/// `tiktoken`'s `byte_pair_encode` of a piece that is not itself a token.
+///
+/// `tiktoken` starts from single bytes and repeatedly merges the adjacent
+/// pair whose concatenated bytes have the lowest rank, the leftmost on a tie,
+/// until no pair is a token. Parts are kept as a linked list over the
+/// piece's byte offsets (a part's start never moves), and the candidate pairs
+/// in a min-heap keyed by (rank, start), which yields them in exactly that
+/// order; an entry whose pair has since changed is skipped when popped.
+fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Box<[u8]>, u32>, out: &mut Vec<u32>) {
+    let n = piece.len();
+    if n == 1 {
+        out.push(ranks[piece]);
+        return;
+    }
+    // `next[i]` is the start of the part after the one starting at `i` (`n`
+    // past the last); `prev[i]` the one before. `alive[i]` marks part starts.
+    let mut next: Vec<usize> = (1..=n).collect();
+    let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+    let mut alive = vec![true; n];
+    let mut heap = BinaryHeap::new();
+    let rank_of = |start: usize, end: usize| ranks.get(&piece[start..end]).copied();
+    for i in 0..n - 1 {
+        if let Some(rank) = rank_of(i, i + 2) {
+            heap.push(Reverse((rank, i, i + 2)));
+        }
+    }
+    while let Some(Reverse((_, start, end))) = heap.pop() {
+        // Still the pair of two parts starting at `start`?
+        if !alive[start] || next[start] >= n || next[next[start]] != end {
+            continue;
+        }
+        let second = next[start];
+        alive[second] = false;
+        next[start] = end;
+        if end < n {
+            prev[end] = start;
+        }
+        if end < n
+            && let Some(rank) = rank_of(start, next[end])
+        {
+            heap.push(Reverse((rank, start, next[end])));
+        }
+        let before = prev[start];
+        if before != usize::MAX
+            && let Some(rank) = rank_of(before, end)
+        {
+            heap.push(Reverse((rank, before, end)));
+        }
+    }
+    let mut at = 0;
+    while at < n {
+        out.push(ranks[&piece[at..next[at]]]);
+        at = next[at];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// `tiktoken`'s `_byte_pair_merge`, transcribed: the linear scan.
+    fn byte_pair_encode_by_scan(piece: &[u8], ranks: &HashMap<Box<[u8]>, u32>) -> Vec<u32> {
+        let get = |s: &[u8]| ranks.get(s).copied().unwrap_or(u32::MAX);
+        let mut parts: Vec<(usize, u32)> = (0..piece.len() - 1)
+            .map(|i| (i, get(&piece[i..i + 2])))
+            .collect();
+        parts.push((piece.len() - 1, u32::MAX));
+        parts.push((piece.len(), u32::MAX));
+        let rank_at = |parts: &Vec<(usize, u32)>, i: usize| {
+            if i + 3 < parts.len() {
+                get(&piece[parts[i].0..parts[i + 3].0])
+            } else {
+                u32::MAX
+            }
+        };
+        loop {
+            let mut min = (u32::MAX, usize::MAX);
+            for (i, &(_, rank)) in parts[..parts.len() - 1].iter().enumerate() {
+                if rank < min.0 {
+                    min = (rank, i);
+                }
+            }
+            if min.0 == u32::MAX {
+                break;
+            }
+            let i = min.1;
+            if i > 0 {
+                parts[i - 1].1 = rank_at(&parts, i - 1);
+            }
+            parts[i].1 = rank_at(&parts, i);
+            parts.remove(i + 1);
+        }
+        parts
+            .windows(2)
+            .map(|w| ranks[&piece[w[0].0..w[1].0]])
+            .collect()
+    }
+
+    /// Single bytes, and multi-byte tokens over a small alphabet with ranks
+    /// that make ties and competing merges common.
+    fn toy_ranks(extra: &[Vec<u8>]) -> HashMap<Box<[u8]>, u32> {
+        let mut ranks = HashMap::new();
+        for b in 0..=255u8 {
+            ranks.insert(vec![b].into_boxed_slice(), b as u32 + 1000);
+        }
+        for (rank, token) in extra.iter().enumerate() {
+            ranks
+                .entry(token.clone().into_boxed_slice())
+                .or_insert(rank as u32);
+        }
+        ranks
+    }
+
+    proptest! {
+        #[test]
+        fn heap_merge_is_tiktokens_scan(
+            extra in proptest::collection::vec(proptest::collection::vec(b'a'..b'e', 2..5), 0..40),
+            piece in proptest::collection::vec(b'a'..b'e', 2..60),
+        ) {
+            let ranks = toy_ranks(&extra);
+            let mut heap = Vec::new();
+            byte_pair_encode(&piece, &ranks, &mut heap);
+            prop_assert_eq!(heap, byte_pair_encode_by_scan(&piece, &ranks));
+        }
+    }
+
+    #[test]
+    fn base64_is_strict() {
+        assert_eq!(base64_decode("IQ==").unwrap(), b"!");
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode("AAAA").unwrap(), [0, 0, 0]);
+        for bad in ["", "IQ=", "I===", "IR==", "IQ==IQ==", "I Q=", "aGVsbG8"] {
+            assert_eq!(base64_decode(bad), None, "{bad:?}");
+        }
+    }
+}

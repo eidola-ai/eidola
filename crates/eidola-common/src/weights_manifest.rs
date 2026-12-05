@@ -73,6 +73,8 @@ pub fn required_files(architecture: Architecture) -> &'static [&'static str] {
         }
         Architecture::DeepSeekV41Flash => &DEEPSEEK_V4_1_REQUIRED_FILES,
         Architecture::Qwen35Dense2B | Architecture::Qwen35Dense08B => &QWEN3_5_REQUIRED_FILES,
+        // A stub: the files its node will read are settled with its node.
+        Architecture::Qwen4Moe35BA3B => &REQUIRED_FILES,
     }
 }
 

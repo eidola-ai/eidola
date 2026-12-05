@@ -143,6 +143,12 @@
 //! [`Coverage::Chain`](crate::spec::Coverage) holds valid KV only where the window chain
 //! computed, and the host never shares its blocks as sealed blocks (*Window chain*).
 //!
+//! What an executor derives from several consecutive positions of one group (an
+//! indexer's key compressed from a run of positions) may live in that group's blocks,
+//! beside the positions' KV, in the block holding the run's last position: its bytes
+//! are then a function of the tokens that block covers and those before it, and it is
+//! zeroed, encrypted and demoted with the block.
+//!
 //! # Pooled groups
 //!
 //! A full-attention group with [`KvGroupSpec::ratio`](crate::spec::KvGroupSpec::ratio)
@@ -246,6 +252,12 @@
 //! * **Released slots.** [`Maintenance::SaveState`] stores the state at a boundary the
 //!   slot's tail reaches into a buffer, for a sequence leaving its slot after accepted
 //!   drafts crossed that boundary; it is listed before the slot's `ResetSlot`.
+//! * **Several parts.** A state may have parts of different kinds, one
+//!   [`StateGroupSpec`](crate::spec::StateGroupSpec) each (a linear-attention recurrence
+//!   with its convolution's last inputs; the history of a short convolution over an
+//!   embedding injected into the residual): each part is a function of the token prefix,
+//!   and a buffer's image holds every part, so every part is stored, snapshotted, zeroed,
+//!   encrypted, demoted and promoted with the rest, as one buffer.
 //!
 //! Every stored image of the state at a position is the same bytes, whichever path wrote
 //! it: a prefill row, a decode row, a fold, or `SaveState`.
@@ -256,7 +268,8 @@
 //! position beside the position's own (a lookup addressed by n-grams of ids). The host
 //! passes them for each row's first host token in [`StepAux::history_ids`]; past it the
 //! executor has the row's host tokens and its own drafts. No slot holds them, so a
-//! resumed row needs nothing but KV.
+//! resumed row needs nothing but KV (and, for a model with recurrent state, its base):
+//! no snapshot holds them either.
 //!
 //! # Drafter rows
 //!

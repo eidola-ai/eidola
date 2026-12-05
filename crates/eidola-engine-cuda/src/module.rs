@@ -233,6 +233,20 @@ impl KernelModule {
     }
 }
 
+/// `symbol` of image `image` in `module`, refused unless the image's parameter struct for
+/// it is `P`'s size: what a typed launch wrapper takes a by-value kernel from.
+pub fn bound_params<P>(module: &KernelModule, image: &str, symbol: &str) -> Result<Kernel> {
+    let k = module.bound_kernel(image, symbol)?;
+    if k.meta().params_bytes as usize != std::mem::size_of::<P>() {
+        return Err(CudaError::new(format!(
+            "{symbol}: the image's parameter struct is {} bytes, the host mirror {}",
+            k.meta().params_bytes,
+            std::mem::size_of::<P>()
+        )));
+    }
+    Ok(k)
+}
+
 /// A resolved kernel entry and its launch contract.
 pub struct Kernel {
     /// Keeps the image `func` lives in loaded.

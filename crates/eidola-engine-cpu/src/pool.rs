@@ -1,8 +1,9 @@
 //! Physical KV memory: one pool per KV group, laid out by block.
 //!
 //! A block of a group holds, for each of the group's layers, `block_size` rows of
-//! `[K (num_kv_heads · head_dim_qk) | V (num_kv_heads · head_dim_v)]`, contiguous, so
-//! zeroing or copying a block is one contiguous range. A drafter group's block also holds
+//! `[K (num_kv_heads · head_dim_qk) | V (num_kv_heads · head_dim_v) | X (index_width)]`,
+//! contiguous, so zeroing or copying a block is one contiguous range. `X` is what a
+//! layer keeps per position beside its KV (an indexer's keys); most groups have none. A drafter group's block also holds
 //! one *boundary tap*: the hidden states the drafter continues from, recorded at the
 //! block's last position (see the crate documentation).
 //!
@@ -43,6 +44,8 @@ pub(crate) struct GroupLayout {
     pub head_dim_v: usize,
     /// Floats in one boundary tap (0 for groups without taps).
     pub tap_width: usize,
+    /// Floats each row keeps after its V (0 for groups that keep only KV).
+    pub index_width: usize,
 }
 
 impl GroupLayout {
@@ -50,8 +53,12 @@ impl GroupLayout {
         self.num_kv_heads * self.head_dim_qk
     }
 
+    pub fn v_width(&self) -> usize {
+        self.num_kv_heads * self.head_dim_v
+    }
+
     pub fn row_width(&self) -> usize {
-        self.num_kv_heads * (self.head_dim_qk + self.head_dim_v)
+        self.k_width() + self.v_width() + self.index_width
     }
 }
 
@@ -159,21 +166,37 @@ impl Pool {
         v: &[f32],
     ) {
         let w = self.layout.row_width();
-        let kw = self.layout.k_width();
+        let (kw, vw) = (self.layout.k_width(), self.layout.v_width());
         let r = self.row_index(block, layer, offset);
         let row = &mut self.data[r * w..(r + 1) * w];
         row[..kw].copy_from_slice(k);
-        row[kw..].copy_from_slice(v);
+        row[kw..kw + vw].copy_from_slice(v);
         self.tags[r] = tag;
     }
 
     /// One row's `(K, V, tag)`.
     pub fn read(&self, block: u32, layer: usize, offset: usize) -> (&[f32], &[f32], Tag) {
         let w = self.layout.row_width();
-        let kw = self.layout.k_width();
+        let (kw, vw) = (self.layout.k_width(), self.layout.v_width());
         let r = self.row_index(block, layer, offset);
         let row = &self.data[r * w..(r + 1) * w];
-        (&row[..kw], &row[kw..], self.tags[r])
+        (&row[..kw], &row[kw..kw + vw], self.tags[r])
+    }
+
+    /// Stores what a row keeps after its V; the row's [`Pool::write`] sets its tag.
+    pub fn write_index(&mut self, block: u32, layer: usize, offset: usize, x: &[f32]) {
+        let w = self.layout.row_width();
+        let kv = w - self.layout.index_width;
+        let r = self.row_index(block, layer, offset);
+        self.data[r * w + kv..(r + 1) * w].copy_from_slice(x);
+    }
+
+    /// What a row keeps after its V.
+    pub fn read_index(&self, block: u32, layer: usize, offset: usize) -> &[f32] {
+        let w = self.layout.row_width();
+        let kv = w - self.layout.index_width;
+        let r = self.row_index(block, layer, offset);
+        &self.data[r * w + kv..(r + 1) * w]
     }
 
     pub fn tag(&self, block: u32, layer: usize, offset: usize) -> Tag {

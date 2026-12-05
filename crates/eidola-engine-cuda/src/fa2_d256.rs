@@ -1,10 +1,11 @@
-//! The fast profile's attention: FlashInfer FA2 at head dimension 256
-//! (`flashinfer_fa2_sink_paged_d256`), batch-invariant by MiMo's structure
-//! ([`crate::mimo::attention`]): one KV warp over 64-key tiles, requests cut at
-//! multiples of 64 query positions, every row's keys split at absolute multiples of
-//! [`super::plan::SPLIT_KEYS`] (512) positions and the partials merged in chunk order,
-//! work lists walked by fixed grids. The model has no sinks: every head's sink is `-inf`. The image has query tiles
-//! 16 and 64 only, so a plan's tile is at most [`MAX_TILE`].
+//! The Qwen-family fast profile's attention: FlashInfer FA2 at head dimension 256
+//! (`flashinfer_fa2_sink_paged_d256`), its launches ([`Fa2D256`]) and its plans,
+//! batch-invariant by MiMo's structure ([`crate::mimo::attention`]): one KV warp over
+//! 64-key tiles, requests cut at multiples of 64 query positions, every row's keys split
+//! at absolute multiples of [`SPLIT_KEYS`] (512) positions and the partials merged in
+//! chunk order, work lists walked by fixed grids. The models have no sinks: every head's
+//! sink is `-inf`. The image has query tiles 16 and 64 only, so a plan's tile is at most
+//! [`MAX_TILE`].
 //!
 //! **Two KV groups, one reduction.** The target's layers list their pages from position
 //! 0 at the pool's block size. The drafter's layer holds no KV at position 0 (its first
@@ -17,8 +18,8 @@
 use std::ffi::c_void;
 
 use crate::mimo::attention::{
-    AttnLayer, AttnParams, HostPlan, PagedKv, PagedParams, Partials, PassCaps, PlanView,
-    UintFastdiv,
+    AttnLayer, AttnParams, AttnRequest, HostPlan, PagedKv, PagedParams, Partials, PassCaps,
+    PlanView, Reduction, UintFastdiv,
 };
 use crate::module::{Kernel, KernelModule};
 use crate::{CudaError, Gpu, Result, narrow};
@@ -103,16 +104,117 @@ pub fn pass_words(
     Ok((w, view))
 }
 
+/// The FA2 split: every query's keys are reduced in chunks of this many absolute
+/// positions (from each group's first key), each chunk a work item of its own and the
+/// chunks merged in order, so a row at key `p` merges chunks `0 ..= p / SPLIT_KEYS`
+/// whether it is decoded or prefilled. At a decode step a row's attention is then as many
+/// CTAs as it has chunks, each walking at most `SPLIT_KEYS` keys (MiMo's plan splits at
+/// 1,024). A multiple of the 64-key tile.
+pub const SPLIT_KEYS: u32 = 512;
+
+/// Keys a forward row's partial rows are counted at for FA2's scratch: the scratch holds
+/// one partial row per this many positions of every forward row, or a decode rung's rows
+/// at [`SPLIT_KEYS`], whichever is more ([`partial_rows`]). A prefill pass whose rows need
+/// more (long positions at the shorter chunk) is cut into passes that fit.
+pub const PARTIAL_KEYS: u32 = 1024;
+
+/// One FA2 launch of an attention: its reservation, and the first query row its merge
+/// writes (0 for a pass that is its attention's only one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fa2Pass {
+    pub caps: PassCaps,
+    pub out_row: u32,
+}
+
+/// An FA2 launch's geometry: query heads per KV head, the page size, and the partial
+/// rows the scratch holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fa2Geometry {
+    pub group_size: u32,
+    pub page_size: u32,
+    pub partial_rows: u32,
+}
+
+/// The FA2 plan of `requests` at [`SPLIT_KEYS`], in passes whose partial rows fit the
+/// scratch.
+pub fn fa2_plan(requests: &[AttnRequest], g: &Fa2Geometry) -> Result<HostPlan> {
+    HostPlan::with_split_keys(
+        requests,
+        g.group_size,
+        g.page_size,
+        Reduction::Split,
+        g.partial_rows,
+        MAX_TILE,
+        SPLIT_KEYS,
+    )
+}
+
+/// An eager attention's reservations: exactly its plan's own passes.
+pub fn own_passes(plan: &HostPlan) -> Result<Vec<Fa2Pass>> {
+    plan.passes()
+        .iter()
+        .map(|p| {
+            let shape = p.shape(plan)?;
+            Ok(Fa2Pass {
+                caps: PassCaps {
+                    shape,
+                    work_items: shape.grid,
+                    pages: narrow(p.indices.len(), "pages")?,
+                },
+                out_row: p.q_rows.start,
+            })
+        })
+        .collect()
+}
+
+/// A request over `rows` consecutive queries ending at key index `last` (relative
+/// positions), its pages `page(j)` for every page index of keys `0 ..= last`.
+pub fn request(
+    q_start: u32,
+    rows: u32,
+    last: u32,
+    page_size: u32,
+    page: &mut dyn FnMut(u32) -> u32,
+) -> AttnRequest {
+    let kv_len = last + 1;
+    AttnRequest {
+        q_start,
+        qo_len: rows,
+        pages: (0..kv_len.div_ceil(page_size)).map(page).collect(),
+        kv_start: 0,
+        kv_len,
+    }
+}
+
+/// The page every key of a padding request reads: the pad block (target) or its first
+/// row (drafter), which no table maps.
+pub fn pad_page(pad_block: u32, page_size: u32, block_size: u32) -> u32 {
+    if page_size == 1 {
+        u32::try_from(drafter_page(pad_block, 0, block_size)).expect("a page id within the pool")
+    } else {
+        pad_block
+    }
+}
+
+/// The partial rows FA2's scratch holds for forwards of `rows` query rows and decode
+/// rungs of `decode_rows`, every row reaching `positions`: a forward row's at one per
+/// [`PARTIAL_KEYS`] positions or a rung row's at one per [`SPLIT_KEYS`], the more of the
+/// two. A rung's attention is one pass; an eager forward's takes as many as its rows need.
+pub fn partial_rows(rows: u32, decode_rows: u32, positions: u32) -> u32 {
+    rows.saturating_mul(positions.div_ceil(PARTIAL_KEYS).max(1))
+        .max(decode_rows.saturating_mul(positions.div_ceil(SPLIT_KEYS).max(1)))
+}
+
 /// The d256 instances and their merge.
-pub struct QwenAttention {
+pub struct Fa2D256 {
     _module: KernelModule,
     /// Split instances at query tiles 16 and 64.
     split: [Kernel; 2],
     merge: Kernel,
 }
 
-impl QwenAttention {
-    pub fn from_module(module: KernelModule) -> Result<QwenAttention> {
+impl Fa2D256 {
+    pub fn from_module(module: KernelModule) -> Result<Fa2D256> {
         module.expect_image(IMAGE)?;
         let get = |s: &str| -> Result<Kernel> {
             let k = module.kernel(s)?;
@@ -135,7 +237,7 @@ impl QwenAttention {
         if merge.meta().params_bytes != 0 {
             return Err(CudaError::new("the attention merge takes an argument list"));
         }
-        Ok(QwenAttention {
+        Ok(Fa2D256 {
             split: [
                 get("eidola_fa2_sink_paged_d256_bf16_q16")?,
                 get("eidola_fa2_sink_paged_d256_bf16_q64")?,
@@ -291,5 +393,21 @@ mod tests {
         assert_eq!(drafter_page(3, 0, 4), 24);
         assert_eq!(drafter_page(3, 3, 4), 27);
         assert_eq!(drafter_page(0, 1, 4), 1);
+    }
+
+    #[test]
+    fn drafter_requests_count_keys_from_position_one() {
+        // A drafter row at s = 9 sees positions 1 ..= 9: nine relative keys, one page each.
+        let mut pages = Vec::new();
+        let r = request(0, 1, 8, 1, &mut |j| {
+            pages.push(j + 1);
+            j + 1
+        });
+        assert_eq!(r.kv_len, 9);
+        assert_eq!(r.pages.len(), 9);
+        assert_eq!(pages.first(), Some(&1));
+        assert_eq!(pages.last(), Some(&9));
+        assert_eq!(pad_page(5, 1, 4), 40);
+        assert_eq!(pad_page(5, 4, 4), 5);
     }
 }

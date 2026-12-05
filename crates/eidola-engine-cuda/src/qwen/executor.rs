@@ -40,17 +40,12 @@ mod program;
 #[path = "executor_tests.rs"]
 mod tests;
 
-use std::any::Any;
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use eidola_engine::executor::{
-    Executor, ExecutorError, Maintenance, SeqEntry, Slot, StateRow, StateWrite, StepInput,
-    StepOutput,
+    Executor, ExecutorError, SeqEntry, Slot, StateRow, StateWrite, StepInput, StepOutput,
 };
-use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::sampling::SamplingParams;
-use eidola_engine::secret::KvKey;
 use eidola_engine::spec::{
     AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK, NULL_STATE,
     StateGroupSpec, StateSpec,
@@ -59,14 +54,19 @@ use eidola_engine_model::qwen::QwenModel;
 use eidola_engine_model::qwen::config::LayerKind;
 
 use super::abi::*;
-use super::device::{CipherRange, QwenDevice, QwenProfile};
+use super::device::QwenDevice;
 use super::plan::{
-    self, AttnRows, DrafterPass, Fa2Geometry, Geo, Item, Layout, SAMPLE_WORDS, Shape, StepPlan,
-    TargetPass, buf,
+    self, AttnRows, DrafterPass, Geo, Item, Layout, SAMPLE_WORDS, Shape, StepPlan, TargetPass, buf,
 };
 use super::weights::DevWeights;
+use crate::fa2_d256::{self, Fa2Geometry, Fa2Pass};
+use crate::live_state::{SlotRec, Src, StateStrategy, source};
+use crate::memory::Alloc;
 use crate::mimo::attention::{PassCaps, Reduction};
 pub use crate::mimo::graph::{CudaGraphs, DecodePath};
+use crate::pools::{KvPool, Maintained, PoolCounts, Pools};
+use crate::profile::QwenProfile;
+use crate::rungs::{DecodeStats, Rung, StepTable, pick_rung};
 use crate::sampler::SampleRow;
 use crate::{CudaError, Result, narrow};
 use program::{Caps, Scratch};
@@ -75,36 +75,6 @@ use program::{Caps, Scratch};
 const TARGET: usize = 0;
 /// KV group of the drafter's layer, when drafting.
 const DRAFTER: usize = 1;
-
-/// A physical block's identity across KV and state pools.
-#[derive(Clone, Copy, Debug, Eq)]
-#[cfg_attr(not(test), derive(PartialEq, Hash))]
-struct CryptBlock(u32, u32);
-
-type CryptBlocks = HashSet<CryptBlock>;
-
-/// How the executor reaches a row's DeltaNet states at its `context_len`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum StateStrategy {
-    /// A live image per slot, at the end of its last row's host tokens: a row folds only
-    /// the drafts accepted since. The serving form.
-    #[default]
-    Live,
-    /// Every row loads its base buffer and folds the slot's whole tail, as the reference
-    /// executor does. For measurement: the same bits.
-    Lagging,
-}
-
-impl StateStrategy {
-    /// `live` or `lagging`, exactly.
-    pub fn parse(s: &str) -> Option<StateStrategy> {
-        match s {
-            "live" => Some(StateStrategy::Live),
-            "lagging" => Some(StateStrategy::Lagging),
-            _ => None,
-        }
-    }
-}
 
 /// Executor configuration: memory geometry, drafting and the state strategy, as the
 /// reference executor's (`QwenCpuExecutorConfig`) plus [`StateStrategy`].
@@ -127,43 +97,6 @@ pub struct QwenCudaExecutorConfig {
     pub strategy: StateStrategy,
     /// Whether uniform decode steps replay graphs captured at construction.
     pub graphs: CudaGraphs,
-}
-
-/// A device allocation, its size and what keeps it.
-struct Alloc {
-    addr: u64,
-    bytes: usize,
-    _keep: Box<dyn Any>,
-}
-
-impl Alloc {
-    fn new<D: QwenDevice>(dev: &D, bytes: usize) -> Result<Alloc> {
-        let bytes = bytes.max(8);
-        let (addr, keep) = dev.alloc(bytes)?;
-        Ok(Alloc {
-            addr,
-            bytes,
-            _keep: keep,
-        })
-    }
-}
-
-/// Host-tier memory, and its size.
-struct HostAlloc {
-    ptr: *mut u8,
-    bytes: usize,
-    _keep: Box<dyn Any>,
-}
-
-impl HostAlloc {
-    fn new<D: QwenDevice>(dev: &D, bytes: usize) -> Result<HostAlloc> {
-        let (ptr, keep) = dev.alloc_host(bytes)?;
-        Ok(HostAlloc {
-            ptr,
-            bytes,
-            _keep: keep,
-        })
-    }
 }
 
 /// The model's dimensions, as the kernels take them.
@@ -204,48 +137,6 @@ impl Dims {
     }
 }
 
-/// A slot's state between steps.
-#[derive(Clone, Debug, Default)]
-struct SlotRec {
-    /// `(buffer, base_len)` once a row named it.
-    base: Option<(u32, u32)>,
-    /// Positions of the tail from the base on.
-    tail_len: u32,
-    /// Where the live image stands, when it holds the state after the slot's last row's
-    /// host tokens.
-    live_pos: Option<u32>,
-    /// Positions the kept normed states hold, row by row.
-    hiddens: Vec<u32>,
-}
-
-/// One KV group's pool: per block, per layer, keys `[bs, width]` then values, BF16; with
-/// drafting, the drafter's group also keeps a tap per block (the target's normed state
-/// at the block's last position, BF16).
-struct KvPool {
-    data: Alloc,
-    block_bytes: usize,
-    taps: Option<Alloc>,
-    tap_bytes: usize,
-    layers: u32,
-}
-
-impl KvPool {
-    /// The block's image, in the order it is zeroed, copied and enciphered.
-    fn ranges(&self, b: u32) -> Vec<(u64, usize)> {
-        let mut r = vec![(
-            self.data.addr + u64::from(b) * self.block_bytes as u64,
-            self.block_bytes,
-        )];
-        if let Some(t) = &self.taps {
-            r.push((
-                t.addr + u64::from(b) * self.tap_bytes as u64,
-                self.tap_bytes,
-            ));
-        }
-        r
-    }
-}
-
 /// The CUDA executor for Qwen3.8.
 pub struct QwenCudaExecutor<D: QwenDevice> {
     dev: D,
@@ -253,12 +144,8 @@ pub struct QwenCudaExecutor<D: QwenDevice> {
     spec: ModelSpec,
     dims: Dims,
     weights: DevWeights,
-    pools: Vec<KvPool>,
-    host_pools: Vec<HostAlloc>,
-    /// State buffers: `[num_buffers]` images of `image_stride` bytes (data, then a tag).
-    states: Alloc,
-    host_states: Option<HostAlloc>,
-    image_stride: usize,
+    /// The KV groups, the state buffers and their host tier.
+    pools: Pools,
     /// Live images, one per slot and the padding slot.
     live: Alloc,
     /// Tails, per DeltaNet layer `[slot][cap]` rows: the raw conv inputs (`conv_dim` f32)
@@ -271,20 +158,11 @@ pub struct QwenCudaExecutor<D: QwenDevice> {
     /// `[slot][group][logical block]`.
     tables: Vec<Vec<Vec<u32>>>,
     slots: Vec<SlotRec>,
-    kv_encrypted: Vec<Vec<bool>>,
-    state_encrypted: Vec<bool>,
-    /// Host mirror of each state buffer's tag (its boundary plus one).
-    state_tags: Vec<u32>,
-    host_kv_encrypted: Vec<Vec<bool>>,
-    host_state_encrypted: Vec<bool>,
-    host_state_tags: Vec<u32>,
     steps: u64,
     scratch: Scratch,
     /// The table the program reads: a rung's fixed one, or the eager one.
-    table_base: Cell<u64>,
-    eager_table: Alloc,
-    eager_words: usize,
-    rungs: Vec<Rung>,
+    table: StepTable,
+    rungs: Vec<Rung<Shape, Layout>>,
     path: DecodePath,
     stats: DecodeStats,
     had_rows: bool,
@@ -319,7 +197,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         if a.head_dim > 256 || a.head_dim > ROPE_MAX as usize || a.rotary_dim > a.head_dim {
             return Err(CudaError::new("attention head dim past the kernels'"));
         }
-        if dev.profile() == QwenProfile::Fast && a.head_dim != super::attention::HEAD_DIM as usize {
+        if dev.profile() == QwenProfile::Fast && a.head_dim != fa2_d256::HEAD_DIM as usize {
             return Err(CudaError::new(
                 "the fast profile's attention is compiled for 256-wide heads",
             ));
@@ -379,34 +257,23 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 layers: u32of(layers, "layers")?,
             });
         }
-        let tiered = cfg.host_blocks > 0;
-        if tiered != (cfg.host_state_buffers > 0) {
-            return Err(CudaError::new(
-                "a host tier for the KV and the state alike, or neither",
-            ));
-        }
-        let mut host_pools = Vec::new();
-        if tiered {
-            for p in &pools {
-                let bytes = cfg.host_blocks as usize
-                    * (p.block_bytes + p.tap_bytes * usize::from(p.taps.is_some()));
-                host_pools.push(HostAlloc::new(&dev, bytes)?);
-            }
-        }
         let data_bytes = dn_layers * dims.layer_floats() * 4;
         // Images a whole number of conv rows apart (and of 256 bytes), so the row copies
         // address any image's conv history as rows of one buffer.
         let row = dims.conv_dim() as usize * 4;
         let image_stride = (data_bytes + 4).next_multiple_of(lcm(256, row));
-        let states = Alloc::new(&dev, cfg.state_buffers as usize * image_stride)?;
-        let host_states = if tiered {
-            Some(HostAlloc::new(
-                &dev,
-                cfg.host_state_buffers as usize * image_stride,
-            )?)
-        } else {
-            None
-        };
+        let pools = Pools::new(
+            &dev,
+            pools,
+            PoolCounts {
+                num_blocks: cfg.num_blocks,
+                host_blocks: cfg.host_blocks,
+                state_buffers: cfg.state_buffers,
+                host_state_buffers: cfg.host_state_buffers,
+            },
+            data_bytes,
+            image_stride,
+        )?;
         let slots_n = cfg.num_state_slots as usize;
         // The padding slot's state after every real slot's.
         let live = Alloc::new(&dev, (slots_n + 1) * image_stride)?;
@@ -475,28 +342,15 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         .max()
         .unwrap_or(0) as usize;
         let scratch = Self::alloc_scratch(&dev, &dims, k_max, caps)?;
-        let eager_table = Alloc::new(&dev, 64 * 4)?;
+        let table = StepTable::new(&dev)?;
         let graphs = cfg.graphs;
         let mut ex = Self {
             tables: vec![vec![vec![NULL_BLOCK; width]; groups]; slots_n],
             slots: vec![SlotRec::default(); slots_n],
-            kv_encrypted: vec![vec![false; cfg.num_blocks as usize]; groups],
-            state_encrypted: vec![false; cfg.state_buffers as usize],
-            state_tags: vec![0; cfg.state_buffers as usize],
-            host_kv_encrypted: vec![
-                vec![false; cfg.host_blocks as usize];
-                if tiered { groups } else { 0 }
-            ],
-            host_state_encrypted: vec![false; cfg.host_state_buffers as usize],
-            host_state_tags: vec![0; cfg.host_state_buffers as usize],
             dev,
             dims,
             weights,
             pools,
-            host_pools,
-            states,
-            host_states,
-            image_stride,
             live,
             tails_conv,
             tails_ab,
@@ -505,10 +359,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             spec,
             cfg,
             steps: 0,
-            table_base: Cell::new(scratch.table.addr),
             scratch,
-            eager_table,
-            eager_words: 64,
+            table,
             rungs: Vec::new(),
             path: DecodePath::Eager,
             stats: DecodeStats::default(),
@@ -544,19 +396,15 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     }
 
     fn state_pool(&self) -> u32 {
-        n32(self.pools.len())
-    }
-
-    fn data_bytes(&self) -> usize {
-        self.dn_layers() * self.dims.layer_floats() * 4
+        self.pools.state_pool()
     }
 
     fn state_addr(&self, b: u32) -> u64 {
-        self.states.addr + u64::from(b) * self.image_stride as u64
+        self.pools.state_addr(b)
     }
 
     fn live_addr(&self, slot: Slot) -> u64 {
-        self.live.addr + u64::from(slot) * self.image_stride as u64
+        self.live.addr + u64::from(slot) * self.pools.image_stride as u64
     }
 
     /// Bytes of one layer in an image.
@@ -592,112 +440,11 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
 impl<D: QwenDevice> QwenCudaExecutor<D> {
     /// The ranges of a block of `group` (the state pool's index for a state buffer).
     fn block_ranges(&self, group: u32, b: u32) -> Vec<(u64, usize)> {
-        if group == self.state_pool() {
-            let base = self.state_addr(b);
-            return vec![
-                (base, self.data_bytes()),
-                (base + self.data_bytes() as u64, 4),
-            ];
-        }
-        self.pools[group as usize].ranges(b)
-    }
-
-    /// Bytes of a host-tier block of `group`.
-    fn host_block_bytes(&self, group: u32) -> usize {
-        if group == self.state_pool() {
-            return self.image_stride;
-        }
-        let p = &self.pools[group as usize];
-        p.block_bytes + if p.taps.is_some() { p.tap_bytes } else { 0 }
-    }
-
-    /// Host block `host` of `group`'s host tier (the state pool's index for a state
-    /// buffer); panics on a group without a host tier, the null block or a block outside
-    /// the tier, before any address is formed.
-    fn host_block_ptr(&self, group: u32, host: u32) -> *mut u8 {
-        let (base, blocks) = if group == self.state_pool() {
-            (
-                self.host_states.as_ref().map(|h| h.ptr),
-                self.cfg.host_state_buffers,
-            )
-        } else {
-            (
-                self.host_pools.get(group as usize).map(|h| h.ptr),
-                self.cfg.host_blocks,
-            )
-        };
-        let base = base.unwrap_or_else(|| panic!("group {group} has no host tier"));
-        assert!(
-            host != NULL_BLOCK && host < blocks,
-            "host block {host} outside group {group}'s host tier"
-        );
-        // SAFETY: the tier holds `blocks` blocks of `host_block_bytes`, and `host` is
-        // one of them.
-        unsafe { base.add(host as usize * self.host_block_bytes(group)) }
+        self.pools.block_ranges(group, b)
     }
 
     fn zero_block(&mut self, group: u32, b: u32) -> Result<()> {
-        for (addr, bytes) in self.block_ranges(group, b) {
-            // SAFETY: a block's ranges lie inside its pool.
-            unsafe { self.dev.zero(addr, bytes)? };
-        }
-        if group == self.state_pool() {
-            self.state_encrypted[b as usize] = false;
-            self.state_tags[b as usize] = 0;
-        } else {
-            self.kv_encrypted[group as usize][b as usize] = false;
-        }
-        Ok(())
-    }
-
-    /// A block's image and its keystream, into `batch`: each range from a fresh keystream
-    /// block, as `eidola_engine::kv_cipher` defines a block image. The caller XORs the
-    /// batch ([`QwenDevice::cipher_ranges`]) before anything else touches the block.
-    fn crypt<'k>(
-        &mut self,
-        group: u32,
-        b: u32,
-        key: &'k KvKey,
-        nonce: &KvNonce,
-        encrypt: bool,
-        batch: &mut Vec<CipherRange<'k>>,
-    ) -> Result<()> {
-        let flag = if group == self.state_pool() {
-            &mut self.state_encrypted[b as usize]
-        } else {
-            &mut self.kv_encrypted[group as usize][b as usize]
-        };
-        assert_ne!(*flag, encrypt, "group {group} block {b}: crypt twice");
-        *flag = encrypt;
-        let mut counter = 0u32;
-        for (addr, bytes) in self.block_ranges(group, b) {
-            let words = u32of(bytes / 4, "cipher words")?;
-            batch.push(CipherRange {
-                addr,
-                words,
-                counter,
-                key,
-                nonce: *nonce,
-            });
-            counter += words.div_ceil(16);
-        }
-        Ok(())
-    }
-
-    /// XORs every range of `batch` with its keystream in one launch, and empties it.
-    fn flush_crypts(
-        &self,
-        batch: &mut Vec<CipherRange<'_>>,
-        blocks: &mut CryptBlocks,
-    ) -> Result<()> {
-        #[cfg(test)]
-        tests::record_crypts(batch);
-        // SAFETY: each range is a piece of one block of a pool; the blocks are distinct
-        // (`blocks`), so the ranges do not overlap.
-        let r = unsafe { self.dev.cipher_ranges(batch) };
-        batch.clear();
-        blocks.clear();
-        r
+        self.pools.zero_block(&self.dev, group, b)
     }
 
     fn reset_slot(&mut self, slot: Slot) -> Result<()> {
@@ -709,7 +456,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         let k1 = self.cfg.draft_tokens as usize + 1;
         // SAFETY: the slot's own ranges of the live images, tails and hiddens.
         unsafe {
-            self.dev.zero(self.live_addr(slot), self.image_stride)?;
+            self.dev
+                .zero(self.live_addr(slot), self.pools.image_stride)?;
             for (a, n) in self.tail_ranges(slot) {
                 self.dev.zero(a, n)?;
             }
@@ -720,151 +468,32 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     }
 
     fn set_tag(&mut self, b: u32, len: u32) -> Result<()> {
-        self.state_tags[b as usize] = len + 1;
-        let at = self.state_addr(b) + self.data_bytes() as u64;
-        // SAFETY: the buffer's tag word.
-        unsafe { self.dev.upload(at, &(len + 1).to_le_bytes()) }
+        self.pools.set_tag(&self.dev, b, len)
     }
 
-    /// The step's maintenance in its order. Consecutive encryptions and decryptions run
-    /// as one cipher launch over all their blocks' ranges, queued before the next other
-    /// operation (which may read or move those blocks) and before any block's second one.
+    /// The step's maintenance in its order ([`crate::pools::maintain`]).
     fn maintain(&mut self, step: &StepInput) -> Result<()> {
-        let state = self.state_pool();
-        let mut batch: Vec<CipherRange<'_>> = Vec::new();
-        let mut blocks = CryptBlocks::default();
-        // Whether the device's queue has drained since anything was queued on it: a run
-        // of host zeros waits for it once.
-        let mut drained = false;
-        for m in &step.maintenance {
-            if !matches!(m, Maintenance::ZeroHost { .. }) || !batch.is_empty() {
-                drained = false;
-            }
-            match *m {
-                Maintenance::Encrypt { group, block, .. }
-                | Maintenance::Decrypt { group, block, .. } => {
-                    if blocks.contains(&CryptBlock(group, block)) {
-                        self.flush_crypts(&mut batch, &mut blocks)?;
-                    }
-                }
-                _ => self.flush_crypts(&mut batch, &mut blocks)?,
-            }
-            match *m {
-                Maintenance::SaveState { slot, len, buffer } => {
-                    self.save_state(slot, len, buffer)?
-                }
-                Maintenance::ResetSlot { slot } => self.reset_slot(slot)?,
-                Maintenance::Copy { group, src, dst } => {
-                    assert_ne!(group, state, "a copy names the state pool");
-                    let (s, d) = (self.block_ranges(group, src), self.block_ranges(group, dst));
-                    for ((sa, n), (da, _)) in s.into_iter().zip(d) {
-                        // SAFETY: two distinct blocks of one pool.
-                        unsafe { self.dev.copy(da, sa, n)? };
-                    }
-                    self.kv_encrypted[group as usize][dst as usize] =
-                        self.kv_encrypted[group as usize][src as usize];
-                }
-                Maintenance::Zero { group, block } => self.zero_block(group, block)?,
-                Maintenance::Encrypt {
-                    group,
-                    block,
-                    key,
-                    nonce,
-                }
-                | Maintenance::Decrypt {
-                    group,
-                    block,
-                    key,
-                    nonce,
-                } => {
-                    let encrypt = matches!(m, Maintenance::Encrypt { .. });
-                    let key = step
-                        .kv_keys
-                        .get(key as usize)
-                        .unwrap_or_else(|| panic!("maintenance names key {key}, not in the step"));
-                    self.crypt(group, block, key, &nonce, encrypt, &mut batch)?;
-                    blocks.insert(CryptBlock(group, block));
-                }
-                Maintenance::Demote { group, block, host } => {
-                    let enc = if group == state {
-                        self.state_encrypted[block as usize]
-                    } else {
-                        self.kv_encrypted[group as usize][block as usize]
-                    };
-                    assert!(
-                        enc,
-                        "group {group} block {block}: demote of a plaintext block"
-                    );
-                    let mut at = self.host_block_ptr(group, host);
-                    for (addr, n) in self.block_ranges(group, block) {
-                        // SAFETY: the block's ranges, into its host block.
-                        unsafe {
-                            self.dev.copy_to_host(at, addr, n)?;
-                            at = at.add(n);
-                        }
-                    }
-                    if group == state {
-                        self.host_state_encrypted[host as usize] = true;
-                        self.host_state_tags[host as usize] = self.state_tags[block as usize];
-                    } else {
-                        self.host_kv_encrypted[group as usize][host as usize] = true;
-                    }
-                }
-                Maintenance::Promote { group, host, block } => {
-                    let held = if group == state {
-                        self.host_state_encrypted[host as usize]
-                    } else {
-                        self.host_kv_encrypted[group as usize][host as usize]
-                    };
-                    assert!(held, "group {group} host {host}: promote of no ciphertext");
-                    let mut at = self.host_block_ptr(group, host).cast_const();
-                    for (addr, n) in self.block_ranges(group, block) {
-                        // SAFETY: as Demote, the other way.
-                        unsafe {
-                            self.dev.copy_from_host(addr, at, n)?;
-                            at = at.add(n);
-                        }
-                    }
-                    if group == state {
-                        self.state_encrypted[block as usize] = true;
-                        self.state_tags[block as usize] = self.host_state_tags[host as usize];
-                    } else {
-                        self.kv_encrypted[group as usize][block as usize] = true;
-                    }
-                }
-                Maintenance::ZeroHost { group, host } => {
-                    if !drained {
-                        self.dev.synchronize()?;
-                        drained = true;
-                    }
-                    let ptr = self.host_block_ptr(group, host);
-                    // SAFETY: the host block; the queue has drained.
-                    unsafe { std::ptr::write_bytes(ptr, 0, self.host_block_bytes(group)) };
-                    if group == state {
-                        self.host_state_encrypted[host as usize] = false;
-                        self.host_state_tags[host as usize] = 0;
-                    } else {
-                        self.host_kv_encrypted[group as usize][host as usize] = false;
-                    }
-                }
-            }
-        }
-        self.flush_crypts(&mut batch, &mut blocks)
+        crate::pools::maintain(self, step)
+    }
+}
+
+impl<D: QwenDevice> Maintained for QwenCudaExecutor<D> {
+    type Dev = D;
+
+    fn parts(&mut self) -> (&D, &mut Pools) {
+        (&self.dev, &mut self.pools)
+    }
+
+    fn save_state(&mut self, slot: Slot, len: u32, buffer: u32) -> Result<()> {
+        QwenCudaExecutor::save_state(self, slot, len, buffer)
+    }
+
+    fn reset_slot(&mut self, slot: Slot) -> Result<()> {
+        QwenCudaExecutor::reset_slot(self, slot)
     }
 }
 
 // ---- the step's plan ----
-
-/// Where a run's recurrence starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Src {
-    /// The zero state.
-    Zero,
-    /// A slot's live image.
-    Live(Slot),
-    /// A state buffer.
-    Buffer(u32),
-}
 
 /// One run through the target (or, with no tokens, a fold alone): its host tokens, then
 /// its drafts.
@@ -942,23 +571,6 @@ struct Placed {
     plain: Vec<Option<u32>>,
 }
 
-/// A captured decode rung: its rows and draft width, its shape and layout, and its graph.
-struct Rung {
-    width: u32,
-    rows: u32,
-    shape: Shape,
-    layout: Layout,
-    graph: Option<Box<dyn Any>>,
-}
-
-/// Steps run by each path ([`QwenCudaExecutor::decode_stats`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DecodeStats {
-    pub eager: u64,
-    pub direct: u64,
-    pub replay: u64,
-}
-
 /// The token a padding row embeds.
 const PAD_TOKEN: u32 = 0;
 
@@ -994,7 +606,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     /// Conv rows (of `conv_dim` f32) per image: images are laid out a whole number of
     /// them apart.
     fn rows_per_image(&self) -> u32 {
-        n32(self.image_stride / (self.dims.conv_dim() as usize * 4))
+        n32(self.pools.image_stride / (self.dims.conv_dim() as usize * 4))
     }
 
     fn src_addr(&self, s: Src) -> u64 {
@@ -1037,7 +649,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             "slot {slot} group {group} position {pos}: write to a shared block"
         );
         assert!(
-            !self.kv_encrypted[group][b as usize],
+            !self.pools.is_encrypted(n32(group), b),
             "slot {slot}: write to an encrypted block"
         );
         b
@@ -1082,37 +694,18 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         }
     }
 
-    /// The source a slot's recurrence starts from for positions up to `upto`: its live
-    /// image when the strategy keeps one and it stands at or before `upto` past the base,
-    /// else its base buffer (the zero state for `NULL_STATE`), and its position.
+    /// The source a slot's recurrence starts from for positions up to `upto`
+    /// ([`crate::live_state::source`]).
     fn source(&self, slot: Slot, upto: u32, writes_after: u32) -> (Src, u32) {
         let rec = &self.slots[slot as usize];
-        let (base, base_len) = rec.base.expect("a slot with a base");
-        if self.cfg.strategy == StateStrategy::Live
-            && let Some(lp) = rec.live_pos
-            && lp >= base_len
-            && lp <= upto
-            && lp < writes_after
-        {
-            return (Src::Live(slot), lp);
-        }
-        if base == NULL_STATE {
-            assert_eq!(
-                base_len, 0,
-                "the zero state named as the state at {base_len}"
-            );
-            return (Src::Zero, 0);
-        }
-        assert!(
-            !self.state_encrypted[base as usize],
-            "state buffer {base}: read while encrypted"
-        );
-        assert_eq!(
-            self.state_tags[base as usize],
-            base_len + 1,
-            "state buffer {base}: holds another boundary's state"
-        );
-        (Src::Buffer(base), base_len)
+        source(
+            self.cfg.strategy,
+            &self.pools,
+            slot,
+            rec,
+            upto,
+            writes_after,
+        )
     }
 
     /// One target pass over `runs`: its DeltaNet sequences, staging and keeping copies,
@@ -1221,7 +814,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             if fast && n > 0 {
                 tp.attn
                     .requests
-                    .push(plan::request(t, n, r.start + n - 1, bs, &mut |j| {
+                    .push(fa2_d256::request(t, n, r.start + n - 1, bs, &mut |j| {
                         self.blk(r.slot, TARGET, j * bs)
                     }));
             }
@@ -1257,16 +850,18 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             if fast && !kv_only {
                 let last = rows[j - 1].1;
                 // Keys from position 1: relative key `x` is position `x + 1`.
-                a.requests
-                    .push(plan::request(n32(i), n32(j - i), last - 1, 1, &mut |x| {
+                a.requests.push(fa2_d256::request(
+                    n32(i),
+                    n32(j - i),
+                    last - 1,
+                    1,
+                    &mut |x| {
                         let pos = x + 1;
-                        let page = super::attention::drafter_page(
-                            self.blk(slot, DRAFTER, pos),
-                            pos % bs,
-                            bs,
-                        );
+                        let page =
+                            fa2_d256::drafter_page(self.blk(slot, DRAFTER, pos), pos % bs, bs);
                         u32::try_from(page).expect("a page id within the pool")
-                    }));
+                    },
+                ));
             }
             let _ = s0;
             i = j;
@@ -1570,16 +1165,16 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                     g.page_size,
                     pages,
                     len,
-                    super::attention::MAX_TILE,
-                    plan::SPLIT_KEYS,
+                    fa2_d256::MAX_TILE,
+                    fa2_d256::SPLIT_KEYS,
                 )
             };
-            s.target.attn.fa2 = vec![plan::Fa2Pass {
+            s.target.attn.fa2 = vec![Fa2Pass {
                 caps: caps(1 + w, &geo.target, blocks)?,
                 out_row: 0,
             }];
             for d in &mut s.lead {
-                d.attn.fa2 = vec![plan::Fa2Pass {
+                d.attn.fa2 = vec![Fa2Pass {
                     caps: caps(1, &geo.drafter, len)?,
                     out_row: 0,
                 }];
@@ -1587,13 +1182,6 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         }
         Ok(s)
     }
-}
-
-/// A slice's bytes.
-fn bytes_of<T: Copy>(x: &[T]) -> &[u8] {
-    // SAFETY: any initialized `Copy` value's bytes may be read; the ABI structs are
-    // `repr(C)` with no padding that carries data the kernels read.
-    unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
 }
 
 // ---- a step ----
@@ -1702,7 +1290,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 );
             } else {
                 assert!(
-                    self.state_tags[buffer as usize] == 0 && !self.state_encrypted[buffer as usize],
+                    self.pools.state_is_free(buffer),
                     "state buffer {buffer}: written while it holds a state"
                 );
             }
@@ -1732,27 +1320,9 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     }
 
     /// Uploads `words` as the table the program reads: the rung's fixed table, or the
-    /// eager table (grown as needed, to a power of two).
+    /// eager table.
     fn upload_table(&mut self, words: &[u32], fixed: bool) -> Result<()> {
-        let addr = if fixed {
-            self.scratch.table.addr
-        } else {
-            if self.eager_words < words.len() {
-                let n = words.len().next_power_of_two();
-                let grown = Alloc::new(&self.dev, n * 4)?;
-                // The table it replaces holds an earlier step's words (token ids,
-                // positions, sampling rows with their seeds): zeroed before it is freed.
-                // SAFETY: the whole of the old table.
-                unsafe { self.dev.zero(self.eager_table.addr, self.eager_words * 4)? };
-                self.dev.synchronize()?;
-                self.eager_table = grown;
-                self.eager_words = n;
-            }
-            self.eager_table.addr
-        };
-        self.table_base.set(addr);
-        // SAFETY: the table holds `words`.
-        unsafe { self.dev.upload(addr, bytes_of(words)) }
+        self.table.upload(&self.dev, words, fixed)
     }
 
     fn readback(&self, words: usize) -> Result<Vec<u32>> {
@@ -1775,19 +1345,14 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         if !uniform {
             return None;
         }
-        self.rungs
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| g.width == w && g.rows as usize >= rows.len())
-            .min_by_key(|(_, g)| g.rows)
-            .map(|(i, _)| i)
+        pick_rung(&self.rungs, w, rows.len())
     }
 
     fn step(&mut self, step: &StepInput) -> Result<StepOutput> {
         self.maintain(step)?;
         for u in &step.table_updates {
             assert!(
-                (u.group as usize) < self.pools.len(),
+                (u.group as usize) < self.pools.kv.len(),
                 "a table update names group {}",
                 u.group
             );
@@ -1974,13 +1539,13 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     /// What the idle scrub zeroes.
     fn idle_ranges(&self) -> Vec<(u64, usize)> {
         let mut ranges = self.scratch_ranges();
-        ranges.push((self.eager_table.addr, self.eager_words * 4));
+        ranges.extend(self.table.ranges());
         let pad = self.pad_block();
-        for g in 0..self.pools.len() {
-            ranges.extend(self.pools[g].ranges(pad));
+        for p in &self.pools.kv {
+            ranges.extend(p.ranges(pad));
         }
         let ps = self.pad_slot();
-        ranges.push((self.live_addr(ps), self.image_stride));
+        ranges.push((self.live_addr(ps), self.pools.image_stride));
         ranges.extend(self.tail_ranges(ps));
         let k1 = self.cfg.draft_tokens as usize + 1;
         ranges.push((self.hidden_row(ps, 0), k1 * self.dims.hidden as usize * 2));
@@ -1995,19 +1560,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     /// still zeroed, and the first error is returned.
     pub fn scrub_all(&mut self) -> Result<()> {
         let mut ranges = self.idle_ranges();
-        for p in &self.pools {
-            ranges.push((p.data.addr, p.data.bytes));
-            if let Some(t) = &p.taps {
-                ranges.push((t.addr, t.bytes));
-            }
-        }
-        for a in [
-            &self.states,
-            &self.live,
-            &self.tails_conv,
-            &self.tails_ab,
-            &self.hiddens,
-        ] {
+        ranges.extend(self.pools.device_ranges());
+        for a in [&self.live, &self.tails_conv, &self.tails_ab, &self.hiddens] {
             ranges.push((a.addr, a.bytes));
         }
         let mut device = Ok(());
@@ -2018,16 +1572,9 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         // The host tier is zeroed even when the device failed (a failed device runs no
         // copy): nothing else can zero this memory before it is freed.
         let drained = self.dev.synchronize();
-        for h in self.host_pools.iter().chain(&self.host_states) {
-            // SAFETY: the whole host allocation; the queue has drained, or the device
-            // failed and runs nothing, so no copy reads or writes it.
-            unsafe { std::ptr::write_bytes(h.ptr, 0, h.bytes) };
-        }
-        for flags in &mut self.host_kv_encrypted {
-            flags.fill(false);
-        }
-        self.host_state_encrypted.fill(false);
-        self.host_state_tags.fill(0);
+        // SAFETY: the queue has drained, or the device failed and runs nothing, so no
+        // copy reads or writes the host tier.
+        unsafe { self.pools.scrub_host() };
         device.and(drained)?;
         for slot in &mut self.tables {
             for g in slot {
@@ -2035,11 +1582,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             }
         }
         self.slots.fill(SlotRec::default());
-        for flags in &mut self.kv_encrypted {
-            flags.fill(false);
-        }
-        self.state_encrypted.fill(false);
-        self.state_tags.fill(0);
+        self.pools.forget_device();
         self.had_rows = false;
         Ok(())
     }
@@ -2094,8 +1637,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             }
         }
         let words = rungs.iter().map(|r| r.layout.words).max().unwrap_or(64);
-        self.scratch.table = Alloc::new(&self.dev, words * 4)?;
-        self.scratch.caps.table = words;
+        self.table.size_fixed(&self.dev, words)?;
         for r in &rungs {
             self.check_rung_fits(&r.shape)?;
         }
@@ -2164,9 +1706,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             "a state saved off a boundary"
         );
         assert!(
-            buffer == base
-                || (self.state_tags[buffer as usize] == 0
-                    && !self.state_encrypted[buffer as usize]),
+            buffer == base || self.pools.state_is_free(buffer),
             "state buffer {buffer}: saved into while it holds a state"
         );
         let (src, src_pos) = self.source(slot, len, len + 1);
@@ -2248,8 +1788,9 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     /// A state buffer's image as words, in its cipher's order: the data, then the tag
     /// (the reference executor's `block_image` of the state pool, word for word).
     pub fn state_image(&self, b: u32) -> Vec<u32> {
-        let mut w = self.read_words(self.state_addr(b), self.data_bytes());
-        w.extend(self.read_words(self.state_addr(b) + self.data_bytes() as u64, 4));
+        let data = self.pools.data_bytes;
+        let mut w = self.read_words(self.state_addr(b), data);
+        w.extend(self.read_words(self.state_addr(b) + data as u64, 4));
         w
     }
 
@@ -2264,31 +1805,15 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     }
 
     pub fn block_is_encrypted(&self, group: u32, b: u32) -> bool {
-        if group == self.state_pool() {
-            self.state_encrypted[b as usize]
-        } else {
-            self.kv_encrypted[group as usize][b as usize]
-        }
+        self.pools.is_encrypted(group, b)
     }
 
     pub fn host_block_is_zero(&self, group: u32, host: u32) -> bool {
-        let enc = if group == self.state_pool() {
-            self.host_state_encrypted[host as usize]
-        } else {
-            self.host_kv_encrypted[group as usize][host as usize]
-        };
-        let ptr = self.host_block_ptr(group, host);
-        // SAFETY: the host block's bytes; nothing is queued against them between steps.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, self.host_block_bytes(group)) };
-        !enc && bytes.iter().all(|&b| b == 0)
+        self.pools.host_block_is_zero(group, host)
     }
 
     pub fn host_block_is_encrypted(&self, group: u32, host: u32) -> bool {
-        if group == self.state_pool() {
-            self.host_state_encrypted[host as usize]
-        } else {
-            self.host_kv_encrypted[group as usize][host as usize]
-        }
+        self.pools.host_is_encrypted(group, host)
     }
 
     /// Whether every buffer the idle scrub covers reads back zero.
@@ -2306,7 +1831,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         self.tables[s].iter().flatten().all(|&b| b == NULL_BLOCK)
             && self.slots[s].base.is_none()
             && self
-                .read_words(self.live_addr(slot), self.image_stride)
+                .read_words(self.live_addr(slot), self.pools.image_stride)
                 .iter()
                 .all(|&x| x == 0)
             && self
@@ -2438,10 +1963,9 @@ fn capacities(cfg: &QwenCudaExecutorConfig, tail_cap: u32) -> Caps {
         pad_o: r.max(r * k),
         pad_h: r * (k + 1) + r * ((k + 1) / bs.max(1) + 1) + r * k + r,
         pad_t: r * k + r,
-        table: 64,
         readback: 1 + r + r * (k + 1) + r,
         score_stride: positions as usize,
         // A rung's rows: every sequence's host token and drafts.
-        partial_rows: plan::partial_rows(n32(rows), n32(r * (k + 1)), positions) as usize,
+        partial_rows: fa2_d256::partial_rows(n32(rows), n32(r * (k + 1)), positions) as usize,
     }
 }

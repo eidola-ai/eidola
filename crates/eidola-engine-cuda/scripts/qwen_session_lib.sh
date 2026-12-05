@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# What the Qwen3.8 GPU sessions share (sourced by qwen_probe_session.sh,
-# qwen_gpu_session.sh and qwen_real_session.sh; not run on its own).
+# What the Qwen-family GPU sessions share (sourced by qwen_probe_session.sh,
+# qwen_gpu_session.sh, qwen_real_session.sh, qwen_perf_session.sh and the
+# qwen4_*_session.sh scripts; not run on its own).
 #
 # A session is a list of steps. A finished step leaves a marker under
 # $OUT/done/ and is skipped on a rerun, so a session resumes, on the same

@@ -1,10 +1,16 @@
 //! The CUDA executors of the engine, one module per architecture: [`mimo`]
-//! (MiMo-V2.6 on one GPU) and [`deepseek`] (DeepSeek-V4.1 on two).
+//! (MiMo-V2.6 on one GPU), [`deepseek`] (DeepSeek-V4.1 on two) and [`qwen`]
+//! (Qwen3.8 on one).
 //!
-//! The root modules are what both share: opening a device ([`device`]),
+//! The root modules are what they share: opening a device ([`device`]),
 //! loading kernel images ([`module`]), launch arguments ([`launch`]), BF16 on
 //! the host ([`bf16`]), the device sampler ([`sampler`]), the idle-KV cipher
-//! ([`kv_cipher`]) and the RMSNorm smoke kernel ([`ops`]).
+//! ([`kv_cipher`]) and the RMSNorm smoke kernel ([`ops`]); and, for the
+//! Qwen-family executors, the profiles ([`profile`]), a device's memory, cipher
+//! and graphs ([`memory`]), the pools and their maintenance (`pools`), the
+//! recurrent state's strategy ([`live_state`]), decode rungs and the step table
+//! ([`rungs`]), the gated DeltaNet's kernels ([`deltanet`]), the sampler
+//! ([`qwen_sampler`]) and FA2 at head dimension 256 ([`fa2_d256`]).
 //!
 //! Host code is Rust over the CUDA driver API (`cudarc`, loaded at run time);
 //! there is no CUDA runtime library and no runtime compilation. Every kernel
@@ -19,13 +25,22 @@
 
 pub mod bf16;
 pub mod deepseek;
+pub mod deltanet;
 pub mod device;
+pub mod fa2_d256;
+pub(crate) mod grid;
 pub mod kv_cipher;
 pub mod launch;
+pub mod live_state;
+pub mod memory;
 pub mod mimo;
 pub mod module;
 pub mod ops;
+pub(crate) mod pools;
+pub mod profile;
 pub mod qwen;
+pub mod qwen_sampler;
+pub mod rungs;
 pub mod sampler;
 
 use std::fmt;

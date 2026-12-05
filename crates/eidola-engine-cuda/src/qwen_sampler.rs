@@ -1,15 +1,38 @@
-//! Qwen3.8's sampler and chain acceptance on the device (`qwen_sampling.cu`): the serving
-//! core's `sampling` semantics bit for bit given equal logits, as the shared sampler
-//! (`crate::sampler`) is, spread over the GPU and selecting top-k and top-p from a short
-//! list of candidates (`eidola-engine-cuda/AGENTS.md` → Qwen3.8).
+//! The Qwen-family sampler and chain acceptance on the device (`qwen_sampling.cu`): the
+//! serving core's `sampling` semantics bit for bit given equal logits, as the shared
+//! sampler (`crate::sampler`) is, spread over the GPU and selecting top-k and top-p from a
+//! short list of candidates (`eidola-engine-cuda/AGENTS.md` → Qwen3.8).
 //!
 //! A sample launch is four kernels over a work area of [`SAMPLE_WORK_ROW`] bytes a row
 //! ([`sample_work_bytes`]); chain acceptance is three over [`ACCEPT_WORK_ROW`] bytes a
 //! sequence ([`accept_work_bytes`]), in place of the shared kernel's residual rows.
 
-use super::kernels::{AcceptLaunch, SampleArgs};
+use eidola_engine::sampling::Stream;
+
+use crate::grid::MAX_GRID_Y;
 use crate::module::{Kernel, KernelDir, KernelModule};
+pub use crate::sampler::AcceptLaunch;
 use crate::{CudaError, Gpu, Result, launch};
+
+/// One sample launch over device rows: for each of `num_rows` sample rows at `rows`
+/// (`SampleRow`s), the processed distribution over the first `n` logits of its logit row
+/// into `probs[r · n ..]` (f64) and, with `draw`, a token drawn from it with that stream
+/// into `tokens[r]` (a greedy row takes the argmax), through a work area of
+/// [`sample_work_bytes`]`(num_rows)` bytes at `work`. Non-finite logits raise
+/// `STATUS_NON_FINITE` in `status`.
+#[derive(Clone, Copy, Debug)]
+pub struct SampleArgs {
+    pub logits: u64,
+    pub logits_stride: u64,
+    pub n: u32,
+    pub rows: u64,
+    pub num_rows: u32,
+    pub draw: Option<Stream>,
+    pub probs: u64,
+    pub tokens: u64,
+    pub status: u64,
+    pub work: u64,
+}
 
 /// The image.
 pub const IMAGE: &str = "qwen_sampling";
@@ -28,9 +51,6 @@ const CHUNK: u32 = 1024;
 
 /// Threads of `eidola_qwen_accept_decide`'s blocks, a sequence each.
 const DECIDE_THREADS: u32 = 128;
-
-/// The driver's grid limit in y.
-const MAX_GRID_Y: u32 = 65_535;
 
 /// The work area of a sample launch over `rows` rows.
 pub fn sample_work_bytes(rows: usize) -> usize {
@@ -106,9 +126,10 @@ impl QwenSampler {
     ///
     /// # Safety
     ///
-    /// As [`super::kernels::QwenKernels::sample`]: every row's logit row inside
-    /// `a.logits`, `a.probs` holding `num_rows · n` values, `a.tokens` `num_rows` (when
-    /// drawing), `a.work` [`sample_work_bytes`]`(num_rows)` bytes and `a.status` a word.
+    /// Every row's logit row inside `a.logits`, `a.probs` holding `num_rows · n` values,
+    /// `a.tokens` `num_rows` (when drawing), `a.work` [`sample_work_bytes`]`(num_rows)`
+    /// bytes and `a.status` a word, each inside a live allocation of `gpu` until the
+    /// launches have completed.
     pub unsafe fn sample(&self, gpu: &Gpu, a: &SampleArgs) -> Result<()> {
         if a.num_rows == 0 {
             return Ok(());

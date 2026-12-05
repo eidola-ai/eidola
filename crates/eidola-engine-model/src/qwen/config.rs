@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 
 /// Rows and columns of one FP8 weight-scale block, and the width of one
 /// activation-scale block.
-pub const QUANT_BLOCK: usize = 128;
+pub const QUANT_BLOCK: usize = crate::linear::QUANT_BLOCK;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -12,28 +12,22 @@
 //! and `b` projections (`gemm_bf16`) our small-N kernel (`qwen_fast.cu`, tiled from
 //! [`SMALL_TILED_ROWS`] rows); the gates are
 //! computed in f32 there too (`eidola_qwen_fast_gate`); and
-//! attention runs FA2 at head dimension 256 ([`super::attention`]). Both profiles load
-//! Qwen's sampler (`qwen_sampling`, [`super::sampler`]); the grouped row copy is
-//! `qwen_ops`'s. Graphs
-//! are captured on the device's one stream ([`QwenDevice::capture`]).
-
-use std::any::Any;
-use std::ffi::c_void;
-use std::sync::Mutex;
-
-use cudarc::driver::sys;
-use eidola_engine::kv_cipher::KvNonce;
-use eidola_engine::secret::KvKey;
+//! attention runs FA2 at head dimension 256 ([`crate::fa2_d256`]). Both profiles load
+//! the DeltaNet's kernels ([`crate::deltanet`]) and Qwen's sampler (`qwen_sampling`,
+//! [`crate::qwen_sampler`]); the grouped row copy is `qwen_ops`'s. Memory, the cipher and
+//! graphs are the GPU's ([`GpuMemory`]), graphs captured on its one stream.
 
 use super::abi::*;
-use super::attention::{Fa2Args, QwenAttention};
-use super::device::{CipherRange, QwenDevice, QwenProfile};
+use super::device::QwenDevice;
 use super::kernels::*;
-use super::sampler::QwenSampler;
-use crate::kv_cipher::{CipherItem, CipherItems, KvCipher};
-use crate::launch::dptr;
+use crate::deltanet::DeltaNetKernels;
+use crate::fa2_d256::{Fa2Args, Fa2D256};
+use crate::launch::by_value;
+use crate::memory::{GpuMemory, forward_memory};
 use crate::mimo::gemm::{Gemm, GemmArgs, GemmKind, SplitTile, SwapTile};
-use crate::module::{Kernel, KernelDir, KernelModule};
+use crate::module::{Kernel, KernelDir, KernelModule, bound_params};
+use crate::profile::QwenProfile;
+use crate::qwen_sampler::QwenSampler;
 use crate::{CudaError, Gpu, Result};
 
 /// The Qwen3.8 kernel images.
@@ -52,10 +46,6 @@ struct Kernels {
     gate: Kernel,
     kv_write: Kernel,
     attn: Kernel,
-    dn_prep: Kernel,
-    dn_rec: Kernel,
-    dn_rec_short: Kernel,
-    dn_norm: Kernel,
     widen: Kernel,
     round: Kernel,
     copy: Kernel,
@@ -104,31 +94,19 @@ struct Fast {
     small: Kernel,
     small_tiled: Kernel,
     gate: Kernel,
-    attention: QwenAttention,
+    attention: Fa2D256,
     _modules: Vec<KernelModule>,
 }
 
 /// One GPU running the Qwen3.8 executor.
 pub struct CudaDevice {
-    gpu: Gpu,
+    mem: GpuMemory,
     profile: QwenProfile,
     k: Kernels,
+    deltanet: DeltaNetKernels,
     fast: Option<Fast>,
     sampler: QwenSampler,
-    cipher: Mutex<KvCipher>,
     _modules: Vec<KernelModule>,
-}
-
-fn bound<P>(module: &KernelModule, image: &str, symbol: &str) -> Result<Kernel> {
-    let k = module.bound_kernel(image, symbol)?;
-    if k.meta().params_bytes as usize != std::mem::size_of::<P>() {
-        return Err(CudaError::new(format!(
-            "{symbol}: the image's parameter struct is {} bytes, the host mirror {}",
-            k.meta().params_bytes,
-            std::mem::size_of::<P>()
-        )));
-    }
-    Ok(k)
 }
 
 impl CudaDevice {
@@ -139,35 +117,32 @@ impl CudaDevice {
         let div = KernelModule::load(&gpu, dir, "qwen_ops_div")?;
         let dn = KernelModule::load(&gpu, dir, "qwen_deltanet")?;
         let k = Kernels {
-            embed: bound::<EmbedParams>(&ops, "qwen_ops", "eidola_qwen_embed")?,
-            lin8: bound::<Lin8Params>(&ops, "qwen_ops", "eidola_qwen_lin8")?,
-            linear: bound::<LinearParams>(&ops, "qwen_ops", "eidola_qwen_linear")?,
-            kv_write: bound::<KvWriteParams>(&ops, "qwen_ops", "eidola_qwen_kv_write")?,
-            widen: bound::<WidenParams>(&ops, "qwen_ops", "eidola_qwen_widen")?,
-            round: bound::<RoundParams>(&ops, "qwen_ops", "eidola_qwen_round")?,
-            copy: bound::<CopyParams>(&ops, "qwen_ops", "eidola_qwen_copy_rows")?,
-            norm: bound::<NormParams>(&div, "qwen_ops_div", "eidola_qwen_norm")?,
-            norm_fused: bound::<NormParams>(&div, "qwen_ops_div", "eidola_qwen_norm_fused")?,
-            quant: bound::<QuantParams>(&div, "qwen_ops_div", "eidola_qwen_quant")?,
-            gate: bound::<GateParams>(&div, "qwen_ops_div", "eidola_qwen_gate")?,
-            attn: bound::<AttnParams>(&div, "qwen_ops_div", "eidola_qwen_attn")?,
-            dn_prep: bound::<DnPrepParams>(&div, "qwen_ops_div", "eidola_qwen_dn_prep")?,
-            dn_norm: bound::<DnNormParams>(&div, "qwen_ops_div", "eidola_qwen_dn_norm")?,
-            dn_rec: bound::<DnRecParams>(&dn, "qwen_deltanet", "eidola_qwen_dn_rec")?,
-            dn_rec_short: bound::<DnRecParams>(&dn, "qwen_deltanet", "eidola_qwen_dn_rec_short")?,
+            embed: bound_params::<EmbedParams>(&ops, "qwen_ops", "eidola_qwen_embed")?,
+            lin8: bound_params::<Lin8Params>(&ops, "qwen_ops", "eidola_qwen_lin8")?,
+            linear: bound_params::<LinearParams>(&ops, "qwen_ops", "eidola_qwen_linear")?,
+            kv_write: bound_params::<KvWriteParams>(&ops, "qwen_ops", "eidola_qwen_kv_write")?,
+            widen: bound_params::<WidenParams>(&ops, "qwen_ops", "eidola_qwen_widen")?,
+            round: bound_params::<RoundParams>(&ops, "qwen_ops", "eidola_qwen_round")?,
+            copy: bound_params::<CopyParams>(&ops, "qwen_ops", "eidola_qwen_copy_rows")?,
+            norm: bound_params::<NormParams>(&div, "qwen_ops_div", "eidola_qwen_norm")?,
+            norm_fused: bound_params::<NormParams>(&div, "qwen_ops_div", "eidola_qwen_norm_fused")?,
+            quant: bound_params::<QuantParams>(&div, "qwen_ops_div", "eidola_qwen_quant")?,
+            gate: bound_params::<GateParams>(&div, "qwen_ops_div", "eidola_qwen_gate")?,
+            attn: bound_params::<AttnParams>(&div, "qwen_ops_div", "eidola_qwen_attn")?,
         };
-        let cipher = KvCipher::load(&gpu, dir)?;
+        let deltanet = DeltaNetKernels::bind(&div, &dn)?;
+        let mem = GpuMemory::new(gpu, dir)?;
+        let gpu = mem.gpu();
         let fast = match profile {
             QwenProfile::Exact => None,
             QwenProfile::Fast => {
-                let f = KernelModule::load(&gpu, dir, GemmKind::Fp8Blockwise.kernel().0)?;
-                let sw =
-                    KernelModule::load(&gpu, dir, GemmKind::Fp8Swap(SwapTile::T16).kernel().0)?;
-                let b = KernelModule::load(&gpu, dir, GemmKind::Bf16.kernel().0)?;
-                let q = KernelModule::load(&gpu, dir, FAST_IMAGE)?;
-                let a = KernelModule::load(&gpu, dir, super::attention::IMAGE)?;
+                let f = KernelModule::load(gpu, dir, GemmKind::Fp8Blockwise.kernel().0)?;
+                let sw = KernelModule::load(gpu, dir, GemmKind::Fp8Swap(SwapTile::T16).kernel().0)?;
+                let b = KernelModule::load(gpu, dir, GemmKind::Bf16.kernel().0)?;
+                let q = KernelModule::load(gpu, dir, FAST_IMAGE)?;
+                let a = KernelModule::load(gpu, dir, crate::fa2_d256::IMAGE)?;
                 let sp = KernelModule::load(
-                    &gpu,
+                    gpu,
                     dir,
                     GemmKind::Fp8Split(SplitTile::Wide, 2).kernel().0,
                 )?;
@@ -186,43 +161,42 @@ impl CudaDevice {
                         split(SplitTile::Swap(SwapTile::T64))?,
                         split(SplitTile::Wide)?,
                     ],
-                    split_sum: bound::<SplitSumParams>(
+                    split_sum: bound_params::<SplitSumParams>(
                         &q,
                         FAST_IMAGE,
                         "eidola_qwen_fast_split_sum",
                     )?,
                     bf16: Gemm::from_module(GemmKind::Bf16, &b)?,
-                    small: bound::<LinearParams>(&q, FAST_IMAGE, "eidola_qwen_fast_gemm_bf16")?,
-                    small_tiled: bound::<LinearParams>(
+                    small: bound_params::<LinearParams>(
+                        &q,
+                        FAST_IMAGE,
+                        "eidola_qwen_fast_gemm_bf16",
+                    )?,
+                    small_tiled: bound_params::<LinearParams>(
                         &q,
                         FAST_IMAGE,
                         "eidola_qwen_fast_gemm_bf16_tiled",
                     )?,
-                    gate: bound::<GateParams>(&q, FAST_IMAGE, "eidola_qwen_fast_gate")?,
-                    attention: QwenAttention::from_module(a)?,
+                    gate: bound_params::<GateParams>(&q, FAST_IMAGE, "eidola_qwen_fast_gate")?,
+                    attention: Fa2D256::from_module(a)?,
                     _modules: vec![f, sw, sp, b, q],
                 })
             }
         };
-        let sampler = QwenSampler::load(&gpu, dir)?;
+        let sampler = QwenSampler::load(gpu, dir)?;
         Ok(CudaDevice {
-            gpu,
+            mem,
             profile,
             k,
+            deltanet,
             fast,
             sampler,
-            cipher: Mutex::new(cipher),
             _modules: vec![ops, div, dn],
         })
     }
 
     pub fn gpu(&self) -> &Gpu {
-        &self.gpu
-    }
-
-    fn bind(&self) -> Result<()> {
-        self.gpu.context().bind_to_thread()?;
-        Ok(())
+        self.mem.gpu()
     }
 
     /// The CUTLASS BF16 GEMM of `p`'s rows and weight into `d` (`rows · n` f32), checked.
@@ -297,7 +271,7 @@ impl CudaDevice {
         kind.check(&a)?;
         // SAFETY: `m_pad` rows of codes and scales, the weight and `m_pad · n` outputs
         // (the padding rows' outputs are written and never read).
-        unsafe { gemm.launch(&self.gpu, &a) }
+        unsafe { gemm.launch(self.gpu(), &a) }
     }
 
     /// The split FP8 GEMM of `p` alone on the instance of `tile` at `splits` ranges of K:
@@ -329,7 +303,7 @@ impl CudaDevice {
         GemmKind::Fp8Split(tile, splits).check(&a)?;
         // SAFETY: `m_pad` rows of codes and scales, the weight, and `splits` arrays of
         // `m_pad · n` f32 at `parts`.
-        unsafe { gemm.launch_splits(&self.gpu, splits, &a) }
+        unsafe { gemm.launch_splits(self.gpu(), splits, &a) }
     }
 
     /// The split FP8 GEMM's sum alone (`eidola_qwen_fast_split_sum`).
@@ -399,7 +373,7 @@ impl CudaDevice {
         }
         let a = Self::bf16_args(p, p.out)?;
         // SAFETY: the caller's.
-        unsafe { f.bf16.launch(&self.gpu, &a) }
+        unsafe { f.bf16.launch(self.gpu(), &a) }
     }
 
     /// The small-N BF16 GEMM of `p` in the form named (`tiled`: eight rows by four outputs
@@ -444,10 +418,8 @@ impl CudaDevice {
     /// `p` is the kernel's parameter struct and every address in it is valid for what the
     /// kernel does with it.
     unsafe fn go<P: Copy>(&self, kernel: &Kernel, p: &P, grid: [u32; 3]) -> Result<()> {
-        let mut v = *p;
-        let mut args = [(&mut v as *mut P).cast::<c_void>()];
         // SAFETY: the caller's.
-        unsafe { kernel.launch(self.gpu.stream(), grid, &mut args) }
+        unsafe { by_value(self.gpu(), kernel, p, grid) }
     }
 }
 
@@ -523,7 +495,7 @@ impl QwenKernels for CudaDevice {
                 // SAFETY: `rows` input rows, the weight, the caller's f32 scratch of
                 // `rows · n` values.
                 unsafe {
-                    f.bf16.launch(&self.gpu, &a)?;
+                    f.bf16.launch(self.gpu(), &a)?;
                     self.go(&self.k.round, &r, rg)
                 }
             }
@@ -574,32 +546,20 @@ impl QwenKernels for CudaDevice {
         unsafe { self.go(&self.k.attn, p, g) }
     }
     unsafe fn dn_prep(&self, p: &DnPrepParams) -> Result<()> {
-        if p.positions == 0 {
-            return Ok(());
-        }
-        let g = dn_prep_grid(p)?;
-        unsafe { self.go(&self.k.dn_prep, p, g) }
+        // SAFETY: the caller's.
+        unsafe { self.deltanet.prep(self.gpu(), p) }
     }
     unsafe fn dn_rec(&self, p: &DnRecParams) -> Result<()> {
-        if p.seq_count == 0 {
-            return Ok(());
-        }
-        let g = dn_rec_grid(p)?;
-        unsafe { self.go(&self.k.dn_rec, p, g) }
+        // SAFETY: the caller's.
+        unsafe { self.deltanet.rec(self.gpu(), p) }
     }
     unsafe fn dn_rec_short(&self, p: &DnRecParams) -> Result<()> {
-        if p.seq_count == 0 {
-            return Ok(());
-        }
-        let g = dn_rec_grid(p)?;
-        unsafe { self.go(&self.k.dn_rec_short, p, g) }
+        // SAFETY: the caller's.
+        unsafe { self.deltanet.rec_short(self.gpu(), p) }
     }
     unsafe fn dn_norm(&self, p: &DnNormParams) -> Result<()> {
-        if p.rows == 0 {
-            return Ok(());
-        }
-        let g = dn_norm_grid(p)?;
-        unsafe { self.go(&self.k.dn_norm, p, g) }
+        // SAFETY: the caller's.
+        unsafe { self.deltanet.norm(self.gpu(), p) }
     }
     unsafe fn widen(&self, p: &WidenParams) -> Result<()> {
         if p.rows == 0 {
@@ -625,11 +585,11 @@ impl QwenKernels for CudaDevice {
     }
     unsafe fn sample(&self, a: &SampleArgs) -> Result<()> {
         // SAFETY: the caller's rows and buffers.
-        unsafe { self.sampler.sample(&self.gpu, a) }
+        unsafe { self.sampler.sample(self.gpu(), a) }
     }
     unsafe fn accept(&self, a: &AcceptLaunch) -> Result<()> {
         // SAFETY: the caller's rows and buffers.
-        unsafe { self.sampler.accept(&self.gpu, a) }
+        unsafe { self.sampler.accept(self.gpu(), a) }
     }
     unsafe fn fa2(&self, a: &Fa2Args) -> Result<()> {
         let f = self
@@ -637,164 +597,14 @@ impl QwenKernels for CudaDevice {
             .as_ref()
             .ok_or_else(|| CudaError::new("FA2 runs in the fast profile"))?;
         // SAFETY: the caller's plan, pool and buffers.
-        unsafe { f.attention.run(&self.gpu, a) }
+        unsafe { f.attention.run(self.gpu(), a) }
     }
 }
 
-/// Pieces a weight upload goes in (a tensor may be gigabytes of mapped file).
-const UPLOAD_PIECE: usize = 256 << 20;
+forward_memory!(CudaDevice, mem);
 
 impl QwenDevice for CudaDevice {
     fn profile(&self) -> QwenProfile {
         self.profile
-    }
-
-    fn alloc(&self, bytes: usize) -> Result<(u64, Box<dyn Any>)> {
-        let s = self.gpu.stream();
-        let buf = s.alloc_zeros::<u64>(bytes.div_ceil(8))?;
-        Ok((dptr(&buf, s), Box::new(buf)))
-    }
-
-    unsafe fn zero(&self, addr: u64, bytes: usize) -> Result<()> {
-        self.bind()?;
-        // SAFETY: the caller's range.
-        unsafe { sys::cuMemsetD8Async(addr, 0, bytes, self.gpu.stream().cu_stream()) }.result()?;
-        Ok(())
-    }
-
-    unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()> {
-        self.bind()?;
-        let mut at = addr;
-        for piece in src.chunks(UPLOAD_PIECE) {
-            // SAFETY: the caller's range; a pageable copy has left `piece` on return.
-            unsafe {
-                sys::cuMemcpyHtoDAsync_v2(
-                    at,
-                    piece.as_ptr().cast(),
-                    piece.len(),
-                    self.gpu.stream().cu_stream(),
-                )
-            }
-            .result()?;
-            at += piece.len() as u64;
-        }
-        Ok(())
-    }
-
-    unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
-        self.bind()?;
-        // SAFETY: the caller's range; the stream is drained before `dst` is read.
-        unsafe {
-            sys::cuMemcpyDtoHAsync_v2(
-                dst.as_mut_ptr().cast(),
-                addr,
-                dst.len(),
-                self.gpu.stream().cu_stream(),
-            )
-        }
-        .result()?;
-        self.gpu.synchronize()
-    }
-
-    unsafe fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
-        self.bind()?;
-        // SAFETY: the caller's ranges.
-        unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, self.gpu.stream().cu_stream()) }
-            .result()?;
-        Ok(())
-    }
-
-    unsafe fn cipher(
-        &self,
-        addr: u64,
-        words: u32,
-        counter: u32,
-        key: &KvKey,
-        nonce: &KvNonce,
-    ) -> Result<()> {
-        let mut items = CipherItems::with_capacity(1);
-        items.push(CipherItem::new(addr, words, counter, key, nonce));
-        let mut c = self
-            .cipher
-            .lock()
-            .map_err(|_| CudaError::new("cipher lock"))?;
-        // SAFETY: one range, the caller's.
-        unsafe { c.apply(&self.gpu, &mut items) }
-    }
-
-    unsafe fn cipher_ranges(&self, ranges: &[CipherRange<'_>]) -> Result<()> {
-        if ranges.is_empty() {
-            return Ok(());
-        }
-        // Sized for every range at once, so the key-bearing list never grows.
-        let mut items = CipherItems::with_capacity(ranges.len());
-        for r in ranges {
-            items.push(CipherItem::new(r.addr, r.words, r.counter, r.key, &r.nonce));
-        }
-        let mut c = self
-            .cipher
-            .lock()
-            .map_err(|_| CudaError::new("cipher lock"))?;
-        // SAFETY: the caller's ranges, which do not overlap.
-        unsafe { c.apply(&self.gpu, &mut items) }
-    }
-
-    fn alloc_host(&self, bytes: usize) -> Result<(*mut u8, Box<dyn Any>)> {
-        // SAFETY: zeroed below before anything reads it.
-        let mut mem = unsafe {
-            self.gpu
-                .context()
-                .alloc_pinned_with_flags::<u8>(bytes.max(1), 0)
-        }?;
-        let base = mem.as_mut_ptr()?;
-        // SAFETY: the allocation just made.
-        unsafe { std::ptr::write_bytes(base, 0, bytes.max(1)) };
-        Ok((base, Box::new(mem)))
-    }
-
-    unsafe fn copy_to_host(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
-        self.bind()?;
-        // SAFETY: the caller's ranges.
-        unsafe { sys::cuMemcpyDtoHAsync_v2(dst.cast(), src, bytes, self.gpu.stream().cu_stream()) }
-            .result()?;
-        Ok(())
-    }
-
-    unsafe fn copy_from_host(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
-        self.bind()?;
-        // SAFETY: the caller's ranges.
-        unsafe { sys::cuMemcpyHtoDAsync_v2(dst, src.cast(), bytes, self.gpu.stream().cu_stream()) }
-            .result()?;
-        Ok(())
-    }
-
-    fn synchronize(&self) -> Result<()> {
-        self.gpu.synchronize()
-    }
-
-    fn capture(&self, run: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Any>> {
-        self.bind()?;
-        let s = self.gpu.stream();
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let recorded = run();
-        let graph = s.end_capture(sys::CUgraphInstantiate_flags(0));
-        recorded?;
-        let graph = graph?.ok_or_else(|| CudaError::new("the capture is empty"))?;
-        graph.upload()?;
-        Ok(Box::new(graph))
-    }
-
-    fn replay(&self, graph: &dyn Any) -> Result<()> {
-        self.bind()?;
-        let g = graph
-            .downcast_ref::<cudarc::driver::CudaGraph>()
-            .ok_or_else(|| CudaError::new("not a graph this device captured"))?;
-        Ok(g.launch()?)
-    }
-
-    fn free_memory(&self) -> Result<i64> {
-        self.bind()?;
-        let (free, _) = cudarc::driver::result::mem_get_info()?;
-        crate::narrow(free, "free device memory")
     }
 }

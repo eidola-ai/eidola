@@ -53,17 +53,24 @@ pub enum Architecture {
     Qwen35Dense2B,
     /// Qwen3.5-0.8B: Qwen3.5-2B's layers at hidden size 1,024.
     Qwen35Dense08B,
+    /// Qwen4-35B-A3B, text only: 30 Gated DeltaNet and 10 sparse-attention
+    /// layers, each with a mixture of 256 experts, four residual streams, a
+    /// hashed n-gram embedding and one MTP layer. **Not implemented**: a stub
+    /// while its engine work is in progress, and nothing may name it in a
+    /// catalog row or a deployment.
+    Qwen4Moe35BA3B,
 }
 
 impl Architecture {
     /// Every architecture, implemented or not.
-    pub const ALL: [Architecture; 6] = [
+    pub const ALL: [Architecture; 7] = [
         Architecture::MimoV26Flash,
         Architecture::MimoV26Pro,
         Architecture::DeepSeekV41Flash,
         Architecture::Qwen38Dense27B,
         Architecture::Qwen35Dense2B,
         Architecture::Qwen35Dense08B,
+        Architecture::Qwen4Moe35BA3B,
     ];
 
     /// The spelling the catalog and `deployment.json` use.
@@ -75,6 +82,7 @@ impl Architecture {
             Architecture::Qwen38Dense27B => "Qwen38Dense27B",
             Architecture::Qwen35Dense2B => "Qwen35Dense2B",
             Architecture::Qwen35Dense08B => "Qwen35Dense08B",
+            Architecture::Qwen4Moe35BA3B => "Qwen4Moe35BA3B",
         }
     }
 
@@ -93,6 +101,7 @@ impl Architecture {
             Architecture::Qwen38Dense27B => true,
             Architecture::Qwen35Dense2B => true,
             Architecture::Qwen35Dense08B => true,
+            Architecture::Qwen4Moe35BA3B => false,
         }
     }
 
@@ -116,6 +125,10 @@ impl Architecture {
             Architecture::Qwen38Dense27B => core::slice::from_ref(&QWEN38_DENSE_27B),
             Architecture::Qwen35Dense2B => core::slice::from_ref(&QWEN35_DENSE_2B),
             Architecture::Qwen35Dense08B => core::slice::from_ref(&QWEN35_DENSE_08B),
+            Architecture::Qwen4Moe35BA3B => unimplemented!(
+                "Qwen4-35B-A3B: its KV, recurrent-state and indexer layout, drafter, executor \
+                 scratch and kernels are not implemented; nothing may name this architecture yet"
+            ),
         }
     }
 
@@ -863,6 +876,13 @@ mod tests {
     fn the_pro_stub_has_no_shape() {
         assert!(!Architecture::MimoV26Pro.is_implemented());
         let _ = Architecture::MimoV26Pro.shape();
+    }
+
+    #[test]
+    #[should_panic(expected = "Qwen4-35B-A3B")]
+    fn the_qwen4_stub_has_no_shape() {
+        assert!(!Architecture::Qwen4Moe35BA3B.is_implemented());
+        let _ = Architecture::Qwen4Moe35BA3B.shape();
     }
 
     /// Qwen3.8-27B on one device, at the released configuration's sizes: 64
