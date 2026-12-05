@@ -16,14 +16,15 @@
 //! from a git checkout that ships none takes its repository's; any other that
 //! ships none gets the SPDX texts of the licences it declares, from
 //! `ROOT/LICENSES/`. This repository's own crates take theirs from
-//! `ROOT/LICENSES/` too: a crate whose Cargo.toml names a licence under
-//! `[package.metadata.eidola] licence` (the identifier `REUSE.toml` declares
-//! for it, which Cargo's `license` field cannot carry) takes that file, and the
-//! app's own entry is `eidola-mobile`'s. A GPL crate of ours without one is
-//! refused: the app is conveyed through app stores, so every copyleft crate it
-//! links must carry the app store permission. A crate built from a git source
-//! (one of Eidola's forks) must be listed in [`FORKS`] at the commit the
-//! lockfile names, and carries the notice of what Eidola changed in it. Then
+//! `ROOT/LICENSES/` too, after any `NOTICE*` file of their own: a crate whose
+//! Cargo.toml names a licence under `[package.metadata.eidola] licence` (the
+//! identifier `REUSE.toml` declares for it, which Cargo's `license` field
+//! cannot carry) takes that file, and the app's own entry is
+//! `eidola-mobile`'s. A GPL crate of ours without one is refused: the app is
+//! conveyed through app stores, so every copyleft crate it links must carry
+//! the app store permission. A crate built from a git source (one of
+//! Eidola's forks) must be listed in [`FORKS`] at the commit the lockfile
+//! names, and carries the notice of what Eidola changed in it. Then
 //! the assets: the Newsreader faces (OFL-1.1), the KaTeX faces (OFL-1.1, with
 //! the copyright their own name tables state), the Lucide icons (ISC), and the
 //! Kotlin standard library R8 shrinks into the Android APK (Apache-2.0, with
@@ -327,7 +328,26 @@ fn run() -> Result<(), String> {
                          ([package.metadata.eidola] licence), and the app links it"
                     ));
                 }
-                None => texts = spdx_texts(&root, &licence)?,
+                None => {
+                    // A crate of ours derived from another's work names that
+                    // work's attribution in its own NOTICE (Apache-2.0 4(c)).
+                    let mut notices: Vec<PathBuf> = fs::read_dir(&dir)
+                        .map_err(|e| format!("{}: {e}", dir.display()))?
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.to_ascii_uppercase().starts_with("NOTICE"))
+                        })
+                        .collect();
+                    notices.sort();
+                    for notice in &notices {
+                        texts.push(read(notice)?);
+                    }
+                    texts.extend(spdx_texts(&root, &licence)?);
+                }
             }
         } else {
             let mut names: Vec<String> = fs::read_dir(&dir)

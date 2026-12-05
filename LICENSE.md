@@ -20,6 +20,7 @@ This repository contains several components under different licenses. This file 
 | `eidola-mobile` | [GPL-3.0-only with the app store permission](LICENSES/LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission.txt) |
 | `eidola-gui-common`, `eidola-theme`, `eidola-i18n` (shared by the GUI and the mobile app) | [GPL-3.0-only with the app store permission](LICENSES/LicenseRef-Eidola-GPL-3.0-only-with-app-store-permission.txt) |
 | `eidola-apple` | [MIT](LICENSES/MIT.txt) OR [Apache-2.0](LICENSES/Apache-2.0.txt) |
+| `anonymous-credits` (derived from Google LLC's `anonymous-credit-tokens`; see its `NOTICE`) | [Apache-2.0](LICENSES/Apache-2.0.txt) |
 | all other crates | [MIT](LICENSES/MIT.txt) OR [Apache-2.0](LICENSES/Apache-2.0.txt) |
 
 The split is deliberate. Eidola's privacy guarantees are properties of verifiable code, so the full applications are copyleft: a fork of the server or the apps must offer its users the same source access that Eidola's own trust chain depends on. The reusable pieces — the attestation verifier, enclave measurement, shared contract logic, the markdown editor widget, and the operational utilities — are permissively licensed so that auditors, researchers, and other projects can freely reuse and independently verify them.
