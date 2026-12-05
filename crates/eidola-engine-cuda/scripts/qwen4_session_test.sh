@@ -39,19 +39,38 @@ dry perf qwen4_perf_session.sh || rc=$?
 check "the perf session's dry run exits zero" [ "$rc" -eq 0 ]
 check "it would fetch through the model crate's session" \
     grep -q "would run: env WORK=$T/work-perf/golden-work CKPT=$T/work-perf/checkpoint .*golden/qwen4/full_session.sh setup fetch" "$T/log-perf"
+check "it would write the health check's tokens" grep -q "golden/qwen4/full_session.sh setup tokens" "$T/log-perf"
+check "it would run --test qwen4_tiny --test qwen4_fast on the device" \
+    grep -q -- "-p eidola-engine-cuda --test qwen4_tiny --test qwen4_fast -- --nocapture --test-threads 1" "$T/log-perf"
+for phase in compare health generate; do
+    check "it would run the whole model's $phase" grep -q -- "--example qwen4_whole -- $phase $T/kernels $T/work-perf/checkpoint $T/work-perf/out/whole --hashes .*golden/qwen4/upstream-sha256.json --path replay" "$T/log-perf"
+done
 for w in "serve_b.jsonl B --executor cuda --draft 0 --graphs on" \
     "serve_b_mtp.jsonl B --executor cuda --draft 3 --graphs on" \
     "serve_c.jsonl C --executor cuda --draft 0 --graphs on" \
     "serve_c_mtp.jsonl C --executor cuda --draft 3 --graphs on"; do
-    check "it would serve ${w%%.jsonl*}" grep -q -- "--example qwen4_serve_bench -- .*/$w --profile fast" "$T/log-perf"
+    check "it would serve ${w%%.jsonl*}" grep -q -- "--example qwen4_serve_bench -- .*/$w --profile fast --concurrency 1.,64.,128.,256$" "$T/log-perf"
 done
+check "the reference's pinned golden is named only" bash -c "! grep -q 'full_session.sh setup pinned' '$T/log-perf'"
 check "it marks nothing" [ -z "$(ls "$T/work-perf/out/done")" ]
 
 rc=0
-dry named qwen4_perf_session.sh serve_b_eager serve_profile || rc=$?
+dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_depths pinned qwen4_bench || rc=$?
 check "the named-only steps dry-run" [ "$rc" -eq 0 ]
 check "the eager step turns graphs off" grep -q -- "serve_b_eager.jsonl B --executor cuda --draft 3 --graphs off" "$T/log-named"
 check "the profile runs the built bench" grep -q "release/examples/qwen4_serve_bench" "$T/log-named"
+for d in 1 2; do
+    for w in b c; do
+        W=$(echo "$w" | tr bc BC)
+        check "it would serve ${w} drafting $d at 64" grep -q -- "serve_${w}_d$d.jsonl $W --executor cuda --draft $d --graphs on --profile fast --concurrency 64" "$T/log-named"
+    done
+done
+check "it would run the pinned reference" grep -q "golden/qwen4/full_session.sh setup pinned" "$T/log-named"
+check "it would run the kernel bench" grep -q "example qwen4_kernel_bench" "$T/log-named"
+
+CONCURRENCY=1,8 MTP_DEPTH=2 WHOLE_PATH=direct dry env qwen4_perf_session.sh serve_b_mtp whole_health || true
+check "CONCURRENCY and MTP_DEPTH reach the bench" grep -q -- "serve_b_mtp.jsonl B --executor cuda --draft 2 --graphs on --profile fast --concurrency 1.,8$" "$T/log-env"
+check "WHOLE_PATH reaches the whole-model checks" grep -q -- "--example qwen4_whole -- health .* --path direct" "$T/log-env"
 
 PROMPTS="$T/prompts.json" dry prompts qwen4_perf_session.sh serve_c || true
 check "PROMPTS reaches the bench" grep -q -- "--prompts $T/prompts.json" "$T/log-prompts"
