@@ -48,7 +48,7 @@ opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 opentelemetry-appender-tracing = "0.33"
 # The OTLP exporters' TLS: pure-Rust crypto and the bundled Mozilla roots, as the gateway's.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.1.0-pre.0"
+eidola-tls = { path = "../eidola-tls" }
 webpki-roots = "1"
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }

@@ -3848,7 +3848,7 @@ mod tests {
     /// stops as the bytes arrive, and the Record says that is why it stopped.
     #[tokio::test]
     async fn a_blocking_answer_is_bounded_as_it_arrives() {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let client =
             crate::transport::Client::from(reqwest::Client::builder().build().expect("client"));
 
@@ -4179,7 +4179,7 @@ mod tests {
     fn route_with_pending_attestation(provider_id: &str, base_url: &str) -> ProxyRoute {
         // The route holds a client it never uses here; building one needs the
         // provider `AppCore::new` installs in production. Idempotent.
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>> =
             Arc::new(Mutex::new(Vec::new()));
         log.lock()

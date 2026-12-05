@@ -12373,7 +12373,7 @@ fn a_request_that_never_left_releases_its_hold() {
 
 fn never_left_releases_its_hold(streaming: bool, socks: bool) {
     {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = tempfile::tempdir().expect("tempdir");
         let switch = std::sync::Arc::new(DialSwitch {
             armed: false.into(),

@@ -1086,7 +1086,7 @@ fn a_spawned_subspace_is_never_pristine() {
         let path = dir.path().to_path_buf();
         drop(mock);
         drop(core);
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let next = AppCore::new(path.clone(), path.join("data")).expect("reopen");
         assert!(
             listed(&next, &sub),

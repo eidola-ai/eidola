@@ -125,7 +125,7 @@ pub async fn run(
     engine_setup: Option<EngineSetup>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Install the pure-Rust crypto provider for TLS (must be done before any TLS operations)
-    rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider())
+    rustls::crypto::CryptoProvider::install_default(eidola_tls::provider())
         .expect("failed to install rustls crypto provider");
 
     // Every variable below is read under this prefix, so it is read first:
@@ -384,7 +384,7 @@ async fn shutdown_signal() {
 mod tests {
     #[test]
     fn test_openapi_spec_generation() {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
 
         // Build the full router to capture paths from handler annotations.
         let (_, spec) = eidola_server_gateway::build_router().split_for_parts();

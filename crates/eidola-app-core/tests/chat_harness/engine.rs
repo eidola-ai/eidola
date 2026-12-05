@@ -623,7 +623,7 @@ pub fn core_with_engine(
     config: NodeConfig,
     catalog: eidola_app_core::direct_engine::EngineCatalog,
 ) -> (FakeNode, eidola_app_core::AppCore, tempfile::TempDir) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let core = eidola_app_core::AppCore::with_test_http_client(
         dir.path().to_path_buf(),

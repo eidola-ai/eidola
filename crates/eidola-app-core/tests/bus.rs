@@ -362,7 +362,7 @@ use eidola_app_core::{AppCore, changes::Change, changes::ChangeEvent};
 
 fn make_core() -> (AppCore, tempfile::TempDir) {
     // A single crypto-provider install is idempotent across tests.
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let config_dir = dir.path().to_path_buf();
     let data_dir = dir.path().join("data");

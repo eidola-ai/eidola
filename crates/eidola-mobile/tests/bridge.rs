@@ -434,7 +434,7 @@ async fn terms_upstream(accounts: Arc<Mutex<String>>) -> String {
 
 #[test]
 fn attestation_runs_over_the_shells_pipe_and_refuses_another_measurement() {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let cert_dir = dir.path().join("certs");
     tinfoil_shim_mock::ensure_persistent_material(&cert_dir).unwrap();
