@@ -1,8 +1,11 @@
-//! Qwen4-35B-A3B's kernels: their parameter structs ([`abi`]) and their grids and
-//! device launches ([`kernels`]).
+//! Qwen4-35B-A3B on a device: its kernels' parameter structs ([`abi`]), their grids and
+//! device launches ([`kernels`]), the fast profile's CUTLASS choices ([`cutlass`]), the
+//! device the executor runs on ([`device`], with [`host`] and [`cuda`]), the weights in
+//! the kernels' layouts ([`weights`]) and the executor ([`executor`]).
 
 pub mod abi;
 pub mod cuda;
+pub mod cutlass;
 pub mod device;
 pub mod executor;
 pub mod host;
