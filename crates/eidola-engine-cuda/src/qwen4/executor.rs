@@ -251,6 +251,12 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     /// any step's tables hold ([`scratch`]).
     need_bound: Need,
     table_words_bound: usize,
+    /// The table ring's one size ([`scratch::table_ring_bytes`]), reached at its first
+    /// growth.
+    ring_bytes: usize,
+    /// The decode rungs' one table ([`scratch::rung_table_bytes`]): each step of a rung
+    /// uploads its table there before its launches run, in stream order.
+    rung_table: Option<Alloc>,
     had_rows: bool,
     idle_scrubs: u64,
     records: Vec<Qwen4DraftRecord>,
@@ -271,7 +277,8 @@ struct Rung {
     caps: RungCaps,
     need: Need,
     ops: Option<Vec<(Op, usize)>>,
-    table: Option<Alloc>,
+    /// Words of the rung's table, fixed by its first step.
+    words: usize,
     graphs: Vec<Box<dyn std::any::Any>>,
     generation: u64,
 }
@@ -779,11 +786,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         );
         let need_bound = scratch::need_bound(&dims, &cfg, fast)?;
         let table_words_bound = scratch::step_table_words(&dims, &cfg, &need_bound);
+        let ring_bytes = scratch::table_ring_bytes(table_words_bound);
         Ok(Self {
             fast,
             parts_width,
             need_bound,
             table_words_bound,
+            ring_bytes,
+            rung_table: None,
             tables: vec![vec![vec![NULL_BLOCK; width]; groups]; slots_n],
             slots: vec![SlotRec::default(); slots_n],
             dev,
@@ -1417,7 +1427,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     caps,
                     need: self.rung_need(r, w, &caps),
                     ops: None,
-                    table: None,
+                    words: 0,
                     graphs: Vec::new(),
                     generation: 0,
                 });
@@ -1474,7 +1484,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     "a rung's program past the configuration's bound"
                 );
                 rung.ops = Some(prog.ops.clone());
-                rung.table = Some(Alloc::new(&self.dev, prog.words.len().max(1) * 4)?);
+                rung.words = prog.words.len();
                 rung.graphs.clear();
             }
             Some(ops) if *ops != prog.ops => {
@@ -1484,11 +1494,18 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             }
             Some(_) => {}
         }
-        let table = rung.table.as_ref().expect("the rung's table");
-        if table.bytes != prog.words.len().max(1) * 4 {
+        if rung.words != prog.words.len() {
             return Err(CudaError::new(
                 "a rung's program in a table of another size",
             ));
+        }
+        if self.rung_table.is_none() {
+            let bytes = scratch::rung_table_bytes(&self.dims, &self.cfg);
+            self.rung_table = Some(Alloc::new(&self.dev, bytes)?);
+        }
+        let table = self.rung_table.as_ref().expect("the rungs' table");
+        if table.bytes < prog.words.len() * 4 {
+            return Err(CudaError::new("a rung's program past the rungs' table"));
         }
         let base = table.addr;
         // SAFETY: any `u32`'s bytes may be read; the table is the rung's, and the stream
@@ -1951,10 +1968,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     fn rung_tables(&self) -> Vec<(u64, usize)> {
-        self.rungs
-            .iter()
-            .filter_map(|g| g.table.as_ref().map(|t| (t.addr, t.bytes)))
-            .collect()
+        self.rung_table.iter().map(|t| (t.addr, t.bytes)).collect()
     }
 
     /// Zeroes every buffer a step leaves its working data in ([`Self::idle_ranges`]). Run
@@ -2021,17 +2035,18 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .filter(|&(i, _)| i != ring)
             .map(|(_, &(_, b))| b as u64)
             .sum();
-        let rung_tables = self
-            .rungs
-            .iter()
-            .filter_map(|r| r.table.as_ref())
-            .map(|t| t.bytes as u64)
-            .sum();
+        let rung_tables = self.rung_table.as_ref().map_or(0, |t| t.bytes as u64);
         ScratchBound {
             buffers,
             table_ring: ranges[ring].1 as u64,
             rung_tables,
-            largest: ranges.iter().map(|&(_, b)| b as u64).max().unwrap_or(0),
+            largest: ranges
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != ring)
+                .map(|(_, &(_, b))| b as u64)
+                .max()
+                .unwrap_or(0),
         }
     }
 

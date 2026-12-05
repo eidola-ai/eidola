@@ -73,6 +73,18 @@ impl Grow {
         Ok(false)
     }
 
+    /// [`Self::ensure`] to exactly `bytes`: a buffer that grows once, to its one size.
+    fn ensure_exact<D: DeviceMemory + ?Sized>(&mut self, dev: &D, bytes: usize) -> Result<bool> {
+        if self.a.bytes < bytes {
+            // SAFETY: the whole of the old buffer.
+            unsafe { dev.zero(self.a.addr, self.a.bytes)? };
+            dev.synchronize()?;
+            self.a = Alloc::new(dev, bytes)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) fn addr(&self) -> u64 {
         self.a.addr
     }
@@ -796,7 +808,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// Uploads a pass's table into the next free part of the table ring [`B::Tb`], in
     /// stream order and without waiting for the device: a part is reused only after the
-    /// ring wraps, which drains the device first (and grows the ring to hold the table).
+    /// ring wraps, which drains the device first (the first wrap growing the ring to its
+    /// one size, which holds two of the largest step's tables).
     pub(super) fn upload_table(&mut self, w: &Words) -> Result<u64> {
         self.upload_words(&w.w)
     }
@@ -814,7 +827,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let mut at = self.scratch.table_at;
         if at + bytes > ring.range().1 {
             self.dev.synchronize()?;
-            ring.ensure(&self.dev, (2 * bytes).max(TABLE_RING_MIN))?;
+            ring.ensure_exact(&self.dev, self.ring_bytes)?;
             at = 0;
         }
         self.scratch.table_at = at + bytes;

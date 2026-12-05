@@ -12,18 +12,18 @@ use super::*;
 pub struct ScratchBound {
     /// Every scratch buffer at its largest (each allocated at a power of two).
     pub buffers: u64,
-    /// The pass-table ring at its largest.
+    /// The pass-table ring, which grows once, to its one size.
     pub table_ring: u64,
-    /// Every decode rung's table.
+    /// The decode rungs' one table.
     pub rung_tables: u64,
-    /// The largest single buffer: a buffer's replacement is allocated before the one it
-    /// replaces is freed, which holds at most half of it.
+    /// The largest single buffer but the ring: a buffer's replacement is allocated before
+    /// the one it replaces is freed, which holds at most half of it.
     pub largest: u64,
 }
 
 impl ScratchBound {
-    /// The whole bound: every buffer, the ring and the rungs' tables, and the transient
-    /// of one buffer's replacement.
+    /// The whole bound: every buffer, the ring and the rungs' table, and the transient of
+    /// one buffer's replacement (the ring's, from its least size, at most the largest's).
     pub fn total(&self) -> u64 {
         self.buffers
             .saturating_add(self.table_ring)
@@ -78,22 +78,30 @@ pub fn scratch_bound(
         buffers = buffers.saturating_add(g);
         largest = largest.max(g);
     }
-    let table = (step_table_words(&dims, cfg, &need) * 4).next_multiple_of(TABLE_ALIGN);
-    let table_ring = grown((2 * table).max(TABLE_RING_MIN));
-    largest = largest.max(table_ring);
-    let mut rung_tables = 0u64;
-    for (w, rows) in crate::mimo::draft::draft_ladders(&cfg.buckets, cfg.draft_tokens) {
-        for r in rows {
-            rung_tables =
-                rung_tables.saturating_add((rung_table_words(&dims, cfg, r, w).max(1) * 4) as u64);
-        }
-    }
+    let table_ring = table_ring_bytes(step_table_words(&dims, cfg, &need)) as u64;
+    largest = largest.max(TABLE_RING_MIN as u64);
     Ok(ScratchBound {
         buffers,
         table_ring,
-        rung_tables,
+        rung_tables: rung_table_bytes(&dims, cfg) as u64,
         largest,
     })
+}
+
+/// Bytes of the table ring for steps of at most `words` words of tables: two of the
+/// largest, each aligned, and at least [`TABLE_RING_MIN`].
+pub(super) fn table_ring_bytes(words: usize) -> usize {
+    (2 * (words * 4).next_multiple_of(TABLE_ALIGN)).max(TABLE_RING_MIN)
+}
+
+/// Bytes of the decode rungs' one table: the largest rung's program.
+pub(super) fn rung_table_bytes(d: &Dims, cfg: &Qwen4CudaExecutorConfig) -> usize {
+    crate::mimo::draft::draft_ladders(&cfg.buckets, cfg.draft_tokens)
+        .into_iter()
+        .flat_map(|(w, rows)| rows.into_iter().map(move |r| (w, r)))
+        .map(|(w, r)| rung_table_words(d, cfg, r, w).max(1) * 4)
+        .max()
+        .unwrap_or(4)
 }
 
 /// The most any pass of `cfg` needs of the scratch: an eager step's (its rows at most a
