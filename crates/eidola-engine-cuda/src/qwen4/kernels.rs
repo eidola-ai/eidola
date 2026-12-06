@@ -387,12 +387,10 @@ pub fn quant_gather_groups_grid(p: &GatherGroupsParams) -> Result<[u32; 3]> {
     Ok([x, 1, 1])
 }
 
-/// Threads of the MoE finalize's block (`kFinalizeThreads`).
-const FINALIZE_THREADS: u32 = 512;
-/// Blocks the MoE finalize's grid reaches by splitting each row's streams over
-/// its x: each block computes the row's block output, so a split buys latency
-/// with arithmetic, worth it only while the grid is short of the device.
-const FINALIZE_BLOCKS: u32 = 128;
+/// Threads of a block of the MoE finalize's cluster form (`kFinalizeThreads`).
+const FINALIZE_THREADS: u32 = 256;
+/// Blocks of the cluster a row of the MoE finalize takes (`kFinalizeCluster`).
+const FINALIZE_CLUSTER: u32 = 4;
 
 pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     ensure(
@@ -425,10 +423,7 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
             "moe finalize: norm",
         )?;
     }
-    rows_grid(
-        (FINALIZE_BLOCKS / p.rows.max(1)).clamp(1, p.streams),
-        p.rows,
-    )
+    rows_grid(FINALIZE_CLUSTER, p.rows)
 }
 
 /// Rows from which the MoE finalize takes its many-row form
@@ -876,12 +871,18 @@ impl Qwen4Moe {
                 "eidola_qwen4_lin8_expert",
                 BLOCK_THREADS,
             )?,
-            moe_finalize: bound::<MoeFinalizeParams>(
-                &m,
-                i,
-                "eidola_qwen4_moe_finalize",
-                FINALIZE_THREADS,
-            )?,
+            moe_finalize: {
+                let k = bound::<MoeFinalizeParams>(
+                    &m,
+                    i,
+                    "eidola_qwen4_moe_finalize",
+                    FINALIZE_THREADS,
+                )?;
+                if k.meta().cluster != [FINALIZE_CLUSTER, 1, 1] {
+                    return Err(refuse("moe finalize: cluster"));
+                }
+                k
+            },
             moe_finalize_rows: bound::<MoeFinalizeParams>(
                 &m,
                 i,
@@ -1652,11 +1653,15 @@ mod tests {
             m_pad: 128,
             eps: 1e-6,
         };
-        // A row's streams split over blocks while the grid is short of 128.
-        for (rows, x) in [(1, 4), (32, 4), (40, 3), (64, 2), (65, 1), (256, 1)] {
+        // A cluster of four a row; a block a row from the many-row form's rows.
+        for rows in [1, 15, 16, 256] {
             assert_eq!(
                 moe_finalize_grid(&MoeFinalizeParams { rows, ..finalize }).unwrap(),
-                [x, rows, 1]
+                [4, rows, 1]
+            );
+            assert_eq!(
+                moe_finalize_rows_grid(&MoeFinalizeParams { rows, ..finalize }).unwrap(),
+                [rows, 1, 1]
             );
         }
         let expert = Lin8ExpertParams {

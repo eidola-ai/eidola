@@ -1,8 +1,9 @@
 // The device check of the logistic functions' f32 path (`sigmoid_r`, `silu_r`
-// and `mul_sigmoid_r` in `qwen4_ops.cuh`): each against the f64 function, over
-// every input it takes, on the device that runs the fast profile. The executor
-// sweeps all three before the fast profile serves, and refuses to open it if
-// any input differs (`crates/eidola-engine-cuda/src/qwen4/fn_probe.rs`).
+// and `mul_sigmoid_r` in `qwen4_ops.cuh`), each against the f64 function, and
+// of `round_bf16` against `ds::bf16_round`, over every input each takes, on
+// the device that serves. The executor sweeps them before a profile that
+// takes them serves, and refuses to open it if any input differs
+// (`crates/eidola-engine-cuda/src/qwen4/fn_probe.rs`).
 //
 // Built like the images it checks (no contraction), so the f64 functions here
 // are the exact profile's. A sweep's f32 result is the kernels' expression with
@@ -18,6 +19,9 @@
 //   of the `z`. The f64 gate is `mul_sigmoid_exact`, the exact profile's
 //   arithmetic, with its `σ(z)` read from `sigma` (`ds::sigmoid32` of `z`,
 //   which depends on `z` alone).
+// - `eidola_qwen4_fn_probe_round`: 65536, a block the high 16 bits of an f32,
+//   each thread 256 of the low: `round_bf16` against `ds::bf16_round`, equal
+//   bits or both NaN.
 
 #include "eidola_kernel.cuh"
 #include "qwen4_ops.cuh"
@@ -101,4 +105,27 @@ extern "C" __global__ void __launch_bounds__(kThreads)
   publish(p, misses, first, f64);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_fn_probe_gate, kThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4FnProbeParams));
+
+extern "C" __global__ void __launch_bounds__(kThreads)
+    eidola_qwen4_fn_probe_round(const __grid_constant__ Qw4FnProbeParams p) {
+  const uint32_t hi = blockIdx.x;
+  if (hi >= 65536u) return;
+  uint32_t misses = 0, first = kNone, nans = 0;
+  for (uint32_t lo = threadIdx.x; lo < 65536u; lo += kThreads) {
+    const uint32_t input = (hi << 16) | lo;
+    const float x = __uint_as_float(input);
+    uint32_t got = __float_as_uint(q4k::round_bf16(x));
+    if (input == p.poison) got ^= 0x10000u;
+    const uint32_t want = __float_as_uint(ds::bf16_round(x));
+    const bool nan = ds::is_nan(__uint_as_float(got)) && ds::is_nan(__uint_as_float(want));
+    if (nan) ++nans;
+    if (!nan && got != want) {
+      ++misses;
+      first = min(first, input);
+    }
+  }
+  publish(p, misses, first, nans);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_fn_probe_round, kThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4FnProbeParams));
