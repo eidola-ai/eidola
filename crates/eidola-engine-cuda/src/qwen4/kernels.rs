@@ -387,12 +387,10 @@ pub fn quant_gather_groups_grid(p: &GatherGroupsParams) -> Result<[u32; 3]> {
     Ok([x, 1, 1])
 }
 
-/// Threads of the MoE finalize's block (`kFinalizeThreads`).
-const FINALIZE_THREADS: u32 = 512;
-/// Blocks the MoE finalize's grid reaches by splitting each row's streams over
-/// its x: each block computes the row's block output, so a split buys latency
-/// with arithmetic, worth it only while the grid is short of the device.
-const FINALIZE_BLOCKS: u32 = 128;
+/// Threads of a block of the MoE finalize's cluster form (`kFinalizeThreads`).
+const FINALIZE_THREADS: u32 = 256;
+/// Blocks of the cluster a row of the MoE finalize takes (`kFinalizeCluster`).
+const FINALIZE_CLUSTER: u32 = 4;
 
 pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     ensure(
@@ -425,10 +423,7 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
             "moe finalize: norm",
         )?;
     }
-    rows_grid(
-        (FINALIZE_BLOCKS / p.rows.max(1)).clamp(1, p.streams),
-        p.rows,
-    )
+    rows_grid(FINALIZE_CLUSTER, p.rows)
 }
 
 /// Rows from which the MoE finalize takes its many-row form
@@ -677,6 +672,22 @@ pub fn skinny_grid(p: &SkinnyParams) -> Result<[u32; 3]> {
     Ok([p.n.div_ceil(SKINNY_COLS), p.splits, 1])
 }
 
+/// [`skinny_grid`] of the router's logits, refused unless the GEMM writes BF16 rows of one
+/// range of K that the router reads whole as its logits (its rows, its stride the GEMM's
+/// width), [`route_grid`] accepts the router, and `done` is given.
+pub fn skinny_route_grid(p: &SkinnyRouteParams) -> Result<[u32; 3]> {
+    let (g, r) = (&p.gemm, &p.route);
+    let grid = skinny_grid(g)?;
+    route_grid(r)?;
+    ensure(g.out_f32 == 0 && g.splits == 1, "skinny route: BF16 logits")?;
+    ensure(
+        r.logits == g.out && r.rows == g.rows && r.logits_stride == g.n,
+        "skinny route: the router reads the GEMM's rows",
+    )?;
+    ensure(p.done != 0 && p.reserved == 0, "skinny route: done")?;
+    Ok(grid)
+}
+
 /// Rows the mixer's fused up projection takes at most (`q4k::kMixerRows`), the most K
 /// (rank) its stages hold (`q4s::kMixerStages`), its warps (each a tile of 16 weight
 /// rows) and the threads of its block.
@@ -876,12 +887,18 @@ impl Qwen4Moe {
                 "eidola_qwen4_lin8_expert",
                 BLOCK_THREADS,
             )?,
-            moe_finalize: bound::<MoeFinalizeParams>(
-                &m,
-                i,
-                "eidola_qwen4_moe_finalize",
-                FINALIZE_THREADS,
-            )?,
+            moe_finalize: {
+                let k = bound::<MoeFinalizeParams>(
+                    &m,
+                    i,
+                    "eidola_qwen4_moe_finalize",
+                    FINALIZE_THREADS,
+                )?;
+                if k.meta().cluster != [FINALIZE_CLUSTER, 1, 1] {
+                    return Err(refuse("moe finalize: cluster"));
+                }
+                k
+            },
             moe_finalize_rows: bound::<MoeFinalizeParams>(
                 &m,
                 i,
@@ -971,6 +988,7 @@ pub struct Qwen4Skinny {
     skinny: Kernel,
     skinny_reordered: Kernel,
     mixer: Kernel,
+    route: Kernel,
 }
 
 impl Qwen4Skinny {
@@ -993,6 +1011,7 @@ impl Qwen4Skinny {
                 SKINNY_THREADS,
             )?,
             mixer: bound::<MixerUpParams>(&m, i, "eidola_qwen4_skinny_mixer", MIXER_UP_THREADS)?,
+            route: bound::<SkinnyRouteParams>(&m, i, "eidola_qwen4_skinny_route", SKINNY_THREADS)?,
             _module: m,
         })
     }
@@ -1336,13 +1355,15 @@ impl Qwen4Dn {
         dn_out_fast, dn_out_fast, DnOutParams, dn_out_grid, |_| 1);
 }
 
-/// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), and
-/// its two entries of another arithmetic for the device test.
+/// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), its
+/// two entries of another arithmetic, and its entry of a poisoned placement hint, for the
+/// device test.
 pub struct Qwen4Narrow {
     _module: KernelModule,
     narrow: Kernel,
     narrow_unfused: Kernel,
     narrow_reversed: Kernel,
+    narrow_poisoned_hint: Kernel,
 }
 
 impl Qwen4Narrow {
@@ -1361,6 +1382,7 @@ impl Qwen4Narrow {
             narrow: entry("eidola_qwen4_moe_narrow")?,
             narrow_unfused: entry("eidola_qwen4_moe_narrow_unfused")?,
             narrow_reversed: entry("eidola_qwen4_moe_narrow_reversed")?,
+            narrow_poisoned_hint: entry("eidola_qwen4_moe_narrow_poisoned_hint")?,
             _module: m,
         })
     }
@@ -1378,6 +1400,11 @@ impl Qwen4Narrow {
         /// [`Qwen4Narrow::narrow`] over the blocks of K last first: not the product's
         /// order, for the device test alone.
         narrow_reversed, narrow_reversed, MoeNarrowParams, narrow_grid, |p| p.slots);
+    launcher!(
+        /// [`Qwen4Narrow::narrow`] with the placement it reads before its wait, for the
+        /// prefetch alone, huge and negative values: the product's bits, for the device
+        /// test alone.
+        narrow_poisoned_hint, narrow_poisoned_hint, MoeNarrowParams, narrow_grid, |p| p.slots);
 }
 
 impl Qwen4Skinny {
@@ -1392,6 +1419,10 @@ impl Qwen4Skinny {
         /// The mixer's up projection of `p.act.rows` rows with its activations and block
         /// input.
         mixer_up, mixer, MixerUpParams, mixer_up_grid, |p| p.act.rows);
+    launcher!(
+        /// The router's logits, `p.gemm.rows` rows of `p.gemm.x` through `p.gemm.w`, and
+        /// the router over them; `p.done` is zero before and after.
+        skinny_route, route, SkinnyRouteParams, skinny_route_grid, |p| p.gemm.rows);
 }
 
 impl Qwen4Index {
@@ -1652,11 +1683,15 @@ mod tests {
             m_pad: 128,
             eps: 1e-6,
         };
-        // A row's streams split over blocks while the grid is short of 128.
-        for (rows, x) in [(1, 4), (32, 4), (40, 3), (64, 2), (65, 1), (256, 1)] {
+        // A cluster of four a row; a block a row from the many-row form's rows.
+        for rows in [1, 15, 16, 256] {
             assert_eq!(
                 moe_finalize_grid(&MoeFinalizeParams { rows, ..finalize }).unwrap(),
-                [x, rows, 1]
+                [4, rows, 1]
+            );
+            assert_eq!(
+                moe_finalize_rows_grid(&MoeFinalizeParams { rows, ..finalize }).unwrap(),
+                [rows, 1, 1]
             );
         }
         let expert = Lin8ExpertParams {
@@ -2111,6 +2146,92 @@ mod tests {
             },
         ] {
             assert!(attend_pages_grid(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The fused router runs on the skinny GEMM's grid, and only over the BF16 rows of one
+    /// range of K the GEMM writes, read whole as the router's logits, with a count word.
+    #[test]
+    fn the_fused_router_reads_the_gemms_rows() {
+        let gemm = SkinnyParams {
+            x: 1,
+            w: 2,
+            out: 3,
+            rows: SKINNY_ROWS,
+            n: 300,
+            k: 2048,
+            splits: 1,
+            out_f32: 0,
+            reserved: 0,
+        };
+        let route = RouteParams {
+            logits: 3,
+            experts: 4,
+            weights: 5,
+            rows: SKINNY_ROWS,
+            num_experts: 256,
+            top_k: 8,
+            logits_stride: 300,
+            norm_topk: 1,
+            reserved: 0,
+        };
+        let p = SkinnyRouteParams {
+            gemm,
+            route,
+            done: 6,
+            reserved: 0,
+        };
+        assert_eq!(skinny_route_grid(&p).unwrap(), [19, 1, 1]);
+        let more = SkinnyRouteParams {
+            gemm: SkinnyParams {
+                rows: SKINNY_ROWS + 1,
+                ..gemm
+            },
+            route: RouteParams {
+                rows: SKINNY_ROWS + 1,
+                ..route
+            },
+            ..p
+        };
+        let f32_out = SkinnyRouteParams {
+            gemm: SkinnyParams { out_f32: 1, ..gemm },
+            ..p
+        };
+        let split = SkinnyRouteParams {
+            gemm: SkinnyParams {
+                splits: 2,
+                out_f32: 1,
+                ..gemm
+            },
+            ..p
+        };
+        let elsewhere = SkinnyRouteParams {
+            route: RouteParams { logits: 7, ..route },
+            ..p
+        };
+        let stride = SkinnyRouteParams {
+            route: RouteParams {
+                logits_stride: 320,
+                ..route
+            },
+            ..p
+        };
+        let fewer = SkinnyRouteParams {
+            route: RouteParams { rows: 7, ..route },
+            ..p
+        };
+        let no_count = SkinnyRouteParams { done: 0, ..p };
+        let too_many = SkinnyRouteParams {
+            route: RouteParams {
+                num_experts: 301,
+                ..route
+            },
+            ..p
+        };
+        for bad in [
+            more, f32_out, split, elsewhere, stride, fewer, no_count, too_many,
+        ] {
+            assert!(skinny_route_grid(&bad).is_err(), "{bad:?}");
         }
     }
 }

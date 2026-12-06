@@ -41,11 +41,19 @@
 // to BF16, as `eidola_qwen4_skinny` stores it, in shared memory and writes its
 // elements' block input. K, the bottleneck's rank, is a multiple of 16 up to
 // 256: a last stage's blocks of 16 past it are neither read nor added.
+//
+// `eidola_qwen4_skinny_route`: `eidola_qwen4_skinny`'s grid and blocks over the
+// router's logits (BF16 rows, one range of K), then the router: each block
+// counts itself finished on `done` (its stores released to the device), and the
+// last to finish (acquiring every other's) runs `q4k::route_block` over every
+// row in turn, its warp the router's 256 threads eight a lane, on the shared
+// memory its stages are done with, and sets `done` back to zero.
 
 #include <cuda_bf16.h>
 
 #include "eidola_kernel.cuh"
 #include "qwen4_abi.cuh"
+#include "qwen4_moe.cuh"
 #include "qwen4_ops.cuh"
 #include "qwen4_pdl.cuh"
 
@@ -284,6 +292,40 @@ __device__ __forceinline__ void mixer_up(const Qw4MixerUpParams& p, uint32_t t, 
   }
 }
 
+// `q4k::route_block`'s 256 threads on one warp: lane `l` runs threads `l, l +
+// 32, …` of each phase in turn, the phase over when every lane is. Each phase
+// writes only its own threads' places and reads only what a phase before it
+// wrote, so the order within a phase is not seen.
+struct RouteWarpPar {
+  template <class F>
+  __device__ __forceinline__ void run(F phase) const {
+    for (uint32_t t = threadIdx.x; t < q4k::kRouteThreads; t += kThreads) phase(t);
+    __syncwarp();
+  }
+};
+static_assert(sizeof(q4k::RouteShared) <= kSmem, "the router's shared memory in the stages'");
+
+// Whether this block is the grid's last to finish its stores: lane 0 counts it
+// on `done` with release and acquire, so the last block reads every other's
+// stores; the last sets `done` back to zero for the next launch.
+__device__ __forceinline__ bool last_block(uint32_t* done) {
+  __syncwarp();
+  uint32_t before = 0;
+  if (threadIdx.x == 0) {
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                 : "=r"(before)
+                 : "l"(done)
+                 : "memory");
+  }
+  before = __shfl_sync(0xffffffffu, before, 0);
+  const bool last = before + 1 == gridDim.x * gridDim.y;
+  if (last && threadIdx.x == 0) {
+    asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" ::"l"(done) : "memory");
+  }
+  __syncwarp();
+  return last;
+}
+
 }  // namespace q4s
 
 extern "C" __global__ void __launch_bounds__(q4s::kThreads)
@@ -310,3 +352,17 @@ extern "C" __global__ void __launch_bounds__(q4k::kMixerThreads)
 }
 EIDOLA_KERNEL_META(eidola_qwen4_skinny_mixer, q4k::kMixerThreads, 1, 1, q4s::kMixerSmem, 1, 1, 1,
                    sizeof(Qw4MixerUpParams));
+
+extern "C" __global__ void __launch_bounds__(q4s::kThreads)
+    eidola_qwen4_skinny_route(const __grid_constant__ Qw4SkinnyRouteParams p) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  q4s::skinny<false>(p.gemm, threadIdx.x, static_cast<uint32_t>(__cvta_generic_to_shared(smem)));
+  asm volatile("cp.async.wait_all;" ::: "memory");
+  if (!q4s::last_block(p.done)) return;
+  q4k::RouteShared& sh = *reinterpret_cast<q4k::RouteShared*>(smem);
+  for (uint32_t row = 0; row < p.route.rows; ++row) {
+    q4k::route_block(p.route, row, q4s::RouteWarpPar{}, sh);
+  }
+}
+EIDOLA_KERNEL_META(eidola_qwen4_skinny_route, q4s::kThreads, 1, 1, q4s::kSmem, 1, 1, 1,
+                   sizeof(Qw4SkinnyRouteParams));

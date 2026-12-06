@@ -180,7 +180,6 @@ fn released_decode_rows_equal_the_dense_forward() {
             speculative: width > 0,
             cache: CachePolicy::default(),
             sweep_interval_ms: 1000,
-            draft_context_limit: None,
         };
         let mut eng = Engine::new(exec, sched).unwrap();
         eng.submit(Request {
@@ -355,7 +354,6 @@ fn released_chat_decode_rows_equal_the_dense_forward() {
             speculative: width > 0,
             cache: CachePolicy::default(),
             sweep_interval_ms: 1000,
-            draft_context_limit: None,
         };
         let mut eng = Engine::new(exec, sched).unwrap();
         eng.submit(Request {
@@ -463,7 +461,6 @@ fn follow(model: Arc<DsModel>, tokens: &[u32], prompt: usize, steps: usize, samp
         speculative: false,
         cache: CachePolicy::default(),
         sweep_interval_ms: 1000,
-        draft_context_limit: None,
     };
     let mut eng = Engine::new(exec, sched).unwrap();
     eng.submit(Request {

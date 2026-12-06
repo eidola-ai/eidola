@@ -5,7 +5,8 @@
 //!
 //! The fast profile's BF16 GEMMs have no host body. A device planning as the fast
 //! profile does ([`HostDevice::planning_fast`]) refuses what the GPU's forms refuse and
-//! computes each as the exact linear: its rows, or for a split of `s` parts each value
+//! computes each (and the router logits' GEMM of the fused router, before its router) as
+//! the exact linear: its rows, or for a split of `s` parts each value
 //! `v` of those rows as `(2 − s) · v` in the first part and `v` in every other, so that a
 //! consumer's sum of the parts is exactly `v` and a consumer that misses a part or
 //! misreads its rows does not get it. The fast profile's launches then compute the exact
@@ -227,6 +228,37 @@ impl Qwen4Kernels for HostDevice {
                 }
             }
             Ok(())
+        })
+    }
+    unsafe fn q4_skinny_route(&self, p: &SkinnyRouteParams) -> Result<()> {
+        if self.record(p, |d, p| unsafe { d.q4_skinny_route(p) }) {
+            return Ok(());
+        }
+        self.nested("q4_skinny_route", p, || {
+            if p.gemm.rows == 0 {
+                return Ok(());
+            }
+            skinny_route_grid(p)?;
+            if self.profile() != QwenProfile::Fast {
+                return Err(CudaError::new("the fused router is the fast profile's"));
+            }
+            let g = &p.gemm;
+            let linear = LinearParams {
+                x: g.x,
+                w: g.w,
+                out: g.out,
+                rows: g.rows,
+                n: g.n,
+                k: g.k,
+                x_stride: g.k,
+                out_stride: g.n,
+                out_f32: 0,
+            };
+            // SAFETY: the caller's rows, weight, logits and router outputs.
+            unsafe {
+                self.q4_gemm_bf16(&linear, GemmKind::Bf16Out)?;
+                self.q4_route(&p.route)
+            }
         })
     }
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {

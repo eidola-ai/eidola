@@ -80,13 +80,13 @@ Verified (`golden/qwen4/README.md`): on a synthetic fixture in the checkpoint's 
   | C | 64 | 1,603 | 1,665 | 1,464 |
   | C | 256 | 678 | 575 | 587 |
 
-  Drafting nearly doubles a single sequence's speed and still pays at 64 sequences. At long contexts it costs more than it saves: a draft is one more query per row in every attention layer, and the indexer scores each query against the row's whole context. Wall time in seconds of workload L at 64 sequences (384 requests of 3,700 to 30,900 prompt tokens and 25 to 16,384 output tokens), measured, drafting every step and only while the decode rows' contexts sum to at most a limit (`DRAFT_CONTEXT_LIMIT`):
+  Drafting nearly doubles a single sequence's speed and still pays at 64 sequences. At long contexts it costs more than it saves: a draft is one more query per row in every attention layer, and the indexer scores each query against the row's whole context. Wall time in seconds of workload L at 64 sequences (384 requests of 3,700 to 30,900 prompt tokens and 25 to 16,384 output tokens), measured undrafted, drafting every step, and drafting only while the decode rows' contexts sum to at most a limit:
 
   | Undrafted | Drafting every step | Within 786,432 | Within 131,072 |
   |---|---|---|---|
   | 741 | 799 | 904 | 952 |
 
-  Undrafted is 7 % faster than drafting on L at 64 sequences, while drafting is faster with one sequence (B: 2.07 ms a generated token against 5.27) and on C at 64 sequences (5 %). A step the limit stops from drafting costs more than an undrafted one, since the drafter still runs over every host position so that its KV is current when drafting resumes: the run within 131,072 drafts at 512 of its 25,729 steps and is 28 % slower than undrafted. So the deployment sets no limit. Whether a step drafts changes no value a sequence computes; a node whose traffic is all long contexts at high concurrency is better served with `DRAFT_TOKENS` at 0.
+  Undrafted is 7 % faster than drafting on L at 64 sequences, while drafting is faster with one sequence (B: 2.07 ms a generated token against 5.27) and on C at 64 sequences (5 %). The node has no such limit, because a step kept from drafting still runs the drafter over every host position, so that its KV is current when drafting resumes, and costs more than an undrafted step: the run within 131,072 drafted at 512 of its 25,729 steps and was 28 % slower than undrafted. A node whose traffic is all long contexts at high concurrency is better served with `DRAFT_TOKENS` at 0.
 
 ## Outstanding work
 

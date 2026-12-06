@@ -1,13 +1,19 @@
-//! The logistic functions' device check (`qwen4_fn_probe`): the fast profile's f32 path
-//! for `bf16(σ(x))`, `bf16(silu(x))` and the gate `bf16(n · σ(z))` (`sigmoid_r` and its
-//! kin in `csrc/qwen4_ops.cuh`) against the exact profile's f64 functions, over every
-//! input each takes: the 2¹⁶ BF16 values, the 2³² gate pairs.
+//! The device check of the functions Qwen4's kernels compute in hardware approximations
+//! or conversions (`qwen4_fn_probe`), each against its exact reference over every input
+//! it takes:
+//!
+//! - the fast profile's f32 path for `bf16(σ(x))`, `bf16(silu(x))` and the gate
+//!   `bf16(n · σ(z))` (`sigmoid_r` and its kin in `csrc/qwen4_ops.cuh`) against the
+//!   exact profile's f64 functions: the 2¹⁶ BF16 values, the 2³² gate pairs;
+//! - `round_bf16`, one `cvt.rn.bf16.f32`, against `ds::bf16_round`: the 2³² f32 values,
+//!   NaN as a class.
 //!
 //! The f32 path's bound (derived beside `kFnGuard`) says its guarded results equal the
 //! f64 functions'; the sweep shows it on the device that serves, whose `ex2.approx` and
 //! `rcp.approx` the bound only describes. [`super::cuda::open_profile`] runs
-//! [`Qwen4FnProbe::verify`] before the fast profile opens and refuses the profile, naming
-//! the function and its first differing input, if any input differs.
+//! [`Qwen4FnProbe::verify`] before either profile opens (the fast profile's functions
+//! only for it) and refuses the profile, naming the function and its first differing
+//! input, if any input differs.
 //!
 //! The gate's f64 reference is the exact profile's own arithmetic (`mul_sigmoid_exact`)
 //! with `σ(z)` read from a table of the exact `ds::sigmoid32`, which depends on `z` alone.
@@ -26,41 +32,53 @@ const VALUES: u32 = 1 << 16;
 /// "None" in the probe's guard (the kernels' own), poison and first-input words.
 const NONE: u32 = u32::MAX;
 
-/// A function the fast profile's f32 path computes.
+/// A function the check sweeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogisticFn {
-    /// `bf16(σ(x))`.
+pub enum CheckedFn {
+    /// `bf16(σ(x))` on the f32 path.
     Sigmoid,
-    /// `bf16(silu(x))`.
+    /// `bf16(silu(x))` on the f32 path.
     Silu,
-    /// `bf16(n · σ(z))`.
+    /// `bf16(n · σ(z))` on the f32 path.
     Gate,
+    /// `round_bf16(x)`.
+    Round,
 }
 
-impl LogisticFn {
-    pub const ALL: [LogisticFn; 3] = [LogisticFn::Sigmoid, LogisticFn::Silu, LogisticFn::Gate];
+impl CheckedFn {
+    /// The functions the fast profile's kernels take.
+    pub const FAST: [CheckedFn; 4] = [
+        CheckedFn::Sigmoid,
+        CheckedFn::Silu,
+        CheckedFn::Gate,
+        CheckedFn::Round,
+    ];
+    /// The functions the exact profile's kernels take.
+    pub const EXACT: [CheckedFn; 1] = [CheckedFn::Round];
 
     /// `QW4_FN_*`.
     fn code(self) -> u32 {
         match self {
-            LogisticFn::Sigmoid => 0,
-            LogisticFn::Silu => 1,
-            LogisticFn::Gate => 2,
+            CheckedFn::Sigmoid => 0,
+            CheckedFn::Silu => 1,
+            CheckedFn::Gate => 2,
+            CheckedFn::Round => 3,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            LogisticFn::Sigmoid => "bf16(sigmoid(x))",
-            LogisticFn::Silu => "bf16(silu(x))",
-            LogisticFn::Gate => "bf16(n * sigmoid(z))",
+            CheckedFn::Sigmoid => "bf16(sigmoid(x))",
+            CheckedFn::Silu => "bf16(silu(x))",
+            CheckedFn::Gate => "bf16(n * sigmoid(z))",
+            CheckedFn::Round => "round_bf16(x)",
         }
     }
 
     /// The inputs the sweep covers.
     pub fn inputs(self) -> u64 {
         match self {
-            LogisticFn::Gate => 1 << 32,
+            CheckedFn::Gate | CheckedFn::Round => 1 << 32,
             _ => 1 << 16,
         }
     }
@@ -72,7 +90,8 @@ impl LogisticFn {
             format!("0x{b:04x} ({:e})", f32::from_bits(b << 16))
         };
         match self {
-            LogisticFn::Gate => format!("n = {}, z = {}", bf16(i >> 16), bf16(i)),
+            CheckedFn::Gate => format!("n = {}, z = {}", bf16(i >> 16), bf16(i)),
+            CheckedFn::Round => format!("x = 0x{i:08x} ({:e})", f32::from_bits(i)),
             _ => format!("x = {}", bf16(i)),
         }
     }
@@ -81,19 +100,20 @@ impl LogisticFn {
 /// One function's sweep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sweep {
-    pub function: LogisticFn,
+    pub function: CheckedFn,
     /// Inputs whose f32-path result differs from the f64 function's.
     pub mismatches: u32,
     /// The least of them (meaningful when there are any).
     pub first: u32,
-    /// Inputs the f32 path left to the f64 function.
+    /// Inputs the f32 path left to the f64 function; for [`CheckedFn::Round`], the NaN
+    /// inputs.
     pub f64_results: u32,
 }
 
 /// The three sweeps and the time they took, launches to read-back.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Sweeps {
-    pub sweeps: [Sweep; 3],
+    pub sweeps: Vec<Sweep>,
     pub elapsed: Duration,
 }
 
@@ -103,8 +123,8 @@ pub fn verdict(sweeps: &[Sweep]) -> Result<()> {
     match sweeps.iter().find(|s| s.mismatches != 0) {
         None => Ok(()),
         Some(s) => Err(CudaError::new(format!(
-            "the fast profile's {} differs from the exact profile's on this device at {} \
-             inputs, first at {}; the fast profile does not open",
+            "{} differs from its exact reference on this device at {} inputs, first at {}; \
+             the profile does not open",
             s.function.name(),
             s.mismatches,
             s.function.describe(s.first),
@@ -118,7 +138,7 @@ pub fn verdict(sweeps: &[Sweep]) -> Result<()> {
 #[derive(Clone, Copy, Debug)]
 struct Trial {
     guard: u32,
-    poison: Option<(LogisticFn, u32)>,
+    poison: Option<(CheckedFn, u32)>,
 }
 
 impl Trial {
@@ -134,6 +154,7 @@ pub struct Qwen4FnProbe {
     table: Kernel,
     unary: Kernel,
     gate: Kernel,
+    round: Kernel,
 }
 
 impl Qwen4FnProbe {
@@ -156,25 +177,25 @@ impl Qwen4FnProbe {
             table: entry("eidola_qwen4_fn_probe_table")?,
             unary: entry("eidola_qwen4_fn_probe_unary")?,
             gate: entry("eidola_qwen4_fn_probe_gate")?,
+            round: entry("eidola_qwen4_fn_probe_round")?,
             _module: m,
         })
     }
 
-    /// Sweeps every input of the three functions at the kernels' guard and refuses (see
+    /// Sweeps every input of `fns` (the f32 path at the kernels' guard) and refuses (see
     /// [`verdict`]) if any differs.
-    pub fn verify(&self, gpu: &Gpu) -> Result<Sweeps> {
-        let sweeps = self.sweep(gpu, Trial::KERNELS)?;
+    pub fn verify(&self, gpu: &Gpu, fns: &[CheckedFn]) -> Result<Sweeps> {
+        let sweeps = self.sweep(gpu, fns, Trial::KERNELS)?;
         verdict(&sweeps.sweeps)?;
         Ok(sweeps)
     }
 
-    fn sweep(&self, gpu: &Gpu, trial: Trial) -> Result<Sweeps> {
+    fn sweep(&self, gpu: &Gpu, fns: &[CheckedFn], trial: Trial) -> Result<Sweeps> {
         let start = Instant::now();
         let s = gpu.stream();
         let table = s.alloc_zeros::<f32>(VALUES as usize)?;
-        let fns = LogisticFn::ALL;
-        let out = s.clone_htod(&[0, NONE, 0].repeat(fns.len()))?;
-        let params = |f: LogisticFn| FnProbeParams {
+        let out = s.clone_htod(&[0, NONE, 0].repeat(CheckedFn::FAST.len()))?;
+        let params = |f: CheckedFn| FnProbeParams {
             sigma: dptr(&table, s),
             table: dptr(&table, s),
             out: dptr(&out, s) + 12 * u64::from(f.code()),
@@ -194,21 +215,30 @@ impl Qwen4FnProbe {
             // read-back below has synchronised.
             unsafe { k.launch(s, [grid, 1, 1], &mut args) }
         };
-        launch(&self.table, VALUES / THREADS, params(LogisticFn::Sigmoid))?;
-        for f in fns {
+        if fns.contains(&CheckedFn::Gate) {
+            launch(&self.table, VALUES / THREADS, params(CheckedFn::Gate))?;
+        }
+        for &f in fns {
             match f {
-                LogisticFn::Gate => launch(&self.gate, VALUES, params(f))?,
+                CheckedFn::Gate => launch(&self.gate, VALUES, params(f))?,
+                CheckedFn::Round => launch(&self.round, VALUES, params(f))?,
                 _ => launch(&self.unary, VALUES / THREADS, params(f))?,
             }
         }
         let words = s.clone_dtoh(&out)?;
         let elapsed = start.elapsed();
-        let sweeps = std::array::from_fn(|j| Sweep {
-            function: fns[j],
-            mismatches: words[3 * j],
-            first: words[3 * j + 1],
-            f64_results: words[3 * j + 2],
-        });
+        let sweeps = fns
+            .iter()
+            .map(|&f| {
+                let j = f.code() as usize;
+                Sweep {
+                    function: f,
+                    mismatches: words[3 * j],
+                    first: words[3 * j + 1],
+                    f64_results: words[3 * j + 2],
+                }
+            })
+            .collect();
         Ok(Sweeps { sweeps, elapsed })
     }
 }
@@ -218,7 +248,7 @@ mod tests {
     use super::*;
     use crate::{ImageArch, ImageSource};
 
-    fn sweep(f: LogisticFn, mismatches: u32, first: u32) -> Sweep {
+    fn sweep(f: CheckedFn, mismatches: u32, first: u32) -> Sweep {
         Sweep {
             function: f,
             mismatches,
@@ -227,19 +257,34 @@ mod tests {
         }
     }
 
+    /// Both profiles' finalize and many-row kernels round through `round_bf16`, so both
+    /// check it; only the fast profile takes the logistic functions' f32 path.
+    #[test]
+    fn each_profile_checks_what_its_kernels_take() {
+        assert_eq!(CheckedFn::EXACT, [CheckedFn::Round]);
+        for f in [
+            CheckedFn::Sigmoid,
+            CheckedFn::Silu,
+            CheckedFn::Gate,
+            CheckedFn::Round,
+        ] {
+            assert!(CheckedFn::FAST.contains(&f), "{f:?}");
+        }
+    }
+
     #[test]
     fn a_differing_input_refuses_naming_the_function_and_the_input() {
-        let clean = LogisticFn::ALL.map(|f| sweep(f, 0, NONE));
+        let clean = CheckedFn::FAST.map(|f| sweep(f, 0, NONE));
         assert!(verdict(&clean).is_ok());
         let mut bad = clean;
-        bad[2] = sweep(LogisticFn::Gate, 3, 0x3f80_c000);
+        bad[2] = sweep(CheckedFn::Gate, 3, 0x3f80_c000);
         let e = verdict(&bad).expect_err("a differing gate input opens the fast profile");
         let text = e.to_string();
         assert!(text.contains("bf16(n * sigmoid(z))"), "{text}");
         assert!(text.contains("n = 0x3f80"), "{text}");
         assert!(text.contains("z = 0xc000"), "{text}");
-        bad[2] = sweep(LogisticFn::Gate, 0, NONE);
-        bad[0] = sweep(LogisticFn::Sigmoid, 1, 0x00ff);
+        bad[2] = sweep(CheckedFn::Gate, 0, NONE);
+        bad[0] = sweep(CheckedFn::Sigmoid, 1, 0x00ff);
         let text = verdict(&bad)
             .expect_err("a differing σ opens it")
             .to_string();
@@ -285,8 +330,9 @@ mod tests {
 
     /// Every input of the three functions equals the f64 function's at the kernels'
     /// guard, for the device's own image and the family image; at a guard of zero some
-    /// differ (the sweep sees what the guard is for); and a flipped input refuses the
-    /// profile, named.
+    /// differ (the sweep sees what the guard is for); `round_bf16` equals `ds::bf16_round`
+    /// over every f32, NaN as a class; and a flipped input of each refuses the profile,
+    /// named.
     #[test]
     fn the_f32_path_equals_the_f64_functions_on_the_device() {
         let Some((gpu, images)) = device("the_f32_path_equals_the_f64_functions_on_the_device")
@@ -296,32 +342,35 @@ mod tests {
         for (arch, m) in images {
             let probe = Qwen4FnProbe::from_module(m).unwrap();
             let s = probe
-                .verify(&gpu)
+                .verify(&gpu, &CheckedFn::FAST)
                 .unwrap_or_else(|e| panic!("{arch:?}: {e}"));
-            for w in s.sweeps {
+            for w in &s.sweeps {
                 println!(
-                    "{arch:?} {}: {} inputs, {} left to f64",
+                    "{arch:?} {}: {} inputs, {} left to f64 (NaN inputs for rounding)",
                     w.function.name(),
                     w.function.inputs(),
                     w.f64_results
                 );
             }
             // The boot check's time, warm.
-            let warm = probe.verify(&gpu).unwrap();
+            let warm = probe.verify(&gpu, &CheckedFn::FAST).unwrap();
+            let exact = probe.verify(&gpu, &CheckedFn::EXACT).unwrap();
             println!(
-                "{arch:?}: the sweeps took {:?} (first {:?})",
-                warm.elapsed, s.elapsed
+                "{arch:?}: the fast profile's sweeps took {:?} (first {:?}), the exact \
+                 profile's {:?}",
+                warm.elapsed, s.elapsed, exact.elapsed
             );
             let bare = probe
                 .sweep(
                     &gpu,
+                    &CheckedFn::FAST[..3],
                     Trial {
                         guard: 0,
                         poison: None,
                     },
                 )
                 .unwrap();
-            for w in bare.sweeps {
+            for w in &bare.sweeps {
                 println!(
                     "{arch:?} {} at guard 0: {} differ",
                     w.function.name(),
@@ -333,13 +382,15 @@ mod tests {
                 "{arch:?}: no input differs without the guard: the sweep cannot see one"
             );
             for (f, i) in [
-                (LogisticFn::Sigmoid, 0x3f80),
-                (LogisticFn::Silu, 0xc0a0),
-                (LogisticFn::Gate, 0x3f80_3f80),
+                (CheckedFn::Sigmoid, 0x3f80),
+                (CheckedFn::Silu, 0xc0a0),
+                (CheckedFn::Gate, 0x3f80_3f80),
+                (CheckedFn::Round, 0x3fc0_8000),
             ] {
                 let poisoned = probe
                     .sweep(
                         &gpu,
+                        &CheckedFn::FAST,
                         Trial {
                             guard: NONE,
                             poison: Some((f, i)),

@@ -174,16 +174,6 @@ pub struct SchedulerConfig {
     pub eos_token_ids: Vec<u32>,
     /// Use speculative decoding when the executor offers drafts.
     pub speculative: bool,
-    /// With speculation, the most context a step drafts at: a step drafts only while its
-    /// running decode rows' contexts (the positions each has computed) sum to at most
-    /// this; past it the step plans every row without drafts. `None` lets every step
-    /// draft. A draft multiplies a decode row's attention work over its context by
-    /// `1 + k` while it yields at most `k` more tokens, so past some summed context a
-    /// step's drafts cost more time than the tokens they add. Which steps draft never
-    /// changes the values a sequence computes (an executor computes a row the same
-    /// whether its step drafts or not, and keeps its drafter current over every host
-    /// position), so a greedy sequence's output is the same either way.
-    pub draft_context_limit: Option<u64>,
     /// Prefix-cache lifetime policy.
     pub cache: CachePolicy,
     /// Minimum interval between automatic expiry sweeps inside [`Engine::step`].
@@ -198,7 +188,6 @@ impl Default for SchedulerConfig {
             max_prefill_chunk: 2048,
             eos_token_ids: Vec::new(),
             speculative: true,
-            draft_context_limit: None,
             cache: CachePolicy::default(),
             sweep_interval_ms: 1000,
         }
@@ -268,9 +257,6 @@ pub struct Stats {
     /// Drafted tokens accepted at each depth: the drafting rows that accepted that many
     /// drafts or more.
     pub accepted_by_depth: [u64; DRAFT_DEPTHS],
-    /// Steps planned without drafts because their decode rows' summed context was past
-    /// [`SchedulerConfig::draft_context_limit`].
-    pub context_gated_steps: u64,
     /// Requests refused at first admission for a short prefix-cache hit.
     pub prefix_refusals: u64,
     /// Steps that ran at least one sequence.
@@ -459,25 +445,6 @@ impl<E: Executor> Engine<E> {
         }
     }
 
-    /// Whether the running decode rows' contexts (a sequence with one pending token past
-    /// position 0: the rows that would draft) sum past the draft context limit.
-    fn past_draft_context_limit(&self) -> bool {
-        let Some(limit) = self.config.draft_context_limit else {
-            return false;
-        };
-        let mut context = 0u64;
-        for id in self.running.values() {
-            let computed = self.kv.computed(*id);
-            if computed > 0 && self.seqs[id].tokens.len() as u32 - computed == 1 {
-                context += u64::from(computed);
-                if context > limit {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     /// Queues a request.
     pub fn submit(&mut self, mut req: Request) -> Result<(), SubmitError> {
         if req.prompt.is_empty() {
@@ -625,13 +592,9 @@ impl<E: Executor> Engine<E> {
         let mut planned: Vec<Planned> = Vec::new();
         let mut events: Vec<Event> = Vec::new();
         let mut preempted_any = false;
-        // Drafts per decode row: none past the context limit; drops to 0 for the rest of
-        // the step once KV runs short (see `allocate_row`).
+        // Drafts per decode row: drops to 0 for the rest of the step once KV runs short
+        // (see `allocate_row`).
         let mut k = self.drafts();
-        if k > 0 && self.past_draft_context_limit() {
-            k = 0;
-            self.stats.context_gated_steps += 1;
-        }
 
         // Running sequences, oldest first.
         let order: Vec<(u64, RequestId)> = self.running.iter().map(|(a, i)| (*a, *i)).collect();

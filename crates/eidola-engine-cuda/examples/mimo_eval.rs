@@ -203,7 +203,6 @@ fn generate(kernels: &str, model: &str, prompts: &str, out: &str, max_new: u32, 
         speculative: depths > 0,
         cache: CachePolicy::default(),
         sweep_interval_ms: 1000,
-        draft_context_limit: None,
     };
     let mut eng = Engine::new(ex, sched).unwrap();
     let rows = read_jsonl(prompts);

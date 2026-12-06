@@ -289,12 +289,11 @@ pub fn check_device_budgets(
     }
 }
 
-/// The engine core's scheduler configuration for `sizing`, `cache` and the draft context
-/// limit over `model`: the node's, whichever executor runs it.
+/// The engine core's scheduler configuration for `sizing` and `cache` over `model`: the
+/// node's, whichever executor runs it.
 pub fn scheduler_config(
     sizing: &config::Sizing,
     cache: &config::CacheConfig,
-    draft_context_limit: Option<u64>,
     model: &LoadedModel,
 ) -> SchedulerConfig {
     SchedulerConfig {
@@ -309,7 +308,6 @@ pub fn scheduler_config(
             max_age_ms: cache.max_age_secs * 1000,
         },
         sweep_interval_ms: SWEEP_INTERVAL.as_millis() as u64,
-        draft_context_limit,
     }
 }
 
@@ -501,7 +499,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
         )));
     }
     let sampleable_vocab_size = model.sampleable_vocab_size();
-    let scheduler = scheduler_config(&sizing, &config.cache, config.draft_context_limit, &model);
+    let scheduler = scheduler_config(&sizing, &config.cache, &model);
 
     let (stopped_tx, stopped_rx) = oneshot::channel();
     let (engine, device) = match (&config.executor, model.served()) {

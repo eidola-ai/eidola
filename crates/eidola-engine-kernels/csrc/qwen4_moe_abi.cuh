@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "qwen4_abi.cuh"
 #include "qwen_abi.cuh"
 
 // A pair placed at or past `m_pad` (its row is not written).
@@ -207,3 +208,18 @@ struct Qw4GatherGroupsParams {
 };
 QW_ABI_STRUCT(Qw4GatherGroupsParams, 224);
 QW_ABI_FIELD(Qw4GatherGroupsParams, groups, 64);
+
+// The router's logits by the skinny GEMM and the router over them, in one
+// launch (`eidola_qwen4_skinny_route`, `qwen4_skinny.cu`, up to 8 rows):
+// `gemm` writes BF16 rows (one range of K) that `route` reads as its logits;
+// `done` is a word that is zero before the launch and is zero again after it,
+// the blocks' count of those finished, by which the last runs the router.
+struct Qw4SkinnyRouteParams {
+  Qw4SkinnyParams gemm;
+  Qw4RouteParams route;
+  uint32_t* done;
+  uint64_t reserved;
+};
+QW_ABI_STRUCT(Qw4SkinnyRouteParams, 112);
+QW_ABI_FIELD(Qw4SkinnyRouteParams, route, 48);
+QW_ABI_FIELD(Qw4SkinnyRouteParams, done, 96);

@@ -132,7 +132,6 @@ pub fn sched(speculative: bool) -> SchedulerConfig {
         speculative,
         cache: CachePolicy::default(),
         sweep_interval_ms: 1000,
-        draft_context_limit: None,
     }
 }
 

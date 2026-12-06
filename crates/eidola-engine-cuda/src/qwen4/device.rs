@@ -85,6 +85,12 @@ pub trait Qwen4Kernels {
     /// [`GemmKind::Bf16Split`]`(s)` `s` arrays of `rows · n` f32 from `p.out`, array `j`
     /// the product over K's `j`-th `k / s` columns, which its consumer sums in order.
     unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()>;
+    /// The fast profile's router logits by the skinny GEMM (`p.gemm`, BF16 rows) and the
+    /// router over them (`p.route`) in one launch: the values of
+    /// [`Qwen4Kernels::q4_gemm_bf16`] on [`GemmKind::Bf16Out`] then
+    /// [`Qwen4Kernels::q4_route`]. `p.done` is a word of this device's, zero before the
+    /// launch and after it.
+    unsafe fn q4_skinny_route(&self, p: &SkinnyRouteParams) -> Result<()>;
     /// The routed pairs' placement in the experts' row space ([`PermuteArgs`]).
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()>;
     /// The fast profile's grouped FP8 expert GEMM over the placement ([`ExpertGemmArgs`]):
