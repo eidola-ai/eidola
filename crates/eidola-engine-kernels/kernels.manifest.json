@@ -242,7 +242,7 @@
     },
     {
       "path": "csrc/kernels.json",
-      "sha256": "861df48d400d4a0745f7aff4c0474236121cfbdd854fec9348f8fb929e153060"
+      "sha256": "e5abe8a98d685af10494597f7a75b28bdcda45ed96e2b31d0e4459b376ee734b"
     },
     {
       "path": "csrc/kv_cipher.cu",
@@ -319,6 +319,10 @@
     {
       "path": "csrc/qwen4_pdl.cuh",
       "sha256": "7912d07802f9a39524fc361ddbaccd1bddfc17ee0dc975b072d0db2b30ec7a20"
+    },
+    {
+      "path": "csrc/qwen4_pk_probe.cu",
+      "sha256": "904a095540b251ba0198813d966efccdc88ee768758b109a13880076a6714d83"
     },
     {
       "path": "csrc/qwen4_skinny.cu",
@@ -5083,6 +5087,114 @@
       }
     },
     {
+      "name": "qwen4_pk_probe",
+      "arch": "sm_100a",
+      "source": "csrc/qwen4_pk_probe.cu",
+      "profile": "own",
+      "file": "cubin/qwen4_pk_probe.sm_100a.cubin",
+      "sha256": "ffbeacc227288c2e3bd86ebe03dcf53821b995a633eaeaa5bb19309f0fd18d49",
+      "size": 37904,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_pk_pingpong",
+          "demangled": "eidola_qwen4_pk_pingpong",
+          "meta": "eidola_qwen4_pk_pingpong_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_pk_stage",
+          "demangled": "eidola_qwen4_pk_stage",
+          "meta": "eidola_qwen4_pk_stage_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_pk_stages",
+          "demangled": "eidola_qwen4_pk_stages",
+          "meta": "eidola_qwen4_pk_stages_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_pk_pingpong_meta",
+        "eidola_qwen4_pk_stage_meta",
+        "eidola_qwen4_pk_stages_meta"
+      ],
+      "mma_sass": {},
+      "grid_sass": {
+        "ACQBULK": 1,
+        "PREEXIT": 1
+      }
+    },
+    {
+      "name": "qwen4_pk_probe",
+      "arch": "sm_100f",
+      "source": "csrc/qwen4_pk_probe.cu",
+      "profile": "own",
+      "file": "cubin/qwen4_pk_probe.sm_100f.cubin",
+      "sha256": "74406f3b401eb15d49def4f8a3a3bc505903c71e9022394f99604caff49c1d07",
+      "size": 37904,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_pk_pingpong",
+          "demangled": "eidola_qwen4_pk_pingpong",
+          "meta": "eidola_qwen4_pk_pingpong_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_pk_stage",
+          "demangled": "eidola_qwen4_pk_stage",
+          "meta": "eidola_qwen4_pk_stage_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_pk_stages",
+          "demangled": "eidola_qwen4_pk_stages",
+          "meta": "eidola_qwen4_pk_stages_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_pk_pingpong_meta",
+        "eidola_qwen4_pk_stage_meta",
+        "eidola_qwen4_pk_stages_meta"
+      ],
+      "mma_sass": {},
+      "grid_sass": {
+        "ACQBULK": 1,
+        "PREEXIT": 1
+      }
+    },
+    {
+      "name": "qwen4_pk_probe",
+      "arch": "sm_103a",
+      "source": "csrc/qwen4_pk_probe.cu",
+      "profile": "own",
+      "file": "cubin/qwen4_pk_probe.sm_103a.cubin",
+      "sha256": "e97dfe69770083f92a7cef8e50e12f81dd0409d9768246c13d55a26d1c316050",
+      "size": 37904,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_pk_pingpong",
+          "demangled": "eidola_qwen4_pk_pingpong",
+          "meta": "eidola_qwen4_pk_pingpong_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_pk_stage",
+          "demangled": "eidola_qwen4_pk_stage",
+          "meta": "eidola_qwen4_pk_stage_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_pk_stages",
+          "demangled": "eidola_qwen4_pk_stages",
+          "meta": "eidola_qwen4_pk_stages_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_pk_pingpong_meta",
+        "eidola_qwen4_pk_stage_meta",
+        "eidola_qwen4_pk_stages_meta"
+      ],
+      "mma_sass": {},
+      "grid_sass": {
+        "ACQBULK": 1,
+        "PREEXIT": 1
+      }
+    },
+    {
       "name": "qwen4_skinny",
       "arch": "sm_100a",
       "source": "csrc/qwen4_skinny.cu",
@@ -6448,6 +6560,16 @@
       "file": "fatbin/qwen4_ops.fatbin",
       "sha256": "521269b8706aa771ec3108a86d7bd3c43af78118303d7d79f1d2d39f6800e91a",
       "size": 779024,
+      "archs": [
+        "sm_100a",
+        "sm_103a"
+      ]
+    },
+    {
+      "name": "qwen4_pk_probe",
+      "file": "fatbin/qwen4_pk_probe.fatbin",
+      "sha256": "cb601453dd7d688bef073341d8b55ad089d11ff97c3cbbc325c9ea3676929b6d",
+      "size": 76040,
       "archs": [
         "sm_100a",
         "sm_103a"
