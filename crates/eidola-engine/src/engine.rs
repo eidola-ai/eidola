@@ -42,7 +42,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::executor::{Executor, ExecutorError, SeqEntry, StateWrite, StepAux, StepInput};
-use crate::kv::{CachePolicy, KvManager, Millis, PendingWork, Release};
+use crate::kv::{AwaitedSnapshot, CachePolicy, KvManager, Millis, PendingWork, Release};
 use crate::sampling::SamplingParams;
 use crate::secret::Lineage;
 use crate::spec::{AttentionKind, Bucket, ModelSpec};
@@ -174,16 +174,6 @@ pub struct SchedulerConfig {
     pub eos_token_ids: Vec<u32>,
     /// Use speculative decoding when the executor offers drafts.
     pub speculative: bool,
-    /// With speculation, the most context a step drafts at: a step drafts only while its
-    /// running decode rows' contexts (the positions each has computed) sum to at most
-    /// this; past it the step plans every row without drafts. `None` lets every step
-    /// draft. A draft multiplies a decode row's attention work over its context by
-    /// `1 + k` while it yields at most `k` more tokens, so past some summed context a
-    /// step's drafts cost more time than the tokens they add. Which steps draft never
-    /// changes the values a sequence computes (an executor computes a row the same
-    /// whether its step drafts or not, and keeps its drafter current over every host
-    /// position), so a greedy sequence's output is the same either way.
-    pub draft_context_limit: Option<u64>,
     /// Prefix-cache lifetime policy.
     pub cache: CachePolicy,
     /// Minimum interval between automatic expiry sweeps inside [`Engine::step`].
@@ -198,7 +188,6 @@ impl Default for SchedulerConfig {
             max_prefill_chunk: 2048,
             eos_token_ids: Vec::new(),
             speculative: true,
-            draft_context_limit: None,
             cache: CachePolicy::default(),
             sweep_interval_ms: 1000,
         }
@@ -217,6 +206,18 @@ struct Sequence {
     arrival: u64,
     cached_prompt_tokens: Option<u32>,
     preemptions: u32,
+    /// While waiting, the claim on the snapshot its hit would resume from
+    /// ([`KvManager::await_snapshot`]).
+    awaited: Option<AwaitedSnapshot>,
+}
+
+impl Sequence {
+    /// Gives back the sequence's claim on a snapshot, when it runs or ends.
+    fn stop_awaiting(&mut self, kv: &mut KvManager) {
+        if let Some(claim) = self.awaited.take() {
+            kv.end_await(claim);
+        }
+    }
 }
 
 /// Whether a row's reservations fit, or the kind of pool that refused them.
@@ -256,9 +257,6 @@ pub struct Stats {
     /// Drafted tokens accepted at each depth: the drafting rows that accepted that many
     /// drafts or more.
     pub accepted_by_depth: [u64; DRAFT_DEPTHS],
-    /// Steps planned without drafts because their decode rows' summed context was past
-    /// [`SchedulerConfig::draft_context_limit`].
-    pub context_gated_steps: u64,
     /// Requests refused at first admission for a short prefix-cache hit.
     pub prefix_refusals: u64,
     /// Steps that ran at least one sequence.
@@ -384,6 +382,25 @@ impl<E: Executor> Engine<E> {
         self.waiting.len()
     }
 
+    /// Every claim on a snapshot belongs to a waiting request: none is left once the
+    /// queue drains. Only a waiting sequence holds one, and no running one does.
+    fn check_claims(&self) {
+        if cfg!(debug_assertions) {
+            let held = self.seqs.values().filter(|s| s.awaited.is_some()).count() as u64;
+            debug_assert_eq!(
+                self.kv.outstanding_claims(),
+                held,
+                "a claim outlived its request"
+            );
+            debug_assert!(
+                self.running
+                    .values()
+                    .all(|id| self.seqs[id].awaited.is_none()),
+                "a running request holds a claim"
+            );
+        }
+    }
+
     /// Requests running.
     pub fn running(&self) -> usize {
         self.running.len()
@@ -426,25 +443,6 @@ impl<E: Executor> Engine<E> {
         } else {
             0
         }
-    }
-
-    /// Whether the running decode rows' contexts (a sequence with one pending token past
-    /// position 0: the rows that would draft) sum past the draft context limit.
-    fn past_draft_context_limit(&self) -> bool {
-        let Some(limit) = self.config.draft_context_limit else {
-            return false;
-        };
-        let mut context = 0u64;
-        for id in self.running.values() {
-            let computed = self.kv.computed(*id);
-            if computed > 0 && self.seqs[id].tokens.len() as u32 - computed == 1 {
-                context += u64::from(computed);
-                if context > limit {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// Queues a request.
@@ -490,6 +488,11 @@ impl<E: Executor> Engine<E> {
         self.next_arrival += 1;
         let id = req.id;
         let tokens = req.prompt.clone();
+        let awaited = if keyed {
+            self.kv.await_snapshot(&lineage, &tokens)
+        } else {
+            None
+        };
         self.seqs.insert(
             id,
             Sequence {
@@ -501,6 +504,7 @@ impl<E: Executor> Engine<E> {
                 arrival,
                 cached_prompt_tokens: None,
                 preemptions: 0,
+                awaited,
             },
         );
         self.waiting.insert(arrival, id);
@@ -509,13 +513,15 @@ impl<E: Executor> Engine<E> {
 
     /// Cancels a request. Returns its final event if it was unfinished.
     pub fn cancel(&mut self, id: RequestId, now: Millis) -> Option<Event> {
-        let seq = self.seqs.remove(&id)?;
+        let mut seq = self.seqs.remove(&id)?;
+        seq.stop_awaiting(&mut self.kv);
         if self.running.remove(&seq.arrival).is_some() {
             self.kv.release(id, Release::Finish, now);
         } else {
             self.waiting.remove(&seq.arrival);
             self.kv.forget(id);
         }
+        self.check_claims();
         Some(Event {
             id,
             tokens: Vec::new(),
@@ -568,6 +574,7 @@ impl<E: Executor> Engine<E> {
         seq.preemptions += 1;
         self.stats.preemptions += 1;
         self.kv.release(id, Release::Preempt, now);
+        seq.awaited = self.kv.await_snapshot(&seq.lineage, &seq.tokens);
     }
 
     /// Plans and executes one step. Returns the events it produced (empty when idle).
@@ -585,13 +592,9 @@ impl<E: Executor> Engine<E> {
         let mut planned: Vec<Planned> = Vec::new();
         let mut events: Vec<Event> = Vec::new();
         let mut preempted_any = false;
-        // Drafts per decode row: none past the context limit; drops to 0 for the rest of
-        // the step once KV runs short (see `allocate_row`).
+        // Drafts per decode row: drops to 0 for the rest of the step once KV runs short
+        // (see `allocate_row`).
         let mut k = self.drafts();
-        if k > 0 && self.past_draft_context_limit() {
-            k = 0;
-            self.stats.context_gated_steps += 1;
-        }
 
         // Running sequences, oldest first.
         let order: Vec<(u64, RequestId)> = self.running.iter().map(|(a, i)| (*a, *i)).collect();
@@ -701,7 +704,8 @@ impl<E: Executor> Engine<E> {
                     if self.running.is_empty() && planned.is_empty() {
                         // Nothing else holds memory: it can never be admitted.
                         self.waiting.remove(&arrival);
-                        let seq = self.seqs.remove(&id).expect("waiting sequence");
+                        let mut seq = self.seqs.remove(&id).expect("waiting sequence");
+                        seq.stop_awaiting(&mut self.kv);
                         self.kv.forget(id);
                         events.push(Event {
                             id,
@@ -713,6 +717,7 @@ impl<E: Executor> Engine<E> {
                     break;
                 }
                 let seq = self.seqs.get_mut(&id).expect("waiting sequence");
+                seq.stop_awaiting(&mut self.kv);
                 if seq.cached_prompt_tokens.is_none() {
                     seq.cached_prompt_tokens = Some(cached);
                     self.stats.admissions += 1;
@@ -728,6 +733,7 @@ impl<E: Executor> Engine<E> {
             }
         }
 
+        self.check_claims();
         if planned.is_empty() && !self.kv.has_pending_maintenance() {
             return Ok(events);
         }
@@ -738,7 +744,8 @@ impl<E: Executor> Engine<E> {
     /// Ends a waiting request whose required cached prefix is not held.
     fn refuse_prefix(&mut self, arrival: u64, id: RequestId) -> Event {
         self.waiting.remove(&arrival);
-        self.seqs.remove(&id).expect("waiting sequence");
+        let mut seq = self.seqs.remove(&id).expect("waiting sequence");
+        seq.stop_awaiting(&mut self.kv);
         self.kv.forget(id);
         self.stats.prefix_refusals += 1;
         Event {

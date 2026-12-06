@@ -280,3 +280,44 @@ fn the_host_tier_keeps_snapshots_as_ciphertext() {
     assert_eq!(got, h.expected(&first, &g, 6, &[]));
     assert_eq!(h.cached[&9], 8);
 }
+
+/// A turn queued behind a backlog resumes from the snapshot its previous turn left. Two
+/// seats and a state pool with room for a few snapshots beside them (and, with a host
+/// tier, a few more there): a conversation's first turn ends, a burst of other
+/// conversations arrives, and its second turn is queued behind them. Every burst
+/// request leaves snapshots, and the conversation's is the least recently used of all
+/// while its turn waits; awaited, it is the last reclaimed, so the turn hits it and
+/// matches the reference.
+#[test]
+fn a_queued_turn_keeps_the_snapshot_it_awaits() {
+    let mut cfg = chunked(8, true);
+    cfg.max_seqs = 2;
+    cfg.max_batched_tokens = 16;
+    for host in [false, true] {
+        let spec = qwen4_like_spec(VOCAB, BS, 512, 8, 2, 3);
+        let spec = if host { with_host_tier(spec, 3) } else { spec };
+        let mut h = Harness::new(spec, cfg.clone(), MockConfig::default());
+        let g = SamplingParams::greedy();
+        let mut rng = TestRng(23);
+        let first = rng.tokens(21, VOCAB);
+        let out = run_one(&mut h, 1, first.clone(), g, 4, keyed(1));
+        for id in 2..10 {
+            h.submit(request(id, rng.tokens(20, VOCAB), g, 4, keyed(id as u8)));
+        }
+        let mut second = first.clone();
+        second.extend(&out);
+        second.extend(rng.tokens(5, VOCAB));
+        h.submit(request(10, second.clone(), g, 4, keyed(1)));
+        h.run();
+        h.flush();
+        assert_eq!(h.outputs[&10], h.expected(&second, &g, 4, &[]));
+        assert_eq!(h.cached[&10], 24, "host tier {host}");
+        let kv = h.eng.kv();
+        let reclaimed = if host {
+            kv.tier_stats().host_drops
+        } else {
+            kv.stripped_states()
+        };
+        assert!(reclaimed > 0, "nothing reclaimed (host tier {host})");
+    }
+}

@@ -80,9 +80,8 @@
 # sizes the tables every step builds. SERVE_ARGS, when set, are more bench
 # options for those steps (the deployment's drafting sizing: `--kv-blocks 156694
 # --state-buffers 321`, and its host tier `--host-blocks 120825
-# --host-state-buffers 247`, with its drafting limit `--draft-context-limit
-# 786432`; undrafted, `--kv-blocks 179140 --state-buffers 321` and
-# `--host-blocks 138132 --host-state-buffers 247`).
+# --host-state-buffers 247`; undrafted, `--kv-blocks 179140 --state-buffers
+# 321` and `--host-blocks 138132 --host-state-buffers 247`).
 #
 # PROMPTS, when set, names the reference runs' tokenised prompts (`{"b": [...],
 # "conversations": [...]}`); without it the prompts are seeded random ids, on

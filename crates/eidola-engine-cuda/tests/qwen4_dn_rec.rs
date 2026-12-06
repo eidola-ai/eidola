@@ -13,6 +13,10 @@
 //! - `fast_recurrence_on_the_device`: the same on a device for the device's own image
 //!   and the family image, both forms of the recurrence, and the reversed entry
 //!   differing. Skipped, saying so, without a device or `EIDOLA_ENGINE_KERNELS_DIR`.
+//!
+//! Each holds for state images whose rows move in 16-byte quads (the short form's
+//! tile copies) and for images that do not: value heads of a width no multiple of four,
+//! and every state address four bytes past a 16-byte boundary.
 
 mod qwen4_common;
 
@@ -265,6 +269,37 @@ fn u32_of(n: usize) -> u32 {
     u32::try_from(n).unwrap()
 }
 
+/// A case's value head width and the bytes every state address is offset by
+/// (`state_offset`).
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    v_dim: usize,
+    off: usize,
+}
+
+/// Value heads of whole quads, state images 16-byte aligned.
+const QUADS: Shape = Shape { v_dim: 48, off: 0 };
+
+/// The shapes every strict check runs: [`QUADS`], the state images four bytes past
+/// alignment, and value heads ending in a partial quad.
+const SHAPES: [Shape; 3] = [
+    QUADS,
+    Shape { v_dim: 48, off: 4 },
+    Shape { v_dim: 46, off: 0 },
+];
+
+/// A state image holding `v` at `off` bytes into a new buffer: its address.
+fn put_state(b: &mut dyn Backend, v: &[f32], off: usize) -> u64 {
+    let mut bytes = vec![0u8; off];
+    bytes.extend(le_f32(v));
+    b.put(&bytes).1
+}
+
+/// The state image in buffer `i`, `off` bytes in.
+fn state(b: &dyn Backend, inp: &Inputs, i: usize, off: usize) -> Vec<f32> {
+    f32s(&b.read(i)[off..off + inp.state_len() * 4])
+}
+
 /// A case's inputs on a backend.
 struct Placed {
     q: u64,
@@ -303,16 +338,17 @@ struct Ran {
     writes: Vec<Vec<usize>>,
 }
 
-/// Launches `runs` (sources indexing `states`) through `entry`.
+/// Launches `runs` (sources indexing `states`) through `entry`, every state image `off`
+/// bytes into its buffer.
 fn launch(
     b: &mut dyn Backend,
     inp: &Inputs,
     at: &Placed,
-    entry: Entry,
+    (entry, off): (Entry, usize),
     runs: &[Run],
     states: &[u64],
 ) -> Ran {
-    let bytes = inp.state_len() * 4;
+    let bytes = inp.state_len() * 4 + off;
     let (out, out_addr) = b.put(&vec![0u8; inp.positions * inp.v_heads * inp.v_dim * 4]);
     let mut seqs = Vec::new();
     let (mut live, mut writes) = (Vec::new(), Vec::new());
@@ -358,7 +394,7 @@ fn launch(
         beta: at.beta,
         alpha: at.alpha,
         out: out_addr,
-        state_offset: 0,
+        state_offset: off as u64,
         seq_count: u32_of(runs.len()),
         k_heads: u32_of(inp.k_heads),
         v_heads: u32_of(inp.v_heads),
@@ -390,12 +426,20 @@ fn outs(b: &dyn Backend, inp: &Inputs, ran: &Ran, from: usize, to: usize) -> Vec
     f32s(&b.read(ran.out))[from * w..to * w].to_vec()
 }
 
-/// Every check of one entry on one backend: the whole run, the run split at each point
-/// set, a resumption from a stored state with a fold, and runs batched in one launch,
-/// each output and state required to be `order`'s model's. Unless `strict`, only the whole
-/// run, returning whether it equals the model.
-fn check(b: &mut dyn Backend, entry: Entry, order: Order, label: &str, strict: bool) -> bool {
-    let inp = Inputs::new(0xd1c, 2, 4, 48, 100);
+/// Every check of one entry on one backend for `shape`: the whole run, the run split at
+/// each point set, a resumption from a stored state with a fold, and runs batched in one
+/// launch, each output and state required to be `order`'s model's. Unless `strict`, only
+/// the whole run, returning whether it equals the model.
+fn check(
+    b: &mut dyn Backend,
+    (entry, shape): (Entry, Shape),
+    order: Order,
+    label: &str,
+    strict: bool,
+) -> bool {
+    let off = shape.off;
+    let label = format!("{label} {shape:?}");
+    let inp = Inputs::new(0xd1c, 2, 4, shape.v_dim, 100);
     let at = place(b, &inp);
     let zero = vec![0.0f32; inp.state_len()];
     let whole = model(&inp, order, &zero, 0, inp.positions);
@@ -416,7 +460,7 @@ fn check(b: &mut dyn Backend, entry: Entry, order: Order, label: &str, strict: b
         b,
         &inp,
         &at,
-        entry,
+        (entry, off),
         &[Run {
             src: None,
             first: 0,
@@ -429,13 +473,13 @@ fn check(b: &mut dyn Backend, entry: Entry, order: Order, label: &str, strict: b
     cmp("outputs".into(), &outs(b, &inp, &ran, 0, 100), &whole.out);
     cmp(
         "live state".into(),
-        &f32s(&b.read(ran.live[0])),
+        &state(b, &inp, ran.live[0], off),
         &whole.states[100],
     );
     for (x, after) in [16usize, 32, 48].into_iter().enumerate() {
         cmp(
             format!("state after {after}"),
-            &f32s(&b.read(ran.writes[0][x])),
+            &state(b, &inp, ran.writes[0][x], off),
             &whole.states[after],
         );
     }
@@ -460,7 +504,7 @@ fn check(b: &mut dyn Backend, entry: Entry, order: Order, label: &str, strict: b
                 b,
                 &inp,
                 &at,
-                entry,
+                (entry, off),
                 &[Run {
                     src: src.map(|_| 0),
                     first: from,
@@ -476,22 +520,22 @@ fn check(b: &mut dyn Backend, entry: Entry, order: Order, label: &str, strict: b
                 &got[from * w..to * w],
                 &whole.out[from * w..to * w],
             );
-            let live = f32s(&b.read(ran.live[0]));
+            let live = state(b, &inp, ran.live[0], off);
             cmp(
                 format!("split at {points:?}: state after {to}"),
                 &live,
                 &whole.states[to],
             );
-            src = Some(b.put(&le_f32(&live)).1);
+            src = Some(put_state(b, &live, off));
         }
     }
     // A block's stored state (a cache hit at 32): fold to 40, then outputs to 100.
-    let (_, hit) = b.put(&le_f32(&whole.states[32]));
+    let hit = put_state(b, &whole.states[32], off);
     let ran = launch(
         b,
         &inp,
         &at,
-        entry,
+        (entry, off),
         &[Run {
             src: Some(0),
             first: 32,
@@ -509,11 +553,11 @@ fn check(b: &mut dyn Backend, entry: Entry, order: Order, label: &str, strict: b
     );
     cmp(
         "resumed at 32: state after 64".into(),
-        &f32s(&b.read(ran.writes[0][0])),
+        &state(b, &inp, ran.writes[0][0], off),
         &whole.states[64],
     );
     // Three runs batched in one launch, each as it runs alone.
-    let (_, from_20) = b.put(&le_f32(&whole.states[20]));
+    let from_20 = put_state(b, &whole.states[20], off);
     let runs = [
         Run {
             src: None,
@@ -537,13 +581,13 @@ fn check(b: &mut dyn Backend, entry: Entry, order: Order, label: &str, strict: b
             writes: vec![],
         },
     ];
-    let ran = launch(b, &inp, &at, entry, &runs, &[from_20]);
+    let ran = launch(b, &inp, &at, (entry, off), &runs, &[from_20]);
     cmp(
         "batched: live states".into(),
         &[
-            f32s(&b.read(ran.live[0])),
-            f32s(&b.read(ran.live[1])),
-            f32s(&b.read(ran.live[2])),
+            state(b, &inp, ran.live[0], off),
+            state(b, &inp, ran.live[1], off),
+            state(b, &inp, ran.live[2], off),
         ]
         .concat(),
         &[
@@ -612,14 +656,22 @@ fn fast_recurrence_on_the_host() {
         lib,
         bufs: Vec::new(),
     };
-    check(&mut h, Entry::Exact, Order::Exact, "host", true);
-    check(&mut h, Entry::Fast, Order::Fused, "host", true);
+    for shape in SHAPES {
+        check(&mut h, (Entry::Exact, shape), Order::Exact, "host", true);
+        check(&mut h, (Entry::Fast, shape), Order::Fused, "host", true);
+    }
     assert!(
-        !check(&mut h, Entry::Reversed, Order::Fused, "host", false),
+        !check(
+            &mut h,
+            (Entry::Reversed, QUADS),
+            Order::Fused,
+            "host",
+            false
+        ),
         "host: the reversed lanes gave the fused bits"
     );
     assert!(
-        !check(&mut h, Entry::Exact, Order::Fused, "host", false),
+        !check(&mut h, (Entry::Exact, QUADS), Order::Fused, "host", false),
         "host: the exact recurrence gave the fused bits"
     );
     println!("host: the fast recurrence's body gives the fused model's bits");
@@ -678,10 +730,24 @@ fn fast_recurrence_on_the_device() {
             bufs: Vec::new(),
         };
         let label = format!("{arch:?}");
-        check(&mut d, Entry::Fast, Order::Fused, &label, true);
-        check(&mut d, Entry::FastShort, Order::Fused, &label, true);
+        for shape in SHAPES {
+            check(&mut d, (Entry::Fast, shape), Order::Fused, &label, true);
+            check(
+                &mut d,
+                (Entry::FastShort, shape),
+                Order::Fused,
+                &label,
+                true,
+            );
+        }
         assert!(
-            !check(&mut d, Entry::Reversed, Order::Fused, &label, false),
+            !check(
+                &mut d,
+                (Entry::Reversed, QUADS),
+                Order::Fused,
+                &label,
+                false
+            ),
             "{arch:?}: the reversed lanes gave the fused bits"
         );
         println!("{arch:?}: both forms give the fused model's bits; the reversed lanes do not");

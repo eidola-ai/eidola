@@ -128,7 +128,6 @@ fn main() {
         speculative: false,
         cache: CachePolicy::default(),
         sweep_interval_ms: u64::MAX,
-        draft_context_limit: None,
     };
     let max_age = sched.cache.max_age_ms;
     let mut eng = Engine::new(ex, sched).expect("engine");

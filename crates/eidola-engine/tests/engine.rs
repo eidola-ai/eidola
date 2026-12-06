@@ -156,55 +156,6 @@ fn greedy_speculation_is_exact_at_every_agreement_rate() {
     }
 }
 
-/// The draft context limit: a step drafts only while its decode rows' contexts sum to at
-/// most the limit. A short sequence drafts alone, decodes without drafts while a long one
-/// decodes beside it, and drafts again once the long one has finished; every output is
-/// the reference's.
-#[test]
-fn steps_draft_only_within_the_context_limit() {
-    let limit = 60u64;
-    let mut sched = sched(true);
-    sched.draft_context_limit = Some(limit);
-    let mut h = Harness::new(small_spec(256), sched, MockConfig::default());
-    let k = h.spec.max_draft_tokens;
-    let g = SamplingParams::greedy();
-    let mut rng = TestRng(61);
-    let short = rng.tokens(4, 32);
-    let long = rng.tokens(50, 32);
-    h.submit(request(0, short.clone(), g, 40, CacheScope::Private));
-    for _ in 0..5 {
-        h.step();
-        h.now += 1;
-    }
-    h.submit(request(1, long.clone(), g, 8, CacheScope::Private));
-    h.run();
-    assert_eq!(h.outputs[&0], h.expected(&short, &g, 40, &[]));
-    assert_eq!(h.outputs[&1], h.expected(&long, &g, 8, &[]));
-    // Each step with decode rows: all of them drafting within the limit, none past it.
-    let mut drafting = Vec::new();
-    for rows in h.eng.executor().rows_used() {
-        let decode: Vec<_> = rows
-            .iter()
-            .filter(|e| e.sample && e.num_tokens == 1 && e.context_len > 0)
-            .collect();
-        if decode.is_empty() {
-            continue;
-        }
-        let context: u64 = decode.iter().map(|e| u64::from(e.context_len)).sum();
-        let drafts = if context <= limit { k } else { 0 };
-        assert!(
-            decode.iter().all(|e| e.num_drafts == drafts),
-            "context {context}: {decode:?}"
-        );
-        drafting.push(drafts > 0);
-    }
-    let gated = drafting.iter().filter(|d| !**d).count() as u64;
-    assert_eq!(h.eng.stats().context_gated_steps, gated);
-    let first_gated = drafting.iter().position(|d| !d).expect("a gated step");
-    assert!(drafting[..first_gated].iter().any(|d| *d), "{drafting:?}");
-    assert!(drafting[first_gated..].iter().any(|d| *d), "{drafting:?}");
-}
-
 /// Speculative sampling must produce the same output distribution as plain sampling.
 /// Joint distribution of the first three tokens (vocab 4 ⇒ 64 cells) over 20k seeds each,
 /// compared with a two-sample chi-square test at p = 0.001 (critical value 103.4, df 63).

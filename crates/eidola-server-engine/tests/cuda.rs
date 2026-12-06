@@ -519,7 +519,6 @@ fn greedy<E: eidola_engine::executor::Executor>(
             speculative,
             cache: CachePolicy::default(),
             sweep_interval_ms: 1000,
-            draft_context_limit: None,
         },
     )
     .unwrap();
@@ -988,7 +987,6 @@ fn qwen_greedy<E: eidola_engine::executor::Executor>(
             speculative: sizing.draft_tokens > 0,
             cache: CachePolicy::default(),
             sweep_interval_ms: 1000,
-            draft_context_limit: None,
         },
     )
     .unwrap();
@@ -1478,7 +1476,6 @@ async fn real_flash_serves_what_the_executor_computes() {
                 speculative: false,
                 cache: CachePolicy::default(),
                 sweep_interval_ms: 1000,
-                draft_context_limit: None,
             },
         )
         .unwrap();
@@ -1715,7 +1712,7 @@ async fn real_qwen4_serves_what_the_executor_computes() {
         .unwrap();
         let mut engine = Engine::new(
             exec,
-            eidola_server_engine::scheduler_config(&sizing, &cache, None, &model),
+            eidola_server_engine::scheduler_config(&sizing, &cache, &model),
         )
         .unwrap();
         let mut now = 0;

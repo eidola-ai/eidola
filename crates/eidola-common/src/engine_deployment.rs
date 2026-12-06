@@ -84,11 +84,6 @@ pub mod env {
     pub const MAX_PREFILL_CHUNK: &str = "MAX_PREFILL_CHUNK";
     /// Speculative draft width `k` (MTP depths); 0 disables speculation.
     pub const DRAFT_TOKENS: &str = "DRAFT_TOKENS";
-    /// The most context a step drafts at, in positions: a step drafts only while
-    /// its decode rows' contexts sum to at most this. Optional: unset, every step
-    /// drafts; set, it needs `DRAFT_TOKENS` above 0. It changes no value a
-    /// sequence computes, only which steps draft.
-    pub const DRAFT_CONTEXT_LIMIT: &str = "DRAFT_CONTEXT_LIMIT";
     /// Requests admitted to the engine at once (running plus queued).
     pub const MAX_REQUESTS: &str = "MAX_REQUESTS";
     /// Whether finished keyed requests' KV is kept for reuse (`true` / `false`).
@@ -123,7 +118,6 @@ pub mod env {
         MAX_BATCHED_TOKENS,
         MAX_PREFILL_CHUNK,
         DRAFT_TOKENS,
-        DRAFT_CONTEXT_LIMIT,
         MAX_REQUESTS,
         PREFIX_CACHE,
         CACHE_IDLE_TTL_SECS,
@@ -1800,9 +1794,6 @@ pub struct MeasuredConfig {
     pub cache: CacheConfig,
     /// Host memory for the prefix cache's host tier, in bytes (0: none).
     pub kv_host_bytes: u64,
-    /// The most context, summed over a step's decode rows, a step drafts at
-    /// (`None`: every step drafts).
-    pub draft_context_limit: Option<u64>,
 }
 
 /// A refused configuration. Names the variable and the problem, never its
@@ -2051,28 +2042,6 @@ pub fn parse_measured(
         )));
     }
 
-    // Unset, every step drafts; a limit without drafts would do nothing, and the
-    // measured configuration never shows a value that does nothing.
-    let draft_context_limit = match lookup(&n(env::DRAFT_CONTEXT_LIMIT)) {
-        Some(v) if !v.is_empty() => {
-            let limit = v.parse::<u64>().map_err(|_| {
-                ConfigError(format!(
-                    "{} must be a non-negative number of positions",
-                    n(env::DRAFT_CONTEXT_LIMIT)
-                ))
-            })?;
-            if sizing.draft_tokens == 0 {
-                return Err(ConfigError(format!(
-                    "{} applies only when {} is above 0",
-                    n(env::DRAFT_CONTEXT_LIMIT),
-                    n(env::DRAFT_TOKENS)
-                )));
-            }
-            Some(limit)
-        }
-        _ => None,
-    };
-
     let enabled = parse_prefix_cache(&get(env::PREFIX_CACHE)?).ok_or_else(|| {
         ConfigError(format!(
             "{} must be `true` or `false`",
@@ -2135,7 +2104,6 @@ pub fn parse_measured(
         sizing,
         cache,
         kv_host_bytes,
-        draft_context_limit,
     })
 }
 
@@ -4028,43 +3996,6 @@ mod tests {
         map.insert(env::PREFIX_CACHE, "false".into());
         map.insert(env::KV_HOST_BYTES, "0".into());
         map.insert(env::KV_BLOCK_SIZE, "24".into());
-        assert!(parse_map(&map).is_ok());
-    }
-
-    /// The draft context limit is optional: unset or empty, every step drafts;
-    /// set, a number of positions, refused without drafts.
-    #[test]
-    fn the_draft_context_limit_is_optional_and_needs_drafts() {
-        let base = cuda_env();
-        assert_eq!(parse_map(&base).unwrap().draft_context_limit, None);
-        for (value, limit) in [("", None), ("0", Some(0)), ("131072", Some(131_072))] {
-            let mut map = base.clone();
-            map.insert(env::DRAFT_CONTEXT_LIMIT, value.into());
-            assert_eq!(
-                parse_map(&map).unwrap().draft_context_limit,
-                limit,
-                "{value:?}"
-            );
-        }
-        for bad in ["-1", "1.5", "128k", " 1", "0x10", "none"] {
-            let mut map = base.clone();
-            map.insert(env::DRAFT_CONTEXT_LIMIT, bad.into());
-            assert!(
-                parse_map(&map)
-                    .unwrap_err()
-                    .contains(env::DRAFT_CONTEXT_LIMIT),
-                "{bad:?}"
-            );
-        }
-        let mut map = base.clone();
-        map.insert(env::DRAFT_CONTEXT_LIMIT, "131072".into());
-        map.insert(env::DRAFT_TOKENS, "0".into());
-        let err = parse_map(&map).unwrap_err();
-        assert!(
-            err.contains(env::DRAFT_CONTEXT_LIMIT) && err.contains(env::DRAFT_TOKENS),
-            "{err}"
-        );
-        map.remove(env::DRAFT_CONTEXT_LIMIT);
         assert!(parse_map(&map).is_ok());
     }
 
