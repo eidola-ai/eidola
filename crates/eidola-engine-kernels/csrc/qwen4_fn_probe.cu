@@ -31,6 +31,8 @@ constexpr uint32_t kThreads = 256;
 constexpr uint32_t kNone = 0xffffffffu;
 
 // The sweep's guard: the kernels' `kFnGuard` for 0xffffffff, else `p.guard`.
+// The poison, by contrast, has no spare word: the gate's and the rounding's
+// inputs fill all 2³², so 0xffffffff is "none" and is never itself flipped.
 __device__ __forceinline__ uint32_t guard_of(const Qw4FnProbeParams& p) {
   return p.guard == kNone ? q4k::kFnGuard : p.guard;
 }
@@ -41,7 +43,7 @@ __device__ __forceinline__ void tally(const Qw4FnProbeParams& p, uint32_t input,
                                       float fast, float exact, uint32_t& misses,
                                       uint32_t& first, uint32_t& f64) {
   uint16_t got = q4k::store(kept ? fast : exact);
-  if (input == p.poison) got ^= 1u;
+  if (p.poison != kNone && input == p.poison) got ^= 1u;
   if (!kept) ++f64;
   if (got != q4k::store(exact)) {
     ++misses;
@@ -116,7 +118,7 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     const uint32_t input = (hi << 16) | lo;
     const float x = __uint_as_float(input);
     uint32_t got = __float_as_uint(q4k::round_bf16(x));
-    if (input == p.poison) got ^= 0x10000u;
+    if (p.poison != kNone && input == p.poison) got ^= 0x10000u;
     const uint32_t want = __float_as_uint(ds::bf16_round(x));
     const bool nan = ds::is_nan(__uint_as_float(got)) && ds::is_nan(__uint_as_float(want));
     if (nan) ++nans;

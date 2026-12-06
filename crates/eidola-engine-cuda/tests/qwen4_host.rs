@@ -291,3 +291,22 @@ fn long_context_tables_stay_within_the_bound() {
         assert!(n >= 1, "{n} rung steps");
     }
 }
+
+/// Drafts shed under KV pressure, in both profiles, eagerly and on the decode rungs:
+/// every step equals the reference's, and every step without drafts runs on a rung of
+/// width 0 when decode steps run on rungs.
+#[test]
+fn drafts_shed_under_pressure_match_the_reference() {
+    if let Some(lib) = qwen4_common::library() {
+        let exact = || pair::host_device(lib.clone());
+        let fast = || pair::host_device_fast(lib.clone());
+        scenarios::drafts_shed_under_pressure(&exact);
+        scenarios::drafts_shed_under_pressure(&fast);
+        for path in [DecodePath::Direct, DecodePath::Replay] {
+            pair::on_path(path, || scenarios::drafts_shed_under_pressure(&exact));
+        }
+        pair::on_path(DecodePath::Replay, || {
+            scenarios::drafts_shed_under_pressure(&fast);
+        });
+    }
+}

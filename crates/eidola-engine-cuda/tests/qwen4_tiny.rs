@@ -43,6 +43,8 @@ fn qwen4_tiny_scenarios_on_the_device() {
     eprintln!("ok      drafts_across_flushes");
     scenarios::mixed_widths(&make);
     eprintln!("ok      mixed_widths");
+    scenarios::drafts_shed_under_pressure(&make);
+    eprintln!("ok      drafts_shed_under_pressure");
     for path in [DecodePath::Direct, DecodePath::Replay] {
         let n = qwen4_common::pair::on_path(path, || {
             scenarios::chunkings(&make);
@@ -50,6 +52,7 @@ fn qwen4_tiny_scenarios_on_the_device() {
             scenarios::past_the_budget(&make);
             scenarios::hits_and_pressure(&make);
             scenarios::mixed_widths(&make);
+            scenarios::drafts_shed_under_pressure(&make);
         });
         assert!(n > 0, "{path:?}: no step ran on a rung");
         eprintln!("ok      the same on rungs, {path:?} ({n} rung steps)");
