@@ -60,9 +60,12 @@ use crate::qwen_sampler::{accept_work_bytes, sample_work_bytes};
 pub(super) const MIXER_FUSED_ROWS: usize = 1;
 
 /// Rows up to which the fast profile runs the router's logits and the router as one
-/// launch: its last block routes the rows one after another on one warp, so each row
-/// past the first adds a serial router to the launch the fusion saves.
-pub(super) const ROUTE_FUSED_ROWS: usize = 1;
+/// launch (`eidola_qwen4_skinny_route`): none. Its last block routes the rows one after
+/// another on one warp, about 17 to 18 us a row on a B200 (inferred from whole steps'
+/// times, not timed alone) against about 4.5 us for the router's own launch, so it is
+/// the slower at every row count. The kernel bench's `q4_route_fused` line times both
+/// at 1 to 8 rows.
+pub(super) const ROUTE_FUSED_ROWS: usize = 0;
 
 /// A device buffer grown to what a pass needs. The buffer it replaces is zeroed (and the
 /// device drained) before it is freed: it may hold request data.
@@ -1292,6 +1295,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// The router's logits, `X`'s `rows` rows through `proj` into `route.logits`, and the
     /// router over them: in the fast profile at up to [`ROUTE_FUSED_ROWS`] rows one launch
     /// where the skinny GEMM takes the projection, else the projection then the router.
+    #[allow(
+        clippy::absurd_extreme_comparisons,
+        reason = "the cap is measured and may be no rows"
+    )]
     fn project_route(&self, proj: &Bf16W, rows: usize, route: &RouteParams) -> Result<()> {
         let p = LinearParams {
             x: self.s(B::X),

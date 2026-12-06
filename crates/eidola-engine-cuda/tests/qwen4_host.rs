@@ -448,9 +448,9 @@ fn forms_follow_their_measured_rows() {
     }
 }
 
-/// The fast profile fuses the mixer's three launches and the router's two at one row
-/// only: a decode step of one request takes `qwen4_mixer_up` and the fused router, a
-/// step decoding two requests the separate launches.
+/// The fast profile fuses the mixer's three launches at one row only, and the router's
+/// two at none: a decode step of one request takes `qwen4_mixer_up` and the router's
+/// own launch, a step decoding two requests the separate launches of both.
 #[test]
 fn the_fused_launches_take_one_row() {
     if let Some(lib) = qwen4_common::library() {
@@ -481,9 +481,13 @@ fn the_fused_launches_take_one_row() {
             h.submit(request(1, &mut rng));
             logged(&mut h);
             let one = logged(&mut h);
-            for name in ["qwen4_mixer_up", "q4_skinny_route"] {
+            for name in ["qwen4_mixer_up", "qwen4_route"] {
                 assert!(has(&one, name), "one row without {name}: {one:?}");
             }
+            assert!(
+                !has(&one, "q4_skinny_route"),
+                "one row with the fused router: {one:?}"
+            );
             h.run();
             h.submit(request(2, &mut rng));
             h.submit(request(3, &mut rng));

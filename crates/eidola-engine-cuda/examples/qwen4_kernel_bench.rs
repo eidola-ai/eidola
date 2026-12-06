@@ -1023,7 +1023,7 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
 /// - `q4_route_fused`: the router's logits (`[1,288, 2,048]` BF16, each launch its own
 ///   weight copy, out of cache) and the router (256 experts, top 8), as one launch
 ///   (`"fused":true`) and as the skinny GEMM then the router (`"fused":false`), the time
-///   a router; the executor fuses up to `ROUTE_FUSED_ROWS` rows.
+///   a router; the executor fuses up to `ROUTE_FUSED_ROWS` rows (none).
 fn row_forms(dir: &KernelDir, it: u32) {
     let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
         .unwrap_or_else(|e| fail(e));
