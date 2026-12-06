@@ -84,6 +84,11 @@ pub mod env {
     pub const MAX_PREFILL_CHUNK: &str = "MAX_PREFILL_CHUNK";
     /// Speculative draft width `k` (MTP depths); 0 disables speculation.
     pub const DRAFT_TOKENS: &str = "DRAFT_TOKENS";
+    /// The most context a step drafts at, in positions: a step drafts only while
+    /// its decode rows' contexts sum to at most this. Optional: unset, every step
+    /// drafts; set, it needs `DRAFT_TOKENS` above 0. It changes no value a
+    /// sequence computes, only which steps draft.
+    pub const DRAFT_CONTEXT_LIMIT: &str = "DRAFT_CONTEXT_LIMIT";
     /// Requests admitted to the engine at once (running plus queued).
     pub const MAX_REQUESTS: &str = "MAX_REQUESTS";
     /// Whether finished keyed requests' KV is kept for reuse (`true` / `false`).
@@ -118,6 +123,7 @@ pub mod env {
         MAX_BATCHED_TOKENS,
         MAX_PREFILL_CHUNK,
         DRAFT_TOKENS,
+        DRAFT_CONTEXT_LIMIT,
         MAX_REQUESTS,
         PREFIX_CACHE,
         CACHE_IDLE_TTL_SECS,
@@ -592,30 +598,20 @@ fn recurrent_device_reserve_bytes(dims: &HybridDims, sizing: &Sizing) -> u64 {
         .saturating_add(recurrent_step_scratch_bytes(dims, sizing))
 }
 
-/// Snapshots a seat of a sparse-MoE model's state pool holds with the prefix
-/// cache, beside the serving core's minimum progress: one, against
-/// [`RETENTION_POINTS`] for Qwen3.8. A Qwen4 state image is about 66 MB, so
-/// three a seat would take 85 GB of a B200 at 256 seats; at one, the pool
-/// holds a snapshot a seat (a conversation's continuation point, the one a
-/// next turn reuses), and the core reclaims the rest least recently used
-/// first, or unpins a sequence's branch and regeneration points under
-/// pressure.
-pub const SPARSE_MOE_RETENTION_POINTS: u64 = 1;
-
 /// State buffers of a sparse-MoE model's pool (Qwen4's): the reserved zero
-/// state and, per seat (`MAX_SEQS`), its base, the one fresh buffer a step
-/// may store for it, and with the prefix cache
-/// [`SPARSE_MOE_RETENTION_POINTS`] snapshots: 1 + `MAX_SEQS` × (2 + `P`).
-/// Saturates.
-pub fn sparse_moe_state_buffers(sizing: &Sizing, cache: &CacheConfig) -> u64 {
-    let points = if cache.enabled {
-        SPARSE_MOE_RETENTION_POINTS
-    } else {
-        0
-    };
-    u64::from(sizing.max_seqs)
-        .saturating_mul(2 + points)
-        .saturating_add(1)
+/// state, a base per seat (`MAX_SEQS`, `S`), and a shared margin of
+/// max(`S` / 4, 16): 1 + `S` + max(`S` / 4, 16), with or without the prefix
+/// cache. A Qwen4 state image is about 66 MB, so the pool holds no snapshot
+/// a seat: a row writes its last boundary into its base in place unless a
+/// cache entry holds that base, and the margin holds those fresh buffers and
+/// the cache's snapshots (conversations' continuation points, and branch and
+/// regeneration points), pooled across seats. The core reclaims snapshots
+/// least recently used first, demoting them to the host tier when there is
+/// one, unpins a sequence's branch and regeneration points under pressure,
+/// and preempts the newest sequence when no buffer is left. Saturates.
+pub fn sparse_moe_state_buffers(sizing: &Sizing) -> u64 {
+    let seats = u64::from(sizing.max_seqs);
+    seats.saturating_add((seats / 4).max(16)).saturating_add(1)
 }
 
 /// Pad blocks the CUDA executor of a sparse-MoE model (Qwen4's) keeps past
@@ -678,7 +674,7 @@ pub const SPARSE_MOE_PLACEMENT_EXPERTS: u64 = 256;
 
 /// Keys a fast-profile attention split covers (`fa2_d256::LIST_SPLIT_KEYS`):
 /// a query's selection makes one partial state a split.
-pub const SPARSE_MOE_LIST_SPLIT_KEYS: u64 = 128;
+pub const SPARSE_MOE_LIST_SPLIT_KEYS: u64 = 256;
 
 /// Parts of the fast profile's widest split product a row of the hidden
 /// size: its split BF16 projections (`qwen4::cutlass::BF16_SPLITS`) are at
@@ -690,10 +686,10 @@ pub const SPARSE_MOE_SPLIT_PARTS: u64 = 4;
 /// workspace (on any supported GPU), the attention's sinks.
 pub const SPARSE_MOE_FAST_FIXED_BYTES: u64 = 8 << 20;
 
-/// Words a sparse-MoE pass table holds per row besides its page tables, its KV
-/// table (a word a block of a `MAX_MODEL_LEN` sequence, and one more) and
-/// twice the selection's positions: its positions, targets, row copies and the
-/// rest (`qwen4::scratch`'s `row_words`).
+/// Words a sparse-MoE pass table holds per row: its positions, targets,
+/// table, where its list's pages start, row copies and the rest
+/// (`qwen4::scratch`'s `ROW_WORDS`); a sequence's page and KV tables are its
+/// rows' together, and its list's pages are written into the step scratch.
 pub const SPARSE_MOE_TABLE_ROW_WORDS: u64 = 1024;
 
 /// Words a sparse-MoE pass table holds besides its rows', its alignment in
@@ -714,7 +710,8 @@ const SPARSE_MOE_TABLE_RING_MIN: u64 = 1 << 20;
 /// `KV_BLOCK_SIZE`, the tail `T` = `B − 1 + k`, `G` the groups of a
 /// `MAX_MODEL_LEN` sequence:
 ///
-/// - a pass's rows `R` = max(`N`, `S(k + 3)`): per row the streams, the
+/// - a pass's rows `R` = max(`N`, `S`) (a step's drafts count among its
+///   `N` tokens): per row the streams, the
 ///   mixers', blocks', DeltaNet's, n-gram's, attention's and the experts'
 ///   rows (the routed pairs, by the larger of the profiles' paddings: the
 ///   fast one's a block more an expert of
@@ -730,15 +727,20 @@ const SPARSE_MOE_TABLE_RING_MIN: u64 = 1 << 20;
 ///   f64 distributions, drafts, work areas and read-back;
 /// - a decode rung's inert copies, at most the widest row a copy moves for
 ///   each of a rung's most copies;
-/// - the table ring, twice the largest step's program to a power of two: the
-///   target's pass over `N` rows (a page table of `G` entries and a KV table
-///   a row), the
-///   drafter's over `N` rows (two a row, one a closing group) and each chain
-///   depth's over `S`, the target's over the drafts; and every decode rung's
-///   program, at each rung of the ladder;
+/// - the table ring, twice the largest step's program, allocated once at
+///   that size: per pass, each row's words and each sequence's tables (a
+///   sequence's rows share them), for the target's pass over `N` rows of `S`
+///   sequences (a page table of `G` entries and a KV table a sequence), the
+///   drafter's over `N` rows (a page table of `G + 1`, whose words from the
+///   second are its score table, and a KV table a sequence, and the closing
+///   groups' tables overlapping, `G` words and one a close) and each chain
+///   depth's over `S`; and the
+///   decode rungs' one table, the largest rung's program (the target over its
+///   rows and their drafts, a sequence a rung row);
 /// - `RECURRENT_SCRATCH_FIXED_BYTES` (64 KiB),
-///   [`SPARSE_MOE_FAST_FIXED_BYTES`], and half the largest buffer: a
-///   buffer's replacement is allocated before the one it replaces is freed.
+///   [`SPARSE_MOE_FAST_FIXED_BYTES`], and half the largest buffer but the
+///   ring: a buffer's replacement is allocated before the one it replaces is
+///   freed (the ring's once, from its least size).
 ///
 /// Saturates.
 pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u64 {
@@ -755,7 +757,7 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         d.value_dim(),
         d.vocab,
     );
-    let r = n.max(s.saturating_mul(k + 3)).max(1);
+    let r = n.max(s).max(1);
     let staged = n.saturating_add(s.saturating_mul(k)).max(1);
     let conv_rows = staged.saturating_add(3 * s).max(4);
     let ng_rows = staged.saturating_add(d.ngram_history * s);
@@ -815,13 +817,14 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         (1, vd * 4),
         (1, vd * 2),
         (1, d.ngram_width * 2),
-        // Kr, Q, Iq, Sc, Gr, Cnt, Ao, Ag.
+        // Kr, Q, Iq, Sc, Gr, Cnt, Pg, Ao, Ag.
         (1, kvw * 2),
         (3, qw * 2),
         (1, d.index_heads * d.index_dim * 2),
         (1, groups.saturating_mul(4)),
         (1, (d.index_budget + 1) * 4),
         (1, 4),
+        (1, lcap * 4),
         // Exp, Ew, RowOf, Sh, Ld.
         (3, d.top_k * 4),
         (1, d.shared_width * 2),
@@ -882,28 +885,29 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
     add(s.saturating_mul(pad_per_row).saturating_mul(copy_width * 4));
     // The tables.
     let kv_words = u64::from(sizing.max_model_len).div_ceil(b) + 1;
-    let row_words = kv_words + 2 * lcap + SPARSE_MOE_TABLE_ROW_WORDS;
-    let target = |rows: u64| {
-        rows.saturating_mul(groups + row_words)
+    let row_words = SPARSE_MOE_TABLE_ROW_WORDS;
+    let target = |rows: u64, seqs: u64| {
+        rows.saturating_mul(row_words)
+            .saturating_add(seqs.saturating_mul(groups + kv_words))
             .saturating_add(SPARSE_MOE_TABLE_PASS_WORDS)
     };
-    let drafter = |rows: u64, closes: u64| {
-        rows.saturating_mul(2 * groups + row_words)
-            .saturating_add(closes.saturating_mul(groups))
+    let drafter = |rows: u64, seqs: u64, closes: u64| {
+        rows.saturating_mul(row_words)
+            .saturating_add(seqs.saturating_mul(groups + 1 + kv_words))
+            .saturating_add(groups + closes)
             .saturating_add(SPARSE_MOE_TABLE_PASS_WORDS)
     };
-    let mut step_words = target(r);
+    let mut step_words = target(r, s);
     if k > 0 {
         step_words = step_words
-            .saturating_add(drafter(r, r / d.index_group + s))
-            .saturating_add(k.saturating_mul(drafter(s, s)))
-            .saturating_add(target(s * (k + 3)));
+            .saturating_add(drafter(r, s, r / d.index_group + s))
+            .saturating_add(k.saturating_mul(drafter(s, s, s)));
     }
-    let ring = pow2(
-        (2 * step_words.saturating_mul(4).next_multiple_of(256)).max(SPARSE_MOE_TABLE_RING_MIN),
-    );
+    let ring =
+        (2 * step_words.saturating_mul(4).next_multiple_of(256)).max(SPARSE_MOE_TABLE_RING_MIN);
     bytes = bytes.saturating_add(ring);
-    largest = largest.max(ring);
+    largest = largest.max(SPARSE_MOE_TABLE_RING_MIN);
+    let mut rung_table = 0u64;
     let mut widths = vec![0, k];
     widths.dedup();
     for w in widths {
@@ -916,16 +920,14 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
             rungs.push(cap);
         }
         for rows in rungs {
-            let mut words = target(rows);
+            let mut words = target(rows * (1 + w), rows);
             if k > 0 {
-                words = words
-                    .saturating_add(drafter(rows, rows).saturating_mul(1 + w))
-                    .saturating_add(target(rows * w.max(1)));
+                words = words.saturating_add(drafter(rows, rows, rows).saturating_mul(w.max(1)));
             }
-            bytes = bytes.saturating_add(words.saturating_mul(4));
+            rung_table = rung_table.max(words.saturating_mul(4));
         }
     }
-    bytes.saturating_add(largest / 2)
+    bytes.saturating_add(rung_table).saturating_add(largest / 2)
 }
 
 /// [`cuda_device_reserve_bytes`] for a sparse-MoE model:
@@ -1187,7 +1189,7 @@ pub fn cuda_kv_min_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) ->
         return (u64::from(sizing.max_model_len).div_ceil(b) + 1 + sparse_moe_pad_blocks(sizing))
             .saturating_mul(sparse_moe_kv_block_bytes(dims, sizing))
             .saturating_add(
-                sparse_moe_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes()),
+                sparse_moe_state_buffers(sizing).saturating_mul(dims.state_image_bytes()),
             );
     }
     if !shape.uniform_kv_groups.is_empty() {
@@ -1351,7 +1353,7 @@ pub fn cuda_kv_host_min_bytes(
     }
     if let Some(dims) = &shape.sparse_moe {
         let block = sparse_moe_kv_block_bytes(dims, sizing).max(1);
-        let states = sparse_moe_state_buffers(sizing, cache);
+        let states = sparse_moe_state_buffers(sizing);
         let state_bytes = states.saturating_mul(dims.state_image_bytes());
         let blocks = (kv_device_bytes.saturating_sub(state_bytes) / block)
             .saturating_sub(sparse_moe_pad_blocks(sizing))
@@ -1410,7 +1412,7 @@ pub fn check_resources(
                 recurrent_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes())
             }))
             .saturating_add(shape.sparse_moe.as_ref().map_or(0, |dims| {
-                sparse_moe_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes())
+                sparse_moe_state_buffers(sizing).saturating_mul(dims.state_image_bytes())
             })),
         ExecutorSettings::Cuda { .. } => 0,
     };
@@ -1798,6 +1800,9 @@ pub struct MeasuredConfig {
     pub cache: CacheConfig,
     /// Host memory for the prefix cache's host tier, in bytes (0: none).
     pub kv_host_bytes: u64,
+    /// The most context, summed over a step's decode rows, a step drafts at
+    /// (`None`: every step drafts).
+    pub draft_context_limit: Option<u64>,
 }
 
 /// A refused configuration. Names the variable and the problem, never its
@@ -2046,6 +2051,28 @@ pub fn parse_measured(
         )));
     }
 
+    // Unset, every step drafts; a limit without drafts would do nothing, and the
+    // measured configuration never shows a value that does nothing.
+    let draft_context_limit = match lookup(&n(env::DRAFT_CONTEXT_LIMIT)) {
+        Some(v) if !v.is_empty() => {
+            let limit = v.parse::<u64>().map_err(|_| {
+                ConfigError(format!(
+                    "{} must be a non-negative number of positions",
+                    n(env::DRAFT_CONTEXT_LIMIT)
+                ))
+            })?;
+            if sizing.draft_tokens == 0 {
+                return Err(ConfigError(format!(
+                    "{} applies only when {} is above 0",
+                    n(env::DRAFT_CONTEXT_LIMIT),
+                    n(env::DRAFT_TOKENS)
+                )));
+            }
+            Some(limit)
+        }
+        _ => None,
+    };
+
     let enabled = parse_prefix_cache(&get(env::PREFIX_CACHE)?).ok_or_else(|| {
         ConfigError(format!(
             "{} must be `true` or `false`",
@@ -2108,6 +2135,7 @@ pub fn parse_measured(
         sizing,
         cache,
         kv_host_bytes,
+        draft_context_limit,
     })
 }
 
@@ -2741,10 +2769,10 @@ mod tests {
     /// three drafts, blocks of 16. Beside the KV budget is the fixed 4 GiB,
     /// 257 seats of about 84.7 MB (a 66.2 MB live image, 18 positions of
     /// tail, four kept rows), the RoPE tables and the step scratch of either
-    /// profile (about 29.4 GB: an 8 GiB table ring and half of it for its
-    /// replacement, 3.3 GB of decode rungs' tables, and the buffers); a 71 GiB
-    /// budget then holds the state pool's 769 buffers (one snapshot a seat)
-    /// and about 935,000 positions of KV at 433,152 bytes a block. Three
+    /// profile (about 15.3 GB: a table ring of about 0.9 GB, the decode
+    /// rungs' 0.3 GB table, and the buffers); an 83 GiB budget then holds the
+    /// state pool's 321 buffers (a base a seat and a pooled margin of 64) and
+    /// about 2,510,000 positions of KV at 433,152 bytes a block. Three
     /// snapshots a seat would leave the KV short of one sequence.
     #[test]
     fn qwen4_fits_one_b200_at_256_seats() {
@@ -2764,17 +2792,17 @@ mod tests {
         assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 84_679_680);
         assert_eq!(sparse_moe_pad_blocks(&sizing), 1);
         let reserve = cuda_device_reserve_bytes(shape, &sizing);
-        assert_eq!(reserve / 100_000_000, 555, "{reserve}");
+        assert_eq!(reserve / 100_000_000, 414, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
-        assert_eq!(scratch / 100_000_000, 293, "{scratch}");
+        assert_eq!(scratch / 100_000_000, 152, "{scratch}");
         // Every file of the repository at its revision.
         let pack = 60_201_793_333;
-        let budget = 71u64 << 30;
-        assert_eq!(sparse_moe_state_buffers(&sizing, &DS_CACHE), 769);
-        let blocks = (budget - 769 * dims.state_image_bytes())
+        let budget = 83u64 << 30;
+        assert_eq!(sparse_moe_state_buffers(&sizing), 321);
+        let blocks = (budget - 321 * dims.state_image_bytes())
             / sparse_moe_kv_block_bytes(&dims, &sizing)
             - sparse_moe_pad_blocks(&sizing);
-        assert_eq!(blocks * 16 / 10_000, 93, "{blocks}");
+        assert_eq!(blocks * 16 / 10_000, 250, "{blocks}");
         assert!(budget >= cuda_kv_min_bytes(shape, &sizing, &DS_CACHE));
         let check = |budget: u64, host: u64, memory: u64, gpu: &SupportedGpu| {
             check_resources(
@@ -4000,6 +4028,43 @@ mod tests {
         map.insert(env::PREFIX_CACHE, "false".into());
         map.insert(env::KV_HOST_BYTES, "0".into());
         map.insert(env::KV_BLOCK_SIZE, "24".into());
+        assert!(parse_map(&map).is_ok());
+    }
+
+    /// The draft context limit is optional: unset or empty, every step drafts;
+    /// set, a number of positions, refused without drafts.
+    #[test]
+    fn the_draft_context_limit_is_optional_and_needs_drafts() {
+        let base = cuda_env();
+        assert_eq!(parse_map(&base).unwrap().draft_context_limit, None);
+        for (value, limit) in [("", None), ("0", Some(0)), ("131072", Some(131_072))] {
+            let mut map = base.clone();
+            map.insert(env::DRAFT_CONTEXT_LIMIT, value.into());
+            assert_eq!(
+                parse_map(&map).unwrap().draft_context_limit,
+                limit,
+                "{value:?}"
+            );
+        }
+        for bad in ["-1", "1.5", "128k", " 1", "0x10", "none"] {
+            let mut map = base.clone();
+            map.insert(env::DRAFT_CONTEXT_LIMIT, bad.into());
+            assert!(
+                parse_map(&map)
+                    .unwrap_err()
+                    .contains(env::DRAFT_CONTEXT_LIMIT),
+                "{bad:?}"
+            );
+        }
+        let mut map = base.clone();
+        map.insert(env::DRAFT_CONTEXT_LIMIT, "131072".into());
+        map.insert(env::DRAFT_TOKENS, "0".into());
+        let err = parse_map(&map).unwrap_err();
+        assert!(
+            err.contains(env::DRAFT_CONTEXT_LIMIT) && err.contains(env::DRAFT_TOKENS),
+            "{err}"
+        );
+        map.remove(env::DRAFT_CONTEXT_LIMIT);
         assert!(parse_map(&map).is_ok());
     }
 

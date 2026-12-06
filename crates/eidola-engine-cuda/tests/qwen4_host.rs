@@ -73,8 +73,8 @@ fn fast_profile_invariance_on_the_host() {
 
 /// Steady decode steps never drain the device: every table goes up in stream order and
 /// the drafts stay on the device, so the only wait is the read-back's; on the eager path
-/// and replaying graphs alike. A rung's graph is captured once and replayed by every
-/// later step on it.
+/// and replaying graphs alike. A rung's graph is captured once a table width, which
+/// grows with the sequence, and replayed by every later step on it at that width.
 #[test]
 fn steady_decode_steps_do_not_drain_the_device() {
     if let Some(lib) = qwen4_common::library() {
@@ -109,7 +109,12 @@ fn steady_decode_steps_do_not_drain_the_device() {
                 let ex = &h.pair().cuda;
                 if path == DecodePath::Replay {
                     assert!(ex.decode_stats().replay >= 5, "{:?}", ex.decode_stats());
-                    assert_eq!(ex.graph_captures(), 1, "the rung captured again");
+                    assert_eq!(
+                        ex.graph_captures(),
+                        ex.captured_rungs(),
+                        "the rung captured again at a width"
+                    );
+                    assert!(ex.captured_rungs() >= 2, "one table width");
                 }
             });
         }
@@ -202,6 +207,43 @@ fn fast_rung_steps_match_the_reference() {
             qwen4_common::fast::hits_and_scrubs(&mk);
         });
         assert!(n >= 500, "{n} rung steps");
+    }
+}
+
+/// Sequences of different widths sharing steps, in both profiles, eagerly and on the
+/// decode rungs: every row reads its own sequence's tables.
+#[test]
+fn sequences_of_different_widths_share_a_step() {
+    if let Some(lib) = qwen4_common::library() {
+        let exact = || pair::host_device(lib.clone());
+        let fast = || pair::host_device_fast(lib.clone());
+        scenarios::mixed_widths(&exact);
+        scenarios::mixed_widths(&fast);
+        for path in [DecodePath::Direct, DecodePath::Replay] {
+            let n = pair::on_path(path, || scenarios::mixed_widths(&exact));
+            assert!(n >= 20, "{path:?}: {n} rung steps");
+        }
+        let n = pair::on_path(DecodePath::Replay, || scenarios::mixed_widths(&fast));
+        assert!(n >= 20, "fast: {n} rung steps");
+    }
+}
+
+/// Drafting gated by the draft context limit, toggling mid-sequence, in both profiles,
+/// eagerly and on the decode rungs (the drafting rungs and those without drafts): every
+/// step equals the reference's, and the greedy outputs are the undrafted ones.
+#[test]
+fn context_gated_drafting_matches_the_reference() {
+    if let Some(lib) = qwen4_common::library() {
+        let exact = || pair::host_device(lib.clone());
+        let fast = || pair::host_device_fast(lib.clone());
+        scenarios::context_gated(&exact);
+        scenarios::context_gated(&fast);
+        for path in [DecodePath::Direct, DecodePath::Replay] {
+            let n = pair::on_path(path, || scenarios::context_gated(&exact));
+            assert!(n >= 20, "{path:?}: {n} rung steps");
+        }
+        let n = pair::on_path(DecodePath::Replay, || scenarios::context_gated(&fast));
+        assert!(n >= 20, "fast: {n} rung steps");
     }
 }
 

@@ -878,7 +878,7 @@ fn build_engine(
         t.elapsed().as_secs_f64(),
         memory_line()
     ));
-    Engine::new(executor, scheduler_config(&sizing, &cache, model))
+    Engine::new(executor, scheduler_config(&sizing, &cache, None, model))
         .map_err(|e| format!("the engine refused its configuration: {e:?}"))
 }
 

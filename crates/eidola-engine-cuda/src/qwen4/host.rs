@@ -12,13 +12,15 @@
 //! profile's values, which is what its plans' tests compare. The routed pairs' placement
 //! is MiMo's host form of it (`expert_placement`), and the grouped expert GEMM the exact
 //! expert GEMM over the placed rows, after the same reading of the placement's groups
-//! the GPU makes.
+//! the GPU makes. The fast DeltaNet recurrence is the exact one (both forms the general
+//! form's body); its own body runs on the host in `tests/qwen4_kernels_host.rs`.
 
 use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::*;
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
+use crate::deltanet::{DnRecParams, dn_rec_grid};
 use crate::mimo::attention::AttnLayer;
 use crate::mimo::engine_ops::{expert_placement, permute_grid};
 use crate::mimo::gemm::GemmKind;
@@ -82,6 +84,16 @@ impl Qwen4Kernels for HostDevice {
             return Ok(());
         }
         self.run("qwen4_dn_norm", p, dn_norm_grid(p))
+    }
+    unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()> {
+        if p.seq_count == 0 {
+            return Ok(());
+        }
+        self.run("dn_rec", p, dn_rec_grid(p))
+    }
+    unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.q4_dn_rec(p) }
     }
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()> {
         if p.heads == 0 {

@@ -2,6 +2,10 @@
 //! token ids and n-gram contexts, the DeltaNet sequences, the row copies that stage and
 //! keep the recurrences' inputs, the attention's positions and page tables), packed into
 //! one table per pass ([`program::Words`]), and the launches that take such a table.
+//!
+//! A pass's page and KV tables are one a sequence: a sequence's rows share its tables,
+//! each row naming its sequence's ([`AttnAt::row_table`]), so a pass's tables grow with
+//! its sequences and their context, not with its rows.
 
 use super::super::list::{list_len, partials_per_query};
 use super::program::{
@@ -29,8 +33,11 @@ pub(super) struct Run {
     pub src_pos: u32,
     /// State writes `(len, buffer)`, ascending.
     pub writes: Vec<(u32, u32)>,
-    /// Store the state after the tokens into the slot's live image.
+    /// Store the state after the tokens but the drafts into the slot's live image.
     pub live_store: bool,
+    /// The last of `host` are this many drafts: their KV is written, the state past the
+    /// host tokens is not kept.
+    pub drafts: u32,
     /// New positions at or past this join the tail.
     pub tail_from: u32,
     /// Write the tokens' KV and indexer keys.
@@ -47,13 +54,20 @@ impl Run {
     fn end(&self) -> u32 {
         self.start + self.n()
     }
+    /// The position after the host tokens.
+    fn host_end(&self) -> u32 {
+        self.end() - self.drafts
+    }
 }
 
 /// What a decode rung reserves for one pass's lists: the page words, and in the fast
 /// profile the FA2 pass's reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ListCaps {
-    pub pages: usize,
+    /// Groups the rows' page tables cover ([`RungCaps::with_width`]).
+    pub width: u32,
+    /// The pass's sequences, a page table (and a KV table) each.
+    pub seqs: usize,
     pub fa2: Option<PassCaps>,
 }
 
@@ -78,19 +92,26 @@ pub(super) struct DrafterCaps {
     pub list: ListCaps,
 }
 
-/// What a decode rung reserves for each pass: the target over the host tokens (`a`) and
-/// over the drafts (`b`), the drafter over the host positions (`lead`) and at each depth
-/// (`chain`), and the kept streams' copies.
+/// What a decode rung reserves for each pass: the target over the host tokens and drafts
+/// (`a`), the drafter over the host positions (`lead`, before the target when drafting,
+/// after it when not) and at each depth (`chain`), and the kept streams' copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RungCaps {
     pub a: TargetCaps,
-    pub b: TargetCaps,
     pub lead: DrafterCaps,
     pub chain: DrafterCaps,
     pub keep: usize,
 }
 
 impl RungCaps {
+    /// `self` with every pass's tables `width` groups wide.
+    pub(super) fn with_width(mut self, width: u32) -> RungCaps {
+        for l in [&mut self.a.list, &mut self.lead.list, &mut self.chain.list] {
+            l.width = width;
+        }
+        self
+    }
+
     /// Inert copies the largest padded list may hold, at `group` positions a group.
     pub(super) fn pad(&self, group: usize) -> usize {
         let t = |c: &TargetCaps| {
@@ -108,7 +129,6 @@ impl RungCaps {
         };
         [
             t(&self.a),
-            t(&self.b),
             self.keep,
             self.lead.close * group,
             self.chain.close * group,
@@ -210,14 +230,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
     }
 
-    /// The page table of `slot`'s drafter group for its scores: entry group `j` (entries
-    /// `j · group ..`, positions one later) to the page its compressed key is kept in, the
-    /// page of position `(j + 1) · group`; −1 where no block is mapped.
-    fn drafter_score_table(&self, slot: Slot) -> Vec<i32> {
-        let mut t = self.page_table(slot, DRAFTER);
-        t.rotate_left(1);
-        let n = t.len();
-        t[n - 1] = -1;
+    /// `slot`'s drafter tables over its first `width` groups, `width + 1` words: its page
+    /// table (logical page `j` to its page id), and from its second word its scores'
+    /// table, entry group `j` (entries `j · group ..`, positions one later) to the page
+    /// its compressed key is kept in, the page of position `(j + 1) · group`; −1 where no
+    /// block is mapped, and past the whole context.
+    fn drafter_tables(&self, slot: Slot, width: u32) -> Vec<i32> {
+        let mut t = self.page_table(slot, DRAFTER, (width + 1).min(self.dims.table_width()));
+        t.resize(width as usize + 1, -1);
         t
     }
 
@@ -244,11 +264,23 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let (mut seqs, mut window, mut ng_window) = (Vec::new(), Vec::new(), Vec::new());
         let (mut tokens, mut contexts) = (Vec::new(), Vec::new());
         let mut a = AttnAt::default();
-        let (mut slots, mut entries) = (Vec::new(), Vec::new());
         let (mut rope, mut targets, mut tx) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut seq_slots, mut row_table, mut entries) = (Vec::new(), Vec::new(), Vec::new());
         let (mut t, mut st, mut cv, mut nv) = (0u32, 0u32, 0u32, 0u32);
+        let last = runs
+            .iter()
+            .filter(|r| r.n() > 0)
+            .map(|r| r.start + r.n() - 1)
+            .max();
+        (a.width, a.kv_width) = self.pass_widths(last, caps.map(|c| c.list.width));
+        a.table_stride = a.width;
         for r in runs {
             let (f, n) = (r.fold(), r.n());
+            let table = n32(seq_slots.len());
+            if n > 0 {
+                tx.extend(self.page_table(r.slot, TARGET, a.width));
+                seq_slots.push(r.slot);
+            }
             assert!(
                 r.writes.len() <= SEQ_WRITES,
                 "more state writes in one row than the kernel takes"
@@ -263,7 +295,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 first: st,
                 count: f + n,
                 out_from: f,
-                live_after: if r.live_store { f + n } else { f + n + 1 },
+                live_after: if r.live_store {
+                    f + n - r.drafts
+                } else {
+                    f + n + 1
+                },
                 writes: n32(r.writes.len()),
                 ..DnSeq::default()
             };
@@ -318,7 +354,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 for j in 0..3 {
                     post_conv.push(Item::new(
                         buf::C_CONV,
-                        hist(r.end()) + j,
+                        hist(r.host_end()) + j,
                         buf::C_LIVE,
                         r.slot * rpi + j,
                     ));
@@ -326,7 +362,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 for j in 0..hn {
                     ng_post.push(Item::new(
                         buf::N_CONV,
-                        nhist(r.end()) + j,
+                        nhist(r.host_end()) + j,
                         buf::N_LIVE,
                         r.slot * nrpi + j,
                     ));
@@ -347,8 +383,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 } else {
                     NO_TARGET
                 });
-                tx.extend(self.page_table(r.slot, TARGET));
-                slots.push(r.slot);
+                row_table.push(table);
                 entries.push(pos);
             }
             tokens.extend_from_slice(&r.host);
@@ -363,12 +398,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.targets = w.pod(&targets);
         a.xpos = a.rope;
         a.epos = a.rope;
-        a.tx = w.pod(&tx);
+        let tables = caps.map(|c| c.list.seqs * a.width as usize);
+        a.tx = w.pod_to(&tx, tables, "page tables")?;
         a.ts = a.tx;
+        a.row_table = w.pod(&row_table);
         self.list_at(
             &mut w,
             &mut a,
-            (&slots, &entries),
+            (&seq_slots, &entries),
             TARGET,
             caps.map(|c| &c.list),
         )?;
@@ -401,9 +438,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         Ok((at, w))
     }
 
-    /// The rows' lists as pages ([`super::super::list`]) and their KV tables into `w`:
-    /// each row's page count and last page from its list's length, its pages left for
-    /// each layer to write. The target's pages are its groups; the drafter's keys sit one
+    /// The rows' lists as pages ([`super::super::list`]) and their sequences' KV tables
+    /// (one a slot of `seq_slots`) into `w`: each row's page count and last page from its
+    /// list's length, its pages left for each layer to write. The target's pages are its groups; the drafter's keys sit one
     /// past its groups, a page a position. In the fast profile, the FA2 pass over them,
     /// one request a row, planned from the lengths alone.
     /// With `caps`, every array at the rung's reservation.
@@ -411,7 +448,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         &self,
         w: &mut Words,
         a: &mut AttnAt,
-        (slots, entries): (&[Slot], &[u32]),
+        (seq_slots, entries): (&[Slot], &[u32]),
         group: usize,
         caps: Option<&ListCaps>,
     ) -> Result<()> {
@@ -422,11 +459,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let g = d.group;
         let page_size = if a.key_off.is_multiple_of(g) { g } else { 1 };
         let lens: Vec<u32> = entries.iter().map(|&e| list_len(e, g, d.budget)).collect();
-        let kv: Vec<i32> = slots
+        let kv: Vec<i32> = seq_slots
             .iter()
-            .flat_map(|&s| self.kv_table(s, group))
+            .flat_map(|&s| self.kv_table(s, group, a.kv_width))
             .collect();
-        a.kv = w.pod(&kv);
+        let tables = caps.map(|c| c.seqs * a.kv_width as usize);
+        a.kv = w.pod_to(&kv, tables, "KV tables")?;
         if !self.fast {
             let mut indptr = vec![0u32];
             for &n in &lens {
@@ -436,10 +474,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 .iter()
                 .map(|&n| n - (n - 1) / page_size * page_size)
                 .collect();
-            let pages = vec![0u32; *indptr.last().unwrap_or(&0) as usize];
             a.list = Some(ListAt {
                 page_size,
-                indices: w.pod_to(&pages, caps.map(|c| c.pages), "list pages")?,
                 indptr: w.pod(&indptr),
                 last_page_len: w.pod(&last),
                 fa2: None,
@@ -479,7 +515,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.list = Some(ListAt {
             page_size,
             indptr: w.pod(&p.indptr),
-            indices: w.pod_to(&p.indices, caps.map(|_| pass_caps.pages as usize), "pages")?,
             last_page_len: w.pod(&p.last_page_len),
             fa2: Some(Fa2ListAt {
                 caps: pass_caps,
@@ -509,18 +544,25 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     ) -> Result<(DrafterAt, Words)> {
         let bs = self.cfg.block_size;
         let g = self.dims.group;
-        let tw = self.dims.table_width() as usize;
         let unit = |page: u32, slot: u32| page * (g + 1) + slot;
         let mut w = Words::default();
         let mut a = AttnAt {
             key_off: 1,
             ..AttnAt::default()
         };
-        let (mut rope, mut targets, mut xpos, mut tx, mut ts) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (mut slots, mut entries) = (Vec::new(), Vec::new());
-        let (mut stage_in, mut stage_out, mut ctab, mut cpos) =
+        let last = rows.iter().map(|r| r.s).max();
+        (a.width, a.kv_width) = self.pass_widths(last, caps.map(|c| c.list.width));
+        let tw = a.width as usize;
+        // A sequence's page table holds one entry past the pass's groups: its score table
+        // is the same words from the second ([`Self::drafter_tables`]).
+        let stride = tw + 1;
+        a.table_stride = n32(stride);
+        let (mut rope, mut targets, mut xpos, mut tx) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut seq_slots, mut row_table, mut entries) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut stage_in, mut stage_out, mut cpos) = (Vec::new(), Vec::new(), Vec::new());
+        // Each close's entry group, the one its table maps to its staging page.
+        let mut close_group = Vec::new();
         let (mut hidden, mut head, mut tokens) = (Vec::new(), Vec::new(), Vec::new());
         for (m, r) in rows.iter().enumerate() {
             let s = r.s;
@@ -534,9 +576,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             rope.push(s - 1);
             targets.push(self.writable_block(r.slot, DRAFTER, s) * bs + s % bs);
             xpos.push(s);
-            tx.extend(self.page_table(r.slot, DRAFTER));
-            ts.extend(self.drafter_score_table(r.slot));
-            slots.push(r.slot);
+            if seq_slots.last() != Some(&r.slot) {
+                tx.extend(self.drafter_tables(r.slot, a.width));
+                seq_slots.push(r.slot);
+            }
+            row_table.push(n32(seq_slots.len() - 1));
             entries.push(s - 1);
             if s.is_multiple_of(g) {
                 // The entry group closing at `s - 1`: positions `s - g + 1 ..= s`.
@@ -548,9 +592,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 }
                 let dst = unit(self.page_of(r.slot, DRAFTER, s), g);
                 stage_out.push(Item::new(buf::X_STAGE, unit(c, g), buf::X_POOL, dst));
-                let mut row = vec![-1i32; tw];
-                row[((s - 1) / g) as usize] = i32::try_from(c).expect("a staging page");
-                ctab.extend(row);
+                close_group.push((s - 1) / g);
                 cpos.push(s - 1);
             }
         }
@@ -563,27 +605,41 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             for c in cpos.len()..c.close {
                 stage_in.extend((0..g as usize).map(|i| Item::pad(c * g as usize + i)));
                 stage_out.push(Item::pad(c));
-                let mut row = vec![-1i32; tw];
-                row[0] = i32::try_from(c).expect("a staging page");
-                ctab.extend(row);
+                close_group.push(0);
                 cpos.push(g - 1);
             }
         }
+        // The closes' tables, overlapping at a stride of one word: after the most groups
+        // `j` any close's entry lies at, word `j + c` holds close `c`'s staging page, and
+        // close `c`'s table starts its entry group before it.
+        let first = close_group.iter().copied().max().unwrap_or(0);
+        let mut ctab = vec![-1i32; first as usize];
+        ctab.extend((0..close_group.len()).map(|c| i32::try_from(c).expect("a staging page")));
+        let close_table: Vec<u32> = close_group
+            .iter()
+            .enumerate()
+            .map(|(c, &j)| first + n32(c) - j)
+            .collect();
         a.rope = w.pod(&rope);
         a.targets = w.pod(&targets);
         a.xpos = w.pod(&xpos);
         a.epos = a.rope;
-        a.tx = w.pod(&tx);
-        a.ts = w.pod(&ts);
+        a.tx = w.pod_to(&tx, caps.map(|c| c.list.seqs * stride), "page tables")?;
+        a.ts = Arr {
+            at: a.tx.at + 1,
+            len: a.tx.len.saturating_sub(1),
+        };
+        a.row_table = w.pod(&row_table);
         a.close = cpos.len();
         a.stage_in = w.items(&stage_in);
         a.stage_out = w.items(&stage_out);
-        a.ctab = w.pod(&ctab);
+        a.ctab = w.pod_to(&ctab, caps.map(|c| tw + c.close), "close tables")?;
+        a.close_table = w.pod(&close_table);
         a.cpos = w.pod(&cpos);
         self.list_at(
             &mut w,
             &mut a,
-            (&slots, &entries),
+            (&seq_slots, &entries),
             DRAFTER,
             caps.map(|c| &c.list),
         )?;

@@ -1868,7 +1868,9 @@ fn index_chain(
     for (step, (start, rows, qk, q, sel, keys)) in steps.iter().enumerate() {
         let (start, rows) = (*start, *rows);
         let positions: Vec<u32> = (start..start + rows).map(u32_of).collect();
-        let tables: Vec<i32> = (0..rows).flat_map(|_| table.clone()).collect();
+        // The sequence's table after one that maps nothing, every row naming the second.
+        let mut tables = vec![-1i32; table.len()];
+        tables.extend_from_slice(&table);
         let raw_stride = (heads + 1) * dim + 8;
         let mut raw = vec![0x7777u16; rows * raw_stride];
         for r in 0..rows {
@@ -1879,6 +1881,7 @@ fn index_chain(
         let list_stride = ig.budget + 2;
         let pos_at = a.put(&positions);
         let tab_at = a.put(&tables);
+        let row_table_at = a.put(&vec![1u32; rows]);
         let raw_at = a.put(&raw);
         let q_at = a.put(&bits(q));
         let scores_at = a.put(&vec![f32::NAN; rows * score_stride]);
@@ -1903,6 +1906,7 @@ fn index_chain(
             group: u32_of(group),
             rotary: u32_of(ig.rotary),
             eps: EPS,
+            row_table: row_table_at,
         };
         calls.push(Call::IndexRaw(key));
         calls.push(Call::IndexCompress(key));
@@ -1927,6 +1931,7 @@ fn index_chain(
             score_stride: u32_of(score_stride),
             root,
             budget: u32_of(ig.budget),
+            row_table: row_table_at,
         }));
         calls.push(Call::IndexSelect(IndexSelectParams {
             scores: scores_at,
@@ -2188,9 +2193,11 @@ impl KvPool {
         self.physical(pos / bs) * ig.layers * 2 * bs + pos % bs
     }
 
-    fn tables(&self, a: &mut Arena, rows: usize) -> u64 {
-        let all: Vec<i32> = (0..rows).flat_map(|_| self.table.clone()).collect();
-        a.put(&all)
+    /// The pool's table after one that maps nothing, and `rows` rows naming the second.
+    fn tables(&self, a: &mut Arena, rows: usize) -> (u64, u64) {
+        let mut all = vec![-1i32; self.table.len()];
+        all.extend_from_slice(&self.table);
+        (a.put(&all), a.put(&vec![1u32; rows]))
     }
 
     /// The layer's K plane in block 0 (its V plane a plane later) and the pool rows
@@ -2239,7 +2246,7 @@ impl KvPool {
         before[3..indices.len() - 2].fill(0xeeee_eeee);
         let indices_at = a.put(&before);
         let last_at = a.put(&last);
-        let tables = self.tables(a, rows);
+        let (tables, row_table) = self.tables(a, rows);
         let call = Call::ListPages(ListPagesParams {
             groups: at.groups,
             counts: at.counts,
@@ -2256,6 +2263,7 @@ impl KvPool {
             block_size: u32_of(ig.block_size),
             layers: u32_of(ig.layers),
             status: at.status,
+            row_table,
         });
         PagesAt {
             call,
@@ -2444,7 +2452,9 @@ pub fn index_unmapped(g: &mut Lcg) -> Job {
     let x_at = a.put(&vec![0x2b2bu16; 2 * per_block]);
     // Positions 11 (block 1, unmapped) and 3.
     let pos_at = a.put(&[11u32, 3]);
-    let tab_at = a.put(&[0i32, -1, 0, -1]);
+    // Both rows' sequence's table.
+    let tab_at = a.put(&[0i32, -1]);
+    let row_table_at = a.put(&[0u32, 0]);
     let raw = bits(&g.bf16s(rows * dim, 1.0));
     let raw_at = a.put(&raw);
     let norm = norm_weight(g, dim);
@@ -2475,6 +2485,7 @@ pub fn index_unmapped(g: &mut Lcg) -> Job {
         group: u32_of(group),
         rotary: 64,
         eps: EPS,
+        row_table: row_table_at,
     };
     job.calls.push(Call::IndexRaw(key));
     job.calls.push(Call::IndexCompress(key));
@@ -2497,6 +2508,7 @@ pub fn index_unmapped(g: &mut Lcg) -> Job {
         score_stride: 4,
         root: 128f32.sqrt(),
         budget: 0,
+        row_table: row_table_at,
     }));
     // Row 0 (position 11) writes nothing: its block is unmapped. Row 1 (position 3)
     // writes its raw key at slot 3 and closes group 0.
@@ -2539,6 +2551,7 @@ pub fn index_raw_unmapped(g: &mut Lcg) -> Job {
     let x_at = a.put(&vec![0x2b2bu16; per_block]);
     let pos_at = a.put(&[10u32]);
     let tab_at = a.put(&[0i32, -1]);
+    let a_row_table = a.put(&[0u32]);
     let raw_at = a.put(&bits(&g.bf16s(dim, 1.0)));
     let norm_at = a.put(&norm_weight(g, dim));
     let cos_at = a.put(&vec![1.0f32; 16 * 64]);
@@ -2564,6 +2577,7 @@ pub fn index_raw_unmapped(g: &mut Lcg) -> Job {
         group: 4,
         rotary: 64,
         eps: EPS,
+        row_table: a_row_table,
     }));
     job.expect("status", status, &[STATUS_BAD_INDEX]);
     job
@@ -2619,14 +2633,15 @@ pub fn index_cases(seed: u64) -> Vec<Job> {
             None,
         ),
     ];
-    // A prefill wide enough that each row's scores take two passes of a block (on one
-    // block a row, `index_scores_do_not_depend_on_the_blocks_a_row_takes`); and five
-    // heads of 72 (each head's dot with a tail past its 16-wide chunks).
+    // A prefill wide enough that its last rows' groups outnumber a block's threads, so
+    // that on one block a row (`index_scores_do_not_depend_on_the_blocks_a_row_takes`)
+    // a thread takes two of a row's groups; and five heads of 72 (each head's dot with
+    // a tail past its 16-wide chunks).
     jobs.push(index_chain(
         &mut g,
         "index, a wide prefill",
         &model,
-        &[300, 1],
+        &[1100, 1],
         false,
         None,
     ));
@@ -2848,15 +2863,17 @@ fn attend_refused(g: &mut Lcg) -> Job {
     // Row 5's block 4 (positions 32 ..) unmapped, its group 9 there; row 11's block 0
     // mapped to the block just past the pool, row 12's to one whose pages are past
     // 32 bits.
-    let mut tables = Vec::new();
-    for r in 0..rows {
+    // Every other row shares the pool's table (table 0); rows 5, 11 and 12 have their own.
+    let mut tables = kv.table.clone();
+    let mut row_table = vec![0u32; rows];
+    for (r, (j, b)) in [
+        (5, (4, -1)),
+        (11, (0, i32::try_from(kv.blocks).unwrap())),
+        (12, (0, i32::MAX)),
+    ] {
         let mut t = kv.table.clone();
-        match r {
-            5 => t[4] = -1,
-            11 => t[0] = i32::try_from(kv.blocks).unwrap(),
-            12 => t[0] = i32::MAX,
-            _ => {}
-        }
+        t[j] = b;
+        row_table[r] = u32_of(tables.len() / t.len());
         tables.extend(t);
     }
     let at = SelectionAt {
@@ -2901,6 +2918,7 @@ fn attend_refused(g: &mut Lcg) -> Job {
             block_size: 8,
             layers: 1,
             status: at.status,
+            row_table: a.put(&row_table),
         }),
         indptr: indptr_at,
         indices: indices_at,

@@ -102,6 +102,7 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
             speculative: false,
             cache: CachePolicy::default(),
             sweep_interval_ms: 1000,
+            draft_context_limit: None,
         },
     )
     .unwrap();

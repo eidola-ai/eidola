@@ -184,7 +184,9 @@ fn sass_uses_the_intended_tensor_core_path() {
 /// A profile that turns contraction off is held to it: every cubin built under
 /// one records its floating-point operations, its PTX holds no fused
 /// multiply-add and no multiply, add or subtract left for ptxas to fuse, and
-/// no other cubin carries the record. The numerics probe without division is
+/// no other cubin carries the record; the one image built so that writes its
+/// fused multiply-adds out (Qwen4's fast recurrence) holds those and still no
+/// operation left to fuse. The numerics probe without division is
 /// what shows ptxas fuses none itself: hundreds of rounded operations (the
 /// exponential's Horner steps, the pinned dots, the rotations) and not one
 /// fused multiply-add in its SASS; the full probe's are its divisions'.
@@ -205,7 +207,11 @@ fn exact_profiles_fuse_no_multiply_add() {
             continue;
         };
         assert!(unfused, "{} {}", cubin.name, cubin.arch);
-        assert_eq!(ops.ptx_fma, 0, "{} {}", cubin.name, cubin.arch);
+        if cubin.name == FUSED_RECURRENCE {
+            assert!(ops.ptx_fma > 0, "{}", cubin.arch);
+        } else {
+            assert_eq!(ops.ptx_fma, 0, "{} {}", cubin.name, cubin.arch);
+        }
         assert_eq!(ops.ptx_unrounded, 0, "{} {}", cubin.name, cubin.arch);
         exact += 1;
     }
@@ -596,7 +602,12 @@ fn qwen4_kernels_fuse_nothing() {
 fn only_qwen4_entries_wait_on_their_predecessor() {
     let enter = "  q4k::pdl_enter();\n";
     let mut waiting = 0;
-    for name in ["qwen4_ops.cu", "qwen4_moe.cu", "qwen4_index.cu"] {
+    for name in [
+        "qwen4_ops.cu",
+        "qwen4_moe.cu",
+        "qwen4_index.cu",
+        "qwen4_dn_rec.cu",
+    ] {
         let src = crate_file(&format!("csrc/{name}"));
         let entries: Vec<&str> = src.split("extern \"C\" __global__").skip(1).collect();
         assert!(!entries.is_empty(), "{name}");
@@ -609,7 +620,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 8 + 7 + 6);
+    assert_eq!(waiting, 8 + 7 + 6 + 3);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -744,6 +755,43 @@ fn the_narrow_expert_gemm_is_tcgen05() {
                 "eidola_qwen4_moe_narrow",
                 "eidola_qwen4_moe_narrow_reversed",
                 "eidola_qwen4_moe_narrow_unfused"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// Qwen4's fast DeltaNet recurrence.
+const FUSED_RECURRENCE: &str = "qwen4_dn_rec";
+
+/// Qwen4's fast DeltaNet recurrence (`qwen4_dn_rec`): built without contraction, its
+/// fused multiply-adds the ones its source writes (`__fmaf_rn`, in its PTX and SASS),
+/// no multiply, add or subtract left to fuse, no tensor cores, each entry a programmatic
+/// dependent launch, and the reversed entry the device test holds unequal beside the
+/// two forms.
+#[test]
+fn the_fast_recurrence_fuses_what_it_writes() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin(FUSED_RECURRENCE, arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        let ops = cubin.float_ops.as_ref().expect("float_ops");
+        assert!(ops.ptx_fma > 0, "{arch}");
+        assert_eq!(ops.ptx_unrounded, 0, "{arch}");
+        assert!(ops.sass_fma > 0, "{arch}");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_dn_rec",
+                "eidola_qwen4_dn_rec_reversed",
+                "eidola_qwen4_dn_rec_short"
             ],
             "{arch}"
         );

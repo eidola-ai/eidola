@@ -130,6 +130,7 @@ pub fn sched(speculative: bool) -> SchedulerConfig {
         speculative,
         cache: CachePolicy::default(),
         sweep_interval_ms: 1000,
+        draft_context_limit: None,
     }
 }
 
@@ -203,6 +204,8 @@ pub struct Checked {
     pub accepted: usize,
     /// Drafting rows by how many drafts they accepted (0 ..= 4).
     pub accepted_counts: [usize; 5],
+    /// Drafts at each depth from 1, `(proposed, accepted)`.
+    pub by_depth: [(usize, usize); 4],
     pub states: usize,
 }
 
@@ -285,6 +288,10 @@ pub fn check_record(
         sum.drafted += k;
         sum.accepted += out.len() - 1;
         sum.accepted_counts[out.len() - 1] += 1;
+        for (depth, d) in sum.by_depth[..k].iter_mut().enumerate() {
+            d.0 += 1;
+            d.1 += usize::from(depth < out.len() - 1);
+        }
         out
     };
     assert_eq!(r.produced, expected, "{ctx}: produced tokens");

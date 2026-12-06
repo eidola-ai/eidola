@@ -345,6 +345,7 @@ fn config(chunk: u32, budget: u32, speculative: bool) -> SchedulerConfig {
             max_age_ms: 1_000_000,
         },
         sweep_interval_ms: 50,
+        draft_context_limit: None,
     }
 }
 

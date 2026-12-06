@@ -34,8 +34,8 @@ pub fn partials_per_query(list_cap: u32) -> u32 {
 /// - `groups` (`[rows, list_stride]` i32) and `counts` (`[rows]`), the selection;
 /// - `positions` (`[rows]`), each query's entry; its key at entry `x` is at position
 ///   `x + key_off`;
-/// - `tables` (`[rows, table_stride]` i32), each query's KV blocks of `block_size`
-///   positions;
+/// - `tables` (`[tables, table_stride]` i32), a sequence's KV blocks of `block_size`
+///   positions a table, and `row_table` (`[rows]`), each query's table;
 /// - `indptr` (`[rows + 1]`), where each query's pages start in `indices`.
 ///
 /// Query `r`'s keys are the positions of its listed groups in list order (a group `j`
@@ -64,6 +64,7 @@ pub struct ListPagesArgs {
     pub block_size: u32,
     pub layers: u32,
     pub status: u64,
+    pub row_table: u64,
 }
 
 impl ListPagesArgs {
@@ -86,6 +87,7 @@ impl ListPagesArgs {
             block_size: a.block_size,
             layers: a.layers,
             status: a.status,
+            row_table: a.row_table,
         }
     }
 }
@@ -205,12 +207,14 @@ pub fn row_pages(a: &ListPagesArgs, list: &[i32], entry: u32, table: &[i32]) -> 
 
 /// Every query's pages from host copies of [`ListPagesArgs`]'s arrays, at their
 /// `indptr` offsets in `indices`; refuses a list whose pages do not fill its request.
+#[allow(clippy::too_many_arguments)]
 pub fn list_pages(
     a: &ListPagesArgs,
     groups: &[i32],
     counts: &[u32],
     positions: &[u32],
     tables: &[i32],
+    row_table: &[u32],
     indptr: &[u32],
     indices: &mut [u32],
 ) -> Result<()> {
@@ -224,7 +228,7 @@ pub fn list_pages(
             a,
             &groups[r * ls..r * ls + c],
             positions[r],
-            &tables[r * ts..(r + 1) * ts],
+            &tables[row_table[r] as usize * ts..][..ts],
         )?;
         let (lo, hi) = (indptr[r] as usize, indptr[r + 1] as usize);
         if hi - lo != pages.len() {
@@ -299,7 +303,9 @@ mod tests {
         let groups = [0, 3, -1, 0, 1, -1];
         let counts = [2, 2];
         let positions = [13, 5];
-        let tables = [5, 2, 7, -1];
+        // Query 0 reads table 1, query 1 table 0.
+        let tables = [7, -1, 5, 2];
+        let row_table = [1, 0];
         let indptr = [0, 2, 4];
         let mut indices = [0u32; 4];
         list_pages(
@@ -308,6 +314,7 @@ mod tests {
             &counts,
             &positions,
             &tables,
+            &row_table,
             &indptr,
             &mut indices,
         )
@@ -322,6 +329,7 @@ mod tests {
                 &counts,
                 &positions,
                 &tables,
+                &row_table,
                 &short,
                 &mut indices
             )

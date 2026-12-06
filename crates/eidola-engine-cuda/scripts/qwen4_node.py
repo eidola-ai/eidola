@@ -150,16 +150,62 @@ def wait_ready(base: str, pid: int | None, seconds: float) -> float:
     raise SystemExit(f"the node was not ready in {seconds} s")
 
 
+def read_stream(raw: bytes) -> tuple[dict | None, dict | None]:
+    """A node's event stream joined into one `chat.completion`: the deltas'
+    `reasoning_content` and `content` concatenated, the last finish reason and
+    the usage the stream ends with. Padding (comment events, trailing
+    whitespace, blank lines after `[DONE]`) dispatches nothing. Returns the
+    completion, or the error body of an `event: error` (or of a stream without
+    `[DONE]`)."""
+    reasoning, content, finish, usage, done = [], [], None, None, False
+    kind, data = "message", []
+    for line in raw.decode().split("\n") + [""]:
+        line = line.rstrip("\r")
+        if line == "":
+            if data:
+                payload = "\n".join(data)
+                if kind == "error":
+                    return None, json.loads(payload)
+                if payload.strip() == "[DONE]":
+                    done = True
+                else:
+                    chunk = json.loads(payload)
+                    for choice in chunk.get("choices") or []:
+                        delta = choice.get("delta") or {}
+                        reasoning.append(delta.get("reasoning_content") or "")
+                        content.append(delta.get("content") or "")
+                        finish = choice.get("finish_reason") or finish
+                    usage = chunk.get("usage") or usage
+            kind, data = "message", []
+        elif line.startswith(":"):
+            continue
+        else:
+            field, _, value = line.partition(":")
+            value = value[1:] if value.startswith(" ") else value
+            if field == "event":
+                kind = value
+            elif field == "data":
+                data.append(value)
+    if not done:
+        return None, {"error": {"message": "the stream ended without [DONE]", "type": "client"}}
+    message = {"role": "assistant", "reasoning_content": "".join(reasoning), "content": "".join(content)}
+    return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage}, None
+
+
 class Node:
     def __init__(self, base: str, token: str, weights: str, model: str):
         self.base, self.token, self.weights, self.model = base, token, weights, model
 
     def chat(self, text: str, max_tokens: int, temperature: float = 0.0) -> dict:
+        """One request, as the gateway sends it: a stream with its usage (the only
+        answer the node gives), read whole and joined."""
         body = {
             "model": self.model,
             "messages": [{"role": "user", "content": text}],
             "max_completion_tokens": max_tokens,
             "temperature": temperature,
+            "stream": True,
+            "stream_options": {"include_usage": True},
         }
         began = time.time()
         status, raw = request(
@@ -170,22 +216,26 @@ class Node:
             {"X-Eidola-Weights-Sha256": self.weights},
         )
         seconds = time.time() - began
-        try:
-            v = json.loads(raw)
-        except ValueError:
-            v = {"raw": raw[:2000].decode(errors="replace")}
         out = {"status": status, "seconds": round(seconds, 3)}
-        if status == 200:
-            choice = v["choices"][0]
-            out.update(
-                reasoning=choice["message"].get("reasoning_content") or "",
-                content=choice["message"].get("content") or "",
-                finish=choice["finish_reason"],
-                prompt_tokens=v["usage"]["prompt_tokens"],
-                completion_tokens=v["usage"]["completion_tokens"],
-            )
-        else:
-            out["error"] = v
+        if status != 200:
+            try:
+                out["error"] = json.loads(raw)
+            except ValueError:
+                out["error"] = {"raw": raw[:2000].decode(errors="replace")}
+            return out
+        v, error = read_stream(raw)
+        if error is not None:
+            out.update(status=None, error=error)
+            return out
+        choice = v["choices"][0]
+        usage = v["usage"] or {}
+        out.update(
+            reasoning=choice["message"]["reasoning_content"],
+            content=choice["message"]["content"],
+            finish=choice["finish_reason"],
+            prompt_tokens=usage.get("prompt_tokens", 0),
+            completion_tokens=usage.get("completion_tokens", 0),
+        )
         return out
 
 

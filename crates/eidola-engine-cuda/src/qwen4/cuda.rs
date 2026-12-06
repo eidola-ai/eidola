@@ -7,8 +7,9 @@ use super::cutlass::{
     Bf16Route, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_route, gemm_args, skinny_params,
 };
 use super::device::Qwen4Kernels;
-use super::kernels::{Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny};
+use super::kernels::{Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
+use crate::deltanet::DnRecParams;
 use crate::fa2_d256::HEAD_DIM;
 use crate::mimo::engine_ops::EngineOps;
 use crate::mimo::gemm::{Gemm, GemmKind};
@@ -30,7 +31,8 @@ pub struct Images {
 
 /// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
 /// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM, its
-/// narrow form for few rows, and MiMo's placement of routed pairs.
+/// narrow form for few rows, and MiMo's placement of routed pairs; and its DeltaNet
+/// recurrence.
 struct Fast {
     bf16: Gemm,
     bf16_out: Gemm,
@@ -41,6 +43,7 @@ struct Fast {
     grouped: GroupedGemm,
     narrow: Qwen4Narrow,
     permute: EngineOps,
+    dn_rec: Qwen4DnRec,
     _modules: Vec<KernelModule>,
 }
 
@@ -60,7 +63,7 @@ pub const BF16_SWAP_IMAGE: &str = "qwen4_cutlass_bf16_swap";
 
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
-pub const DEPENDENT_IMAGES: [&str; 9] = [
+pub const DEPENDENT_IMAGES: [&str; 10] = [
     "qwen4_ops",
     "qwen4_moe",
     "qwen4_index",
@@ -70,6 +73,7 @@ pub const DEPENDENT_IMAGES: [&str; 9] = [
     BF16_SWAP_IMAGE,
     Qwen4Skinny::IMAGE,
     Qwen4Narrow::IMAGE,
+    Qwen4DnRec::IMAGE,
 ];
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
@@ -103,6 +107,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 grouped: GroupedGemm::from_module(&grouped)?,
                 narrow: Qwen4Narrow::load(gpu, dir)?,
                 permute: EngineOps::load(gpu, dir)?,
+                dn_rec: Qwen4DnRec::load(gpu, dir)?,
                 _modules: vec![f32_out, bf16_out, swap, grouped],
             })
         }
@@ -166,6 +171,14 @@ impl Qwen4Kernels for CudaDevice {
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.ops.dn_widen(self.gpu(), p) }
+    }
+    unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { fast(self)?.dn_rec.rec(self.gpu(), p) }
+    }
+    unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { fast(self)?.dn_rec.rec_short(self.gpu(), p) }
     }
     unsafe fn q4_route(&self, p: &RouteParams) -> Result<()> {
         // SAFETY: the caller's.

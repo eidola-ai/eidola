@@ -7,7 +7,8 @@
 // `[block_size, dim]` then the compressed keys `[block_size / group, dim]`,
 // BF16, at `(block · layers + layer) · (block_size + block_size / group) ·
 // dim`. A row's sequence maps logical block `b` (positions `b · block_size
-// ..`) to `tables[row · table_stride + b]`. A group never crosses a block
+// ..`) to `tables[row_table[row] · table_stride + b]`: a table a sequence,
+// which every row of it names. A group never crosses a block
 // (`block_size` is a multiple of `group`). A row at position `QW_NO_TARGET`
 // writes nothing and selects nothing.
 #pragma once
@@ -38,7 +39,7 @@ constexpr uint32_t QW4_INDEX_GROUP_MAX = 16;
 struct Qw4IndexKeyParams {
   const uint16_t* raw;        // [rows, raw_stride]: this step's raw keys
   uint16_t* x;                // the X region
-  const int32_t* tables;      // [rows, table_stride]
+  const int32_t* tables;      // [tables, table_stride]
   const uint32_t* positions;  // [rows]
   const float* norm;          // [dim]: `1 + w`
   const float* rope_cos;      // [positions, rotary]
@@ -54,10 +55,12 @@ struct Qw4IndexKeyParams {
   uint32_t group;
   uint32_t rotary;
   float eps;
+  const uint32_t* row_table;  // [rows]: each row's table
 };
-QW_ABI_STRUCT(Qw4IndexKeyParams, 104);
+QW_ABI_STRUCT(Qw4IndexKeyParams, 112);
 QW_ABI_FIELD(Qw4IndexKeyParams, rows, 64);
 QW_ABI_FIELD(Qw4IndexKeyParams, eps, 100);
+QW_ABI_FIELD(Qw4IndexKeyParams, row_table, 104);
 
 // The indexer's scores: for a row at position `t`, each of its
 // `n = ⌊(t + 1) / group⌋` complete groups `g` scores
@@ -67,7 +70,7 @@ QW_ABI_FIELD(Qw4IndexKeyParams, eps, 100);
 struct Qw4IndexScoreParams {
   const uint16_t* q;          // [rows, q_stride]: head h at h · dim
   const uint16_t* x;          // the X region
-  const int32_t* tables;      // [rows, table_stride]
+  const int32_t* tables;      // [tables, table_stride]
   const uint32_t* positions;  // [rows]
   float* scores;              // [rows, score_stride]
   uint32_t* status;           // QW4_STATUS_BAD_INDEX
@@ -83,10 +86,12 @@ struct Qw4IndexScoreParams {
   uint32_t score_stride;
   float root;                 // `√dim`, rounded to f32
   uint32_t budget;            // rows whose complete groups fit it are not scored
+  const uint32_t* row_table;  // [rows]: each row's table
 };
-QW_ABI_STRUCT(Qw4IndexScoreParams, 96);
+QW_ABI_STRUCT(Qw4IndexScoreParams, 104);
 QW_ABI_FIELD(Qw4IndexScoreParams, rows, 48);
 QW_ABI_FIELD(Qw4IndexScoreParams, root, 88);
+QW_ABI_FIELD(Qw4IndexScoreParams, row_table, 96);
 
 // The indexer's selection (`attention::select_groups`, `selected_positions`):
 // for a row at `t` with `n` complete groups, every group when `n ≤ budget`,
@@ -118,7 +123,7 @@ QW_ABI_FIELD(Qw4IndexSelectParams, list_stride, 56);
 // `(count − 1) · group + min(group, t + 1 − list[count − 1] · group)` (each
 // group whole but the last, which stops at `t`); ascending entries. Its KV
 // lies at position `entry + key_off` of the row's sequence, block
-// `tables[row · table_stride + position / block_size]` of the pool
+// `tables[row_table[row] · table_stride + position / block_size]` of the pool
 // (`QwKvWriteParams`' layout), offset `position % block_size`. A page of
 // `page_size` keys is the layer's K plane rows (V plane rows, a plane later)
 // `(block · layers · 2 · block_size + offset) .. + page_size` counted from the
@@ -135,7 +140,7 @@ struct Qw4ListPagesParams {
   const int32_t* groups;      // [rows, list_stride]
   const uint32_t* counts;     // [rows]
   const uint32_t* positions;  // [rows]: the query's entry `t`
-  const int32_t* tables;      // [rows, table_stride]
+  const int32_t* tables;      // [tables, table_stride]
   const uint32_t* indptr;     // [rows + 1]: the plan's first page of each row
   uint32_t* indices;          // the plan's page list
   uint32_t rows;
@@ -147,10 +152,12 @@ struct Qw4ListPagesParams {
   uint32_t block_size;
   uint32_t layers;
   uint32_t* status;           // QW4_STATUS_BAD_INDEX
+  const uint32_t* row_table;  // [rows]: each row's table
 };
-QW_ABI_STRUCT(Qw4ListPagesParams, 88);
+QW_ABI_STRUCT(Qw4ListPagesParams, 96);
 QW_ABI_FIELD(Qw4ListPagesParams, rows, 48);
 QW_ABI_FIELD(Qw4ListPagesParams, status, 80);
+QW_ABI_FIELD(Qw4ListPagesParams, row_table, 88);
 
 // The exact attention core (`attention::attend`, `QwAttnParams`' arithmetic)
 // of every (row, query head) over row `r`'s keys read in place through the

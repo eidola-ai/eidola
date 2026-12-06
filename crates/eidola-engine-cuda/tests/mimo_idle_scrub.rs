@@ -124,6 +124,7 @@ fn engine(depths: u32, graphs: CudaGraphs) -> Option<(Engine<Shared>, Rc<RefCell
         speculative: depths > 0,
         cache: CachePolicy::default(),
         sweep_interval_ms: u64::MAX,
+        draft_context_limit: None,
     };
     Some((Engine::new(shared, sched).expect("valid configuration"), ex))
 }

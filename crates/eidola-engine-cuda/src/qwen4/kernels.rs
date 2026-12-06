@@ -7,6 +7,7 @@
 //! launch is a programmatic dependent launch ([`Kernel::launch_dependent`]).
 
 use super::abi::*;
+use crate::deltanet::{DnRecParams, dn_rec_grid};
 use crate::{CudaError, Gpu, Kernel, KernelDir, KernelModule, Result};
 
 fn refuse(what: &str) -> CudaError {
@@ -430,6 +431,7 @@ fn index_key_ok(p: &IndexKeyParams, what: &str) -> Result<()> {
         p.raw != 0
             && p.x != 0
             && p.tables != 0
+            && p.row_table != 0
             && p.positions != 0
             && p.norm != 0
             && p.rope_cos != 0
@@ -460,7 +462,17 @@ pub fn index_compress_grid(p: &IndexKeyParams) -> Result<[u32; 3]> {
 
 pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
     ensure(
-        p.q != 0 && p.x != 0 && p.tables != 0 && p.positions != 0 && p.scores != 0 && p.status != 0,
+        [
+            p.q,
+            p.x,
+            p.tables,
+            p.row_table,
+            p.positions,
+            p.scores,
+            p.status,
+        ]
+        .iter()
+        .all(|&a| a != 0),
         "index score: null",
     )?;
     ensure(
@@ -473,26 +485,24 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
             && p.root > 0.0,
         "index score: geometry",
     )?;
-    rows_grid(score_ctas(p.heads, p.score_stride, p.rows), p.rows)
+    // A thread reads its group's key eight elements at a time.
+    ensure(
+        p.dim.is_multiple_of(8) && p.x.is_multiple_of(16),
+        "index score: key alignment",
+    )?;
+    rows_grid(score_ctas(p.score_stride, p.rows), p.rows)
 }
 
 /// Threads of the indexer's score block (`kScoreThreads`).
 const SCORE_THREADS: u32 = 256;
 
-/// Groups a score block holds at once (`score_batch`): 16 slots of `min(4, 16 / heads)`
-/// groups each.
-fn score_pass(heads: u32) -> u32 {
-    16 * (16 / heads).min(4)
-}
-
-/// Blocks a row's scores take: as many as cover its widest row of groups a pass each
-/// ([`score_pass`]), but no more than about 1,024 over the launch (at least four a
-/// row), each block taking the row's passes in turn. A group's score does not depend
-/// on which block computes it.
-fn score_ctas(heads: u32, score_stride: u32, rows: u32) -> u32 {
-    let per = score_pass(heads);
+/// Blocks a row's scores take: as many as cover its widest row of groups a thread each,
+/// but no more than about 1,024 over the launch (at least four a row), each block
+/// taking the row's groups strided over the row's blocks. A group's score does not
+/// depend on which block computes it.
+fn score_ctas(score_stride: u32, rows: u32) -> u32 {
     score_stride
-        .div_ceil(per)
+        .div_ceil(SCORE_THREADS)
         .min(1024u32.div_ceil(rows.max(1)).max(4))
         .max(1)
 }
@@ -520,6 +530,7 @@ pub fn list_pages_grid(p: &ListPagesParams) -> Result<[u32; 3]> {
             p.counts,
             p.positions,
             p.tables,
+            p.row_table,
             p.indptr,
             p.indices,
             p.status,
@@ -1003,6 +1014,56 @@ impl Qwen4Moe {
         |p| p.groups.experts);
 }
 
+/// Threads of a block of the DeltaNet recurrence (`qwk::kDnThreads`).
+const DN_REC_THREADS: u32 = 128;
+
+/// The fast profile's DeltaNet recurrence (`qwen4_dn_rec`): the recurrence Qwen4 shares
+/// with Qwen3.8 (`crate::deltanet`), in its grid and both its forms, with each product
+/// fused into the sum it joins; and its entry over each lane's terms in reverse, for the
+/// device test.
+pub struct Qwen4DnRec {
+    _module: KernelModule,
+    rec: Kernel,
+    rec_short: Kernel,
+    rec_reversed: Kernel,
+}
+
+impl Qwen4DnRec {
+    pub const IMAGE: &'static str = "qwen4_dn_rec";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4DnRec> {
+        Qwen4DnRec::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4DnRec> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        let entry = |symbol| bound::<DnRecParams>(&m, i, symbol, DN_REC_THREADS);
+        Ok(Qwen4DnRec {
+            rec: entry("eidola_qwen4_dn_rec")?,
+            rec_short: entry("eidola_qwen4_dn_rec_short")?,
+            rec_reversed: entry("eidola_qwen4_dn_rec_reversed")?,
+            _module: m,
+        })
+    }
+}
+
+impl Qwen4DnRec {
+    launcher!(
+        /// The fast recurrence over each of `p.seqs`' runs, prefetching its next positions
+        /// while it runs these.
+        rec, rec, DnRecParams, dn_rec_grid, |p| p.seq_count);
+    launcher!(
+        /// [`Qwen4DnRec::rec`]'s bits, each chunk staged before it runs, at twice the
+        /// blocks an SM: the form for runs of a few positions.
+        rec_short, rec_short, DnRecParams, dn_rec_grid, |p| p.seq_count);
+    launcher!(
+        /// [`Qwen4DnRec::rec`] with each lane's terms fused in descending order: not the
+        /// recurrence's arithmetic, for the device test alone.
+        rec_reversed, rec_reversed, DnRecParams, dn_rec_grid, |p| p.seq_count);
+}
+
 /// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), and
 /// its two entries of another arithmetic for the device test.
 pub struct Qwen4Narrow {
@@ -1358,8 +1419,16 @@ mod tests {
             group: 4,
             rotary: 64,
             eps: 1e-6,
+            row_table: 9,
         };
         assert_eq!(index_raw_grid(&key).unwrap(), [1, 300, 1]);
+        assert!(
+            index_raw_grid(&IndexKeyParams {
+                row_table: 0,
+                ..key
+            })
+            .is_err()
+        );
         assert_eq!(index_compress_grid(&key).unwrap(), [3, 1, 1]);
         assert!(
             index_raw_grid(&IndexKeyParams {
@@ -1371,7 +1440,7 @@ mod tests {
         assert!(index_raw_grid(&IndexKeyParams { dim: 129, ..key }).is_err());
         let score = IndexScoreParams {
             q: 1,
-            x: 2,
+            x: 16,
             tables: 3,
             positions: 4,
             scores: 5,
@@ -1388,10 +1457,19 @@ mod tests {
             score_stride: 1000,
             root: 128f32.sqrt(),
             budget: 0,
+            row_table: 7,
         };
-        // Four heads: 64 groups a pass; 16 blocks cover 1,000 groups, under the
-        // launch's 1,024 at 7 rows (147 a row); at 300 rows four a row.
-        assert_eq!(index_score_grid(&score).unwrap(), [16, 7, 1]);
+        assert!(
+            index_score_grid(&IndexScoreParams {
+                row_table: 0,
+                ..score
+            })
+            .is_err()
+        );
+        // A group a thread: 4 blocks cover 1,000 groups, under the launch's 1,024 at 7
+        // rows (147 a row); at 300 rows four a row, and at 1,000 rows four a row
+        // (each block takes its row's groups in turn).
+        assert_eq!(index_score_grid(&score).unwrap(), [4, 7, 1]);
         assert_eq!(
             index_score_grid(&IndexScoreParams {
                 score_stride: 40,
@@ -1401,10 +1479,23 @@ mod tests {
             [1, 7, 1]
         );
         assert_eq!(
-            index_score_grid(&IndexScoreParams { rows: 300, ..score }).unwrap(),
-            [4, 300, 1]
+            index_score_grid(&IndexScoreParams {
+                score_stride: 9000,
+                ..score
+            })
+            .unwrap(),
+            [36, 7, 1]
         );
-        // Sixteen heads: 16 groups a pass.
+        assert_eq!(
+            index_score_grid(&IndexScoreParams {
+                score_stride: 9000,
+                rows: 1000,
+                ..score
+            })
+            .unwrap(),
+            [4, 1000, 1]
+        );
+        // The heads do not change the grid.
         assert_eq!(
             index_score_grid(&IndexScoreParams {
                 heads: 16,
@@ -1413,8 +1504,15 @@ mod tests {
                 ..score
             })
             .unwrap(),
-            [63, 1, 1]
+            [4, 1, 1]
         );
+        // A key read eight elements at a time from a 16-byte boundary.
+        for bad in [
+            IndexScoreParams { dim: 124, ..score },
+            IndexScoreParams { x: 24, ..score },
+        ] {
+            assert!(index_score_grid(&bad).is_err());
+        }
         assert!(
             index_score_grid(&IndexScoreParams {
                 q_stride: 511,
@@ -1618,8 +1716,16 @@ mod tests {
             block_size: 64,
             layers: 3,
             status: 7,
+            row_table: 8,
         };
         assert_eq!(list_pages_grid(&pages).unwrap(), [5, 1, 1]);
+        assert!(
+            list_pages_grid(&ListPagesParams {
+                row_table: 0,
+                ..pages
+            })
+            .is_err()
+        );
         let drafter = ListPagesParams {
             key_off: 1,
             page_size: 1,

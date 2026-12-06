@@ -82,6 +82,18 @@ impl Grow {
         Ok(false)
     }
 
+    /// [`Self::ensure`] to exactly `bytes`: a buffer that grows once, to its one size.
+    fn ensure_exact<D: DeviceMemory + ?Sized>(&mut self, dev: &D, bytes: usize) -> Result<bool> {
+        if self.a.bytes < bytes {
+            // SAFETY: the whole of the old buffer.
+            unsafe { dev.zero(self.a.addr, self.a.bytes)? };
+            dev.synchronize()?;
+            self.a = Alloc::new(dev, bytes)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) fn addr(&self) -> u64 {
         self.a.addr
     }
@@ -149,7 +161,8 @@ pub(super) enum B {
     NgC,
     NgG,
     /// The attention's rotated keys, queries, index queries, scores, selections and
-    /// their counts, its core's output and the gated output, the gathered keys and
+    /// their counts, their pages (each row's at most a page a selected position, written
+    /// by each layer), its core's output and the gated output, the gathered keys and
     /// values, the core's scores, the drafter's compression staging.
     Kr,
     Q,
@@ -157,6 +170,7 @@ pub(super) enum B {
     Sc,
     Gr,
     Cnt,
+    Pg,
     Ao,
     Ag,
     Scr,
@@ -229,6 +243,9 @@ pub(super) const BUFFERS: usize = B::Pad as usize + 1;
 pub(super) const TABLE_ALIGN: usize = 256;
 /// The table ring's least size.
 pub(super) const TABLE_RING_MIN: usize = 1 << 20;
+
+/// The table widths a decode rung's steps take ([`Qwen4CudaExecutor::rung_width`]).
+pub(super) const RUNG_TABLE_WIDTHS: u32 = 6;
 
 /// Rows the sparse attention gathers at once.
 pub(super) const ATTN_CHUNK: usize = 32;
@@ -414,6 +431,7 @@ pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize)
         (B::Sc, r * d.table_width() as usize * 4),
         (B::Gr, r * d.list_stride() as usize * 4),
         (B::Cnt, r * 4),
+        (B::Pg, r * lcap * 4),
         (B::Ao, r * (d.q_heads * d.head_dim) as usize * 2),
         (B::Ag, r * (d.q_heads * d.head_dim) as usize * 2),
         (B::Scr, exact * chunk * 2 * lcap * kvw * 2),
@@ -644,32 +662,42 @@ pub(super) struct AttnAt {
     pub targets: Arr,
     pub xpos: Arr,
     pub epos: Arr,
-    /// Page tables `[rows, width]`: where the raw keys of a logical page lie, and where
-    /// the compressed key of each group does.
+    /// Groups a row's page tables cover ([`super::Qwen4CudaExecutor::pass_widths`]), and
+    /// blocks its KV table does.
+    pub width: u32,
+    pub kv_width: u32,
+    /// Words from one sequence's page table to the next's: the target's `width`, the
+    /// drafter's one more.
+    pub table_stride: u32,
+    /// Page tables `[sequences, table_stride]`: where the raw keys of a logical page lie,
+    /// and where the compressed key of each group does.
     pub tx: Arr,
     pub ts: Arr,
-    /// The drafter's compression: the closing rows' raw keys into the staging, its table
-    /// and positions, the keys out of it.
+    /// `[rows]`: each row's sequence, its row of `tx`, `ts` and `kv`.
+    pub row_table: Arr,
+    /// The drafter's compression: the closing rows' raw keys into the staging, its tables
+    /// (overlapping, a word apart) and each close's of them, its positions, the keys out
+    /// of it.
     pub stage_in: ItemsAt,
     pub stage_out: ItemsAt,
     pub ctab: Arr,
+    pub close_table: Arr,
     pub cpos: Arr,
     pub close: usize,
     /// A key at entry `x` is at position `x + key_off`.
     pub key_off: u32,
-    /// Each row's KV blocks `[rows, kv_table_width]`, and the rows' lists as pages.
+    /// Each sequence's KV blocks `[sequences, kv_width]`, and the rows' lists as pages.
     pub kv: Arr,
     pub list: Option<ListAt>,
 }
 
 /// The rows' lists as pages in a pass table: the page size, where each row's pages
-/// start, the pages (written by each layer from its selection), each row's last page's
-/// positions; in the fast profile, the rest of the FA2 pass over them.
+/// start in [`B::Pg`] (which each layer writes from its selection), each row's last
+/// page's positions; in the fast profile, the rest of the FA2 pass over them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ListAt {
     pub page_size: u32,
     pub indptr: Arr,
-    pub indices: Arr,
     pub last_page_len: Arr,
     pub fa2: Option<Fa2ListAt>,
 }
@@ -804,7 +832,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// Uploads a pass's table into the next free part of the table ring [`B::Tb`], in
     /// stream order and without waiting for the device: a part is reused only after the
-    /// ring wraps, which drains the device first (and grows the ring to hold the table).
+    /// ring wraps, which drains the device first (the first wrap growing the ring to its
+    /// one size, which holds two of the largest step's tables).
     pub(super) fn upload_table(&mut self, w: &Words) -> Result<u64> {
         self.upload_words(&w.w)
     }
@@ -822,7 +851,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let mut at = self.scratch.table_at;
         if at + bytes > ring.range().1 {
             self.dev.synchronize()?;
-            ring.ensure(&self.dev, (2 * bytes).max(TABLE_RING_MIN))?;
+            ring.ensure_exact(&self.dev, self.ring_bytes)?;
             at = 0;
         }
         self.scratch.table_at = at + bytes;
@@ -1618,13 +1647,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             reserved: 0,
         };
         // SAFETY: the staged arrays hold the pass's positions; every state address in the
-        // sequences is a live image or a state buffer. Both forms compute the same bits.
+        // sequences is a live image or a state buffer. Both forms of each profile's
+        // recurrence compute the same bits.
         unsafe {
             self.dev.dn_prep(&prep)?;
-            if at.staged <= DN_SHORT_RUN * at.runs {
-                self.dev.dn_rec_short(&rec)?;
-            } else {
-                self.dev.dn_rec(&rec)?;
+            let short = at.staged <= DN_SHORT_RUN * at.runs;
+            match (self.fast, short) {
+                (false, true) => self.dev.dn_rec_short(&rec)?,
+                (false, false) => self.dev.dn_rec(&rec)?,
+                (true, true) => self.dev.q4_dn_rec_short(&rec)?,
+                (true, false) => self.dev.q4_dn_rec(&rec)?,
             }
         }
         let o = self.o_bufs();
@@ -1710,29 +1742,43 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             block_size: self.cfg.block_size,
             reserved: 0,
         };
-        let key =
-            |x: u64, tables: u64, positions: u64, n: usize, layer, layers, stride| IndexKeyParams {
-                raw: proj + ioff + u64::from(ih * idim) * 2,
-                x,
-                tables,
-                positions,
-                norm: w.index_k_norm,
-                rope_cos: self.weights.rope_cos,
-                rope_sin: self.weights.rope_sin,
-                status,
-                rows: n32(n),
-                dim: idim,
-                raw_stride: pw,
-                table_stride: stride,
-                layer,
-                layers,
-                block_size: g,
-                group: g,
-                rotary: d.rotary,
-                eps: d.eps,
-            };
-        let tw = d.table_width();
-        let raw = key(xplane, a(at.tx), a(at.xpos), rows, layer, pool.layers, tw);
+        let key = |x: u64,
+                   (tables, row_table): (u64, u64),
+                   positions: u64,
+                   n: usize,
+                   layer,
+                   layers,
+                   stride| IndexKeyParams {
+            raw: proj + ioff + u64::from(ih * idim) * 2,
+            x,
+            tables,
+            row_table,
+            positions,
+            norm: w.index_k_norm,
+            rope_cos: self.weights.rope_cos,
+            rope_sin: self.weights.rope_sin,
+            status,
+            rows: n32(n),
+            dim: idim,
+            raw_stride: pw,
+            table_stride: stride,
+            layer,
+            layers,
+            block_size: g,
+            group: g,
+            rotary: d.rotary,
+            eps: d.eps,
+        };
+        let tw = at.width;
+        let raw = key(
+            xplane,
+            (a(at.tx), a(at.row_table)),
+            a(at.xpos),
+            rows,
+            layer,
+            pool.layers,
+            at.table_stride,
+        );
         // SAFETY: the pass's rows; the targets and pages are blocks the rows' slots alone
         // map.
         unsafe {
@@ -1751,7 +1797,15 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 ),
             ];
             self.copy_groups(tb, &[(&at.stage_in, row, &xb)])?;
-            let c = key(self.s(B::Xst), a(at.ctab), a(at.cpos), at.close, 0, 1, tw);
+            let c = key(
+                self.s(B::Xst),
+                (a(at.ctab), a(at.close_table)),
+                a(at.cpos),
+                at.close,
+                0,
+                1,
+                1,
+            );
             // SAFETY: the staging holds the closing rows' pages.
             unsafe { self.dev.q4_index_compress(&c)? };
             self.copy_groups(tb, &[(&at.stage_out, row, &xb)])?;
@@ -1788,6 +1842,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             q: self.s(B::Iq),
             x: xplane,
             tables: a(at.ts),
+            row_table: a(at.row_table),
             positions: a(at.epos),
             scores: self.s(B::Sc),
             status,
@@ -1795,7 +1850,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             heads: ih,
             dim: idim,
             q_stride: ih * idim,
-            table_stride: tw,
+            table_stride: at.table_stride,
             layer,
             layers: pool.layers,
             block_size: g,
@@ -1804,7 +1859,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             // The model's `√dim`: rounded once from f64.
             #[allow(clippy::cast_possible_truncation)]
             root: f64::from(idim).sqrt() as f32,
-            budget: 0,
+            // A dense row is not scored: the selection takes all its groups unread.
+            budget: d.budget,
         };
         let select = IndexSelectParams {
             scores: self.s(B::Sc),
@@ -1860,11 +1916,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             counts: self.s(B::Cnt),
             positions: a(at.epos),
             tables: a(at.kv),
+            row_table: a(at.row_table),
             indptr: a(l.indptr),
-            indices: a(l.indices),
+            indices: self.s(B::Pg),
             rows: n32(rows),
             list_stride: d.list_stride(),
-            table_stride: self.kv_table_width(),
+            table_stride: at.kv_width,
             group: d.group,
             key_off: at.key_off,
             page_size: l.page_size,
@@ -1890,7 +1947,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 o: self.s(B::Ao),
                 layer: view_layer,
                 indptr: a(l.indptr),
-                indices: a(l.indices),
+                indices: self.s(B::Pg),
                 last_page_len: a(l.last_page_len),
                 status: self.status_addr(),
                 rows: n32(rows),
@@ -1915,7 +1972,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             shape: f.caps.shape,
             out_row: f.out_row,
             q_indptr: a(f.q_indptr),
-            indices: a(l.indices),
+            indices: self.s(B::Pg),
             indptr: a(l.indptr),
             last_page_len: a(l.last_page_len),
             request_indices: a(f.request_indices),
@@ -1984,14 +2041,45 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// Blocks a row's KV table holds: every position a list can name, past the drafter's
     /// shift.
-    pub(super) fn kv_table_width(&self) -> u32 {
-        (self.dims.table_width() * self.dims.group + 1).div_ceil(self.cfg.block_size)
+    /// Blocks the KV table of a row whose page tables cover `width` groups holds: every
+    /// position a list can name, past the drafter's shift.
+    pub(super) fn kv_table_width(&self, width: u32) -> u32 {
+        (width * self.dims.group + 1).div_ceil(self.cfg.block_size)
     }
 
-    /// A slot's KV blocks in `group` ([`Self::kv_table_width`]), `-1` where none is mapped.
-    pub(super) fn kv_table(&self, slot: Slot, group: usize) -> Vec<i32> {
+    /// The page tables' and KV tables' widths of a pass whose rows' positions are at most
+    /// `last`: a decode rung's `fixed` groups (its step's [`Self::rung_width`]), else
+    /// every group to `last`'s.
+    pub(super) fn pass_widths(&self, last: Option<u32>, fixed: Option<u32>) -> (u32, u32) {
+        let full = self.dims.table_width();
+        let width =
+            fixed.unwrap_or_else(|| last.map_or(full, |p| (p / self.dims.group + 1).min(full)));
+        debug_assert!(
+            last.is_none_or(|p| p / self.dims.group < width),
+            "a row past its pass's tables"
+        );
+        (width, self.kv_table_width(width))
+    }
+
+    /// The groups a decode rung's tables cover in a step whose positions are at most
+    /// `last`: the least of the whole context halved up to [`RUNG_TABLE_WIDTHS`]` - 1`
+    /// times that holds `last`'s group. Each width a rung meets is captured once.
+    pub(super) fn rung_width(&self, last: u32) -> u32 {
+        let need = last / self.dims.group + 1;
+        let mut width = self.dims.table_width();
+        for _ in 1..RUNG_TABLE_WIDTHS {
+            if width / 2 < need {
+                break;
+            }
+            width /= 2;
+        }
+        width
+    }
+
+    /// A slot's first `kv_width` KV blocks in `group`, `-1` where none is mapped.
+    pub(super) fn kv_table(&self, slot: Slot, group: usize, kv_width: u32) -> Vec<i32> {
         let t = &self.table_of(slot, group);
-        (0..self.kv_table_width() as usize)
+        (0..kv_width as usize)
             .map(|j| match t.get(j) {
                 Some(&b) if b != NULL_BLOCK => i32::try_from(b).expect("a block id"),
                 _ => -1,
@@ -2241,14 +2329,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
     }
 
-    /// The page table of `slot`'s group `group`: logical page `j` (positions `j · group
-    /// ..`) to its page id, −1 where no block is mapped.
-    pub(super) fn page_table(&self, slot: Slot, group: usize) -> Vec<i32> {
+    /// The page table of `slot`'s group `group` over its first `width` pages: logical
+    /// page `j` (positions `j · group ..`) to its page id, −1 where no block is mapped.
+    pub(super) fn page_table(&self, slot: Slot, group: usize, width: u32) -> Vec<i32> {
         let g = self.dims.group;
         let bs = self.cfg.block_size;
         let per = bs / g;
         let t = &self.table_of(slot, group);
-        (0..self.dims.table_width())
+        (0..width)
             .map(|j| {
                 let pos = j * g;
                 match t.get((pos / bs) as usize) {

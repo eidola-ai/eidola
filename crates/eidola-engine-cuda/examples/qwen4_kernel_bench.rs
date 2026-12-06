@@ -5,10 +5,11 @@
 //!
 //! - `copy`: device-to-device bandwidth (the streaming roofline every estimate assumes);
 //! - `dn_rec`: one DeltaNet layer's recurrence (16 key heads, 32 value heads of 128) in
-//!   both forms (`general`, `short`): 1 to 256 rows of one position, 1 and 64 rows with a
-//!   fold of 0 to 9 positions before 4 outputs, one row prefilling 256 and 2,048
-//!   positions, and 64 rows each prefilling 1,760; every row reads and writes positions
-//!   of its own;
+//!   both forms of the exact recurrence Qwen4 shares (`general`, `short`) and of the fast
+//!   profile's fused one (`fused`, `fused_short`): 1 to 256 rows of one position, 1 and
+//!   64 rows with a fold of 0 to 9 positions before 4 outputs, one row prefilling 256 and
+//!   2,048 positions, eight rows prefilling 256 (a 2,048-token prefill step's chunks),
+//!   and 64 rows each prefilling 1,760; every row reads and writes positions of its own;
 //! - `fa2`: one attention layer's FA2 decode launch (and its merge) at the released heads
 //!   (16 query, 2 KV, 256 wide): 1 to 256 rows of one query (`decode`) and of four
 //!   (`drafted`: a host token and three drafts), pages of 256 positions, each row at
@@ -78,7 +79,7 @@ use eidola_engine_cuda::qwen4::cutlass::{
     ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind, bf16_route, groups_params,
 };
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
-use eidola_engine_cuda::qwen4::kernels::NARROW_ROWS;
+use eidola_engine_cuda::qwen4::kernels::{NARROW_ROWS, Qwen4DnRec};
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
 
@@ -156,6 +157,7 @@ fn main() {
     let ops = KernelModule::load(&gpu, &dir, OPS_IMAGE).unwrap_or_else(|e| fail(e));
     let rec = KernelModule::load(&gpu, &dir, REC_IMAGE).unwrap_or_else(|e| fail(e));
     let dn = DeltaNetKernels::bind(&ops, &rec).unwrap_or_else(|e| fail(e));
+    let fused = Qwen4DnRec::load(&gpu, &dir).unwrap_or_else(|e| fail(e));
     let attn = Fa2D256::from_module(
         KernelModule::load(&gpu, &dir, fa2_d256::IMAGE).unwrap_or_else(|e| fail(e)),
     )
@@ -175,7 +177,7 @@ fn main() {
         2.0 * gb as f64 / s / 1e9
     );
 
-    dn_rec(&mem, &dn, it, &mut keep);
+    dn_rec(&mem, &dn, &fused, it, &mut keep);
     fa2_decode(&mem, &attn, it, &mut keep);
 
     let image =
@@ -207,8 +209,14 @@ fn main() {
     );
 }
 
-/// One DeltaNet layer's recurrence at the released width, in both forms.
-fn dn_rec(mem: &GpuMemory, dn: &DeltaNetKernels, it: u32, keep: &mut Vec<Box<dyn Any>>) {
+/// One DeltaNet layer's recurrence at the released width, in both forms of each profile.
+fn dn_rec(
+    mem: &GpuMemory,
+    dn: &DeltaNetKernels,
+    fused: &Qwen4DnRec,
+    it: u32,
+    keep: &mut Vec<Box<dyn Any>>,
+) {
     let (kh, vh) = DN_HEADS;
     let (kd, vd) = (KEY_DIM, KEY_DIM);
     let state = (vh * kd * vd) as usize * 4;
@@ -238,6 +246,7 @@ fn dn_rec(mem: &GpuMemory, dn: &DeltaNetKernels, it: u32, keep: &mut Vec<Box<dyn
         (64, 9, 4),
         (1, 0, 256),
         (1, 0, 2048),
+        (8, 0, 256),
         (64, 0, 1760),
     ] {
         let seqs: Vec<DnSeq> = (0..rows)
@@ -270,17 +279,17 @@ fn dn_rec(mem: &GpuMemory, dn: &DeltaNetKernels, it: u32, keep: &mut Vec<Box<dyn
             v_dim: vd,
             reserved: 0,
         };
-        for short in [false, true] {
+        for form in ["general", "short", "fused", "fused_short"] {
             // SAFETY: every position and state the descriptors name is allocated.
             let s = time(mem, if outs > 100 { 2 } else { it }, || {
-                if short {
-                    unsafe { dn.rec_short(mem.gpu(), &p) }
-                } else {
-                    unsafe { dn.rec(mem.gpu(), &p) }
+                match form {
+                    "general" => unsafe { dn.rec(mem.gpu(), &p) },
+                    "short" => unsafe { dn.rec_short(mem.gpu(), &p) },
+                    "fused" => unsafe { fused.rec(mem.gpu(), &p) },
+                    _ => unsafe { fused.rec_short(mem.gpu(), &p) },
                 }
                 .unwrap_or_else(|e| fail(e))
             });
-            let form = if short { "short" } else { "general" };
             println!(
                 "{{\"bench\":\"dn_rec\",\"form\":\"{form}\",\"rows\":{rows},\"fold\":{fold},\"outputs\":{outs},\"us_per_layer\":{:.1},\"us_per_token_step\":{:.3},\"us_per_token\":{:.4},\"state_tb_per_s\":{:.2}}}",
                 s * 1e6,
@@ -587,7 +596,8 @@ const Q4_ROWS: [u32; 3] = [1, 64, 256];
 /// - `q4_moe_finalize`: four streams of 2,048, top 8, with the next norm;
 /// - `q4_index_score`, `q4_index_select`, `q4_list_pages`: every row at entry 8,191 (2,048
 ///   groups of four, the budget's 512 picked), four heads of 128, each row's X region
-///   and KV blocks its own;
+///   and KV blocks its own; the scores again with every row reading one sequence's keys
+///   (`"shared":true`, a prefill's rows);
 /// - `q4_gemm_bf16`: each BF16 projection shape of a layer on its fast form, at 1 to 256
 ///   rows (and 64 and 1 again at the end, `"order"`), 80 launches a graph cycling
 ///   through 320 MB of weight copies, so that no launch finds its weight in cache.
@@ -851,6 +861,9 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             .map(|i| i32::try_from(i).unwrap_or(0))
             .collect();
         let positions = vec![entry; rows as usize];
+        // A sequence a row: row `r` names table `r`.
+        let row_table: Vec<u32> = (0..rows).collect();
+        let row_table = a.put(&bytes_of(&row_table));
         let score = IndexScoreParams {
             q: a.noise((rows * heads * dim) as usize * 2, 21),
             x: a.noise(rows as usize * groups as usize * x_block as usize, 22),
@@ -870,13 +883,25 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             score_stride: groups,
             root: (dim as f32).sqrt(),
             budget,
+            row_table,
         };
         // SAFETY: each row's table, blocks, query and scores.
         let us = replayed(&q4, it, 20, &mut |_| {
             ok(unsafe { q4.q4_index_score(&score) })
         });
         println!(
-            "{{\"bench\":\"q4_index_score\",\"rows\":{rows},\"groups\":{groups},\"us\":{us:.2}}}"
+            "{{\"bench\":\"q4_index_score\",\"rows\":{rows},\"groups\":{groups},\"shared\":false,\"us\":{us:.2}}}"
+        );
+        let shared = IndexScoreParams {
+            row_table: a.zeroed(rows as usize * 4),
+            ..score
+        };
+        // SAFETY: as above, every row reading the first row's table and blocks.
+        let us = replayed(&q4, it, 20, &mut |_| {
+            ok(unsafe { q4.q4_index_score(&shared) })
+        });
+        println!(
+            "{{\"bench\":\"q4_index_score\",\"rows\":{rows},\"groups\":{groups},\"shared\":true,\"us\":{us:.2}}}"
         );
         let select = IndexSelectParams {
             scores: score.scores,
@@ -921,6 +946,7 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             block_size: kv_block,
             layers: 1,
             status,
+            row_table,
         };
         // SAFETY: each row's selection, KV table and pages.
         let us = replayed(&q4, it, 20, &mut |_| ok(unsafe { q4.q4_list_pages(&list) }));

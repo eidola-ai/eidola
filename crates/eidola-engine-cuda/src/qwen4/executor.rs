@@ -3,27 +3,34 @@
 //!
 //! It reproduces `eidola-engine-cpu`'s `Qwen4CpuExecutor` step for step: the same
 //! maintenance, the same rows, the same state images byte for byte, and the same logits
-//! bit for bit. A step runs as the reference's does, each stage batched over the step's
-//! rows ([`program`], the per-pass tables built by [`plan`]):
+//! bit for bit. A step runs in these stages, each batched over the step's rows
+//! ([`program`], the per-pass tables built by [`plan`]):
 //!
 //! 1. Maintenance in order, then table updates; the rows checked, and each row's source
 //!    fixed (its slot's live image, or its base buffer, folded over the kept positions
 //!    from there to its `context_len`).
-//! 2. **The target over every row's host tokens**, in one pass: per DeltaNet layer the
-//!    recurrence from each row's source, storing every named state write and the state
-//!    after the host tokens into the slot's live image; per n-gram injection its
-//!    convolution history the same way; the attention layers' KV and indexer keys into
-//!    the slot's pages. The head over every sampled row's last host position.
-//! 3. With drafting, the drafter over every row's host positions from 1 (the token at
-//!    `s`, the target's streams at `s - 1`), its logits at each drafting row's last; the
-//!    first drafts drawn. The boundary taps and the kept streams at `p`.
-//! 4. The draft chain, depth by depth over the drafting rows, each depth's drafts drawn on
-//!    the device and read back.
-//! 5. **The target over the drafts** from the live images, their KV in the positions
-//!    reserved for them; the head over them.
+//! 2. With drafting, **the drafter at each drafting row's host position** `p` (a drafting
+//!    row has one host token), from the target's streams at `p - 1` kept by an earlier
+//!    step; the first drafts drawn.
+//! 3. The draft chain, depth by depth over the drafting rows, each depth's drafts drawn on
+//!    the device into the target's table.
+//! 4. **The target over every row's host tokens and drafts**, in one pass: per DeltaNet
+//!    layer the recurrence from each row's source, storing every named state write and
+//!    the state after the host tokens (not the drafts) into the slot's live image; per
+//!    n-gram injection its convolution history the same way; the attention layers' KV and
+//!    indexer keys into the slot's pages, the drafts' in the positions reserved for them.
+//!    The head over every sampled row's last host position and every draft.
+//! 5. With drafting, the drafter over every other row's host positions from 1 (the token
+//!    at `s`, the target's streams at `s - 1`); the boundary taps and the kept streams at
+//!    `p`.
 //! 6. Plain draws and chain acceptance, read back with the status word.
 //! 7. The drafter's canonical rows at the accepted drafts, and the drafts' taps and kept
 //!    streams.
+//!
+//! The reference runs the target over the host tokens before the drafter and over the
+//! drafts after it. Each value is a function of the same inputs in either order, so the
+//! state images, the KV and the logits are the same bits; the drafter at a drafting row's
+//! position reads only streams an earlier step kept.
 //!
 //! Every pass's table is built before any launch and uploaded once; the passes then run
 //! on the stream without the host between them, the step's one read-back being stage 6's.
@@ -251,6 +258,12 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     /// any step's tables hold ([`scratch`]).
     need_bound: Need,
     table_words_bound: usize,
+    /// The table ring's one size ([`scratch::table_ring_bytes`]), reached at its first
+    /// growth.
+    ring_bytes: usize,
+    /// The decode rungs' one table ([`scratch::rung_table_bytes`]): each step of a rung
+    /// uploads its table there before its launches run, in stream order.
+    rung_table: Option<Alloc>,
     had_rows: bool,
     idle_scrubs: u64,
     records: Vec<Qwen4DraftRecord>,
@@ -261,17 +274,24 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     captures: u64,
 }
 
-/// A decode rung: its rows and draft width, what it reserves and needs of the scratch;
-/// once a step has run on it, that step's program (every later step's must equal it but
-/// for its tables' contents), its table and the graphs captured over it (one per run of
-/// launches between the recording executor's read-backs), at the scratch's generation.
+/// A decode rung: its rows and draft width, what it reserves and needs of the scratch
+/// (its tables' width the current step's), and the programs its steps have run.
 struct Rung {
     width: u32,
     rows: u32,
     caps: RungCaps,
     need: Need,
-    ops: Option<Vec<(Op, usize)>>,
-    table: Option<Alloc>,
+    progs: Vec<RungProg>,
+}
+
+/// A rung's program at one table width ([`Qwen4CudaExecutor::rung_width`]): that of the
+/// first step at the width (every later step's must equal it but for its tables'
+/// contents), its table's words and the graphs captured over it (one per run of launches
+/// between the recording executor's read-backs), at the scratch's generation.
+struct RungProg {
+    tables: u32,
+    ops: Vec<(Op, usize)>,
+    words: usize,
     graphs: Vec<Box<dyn std::any::Any>>,
     generation: u64,
 }
@@ -484,8 +504,8 @@ fn parts_width_of(shapes: &[(u32, u32)], splits: &[((u32, u32), u32)]) -> usize 
 
 /// What a rung of `rows` rows at draft width `w` reserves: a row's most folded
 /// positions (the drafts a live image runs behind, or the whole tail), its most state
-/// writes, a tap and a kept stream, one closing group per drafter row, and every
-/// list's most positions.
+/// writes, a tap and a kept stream, one closing group per drafter row, every list's
+/// most positions, and a sequence's tables a row.
 fn rung_caps_of(
     d: &Dims,
     cfg: &Qwen4CudaExecutorConfig,
@@ -519,31 +539,22 @@ fn rung_caps_of(
             None
         };
         Ok(ListCaps {
-            pages: rows as usize * cap.div_ceil(page_size) as usize,
+            width: d.table_width(),
+            seqs: r,
             fa2,
         })
     };
     let g = d.group;
     Ok(RungCaps {
         a: TargetCaps {
-            staged: r * (fold + 1),
-            stage_conv: r * (3 + fold + 1),
-            stage_ab: r * (fold + 1),
-            post_conv: r * (3 * writes + 3 + 1),
-            post_ab: r,
+            staged: r * (fold + 1 + wu),
+            stage_conv: r * (3 + fold + 1 + wu),
+            stage_ab: r * (fold + 1 + wu),
+            post_conv: r * (3 * writes + 3 + 1 + wu),
+            post_ab: r * (1 + wu),
             ng_stage: r * (hn + fold),
-            ng_post: r * (hn * writes + hn + 1),
-            list: list(rows, g)?,
-        },
-        b: TargetCaps {
-            staged: r * wu,
-            stage_conv: r * (3 + wu),
-            stage_ab: r * wu,
-            post_conv: r * wu,
-            post_ab: r * wu,
-            ng_stage: r * hn,
-            ng_post: r * wu,
-            list: list(rows * w.max(1), g)?,
+            ng_post: r * (hn * writes + hn + 1 + wu),
+            list: list(rows * (1 + w), g)?,
         },
         lead: DrafterCaps {
             close: r,
@@ -562,10 +573,10 @@ fn rung_need_of(d: &Dims, cfg: &Qwen4CudaExecutorConfig, rows: u32, w: u32, c: &
     let (r, wu) = (rows as usize, w as usize);
     let drafting = cfg.draft_tokens > 0;
     Need {
-        rows: r * wu.max(1),
-        staged: c.a.staged.max(c.b.staged),
-        conv_rows: c.a.stage_conv.max(c.b.stage_conv),
-        ng_rows: c.a.ng_stage.max(c.b.ng_stage),
+        rows: r * (1 + wu),
+        staged: c.a.staged,
+        conv_rows: c.a.stage_conv,
+        ng_rows: c.a.ng_stage,
         head: r * (1 + wu),
         close: if drafting { r } else { 0 },
         samples: r * (1 + wu),
@@ -795,11 +806,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         );
         let need_bound = scratch::need_bound(&dims, &cfg, fast)?;
         let table_words_bound = scratch::step_table_words(&dims, &cfg, &need_bound);
+        let ring_bytes = scratch::table_ring_bytes(table_words_bound);
         Ok(Self {
             fast,
             parts_width,
             need_bound,
             table_words_bound,
+            ring_bytes,
+            rung_table: None,
             tables: vec![vec![vec![NULL_BLOCK; width]; groups]; slots_n],
             slots: vec![SlotRec::default(); slots_n],
             dev,
@@ -1063,6 +1077,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             src_pos,
             writes: vec![(len, buffer)],
             live_store: false,
+            drafts: 0,
             tail_from: u32::MAX,
             kv: false,
         };
@@ -1191,6 +1206,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 src_pos: 0,
                 writes: writes.iter().map(|w| (w.len, w.buffer)).collect(),
                 live_store: true,
+                drafts: 0,
                 tail_from: 0,
                 kv: true,
             },
@@ -1411,6 +1427,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 src_pos: k,
                 writes: Vec::new(),
                 live_store: false,
+                drafts: 0,
                 tail_from: u32::MAX,
                 kv: true,
             },
@@ -1432,10 +1449,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     rows: r,
                     caps,
                     need: self.rung_need(r, w, &caps),
-                    ops: None,
-                    table: None,
-                    graphs: Vec::new(),
-                    generation: 0,
+                    progs: Vec::new(),
                 });
             }
         }
@@ -1481,33 +1495,46 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         prog: &Program,
         chain_logits: &mut [Vec<Vec<f32>>],
     ) -> Result<()> {
+        let tables = self.rungs[g].caps.a.list.width;
         let rung = &mut self.rungs[g];
-        match &rung.ops {
+        let i = match rung.progs.iter().position(|p| p.tables == tables) {
             None => {
                 debug_assert!(
                     prog.words.len()
                         <= scratch::rung_table_words(&self.dims, &self.cfg, rung.rows, rung.width),
                     "a rung's program past the configuration's bound"
                 );
-                rung.ops = Some(prog.ops.clone());
-                rung.table = Some(Alloc::new(&self.dev, prog.words.len().max(1) * 4)?);
-                rung.graphs.clear();
+                rung.progs.push(RungProg {
+                    tables,
+                    ops: prog.ops.clone(),
+                    words: prog.words.len(),
+                    graphs: Vec::new(),
+                    generation: 0,
+                });
+                rung.progs.len() - 1
             }
-            Some(ops) if *ops != prog.ops => {
+            Some(i) if rung.progs[i].ops != prog.ops => {
                 self.misfits += 1;
                 self.stats.eager += 1;
                 return self.run_program(prog, chain_logits);
             }
-            Some(_) => {}
-        }
-        let table = rung.table.as_ref().expect("the rung's table");
-        if table.bytes != prog.words.len().max(1) * 4 {
+            Some(i) => i,
+        };
+        if rung.progs[i].words != prog.words.len() {
             return Err(CudaError::new(
                 "a rung's program in a table of another size",
             ));
         }
+        if self.rung_table.is_none() {
+            let bytes = scratch::rung_table_bytes(&self.dims, &self.cfg);
+            self.rung_table = Some(Alloc::new(&self.dev, bytes)?);
+        }
+        let table = self.rung_table.as_ref().expect("the rungs' table");
+        if table.bytes < prog.words.len() * 4 {
+            return Err(CudaError::new("a rung's program past the rungs' table"));
+        }
         let base = table.addr;
-        // SAFETY: any `u32`'s bytes may be read; the table is the rung's, and the stream
+        // SAFETY: any `u32`'s bytes may be read; the table is the rungs', and the stream
         // has run every launch that read its previous contents before this copy runs.
         unsafe {
             let src =
@@ -1528,8 +1555,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             }
         }
         let generation = self.scratch.generation;
-        if self.rungs[g].graphs.is_empty() || self.rungs[g].generation != generation {
-            self.rungs[g].graphs.clear();
+        let held = &self.rungs[g].progs[i];
+        if held.graphs.is_empty() || held.generation != generation {
             let mut graphs = Vec::new();
             for run in runs.iter().filter(|r| !r.is_empty()) {
                 let this = &*self;
@@ -1541,8 +1568,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 })?;
                 graphs.push(graph);
             }
-            self.rungs[g].graphs = graphs;
-            self.rungs[g].generation = generation;
+            let held = &mut self.rungs[g].progs[i];
+            held.graphs = graphs;
+            held.generation = generation;
             self.captures += 1;
         }
         let records: Vec<&Op> = prog
@@ -1552,12 +1580,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .filter(|op| matches!(op, Op::Record(_)))
             .collect();
         let mut graph = 0;
-        for (i, run) in runs.iter().enumerate() {
+        for (j, run) in runs.iter().enumerate() {
             if !run.is_empty() {
-                self.dev.replay(self.rungs[g].graphs[graph].as_ref())?;
+                self.dev
+                    .replay(self.rungs[g].progs[i].graphs[graph].as_ref())?;
                 graph += 1;
             }
-            if let Some(Op::Record(rows)) = records.get(i) {
+            if let Some(Op::Record(rows)) = records.get(j) {
                 for &(d, row) in rows {
                     chain_logits[d].push(self.drafter_logits(row)?);
                 }
@@ -1590,6 +1619,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             }
             None => rows,
         };
+        if let Some(g) = rung {
+            let k = self.cfg.draft_tokens;
+            let last = rows.iter().map(|r| r.p() + k + 1).max().unwrap_or(0);
+            let width = self.rung_width(last);
+            self.rungs[g].caps = self.rungs[g].caps.with_width(width);
+        }
         let caps = rung.map(|g| self.rungs[g].caps);
         match self.build_and_run(rows, real, rung, caps.as_ref()) {
             Err(e) if rung.is_some() && e.to_string().contains("a rung's ") => {
@@ -1619,34 +1654,56 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let draft_rows: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].k > 0).collect();
         let nd = draft_rows.len();
         let width = rows.iter().map(|r| r.k).max().unwrap_or(0);
-        let runs_a: Vec<Run> = rows.iter().map(|r| r.run.clone()).collect();
         let mut t_first = Vec::with_capacity(rows.len());
         let mut t = 0u32;
         for r in rows {
+            assert!(
+                r.k == 0 || r.toks.len() == 1,
+                "a drafting row of more than one host token"
+            );
             t_first.push(t);
-            t += n32(r.toks.len());
+            t += n32(r.toks.len()) + r.k;
+        }
+        let dn = n32(nd);
+        // The target's runs: each row's host tokens, a drafting row's drafts after them
+        // (by lane: the device writes them into the pass's table).
+        let mut runs: Vec<Run> = rows.iter().map(|r| r.run.clone()).collect();
+        for (d, &i) in draft_rows.iter().enumerate() {
+            let r = &rows[i];
+            let mut ctx = r.context.clone();
+            for &x in &r.toks {
+                advance_context(&mut ctx, x);
+            }
+            let lanes: Vec<u32> = (0..r.k).map(|j| LANE + j * dn + n32(d)).collect();
+            let run = &mut runs[i];
+            run.contexts.extend(contexts_of(&ctx, &lanes));
+            run.host.extend(lanes);
+            run.drafts = r.k;
         }
         // The head rows: every sampled row's last host position, then every draft.
-        let mut head_a = Vec::new();
+        let mut head = Vec::new();
         let mut head_of = vec![None; rows.len()];
         for (i, r) in rows.iter().enumerate() {
             if r.sample {
-                head_of[i] = Some(n32(head_a.len()));
-                head_a.push(t_first[i] + r.p() - r.c);
+                head_of[i] = Some(n32(head.len()));
+                head.push(t_first[i] + r.p() - r.c);
             }
         }
-        let hosts = n32(head_a.len());
+        let hosts = n32(head.len());
         let mut first_draft = vec![0u32; rows.len()];
         let mut drafts_total = 0;
         for &i in &draft_rows {
             first_draft[i] = drafts_total;
             drafts_total += rows[i].k;
+            let r = &rows[i];
+            head.extend((1..=r.k).map(|j| t_first[i] + r.p() - r.c + j));
         }
-        // The drafter's rows over every row's host positions from 1.
+        // The drafter's rows: at each drafting row's host position, from the streams
+        // kept before it (`lead`, before the target); over every other row's host
+        // positions from 1, from the target's streams (`late`, after it).
         let mut lead = Vec::new();
-        let mut lead_head = vec![0u32; nd];
+        let mut late = Vec::new();
         if drafting {
-            let mut d = 0;
             for (i, r) in rows.iter().enumerate() {
                 for s in r.c.max(1)..=r.p() {
                     let hidden = if s == r.c {
@@ -1654,103 +1711,59 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     } else {
                         (buf::H_TARGET, t_first[i] + s - 1 - r.c)
                     };
-                    let head = (r.k > 0 && s == r.p()).then(|| {
-                        lead_head[d] = n32(lead.len());
-                        d += 1;
-                        n32(d - 1)
-                    });
-                    lead.push(DraftRow {
+                    let row = DraftRow {
                         slot: r.slot,
                         s,
                         token: r.toks[(s - r.c) as usize],
                         hidden,
-                        head,
-                    });
+                        head: (r.k > 0).then(|| n32(lead.len())),
+                    };
+                    if r.k > 0 {
+                        lead.push(row);
+                    } else {
+                        late.push(row);
+                    }
                 }
             }
         }
-        let b_runs: Vec<usize> = draft_rows.clone();
-        let rows_b: usize = draft_rows.iter().map(|&i| rows[i].k as usize).sum();
-        let need = self.need_of(
-            &runs_a,
-            rows_b + 3 * b_runs.len(),
-            lead.len().max(rows_b),
-            (hosts + drafts_total) as usize,
-        );
-        let mut need = need;
+        let mut need = self.need_of(&runs, 0, lead.len().max(late.len()), head.len());
         need.samples = need
             .samples
             .max(rows.len())
             .max(draft_rows.iter().map(|&i| rows[i].k as usize + 1).sum());
         need.drafting = nd;
-        need.staged = need.staged.max(rows_b);
-        need.conv_rows = need.conv_rows.max(rows_b + 3 * nd);
-        need.ng_rows = need.ng_rows.max(rows_b + self.dims.ng_hist as usize * nd);
         if let Some(g) = rung {
             need = need.max(self.rungs[g].need);
         }
         self.reserve(&need)?;
         self.zero_status()?;
 
-        // The target over the host tokens, and the head over the sampled rows.
         let mut prog = Program::default();
-        let (at, words) = self.target_at(&runs_a, caps.map(|c| &c.a))?;
-        prog.push(Op::Target(Box::new(at)), words);
-        if !head_a.is_empty() {
-            let (it, w) = self.head_words(&head_a);
-            prog.push(Op::Head(it, 0), w);
-        }
-
-        // The drafter over the host positions, the first drafts, the taps and kept
-        // streams at the host positions.
-        let dn = n32(nd);
         let mut drafts: Vec<Vec<u32>> = vec![Vec::new(); rows.len()];
         let mut chain_logits: Vec<Vec<Vec<f32>>> = vec![Vec::new(); nd];
-        if drafting {
-            if !lead.is_empty() {
-                let (at, w) = self.drafter_at(&lead, dn == 0, caps.map(|c| &c.lead))?;
-                prog.push(Op::Drafter(Box::new(at)), w);
+        // The drafter at the drafting rows' host positions and the first drafts, then
+        // the chain: depth `j` from the drafts of depth `j - 1` and the drafter's streams
+        // there.
+        if nd > 0 {
+            let (at, w) = self.drafter_at(&lead, false, caps.map(|c| &c.lead))?;
+            prog.push(Op::Drafter(Box::new(at)), w);
+            let draws: Vec<_> = draft_rows
+                .iter()
+                .enumerate()
+                .map(|(d, &i)| {
+                    let r = &rows[i];
+                    crate::sampler::SampleRow::new(&r.params, r.p() + 1, n32(al(d)))
+                })
+                .collect();
+            if self.cfg.record {
+                prog.push(
+                    Op::Record((0..nd).map(|d| (d, d)).collect()),
+                    Words::default(),
+                );
             }
-            if nd > 0 {
-                let draws: Vec<_> = draft_rows
-                    .iter()
-                    .enumerate()
-                    .map(|(d, &i)| {
-                        let r = &rows[i];
-                        crate::sampler::SampleRow::new(&r.params, r.p() + 1, n32(al(d)))
-                    })
-                    .collect();
-                if self.cfg.record {
-                    prog.push(
-                        Op::Record((0..nd).map(|d| (d, d)).collect()),
-                        Words::default(),
-                    );
-                }
-                let (a, w) = self.draw_words(&draws);
-                prog.push(Op::Draw(a, 0, nd), w);
-            }
-            let mut keep = Vec::new();
-            for (i, r) in rows.iter().enumerate().take(real) {
-                for q in r.c..=r.p() {
-                    if (q + 1).is_multiple_of(bs) {
-                        let b = self.writable_block(r.slot, DRAFTER, q);
-                        keep.push((buf::H_TARGET, t_first[i] + q - r.c, buf::H_TAPS, b));
-                    }
-                }
-                keep.push((
-                    buf::H_TARGET,
-                    t_first[i] + r.p() - r.c,
-                    buf::H_KEPT,
-                    r.slot * k1,
-                ));
-            }
-            if !keep.is_empty() {
-                let (it, w) = self.hidden_words(&keep, caps.map(|c| c.keep))?;
-                prog.push(Op::Hidden(it), w);
-            }
-            // The chain: depth `j` from the drafts of depth `j - 1` and the drafter's
-            // streams there.
-            let mut prev: Vec<u32> = (0..dn).map(|d| lead_head[d as usize]).collect();
+            let (a, w) = self.draw_words(&draws);
+            prog.push(Op::Draw(a, 0, nd), w);
+            let mut prev: Vec<u32> = (0..dn).collect();
             for j in 1..width {
                 let mut chain = Vec::new();
                 let mut now = vec![0u32; nd];
@@ -1793,39 +1806,41 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             }
         }
 
-        // The target over the drafts, from the state after the host tokens.
-        let mut tb_first = vec![0u32; rows.len()];
-        if nd > 0 {
-            let mut runs_b = Vec::with_capacity(nd);
-            let mut t = 0;
-            for (d, &i) in draft_rows.iter().enumerate() {
-                let r = &rows[i];
-                let mut ctx = r.context.clone();
-                for &x in &r.toks {
-                    advance_context(&mut ctx, x);
-                }
-                tb_first[i] = t;
-                t += r.k;
-                // The drafts by lane: the device writes them into the pass's table.
-                let lanes: Vec<u32> = (0..r.k).map(|j| LANE + j * dn + n32(d)).collect();
-                runs_b.push(Run {
-                    slot: r.slot,
-                    start: r.e(),
-                    contexts: contexts_of(&ctx, &lanes),
-                    host: lanes,
-                    src: Src::Live(r.slot),
-                    src_pos: r.e(),
-                    writes: Vec::new(),
-                    live_store: false,
-                    tail_from: r.new_base.1,
-                    kv: true,
-                });
+        // The target over every row's host tokens and drafts, and the head over the
+        // sampled rows and the drafts.
+        let (at, words) = self.target_at(&runs, caps.map(|c| &c.a))?;
+        prog.push(Op::Target(Box::new(at)), words);
+        if !head.is_empty() {
+            let (it, w) = self.head_words(&head);
+            prog.push(Op::Head(it, 0), w);
+        }
+
+        // The drafter over the other rows' host positions, and the taps and kept streams
+        // at every row's host positions.
+        if drafting {
+            if !late.is_empty() {
+                let (at, w) = self.drafter_at(&late, true, caps.map(|c| &c.lead))?;
+                prog.push(Op::Drafter(Box::new(at)), w);
             }
-            let (at, words) = self.target_at(&runs_b, caps.map(|c| &c.b))?;
-            prog.push(Op::Target(Box::new(at)), words);
-            let head_b: Vec<u32> = (0..t).collect();
-            let (it, w) = self.head_words(&head_b);
-            prog.push(Op::Head(it, hosts), w);
+            let mut keep = Vec::new();
+            for (i, r) in rows.iter().enumerate().take(real) {
+                for q in r.c..=r.p() {
+                    if (q + 1).is_multiple_of(bs) {
+                        let b = self.writable_block(r.slot, DRAFTER, q);
+                        keep.push((buf::H_TARGET, t_first[i] + q - r.c, buf::H_TAPS, b));
+                    }
+                }
+                keep.push((
+                    buf::H_TARGET,
+                    t_first[i] + r.p() - r.c,
+                    buf::H_KEPT,
+                    r.slot * k1,
+                ));
+            }
+            if !keep.is_empty() {
+                let (it, w) = self.hidden_words(&keep, caps.map(|c| c.keep))?;
+                prog.push(Op::Hidden(it), w);
+            }
         }
 
         // Plain draws and acceptance.
@@ -1921,13 +1936,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             let mut keep = Vec::new();
             for &i in draft_rows.iter().filter(|&&i| i < real) {
                 let r = &rows[i];
-                let streams = |pos: u32| {
-                    if pos == r.p() {
-                        (buf::H_KEPT, r.slot * k1)
-                    } else {
-                        (buf::H_TARGET, tb_first[i] + pos - r.e())
-                    }
-                };
+                let streams = |pos: u32| (buf::H_TARGET, t_first[i] + pos - r.c);
                 for a in 0..accepted[i] {
                     rewrite.push(DraftRow {
                         slot: r.slot,
@@ -1967,10 +1976,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     fn rung_tables(&self) -> Vec<(u64, usize)> {
-        self.rungs
-            .iter()
-            .filter_map(|g| g.table.as_ref().map(|t| (t.addr, t.bytes)))
-            .collect()
+        self.rung_table.iter().map(|t| (t.addr, t.bytes)).collect()
     }
 
     /// Zeroes every buffer a step leaves its working data in ([`Self::idle_ranges`]). Run
@@ -2037,17 +2043,18 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             .filter(|&(i, _)| i != ring)
             .map(|(_, &(_, b))| b as u64)
             .sum();
-        let rung_tables = self
-            .rungs
-            .iter()
-            .filter_map(|r| r.table.as_ref())
-            .map(|t| t.bytes as u64)
-            .sum();
+        let rung_tables = self.rung_table.as_ref().map_or(0, |t| t.bytes as u64);
         ScratchBound {
             buffers,
             table_ring: ranges[ring].1 as u64,
             rung_tables,
-            largest: ranges.iter().map(|&(_, b)| b as u64).max().unwrap_or(0),
+            largest: ranges
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != ring)
+                .map(|(_, &(_, b))| b as u64)
+                .max()
+                .unwrap_or(0),
         }
     }
 
@@ -2092,10 +2099,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.captures
     }
 
-    /// Rungs holding graphs: [`Qwen4CudaExecutor::graph_captures`] past it counts the
-    /// rungs captured again.
+    /// Rungs' programs holding graphs (one a rung and table width it has met):
+    /// [`Qwen4CudaExecutor::graph_captures`] past it counts those captured again.
     pub fn captured_rungs(&self) -> u64 {
-        self.rungs.iter().filter(|r| !r.graphs.is_empty()).count() as u64
+        self.rungs
+            .iter()
+            .flat_map(|r| &r.progs)
+            .filter(|p| !p.graphs.is_empty())
+            .count() as u64
     }
 
     /// The rungs: `(draft width, rows)`.
