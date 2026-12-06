@@ -15,23 +15,29 @@
 // `tests/qwen4_cutlass.rs` (`narrow_expert_gemm_equals_the_grouped_gemm`)
 // asserts every routed row's output bits equal to the grouped instance's.
 //
-// Grid (n / 128, slots): block (x, y) is 128 weight rows (outputs `128·x ..`)
-// of the `y`-th expert with rows, in expert order, read from the permutation's
-// layout (`ends`, as `Qw4MoeGroupsParams`), so the launch's shape depends on
-// the row count alone and never on the routing. A block with no expert ends
-// at once. One warp group: thread `t` owns weight row `t` of the block (the
-// tensor memory's lane `t`) and holds the 16 activation columns' f32
-// accumulators.
+// The work is tiles: 128 weight rows (outputs `128·t ..`) of the `slot`-th
+// expert with rows, in expert order, read from the permutation's layout
+// (`ends`, as `Qw4MoeGroupsParams`), `slots · n / 128` of them, so the launch's
+// shape depends on the row count alone and never on the routing. Each of the
+// `ctas` blocks takes tiles `blockIdx.x, blockIdx.x + ctas, ..`; a slot with no
+// expert is no tile. The operands are swapped as in the grouped instance: the
+// weight's 128 rows are the MMA's M, the expert's activation rows its N (16,
+// rows past the run's count computed and never stored).
 //
-// The operands are swapped as in the grouped instance: the weight's 128 rows
-// are the MMA's M, the expert's activation rows its N (16, rows past the run's
-// count computed and never stored). Thread 0 streams each 128-wide block of K
-// of the weight tile (16 KB) and of the activation rows (2 KB) by TMA through
-// a ring of stages; warp 0 issues each block's MMAs (`kind::f8f6f4`, 128 × 16
-// × 32, four a block) into one of two tensor-memory accumulators, the next
-// block's while the warp group promotes the last. An expert with more than 16
-// rows is not one this kernel serves: it raises QW4_STATUS_BAD_GROUPS and
-// stores nothing for it.
+// A block's warps each take one part, so that the weight streams without a
+// pause across its tiles:
+//
+// - a producer warp streams each 128-wide block of K of the tile's weight
+//   (16 KB) and activation rows (2 KB) by TMA through a ring of stages;
+// - an MMA warp issues each block's MMAs (`kind::f8f6f4`, 128 × 16 × 32, four
+//   a block) into its own 16 columns of the tile's tensor-memory accumulator,
+//   freeing the stage when they are done, two tiles' accumulators in turn;
+// - four epilogue warps (thread `t` weight row `t`, the tensor memory's lane
+//   `t`) promote a tile's blocks into its 16 f32 accumulators in K-block order
+//   and store them, while the next tile's MMAs run.
+//
+// An expert with more than 16 rows is not one this kernel serves: it raises
+// QW4_STATUS_BAD_GROUPS and stores nothing for it.
 //
 // Two further entries exist for the device test alone, each a different
 // arithmetic it must tell apart from the product's: `_unfused` promotes by
@@ -60,14 +66,18 @@ namespace q4n {
 
 using namespace cute;
 
-constexpr int kThreads = 128;
-constexpr int kM = 128;       // weight rows a block: the MMA's M
+constexpr int kEpilogueWarps = 4;
+constexpr int kProducerWarp = 4;
+constexpr int kMmaWarp = 5;
+constexpr int kThreads = 32 * 6;
+constexpr int kM = 128;       // weight rows a tile: the MMA's M
 constexpr int kN = 16;        // activation rows: the MMA's N
 constexpr int kBK = 128;      // K a stage (one scale block, one 128-byte swizzle row)
 constexpr int kStages = 12;
 constexpr int kWeightBytes = kM * kBK;
 constexpr int kActBytes = kN * kBK;
-constexpr int kTmemCols = 32;  // two accumulators of kN columns
+constexpr int kKBlocksMax = int(QW4_NARROW_K_BLOCKS_MAX);
+static_assert(2 * kKBlocksMax * kN <= 512, "two accumulators fit the tensor memory");
 
 using Mma = SM100_MMA_F8F6F4_SS<float_e4m3_t, float_e4m3_t, float, kM, kN, UMMA::Major::K,
                                 UMMA::Major::K>;
@@ -88,17 +98,24 @@ static_assert(sizeof(Stage) % 1024 == 0);
 
 struct Storage {
   Stage stage[kStages];
-  float sa[QW4_NARROW_K_BLOCKS_MAX * kN];
-  float sw[QW4_NARROW_K_BLOCKS_MAX];
+  // A tile's scales, by its accumulator: each activation row's per block of K (zero
+  // past the run's count), and the weight tile's.
+  float sa[2][kKBlocksMax * kN];
+  float sw[2][kKBlocksMax];
+  // The experts with rows, in expert order: index, first row and count.
+  int32_t expert[QW4_EXPERTS_MAX];
+  int32_t start[QW4_EXPERTS_MAX];
+  int32_t count[QW4_EXPERTS_MAX];
   alignas(8) uint64_t full[kStages];
-  alignas(8) uint64_t done[2];
+  alignas(8) uint64_t empty[kStages];
+  alignas(8) uint64_t acc_full[2];
+  alignas(8) uint64_t acc_empty[2];
   uint32_t tmem;
-  int32_t expert;
-  int32_t start;
-  int32_t count;
+  uint32_t experts;  // with rows
 };
 // The storage and the slack to align it to 1024 bytes.
 constexpr int kSmem = int(sizeof(Storage)) + 1024;
+static_assert(kSmem <= 227 * 1024, "one block a multiprocessor");
 
 enum Variant { kProduct, kUnfused, kReversed };
 
@@ -113,6 +130,10 @@ __device__ __forceinline__ void sync_block() {
   __syncthreads();
   tc_after_sync();
 }
+// The epilogue warps alone.
+__device__ __forceinline__ void sync_epilogue() {
+  asm volatile("bar.sync 1, %0;" ::"n"(32 * kEpilogueWarps) : "memory");
+}
 
 // One 2D TMA box of `map` at (`x` inner, `y` outer) into `dst`, completing on `bar`.
 __device__ __forceinline__ void tma_2d(const Qw4TmaMap& map, uint64_t* bar, void* dst, int x,
@@ -126,31 +147,33 @@ __device__ __forceinline__ void tma_2d(const Qw4TmaMap& map, uint64_t* bar, void
       : "memory");
 }
 
-// The `slot`-th expert with rows, in expert order, by warp `lane`s over `ends`: its
-// index, first row and count into `s` (expert −1 when there is none). A run that is
-// not inside `0 .. m_pad` is no expert's (the groups' launch raises its status).
-__device__ void find_expert(const Qw4MoeNarrowParams& p, Storage& s, uint32_t slot, int lane) {
+// The experts with rows, in expert order, by warp `lane`s over `ends`, into `s`'s
+// table. A run that is not inside `0 .. m_pad` is no expert's (the groups' launch
+// raises its status).
+__device__ void expert_table(const Qw4MoeNarrowParams& p, Storage& s, int lane) {
   constexpr int kPer = int(QW4_EXPERTS_MAX) / 32;
   const int first = lane * kPer;
-  int32_t prev = 0;
+  int32_t before_first = 0;
   if (first > 0 && first - 1 < int(p.experts)) {
-    prev = p.ends[first - 1];
+    before_first = p.ends[first - 1];
   }
   // Expert `e`'s run starts at the end before it rounded up to 128 (−1 after a
   // negative end).
   auto start_after = [](int32_t end) {
     return end < 0 ? -1 : int32_t((uint32_t(end) + 127u) & ~127u);
   };
+  int32_t ends[kPer];
   uint32_t mask = 0;
+  int32_t prev = before_first;
 #pragma unroll
   for (int i = 0; i < kPer; ++i) {
     const int e = first + i;
-    const int32_t end = e < int(p.experts) ? p.ends[e] : prev;
+    ends[i] = e < int(p.experts) ? p.ends[e] : prev;
     const int32_t start = start_after(prev);
-    if (e < int(p.experts) && start >= 0 && end > start && uint32_t(end) <= p.m_pad) {
+    if (e < int(p.experts) && start >= 0 && ends[i] > start && uint32_t(ends[i]) <= p.m_pad) {
       mask |= 1u << i;
     }
-    prev = end;
+    prev = ends[i];
   }
   const uint32_t mine = __popc(mask);
   uint32_t before = mine;
@@ -163,23 +186,24 @@ __device__ void find_expert(const Qw4MoeNarrowParams& p, Storage& s, uint32_t sl
   }
   before -= mine;
   const uint32_t total = __shfl_sync(0xffffffffu, before + mine, 31);
+  prev = before_first;
+  uint32_t at = before;
+#pragma unroll
+  for (int i = 0; i < kPer; ++i) {
+    if (mask & (1u << i)) {
+      const int32_t start = start_after(prev);
+      s.expert[at] = first + i;
+      s.start[at] = start;
+      s.count[at] = ends[i] - start;
+      ++at;
+    }
+    prev = ends[i];
+  }
   if (lane == 0) {
-    s.expert = -1;
-    if (slot == 0 && blockIdx.x == 0 && total > p.slots) {
+    s.experts = total;
+    if (blockIdx.x == 0 && total > p.slots) {
       atomicOr(p.status, QW4_STATUS_BAD_GROUPS);
     }
-  }
-  __syncwarp();
-  if (slot >= before && slot < before + mine) {
-    uint32_t m = mask;
-    for (uint32_t skip = slot - before; skip > 0; --skip) {
-      m &= m - 1;
-    }
-    const int e = first + __ffs(m) - 1;
-    const int32_t start = start_after(e > 0 ? p.ends[e - 1] : 0);
-    s.expert = e;
-    s.start = start;
-    s.count = p.ends[e] - start;
   }
 }
 
@@ -190,144 +214,174 @@ __device__ void narrow(const Qw4MoeNarrowParams& p) {
   Storage& s = *reinterpret_cast<Storage*>(smem_raw + ((1024u - (off & 1023u)) & 1023u));
   const int tid = int(threadIdx.x);
   const int warp = tid / 32;
+  const int lane = tid % 32;
   const int kb_count = int(p.k / kBK);
-  const int n0 = int(blockIdx.x) * kM;
+  const uint32_t tiles_per = p.n / kM;
+  // A tile's accumulator: its blocks' 16 columns each.
+  const uint32_t acc_cols = uint32_t(kb_count * kN);
+  uint32_t tmem_cols = 32;
+  while (tmem_cols < 2 * acc_cols) {
+    tmem_cols *= 2;
+  }
 
   if (tid == 0) {
     for (int i = 0; i < kStages; ++i) {
       cutlass::arch::ClusterTransactionBarrier::init(&s.full[i], 1);
+      cutlass::arch::ClusterBarrier::init(&s.empty[i], 1);
     }
-    cutlass::arch::ClusterBarrier::init(&s.done[0], 1);
-    cutlass::arch::ClusterBarrier::init(&s.done[1], 1);
+    for (int i = 0; i < 2; ++i) {
+      cutlass::arch::ClusterBarrier::init(&s.acc_full[i], 1);
+      cutlass::arch::ClusterBarrier::init(&s.acc_empty[i], kEpilogueWarps);
+    }
     cutlass::arch::fence_barrier_init();
     asm volatile("prefetch.tensormap [%0];" ::"l"(reinterpret_cast<uint64_t>(&p.w_map))
                  : "memory");
     asm volatile("prefetch.tensormap [%0];" ::"l"(reinterpret_cast<uint64_t>(&p.a_map))
                  : "memory");
   }
-  q4k::pdl_enter();
-  if (warp == 1) {
-    find_expert(p, s, blockIdx.y, tid & 31);
-  }
-  __syncthreads();
-  const int expert = s.expert;
-  if (expert < 0) {
-    return;
-  }
-  const int start = s.start;
-  const int count = s.count;
-  if (count > kN) {
-    if (tid == 0) {
-      atomicOr(p.status, QW4_STATUS_BAD_GROUPS);
-    }
-    return;
-  }
-
   TMEM::Allocator1Sm alloc{};
   if (warp == 0) {
-    alloc.allocate(kTmemCols, &s.tmem);
+    alloc.allocate(int(tmem_cols), &s.tmem);
+    alloc.release_allocation_lock();
   }
-  // The scales of the block's rows: each activation row's per block of K (zero past
-  // the run's count), and the weight tile's.
-  const int nb = int(p.n / kM);
-  for (int i = tid; i < kb_count * kN; i += kThreads) {
-    const int b = i / kN;
-    const int j = i % kN;
-    s.sa[i] = j < count ? p.a_scales[size_t(b) * p.m_pad + size_t(start + j)] : 0.0f;
+  q4k::pdl_enter();
+  if (warp == 1) {
+    expert_table(p, s, lane);
   }
-  for (int b = tid; b < kb_count; b += kThreads) {
-    s.sw[b] = p.w_scales[(size_t(expert) * kb_count + b) * nb + blockIdx.x];
-  }
-
+  sync_block();
+  const uint32_t tiles = min(s.experts, p.slots) * tiles_per;
+  const uint32_t tmem = s.tmem;
+  // Whether this kernel takes the tile's expert (at most 16 rows).
+  auto served = [&](uint32_t slot) { return s.count[slot] <= kN; };
   auto block_of = [&](int kb) { return V == kReversed ? kb_count - 1 - kb : kb; };
-  const int w_row = expert * int(p.n) + n0;
-  auto load = [&](int kb) {
-    const int st = kb % kStages;
-    const int x = block_of(kb) * kBK;
-    cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(&s.full[st],
-                                                                  kWeightBytes + kActBytes);
-    tma_2d(p.w_map, &s.full[st], s.stage[st].w, x, w_row);
-    tma_2d(p.a_map, &s.full[st], s.stage[st].a, x, start);
-  };
-  if (tid == 0) {
-    for (int kb = 0; kb < kb_count && kb < kStages; ++kb) {
-      load(kb);
+
+  if (warp == kProducerWarp) {
+    if (lane == 0) {
+      uint32_t g = 0;  // stages filled
+      for (uint32_t t = blockIdx.x; t < tiles; t += gridDim.x) {
+        const uint32_t slot = t / tiles_per;
+        if (!served(slot)) {
+          continue;
+        }
+        const int w_row = s.expert[slot] * int(p.n) + int(t % tiles_per) * kM;
+        const int start = s.start[slot];
+        for (int kb = 0; kb < kb_count; ++kb, ++g) {
+          const int st = int(g % kStages);
+          cutlass::arch::ClusterBarrier::wait(&s.empty[st], ((g / kStages) & 1) ^ 1);
+          cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(
+              &s.full[st], kWeightBytes + kActBytes);
+          const int x = block_of(kb) * kBK;
+          tma_2d(p.w_map, &s.full[st], s.stage[st].w, x, w_row);
+          tma_2d(p.a_map, &s.full[st], s.stage[st].a, x, start);
+        }
+      }
+    }
+  } else if (warp == kMmaWarp) {
+    // The MMA atoms and their commit elect one lane of this converged warp.
+    TiledMma tiled_mma;
+    ThrMMA cta_mma = tiled_mma.get_slice(0);
+    // Shapes only: the accumulator's partition is taken from it.
+    Tensor gC = make_tensor(make_gmem_ptr(static_cast<float*>(nullptr)),
+                            make_layout(make_shape(Int<kM>{}, Int<kN>{}), LayoutRight{}));
+    Tensor tCtAcc = cta_mma.make_fragment_C(cta_mma.partition_C(gC));
+    uint32_t g = 0;   // stages consumed
+    uint32_t it = 0;  // tiles taken
+    for (uint32_t t = blockIdx.x; t < tiles; t += gridDim.x) {
+      if (!served(t / tiles_per)) {
+        continue;
+      }
+      const uint32_t buf = it & 1;
+      cutlass::arch::ClusterBarrier::wait(&s.acc_empty[buf], ((it >> 1) & 1) ^ 1);
+      tc_after_sync();
+      for (int kb = 0; kb < kb_count; ++kb, ++g) {
+        const int st = int(g % kStages);
+        cutlass::arch::ClusterTransactionBarrier::wait(&s.full[st], (g / kStages) & 1);
+        Tensor tCrA = cta_mma.make_fragment_A(make_tensor(
+            make_smem_ptr(reinterpret_cast<float_e4m3_t*>(s.stage[st].w)), LayoutSA{}));
+        Tensor tCrB = cta_mma.make_fragment_B(make_tensor(
+            make_smem_ptr(reinterpret_cast<float_e4m3_t*>(s.stage[st].a)), LayoutSB{}));
+        tCtAcc.data() = tmem + buf * acc_cols + uint32_t(kb * kN);
+        tiled_mma.accumulate_ = UMMA::ScaleOut::Zero;
+#pragma unroll
+        for (int kk = 0; kk < size<2>(tCrA); ++kk) {
+          gemm(tiled_mma, tCrA(_, _, kk), tCrB(_, _, kk), tCtAcc);
+          tiled_mma.accumulate_ = UMMA::ScaleOut::One;
+        }
+        cutlass::arch::umma_arrive(&s.empty[st]);
+      }
+      cutlass::arch::umma_arrive(&s.acc_full[buf]);
+      ++it;
+    }
+  } else {
+    const int nb = int(tiles_per);
+    const uint32_t lane_base = uint32_t(warp * 32) << 16;
+    uint32_t it = 0;
+    for (uint32_t t = blockIdx.x; t < tiles; t += gridDim.x) {
+      const uint32_t slot = t / tiles_per;
+      const int tile = int(t % tiles_per);
+      if (!served(slot)) {
+        if (tid == 0 && tile == 0) {
+          atomicOr(p.status, QW4_STATUS_BAD_GROUPS);
+        }
+        continue;
+      }
+      const uint32_t buf = it & 1;
+      const int expert = s.expert[slot];
+      const int start = s.start[slot];
+      const int count = s.count[slot];
+      // This tile's scales, while its MMAs run. The tile two before on this
+      // accumulator was promoted by every epilogue thread before the last barrier.
+      for (int i = tid; i < kb_count * kN; i += 32 * kEpilogueWarps) {
+        const int b = i / kN;
+        const int j = i % kN;
+        s.sa[buf][i] = j < count ? p.a_scales[size_t(b) * p.m_pad + size_t(start + j)] : 0.0f;
+      }
+      for (int b = tid; b < kb_count; b += 32 * kEpilogueWarps) {
+        s.sw[buf][b] = p.w_scales[(size_t(expert) * kb_count + b) * nb + tile];
+      }
+      sync_epilogue();
+      cutlass::arch::ClusterBarrier::wait(&s.acc_full[buf], (it >> 1) & 1);
+      tc_after_sync();
+      float acc[kN];
+#pragma unroll
+      for (int j = 0; j < kN; ++j) {
+        acc[j] = 0.0f;
+      }
+      for (int kb = 0; kb < kb_count; ++kb) {
+        uint32_t r[kN];
+        SM100_TMEM_LOAD_32dp32b16x::copy(tmem + lane_base + buf * acc_cols + uint32_t(kb * kN),
+                                         r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8],
+                                         r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
+        cutlass::arch::fence_view_async_tmem_load();
+        const int b = block_of(kb);
+        const float sw = s.sw[buf][b];
+#pragma unroll
+        for (int j = 0; j < kN; ++j) {
+          const float d = __uint_as_float(r[j]);
+          const float scale = __fmul_rn(s.sa[buf][b * kN + j], sw);
+          acc[j] =
+              V == kUnfused ? __fadd_rn(acc[j], __fmul_rn(d, scale)) : __fmaf_rn(d, scale, acc[j]);
+        }
+      }
+      // This warp's reads of the accumulator are done: the MMA warp may write it again.
+      tc_before_sync();
+      __syncwarp();
+      if (lane == 0) {
+        cutlass::arch::ClusterBarrier::arrive(&s.acc_empty[buf]);
+      }
+      uint16_t* out = p.out + size_t(start) * p.out_stride + size_t(tile * kM + tid);
+#pragma unroll
+      for (int j = 0; j < kN; ++j) {
+        if (j < count) {
+          out[size_t(j) * p.out_stride] = __bfloat16_as_ushort(__float2bfloat16_rn(acc[j]));
+        }
+      }
+      ++it;
     }
   }
   sync_block();
-
-  TiledMma tiled_mma;
-  ThrMMA cta_mma = tiled_mma.get_slice(0);
-  // Shapes only: the accumulator's partition is taken from it.
-  Tensor gC = make_tensor(make_gmem_ptr(static_cast<float*>(nullptr)),
-                          make_layout(make_shape(Int<kM>{}, Int<kN>{}), LayoutRight{}));
-  Tensor tCtAcc = cta_mma.make_fragment_C(cta_mma.partition_C(gC));
-  auto mma = [&](int kb) {
-    const int st = kb % kStages;
-    cutlass::arch::ClusterTransactionBarrier::wait(&s.full[st], (kb / kStages) & 1);
-    Tensor tCrA = cta_mma.make_fragment_A(
-        make_tensor(make_smem_ptr(reinterpret_cast<float_e4m3_t*>(s.stage[st].w)), LayoutSA{}));
-    Tensor tCrB = cta_mma.make_fragment_B(
-        make_tensor(make_smem_ptr(reinterpret_cast<float_e4m3_t*>(s.stage[st].a)), LayoutSB{}));
-    tCtAcc.data() = s.tmem + uint32_t((kb & 1) * kN);
-    tiled_mma.accumulate_ = UMMA::ScaleOut::Zero;
-#pragma unroll
-    for (int kk = 0; kk < size<2>(tCrA); ++kk) {
-      gemm(tiled_mma, tCrA(_, _, kk), tCrB(_, _, kk), tCtAcc);
-      tiled_mma.accumulate_ = UMMA::ScaleOut::One;
-    }
-    cutlass::arch::umma_arrive(&s.done[kb & 1]);
-  };
-
-  float acc[kN];
-#pragma unroll
-  for (int j = 0; j < kN; ++j) {
-    acc[j] = 0.0f;
-  }
-  // The MMA atoms and their commit elect one lane of a converged warp: warp 0 issues.
   if (warp == 0) {
-    __syncwarp();
-    mma(0);
-  }
-  const uint32_t lane_base = uint32_t(warp * 32) << 16;
-  for (int kb = 0; kb < kb_count; ++kb) {
-    if (warp == 0 && kb + 1 < kb_count) {
-      __syncwarp();
-      mma(kb + 1);
-    }
-    cutlass::arch::ClusterBarrier::wait(&s.done[kb & 1], (kb >> 1) & 1);
-    tc_after_sync();
-    uint32_t r[kN];
-    SM100_TMEM_LOAD_32dp32b16x::copy(s.tmem + lane_base + uint32_t((kb & 1) * kN), r[0], r[1],
-                                     r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11],
-                                     r[12], r[13], r[14], r[15]);
-    cutlass::arch::fence_view_async_tmem_load();
-    const int b = block_of(kb);
-    const float sw = s.sw[b];
-#pragma unroll
-    for (int j = 0; j < kN; ++j) {
-      const float d = __uint_as_float(r[j]);
-      const float scale = __fmul_rn(s.sa[b * kN + j], sw);
-      acc[j] = V == kUnfused ? __fadd_rn(acc[j], __fmul_rn(d, scale)) : __fmaf_rn(d, scale, acc[j]);
-    }
-    // Every thread's read of this accumulator and the MMA's of this stage are done
-    // before either is written again.
-    sync_block();
-    if (tid == 0 && kb + kStages < kb_count) {
-      load(kb + kStages);
-    }
-  }
-
-  uint16_t* out = p.out + size_t(start) * p.out_stride + size_t(n0 + tid);
-#pragma unroll
-  for (int j = 0; j < kN; ++j) {
-    if (j < count) {
-      out[size_t(j) * p.out_stride] = __bfloat16_as_ushort(__float2bfloat16_rn(acc[j]));
-    }
-  }
-  if (warp == 0) {
-    alloc.release_allocation_lock();
-    alloc.free(s.tmem, kTmemCols);
+    alloc.free(tmem, int(tmem_cols));
   }
 }
 

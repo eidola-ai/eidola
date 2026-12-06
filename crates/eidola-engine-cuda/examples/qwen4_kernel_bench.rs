@@ -78,6 +78,7 @@ use eidola_engine_cuda::qwen4::cutlass::{
     ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind, bf16_route, groups_params,
 };
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
+use eidola_engine_cuda::qwen4::kernels::NARROW_ROWS;
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
 
@@ -581,7 +582,8 @@ const Q4_ROWS: [u32; 3] = [1, 64, 256];
 ///   (`"fused":false`) and as the one that runs both (`"fused":true`);
 /// - `q4_expert_gemm`: an expert MLP's gate‖up and down over 256 experts of 512, top 8,
 ///   at 1 to 64 rows, each launch of a graph its own random routing, on the kernel its
-///   band gives (`"route"`, `EXPERT_ROW_BANDS`);
+///   band gives (`"route"`, `EXPERT_ROW_BANDS`), and where that is the narrow GEMM on
+///   the grouped instance too;
 /// - `q4_moe_finalize`: four streams of 2,048, top 8, with the next norm;
 /// - `q4_index_score`, `q4_index_select`, `q4_list_pages`: every row at entry 8,191 (2,048
 ///   groups of four, the budget's 512 picked), four heads of 128, each row's X region
@@ -763,20 +765,37 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
                     pairs,
                 })
                 .collect();
-            let route = args[0].route();
-            if route == ExpertRoute::Grouped {
-                for g in &args {
-                    // SAFETY: the placement's ends and this GEMM's arrays.
-                    ok(unsafe { q4.q4_moe_groups(&g.groups_params().unwrap_or_else(|e| fail(e))) });
-                }
+            // The band's kernel, and at a row count the narrow band takes the grouped
+            // instance too over the same placements (their `rows` past the band).
+            let mut runs = vec![args];
+            if runs[0][0].route() != ExpertRoute::Grouped {
+                let grouped: Vec<ExpertGemmArgs> = runs[0]
+                    .iter()
+                    .map(|g| ExpertGemmArgs {
+                        rows: NARROW_ROWS + 1,
+                        ..*g
+                    })
+                    .collect();
+                runs.push(grouped);
             }
-            // SAFETY: each launch's operands, placement and arrays above.
-            let us = replayed(&q4, it, launches, &mut |i| {
-                ok(unsafe { q4.q4_expert_gemm(&args[i]) })
-            });
-            println!(
-                "{{\"bench\":\"q4_expert_gemm\",\"gemm\":\"{name}\",\"n\":{n},\"k\":{k},\"rows\":{rows},\"route\":\"{route:?}\",\"us\":{us:.2}}}"
-            );
+            for args in &runs {
+                let route = args[0].route();
+                if route == ExpertRoute::Grouped {
+                    for g in args {
+                        // SAFETY: the placement's ends and this GEMM's arrays.
+                        ok(unsafe {
+                            q4.q4_moe_groups(&g.groups_params().unwrap_or_else(|e| fail(e)))
+                        });
+                    }
+                }
+                // SAFETY: each launch's operands, placement and arrays above.
+                let us = replayed(&q4, it, launches, &mut |i| {
+                    ok(unsafe { q4.q4_expert_gemm(&args[i]) })
+                });
+                println!(
+                    "{{\"bench\":\"q4_expert_gemm\",\"gemm\":\"{name}\",\"n\":{n},\"k\":{k},\"rows\":{rows},\"route\":\"{route:?}\",\"us\":{us:.2}}}"
+                );
+            }
         }
     }
 

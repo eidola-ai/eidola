@@ -584,13 +584,14 @@ const SKINNY_COLS: u32 = 16;
 pub const SKINNY_STAGE_K: u32 = 64;
 const SKINNY_THREADS: u32 = 32;
 
-/// Threads of a narrow expert GEMM block, the weight rows each takes, and the most
-/// rows of one expert it takes.
-const NARROW_THREADS: u32 = 128;
+/// Threads of a narrow expert GEMM block (four epilogue warps, a producer and an MMA
+/// warp), the weight rows of its tiles, and the most rows of one expert it takes.
+const NARROW_THREADS: u32 = 192;
 pub const NARROW_TILE_N: u32 = 128;
 pub const NARROW_ROWS: u32 = 16;
 
-/// The narrow expert GEMM's grid: the weight's 128-row tiles by the launch's slots.
+/// The narrow expert GEMM's grid: `ctas` blocks, which take the launch's slots' 128-row
+/// tiles of the weight in turn.
 pub fn narrow_grid(p: &MoeNarrowParams) -> Result<[u32; 3]> {
     ensure(
         p.w_scales != 0 && p.a_scales != 0 && p.out != 0 && p.ends != 0 && p.status != 0,
@@ -608,10 +609,11 @@ pub fn narrow_grid(p: &MoeNarrowParams) -> Result<[u32; 3]> {
         "narrow experts: shape",
     )?;
     ensure(
-        (1..=p.experts).contains(&p.slots) && p.slots <= MAX_GRID_Y,
+        (1..=p.experts).contains(&p.slots)
+            && (1..=p.slots * (p.n / NARROW_TILE_N)).contains(&p.ctas),
         "narrow experts: slots",
     )?;
-    Ok([p.n / NARROW_TILE_N, p.slots, 1])
+    Ok([p.ctas, 1, 1])
 }
 
 /// A block a 16 weight rows over one range of K: `(⌈n / 16⌉, splits)`. Refused unless
@@ -1016,6 +1018,35 @@ impl Qwen4Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_blocks_are_the_launchs_choice_up_to_its_tiles() {
+        let p = MoeNarrowParams {
+            w_map: [0; 128],
+            a_map: [0; 128],
+            w_scales: 1,
+            a_scales: 2,
+            out: 3,
+            ends: 4,
+            status: 5,
+            n: 1024,
+            k: 2048,
+            out_stride: 1024,
+            m_pad: 64,
+            experts: 256,
+            slots: 3,
+            ctas: 24,
+        };
+        assert_eq!(narrow_grid(&p).unwrap(), [24, 1, 1]);
+        assert_eq!(
+            narrow_grid(&MoeNarrowParams { ctas: 1, ..p }).unwrap(),
+            [1, 1, 1]
+        );
+        assert!(narrow_grid(&MoeNarrowParams { ctas: 0, ..p }).is_err());
+        assert!(narrow_grid(&MoeNarrowParams { ctas: 25, ..p }).is_err());
+        // Two accumulators of 16 K-blocks fill the tensor memory's columns.
+        assert!(narrow_grid(&MoeNarrowParams { k: 2176, ..p }).is_err());
+    }
 
     fn gate() -> NgramGateParams {
         NgramGateParams {

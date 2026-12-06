@@ -176,13 +176,14 @@ pub struct SkinnyParams {
 }
 layout!(SkinnyParams, 48, { rows: 24, out_f32: 40 });
 
-/// Most 128-wide blocks of K [`MoeNarrowParams`]'s GEMM takes.
-pub const NARROW_K_BLOCKS_MAX: u32 = 32;
+/// Most 128-wide blocks of K [`MoeNarrowParams`]'s GEMM takes: two accumulators of each
+/// block's 16-column product fill the tensor memory.
+pub const NARROW_K_BLOCKS_MAX: u32 = 16;
 
 /// The expert GEMM at up to 16 rows an expert (`Qw4MoeNarrowParams`,
 /// `qwen4_moe_narrow`): [`GroupGemm`]'s operands, the permutation's `ends`, and TMA
 /// descriptors over the weights (`[experts · n, k]` bytes) and the activations
-/// (`[m_pad, k]`); `slots` is the launch's grid y.
+/// (`[m_pad, k]`); the launch's `ctas` blocks take the `slots · n / 128` tiles in turn.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeNarrowParams {
@@ -199,13 +200,15 @@ pub struct MoeNarrowParams {
     pub m_pad: u32,
     pub experts: u32,
     pub slots: u32,
+    pub ctas: u32,
 }
 const _: () = {
-    assert!(std::mem::size_of::<MoeNarrowParams>() == 320);
+    assert!(std::mem::size_of::<MoeNarrowParams>() == 384);
     assert!(std::mem::align_of::<MoeNarrowParams>() == 64);
     assert!(std::mem::offset_of!(MoeNarrowParams, w_scales) == 256);
     assert!(std::mem::offset_of!(MoeNarrowParams, n) == 296);
     assert!(std::mem::offset_of!(MoeNarrowParams, slots) == 316);
+    assert!(std::mem::offset_of!(MoeNarrowParams, ctas) == 320);
 };
 
 /// The DeltaNet's gated norm (`QwDnNormParams`, which `eidola_qwen4_dn_norm` takes with

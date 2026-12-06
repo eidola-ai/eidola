@@ -254,7 +254,7 @@ impl Qwen4Kernels for CudaDevice {
     unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()> {
         let f = fast(self)?;
         if let ExpertRoute::Narrow { slots } = g.route() {
-            let mut p = g.narrow_params(slots);
+            let mut p = g.narrow_params(slots, self.gpu().info().sm_count);
             let [w_map, a_map] = g.narrow_maps();
             p.w_map = w_map.encode()?;
             p.a_map = a_map.encode()?;

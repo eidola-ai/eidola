@@ -1239,10 +1239,12 @@ fn narrow_expert_gemm_equals_the_grouped_gemm() {
                 } else {
                     u32::try_from(experts).unwrap()
                 };
+                // A block a multiprocessor, and a few blocks that each take many tiles.
+                let ctas = [sm_count, 1, 5][ri % 3];
                 let mut run = |entry: usize| -> Vec<u8> {
                     let (out_i, out_addr) = mem.put(&vec![SENTINEL; mp * nu * 2]);
                     let ea = expert_args(out_addr);
-                    let mut p = ea.narrow_params(slots);
+                    let mut p = ea.narrow_params(slots, ctas);
                     let [w_map, a_map] = ea.narrow_maps();
                     p.w_map = w_map.encode().unwrap();
                     p.a_map = a_map.encode().unwrap();
@@ -1262,7 +1264,10 @@ fn narrow_expert_gemm_equals_the_grouped_gemm() {
                 let reversed = run(2);
                 let want = mem.read(ref_i);
                 same(
-                    &format!("{arch:?} narrow {n}x{k} over {experts} experts, counts {counts:?}"),
+                    &format!(
+                        "{arch:?} narrow {n}x{k} over {experts} experts at {ctas} blocks, \
+                         counts {counts:?}"
+                    ),
                     &got,
                     &want,
                 );
