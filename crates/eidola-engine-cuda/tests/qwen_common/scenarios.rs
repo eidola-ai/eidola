@@ -63,7 +63,8 @@ pub fn chunkings<D: QwenDevice>(make: &dyn Fn() -> D) {
 }
 
 /// Shared prefixes over small pools (hits, preemption, shedding of snapshots), with and
-/// without a host tier, then a follow-up turn hitting a snapshot. The reference
+/// without a host tier, then a conversation whose snapshot others push out of the
+/// device's pool, and its follow-up turn hitting that snapshot. The reference
 /// executor locks its host tier, which counts against `RLIMIT_MEMLOCK` (small on a CI
 /// runner): the tier is sized to the snapshots this demotes, about 6 MB locked as in
 /// the CPU crate's host-tier tests, and the run asserts it demoted snapshots and
@@ -105,12 +106,21 @@ pub fn hits_and_pressure<D: QwenDevice>(make: &dyn Fn() -> D) {
             }
             h.run();
             h.flush();
-            let first = h.outputs[&0].clone();
-            let mut turn = shared.clone();
+            // A conversation alone, then six more, each alone, whose snapshots push the
+            // first one's out of the device's pool (to the host tier when there is one);
+            // then the first conversation's next turn.
+            let opening = rng.tokens(17, VOCAB);
+            let first = h.run_one(request(10, opening.clone(), params(10), 6, keyed(10)));
+            for id in 11..17u64 {
+                let prompt = rng.tokens(17, VOCAB);
+                let key = keyed(u8::try_from(id).expect("small"));
+                h.run_one(request(id, prompt, params(id), 6, key));
+            }
+            let mut turn = opening;
             turn.extend(first);
             turn.extend(rng.tokens(3, VOCAB));
             let mark = h.pair().cpu.transfer_log().len();
-            h.run_one(request(100, turn, SamplingParams::greedy(), 5, keyed(0)));
+            h.run_one(request(100, turn, SamplingParams::greedy(), 5, keyed(10)));
             if tiered {
                 let state = h.pair().cuda.state_pool_index();
                 let log = h.pair().cpu.transfer_log();
