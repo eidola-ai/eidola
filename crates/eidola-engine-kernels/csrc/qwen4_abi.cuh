@@ -176,8 +176,6 @@ QW_ABI_STRUCT(Qw4MixActParams, 72);
 QW_ABI_FIELD(Qw4MixActParams, rows, 32);
 QW_ABI_FIELD(Qw4MixActParams, part_rows, 64);
 
-// The block input: `m = bf16(σ(u))` and `x = bf16(Σ_s bf16(m_s ⊙ Hn_s) / S)`,
-// the sum over the streams in the pinned order.
 // A BF16 projection of few rows (`qwen4_skinny.cu`): `D = X · Wᵀ`, each output
 // element the f32 sum over its range of K, in K order; the whole K rounded once to
 // BF16 (`out_f32` 0), or f32 parts, one array per range (`out_f32` 1).
@@ -196,6 +194,8 @@ QW_ABI_STRUCT(Qw4SkinnyParams, 48);
 QW_ABI_FIELD(Qw4SkinnyParams, rows, 24);
 QW_ABI_FIELD(Qw4SkinnyParams, out_f32, 40);
 
+// The block input: `m = bf16(σ(u))` and `x = bf16(Σ_s bf16(m_s ⊙ Hn_s) / S)`,
+// the sum over the streams in the pinned order.
 struct Qw4MixOutParams {
   const uint16_t* u;   // [rows, u_stride]: bf16(W_up a), streams · hidden
   const uint16_t* hn;  // [rows, hn_stride]
@@ -210,6 +210,20 @@ struct Qw4MixOutParams {
 QW_ABI_STRUCT(Qw4MixOutParams, 48);
 QW_ABI_FIELD(Qw4MixOutParams, rows, 24);
 QW_ABI_FIELD(Qw4MixOutParams, x_stride, 44);
+
+// The mixer's up projection with the activations before it and the block input
+// after it (`qwen4_skinny.cu`, up to 8 rows): `act`'s `[a ‖ β]`, β into
+// `act.beta`; `u = bf16(W_up a)` on `mma.sync`, `W_up` [streams · hidden, rank]
+// dense; then `out`'s block input into `out.x`. `a` and `u` stay in the kernel:
+// `act.a` and `out.u` are null.
+struct Qw4MixerUpParams {
+  Qw4MixActParams act;
+  Qw4MixOutParams out;
+  const uint16_t* w;
+};
+QW_ABI_STRUCT(Qw4MixerUpParams, 128);
+QW_ABI_FIELD(Qw4MixerUpParams, out, 72);
+QW_ABI_FIELD(Qw4MixerUpParams, w, 120);
 
 // ---- the DeltaNet's small kernels (`deltanet::gated_norm_with`, `gates`) ----
 
@@ -228,3 +242,50 @@ struct Qw4DnWidenParams {
 };
 QW_ABI_STRUCT(Qw4DnWidenParams, 40);
 QW_ABI_FIELD(Qw4DnWidenParams, heads, 32);
+
+// ---- the DeltaNet's step around its recurrence (`qwen4_dn.cu`) ----
+
+// A copy group (`QwCopyGroup`) of a DeltaNet step: item `i` copies a source
+// row to staged row `i` of buffer `staged`. Buffer `half` holds BF16 values,
+// a row `stride` values from the next, each copied as its f32 value;
+// `QW_COPY_BUFFERS` names none. A source in `staged`, or a buffer or row out
+// of range, raises `QW_STATUS_BAD_INDEX` and copies nothing.
+struct Qw4DnRows {
+  QwCopyGroup g;
+  uint32_t half;
+  uint32_t stride;
+  uint32_t staged;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4DnRows, 184);
+QW_ABI_FIELD(Qw4DnRows, half, 168);
+
+// The DeltaNet's per-position work before its recurrence (`deltanet::
+// conv_step`, `gates`, `l2_normalise`, `scale_query`): `eidola_qwen_dn_prep`'s
+// outputs and the staged rows of `conv` and `ab`. Position `pos`'s taps are
+// the sources of `conv`'s items `window[pos] .. window[pos] + 4`, its gates
+// the source of `ab`'s item `pos`. `prep.conv_in` and `prep.ab` are unused.
+struct Qw4DnInParams {
+  QwDnPrepParams prep;
+  Qw4DnRows conv;
+  Qw4DnRows ab;
+  uint32_t* status;  // QW_STATUS_BAD_INDEX
+};
+QW_ABI_STRUCT(Qw4DnInParams, 488);
+QW_ABI_FIELD(Qw4DnInParams, conv, 112);
+QW_ABI_FIELD(Qw4DnInParams, ab, 296);
+QW_ABI_FIELD(Qw4DnInParams, status, 480);
+
+// The DeltaNet's work after its recurrence: the copies of `copy`
+// (`eidola_qwen_copy_rows`'s) and the gated norm of `norm`'s rows, output
+// row `r` normed from row `o_rows[r]` of `norm.o` (which holds `o_count`
+// rows; one past them raises `QW_STATUS_BAD_INDEX` and writes nothing).
+struct Qw4DnOutParams {
+  QwCopyParams copy;
+  QwDnNormParams norm;
+  const uint32_t* o_rows;  // [norm.rows]
+  uint64_t o_count;
+};
+QW_ABI_STRUCT(Qw4DnOutParams, 592);
+QW_ABI_FIELD(Qw4DnOutParams, norm, 520);
+QW_ABI_FIELD(Qw4DnOutParams, o_rows, 576);

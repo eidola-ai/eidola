@@ -648,6 +648,61 @@ pub fn skinny_grid(p: &SkinnyParams) -> Result<[u32; 3]> {
     Ok([p.n.div_ceil(SKINNY_COLS), p.splits, 1])
 }
 
+/// Rows the mixer's fused up projection takes at most (`q4k::kMixerRows`), the most K
+/// (rank) its stages hold (`q4s::kMixerStages`), its warps (each a tile of 16 weight
+/// rows) and the threads of its block.
+pub const MIXER_UP_ROWS: u32 = SKINNY_ROWS;
+pub const MIXER_UP_RANK: u32 = 4 * SKINNY_STAGE_K;
+const MIXER_UP_WARPS: u32 = 4;
+/// The K of one `mma.sync`: the fused mixer's rank is whole blocks of it.
+const MIXER_UP_K_BLOCK: u32 = 16;
+const MIXER_UP_THREADS: u32 = MIXER_UP_WARPS * 32;
+
+/// Four warps a block, each `E = 16 / S` elements of every one of the `S` streams:
+/// `(⌈hidden / 4E⌉)`.
+/// Refused unless `a` and `u` stay in the kernel, the rank is whole MMA blocks its stages
+/// hold, and [`mix_act_grid`] and [`mix_out_grid`] would accept the activations and the
+/// block input.
+pub fn mixer_up_grid(p: &MixerUpParams) -> Result<[u32; 3]> {
+    let (a, o) = (&p.act, &p.out);
+    ensure(a.a == 0 && o.u == 0, "mixer up: a and u stay in the kernel")?;
+    ensure(
+        p.w != 0 && o.hn != 0 && o.x != 0 && (a.inject == 0 || a.beta != 0),
+        "mixer up: null",
+    )?;
+    ensure(
+        a.rows == o.rows && a.rows <= MIXER_UP_ROWS && a.streams == o.streams,
+        "mixer up: rows and streams",
+    )?;
+    ensure(
+        a.rank > 0 && a.rank.is_multiple_of(MIXER_UP_K_BLOCK) && a.rank <= MIXER_UP_RANK,
+        "mixer up: rank",
+    )?;
+    let w = width(o.streams, o.hidden, "mixer up: widths")?;
+    let cols = a
+        .rank
+        .checked_add(a.inject)
+        .ok_or_else(|| refuse("mixer up: width"))?;
+    if a.x != 0 {
+        ensure(a.x_stride >= cols, "mixer up: stride")?;
+    } else {
+        ensure(
+            a.parts != 0 && a.splits > 0 && a.part_rows >= a.rows,
+            "mixer up: partial sums",
+        )?;
+    }
+    ensure(
+        a.beta_stride >= a.inject && a.reserved == 0 && o.hn_stride >= w && o.x_stride >= o.hidden,
+        "mixer up: strides",
+    )?;
+    Ok([
+        o.hidden
+            .div_ceil(MIXER_UP_WARPS * (SKINNY_COLS / o.streams)),
+        1,
+        1,
+    ])
+}
+
 fn empty(grid: [u32; 3], rows: u32) -> bool {
     rows == 0 || grid.contains(&0)
 }
@@ -840,11 +895,13 @@ impl Qwen4Index {
 }
 
 /// The `qwen4_skinny` image on a device: the BF16 projections of up to 8 rows on
-/// `mma.sync`, and the same kernel over a reordered K that only the device test launches.
+/// `mma.sync`, the same kernel over a reordered K that only the device test launches, and
+/// the mixer's up projection with its activations and block input.
 pub struct Qwen4Skinny {
     _module: KernelModule,
     skinny: Kernel,
     skinny_reordered: Kernel,
+    mixer: Kernel,
 }
 
 impl Qwen4Skinny {
@@ -866,6 +923,7 @@ impl Qwen4Skinny {
                 "eidola_qwen4_skinny_reordered",
                 SKINNY_THREADS,
             )?,
+            mixer: bound::<MixerUpParams>(&m, i, "eidola_qwen4_skinny_mixer", MIXER_UP_THREADS)?,
             _module: m,
         })
     }
@@ -1011,6 +1069,135 @@ impl Qwen4DnRec {
         rec_reversed, rec_reversed, DnRecParams, dn_rec_grid, |p| p.seq_count);
 }
 
+/// A DeltaNet step's copy group: its arrays when it has items, its buffer indices in
+/// range, its rows `width` words wide.
+fn dn_rows_ok(c: &DnRows, width: u32, what: &str) -> Result<()> {
+    let g = &c.g;
+    let buffers = crate::qwen::abi::COPY_BUFFERS as u32;
+    ensure(
+        g.items == 0
+            || [g.src_buf, g.src_row, g.dst_buf, g.dst_row]
+                .iter()
+                .all(|&a| a != 0),
+        what,
+    )?;
+    ensure(g.width == width && c.staged < buffers, what)?;
+    ensure(
+        c.half == buffers || (c.half < buffers && c.half != c.staged && c.stride >= width),
+        what,
+    )?;
+    ensure(c.reserved == 0, what)
+}
+
+/// `eidola_qwen4_dn_in`'s grid: a block a (position, key head), then a block an item of
+/// `conv` and of `ab`.
+pub fn dn_in_grid(p: &DnInParams) -> Result<[u32; 3]> {
+    let q = &p.prep;
+    ensure(
+        [
+            q.window,
+            q.conv_w,
+            q.exp_a_log,
+            q.dt_bias,
+            q.q,
+            q.k,
+            q.v,
+            q.beta,
+            q.alpha,
+            p.status,
+        ]
+        .iter()
+        .all(|&a| a != 0)
+            && q.conv_in == 0
+            && q.ab == 0,
+        "dn in: arrays",
+    )?;
+    ensure(q.k_dim == crate::deltanet::KEY_DIM, "dn in: key dim 128")?;
+    ensure(
+        q.k_heads > 0 && q.v_heads.is_multiple_of(q.k_heads) && q.v_dim > 0,
+        "dn in: heads",
+    )?;
+    ensure(q.reserved == 0, "dn in: reserved")?;
+    let cd = 2 * q.k_heads * q.k_dim + q.v_heads * q.v_dim;
+    dn_rows_ok(&p.conv, cd, "dn in: convolution rows")?;
+    dn_rows_ok(&p.ab, 2 * q.v_heads, "dn in: gate rows")?;
+    let blocks = u64::from(q.positions) * u64::from(q.k_heads)
+        + u64::from(p.conv.g.items)
+        + u64::from(p.ab.g.items);
+    let x = u32::try_from(blocks)
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("dn in: blocks"))?;
+    Ok([x, 1, 1])
+}
+
+/// `eidola_qwen4_dn_out`'s grid: a block an item of `copy`'s groups, then the gated
+/// norm's blocks (none at no rows).
+pub fn dn_out_grid(p: &DnOutParams) -> Result<[u32; 3]> {
+    let c = &p.copy;
+    ensure(
+        c.groups as usize <= crate::qwen::abi::COPY_GROUPS && c.status != 0,
+        "dn out: copies",
+    )?;
+    let mut blocks = 0u64;
+    for g in &c.group[..c.groups as usize] {
+        ensure(
+            g.items == 0
+                || [g.src_buf, g.src_row, g.dst_buf, g.dst_row]
+                    .iter()
+                    .all(|&a| a != 0),
+            "dn out: copy arrays",
+        )?;
+        blocks += u64::from(g.items);
+    }
+    if p.norm.rows > 0 {
+        let [x, _, _] = dn_norm_grid(&p.norm)?;
+        ensure(p.o_rows != 0 && p.o_count > 0, "dn out: output rows")?;
+        blocks += u64::from(x);
+    }
+    let x = u32::try_from(blocks)
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("dn out: blocks"))?;
+    Ok([x, 1, 1])
+}
+
+/// The DeltaNet's step around its recurrence (`qwen4_dn`): the staging and per-position
+/// work before it, and the copies and gated norm after it.
+pub struct Qwen4Dn {
+    _module: KernelModule,
+    dn_in: Kernel,
+    dn_out: Kernel,
+}
+
+impl Qwen4Dn {
+    pub const IMAGE: &'static str = "qwen4_dn";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4Dn> {
+        Qwen4Dn::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4Dn> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        Ok(Qwen4Dn {
+            dn_in: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in", BLOCK_THREADS)?,
+            dn_out: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out", BLOCK_THREADS)?,
+            _module: m,
+        })
+    }
+}
+
+impl Qwen4Dn {
+    launcher!(
+        /// The staged rows and per-position values before the recurrence.
+        dn_in, dn_in, DnInParams, dn_in_grid, |_| 1);
+    launcher!(
+        /// The copies and gated norm after the recurrence.
+        dn_out, dn_out, DnOutParams, dn_out_grid, |_| 1);
+}
+
 /// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), and
 /// its two entries of another arithmetic for the device test.
 pub struct Qwen4Narrow {
@@ -1063,6 +1250,10 @@ impl Qwen4Skinny {
         /// [`Qwen4Skinny::skinny`] with each stage's blocks of K last first: not the
         /// product's order, for the device test alone.
         skinny_reordered, skinny_reordered, SkinnyParams, skinny_grid, |p| p.rows);
+    launcher!(
+        /// The mixer's up projection of `p.act.rows` rows with its activations and block
+        /// input.
+        mixer_up, mixer, MixerUpParams, mixer_up_grid, |p| p.act.rows);
 }
 
 impl Qwen4Index {
@@ -1124,6 +1315,90 @@ mod tests {
         assert!(narrow_grid(&MoeNarrowParams { ctas: 25, ..p }).is_err());
         // Two accumulators of 16 K-blocks fill the tensor memory's columns.
         assert!(narrow_grid(&MoeNarrowParams { k: 2176, ..p }).is_err());
+    }
+
+    #[test]
+    fn the_fused_mixer_takes_what_its_stages_hold() {
+        let p = MixerUpParams {
+            act: MixActParams {
+                parts: 1,
+                beta: 2,
+                rows: 1,
+                rank: 256,
+                inject: 4,
+                streams: 4,
+                beta_stride: 4,
+                splits: 16,
+                part_rows: 1,
+                ..MixActParams::default()
+            },
+            out: MixOutParams {
+                hn: 3,
+                x: 4,
+                rows: 1,
+                streams: 4,
+                hidden: 2048,
+                hn_stride: 8192,
+                x_stride: 2048,
+                ..MixOutParams::default()
+            },
+            w: 5,
+        };
+        // Four warps of four elements of each stream.
+        assert_eq!(mixer_up_grid(&p).unwrap(), [128, 1, 1]);
+        let streams = |s: u32, hidden: u32| MixerUpParams {
+            act: MixActParams {
+                streams: s,
+                ..p.act
+            },
+            out: MixOutParams {
+                streams: s,
+                hidden,
+                hn_stride: s * hidden,
+                ..p.out
+            },
+            ..p
+        };
+        assert_eq!(mixer_up_grid(&streams(3, 203)).unwrap(), [11, 1, 1]);
+        assert_eq!(mixer_up_grid(&streams(8, 40)).unwrap(), [5, 1, 1]);
+        let rows = |r: u32| MixerUpParams {
+            act: MixActParams {
+                rows: r,
+                part_rows: r,
+                ..p.act
+            },
+            out: MixOutParams { rows: r, ..p.out },
+            ..p
+        };
+        assert!(mixer_up_grid(&rows(MIXER_UP_ROWS)).is_ok());
+        assert!(mixer_up_grid(&rows(MIXER_UP_ROWS + 1)).is_err());
+        for (rank, ok) in [
+            (16, true),
+            (192, true),
+            (MIXER_UP_RANK + 16, false),
+            (100, false),
+        ] {
+            let q = MixerUpParams {
+                act: MixActParams { rank, ..p.act },
+                ..p
+            };
+            assert_eq!(mixer_up_grid(&q).is_ok(), ok, "rank {rank}");
+        }
+        let a = MixerUpParams {
+            act: MixActParams { a: 6, ..p.act },
+            ..p
+        };
+        assert!(mixer_up_grid(&a).is_err(), "a written");
+        let u = MixerUpParams {
+            out: MixOutParams { u: 6, ..p.out },
+            ..p
+        };
+        assert!(mixer_up_grid(&u).is_err(), "u written");
+        let mismatched = MixerUpParams {
+            out: MixOutParams { rows: 2, ..p.out },
+            ..p
+        };
+        assert!(mixer_up_grid(&mismatched).is_err());
     }
 
     fn gate() -> NgramGateParams {

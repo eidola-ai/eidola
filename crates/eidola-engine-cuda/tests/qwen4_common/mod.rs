@@ -16,9 +16,13 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
+use eidola_engine_cuda::deltanet::{DnRecParams, dn_rec_grid};
 use eidola_engine_cuda::launch::dptr;
+use eidola_engine_cuda::qwen::abi::CopyGroup;
 use eidola_engine_cuda::qwen4::abi::*;
-use eidola_engine_cuda::qwen4::kernels::{self as k, Qwen4Index, Qwen4Moe, Qwen4Ops};
+use eidola_engine_cuda::qwen4::kernels::{
+    self as k, Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Ops, Qwen4Skinny,
+};
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 
 /// The address a job's parameters give its buffer's first byte.
@@ -36,8 +40,12 @@ pub enum Call {
     MixIn(MixInParams),
     MixAct(MixActParams),
     MixOut(MixOutParams),
+    MixerUp(MixerUpParams),
     DnNorm(DnNormParams),
     DnWiden(DnWidenParams),
+    DnIn(DnInParams),
+    DnOut(DnOutParams),
+    DnRec(DnRecParams),
     Route(RouteParams),
     QuantGather(QuantGatherParams),
     SwigluQuant(SwigluQuantParams),
@@ -65,8 +73,12 @@ impl Call {
             Call::MixIn(p) => k::mix_in_grid(p),
             Call::MixAct(p) => k::mix_act_grid(p),
             Call::MixOut(p) => k::mix_out_grid(p),
+            Call::MixerUp(p) => k::mixer_up_grid(p),
             Call::DnNorm(p) => k::dn_norm_grid(p),
             Call::DnWiden(p) => k::dn_widen_grid(p),
+            Call::DnIn(p) => k::dn_in_grid(p),
+            Call::DnOut(p) => k::dn_out_grid(p),
+            Call::DnRec(p) => dn_rec_grid(p),
             Call::Route(p) => k::route_grid(p),
             Call::QuantGather(p) => k::quant_gather_grid(p),
             Call::SwigluQuant(p) => k::swiglu_quant_grid(p),
@@ -94,8 +106,12 @@ impl Call {
             Call::MixIn(x) => ("qwen4_host_mix_in", p(x)),
             Call::MixAct(x) => ("qwen4_host_mix_act", p(x)),
             Call::MixOut(x) => ("qwen4_host_mix_out", p(x)),
+            Call::MixerUp(x) => ("qwen4_host_mixer_up", p(x)),
             Call::DnNorm(x) => ("qwen4_host_dn_norm", p(x)),
             Call::DnWiden(x) => ("qwen4_host_dn_widen", p(x)),
+            Call::DnIn(x) => ("qwen4_host_dn_in", p(x)),
+            Call::DnOut(x) => ("qwen4_host_dn_out", p(x)),
+            Call::DnRec(x) => ("qwen4_host_dn_rec", p(x)),
             Call::Route(x) => ("qwen4_host_route", p(x)),
             Call::QuantGather(x) => ("qwen4_host_quant_gather", p(x)),
             Call::SwigluQuant(x) => ("qwen4_host_swiglu_quant", p(x)),
@@ -167,6 +183,22 @@ impl Call {
                 x: m(p.x),
                 ..p
             }),
+            Call::MixerUp(p) => Call::MixerUp(MixerUpParams {
+                act: MixActParams {
+                    x: m(p.act.x),
+                    parts: m(p.act.parts),
+                    a: m(p.act.a),
+                    beta: m(p.act.beta),
+                    ..p.act
+                },
+                out: MixOutParams {
+                    u: m(p.out.u),
+                    hn: m(p.out.hn),
+                    x: m(p.out.x),
+                    ..p.out
+                },
+                w: m(p.w),
+            }),
             Call::DnNorm(p) => Call::DnNorm(DnNormParams {
                 o: m(p.o),
                 z: m(p.z),
@@ -179,6 +211,58 @@ impl Call {
                 dt_bias: m(p.dt_bias),
                 exp_a_log: m(p.exp_a_log),
                 dt_bias_f32: m(p.dt_bias_f32),
+                ..p
+            }),
+            Call::DnIn(p) => Call::DnIn(DnInParams {
+                prep: eidola_engine_cuda::deltanet::DnPrepParams {
+                    window: m(p.prep.window),
+                    conv_w: m(p.prep.conv_w),
+                    exp_a_log: m(p.prep.exp_a_log),
+                    dt_bias: m(p.prep.dt_bias),
+                    q: m(p.prep.q),
+                    k: m(p.prep.k),
+                    v: m(p.prep.v),
+                    beta: m(p.prep.beta),
+                    alpha: m(p.prep.alpha),
+                    ..p.prep
+                },
+                conv: DnRows {
+                    g: group_moved(&p.conv.g, &m),
+                    ..p.conv
+                },
+                ab: DnRows {
+                    g: group_moved(&p.ab.g, &m),
+                    ..p.ab
+                },
+                status: m(p.status),
+            }),
+            Call::DnOut(p) => {
+                let mut copy = p.copy;
+                for g in &mut copy.group {
+                    *g = group_moved(g, &m);
+                }
+                copy.status = m(p.copy.status);
+                Call::DnOut(DnOutParams {
+                    copy,
+                    norm: DnNormParams {
+                        o: m(p.norm.o),
+                        z: m(p.norm.z),
+                        weight: m(p.norm.weight),
+                        out: m(p.norm.out),
+                        ..p.norm
+                    },
+                    o_rows: m(p.o_rows),
+                    ..p
+                })
+            }
+            Call::DnRec(p) => Call::DnRec(DnRecParams {
+                seqs: m(p.seqs),
+                q: m(p.q),
+                k: m(p.k),
+                v: m(p.v),
+                beta: m(p.beta),
+                alpha: m(p.alpha),
+                out: m(p.out),
                 ..p
             }),
             Call::Route(p) => Call::Route(RouteParams {
@@ -274,6 +358,19 @@ impl Call {
     }
 }
 
+/// A copy group with its buffers and item arrays moved.
+fn group_moved(g: &CopyGroup, m: &impl Fn(u64) -> u64) -> CopyGroup {
+    let mut out = *g;
+    for b in &mut out.buf {
+        *b = m(*b);
+    }
+    out.src_buf = m(g.src_buf);
+    out.src_row = m(g.src_row);
+    out.dst_buf = m(g.dst_buf);
+    out.dst_row = m(g.dst_row);
+    out
+}
+
 fn key_moved(p: &IndexKeyParams, m: impl Fn(u64) -> u64) -> IndexKeyParams {
     IndexKeyParams {
         raw: m(p.raw),
@@ -350,6 +447,9 @@ pub struct Job {
     pub outputs: Vec<Output>,
     /// Byte ranges the launches may leave anything in (a kernel's scratch).
     pub scratch: Vec<(usize, usize)>,
+    /// Whether its outputs hold on the host alone: a launch with a tensor-core GEMM, which
+    /// the host computes as the exact linear (`tests/qwen4_cutlass.rs` holds the device's).
+    pub host_only: bool,
 }
 
 impl Job {
@@ -362,6 +462,7 @@ impl Job {
             arena: arena.bytes,
             outputs: Vec::new(),
             scratch: Vec::new(),
+            host_only: false,
         }
     }
 
@@ -493,31 +594,36 @@ pub fn run_on_host_with(jobs: &[Job], grid: impl Fn(&Call) -> [u32; 3]) -> bool 
         return false;
     };
     for job in jobs {
-        // 16-aligned host memory holding the job's buffer.
-        let mut words = vec![0u128; job.arena.len().div_ceil(16)];
-        // SAFETY: `words` is at least `arena.len()` bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), job.arena.len())
-        };
-        bytes.copy_from_slice(&job.arena);
-        let base = bytes.as_mut_ptr() as u64;
-        for call in &job.calls {
-            let grid = grid(call);
-            let moved = call.moved_to(base);
-            let (symbol, params) = moved.host();
-            let name = format!("{symbol}\0");
-            // SAFETY: every array of the call lies in `bytes`, which outlives it.
-            unsafe {
-                let f: libloading::Symbol<HostFn> = lib.get(name.as_bytes()).expect("a host body");
-                f(params, grid[0], grid[1]);
-            }
-        }
-        // SAFETY: as above.
-        let got =
-            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), job.arena.len()) };
-        job.verify(got, "host");
+        job.verify(&host_bytes(&lib, job, &grid), "host");
     }
     true
+}
+
+/// The job's buffer after its launches on the host, each over the grid `grid` gives it.
+pub fn host_bytes(
+    lib: &libloading::Library,
+    job: &Job,
+    grid: &impl Fn(&Call) -> [u32; 3],
+) -> Vec<u8> {
+    // 16-aligned host memory holding the job's buffer.
+    let mut words = vec![0u128; job.arena.len().div_ceil(16)];
+    // SAFETY: `words` is at least `arena.len()` bytes.
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), job.arena.len()) };
+    bytes.copy_from_slice(&job.arena);
+    let base = bytes.as_mut_ptr() as u64;
+    for call in &job.calls {
+        let grid = grid(call);
+        let moved = call.moved_to(base);
+        let (symbol, params) = moved.host();
+        let name = format!("{symbol}\0");
+        // SAFETY: every array of the call lies in `bytes`, which outlives it.
+        unsafe {
+            let f: libloading::Symbol<HostFn> = lib.get(name.as_bytes()).expect("a host body");
+            f(params, grid[0], grid[1]);
+        }
+    }
+    bytes.to_vec()
 }
 
 // ---- the device run ----
@@ -558,6 +664,9 @@ pub struct Ops {
     pub ops: Qwen4Ops,
     pub moe: Qwen4Moe,
     pub index: Qwen4Index,
+    pub skinny: Qwen4Skinny,
+    pub dn: Qwen4Dn,
+    pub dn_rec: Qwen4DnRec,
 }
 
 impl Ops {
@@ -571,6 +680,9 @@ impl Ops {
             ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
             moe: Qwen4Moe::from_module(module(Qwen4Moe::IMAGE)).unwrap(),
             index: Qwen4Index::from_module(module(Qwen4Index::IMAGE)).unwrap(),
+            skinny: Qwen4Skinny::from_module(module(Qwen4Skinny::IMAGE)).unwrap(),
+            dn: Qwen4Dn::from_module(module(Qwen4Dn::IMAGE)).unwrap(),
+            dn_rec: Qwen4DnRec::from_module(module(Qwen4DnRec::IMAGE)).unwrap(),
         }
     }
 
@@ -590,8 +702,12 @@ impl Ops {
                 Call::MixIn(p) => o.mix_in(gpu, p),
                 Call::MixAct(p) => o.mix_act(gpu, p),
                 Call::MixOut(p) => o.mix_out(gpu, p),
+                Call::MixerUp(p) => self.skinny.mixer_up(gpu, p),
                 Call::DnNorm(p) => o.dn_norm(gpu, p),
                 Call::DnWiden(p) => o.dn_widen(gpu, p),
+                Call::DnIn(p) => self.dn.dn_in(gpu, p),
+                Call::DnOut(p) => self.dn.dn_out(gpu, p),
+                Call::DnRec(p) => self.dn_rec.rec(gpu, p),
                 Call::Route(p) => e.route(gpu, p),
                 Call::QuantGather(p) => e.quant_gather(gpu, p),
                 Call::SwigluQuant(p) => e.swiglu_quant(gpu, p),
@@ -611,18 +727,25 @@ impl Ops {
 
 /// Runs every job on the device with one image's kernels and verifies each.
 pub fn run_on_device(gpu: &Gpu, ops: &Ops, jobs: &[Job]) {
-    let s = gpu.stream();
-    for job in jobs {
-        let buffer = s.clone_htod(&job.arena).unwrap();
-        let base = dptr(&buffer, s);
-        for call in &job.calls {
-            // SAFETY: every array of the call lies in `buffer` (the job's buffer, moved),
-            // which lives until the read-back below has synchronised.
-            unsafe { ops.launch(gpu, &call.moved_to(base)) };
-        }
-        let got = s.clone_dtoh(&buffer).unwrap();
-        job.verify(&got, &format!("device, {:?}", ops.arch));
+    for job in jobs.iter().filter(|j| !j.host_only) {
+        job.verify(
+            &device_bytes(gpu, ops, job),
+            &format!("device, {:?}", ops.arch),
+        );
     }
+}
+
+/// The job's buffer after its launches on the device, one after another on its stream.
+pub fn device_bytes(gpu: &Gpu, ops: &Ops, job: &Job) -> Vec<u8> {
+    let s = gpu.stream();
+    let buffer = s.clone_htod(&job.arena).unwrap();
+    let base = dptr(&buffer, s);
+    for call in &job.calls {
+        // SAFETY: every array of the call lies in `buffer` (the job's buffer, moved),
+        // which lives until the read-back below has synchronised.
+        unsafe { ops.launch(gpu, &call.moved_to(base)) };
+    }
+    s.clone_dtoh(&buffer).unwrap()
 }
 
 /// A seeded LCG, drawing from the state's high bits.

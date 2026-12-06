@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <vector>
 
+#include "qwen4_dn.cuh"
 #include "qwen4_dn_rec.cuh"
 #include "qwen4_index.cuh"
 #include "qwen4_moe.cuh"
@@ -177,6 +179,48 @@ void qwen4_host_mix_out(const Qw4MixOutParams* p, uint32_t gx, uint32_t gy) {
                [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_out_thread(*p, x, y, t); });
 }
 
+// `eidola_qwen4_skinny_mixer`'s entry, its GEMM the exact BF16 linear's
+// (`linear_thread`: `u = bf16(pinned_dot)`), as `HostDevice` computes every
+// fast BF16 projection: per block the activations and β from every thread,
+// then each warp's tile of `u` and its outputs.
+void qwen4_host_mixer_up(const Qw4MixerUpParams* p, uint32_t gx, uint32_t) {
+  const uint32_t k = p->act.rank;
+  std::vector<uint16_t> a(q4k::kMixerRows * k);
+  uint16_t u[q4k::kMixerTile][q4k::kMixerRows];
+  for (uint32_t bx = gx; bx-- > 0;) {
+    std::memset(a.data(), kGarbage, a.size() * sizeof(uint16_t));
+    for (uint32_t t = q4k::kMixerThreads; t-- > 0;) {
+      for (uint32_t r = 0; r < p->act.rows; ++r) {
+        q4k::mixer_act_cols(p->act, r, t, [&](uint32_t col, uint16_t bits) {
+          if (col < k) a[r * k + col] = bits;
+        });
+      }
+      if (bx == 0) {
+        for (uint32_t r = 0; r < p->act.rows; ++r) q4k::mixer_beta(p->act, r, t);
+      }
+    }
+    for (uint32_t w = q4k::kMixerWarps; w-- > 0;) {
+      const uint32_t tile = bx * q4k::kMixerWarps + w;
+      garbage(&u);
+      for (uint32_t j = 0; j < q4k::kMixerTile; ++j) {
+        const uint16_t* wr = p->w + static_cast<uint64_t>(q4k::mixer_up_row(*p, tile, j)) * k;
+        for (uint32_t r = 0; r < p->act.rows; ++r) {
+          u[j][r] = ds::bf16_store(ds::bf16_round(qwk::pinned_dot_bf16(&a[r * k], wr, k)));
+        }
+      }
+      for (uint32_t lane = q4k::kWarp; lane-- > 0;) {
+        for (uint32_t o = lane; o < q4k::mixer_elements(*p) * q4k::kMixerRows; o += q4k::kWarp) {
+          uint32_t row, i;
+          if (!q4k::mixer_output(*p, tile, o, row, i)) continue;
+          float hn[QW4_STREAMS_MAX];
+          q4k::mixer_hn(*p, row, i, hn);
+          q4k::mixer_store(*p, o, row, i, u, hn);
+        }
+      }
+    }
+  }
+}
+
 // `eidola_qwen4_dn_norm`'s entry: a warp a (row, head), four a CTA, numbered
 // row by row over the grid's x.
 void qwen4_host_dn_norm(const QwDnNormParams* p, uint32_t gx, uint32_t) {
@@ -195,6 +239,39 @@ void qwen4_host_dn_norm(const QwDnNormParams* p, uint32_t gx, uint32_t) {
 void qwen4_host_dn_widen(const Qw4DnWidenParams* p, uint32_t gx, uint32_t) {
   for (uint32_t x = gx; x-- > 0;)
     for (uint32_t t = q4k::kBlockThreads; t-- > 0;) q4k::dn_widen_thread(*p, x, t);
+}
+
+// `eidola_qwen4_dn_in`'s entry: every (position, key head) block before any
+// copy block, so that a block reading a staged row would read what the buffer
+// held before the launch, not the copy's row.
+void qwen4_host_dn_in(const Qw4DnInParams* p, uint32_t gx, uint32_t) {
+  const ds::Par par{q4k::kBlockThreads, true};
+  const uint32_t prep = q4k::dn_in_prep_blocks(*p);
+  q4k::DnInShared sh;
+  for (uint32_t x = prep < gx ? prep : gx; x-- > 0;) {
+    garbage(&sh);
+    q4k::dn_in_block(*p, x / p->prep.k_heads, x % p->prep.k_heads, par, sh);
+  }
+  for (uint32_t x = gx; x-- > prep;) q4k::dn_in_copy(*p, x - prep, par);
+}
+
+// `eidola_qwen4_dn_out`'s entry: its copy blocks, then its norm blocks, a warp
+// a (row, head).
+void qwen4_host_dn_out(const Qw4DnOutParams* p, uint32_t gx, uint32_t) {
+  const ds::Par par{q4k::kBlockThreads, true};
+  const uint32_t copies = q4k::dn_out_copy_blocks(*p);
+  qwk::DnNormShared sh[qwk::kDnNormItems];
+  for (uint32_t x = gx; x-- > 0;) {
+    if (x < copies) {
+      q4k::dn_out_copy(*p, x, par);
+      continue;
+    }
+    garbage(&sh);
+    for (uint32_t w = qwk::kDnNormItems; w-- > 0;) {
+      const uint64_t item = static_cast<uint64_t>(x - copies) * qwk::kDnNormItems + w;
+      q4k::dn_out_norm(*p, item, qwk::WarpPar{}, sh[w]);
+    }
+  }
 }
 
 void qwen4_host_route(const Qw4RouteParams* p, uint32_t gx, uint32_t) {

@@ -393,6 +393,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             cv += 3 + f + n;
             nv += hn + f + n;
         }
+        // The DeltaNet's step reads the staging lists as tables by staged row: item `i`
+        // stages row `i`; and an output row's position is its item's source row.
+        let dense =
+            |v: &[Item], to: u32| v.iter().enumerate().all(|(i, it)| it.dst == (to, n32(i)));
+        debug_assert!(dense(&stage_conv, buf::C_CONV) && dense(&stage_ab, buf::A_STAGED));
+        debug_assert!(o_rows.iter().all(|it| it.src.0 == buf::O_STAGED));
         let rows = t as usize;
         a.rope = w.pod(&rope);
         a.targets = w.pod(&targets);

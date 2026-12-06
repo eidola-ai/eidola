@@ -30,11 +30,23 @@
 // activation rows past `rows` are zero. The output is BF16 rows, the sum over
 // the whole of K rounded once (round to nearest even), or one f32 array per
 // range of K.
+//
+// `eidola_qwen4_skinny_mixer`: (⌈hidden / 4E⌉), the mixer's up projection with
+// what comes before and after it (`Qw4MixerUpParams`, `q4k::mixer_*` in
+// `qwen4_ops.cuh`), four warps a block. Each warp's tile is 16 weight rows,
+// `E = 16 / S` elements of each of the `S` streams. The block reads every
+// stage's weight before the grid-dependency wait, then computes the
+// activations from the down projection into its stages (block 0 writes β
+// too); each warp adds its tile's products over K as above, holds `u` rounded
+// to BF16, as `eidola_qwen4_skinny` stores it, in shared memory and writes its
+// elements' block input. K, the bottleneck's rank, is a multiple of 16 up to
+// 256: a last stage's blocks of 16 past it are neither read nor added.
 
 #include <cuda_bf16.h>
 
 #include "eidola_kernel.cuh"
 #include "qwen4_abi.cuh"
+#include "qwen4_ops.cuh"
 #include "qwen4_pdl.cuh"
 
 namespace q4s {
@@ -177,6 +189,101 @@ __device__ __forceinline__ void skinny(const Qw4SkinnyParams& p, uint32_t lane, 
   }
 }
 
+// ---- the mixer's up projection ----
+
+// Stages of the mixer's GEMM, the most K (its rank) it takes: each stage a
+// tile's 16 weight rows for every warp, then the 8 activation rows.
+constexpr uint32_t kMixerStages = 4;
+constexpr uint32_t kMixerStageBytes = q4k::kMixerWarps * kWeightBytes + kRows * kStageK * 2;
+constexpr uint32_t kMixerSmem = kMixerStages * kMixerStageBytes;
+static_assert(q4k::kMixerTile == kCols && q4k::kMixerRows == kRows, "the mixer's tile is the GEMM's");
+static_assert(q4k::kMixerThreads == kCols * 8, "a thread a 16-byte chunk of each tile's stage");
+static_assert(kMixerStages * kStageK == q4k::kMixerSpan, "a thread's columns cover the stages");
+
+// Every group complete.
+__device__ __forceinline__ void cp_wait_all() {
+  asm volatile("cp.async.wait_all;\n" ::: "memory");
+}
+
+// The B fragment of block `j` of the activations at `act` (`load_b`).
+__device__ __forceinline__ void load_b_at(uint32_t act, uint32_t j, uint32_t lane, uint32_t b[2]) {
+  const uint32_t q = (lane >> 3) & 1, r = lane & 7;
+  const uint32_t addr = act + chunk_at(r, 2 * j + q);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+               : "=r"(b[0]), "=r"(b[1])
+               : "r"(addr));
+}
+
+// Activation `col` of row `r` into its stage.
+__device__ __forceinline__ void store_act(uint32_t smem, uint32_t r, uint32_t col, uint16_t v) {
+  const uint32_t kk = col % kStageK;
+  const uint32_t addr = smem + (col / kStageK) * kMixerStageBytes +
+                        q4k::kMixerWarps * kWeightBytes + chunk_at(r, kk / 8) + (kk % 8) * 2;
+  asm volatile("st.shared.u16 [%0], %1;\n" ::"r"(addr), "h"(v) : "memory");
+}
+
+__device__ __forceinline__ void mixer_up(const Qw4MixerUpParams& p, uint32_t t, uint32_t smem,
+                                         uint16_t (&u)[q4k::kMixerWarps][kCols][kRows]) {
+  const uint32_t warp = t / kThreads, lane = t % kThreads;
+  const uint32_t tile = blockIdx.x * q4k::kMixerWarps + warp;
+  const uint32_t k = p.act.rank;
+  const uint32_t stages = (k + kStageK - 1) / kStageK;
+  // Chunk `t` of each warp's tile at every stage: weight row `t / 8`, K `8 (t % 8)`.
+  for (uint32_t w = 0; w < q4k::kMixerWarps; ++w) {
+    const uint32_t row = q4k::mixer_up_row(p, blockIdx.x * q4k::kMixerWarps + w, t / 8);
+    const uint16_t* src = p.w + static_cast<uint64_t>(row) * k + 8 * (t % 8);
+    for (uint32_t s = 0; s < stages; ++s) {
+      if (s * kStageK + 8 * (t % 8) >= k) break;
+      cp_async16(smem + s * kMixerStageBytes + w * kWeightBytes + chunk_at(t / 8, t % 8),
+                 src + s * kStageK);
+    }
+  }
+  cp_commit();
+  q4k::pdl_enter();
+  // The `Hn` of this lane's first output, read with the activations' inputs.
+  uint32_t orow, oi;
+  float hn[QW4_STREAMS_MAX];
+  if (q4k::mixer_output(p, tile, lane, orow, oi)) q4k::mixer_hn(p, orow, oi, hn);
+  for (uint32_t r = 0; r < p.act.rows; ++r) {
+    q4k::mixer_act_cols(p.act, r, t, [&](uint32_t col, uint16_t a) {
+      if (col < k) store_act(smem, r, col, a);
+    });
+  }
+  if (blockIdx.x == 0) {
+    for (uint32_t r = 0; r < p.act.rows; ++r) q4k::mixer_beta(p.act, r, t);
+  }
+  cp_wait_all();
+  __syncthreads();
+  float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (uint32_t s = 0; s < kMixerStages; ++s) {
+    if (s >= stages) break;
+    const uint32_t buf = smem + s * kMixerStageBytes;
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      // A last stage holds K in blocks of 16; the blocks past it are never read.
+      if (s * kStageK + 16 * j >= k) break;
+      uint32_t a[4], b[2];
+      load_a(buf + warp * kWeightBytes, j, lane, a);
+      load_b_at(buf + q4k::kMixerWarps * kWeightBytes, j, lane, b);
+      mma(c, a, b[0], b[1]);
+    }
+  }
+  // `u` rounded to BF16 as `eidola_qwen4_skinny` stores it: c0, c1 weight row
+  // `gid`, activation rows `2 tig`, `2 tig + 1`; c2, c3 weight row `gid + 8`.
+  const uint32_t gid = lane >> 2, tig = lane & 3;
+  for (uint32_t i = 0; i < 4; ++i) {
+    u[warp][gid + 8 * (i >> 1)][2 * tig + (i & 1)] = __bfloat16_as_ushort(__float2bfloat16_rn(c[i]));
+  }
+  __syncwarp();
+  for (uint32_t o = lane; o < q4k::mixer_elements(p) * kRows; o += kThreads) {
+    uint32_t row, i;
+    if (!q4k::mixer_output(p, tile, o, row, i)) continue;
+    if (o != lane) q4k::mixer_hn(p, row, i, hn);
+    q4k::mixer_store(p, o, row, i, u[warp], hn);
+  }
+}
+
 }  // namespace q4s
 
 extern "C" __global__ void __launch_bounds__(q4s::kThreads)
@@ -194,3 +301,12 @@ extern "C" __global__ void __launch_bounds__(q4s::kThreads)
 }
 EIDOLA_KERNEL_META(eidola_qwen4_skinny_reordered, q4s::kThreads, 1, 1, q4s::kSmem, 1, 1, 1,
                    sizeof(Qw4SkinnyParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kMixerThreads)
+    eidola_qwen4_skinny_mixer(const __grid_constant__ Qw4MixerUpParams p) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  __shared__ uint16_t u[q4k::kMixerWarps][q4s::kCols][q4s::kRows];
+  q4s::mixer_up(p, threadIdx.x, static_cast<uint32_t>(__cvta_generic_to_shared(smem)), u);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_skinny_mixer, q4k::kMixerThreads, 1, 1, q4s::kMixerSmem, 1, 1, 1,
+                   sizeof(Qw4MixerUpParams));

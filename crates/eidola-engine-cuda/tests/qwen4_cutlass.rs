@@ -51,10 +51,10 @@ use eidola_engine_cuda::mimo::gemm_grouped::{
     GROUPED_KERNEL, Group, GroupArray, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
 };
 use eidola_engine_cuda::mimo::support::EXPERTS;
-use eidola_engine_cuda::qwen4::abi::SkinnyParams;
 use eidola_engine_cuda::qwen4::abi::{
     GatherGroupsParams, MoeGroupsParams, QuantGatherParams, STATUS_BAD_GROUPS,
 };
+use eidola_engine_cuda::qwen4::abi::{MixActParams, MixOutParams, MixerUpParams, SkinnyParams};
 use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_SWAP_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::{
     BF16_SPLITS, Bf16Route, EXPERT_ROW_ALIGN, ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind,
@@ -62,8 +62,8 @@ use eidola_engine_cuda::qwen4::cutlass::{
 };
 use eidola_engine_cuda::qwen4::executor::fast_bf16_forms;
 use eidola_engine_cuda::qwen4::kernels::{
-    NARROW_ROWS, Qwen4Moe, Qwen4Narrow, Qwen4Skinny, SKINNY_ROWS, moe_groups_grid,
-    quant_gather_grid, quant_gather_groups_grid,
+    MIXER_UP_ROWS, NARROW_ROWS, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny, SKINNY_ROWS,
+    moe_groups_grid, quant_gather_grid, quant_gather_groups_grid,
 };
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 use eidola_engine_model::qwen4::Qwen4Config;
@@ -1685,6 +1685,134 @@ fn skinny_gemm_equals_the_production_gemm() {
             "{arch:?}: {checked} skinny GEMM runs equal the production GEMM; \
              {reordered_differs} runs over a reordered K differ"
         );
+    }
+}
+
+/// The fused mixer up projection (`eidola_qwen4_skinny_mixer`) leaves the bytes of the
+/// three launches it replaces: the activations (`eidola_qwen4_mix_act`), the skinny GEMM
+/// of `W_up` and the block input (`eidola_qwen4_mix_out`). The released shape from the
+/// down projection's 16 partial sums at every row count it takes, the final mixer (no
+/// injection) from BF16 rows, and three streams of an odd width at rank 128.
+#[test]
+fn the_fused_mixer_equals_its_three_launches() {
+    let Some(su) = setup("the_fused_mixer_equals_its_three_launches") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    // (streams, hidden, rank, inject, splits; 0 for BF16 rows)
+    let shapes: [(u32, u32, u32, u32, u32); 3] = [
+        (4, 2048, 256, 4, 16),
+        (4, 2048, 256, 0, 0),
+        (3, 203, 128, 3, 0),
+    ];
+    for &arch in &su.archs {
+        let skinny =
+            Qwen4Skinny::from_module(module(gpu, &su.dir, Qwen4Skinny::IMAGE, arch)).unwrap();
+        let ops = Qwen4Ops::from_module(module(gpu, &su.dir, Qwen4Ops::IMAGE, arch)).unwrap();
+        let mut g = Lcg(0x31c);
+        let mut checked = 0usize;
+        for (streams, hidden, rank, inject, splits) in shapes {
+            let (sw, cols) = ((streams * hidden) as usize, (rank + inject) as usize);
+            let rmax = MIXER_UP_ROWS as usize;
+            let mut mem = Mem::new(gpu);
+            let w = bits(&g.bf16s(sw * rank as usize, 0.2));
+            let hn = bits(&g.bf16s(rmax * sw, 3.0));
+            let (_, w_at) = mem.put(&le(&w, u16::to_le_bytes));
+            let (_, hn_at) = mem.put(&le(&hn, u16::to_le_bytes));
+            let (x_at, parts_at) = if splits == 0 {
+                let x = bits(&g.bf16s(rmax * cols, 8.0));
+                (mem.put(&le(&x, u16::to_le_bytes)).1, 0)
+            } else {
+                let parts: Vec<f32> = (0..splits as usize * rmax * cols)
+                    .map(|_| g.f32() * 4.0)
+                    .collect();
+                (0, mem.put(&le(&parts, f32::to_le_bytes)).1)
+            };
+            for rows in 1..=MIXER_UP_ROWS {
+                let r = rows as usize;
+                let what =
+                    format!("{arch:?} mixer {streams}x{hidden} rank {rank}+{inject}: {rows} rows");
+                let act = |a, beta| MixActParams {
+                    x: x_at,
+                    parts: parts_at,
+                    a,
+                    beta,
+                    rows,
+                    rank,
+                    inject,
+                    streams,
+                    x_stride: if splits == 0 { rank + inject } else { 0 },
+                    a_stride: rank,
+                    beta_stride: inject,
+                    splits,
+                    part_rows: if splits == 0 { 0 } else { MIXER_UP_ROWS },
+                    reserved: 0,
+                };
+                let out = |u, x| MixOutParams {
+                    u,
+                    hn: hn_at,
+                    x,
+                    rows,
+                    streams,
+                    hidden,
+                    u_stride: streams * hidden,
+                    hn_stride: streams * hidden,
+                    x_stride: hidden,
+                };
+                let beta_bytes = (r * inject as usize * 2).max(2);
+                let x_bytes = r * hidden as usize * 2;
+                let (_, a_at) = mem.put(&vec![SENTINEL; r * rank as usize * 2]);
+                let (_, u_at) = mem.put(&vec![SENTINEL; r * sw * 2]);
+                let (beta_want, beta_want_at) = mem.put(&vec![SENTINEL; beta_bytes]);
+                let (x_want, x_want_at) = mem.put(&vec![SENTINEL; x_bytes]);
+                let (beta_got, beta_got_at) = mem.put(&vec![SENTINEL; beta_bytes]);
+                let (x_got, x_got_at) = mem.put(&vec![SENTINEL; x_bytes]);
+                let beta_of = |at| if inject > 0 { at } else { 0 };
+                // SAFETY: `rows` rows of every array, each its own buffer above.
+                unsafe {
+                    ops.mix_act(gpu, &act(a_at, beta_of(beta_want_at))).unwrap();
+                    skinny
+                        .skinny(
+                            gpu,
+                            &SkinnyParams {
+                                x: a_at,
+                                w: w_at,
+                                out: u_at,
+                                rows,
+                                n: streams * hidden,
+                                k: rank,
+                                splits: 1,
+                                out_f32: 0,
+                                reserved: 0,
+                            },
+                        )
+                        .unwrap();
+                    ops.mix_out(gpu, &out(u_at, x_want_at)).unwrap();
+                    skinny
+                        .mixer_up(
+                            gpu,
+                            &MixerUpParams {
+                                act: act(0, beta_of(beta_got_at)),
+                                out: out(0, x_got_at),
+                                w: w_at,
+                            },
+                        )
+                        .unwrap();
+                }
+                same(
+                    &format!("{what}: block input"),
+                    &mem.read(x_got),
+                    &mem.read(x_want),
+                );
+                same(
+                    &format!("{what}: β"),
+                    &mem.read(beta_got),
+                    &mem.read(beta_want),
+                );
+                checked += 1;
+            }
+        }
+        println!("{arch:?}: {checked} fused mixer runs equal the three launches");
     }
 }
 
