@@ -40,7 +40,10 @@
 //! - `q4_route`, `q4_moe_finalize`, `q4_index_score`, `q4_index_select`, `q4_list_pages`,
 //!   `q4_expert_gemm` and `q4_gemm_bf16` (each BF16 projection shape of a layer): Qwen4's
 //!   own kernels at 1, 64 and 256 rows (the GEMMs also others), each launch inside a
-//!   replayed graph ([`qwen4_kernels`]).
+//!   replayed graph ([`qwen4_kernels`]);
+//! - `q4_dn_in`, `q4_dn_out`: one DeltaNet layer's work before and after its recurrence,
+//!   in each profile's form, at 1, 64 and 256 decode rows, 64 rows of four positions, and
+//!   a 2,048-token step's eight prefill runs of 256 ([`dn_steps`]).
 //!
 //! Wall time of launches queued back to back, the stream drained before and after. The
 //! device is opened from the crate's root modules (`GpuMemory`, `DeltaNetKernels`,
@@ -52,7 +55,7 @@ use std::time::Instant;
 use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::secret::KvKey;
 use eidola_engine_cuda::deltanet::{
-    DeltaNetKernels, DnRecParams, DnSeq, KEY_DIM, OPS_IMAGE, REC_IMAGE,
+    DeltaNetKernels, DnPrepParams, DnRecParams, DnSeq, KEY_DIM, OPS_IMAGE, REC_IMAGE,
 };
 use eidola_engine_cuda::device::Gpu;
 use eidola_engine_cuda::fa2_d256::{
@@ -68,8 +71,10 @@ use eidola_engine_cuda::mimo::gemm_grouped::GroupArrays;
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen::abi::LinearParams;
 use eidola_engine_cuda::qwen::abi::WidenParams;
+use eidola_engine_cuda::qwen::abi::{COPY_BUFFERS, CopyGroup, CopyParams};
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen::kernels::QwenKernels;
+use eidola_engine_cuda::qwen4::abi::{DnInParams, DnNormParams, DnOutParams, DnRows};
 use eidola_engine_cuda::qwen4::abi::{
     DnWidenParams, GatherGroupsParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams,
     QuantGatherParams, RouteParams,
@@ -79,7 +84,7 @@ use eidola_engine_cuda::qwen4::cutlass::{
     ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind, bf16_route, groups_params,
 };
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
-use eidola_engine_cuda::qwen4::kernels::{NARROW_ROWS, Qwen4DnRec};
+use eidola_engine_cuda::qwen4::kernels::{NARROW_ROWS, Qwen4Dn, Qwen4DnRec};
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
 
@@ -152,6 +157,7 @@ fn main() {
     let dir = KernelDir::new(dir);
     launch_chain(&dir, if quick { 3 } else { 20 });
     qwen4_kernels(&dir, if quick { 3 } else { 20 });
+    dn_steps(&dir, if quick { 3 } else { 20 });
     gemm_chain(&dir, if quick { 3 } else { 20 });
     let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
     let ops = KernelModule::load(&gpu, &dir, OPS_IMAGE).unwrap_or_else(|e| fail(e));
@@ -1016,6 +1022,184 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
                 "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"instance\":\"{instance:?}\",\"rows\":{rows},\"order\":{order},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
                 w_bytes as f64 / 6.5e6
             );
+        }
+    }
+}
+
+/// One DeltaNet layer's work around its recurrence at the released shapes (16 key heads,
+/// 32 value heads of 128), laid out as a step lays it out: `runs` rows of `n` new
+/// positions each, every row's three convolution history rows from a state image and
+/// its new rows from the projection's BF16 output (12,352 wide), staged and prepared by
+/// `q4_dn_in`; then `q4_dn_out`'s gated norm of every new position (no state is kept, so
+/// no copies). Each form launched from its module (`"form"`: `exact`, `fast`), 20
+/// launches a replayed graph, the status checked after.
+fn dn_steps(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let dn = Qwen4Dn::load(gpu, dir).unwrap_or_else(|e| fail(e));
+    let ok = |r: eidola_engine_cuda::Result<()>| r.unwrap_or_else(|e| fail(e));
+    let (kh, vh) = DN_HEADS;
+    let (cd, vdim, ab) = (CONV_DIM, (vh * KEY_DIM) as usize, 2 * vh as usize);
+    let proj_n = cd + vdim + ab;
+    // The step's buffers' indices, as the executor's.
+    let (c_states, c_conv, c_new, pad) = (0u32, 3u32, 4u32, 7usize);
+    let (a_staged, a_new) = (1u32, 2u32);
+    for (runs, n) in [(1u32, 1u32), (64, 1), (256, 1), (64, 4), (8, 256)] {
+        let mut a = Arena {
+            d: &q4,
+            keep: Vec::new(),
+        };
+        let t = (runs * n) as usize;
+        let conv_rows = t + 3 * runs as usize;
+        let proj = a.noise(t * proj_n * 2, 51);
+        let states = a.noise(3 * runs as usize * cd * 4, 52);
+        let conv = a.zeroed(conv_rows * cd * 4);
+        let staged_ab = a.zeroed(t * ab * 4);
+        let pad_rows = 4usize;
+        let pad_at = a.zeroed(pad_rows * cd * 4);
+        let (mut conv_items, mut ab_items, mut window) = (Vec::new(), Vec::new(), Vec::new());
+        let mut cv = 0u32;
+        for r in 0..runs {
+            for j in 0..3 {
+                conv_items.push((c_states, 3 * r + j, c_conv, cv + j));
+            }
+            for j in 0..n {
+                conv_items.push((c_new, r * n + j, c_conv, cv + 3 + j));
+                ab_items.push((a_new, r * n + j, a_staged, r * n + j));
+                window.push(cv + j);
+            }
+            cv += 3 + n;
+        }
+        let mut group =
+            |items: &[(u32, u32, u32, u32)], width: usize, bufs: &[(usize, u64, u64)]| {
+                let col = |f: fn(&(u32, u32, u32, u32)) -> u32| {
+                    bytes_of(&items.iter().map(f).collect::<Vec<u32>>())
+                };
+                let mut g = CopyGroup {
+                    src_buf: a.put(&col(|x| x.0)),
+                    src_row: a.put(&col(|x| x.1)),
+                    dst_buf: a.put(&col(|x| x.2)),
+                    dst_row: a.put(&col(|x| x.3)),
+                    width: u32::try_from(width).unwrap_or_else(|_| fail("width")),
+                    items: u32::try_from(items.len()).unwrap_or_else(|_| fail("items")),
+                    ..CopyGroup::default()
+                };
+                for &(i, addr, rows) in bufs.iter().chain(&[(pad, pad_at, pad_rows as u64)]) {
+                    assert!(i < COPY_BUFFERS);
+                    g.buf[i] = addr;
+                    g.rows[i] = rows;
+                }
+                g
+            };
+        let t64 = t as u64;
+        let conv_g = group(
+            &conv_items,
+            cd,
+            &[
+                (c_states as usize, states, 3 * u64::from(runs)),
+                (c_conv as usize, conv, conv_rows as u64),
+                (c_new as usize, proj, t64),
+            ],
+        );
+        let ab_g = group(
+            &ab_items,
+            ab,
+            &[
+                (a_staged as usize, staged_ab, t64),
+                (a_new as usize, proj + ((cd + vdim) * 2) as u64, t64),
+            ],
+        );
+        let status = a.zeroed(4);
+        let o = a.noise(t * vdim * 4, 53);
+        let identity: Vec<u32> = (0..u32::try_from(t).unwrap_or(0)).collect();
+        let stride = u32::try_from(proj_n).unwrap_or_else(|_| fail("stride"));
+        let p_in = DnInParams {
+            prep: DnPrepParams {
+                conv_in: 0,
+                window: a.put(&bytes_of(&window)),
+                ab: 0,
+                conv_w: a.noise(cd * 4 * 4, 54),
+                exp_a_log: a.noise(vh as usize * 4, 55),
+                dt_bias: a.noise(vh as usize * 4, 56),
+                q: a.zeroed(t * (kh * KEY_DIM) as usize * 4),
+                k: a.zeroed(t * (kh * KEY_DIM) as usize * 4),
+                v: a.zeroed(t * vdim * 4),
+                beta: a.zeroed(t * vh as usize * 4),
+                alpha: a.zeroed(t * vh as usize * 4),
+                positions: u32::try_from(t).unwrap_or_else(|_| fail("positions")),
+                k_heads: kh,
+                v_heads: vh,
+                k_dim: KEY_DIM,
+                v_dim: KEY_DIM,
+                reserved: 0,
+            },
+            conv: DnRows {
+                g: conv_g,
+                half: c_new,
+                stride,
+                staged: c_conv,
+                reserved: 0,
+            },
+            ab: DnRows {
+                g: ab_g,
+                half: a_new,
+                stride,
+                staged: a_staged,
+                reserved: 0,
+            },
+            status,
+        };
+        let p_out = DnOutParams {
+            copy: CopyParams {
+                status,
+                ..CopyParams::default()
+            },
+            norm: DnNormParams {
+                o,
+                z: proj + (cd * 2) as u64,
+                weight: a.noise(vdim * 4, 57),
+                out: a.zeroed(t * vdim * 4),
+                rows: u32::try_from(t).unwrap_or_else(|_| fail("rows")),
+                v_heads: vh,
+                v_dim: KEY_DIM,
+                z_stride: stride,
+                eps: 1e-6,
+                reserved: 0,
+            },
+            o_rows: a.put(&bytes_of(&identity)),
+            o_count: t64,
+        };
+        for form in ["exact", "fast"] {
+            let fast = form == "fast";
+            // SAFETY: every array above at its step's counts; every item names a row of
+            // its buffer.
+            let us_in = replayed(&q4, it, 20, &mut |_| unsafe {
+                ok(if fast {
+                    dn.dn_in_fast(gpu, &p_in)
+                } else {
+                    dn.dn_in(gpu, &p_in)
+                });
+            });
+            // SAFETY: as above; `o_rows` names rows of `o`.
+            let us_out = replayed(&q4, it, 20, &mut |_| unsafe {
+                ok(if fast {
+                    dn.dn_out_fast(gpu, &p_out)
+                } else {
+                    dn.dn_out(gpu, &p_out)
+                });
+            });
+            let mut st = [0u8; 4];
+            // SAFETY: the status word.
+            ok(unsafe { q4.download(status, &mut st) });
+            if st != [0; 4] {
+                fail(format!("dn steps: status {:#x}", u32::from_le_bytes(st)));
+            }
+            for (bench, us) in [("q4_dn_in", us_in), ("q4_dn_out", us_out)] {
+                println!(
+                    "{{\"bench\":\"{bench}\",\"form\":\"{form}\",\"runs\":{runs},\"positions\":{n},\"rows\":{t},\"us\":{us:.2}}}"
+                );
+            }
         }
     }
 }
