@@ -36,8 +36,10 @@ void element_grid(uint32_t gx, uint32_t gy, uint32_t threads, F f) {
 
 // `eidola_qwen4_dn_rec`'s entry (`eidola_qwen4_dn_rec_reversed`'s with
 // `kReversed`): every thread's share of its column kept across the tokens,
-// the block's staged chunks between barriers, and a column's four threads
-// exchanging their partial sums as the device's shuffles do.
+// the block's staged chunks between barriers, a column's four threads
+// exchanging their partial sums as the device's shuffles do, and a position's
+// output taken with the next position's `r` (`dn_fma_out_decay`), the last
+// one's after the loop.
 template <bool kReversed>
 void host_dn_rec_fast(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
   constexpr uint32_t kT = qwk::kDnThreads;
@@ -46,16 +48,16 @@ void host_dn_rec_fast(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
   std::unique_ptr<float[]> st(new float[static_cast<size_t>(kT) * qwk::kDnPer]);
   std::unique_ptr<qwk::DnFetch[]> f(new qwk::DnFetch[kT]);
   float part[kT];
+  float out[kT];
   float x[qwk::kDnPer];
   // Steps 2 and 1 of every column's tree, then the +0 tail.
-  auto group_sum = [&]() {
+  auto group_sum = [&](float (&v)[kT]) {
     for (uint32_t w = 2; w > 0; w >>= 1) {
       float next[kT];
-      for (uint32_t t = kT; t-- > 0;)
-        next[t] = qwk::dn_tree_step(part[t], part[t ^ w], t % kG, w);
-      std::memcpy(part, next, sizeof part);
+      for (uint32_t t = kT; t-- > 0;) next[t] = qwk::dn_tree_step(v[t], v[t ^ w], t % kG, w);
+      std::memcpy(v, next, sizeof next);
     }
-    for (uint32_t t = kT; t-- > 0;) part[t] = part[t] + 0.0f;
+    for (uint32_t t = kT; t-- > 0;) v[t] = v[t] + 0.0f;
   };
   const uint32_t slices = qwk::dn_rec_slices(p->v_dim);
   for (uint32_t h = gy; h-- > 0;)
@@ -70,6 +72,13 @@ void host_dn_rec_fast(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
         qwk::dn_rec_stores(*p, s, 0, h, col(t), t % kG, &st[t * qwk::kDnPer]);
       }
       for (uint32_t t = kT; t-- > 0;) qwk::dn_rec_put(f[t], t, sh, 0);
+      // The position whose output is due, and where its query is staged.
+      bool due = false;
+      uint32_t due_b = 0, due_u = 0, due_at = 0;
+      auto emit = [&](const float (&o)[kT]) {
+        for (uint32_t t = kT; t-- > 0;)
+          if (t % kG == 0 && col(t) < p->v_dim) qwk::dn_rec_out(*p, s.first + due_at, h, col(t), o[t]);
+      };
       uint32_t b = 0;
       for (uint32_t base = 0; base < s.count; base += qwk::kDnChunk, b ^= 1) {
         const bool more = base + qwk::kDnChunk < s.count;
@@ -79,26 +88,30 @@ void host_dn_rec_fast(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
         const uint32_t n = s.count - base < qwk::kDnChunk ? s.count - base : qwk::kDnChunk;
         for (uint32_t u = 0; u < n; ++u) {
           const uint32_t i = base + u;
-          for (uint32_t t = kT; t-- > 0;) {
-            qwk::dn_row(sh.k[b][u][t % kG], x);
-            part[t] = q4k::dn_fma_decay<kReversed>(&st[t * qwk::kDnPer], x, sh.alpha[b][u]);
+          if (due) {
+            for (uint32_t t = kT; t-- > 0;)
+              q4k::dn_fma_out_decay<kReversed>(&st[t * qwk::kDnPer], sh.q[due_b][due_u][t % kG],
+                                               sh.k[b][u][t % kG], sh.alpha[b][u], out[t],
+                                               part[t]);
+            group_sum(out);
+            group_sum(part);
+            emit(out);
+          } else {
+            for (uint32_t t = kT; t-- > 0;) {
+              qwk::dn_row(sh.k[b][u][t % kG], x);
+              part[t] = q4k::dn_fma_decay<kReversed>(&st[t * qwk::kDnPer], x, sh.alpha[b][u]);
+            }
+            group_sum(part);
           }
-          group_sum();
           for (uint32_t t = kT; t-- > 0;) {
             qwk::dn_row(sh.k[b][u][t % kG], x);
             q4k::dn_fma_update(&st[t * qwk::kDnPer], x, sh.v[b][u][t / kG], sh.beta[b][u],
                                part[t]);
           }
-          if (i >= s.out_from) {
-            for (uint32_t t = kT; t-- > 0;) {
-              qwk::dn_row(sh.q[b][u][t % kG], x);
-              part[t] = q4k::dn_fma_partial<kReversed>(&st[t * qwk::kDnPer], x);
-            }
-            group_sum();
-            for (uint32_t t = kT; t-- > 0;)
-              if (t % kG == 0 && col(t) < p->v_dim)
-                qwk::dn_rec_out(*p, s.first + i, h, col(t), part[t]);
-          }
+          due = i >= s.out_from;
+          due_b = b;
+          due_u = u;
+          due_at = i;
           for (uint32_t t = kT; t-- > 0;)
             qwk::dn_rec_stores(*p, s, i + 1, h, col(t), t % kG, &st[t * qwk::kDnPer]);
         }
@@ -110,6 +123,14 @@ void host_dn_rec_fast(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
           garbage(&sh.beta[b ^ 1]);
           for (uint32_t t = kT; t-- > 0;) qwk::dn_rec_put(f[t], t, sh, b ^ 1);
         }
+      }
+      if (due) {
+        for (uint32_t t = kT; t-- > 0;) {
+          qwk::dn_row(sh.q[due_b][due_u][t % kG], x);
+          out[t] = q4k::dn_fma_partial<kReversed>(&st[t * qwk::kDnPer], x);
+        }
+        group_sum(out);
+        emit(out);
       }
     }
 }

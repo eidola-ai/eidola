@@ -64,6 +64,42 @@ DS_FN float dn_fma_decay(float* st, const float* k, float alpha) {
   return dn_fma_partial<kReversed>(st, k);
 }
 
+// The output partial of the position before (its query `q`, the state before
+// this position's decay) and this position's partial of `r` (its key `k`, the
+// state decayed by `alpha`), in one pass: each `dn_fma_partial`'s lanes in its
+// order, so that each equals `dn_fma_partial`'s and `dn_fma_decay`'s. The two
+// dots share no operation, so the general form takes a position's output with
+// the next position's `r` rather than after its own update.
+template <bool kReversed = false>
+DS_FN void dn_fma_out_decay(float* st, const float* q, const float* k, float alpha, float& out,
+                            float& r) {
+  constexpr uint32_t kTerms = qwk::kDnPer / 4;
+  float ao[4];
+  float ar[4];
+  QW_UNROLL
+  for (uint32_t a = 0; a < 4; ++a) {
+    ao[a] = 0.0f;
+    ar[a] = 0.0f;
+  }
+  QW_UNROLL
+  for (uint32_t s = 0; s < kTerms; ++s) {
+    const uint32_t m = kReversed ? kTerms - 1 - s : s;
+    float qv[4];
+    float kv[4];
+    qwk::dn_load4(q + 4 * m, qv);
+    qwk::dn_load4(k + 4 * m, kv);
+    QW_UNROLL
+    for (uint32_t a = 0; a < 4; ++a) {
+      float& v = st[4 * m + a];
+      ao[a] = dn_fma(v, qv[a], ao[a]);
+      v = v * alpha;
+      ar[a] = dn_fma(v, kv[a], ar[a]);
+    }
+  }
+  out = (ao[0] + ao[2]) + (ao[1] + ao[3]);
+  r = (ar[0] + ar[2]) + (ar[1] + ar[3]);
+}
+
 // `δ = (v_j − r)·β` and `S_ij ← fma(k_i, δ, S_ij)`.
 DS_FN void dn_fma_update(float* st, const float* k, float vj, float beta, float r) {
   const float delta = (vj - r) * beta;
