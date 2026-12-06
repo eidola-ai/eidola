@@ -20,15 +20,22 @@ DS_FN int32_t total_key(float x) {
 
 // ---- the router (`moe::route`) ----
 
-// A block a row, thread `t` its experts `t` and `t + kRouteThreads`.
-constexpr uint32_t kRouteThreads = 128;
-static_assert(2 * kRouteThreads >= QW4_EXPERTS_MAX, "two experts a thread");
+// A block a row, thread `t` expert `t`; the experts in groups of 32 for the
+// selection.
+constexpr uint32_t kRouteThreads = 256;
+constexpr uint32_t kRouteGroup = 32;
+constexpr uint32_t kRouteGroups = kRouteThreads / kRouteGroup;
+static_assert(kRouteThreads >= QW4_EXPERTS_MAX, "an expert a thread");
+static_assert(QW4_TOP_K_MAX <= kRouteGroup, "a group's candidates within it");
 
 struct RouteShared {
   float prob[QW4_EXPERTS_MAX];
   // Each expert's place in the selection order (`sort_key`).
   uint64_t sort[QW4_EXPERTS_MAX];
-  float m[kRouteThreads];
+  // Each group's candidates' keys and experts, by their rank in the group.
+  uint64_t cand[kRouteGroups * QW4_TOP_K_MAX];
+  uint32_t cand_e[kRouteGroups * QW4_TOP_K_MAX];
+  float m[16];
   float acc[16];
   float tail;
   float top[QW4_TOP_K_MAX];
@@ -44,44 +51,50 @@ DS_FN uint64_t sort_key(float prob, uint32_t e) {
   return (static_cast<uint64_t>(hi) << 32) | (0xffffffffu - e);
 }
 
-// Row `row`, one block, six phases. Each step is the serial router's, spread
-// over the block:
+// Row `row`, one block. Each step is the serial router's, spread over the
+// block:
 //
-// - the logits, and each thread's maximum of its experts';
-// - every thread the block's maximum from the threads' (in an order of its
-//   own: the maximum of a set is one value but for the sign of a zero, and
+// - the logits, and lane `j < 16` the maximum of the logits `≡ j (mod 16)`;
+// - every thread the block's maximum from the lanes' (in an order of its own:
+//   the maximum of a set is one value but for the sign of a zero, and
 //   `l − ±0` differs only at `l = −0`, where both exponentials are 1), then
-//   its experts' exponentials;
+//   its expert's exponential;
 // - the normaliser in the pinned order itself: lane `j < 16` summing the terms
 //   `≡ j (mod 16)`, one thread the tail;
 // - every thread the halving tree over the lanes (the same additions in the
-//   same order), the tail, and its experts' probabilities and sort keys;
-// - each expert's rank, the experts before it in the order the serial picks
-//   them in (`sort_key`), counted over every expert with no early exit, both
-//   of a thread's experts against each key read; the top `k` written;
+//   same order), the tail, and its expert's probability and sort key;
+// - each expert's rank among its group of 32 in the order the serial picks
+//   them in (`sort_key`), the group's first `k` its candidates: every expert
+//   of the top `k` is among its group's first `k`;
+// - each candidate's rank among the candidates, which for a candidate of the
+//   top `k` is its rank among every expert (each expert above it is of the
+//   top `k`, so a candidate), and for any other at least `k`; the top `k`
+//   written;
 // - thread `j < k` weight `j`.
 template <class P>
 DS_DEV void route_block(const Qw4RouteParams& p, uint32_t row, const P& par, RouteShared& sh) {
   if (row >= p.rows) return;
   const uint16_t* l = p.logits + static_cast<uint64_t>(row) * p.logits_stride;
   const uint32_t n = p.num_experts;
-  constexpr uint32_t T = kRouteThreads;
+  const uint32_t k = p.top_k;
+  const float neg_inf = ds::f32_from_bits(0xff800000u);
   par.run([&](uint32_t t) {
-    float m = ds::f32_from_bits(0xff800000u);
-    for (uint32_t e = t; e < n; e += T) {
-      sh.prob[e] = value(l[e]);
-      m = ds::max32(m, sh.prob[e]);
-    }
+    if (t < n) sh.prob[t] = value(l[t]);
+  });
+  par.run([&](uint32_t t) {
+    if (t >= 16) return;
+    float m = neg_inf;
+    for (uint32_t e = t; e < n; e += 16) m = ds::max32(m, sh.prob[e]);
     sh.m[t] = m;
   });
   par.run([&](uint32_t t) {
     float m4[4];
-    for (uint32_t c = 0; c < 4; ++c) m4[c] = ds::f32_from_bits(0xff800000u);
-    for (uint32_t u = 0; u < T; u += 4) {
+    for (uint32_t c = 0; c < 4; ++c) m4[c] = sh.m[c];
+    for (uint32_t u = 4; u < 16; u += 4) {
       for (uint32_t c = 0; c < 4; ++c) m4[c] = ds::max32(m4[c], sh.m[u + c]);
     }
     const float m = ds::max32(ds::max32(m4[0], m4[1]), ds::max32(m4[2], m4[3]));
-    for (uint32_t e = t; e < n; e += T) sh.prob[e] = ds::exp32(sh.prob[e] - m);
+    if (t < n) sh.prob[t] = ds::exp32(sh.prob[t] - m);
   });
   const uint32_t full = n & ~15u;
   par.run([&](uint32_t t) {
@@ -102,38 +115,46 @@ DS_DEV void route_block(const Qw4RouteParams& p, uint32_t row, const P& par, Rou
       for (uint32_t j = 0; j < w; ++j) acc[j] = acc[j] + acc[j + w];
     }
     const float s = acc[0] + sh.tail;
-    for (uint32_t e = t; e < n; e += T) {
-      sh.prob[e] = sh.prob[e] / s;
-      sh.sort[e] = sort_key(sh.prob[e], e);
+    if (t < n) {
+      sh.prob[t] = sh.prob[t] / s;
+      sh.sort[t] = sort_key(sh.prob[t], t);
+    }
+  });
+  par.run([&](uint32_t t) {
+    if (t >= n) return;
+    const uint64_t key = sh.sort[t];
+    const uint32_t g0 = t / kRouteGroup * kRouteGroup;
+    const uint32_t g1 = ds::min_u32(g0 + kRouteGroup, n);
+    uint32_t r = 0;
+    for (uint32_t f = g0; f < g1; ++f) r += sh.sort[f] > key ? 1u : 0u;
+    if (r < k) {
+      sh.cand[t / kRouteGroup * QW4_TOP_K_MAX + r] = key;
+      sh.cand_e[t / kRouteGroup * QW4_TOP_K_MAX + r] = t;
     }
   });
   int32_t* experts = p.experts + static_cast<uint64_t>(row) * p.top_k;
+  const uint32_t groups = (n + kRouteGroup - 1) / kRouteGroup;
   par.run([&](uint32_t t) {
-    // Experts `t` and `t + T`; an expert past `n` ranks nowhere (its key is the
-    // greatest, which no key exceeds, and it is not written).
-    const uint64_t none = ~static_cast<uint64_t>(0);
-    const uint64_t k0 = t < n ? sh.sort[t] : none;
-    const uint64_t k1 = t + T < n ? sh.sort[t + T] : none;
-    uint32_t r0 = 0;
-    uint32_t r1 = 0;
-    for (uint32_t f = 0; f < n; ++f) {
-      const uint64_t other = sh.sort[f];
-      r0 += other > k0 ? 1u : 0u;
-      r1 += other > k1 ? 1u : 0u;
+    // Candidate `t`: rank `t % k` of group `t / k`, which a group of fewer
+    // experts than `k` may not have.
+    const uint32_t g = t / k;
+    const uint32_t i = t % k;
+    if (g >= groups || g * kRouteGroup + i >= n) return;
+    const uint64_t key = sh.cand[g * QW4_TOP_K_MAX + i];
+    uint32_t r = 0;
+    for (uint32_t c = 0; c < groups; ++c) {
+      const uint32_t size = ds::min_u32(ds::min_u32(n - c * kRouteGroup, kRouteGroup), k);
+      for (uint32_t j = 0; j < size; ++j) r += sh.cand[c * QW4_TOP_K_MAX + j] > key ? 1u : 0u;
     }
-    if (t < n && r0 < p.top_k) {
-      sh.top[r0] = sh.prob[t];
-      experts[r0] = static_cast<int32_t>(t);
-    }
-    if (t + T < n && r1 < p.top_k) {
-      sh.top[r1] = sh.prob[t + T];
-      experts[r1] = static_cast<int32_t>(t + T);
+    if (r < k) {
+      sh.top[r] = sh.prob[sh.cand_e[g * QW4_TOP_K_MAX + i]];
+      experts[r] = static_cast<int32_t>(sh.cand_e[g * QW4_TOP_K_MAX + i]);
     }
   });
   par.run([&](uint32_t t) {
-    if (t >= p.top_k) return;
+    if (t >= k) return;
     float* weights = p.weights + static_cast<uint64_t>(row) * p.top_k;
-    const float d = p.norm_topk != 0 ? ds::pinned_sum(sh.top, p.top_k) : 1.0f;
+    const float d = p.norm_topk != 0 ? ds::pinned_sum(sh.top, k) : 1.0f;
     weights[t] = ds::bf16_round(p.norm_topk != 0 ? sh.top[t] / d : sh.top[t]);
   });
 }
@@ -268,80 +289,104 @@ DS_FN void lin8_expert_thread(const Qw4Lin8ExpertParams& p, uint32_t bx, uint32_
 
 // ---- the output and the combine (`moe::moe` steps 3 and 4, `mixer::combine`) ----
 
-// `ds::pinned_sum` of `k ≤ 16` terms held in registers: the 16 lanes only
-// when the terms fill them, else the tail alone, after +0.
-DS_FN float pinned_sum_16(const float (&x)[QW4_TOP_K_MAX], uint32_t k) {
-  static_assert(QW4_TOP_K_MAX == 16, "one chunk of the pinned order");
-  float acc[16];
-  for (uint32_t j = 0; j < 16; ++j) acc[j] = k == 16 ? 0.0f + x[j] : 0.0f;
-  for (uint32_t w = 8; w > 0; w >>= 1) {
-    for (uint32_t j = 0; j < w; ++j) acc[j] = acc[j] + acc[j + w];
-  }
-  float tail = 0.0f;
-  for (uint32_t j = 0; j < 16; ++j) {
-    if (k < 16 && j < k) tail = tail + x[j];
-  }
-  return acc[0] + tail;
-}
-
-// A block a row, its block output computed once and each stream combined
-// from it; the new rows of as many streams as `row` holds are staged at once,
-// their norms' lanes summed side by side.
+// A block a row's streams `≡ x (mod gx)`, for the grid's `(gx, rows)`: the
+// block output computed once a block, then each of its streams combined and
+// normalised in turn.
 constexpr uint32_t kFinalizeThreads = 512;
-constexpr uint32_t kFinalizeRow = 16384;
-static_assert(kFinalizeRow >= QW4_HIDDEN_MAX, "a stream's row");
+static_assert(QW4_TOP_K_MAX == 16, "a row's ranks one chunk of the pinned order");
 
 struct FinalizeShared {
-  int32_t src[QW4_TOP_K_MAX];
+  // Rank `j`'s row of the experts' outputs as an offset into `y`, row 0 for a
+  // rank past `k` or a pair out of range; whether the pair is in range.
+  uint64_t yoff[QW4_TOP_K_MAX];
+  uint32_t ok[QW4_TOP_K_MAX];
   float w[QW4_TOP_K_MAX];
   float sigma;
+  float beta[QW4_STREAMS_MAX];
   uint16_t y[QW4_HIDDEN_MAX];
-  uint16_t row[kFinalizeRow];
-  float lanes[QW4_STREAMS_MAX][16];
-  float tail[QW4_STREAMS_MAX];
-  float r[QW4_STREAMS_MAX];
+  // A stream's row of `h`, then its new row.
+  uint16_t row[QW4_HIDDEN_MAX];
+  float norm[QW4_HIDDEN_MAX];
+  float lanes[16];
+  float tail;
+  float r;
 };
 
-// Elements a thread of the finalize loads before it computes or stores any:
-// each of its phases reads global memory once, so a row costs one round trip a
-// phase rather than one an element (the compiler would otherwise order each
-// load after the previous element's store).
-constexpr uint32_t kFinalizeBatch = 16;
-// Elements whose experts' outputs a thread gathers ahead (a word per rank each).
+// Elements a thread loads before it stores any: each phase reads global memory
+// once, so a row costs one round trip a phase rather than one an element.
+constexpr uint32_t kFinalizeBatch = 8;
+static_assert(kFinalizeBatch * kFinalizeThreads >= QW4_HIDDEN_MAX, "a row in one batch");
+// Elements whose experts' outputs a thread gathers at once (a word per rank each).
 constexpr uint32_t kFinalizeTerms = 2;
 
-// Row `row`: `mix_in_block` of every stream with the block output the
-// experts', which is element `i`'s `bf16(Σ_j bf16(y_j · w_j))` (`pinned_sum`'s
-// order from +0) and `bf16(routed + bf16(σ · z))`.
+// Streams `x, x + gx, …` of row `row`: `mix_in_block` of each with the block
+// output the experts', which is element `i`'s `bf16(Σ_j bf16(y_j · w_j))`
+// (`pinned_sum`'s order from +0) and `bf16(routed + bf16(σ · z))`. The
+// experts' outputs are read four ranks at a time, a rank past `k` reading row
+// 0, whose value the sum skips.
 template <class P>
-DS_DEV void moe_finalize_block(const Qw4MoeFinalizeParams& p, uint32_t row, const P& par,
-                               FinalizeShared& sh) {
+DS_DEV void moe_finalize_block(const Qw4MoeFinalizeParams& p, uint32_t x, uint32_t gx,
+                               uint32_t row, const P& par, FinalizeShared& sh) {
   const uint32_t n = p.hidden;
   const uint32_t k = p.top_k;
   constexpr uint32_t T = kFinalizeThreads;
   const uint64_t pair0 = static_cast<uint64_t>(row) * k;
+  uint16_t* hrow = p.h + static_cast<uint64_t>(row) * p.h_stride;
+  // A stream's row of `h` and its norm's weights into `sh`.
+  const auto stage = [&](uint32_t t, uint32_t s) {
+    const uint16_t* h = hrow + static_cast<uint64_t>(s) * n;
+    const float* norm = p.norm + static_cast<uint64_t>(s) * n;
+    uint16_t hv[kFinalizeBatch];
+    float nv[kFinalizeBatch];
+    for (uint32_t b = 0; b < kFinalizeBatch; ++b) {
+      // Past the row a lane reloads the last element, and stores nothing.
+      const uint32_t i = ds::min_u32(t + b * T, n - 1);
+      hv[b] = h[i];
+      nv[b] = p.hn != nullptr ? norm[i] : 0.0f;
+    }
+    for (uint32_t b = 0; b < kFinalizeBatch; ++b) {
+      const uint32_t i = t + b * T;
+      if (i >= n) continue;
+      sh.row[i] = hv[b];
+      sh.norm[i] = nv[b];
+    }
+  };
   par.run([&](uint32_t t) {
-    if (t < k) {
-      sh.src[t] = p.row_of[pair0 + t];
-      sh.w[t] = p.weights[pair0 + t];
-      if (static_cast<uint32_t>(sh.src[t]) >= p.m_pad) ds::status_or(p.status, QW4_STATUS_BAD_PAIR);
+    if (t < QW4_TOP_K_MAX) {
+      const bool live = t < k;
+      const uint32_t src = live ? static_cast<uint32_t>(p.row_of[pair0 + t]) : 0;
+      if (live && src >= p.m_pad) ds::status_or(p.status, QW4_STATUS_BAD_PAIR);
+      const bool ok = live && src < p.m_pad;
+      sh.ok[t] = ok ? 1u : 0u;
+      sh.yoff[t] = static_cast<uint64_t>(ok ? src : 0) * p.y_stride;
+      sh.w[t] = live ? p.weights[pair0 + t] : 0.0f;
     } else if (t == QW4_TOP_K_MAX) {
       sh.sigma = ds::bf16_round(
           ds::sigmoid32(value(p.gate[static_cast<uint64_t>(row) * p.gate_stride])));
+    } else if (t < QW4_TOP_K_MAX + 1 + p.streams) {
+      const uint32_t s = t - QW4_TOP_K_MAX - 1;
+      sh.beta[s] = value(p.beta[static_cast<uint64_t>(row) * p.beta_stride + s]);
     }
+    if (x < p.streams) stage(t, x);
   });
   par.run([&](uint32_t t) {
     const uint16_t* z = p.z + static_cast<uint64_t>(row) * p.z_stride;
     for (uint32_t i0 = t; i0 < n; i0 += T * kFinalizeTerms) {
       uint16_t yv[kFinalizeTerms][QW4_TOP_K_MAX];
       uint16_t zv[kFinalizeTerms];
-      for (uint32_t b = 0; b < kFinalizeTerms; ++b) {
-        const uint32_t i = i0 + b * T;
-        if (i >= n) continue;
-        zv[b] = z[i];
-        for (uint32_t j = 0; j < QW4_TOP_K_MAX; ++j) {
-          const uint32_t src = j < k ? static_cast<uint32_t>(sh.src[j]) : p.m_pad;
-          yv[b][j] = src < p.m_pad ? p.y[static_cast<uint64_t>(src) * p.y_stride + i] : 0;
+      for (uint32_t b = 0; b < kFinalizeTerms; ++b) zv[b] = z[ds::min_u32(i0 + b * T, n - 1)];
+      for (uint32_t c = 0; c < QW4_TOP_K_MAX; c += 4) {
+        if (c != 0 && c >= k) {
+          for (uint32_t j = c; j < c + 4; ++j) {
+            for (uint32_t b = 0; b < kFinalizeTerms; ++b) yv[b][j] = 0;
+          }
+          continue;
+        }
+        for (uint32_t j = c; j < c + 4; ++j) {
+          const uint16_t* y = p.y + sh.yoff[j];
+          for (uint32_t b = 0; b < kFinalizeTerms; ++b) {
+            yv[b][j] = y[ds::min_u32(i0 + b * T, n - 1)];
+          }
         }
       }
       for (uint32_t b = 0; b < kFinalizeTerms; ++b) {
@@ -349,61 +394,43 @@ DS_DEV void moe_finalize_block(const Qw4MoeFinalizeParams& p, uint32_t row, cons
         if (i >= n) continue;
         float terms[QW4_TOP_K_MAX];
         for (uint32_t j = 0; j < QW4_TOP_K_MAX; ++j) {
-          terms[j] = j < k ? ds::bf16_round(value(yv[b][j]) * sh.w[j]) : 0.0f;
+          const float y = sh.ok[j] != 0 ? value(yv[b][j]) : 0.0f;
+          terms[j] = j < k ? ds::bf16_round(y * sh.w[j]) : 0.0f;
         }
         const float routed = ds::bf16_round(pinned_sum_16(terms, k));
         sh.y[i] = store(ds::bf16_round(routed + ds::bf16_round(sh.sigma * value(zv[b]))));
       }
     }
   });
-  const uint32_t group = ds::min_u32(p.streams, kFinalizeRow / n);
-  for (uint32_t s0 = 0; s0 < p.streams; s0 += group) {
-    const uint32_t g = ds::min_u32(group, p.streams - s0);
-    const uint64_t w0 = static_cast<uint64_t>(s0) * n;
+  for (uint32_t s = x; s < p.streams; s += gx) {
+    if (s != x) par.run([&](uint32_t t) { stage(t, s); });
     par.run([&](uint32_t t) {
-      uint16_t* h = p.h + static_cast<uint64_t>(row) * p.h_stride + w0;
-      const uint16_t* beta = p.beta + static_cast<uint64_t>(row) * p.beta_stride + s0;
-      for (uint32_t x0 = t; x0 < g * n; x0 += T * kFinalizeBatch) {
-        // Past the streams a lane reloads the last element, and stores nothing.
-        uint16_t hv[kFinalizeBatch];
-        uint16_t bv[kFinalizeBatch];
-        for (uint32_t b = 0; b < kFinalizeBatch; ++b) {
-          const uint32_t x = ds::min_u32(x0 + b * T, g * n - 1);
-          hv[b] = h[x];
-          bv[b] = beta[x / n];
-        }
-        for (uint32_t b = 0; b < kFinalizeBatch; ++b) {
-          const uint32_t x = x0 + b * T;
-          if (x >= g * n) continue;
-          const float y = value(sh.y[x % n]);
-          const uint16_t v = store(ds::bf16_round(value(hv[b]) + ds::bf16_round(y * value(bv[b]))));
-          h[x] = v;
-          sh.row[x] = v;
-        }
+      const float beta = sh.beta[s];
+      for (uint32_t i = t; i < n; i += T) {
+        sh.row[i] =
+            store(ds::bf16_round(value(sh.row[i]) + ds::bf16_round(value(sh.y[i]) * beta)));
       }
     });
-    if (p.hn == nullptr) continue;
-    par.run([&](uint32_t t) {
-      if (t < 16 * g) {
-        sh.lanes[t / 16][t % 16] = unit_lane(sh.row + (t / 16) * n, n, t % 16, true);
-      } else if (t < 17 * g) {
-        sh.tail[t - 16 * g] = unit_tail(sh.row + (t - 16 * g) * n, n, true);
-      }
-    });
-    par.run([&](uint32_t t) {
-      if (t < g) sh.r[t] = ds::rms_factor(unit_reduce(sh.lanes[t], sh.tail[t]), n, p.eps);
-    });
-    par.run([&](uint32_t t) {
-      uint16_t* hn = p.hn + static_cast<uint64_t>(row) * p.hn_stride + w0;
-      for (uint32_t x0 = t; x0 < g * n; x0 += T * kFinalizeBatch) {
-        float nv[kFinalizeBatch];
-        for (uint32_t b = 0; b < kFinalizeBatch; ++b) {
-          nv[b] = p.norm[w0 + ds::min_u32(x0 + b * T, g * n - 1)];
+    if (p.hn != nullptr) {
+      par.run([&](uint32_t t) {
+        if (t < 16) {
+          sh.lanes[t] = unit_lane(sh.row, n, t, true);
+        } else if (t == 16) {
+          sh.tail = unit_tail(sh.row, n, true);
         }
-        for (uint32_t b = 0; b < kFinalizeBatch; ++b) {
-          const uint32_t x = x0 + b * T;
-          if (x < g * n) hn[x] = store(ds::rms_element(value(sh.row[x]), sh.r[x / n], nv[b]));
-        }
+      });
+      par.run([&](uint32_t t) {
+        if (t == 0) sh.r = ds::rms_factor(unit_reduce(sh.lanes, sh.tail), n, p.eps);
+      });
+    }
+    par.run([&](uint32_t t) {
+      uint16_t* h = hrow + static_cast<uint64_t>(s) * n;
+      uint16_t* hn = p.hn != nullptr
+                         ? p.hn + static_cast<uint64_t>(row) * p.hn_stride + static_cast<uint64_t>(s) * n
+                         : nullptr;
+      for (uint32_t i = t; i < n; i += T) {
+        h[i] = sh.row[i];
+        if (hn != nullptr) hn[i] = store(ds::rms_element(value(sh.row[i]), sh.r, sh.norm[i]));
       }
     });
   }

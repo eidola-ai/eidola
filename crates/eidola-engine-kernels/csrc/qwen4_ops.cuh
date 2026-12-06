@@ -27,6 +27,21 @@ constexpr uint32_t kUnitThreads = 256;
 DS_FN uint16_t store(float x) { return ds::bf16_store(x); }
 DS_FN float value(uint16_t b) { return ds::bf16_value(b); }
 
+// `ds::pinned_sum` of `k ≤ 16` terms held in registers: the 16 lanes only
+// when the terms fill them, else the tail alone, after +0.
+DS_FN float pinned_sum_16(const float (&x)[16], uint32_t k) {
+  float acc[16];
+  for (uint32_t j = 0; j < 16; ++j) acc[j] = k == 16 ? 0.0f + x[j] : 0.0f;
+  for (uint32_t w = 8; w > 0; w >>= 1) {
+    for (uint32_t j = 0; j < w; ++j) acc[j] = acc[j] + acc[j + w];
+  }
+  float tail = 0.0f;
+  for (uint32_t j = 0; j < 16; ++j) {
+    if (k < 16 && j < k) tail = tail + x[j];
+  }
+  return acc[0] + tail;
+}
+
 // A staged unit's sums in the pinned order (`tensor::dot` of the unit with
 // itself, `numeric::pinned_sum`): lane `l < 16` adds the terms `i ≡ l (mod 16)`
 // of the full 16-wide chunks from +0 in ascending `i`; the tail is added from

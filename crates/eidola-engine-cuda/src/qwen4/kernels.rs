@@ -227,7 +227,7 @@ const EXPERT_PAIRS: u32 = 8;
 const BLOCK: u32 = 128;
 
 /// Threads of the router's block, a row's.
-const ROUTE_THREADS: u32 = 128;
+const ROUTE_THREADS: u32 = 256;
 
 pub fn route_grid(p: &RouteParams) -> Result<[u32; 3]> {
     ensure(
@@ -369,8 +369,12 @@ pub fn quant_gather_groups_grid(p: &GatherGroupsParams) -> Result<[u32; 3]> {
     Ok([x, 1, 1])
 }
 
-/// Threads of the MoE finalize's block, a row's (`kFinalizeThreads`).
+/// Threads of the MoE finalize's block (`kFinalizeThreads`).
 const FINALIZE_THREADS: u32 = 512;
+/// Blocks the MoE finalize's grid reaches by splitting each row's streams over
+/// its x: each block computes the row's block output, so a split buys latency
+/// with arithmetic, worth it only while the grid is short of the device.
+const FINALIZE_BLOCKS: u32 = 128;
 
 pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     ensure(
@@ -403,7 +407,10 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
             "moe finalize: norm",
         )?;
     }
-    rows_grid(1, p.rows)
+    rows_grid(
+        (FINALIZE_BLOCKS / p.rows.max(1)).clamp(1, p.streams),
+        p.rows,
+    )
 }
 
 /// Threads of the indexer's selection block (`kSelectThreads`).
@@ -1137,6 +1144,37 @@ mod tests {
             })
             .is_err()
         );
+        let finalize = MoeFinalizeParams {
+            h: 1,
+            y: 2,
+            row_of: 3,
+            weights: 4,
+            z: 5,
+            gate: 6,
+            beta: 7,
+            norm: 8,
+            hn: 9,
+            status: 10,
+            rows: 1,
+            streams: 4,
+            hidden: 2048,
+            top_k: 8,
+            h_stride: 8192,
+            y_stride: 2048,
+            z_stride: 2048,
+            gate_stride: 1,
+            beta_stride: 4,
+            hn_stride: 8192,
+            m_pad: 128,
+            eps: 1e-6,
+        };
+        // A row's streams split over blocks while the grid is short of 128.
+        for (rows, x) in [(1, 4), (32, 4), (40, 3), (64, 2), (65, 1), (256, 1)] {
+            assert_eq!(
+                moe_finalize_grid(&MoeFinalizeParams { rows, ..finalize }).unwrap(),
+                [x, rows, 1]
+            );
+        }
         let expert = Lin8ExpertParams {
             a: 1,
             a_scales: 2,

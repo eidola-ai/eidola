@@ -139,12 +139,14 @@ void qwen4_host_lin8_expert(const Qw4Lin8ExpertParams* p, uint32_t gx, uint32_t 
                [&](uint32_t x, uint32_t y, uint32_t t) { q4k::lin8_expert_thread(*p, x, y, t); });
 }
 
-void qwen4_host_moe_finalize(const Qw4MoeFinalizeParams* p, uint32_t, uint32_t gy) {
+void qwen4_host_moe_finalize(const Qw4MoeFinalizeParams* p, uint32_t gx, uint32_t gy) {
   auto sh = std::make_unique<q4k::FinalizeShared>();
   const ds::Par par{q4k::kFinalizeThreads, true};
   for (uint32_t y = gy; y-- > 0;) {
-    garbage(sh.get());
-    q4k::moe_finalize_block(*p, y, par, *sh);
+    for (uint32_t x = gx; x-- > 0;) {
+      garbage(sh.get());
+      q4k::moe_finalize_block(*p, x, gx, y, par, *sh);
+    }
   }
 }
 
