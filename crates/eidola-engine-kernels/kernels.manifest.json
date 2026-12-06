@@ -270,11 +270,11 @@
     },
     {
       "path": "csrc/qwen4_moe.cu",
-      "sha256": "0b1c1fc144c4f58fafc018538898f7c34c09694d5f774d53f3c770f43eb2485e"
+      "sha256": "b3e76353f123ea2a0932ee1303175b8b9ddfedbbdb9e03099a9d3d81e66b2794"
     },
     {
       "path": "csrc/qwen4_moe.cuh",
-      "sha256": "d03774bd906d34dd9fa128ccb34f888b723302edf576a09e0090e08eceff518a"
+      "sha256": "8bd9d86509a17c6f8fd70603122aad49845e33aa62566eede1ce6af9d3b56255"
     },
     {
       "path": "csrc/qwen4_moe_abi.cuh",
@@ -282,11 +282,11 @@
     },
     {
       "path": "csrc/qwen4_moe_narrow.cu",
-      "sha256": "a459c63a8476b56288c95df2de76d54daa8608771ae55d2a786be5f11dd17a2c"
+      "sha256": "47fa571477392c8c684df35b8cb134c9419b7416ce7898e3b91f8c972e1e0385"
     },
     {
       "path": "csrc/qwen4_narrow_abi.cuh",
-      "sha256": "8814b0cb5c5071e8b718b67e5a79cd58f7eff306c363b0ce0685a7e65562e40e"
+      "sha256": "84e613e6589d9f8874b360e1b4c63df7d986e0f9aaf34d3790dd60103ce4dc1c"
     },
     {
       "path": "csrc/qwen4_ops.cu",
@@ -294,7 +294,7 @@
     },
     {
       "path": "csrc/qwen4_ops.cuh",
-      "sha256": "1aaac11a644c1fee9a6a9731445781632505c38f9847e06c7c38100f83f38a9e"
+      "sha256": "c5701cd551fd9c9f3c2b7d9a8270bea511ded0e7a441d6686f727e46c035b584"
     },
     {
       "path": "csrc/qwen4_pdl.cuh",
@@ -3967,8 +3967,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100a.cubin",
-      "sha256": "3a965cc25ea9c6247b12038ba59fcd0b6bf897a84e6a3c7667765c664486ba8a",
-      "size": 248840,
+      "sha256": "b0ded99a20ade61a36a66f5d9217441398756218dd7d092d2971a2878e248c98",
+      "size": 221856,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -4023,8 +4023,8 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 834,
-        "sass_fma": 271
+        "ptx_rounded": 726,
+        "sass_fma": 251
       }
     },
     {
@@ -4033,8 +4033,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100f.cubin",
-      "sha256": "db65d6a6576a6f3ade193b2bc87050921a24856610e009e1171330d94f3b5f8f",
-      "size": 248840,
+      "sha256": "e795972b3cde95866ef0671046c933d0900949a15d0bd8ef3b394f18f577181a",
+      "size": 221856,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -4089,8 +4089,8 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 834,
-        "sass_fma": 271
+        "ptx_rounded": 726,
+        "sass_fma": 251
       }
     },
     {
@@ -4099,8 +4099,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_103a.cubin",
-      "sha256": "13dd5ef5ffbce1f25549b805c0ace6cdada0e30bfe6a7ba7e01b27c5e8eea2a8",
-      "size": 274664,
+      "sha256": "98349b4ec8ebe14f46c912a62f9de8f3d40ee29224b2319f59202c1d429738e2",
+      "size": 242320,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -4155,8 +4155,8 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 834,
-        "sass_fma": 271
+        "ptx_rounded": 726,
+        "sass_fma": 251
       }
     },
     {
@@ -4165,8 +4165,8 @@
       "source": "csrc/qwen4_moe_narrow.cu",
       "profile": "cutlass_pdl",
       "file": "cubin/qwen4_moe_narrow.sm_100a.cubin",
-      "sha256": "20cee310379149892db1cd077c851135edc5241c49f83133c949da6296da22af",
-      "size": 125200,
+      "sha256": "ac688ca0491ece68187e27e3e13c9493dd7a32facbc309b1054368e6fb1d5659",
+      "size": 186744,
       "entries": [
         {
           "symbol": "eidola_qwen4_moe_narrow",
@@ -4191,8 +4191,8 @@
       ],
       "mma_sass": {
         "UTCATOMSWS": 9,
-        "UTCBAR": 6,
-        "UTCQMMA": 48
+        "UTCBAR": 12,
+        "UTCQMMA": 72
       },
       "grid_sass": {
         "ACQBULK": 3,
@@ -4205,8 +4205,8 @@
       "source": "csrc/qwen4_moe_narrow.cu",
       "profile": "cutlass_pdl",
       "file": "cubin/qwen4_moe_narrow.sm_100f.cubin",
-      "sha256": "a53b922ea03422f2ee8cfe69de6e734fd37b71aa546f0928b15592740e7e92b1",
-      "size": 125200,
+      "sha256": "d600205b54b7ff4a1dae1bcdb8df9afb0036d03eaabd3e1f75745e8f4a29f6e4",
+      "size": 186744,
       "entries": [
         {
           "symbol": "eidola_qwen4_moe_narrow",
@@ -4231,8 +4231,8 @@
       ],
       "mma_sass": {
         "UTCATOMSWS": 9,
-        "UTCBAR": 6,
-        "UTCQMMA": 48
+        "UTCBAR": 12,
+        "UTCQMMA": 72
       },
       "grid_sass": {
         "ACQBULK": 3,
@@ -4245,8 +4245,8 @@
       "source": "csrc/qwen4_moe_narrow.cu",
       "profile": "cutlass_pdl",
       "file": "cubin/qwen4_moe_narrow.sm_103a.cubin",
-      "sha256": "4bdc5a30f72224d0fc3baa4f2c4781f8cdd0d19448df911d229e39f55006746e",
-      "size": 125200,
+      "sha256": "19817ea78d05c06ffc83e48050ea86847e7764e2eab6ea4ecd023c8fb4e151a6",
+      "size": 186744,
       "entries": [
         {
           "symbol": "eidola_qwen4_moe_narrow",
@@ -4271,8 +4271,8 @@
       ],
       "mma_sass": {
         "UTCATOMSWS": 9,
-        "UTCBAR": 6,
-        "UTCQMMA": 48
+        "UTCBAR": 12,
+        "UTCQMMA": 72
       },
       "grid_sass": {
         "ACQBULK": 3,
@@ -5773,8 +5773,8 @@
     {
       "name": "qwen4_moe",
       "file": "fatbin/qwen4_moe.fatbin",
-      "sha256": "899c3558280569c65a6bde503421c87b69559f69395f16cd6c34f3dbb5a54449",
-      "size": 523736,
+      "sha256": "1220a423b5101f0147deb89a976c3a6d9a84962dfb886be6e521f5e622b02e21",
+      "size": 464408,
       "archs": [
         "sm_100a",
         "sm_103a"
@@ -5783,8 +5783,8 @@
     {
       "name": "qwen4_moe_narrow",
       "file": "fatbin/qwen4_moe_narrow.fatbin",
-      "sha256": "8f0c0f15fc490e5199b6bc2ca1baac649faa7790966ff37648244e4c6619ea89",
-      "size": 250632,
+      "sha256": "7a8da606e7e14b910fb7d73d9226f00a856383684b2c74f036489ee2ec541f9a",
+      "size": 373720,
       "archs": [
         "sm_100a",
         "sm_103a"
