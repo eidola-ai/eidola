@@ -27,6 +27,29 @@ constexpr uint32_t kUnitThreads = 256;
 DS_FN uint16_t store(float x) { return ds::bf16_store(x); }
 DS_FN float value(uint16_t b) { return ds::bf16_value(b); }
 
+// ---- BF16 rounding in one conversion (`round_bf16`) ----
+//
+// `ds::bf16_round` on the device in one `cvt.rn.bf16.f32` in place of its six
+// integer instructions. Both round to nearest, ties to even, subnormals kept,
+// overflow to infinity; a NaN stays a NaN (the conversion's is canonical,
+// `ds::bf16_round`'s keeps its payload's high bits), and every store writes a
+// NaN as 0x7fc0. `qwen4_fn_probe.cu` checks the two equal on the device over
+// all 2³² inputs, NaN as a class. The host takes `ds::bf16_round`.
+DS_FN float round_bf16(float x) {
+#if defined(__CUDA_ARCH__)
+  uint16_t b;
+  asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(b) : "f"(x));
+  return __uint_as_float(static_cast<uint32_t>(b) << 16);
+#else
+  return ds::bf16_round(x);
+#endif
+}
+
+// `ds::rms_element` with `round_bf16`.
+DS_FN float rms_element_bf16(float x, float factor, float weight) {
+  return round_bf16(weight * (x * factor));
+}
+
 // ---- the logistic functions' BF16 results (`sigmoid_r`, `silu_r`, `mul_sigmoid_r`) ----
 //
 // `bf16(sigmoid32(x))`, `bf16(silu32(x))` and `bf16(n · sigmoid32(z))` of

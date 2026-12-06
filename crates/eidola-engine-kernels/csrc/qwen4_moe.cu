@@ -20,8 +20,8 @@
 //   128-block), numbered pair by pair.
 // - `eidola_qwen4_lin8_expert`: (n / 128, ⌈pairs / 8⌉), a thread an output of
 //   eight pairs.
-// - `eidola_qwen4_moe_finalize`: (1 .. streams, rows), a block of 512 a row's
-//   streams `≡ x` modulo the grid's x.
+// - `eidola_qwen4_moe_finalize`: (4, rows), a cluster of four blocks of 256 a
+//   row, block `x` its streams `≡ x (mod 4)`.
 // - `eidola_qwen4_moe_finalize_rows`: rows, a block of 128 a row, all its
 //   streams: `eidola_qwen4_moe_finalize`'s bits, the form for many rows.
 // - `eidola_qwen4_moe_groups`: (⌈experts / 128⌉, gemms), a thread an expert
@@ -34,9 +34,13 @@
 // logistic functions' f32 path (`sigmoid_r` in `qwen4_ops.cuh`), for the fast
 // profile.
 
+#include <cooperative_groups.h>
+
 #include "eidola_kernel.cuh"
 #include "qwen4_pdl.cuh"
 #include "qwen4_moe.cuh"
+
+namespace cg = cooperative_groups;
 
 namespace {
 constexpr uint32_t kWarps = q4k::kBlockThreads / q4k::kWarp;
@@ -127,14 +131,25 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
 EIDOLA_KERNEL_META(eidola_qwen4_lin8_expert, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4Lin8ExpertParams));
 
-// Two blocks a multiprocessor (64 registers a thread).
-extern "C" __global__ void __launch_bounds__(q4k::kFinalizeThreads, 2)
+// A cluster of four a row (`q4k::kFinalizeCluster`), the launch contract's.
+extern "C" __global__ void __launch_bounds__(q4k::kFinalizeThreads)
     eidola_qwen4_moe_finalize(const __grid_constant__ Qw4MoeFinalizeParams p) {
   q4k::pdl_enter();
   __shared__ q4k::FinalizeShared sh;
-  q4k::moe_finalize_block(p, blockIdx.x, gridDim.x, blockIdx.y, ds::Par{}, sh);
+  cg::cluster_group cluster = cg::this_cluster();
+  const uint32_t x = cluster.block_rank();
+  q4k::finalize_cluster_gather(p, blockIdx.y, x, ds::Par{}, sh);
+  cluster.sync();
+  const uint16_t* part[q4k::kFinalizeCluster];
+  for (uint32_t r = 0; r < q4k::kFinalizeCluster; ++r) part[r] = cluster.map_shared_rank(sh.y, r);
+  q4k::finalize_cluster_copy(p, x, ds::Par{}, sh, part);
+  // The parts are read; the cluster waits on this before any block exits.
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+  q4k::finalize_cluster_streams(p, blockIdx.y, x, ds::Par{}, sh);
+  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
-EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize, q4k::kFinalizeThreads, 1, 1, 0, 1, 1, 1,
+EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize, q4k::kFinalizeThreads, 1, 1, 0,
+                   q4k::kFinalizeCluster, 1, 1,
                    sizeof(Qw4MoeFinalizeParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kFinalizeRowsThreads)

@@ -54,7 +54,9 @@ use eidola_engine_cuda::mimo::support::EXPERTS;
 use eidola_engine_cuda::qwen4::abi::{
     GatherGroupsParams, MoeGroupsParams, QuantGatherParams, STATUS_BAD_GROUPS,
 };
-use eidola_engine_cuda::qwen4::abi::{MixActParams, MixOutParams, MixerUpParams, SkinnyParams};
+use eidola_engine_cuda::qwen4::abi::{
+    MixActParams, MixOutParams, MixerUpParams, RouteParams, SkinnyParams, SkinnyRouteParams,
+};
 use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_SWAP_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::{
     BF16_SPLITS, Bf16Route, EXPERT_ROW_ALIGN, ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind,
@@ -1253,7 +1255,8 @@ fn narrow_expert_gemm_equals_the_grouped_gemm() {
                         match entry {
                             0 => narrow.narrow(gpu, &p),
                             1 => narrow.narrow_unfused(gpu, &p),
-                            _ => narrow.narrow_reversed(gpu, &p),
+                            2 => narrow.narrow_reversed(gpu, &p),
+                            _ => narrow.narrow_poisoned_hint(gpu, &p),
                         }
                     }
                     .unwrap();
@@ -1262,6 +1265,8 @@ fn narrow_expert_gemm_equals_the_grouped_gemm() {
                 let got = run(0);
                 let unfused = run(1);
                 let reversed = run(2);
+                // Any placement read before the wait changes only what is prefetched.
+                let poisoned = run(3);
                 let want = mem.read(ref_i);
                 same(
                     &format!(
@@ -1269,6 +1274,11 @@ fn narrow_expert_gemm_equals_the_grouped_gemm() {
                          counts {counts:?}"
                     ),
                     &got,
+                    &want,
+                );
+                same(
+                    &format!("{arch:?} narrow with a poisoned hint, counts {counts:?}"),
+                    &poisoned,
                     &want,
                 );
                 assert_eq!(mem.read(status_i), [0u8; 4], "{arch:?} status");
@@ -1685,6 +1695,108 @@ fn skinny_gemm_equals_the_production_gemm() {
             "{arch:?}: {checked} skinny GEMM runs equal the production GEMM; \
              {reordered_differs} runs over a reordered K differ"
         );
+    }
+}
+
+/// The fused router (`eidola_qwen4_skinny_route`) leaves the bytes of the two launches it
+/// replaces, the skinny GEMM of the logits and the router (`eidola_qwen4_route`): logits,
+/// experts and weights, at every row count it takes, over the released router's shape
+/// and two others of fewer blocks and experts. One count word serves every launch, with
+/// launches it refuses between them (nothing launched): each launch finds it zero and
+/// leaves it zero, whatever its grid.
+#[test]
+fn the_fused_router_equals_its_two_launches() {
+    let Some(su) = setup("the_fused_router_equals_its_two_launches") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    // (n, k, experts, top_k, norm_topk)
+    let shapes: [(u32, u32, u32, u32, u32); 3] = [
+        (256 + 2 * 512 + 1, 2048, 256, 8, 1),
+        (200, 256, 128, 4, 0),
+        (64, 128, 64, 16, 1),
+    ];
+    for &arch in &su.archs {
+        let skinny =
+            Qwen4Skinny::from_module(module(gpu, &su.dir, Qwen4Skinny::IMAGE, arch)).unwrap();
+        let moe = Qwen4Moe::from_module(module(gpu, &su.dir, Qwen4Moe::IMAGE, arch)).unwrap();
+        let mut g = Lcg(0x7a3);
+        let mut mem = Mem::new(gpu);
+        let (done_i, done) = mem.put(&[0u8; 4]);
+        let mut checked = 0usize;
+        for (n, k, experts, top_k, norm_topk) in shapes {
+            let (nu, ku) = (n as usize, k as usize);
+            let rows_max = SKINNY_ROWS as usize;
+            let x = bits(&g.bf16s(rows_max * ku, 2.0));
+            let w = bits(&g.bf16s(nu * ku, 0.05));
+            let (_, x_addr) = mem.put(&le(&x, u16::to_le_bytes));
+            let (_, w_addr) = mem.put(&le(&w, u16::to_le_bytes));
+            for rows in 1..=SKINNY_ROWS {
+                let what = format!("{arch:?} fused router {n}x{k}, {experts} experts: {rows} rows");
+                let ru = rows as usize;
+                let tk = top_k as usize;
+                let mut bufs = || {
+                    let logits = mem.put(&vec![SENTINEL; ru * nu * 2]);
+                    let experts = mem.put(&vec![SENTINEL; ru * tk * 4]);
+                    let weights = mem.put(&vec![SENTINEL; ru * tk * 4]);
+                    [logits, experts, weights]
+                };
+                let want = bufs();
+                let got = bufs();
+                let gemm = |out| SkinnyParams {
+                    x: x_addr,
+                    w: w_addr,
+                    out,
+                    rows,
+                    n,
+                    k,
+                    splits: 1,
+                    out_f32: 0,
+                    reserved: 0,
+                };
+                let route = |b: &[(usize, u64); 3]| RouteParams {
+                    logits: b[0].1,
+                    experts: b[1].1,
+                    weights: b[2].1,
+                    rows,
+                    num_experts: experts,
+                    top_k,
+                    logits_stride: n,
+                    norm_topk,
+                    reserved: 0,
+                };
+                let fused = SkinnyRouteParams {
+                    gemm: gemm(got[0].1),
+                    route: route(&got),
+                    done,
+                    reserved: 0,
+                };
+                // Refused, so launching nothing: the count is untouched.
+                let refused = SkinnyRouteParams {
+                    route: RouteParams {
+                        logits_stride: n + 8,
+                        ..fused.route
+                    },
+                    ..fused
+                };
+                // SAFETY: `rows` rows of `x`, the weight, and this case's outputs.
+                unsafe {
+                    skinny.skinny(gpu, &gemm(want[0].1)).unwrap();
+                    moe.route(gpu, &route(&want)).unwrap();
+                    assert!(skinny.skinny_route(gpu, &refused).is_err(), "{what}");
+                    skinny.skinny_route(gpu, &fused).unwrap();
+                }
+                for (part, (w, gt)) in ["logits", "experts", "weights"]
+                    .iter()
+                    .zip(want.iter().zip(&got))
+                {
+                    same(&format!("{what}: {part}"), &mem.read(gt.0), &mem.read(w.0));
+                }
+                assert_eq!(mem.read(done_i), [0u8; 4], "{what}: the count is left");
+                checked += 1;
+            }
+        }
+        println!("{arch:?}: {checked} fused router launches equal the GEMM and the router");
     }
 }
 

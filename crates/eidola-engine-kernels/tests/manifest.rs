@@ -762,6 +762,7 @@ fn the_narrow_expert_gemm_is_tcgen05() {
             symbols,
             [
                 "eidola_qwen4_moe_narrow",
+                "eidola_qwen4_moe_narrow_poisoned_hint",
                 "eidola_qwen4_moe_narrow_reversed",
                 "eidola_qwen4_moe_narrow_unfused"
             ],
@@ -835,9 +836,10 @@ fn the_deltanet_step_is_exact_and_waits() {
     }
 }
 
-/// The logistic functions' device check (`qwen4_fn_probe`): built like the images it
-/// checks (the exact profile, no fused multiply-add in its PTX), no tensor cores, no part
-/// in a launch chain, exactly its three entries.
+/// The device check of the logistic functions and the BF16 conversion
+/// (`qwen4_fn_probe`): built like the images it checks (the exact profile, no fused
+/// multiply-add in its PTX), no tensor cores, no part in a launch chain, exactly its four
+/// entries.
 #[test]
 fn the_logistic_probe_is_exact() {
     let manifest = Manifest::embedded();
@@ -858,6 +860,7 @@ fn the_logistic_probe_is_exact() {
             symbols,
             [
                 "eidola_qwen4_fn_probe_gate",
+                "eidola_qwen4_fn_probe_round",
                 "eidola_qwen4_fn_probe_table",
                 "eidola_qwen4_fn_probe_unary"
             ],
@@ -868,7 +871,8 @@ fn the_logistic_probe_is_exact() {
 
 /// Qwen4's BF16 projections at a few rows (`qwen4_skinny`): `mma.sync` (`HMMA`), no
 /// tcgen05, each entry a programmatic dependent launch, the reordered entry the device
-/// test holds unequal beside the production one, and the mixer's fused up projection.
+/// test holds unequal beside the production one, the mixer's fused up projection, and the
+/// router fused after the GEMM of its logits.
 #[test]
 fn the_skinny_gemm_is_the_mma_sync_path() {
     let manifest = Manifest::embedded();
@@ -889,7 +893,8 @@ fn the_skinny_gemm_is_the_mma_sync_path() {
             [
                 "eidola_qwen4_skinny",
                 "eidola_qwen4_skinny_mixer",
-                "eidola_qwen4_skinny_reordered"
+                "eidola_qwen4_skinny_reordered",
+                "eidola_qwen4_skinny_route"
             ],
             "{arch}"
         );

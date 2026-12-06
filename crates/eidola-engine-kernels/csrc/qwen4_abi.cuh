@@ -294,9 +294,11 @@ QW_ABI_FIELD(Qw4DnOutParams, o_rows, 576);
 
 // One sweep of `qwen4_fn_probe`: `fn` (`QW4_FN_SIGMOID`, `QW4_FN_SILU` or
 // `QW4_FN_GATE`) over every input, the f32 path at `guard` ulp (0xffffffff:
-// the kernels' `kFnGuard`) against the f64 function. `out` is `[mismatches,
-// first mismatching input, f64 results]`, `[0, 0xffffffff, 0]` before the
-// sweep; an input is the BF16 bits of `x`, or of the gate's `n` above `z`'s.
+// the kernels' `kFnGuard`) against the f64 function, or (`QW4_FN_ROUND`, its
+// own entry) `round_bf16` against `ds::bf16_round`. `out` is `[mismatches,
+// first mismatching input, f64 results or NaN inputs]`, `[0, 0xffffffff, 0]`
+// before the sweep; an input is the BF16 bits of `x`, of the gate's `n` above
+// `z`'s, or the f32 bits rounded.
 // `poison` names an input whose f32 result the sweep flips (0xffffffff none),
 // for the check's own test.
 struct Qw4FnProbeParams {
@@ -315,3 +317,4 @@ QW_ABI_FIELD(Qw4FnProbeParams, poison, 32);
 #define QW4_FN_SIGMOID 0u
 #define QW4_FN_SILU 1u
 #define QW4_FN_GATE 2u
+#define QW4_FN_ROUND 3u

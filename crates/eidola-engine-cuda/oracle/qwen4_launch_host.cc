@@ -342,14 +342,20 @@ void qwen4_host_moe_finalize_rows(const Qw4MoeFinalizeParams* p, uint32_t gx, ui
   }
 }
 
+// `eidola_qwen4_moe_finalize`'s entry: a cluster of `gx` blocks a row, every
+// block's gather before any block's copy, the copies before the streams.
 void qwen4_host_moe_finalize(const Qw4MoeFinalizeParams* p, uint32_t gx, uint32_t gy) {
-  auto sh = std::make_unique<q4k::FinalizeShared>();
+  constexpr uint32_t kC = q4k::kFinalizeCluster;
+  if (gx != kC) return;
+  std::unique_ptr<q4k::FinalizeShared[]> sh(new q4k::FinalizeShared[kC]);
   const ds::Par par{q4k::kFinalizeThreads, true};
+  const uint16_t* part[kC];
+  for (uint32_t r = 0; r < kC; ++r) part[r] = sh[r].y;
   for (uint32_t y = gy; y-- > 0;) {
-    for (uint32_t x = gx; x-- > 0;) {
-      garbage(sh.get());
-      q4k::moe_finalize_block(*p, x, gx, y, par, *sh);
-    }
+    for (uint32_t x = kC; x-- > 0;) garbage(&sh[x]);
+    for (uint32_t x = kC; x-- > 0;) q4k::finalize_cluster_gather(*p, y, x, par, sh[x]);
+    for (uint32_t x = kC; x-- > 0;) q4k::finalize_cluster_copy(*p, x, par, sh[x], part);
+    for (uint32_t x = kC; x-- > 0;) q4k::finalize_cluster_streams(*p, y, x, par, sh[x]);
   }
 }
 

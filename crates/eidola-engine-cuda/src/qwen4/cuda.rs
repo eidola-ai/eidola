@@ -7,7 +7,7 @@ use super::cutlass::{
     Bf16Route, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_route, gemm_args, skinny_params,
 };
 use super::device::Qwen4Kernels;
-use super::fn_probe::Qwen4FnProbe;
+use super::fn_probe::{CheckedFn, Qwen4FnProbe};
 use super::kernels::{
     Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny,
 };
@@ -90,17 +90,22 @@ pub fn open(ordinal: usize, dir: &KernelDir) -> Result<CudaDevice> {
 /// GPU `ordinal` in `profile`, as [`open`] with, in the fast profile, the CUTLASS GEMMs
 /// and FA2 the fast profile runs.
 ///
-/// The fast profile opens only after the logistic functions' f32 path, which its own
-/// small kernels take, has equalled the exact profile's f64 functions on this device over
-/// every input ([`Qwen4FnProbe::verify`]); otherwise opening fails, naming the function
-/// and its first differing input.
+/// Either profile opens only after the functions its kernels compute in hardware
+/// conversions or approximations have equalled their exact references on this device over
+/// every input ([`Qwen4FnProbe::verify`]): `round_bf16` in both, and in the fast profile
+/// the logistic functions' f32 path. Otherwise opening fails, naming the function and its
+/// first differing input.
 pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Result<CudaDevice> {
     let mut dev = CudaDevice::open(ordinal, dir, profile)?;
     let gpu = dev.gpu();
+    let checked: &[CheckedFn] = match profile {
+        QwenProfile::Exact => &CheckedFn::EXACT,
+        QwenProfile::Fast => &CheckedFn::FAST,
+    };
+    Qwen4FnProbe::load(gpu, dir)?.verify(gpu, checked)?;
     let fast = match profile {
         QwenProfile::Exact => None,
         QwenProfile::Fast => {
-            Qwen4FnProbe::load(gpu, dir)?.verify(gpu)?;
             let f32_out = KernelModule::load(gpu, dir, BF16_IMAGE)?;
             let bf16_out = KernelModule::load(gpu, dir, GemmKind::Bf16Out.kernel().0)?;
             let swap = KernelModule::load(gpu, dir, BF16_SWAP_IMAGE)?;
@@ -312,6 +317,10 @@ impl Qwen4Kernels for CudaDevice {
                 _ => Err(CudaError::new("not a BF16 GEMM")),
             }
         }
+    }
+    unsafe fn q4_skinny_route(&self, p: &SkinnyRouteParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { fast(self)?.skinny.skinny_route(self.gpu(), p) }
     }
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {
         // SAFETY: the caller's arrays for `rows · top_k` pairs.

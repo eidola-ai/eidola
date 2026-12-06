@@ -245,6 +245,10 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     tail_cap: u32,
     /// Kept streams: per slot `[k + 1][streams · hidden]` BF16.
     hiddens: Alloc,
+    /// The fused router's count of its finished blocks (`SkinnyRouteParams::done`): zero
+    /// from its allocation, and each launch leaves it zero. Its own allocation, so that
+    /// no pass's scratch layout moves it.
+    done: Alloc,
     /// `[slot][group][logical block]`.
     tables: Vec<Vec<Vec<u32>>>,
     slots: Vec<SlotRec>,
@@ -730,6 +734,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             &dev,
             (slots_n + 1) * (k as usize + 1) * dims.sw() as usize * 2,
         )?;
+        let done = Alloc::new(&dev, 4)?;
         let group = |name: &str, role, layers: usize| KvGroupSpec {
             name: name.into(),
             role,
@@ -826,6 +831,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             tails_ng,
             tail_cap,
             hiddens,
+            done,
             spec,
             cfg,
             steps: 0,
@@ -2007,6 +2013,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             &self.tails_ab,
             &self.tails_ng,
             &self.hiddens,
+            &self.done,
         ] {
             ranges.push((a.addr, a.bytes));
         }
