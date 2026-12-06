@@ -942,6 +942,34 @@ fn the_mma_probe_spans_both_tensor_core_paths() {
     }
 }
 
+/// The persistent-kernel handoff probe (`examples/qwen4_pk_probe.rs` in
+/// `eidola-engine-cuda`): exactly its three entries, no tensor cores, and its one-launch
+/// stage waiting on the grid before it.
+#[test]
+fn the_handoff_probe_is_its_three_entries() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin("qwen4_pk_probe", arch).expect("cubin");
+        assert_eq!(cubin.profile, "own");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_pk_pingpong",
+                "eidola_qwen4_pk_stage",
+                "eidola_qwen4_pk_stages"
+            ],
+            "{arch}"
+        );
+    }
+}
+
 /// Qwen4's build of the f32 BF16 GEMM carries, beside its entry (which prefetches each
 /// CTA's weight before the grid-dependency wait), the same kernel without the prefetch,
 /// for the tests and the bench; the shared build is the one entry, as Qwen3.8 and MiMo

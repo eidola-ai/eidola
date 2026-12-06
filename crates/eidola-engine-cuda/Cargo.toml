@@ -85,6 +85,12 @@ name = "qwen4_mma_probe"
 path = "examples/qwen4_mma_probe.rs"
 test = true
 
+# The persistent-kernel handoff probe's parameter layout is unit-tested with the crate.
+[[example]]
+name = "qwen4_pk_probe"
+path = "examples/qwen4_pk_probe.rs"
+test = true
+
 [[test]]
 name = "deepseek_staged"
 path = "tests/deepseek_staged.rs"
