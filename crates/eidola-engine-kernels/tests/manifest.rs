@@ -762,6 +762,7 @@ fn the_narrow_expert_gemm_is_tcgen05() {
             symbols,
             [
                 "eidola_qwen4_moe_narrow",
+                "eidola_qwen4_moe_narrow_poisoned_hint",
                 "eidola_qwen4_moe_narrow_reversed",
                 "eidola_qwen4_moe_narrow_unfused"
             ],
@@ -870,7 +871,8 @@ fn the_logistic_probe_is_exact() {
 
 /// Qwen4's BF16 projections at a few rows (`qwen4_skinny`): `mma.sync` (`HMMA`), no
 /// tcgen05, each entry a programmatic dependent launch, the reordered entry the device
-/// test holds unequal beside the production one, and the mixer's fused up projection.
+/// test holds unequal beside the production one, the mixer's fused up projection, and the
+/// router fused after the GEMM of its logits.
 #[test]
 fn the_skinny_gemm_is_the_mma_sync_path() {
     let manifest = Manifest::embedded();
@@ -891,7 +893,8 @@ fn the_skinny_gemm_is_the_mma_sync_path() {
             [
                 "eidola_qwen4_skinny",
                 "eidola_qwen4_skinny_mixer",
-                "eidola_qwen4_skinny_reordered"
+                "eidola_qwen4_skinny_reordered",
+                "eidola_qwen4_skinny_route"
             ],
             "{arch}"
         );

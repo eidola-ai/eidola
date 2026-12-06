@@ -39,15 +39,22 @@
 // Before its grid-dependency wait a block reads the placement and prefetches
 // its first tile's weight into the cache, so the weight's first fetch overlaps
 // the kernel before it (the activations' quantiser, or the gate and up's
-// SwiGLU); what it computes is decided after the wait alone.
+// SwiGLU); what it computes is decided after the wait alone. That read is a
+// hint, which may be stale or mid-write, and any value of it can change only
+// what is prefetched: the table's experts are its own indices below `experts`
+// (the values set only which of them have rows, and their runs), so each
+// prefetch is of an expert's own tile of weight and of scales, the expert,
+// tile and block of K each clamped to its range besides, and a TMA box out of
+// its map's bounds fetches nothing.
 //
 // An expert with more than 16 rows is not one this kernel serves: it raises
 // QW4_STATUS_BAD_GROUPS and stores nothing for it.
 //
-// Two further entries exist for the device test alone, each a different
+// Three further entries exist for the device test alone. Two are a different
 // arithmetic it must tell apart from the product's: `_unfused` promotes by
 // `acc + dot · (sa · sw)` rounded twice, `_reversed` takes the blocks of K
-// last first.
+// last first. `_poisoned_hint` reads, before the wait, an `ends` of huge and
+// negative values in place of the placement, which it must not tell apart.
 
 #include <cuda_bf16.h>
 
@@ -122,7 +129,19 @@ struct Storage {
 constexpr int kSmem = int(sizeof(Storage)) + 1024;
 static_assert(kSmem <= 227 * 1024, "one block a multiprocessor");
 
-enum Variant { kProduct, kUnfused, kReversed };
+enum Variant { kProduct, kUnfused, kReversed, kPoisonedHint };
+
+// `_poisoned_hint`'s `ends[e]` before the wait: huge, negative and in-range
+// values in turn.
+__device__ __forceinline__ int32_t poisoned_end(int e) {
+  const uint32_t h = uint32_t(e) * 0x9e3779b9u;
+  switch (e % 4) {
+    case 0: return int32_t(0x7fffff00u | (h & 0xffu));
+    case 1: return int32_t(0x80000000u | (h >> 8));
+    case 2: return -int32_t(h & 0xffu) - 1;
+    default: return int32_t(h & 0x7ffu);
+  }
+}
 
 __device__ __forceinline__ void tc_before_sync() {
   asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
@@ -166,9 +185,12 @@ __device__ __forceinline__ void tma_prefetch_2d(const Qw4TmaMap& map, int x, int
 // raises its status). `kHint`: before the grid-dependency wait, for the prefetch
 // alone, `ends` read past the first-level cache (so no line of it is kept there
 // for the table after the wait) and no status raised.
-template <bool kHint>
+template <bool kHint, Variant V>
 __device__ void expert_table(const Qw4MoeNarrowParams& p, Storage& s, int lane) {
-  const auto end_of = [&](int e) { return kHint ? __ldcg(p.ends + e) : p.ends[e]; };
+  const auto end_of = [&](int e) {
+    if (!kHint) return p.ends[e];
+    return V == kPoisonedHint ? poisoned_end(e) : __ldcg(p.ends + e);
+  };
   constexpr int kPer = int(QW4_EXPERTS_MAX) / 32;
   const int first = lane * kPer;
   int32_t before_first = 0;
@@ -236,10 +258,11 @@ __device__ void prefetch_first_tile(const Qw4MoeNarrowParams& p, const Storage& 
   if (slot >= min(s.experts, p.slots) || s.count[slot] > kN) {
     return;
   }
-  const int expert = s.expert[slot];
+  const int expert = min(s.expert[slot], int(p.experts) - 1);
   const int tile = int(t % tiles_per);
   for (int kb = lane; kb < kb_count; kb += 32) {
     tma_prefetch_2d(p.w_map, kb * kBK, expert * int(p.n) + tile * kM);
+    // Inside `w_scales` (`[experts, k / 128, n / 128]`) whatever the hint.
     const float* sw = p.w_scales + (size_t(expert) * kb_count + kb) * tiles_per + tile;
     asm volatile("prefetch.global.L2 [%0];" ::"l"(sw) : "memory");
   }
@@ -287,14 +310,14 @@ __device__ void narrow(const Qw4MoeNarrowParams& p) {
   // of weight streams into the cache as the kernel before this one runs. The
   // table is built again after the wait; only it decides what is computed.
   if (warp == 1) {
-    expert_table<true>(p, s, lane);
+    expert_table<true, V>(p, s, lane);
     __syncwarp();
     prefetch_first_tile(p, s, lane, kb_count, tiles_per);
     __syncwarp();
   }
   q4k::pdl_enter();
   if (warp == 1) {
-    expert_table<false>(p, s, lane);
+    expert_table<false, V>(p, s, lane);
   }
   sync_block();
   const uint32_t tiles = min(s.experts, p.slots) * tiles_per;
@@ -445,3 +468,4 @@ __device__ void narrow(const Qw4MoeNarrowParams& p) {
 Q4N_ENTRY(eidola_qwen4_moe_narrow, q4n::kProduct);
 Q4N_ENTRY(eidola_qwen4_moe_narrow_unfused, q4n::kUnfused);
 Q4N_ENTRY(eidola_qwen4_moe_narrow_reversed, q4n::kReversed);
+Q4N_ENTRY(eidola_qwen4_moe_narrow_poisoned_hint, q4n::kPoisonedHint);

@@ -23,10 +23,12 @@ use super::super::abi::{
     DnInParams, DnNormParams, DnOutParams, DnRows, GatherGroupsParams, IndexKeyParams,
     IndexScoreParams, IndexSelectParams, Lin8ExpertParams, MIX_BF16, MIX_NONE, MIX_PARTS,
     MixActParams, MixInParams, MixOutParams, MixerUpParams, MoeFinalizeParams, NgramGateParams,
-    NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SwigluQuantParams,
+    NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SkinnyRouteParams,
+    SwigluQuantParams,
 };
 use super::super::cutlass::{
-    ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_form_in, bf16_kind_in,
+    Bf16Route, ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_form_in, bf16_kind_in,
+    bf16_route, skinny_params,
 };
 use super::super::kernels::mixer_up_grid;
 use super::super::list::{
@@ -1279,6 +1281,42 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         unsafe { self.dev.q4_mix_out(&o) }
     }
 
+    /// The router's logits, `X`'s `rows` rows through `proj` into `route.logits`, and the
+    /// router over them: in the fast profile one launch where the skinny GEMM takes the
+    /// projection (up to its 8 rows), else the projection then the router.
+    fn project_route(&self, proj: &Bf16W, rows: usize, route: &RouteParams) -> Result<()> {
+        let p = LinearParams {
+            x: self.s(B::X),
+            w: proj.w,
+            out: route.logits,
+            rows: n32(rows),
+            n: proj.n,
+            k: proj.k,
+            x_stride: proj.k,
+            out_stride: proj.n,
+            out_f32: 0,
+        };
+        if self.fast && rows > 0 {
+            let kind = bf16_form_in(&self.cfg.bf16_splits, proj.n, proj.k, false);
+            if kind == GemmKind::Bf16Out
+                && bf16_route(kind, proj.n, proj.k, p.rows) == Bf16Route::Skinny
+            {
+                let fused = SkinnyRouteParams {
+                    gemm: skinny_params(&p, kind),
+                    route: *route,
+                    done: self.done.addr,
+                    reserved: 0,
+                };
+                // SAFETY: `rows` rows of `X`, of the logits and of the router's outputs
+                // (`reserve`); `done` is the executor's own word.
+                return unsafe { self.dev.q4_skinny_route(&fused) };
+            }
+        }
+        self.linear(p.x, rows, proj, route.logits, false)?;
+        // SAFETY: as above.
+        unsafe { self.dev.q4_route(route) }
+    }
+
     /// The mixture of experts over `rows` block inputs in `X`, its sum into the streams
     /// `h` weighted by `Bm`, then the next mixer's norm by `next` into `Hn`.
     fn moe(&self, w: &MoeW, rows: usize, h: u64, next: Option<u64>, ident: u64) -> Result<()> {
@@ -1291,21 +1329,21 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let proj = self.s(B::Proj);
         // Each pair's row: its own in order (exact), or its place in its expert's run (fast).
         let row_of = if self.fast { self.s(B::RowOf) } else { ident };
-        self.linear(self.s(B::X), rows, &w.proj, proj, false)?;
+        let route = RouteParams {
+            logits: proj,
+            experts: self.s(B::Exp),
+            weights: self.s(B::Ew),
+            rows: n32(rows),
+            num_experts: e,
+            top_k: tk,
+            logits_stride: pw,
+            norm_topk: u32::from(d.norm_topk),
+            reserved: 0,
+        };
+        self.project_route(&w.proj, rows, &route)?;
         // SAFETY: every buffer holds the pass's rows (`reserve`), the pairs `rows · top_k`
         // in rows below `m_pad`.
         unsafe {
-            self.dev.q4_route(&RouteParams {
-                logits: proj,
-                experts: self.s(B::Exp),
-                weights: self.s(B::Ew),
-                rows: n32(rows),
-                num_experts: e,
-                top_k: tk,
-                logits_stride: pw,
-                norm_topk: u32::from(d.norm_topk),
-                reserved: 0,
-            })?;
             if self.fast {
                 self.dev.q4_permute(&PermuteArgs {
                     ends: self.s(B::Ends),

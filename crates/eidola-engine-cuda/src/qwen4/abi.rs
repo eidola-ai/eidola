@@ -444,6 +444,19 @@ pub struct GatherGroupsParams {
 }
 layout!(GatherGroupsParams, 224, { gather: 0, groups: 64 });
 
+/// The router's logits by the skinny GEMM and the router over them in one launch
+/// (`eidola_qwen4_skinny_route`): `gemm` writes the BF16 logits `route` reads; `done` is
+/// a word zero before the launch and zero after it, the blocks' count of those finished.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkinnyRouteParams {
+    pub gemm: SkinnyParams,
+    pub route: RouteParams,
+    pub done: u64,
+    pub reserved: u64,
+}
+layout!(SkinnyRouteParams, 112, { gemm: 0, route: 48, done: 96 });
+
 /// Status bit: an indexer row's block unmapped, or its score or list row too short.
 pub const STATUS_BAD_INDEX: u32 = 0x2000;
 /// Most index heads, the widest index head, and most positions a group compresses.

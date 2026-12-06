@@ -318,6 +318,10 @@ impl Qwen4Kernels for CudaDevice {
             }
         }
     }
+    unsafe fn q4_skinny_route(&self, p: &SkinnyRouteParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { fast(self)?.skinny.skinny_route(self.gpu(), p) }
+    }
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {
         // SAFETY: the caller's arrays for `rows · top_k` pairs.
         unsafe {
