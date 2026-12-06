@@ -1200,12 +1200,13 @@ impl Qwen4DnRec {
 
 impl Qwen4DnRec {
     launcher!(
-        /// The fast recurrence over each of `p.seqs`' runs, prefetching its next positions
-        /// while it runs these.
+        /// The fast recurrence over each of `p.seqs`' runs, staging its next positions by
+        /// asynchronous copies while it runs these.
         rec, rec, DnRecParams, dn_rec_grid, |p| p.seq_count);
     launcher!(
-        /// [`Qwen4DnRec::rec`]'s bits, each chunk staged before it runs, at twice the
-        /// blocks an SM: the form for runs of a few positions.
+        /// [`Qwen4DnRec::rec`]'s bits, each chunk staged before it runs and the state
+        /// moved as a tile of 16-byte copies, at twice the blocks an SM: the form for runs
+        /// of a few positions.
         rec_short, rec_short, DnRecParams, dn_rec_grid, |p| p.seq_count);
     launcher!(
         /// [`Qwen4DnRec::rec`] with each lane's terms fused in descending order: not the
