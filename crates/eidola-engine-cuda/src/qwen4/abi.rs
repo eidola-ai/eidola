@@ -570,3 +570,24 @@ pub struct AttendPagesParams {
     pub reserved: u32,
 }
 layout!(AttendPagesParams, 120, { pool_rows: 72, rows: 80, scale: 112 });
+
+/// One sweep of `qwen4_fn_probe` (`Qw4FnProbeParams`): the logistic functions' f32 path
+/// against the f64 functions over every input ([`super::fn_probe`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FnProbeParams {
+    /// `[65536]`: `ds::sigmoid32` of each BF16, the gate's sweep's `σ(z)`.
+    pub sigma: u64,
+    /// `[65536]`: written by the table entry.
+    pub table: u64,
+    /// `[3]`: mismatches, the first mismatching input, f64 results.
+    pub out: u64,
+    pub function: u32,
+    /// Ulp from a BF16 midpoint the f32 path leaves to the f64 function; `u32::MAX` the
+    /// kernels' own.
+    pub guard: u32,
+    /// The input whose f32 result the sweep flips; `u32::MAX` none.
+    pub poison: u32,
+    pub reserved: u32,
+}
+layout!(FnProbeParams, 40, { function: 24, poison: 32 });

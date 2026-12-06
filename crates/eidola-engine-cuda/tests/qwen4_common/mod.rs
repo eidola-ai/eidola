@@ -70,6 +70,7 @@ impl Call {
             Call::NgramGather(p) => k::ngram_gather_grid(p),
             Call::NgramGate(p) => k::ngram_gate_grid(p),
             Call::NgramInject(p) => k::ngram_inject_grid(p),
+            Call::MixIn(p) if p.rows >= k::MIX_IN_ROWS => k::mix_in_rows_grid(p),
             Call::MixIn(p) => k::mix_in_grid(p),
             Call::MixAct(p) => k::mix_act_grid(p),
             Call::MixOut(p) => k::mix_out_grid(p),
@@ -83,6 +84,7 @@ impl Call {
             Call::QuantGather(p) => k::quant_gather_grid(p),
             Call::SwigluQuant(p) => k::swiglu_quant_grid(p),
             Call::Lin8Expert(p) => k::lin8_expert_grid(p),
+            Call::MoeFinalize(p) if p.rows >= k::FINALIZE_ROWS => k::moe_finalize_rows_grid(p),
             Call::MoeFinalize(p) => k::moe_finalize_grid(p),
             Call::IndexRaw(p) => k::index_raw_grid(p),
             Call::IndexCompress(p) => k::index_compress_grid(p),
@@ -103,6 +105,7 @@ impl Call {
             Call::NgramGather(x) => ("qwen4_host_ngram_gather", p(x)),
             Call::NgramGate(x) => ("qwen4_host_ngram_gate", p(x)),
             Call::NgramInject(x) => ("qwen4_host_ngram_inject", p(x)),
+            Call::MixIn(x) if x.rows >= k::MIX_IN_ROWS => ("qwen4_host_mix_in_rows", p(x)),
             Call::MixIn(x) => ("qwen4_host_mix_in", p(x)),
             Call::MixAct(x) => ("qwen4_host_mix_act", p(x)),
             Call::MixOut(x) => ("qwen4_host_mix_out", p(x)),
@@ -116,6 +119,9 @@ impl Call {
             Call::QuantGather(x) => ("qwen4_host_quant_gather", p(x)),
             Call::SwigluQuant(x) => ("qwen4_host_swiglu_quant", p(x)),
             Call::Lin8Expert(x) => ("qwen4_host_lin8_expert", p(x)),
+            Call::MoeFinalize(x) if x.rows >= k::FINALIZE_ROWS => {
+                ("qwen4_host_moe_finalize_rows", p(x))
+            }
             Call::MoeFinalize(x) => ("qwen4_host_moe_finalize", p(x)),
             Call::IndexRaw(x) => ("qwen4_host_index_raw", p(x)),
             Call::IndexCompress(x) => ("qwen4_host_index_compress", p(x)),
@@ -661,6 +667,14 @@ pub fn setup(test: &str) -> Option<Setup> {
 /// The kernels of one image architecture.
 pub struct Ops {
     pub arch: ImageArch,
+    /// Whether the launches take the `_fast` entries (the fast profile's logistic
+    /// functions) where an entry has one.
+    pub fast: bool,
+    /// The residual combine and norm's form: the block form (`Some(false)`), the
+    /// many-row form (`Some(true)`), or the executor's choice by rows.
+    pub mix_in_rows: Option<bool>,
+    /// The MoE finalize's form, as `mix_in_rows`.
+    pub finalize_rows: Option<bool>,
     pub ops: Qwen4Ops,
     pub moe: Qwen4Moe,
     pub index: Qwen4Index,
@@ -677,6 +691,9 @@ impl Ops {
         };
         Ops {
             arch,
+            fast: false,
+            mix_in_rows: None,
+            finalize_rows: None,
             ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
             moe: Qwen4Moe::from_module(module(Qwen4Moe::IMAGE)).unwrap(),
             index: Qwen4Index::from_module(module(Qwen4Index::IMAGE)).unwrap(),
@@ -692,27 +709,42 @@ impl Ops {
     ///
     /// The call's arrays must be live device memory holding what its parameters say.
     pub unsafe fn launch(&self, gpu: &Gpu, call: &Call) {
-        let (o, e, x) = (&self.ops, &self.moe, &self.index);
+        let (o, e, x, f) = (&self.ops, &self.moe, &self.index, self.fast);
         // SAFETY: the caller's contract.
         unsafe {
             match call {
                 Call::NgramGather(p) => o.ngram_gather(gpu, p),
                 Call::NgramGate(p) => o.ngram_gate(gpu, p),
+                Call::NgramInject(p) if f => o.ngram_inject_fast(gpu, p),
                 Call::NgramInject(p) => o.ngram_inject(gpu, p),
-                Call::MixIn(p) => o.mix_in(gpu, p),
+                Call::MixIn(p) => match self.mix_in_rows {
+                    Some(true) => o.mix_in_rows(gpu, p),
+                    Some(false) => o.mix_in_block(gpu, p),
+                    None => o.mix_in(gpu, p),
+                },
+                Call::MixAct(p) if f => o.mix_act_fast(gpu, p),
                 Call::MixAct(p) => o.mix_act(gpu, p),
+                Call::MixOut(p) if f => o.mix_out_fast(gpu, p),
                 Call::MixOut(p) => o.mix_out(gpu, p),
                 Call::MixerUp(p) => self.skinny.mixer_up(gpu, p),
+                Call::DnNorm(p) if f => o.dn_norm_fast(gpu, p),
                 Call::DnNorm(p) => o.dn_norm(gpu, p),
                 Call::DnWiden(p) => o.dn_widen(gpu, p),
+                Call::DnIn(p) if f => self.dn.dn_in_fast(gpu, p),
                 Call::DnIn(p) => self.dn.dn_in(gpu, p),
+                Call::DnOut(p) if f => self.dn.dn_out_fast(gpu, p),
                 Call::DnOut(p) => self.dn.dn_out(gpu, p),
                 Call::DnRec(p) => self.dn_rec.rec(gpu, p),
                 Call::Route(p) => e.route(gpu, p),
                 Call::QuantGather(p) => e.quant_gather(gpu, p),
+                Call::SwigluQuant(p) if f => e.swiglu_quant_fast(gpu, p),
                 Call::SwigluQuant(p) => e.swiglu_quant(gpu, p),
                 Call::Lin8Expert(p) => e.lin8_expert(gpu, p),
-                Call::MoeFinalize(p) => e.moe_finalize(gpu, p),
+                Call::MoeFinalize(p) => match self.finalize_rows {
+                    Some(true) => e.moe_finalize_rows(gpu, p),
+                    Some(false) => e.moe_finalize_block(gpu, p),
+                    None => e.moe_finalize(gpu, p),
+                },
                 Call::IndexRaw(p) => x.index_raw(gpu, p),
                 Call::IndexCompress(p) => x.index_compress(gpu, p),
                 Call::IndexScore(p) => x.index_score(gpu, p),

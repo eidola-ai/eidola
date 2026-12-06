@@ -101,16 +101,17 @@ struct DnInShared {
 
 // `qwk::dn_conv` from the taps' sources: `bf16(silu(bf16(Σ w_j · x_j)))`,
 // taps oldest first, the first product starting the sum.
+template <bool kFast>
 DS_FN float dn_in_conv(const QwDnPrepParams& p, const DnInShared& sh, uint32_t ch) {
   const float* w = p.conv_w + static_cast<uint64_t>(ch) * 4;
   float acc = w[0] * dn_value(sh.tap[0], ch);
   for (uint32_t j = 1; j < 4; ++j) acc = acc + w[j] * dn_value(sh.tap[j], ch);
-  return ds::bf16_round(ds::silu32(ds::bf16_round(acc)));
+  return silu_r<kFast>(ds::bf16_round(acc));
 }
 
 // Block (position `pos`, key head `kh`): `qwk::dn_prep_block`'s values from
 // the position's sources.
-template <class P>
+template <bool kFast, class P>
 DS_DEV void dn_in_block(const Qw4DnInParams& in, uint32_t pos, uint32_t kh, const P& par,
                         DnInShared& sh) {
   const QwDnPrepParams& p = in.prep;
@@ -128,8 +129,8 @@ DS_DEV void dn_in_block(const Qw4DnInParams& in, uint32_t pos, uint32_t kh, cons
   // stores, so their loads overlap.
   par.run([&](uint32_t t) {
     for (uint32_t i = t; i < kd; i += threads) {
-      const float q = dn_in_conv(p, sh, kh * kd + i);
-      const float k = dn_in_conv(p, sh, key_dim + kh * kd + i);
+      const float q = dn_in_conv<kFast>(p, sh, kh * kd + i);
+      const float k = dn_in_conv<kFast>(p, sh, key_dim + kh * kd + i);
       sh.prep.q[i] = q;
       sh.prep.k[i] = k;
     }
@@ -139,7 +140,7 @@ DS_DEV void dn_in_block(const Qw4DnInParams& in, uint32_t pos, uint32_t kh, cons
       QW_UNROLL
       for (uint32_t b = 0; b < qwk::kDnPrepBatch; ++b) {
         const uint32_t i = base + b * threads + t;
-        y[b] = i < values ? dn_in_conv(p, sh, 2 * key_dim + kh * values + i) : 0.0f;
+        y[b] = i < values ? dn_in_conv<kFast>(p, sh, 2 * key_dim + kh * values + i) : 0.0f;
       }
       QW_UNROLL
       for (uint32_t b = 0; b < qwk::kDnPrepBatch; ++b) {
@@ -205,7 +206,7 @@ DS_DEV void dn_out_copy(const Qw4DnOutParams& p, uint32_t b, const P& par) {
 // Norm item `item` of `dn_out` (output row `item / v_heads`, head
 // `item % v_heads`): `dn_norm_item` over the recurrence's row of the output
 // row's position.
-template <class P>
+template <bool kFast, class P>
 DS_DEV void dn_out_norm(const Qw4DnOutParams& p, uint64_t item, const P& par,
                         qwk::DnNormShared& sh) {
   const QwDnNormParams& n = p.norm;
@@ -225,7 +226,7 @@ DS_DEV void dn_out_norm(const Qw4DnOutParams& p, uint64_t item, const P& par,
   one.z = n.z + static_cast<uint64_t>(row) * n.z_stride;
   one.out = n.out + row * width;
   one.rows = 1;
-  q4k::dn_norm_item(one, 0, h, par, sh);
+  q4k::dn_norm_item<kFast>(one, 0, h, par, sh);
 }
 
 }  // namespace q4k

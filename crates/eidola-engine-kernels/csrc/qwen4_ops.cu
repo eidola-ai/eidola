@@ -15,9 +15,15 @@
 //   thread an element.
 // - `eidola_qwen4_ngram_gate`, `eidola_qwen4_mix_in`: (streams, rows), a block
 //   a stream of a row.
+// - `eidola_qwen4_mix_in_rows`: ⌈rows · streams / 8⌉, a half-warp a (row,
+//   stream) numbered row by row: `eidola_qwen4_mix_in`'s bits, the form for
+//   many rows.
 // - `eidola_qwen4_dn_norm`: ⌈rows · v_heads / 4⌉, a warp a (row, head)
 //   numbered row by row.
 // - `eidola_qwen4_dn_widen`: ⌈heads / 128⌉, a thread a head.
+//
+// The `_fast` entries are their namesakes with the logistic functions' f32
+// path (`sigmoid_r` in `qwen4_ops.cuh`), for the fast profile.
 
 #include "eidola_kernel.cuh"
 #include "qwen4_pdl.cuh"
@@ -43,9 +49,17 @@ EIDOLA_KERNEL_META(eidola_qwen4_ngram_gate, q4k::kUnitThreads, 1, 1, 0, 1, 1, 1,
 extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
     eidola_qwen4_ngram_inject(const __grid_constant__ Qw4NgramInjectParams p) {
   q4k::pdl_enter();
-  q4k::ngram_inject_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
+  q4k::ngram_inject_thread<false>(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_ngram_inject, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4NgramInjectParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
+    eidola_qwen4_ngram_inject_fast(const __grid_constant__ Qw4NgramInjectParams p) {
+  q4k::pdl_enter();
+  q4k::ngram_inject_thread<true>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_ngram_inject_fast, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4NgramInjectParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kUnitThreads)
@@ -57,35 +71,77 @@ extern "C" __global__ void __launch_bounds__(q4k::kUnitThreads)
 EIDOLA_KERNEL_META(eidola_qwen4_mix_in, q4k::kUnitThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MixInParams));
 
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_mix_in_rows(const __grid_constant__ Qw4MixInParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::MixInRowsShared sh[q4k::kBlockThreads / q4k::kWarp][2];
+  const uint32_t w = threadIdx.x / q4k::kWarp;
+  const uint64_t item0 = static_cast<uint64_t>(blockIdx.x) * q4k::kMixRowsItems + 2 * w;
+  // Uniform across the warp: its first item.
+  if (item0 >= static_cast<uint64_t>(p.rows) * p.streams) return;
+  q4k::mix_in_rows(p, item0, qwk::WarpPar{}, sh[w]);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_in_rows, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixInParams));
+
 extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
     eidola_qwen4_mix_act(const __grid_constant__ Qw4MixActParams p) {
   q4k::pdl_enter();
-  q4k::mix_act_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
+  q4k::mix_act_thread<false>(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_mix_act, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MixActParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
+    eidola_qwen4_mix_act_fast(const __grid_constant__ Qw4MixActParams p) {
+  q4k::pdl_enter();
+  q4k::mix_act_thread<true>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_act_fast, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixActParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
     eidola_qwen4_mix_out(const __grid_constant__ Qw4MixOutParams p) {
   q4k::pdl_enter();
-  q4k::mix_out_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
+  q4k::mix_out_thread<false>(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_mix_out, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MixOutParams));
 
-// A warp a (row, head), four a CTA, numbered row by row.
-extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
-    eidola_qwen4_dn_norm(const __grid_constant__ QwDnNormParams p) {
+extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
+    eidola_qwen4_mix_out_fast(const __grid_constant__ Qw4MixOutParams p) {
   q4k::pdl_enter();
+  q4k::mix_out_thread<true>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_out_fast, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixOutParams));
+
+// A warp a (row, head), four a CTA, numbered row by row.
+template <bool kFast>
+__device__ __forceinline__ void dn_norm_entry(const QwDnNormParams& p) {
   __shared__ qwk::DnNormShared sh[qwk::kDnNormItems];
   const uint32_t w = threadIdx.x / q4k::kWarp;
   const uint64_t item = static_cast<uint64_t>(blockIdx.x) * qwk::kDnNormItems + w;
   // Uniform across the warp: the head is the warp's.
   if (item >= static_cast<uint64_t>(p.rows) * p.v_heads) return;
-  q4k::dn_norm_item(p, static_cast<uint32_t>(item / p.v_heads),
-                    static_cast<uint32_t>(item % p.v_heads), qwk::WarpPar{}, sh[w]);
+  q4k::dn_norm_item<kFast>(p, static_cast<uint32_t>(item / p.v_heads),
+                           static_cast<uint32_t>(item % p.v_heads), qwk::WarpPar{}, sh[w]);
+}
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_dn_norm(const __grid_constant__ QwDnNormParams p) {
+  q4k::pdl_enter();
+  dn_norm_entry<false>(p);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_dn_norm, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(QwDnNormParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_dn_norm_fast(const __grid_constant__ QwDnNormParams p) {
+  q4k::pdl_enter();
+  dn_norm_entry<true>(p);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_dn_norm_fast, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(QwDnNormParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)

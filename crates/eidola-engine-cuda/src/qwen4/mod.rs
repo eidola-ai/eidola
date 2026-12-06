@@ -8,6 +8,7 @@ pub mod cuda;
 pub mod cutlass;
 pub mod device;
 pub mod executor;
+pub mod fn_probe;
 pub mod host;
 pub mod kernels;
 pub mod list;
