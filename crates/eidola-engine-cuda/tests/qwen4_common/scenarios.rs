@@ -8,7 +8,7 @@ use eidola_engine::engine::CacheScope;
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine_cpu::qwen4::Qwen4CpuExecutorConfig;
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
-use eidola_engine_cuda::qwen4::executor::{Qwen4CudaExecutorConfig, StateStrategy};
+use eidola_engine_cuda::qwen4::executor::{DecodePath, Qwen4CudaExecutorConfig, StateStrategy};
 
 use super::pair::*;
 
@@ -208,6 +208,73 @@ pub fn mixed_widths<D: Qwen4Device>(make: &dyn Fn() -> D) {
         }
         assert!(h.pair().compared_logits >= 28);
     }
+}
+
+/// Drafts shed under KV pressure: four greedy sequences decoding over a pool too small
+/// for all of them, so that steps whose drafts do not fit drop every row's to none (and
+/// later ones preempt), between steps that draft. A drafting executor's uniform steps
+/// without drafts take its rungs of width 0 when decode steps run on rungs, and the
+/// drafts after them equal the reference's (the drafter kept its KV current through
+/// them). The outputs are the ones the sequences have without speculation.
+pub fn drafts_shed_under_pressure<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let mut rng = TestRng(41);
+    let prompts: Vec<Vec<u32>> = (0..4).map(|_| rng.tokens(9, VOCAB)).collect();
+    let mut outputs = Vec::new();
+    for speculative in [false, true] {
+        let k = if speculative { 3 } else { 0 };
+        let g = Geometry {
+            blocks: 22,
+            ..Geometry::plain(k)
+        };
+        let mut h = Harness::new(make(), &g, sched(256, speculative));
+        for (id, prompt) in (0u64..).zip(&prompts) {
+            h.submit(request(
+                id,
+                prompt.clone(),
+                SamplingParams::greedy(),
+                24,
+                CacheScope::Private,
+            ));
+        }
+        // Per step: whether it drafted, for the steps that drafted or ran plain.
+        let mut drafted = Vec::new();
+        while h.eng.unfinished() > 0 {
+            let (plain, drafts) = (h.pair().plain_steps, h.eng.stats().drafted);
+            h.step();
+            h.now += 1;
+            if h.pair().plain_steps > plain {
+                drafted.push(false);
+            } else if h.eng.stats().drafted > drafts {
+                drafted.push(true);
+            }
+        }
+        h.flush();
+        let p = h.pair();
+        assert!(h.eng.stats().preemptions > 0, "no preemption");
+        if speculative {
+            let shed = drafted
+                .iter()
+                .position(|d| !d)
+                .expect("a step that shed its drafts");
+            assert!(drafted[..shed].iter().any(|d| *d), "{drafted:?}");
+            assert!(drafted[shed..].iter().any(|d| *d), "{drafted:?}");
+            assert!(
+                p.plain_steps >= 5,
+                "{} steps shed their drafts",
+                p.plain_steps
+            );
+            let rungs = if thread_path() == DecodePath::Eager {
+                0
+            } else {
+                p.plain_steps
+            };
+            assert_eq!(p.plain_rung_steps, rungs, "steps without drafts on a rung");
+        } else {
+            assert!(drafted.is_empty());
+        }
+        outputs.push((0..4).map(|id| h.outputs[&id].clone()).collect::<Vec<_>>());
+    }
+    assert_eq!(outputs[0], outputs[1]);
 }
 
 /// A full bucket of drafting requests (32 prompts of eight tokens in one step, every one
