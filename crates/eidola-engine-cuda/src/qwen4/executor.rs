@@ -74,6 +74,7 @@ use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model};
 use super::abi::{HIDDEN_MAX, TAPS_MAX};
 use super::cutlass::{bf16_form_in, bf16_kind_in};
 use super::device::Qwen4Device;
+use super::host_times::{HostTimes, Stage};
 use super::weights::{Bf16W, BlockW, DevWeights, LayerW, MixerW};
 use crate::deltanet::KEY_DIM;
 pub use crate::live_state::StateStrategy;
@@ -276,6 +277,7 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     stats: DecodeStats,
     misfits: u64,
     captures: u64,
+    times: HostTimes,
 }
 
 /// A decode rung: its rows and draft width, what it reserves and needs of the scratch
@@ -844,6 +846,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             stats: DecodeStats::default(),
             misfits: 0,
             captures: 0,
+            times: HostTimes::default(),
         })
         .and_then(|mut ex: Self| {
             ex.rungs = ex.ladder()?;
@@ -1301,7 +1304,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     fn step(&mut self, step: &StepInput) -> Result<StepOutput> {
+        self.times.start();
         self.maintain(step)?;
+        self.times.enter(Stage::Rows);
         for u in &step.table_updates {
             assert!(
                 (u.group as usize) < self.pools.kv.len(),
@@ -1353,9 +1358,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         let stride = self.spec.max_draft_tokens + 1;
         if rows.is_empty() {
+            self.times.enter(Stage::Post);
             if std::mem::take(&mut self.had_rows) {
                 self.idle_scrub()?;
             }
+            self.times.finish(0);
             return Ok(StepOutput {
                 tokens: Vec::new(),
                 stride,
@@ -1364,6 +1371,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             });
         }
         self.had_rows = true;
+        let target_rows: usize = rows.iter().map(|r| r.toks.len() + r.k as usize).sum();
         let produced = self.run_rows(&rows)?;
 
         let mut out = StepOutput {
@@ -1378,6 +1386,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             out.tokens[base..base + toks.len()].copy_from_slice(toks);
             out.num_tokens[i] = n32(toks.len());
             if let Some(l) = out.logits.as_mut() {
+                self.times.enter(Stage::Readback);
                 let mut v = Vec::new();
                 for &lr in logit_rows {
                     let at = self.s(B::Lt) + (lr as usize * vocab * 4) as u64;
@@ -1385,6 +1394,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     v.push(w.into_iter().map(f32::from_bits).collect());
                 }
                 l.push(v);
+                self.times.enter(Stage::Post);
             }
         }
         for r in &rows {
@@ -1408,6 +1418,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 rec.hiddens = (r.p()..=r.p() + r.k).collect();
             }
         }
+        self.times.finish(target_rows);
         Ok(out)
     }
 
@@ -1540,6 +1551,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             return Err(CudaError::new("a rung's program past the rungs' table"));
         }
         let base = table.addr;
+        let was = self.times.enter(Stage::Upload);
         // SAFETY: any `u32`'s bytes may be read; the table is the rungs', and the stream
         // has run every launch that read its previous contents before this copy runs.
         unsafe {
@@ -1547,6 +1559,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 std::slice::from_raw_parts(prog.words.as_ptr().cast::<u8>(), prog.words.len() * 4);
             self.dev.upload(base, src)?;
         }
+        self.times.enter(was);
         if self.path == DecodePath::Direct {
             self.stats.direct += 1;
             return self.run_ops(&prog.ops, base, chain_logits);
@@ -1606,6 +1619,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// their logits. A step that fits a rung runs padded to it, unless decode steps run
     /// eagerly.
     fn run_rows(&mut self, rows: &[Row]) -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+        self.times.enter(Stage::Build);
         let real = rows.len();
         let rung = if self.path == DecodePath::Eager {
             None
@@ -1652,6 +1666,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         rung: Option<usize>,
         caps: Option<&RungCaps>,
     ) -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+        self.times.enter(Stage::Build);
         // Padding rows' draws read the first row's logits.
         let al = |i: usize| if i >= real { 0 } else { i };
         let drafting = self.cfg.draft_tokens > 0;
@@ -1878,6 +1893,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         let (s, w) = self.sample_words(&plain, &targets, &accept);
         prog.push(Op::Sample(s, nd), w);
+        self.times.enter(Stage::Launch);
         match rung {
             Some(g) => self.run_rung(g, &prog, &mut chain_logits)?,
             None => {
@@ -1885,13 +1901,19 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 self.run_program(&prog, &mut chain_logits)?;
             }
         }
+        self.times.enter(Stage::Readback);
         let rb_len = 1 + plain.len() + accept.len() * (k1 as usize + 1);
         let rb = self.read_u32s(self.s(B::Rb), rb_len)?;
         if rb[0] != 0 {
             return Err(CudaError::new(format!("step status {:#x}", rb[0])));
         }
+        let lanes = if nd > 0 {
+            self.read_u32s(self.s(B::Lanes), width as usize * nd)?
+        } else {
+            Vec::new()
+        };
+        self.times.enter(Stage::Post);
         if nd > 0 {
-            let lanes = self.read_u32s(self.s(B::Lanes), width as usize * nd)?;
             for (d, &i) in draft_rows.iter().enumerate() {
                 drafts[i] = (0..rows[i].k)
                     .map(|j| lanes[(j * dn) as usize + d])
@@ -2093,6 +2115,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// Steps run by each path.
     pub fn decode_stats(&self) -> DecodeStats {
         self.stats
+    }
+
+    /// The host time every step has spent in each stage, by its target rows.
+    pub fn host_times(&self) -> &HostTimes {
+        &self.times
     }
 
     /// Steps that fit a rung but ran eagerly: a list past the rung's reservation, or a

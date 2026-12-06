@@ -121,6 +121,56 @@ fn steady_decode_steps_do_not_drain_the_device() {
     }
 }
 
+/// The step timers, eager and replaying graphs: a 9-token prompt's step counted in its
+/// row bucket and each drafted decode step (a token and three drafts) in its own, every
+/// stage once a step, and every step's stages adding up to its time, to the nanosecond.
+#[test]
+fn host_times_account_for_every_step() {
+    if let Some(lib) = qwen4_common::library() {
+        for path in [DecodePath::Eager, DecodePath::Replay] {
+            pair::on_path(path, || {
+                let mut h = pair::Harness::new(
+                    pair::host_device(lib.clone()),
+                    &pair::Geometry::plain(3),
+                    pair::sched(256, true),
+                );
+                h.submit(pair::request(
+                    1,
+                    pair::TestRng(5).tokens(9, pair::VOCAB),
+                    eidola_engine::sampling::SamplingParams::greedy(),
+                    24,
+                    eidola_engine::engine::CacheScope::Private,
+                ));
+                h.run();
+                let t = h.pair().cuda.host_times().summary();
+                let steps_in = |rows: u32| {
+                    t.iter()
+                        .find(|x| x.stage == "step" && x.rows.0 <= rows && rows <= x.rows.1)
+                        .map_or(0, |x| x.steps)
+                };
+                assert!(steps_in(9) >= 1, "{path:?}: the prompt's step: {t:?}");
+                assert!(steps_in(4) >= 5, "{path:?}: drafted decode steps: {t:?}");
+                for bucket in t.iter().filter(|x| x.stage == "step") {
+                    let stages: Vec<_> = t
+                        .iter()
+                        .filter(|x| x.rows == bucket.rows && x.stage != "step")
+                        .collect();
+                    assert_eq!(stages.len(), 7, "{path:?}: {t:?}");
+                    assert!(stages.iter().all(|x| x.steps == bucket.steps), "{t:?}");
+                    let sum: u64 = stages.iter().map(|x| x.sum_ns).sum();
+                    assert_eq!(
+                        sum, bucket.sum_ns,
+                        "{path:?}, rows {:?}: the stages against the steps",
+                        bucket.rows
+                    );
+                    let launch = stages.iter().find(|x| x.stage == "launch").expect("launch");
+                    assert!(launch.sum_ns > 0, "{path:?}: {t:?}");
+                }
+            });
+        }
+    }
+}
+
 /// Replaying graphs, a request decoding alone, then beside a second request's prefill and
 /// decode, then alone again: no rung is captured twice, the scratch having been grown to
 /// every rung's needs when the path was chosen.
