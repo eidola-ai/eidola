@@ -7,6 +7,7 @@ use super::cutlass::{
     Bf16Route, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_route, gemm_args, skinny_params,
 };
 use super::device::Qwen4Kernels;
+use super::fn_probe::Qwen4FnProbe;
 use super::kernels::{
     Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny,
 };
@@ -88,12 +89,18 @@ pub fn open(ordinal: usize, dir: &KernelDir) -> Result<CudaDevice> {
 
 /// GPU `ordinal` in `profile`, as [`open`] with, in the fast profile, the CUTLASS GEMMs
 /// and FA2 the fast profile runs.
+///
+/// The fast profile opens only after the logistic functions' f32 path, which its own
+/// small kernels take, has equalled the exact profile's f64 functions on this device over
+/// every input ([`Qwen4FnProbe::verify`]); otherwise opening fails, naming the function
+/// and its first differing input.
 pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Result<CudaDevice> {
     let mut dev = CudaDevice::open(ordinal, dir, profile)?;
     let gpu = dev.gpu();
     let fast = match profile {
         QwenProfile::Exact => None,
         QwenProfile::Fast => {
+            Qwen4FnProbe::load(gpu, dir)?.verify(gpu)?;
             let f32_out = KernelModule::load(gpu, dir, BF16_IMAGE)?;
             let bf16_out = KernelModule::load(gpu, dir, GemmKind::Bf16Out.kernel().0)?;
             let swap = KernelModule::load(gpu, dir, BF16_SWAP_IMAGE)?;
@@ -150,40 +157,76 @@ impl Qwen4Kernels for CudaDevice {
         unsafe { images(self)?.ops.ngram_gate(self.gpu(), p) }
     }
     unsafe fn q4_ngram_inject(&self, p: &NgramInjectParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { images(self)?.ops.ngram_inject(self.gpu(), p) }
+        let i = images(self)?;
+        if i.fast.is_some() {
+            // SAFETY: the caller's.
+            unsafe { i.ops.ngram_inject_fast(self.gpu(), p) }
+        } else {
+            // SAFETY: the caller's.
+            unsafe { i.ops.ngram_inject(self.gpu(), p) }
+        }
     }
     unsafe fn q4_mix_in(&self, p: &MixInParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.ops.mix_in(self.gpu(), p) }
     }
     unsafe fn q4_mix_act(&self, p: &MixActParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { images(self)?.ops.mix_act(self.gpu(), p) }
+        let i = images(self)?;
+        if i.fast.is_some() {
+            // SAFETY: the caller's.
+            unsafe { i.ops.mix_act_fast(self.gpu(), p) }
+        } else {
+            // SAFETY: the caller's.
+            unsafe { i.ops.mix_act(self.gpu(), p) }
+        }
     }
     unsafe fn q4_mixer_up(&self, p: &MixerUpParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { fast(self)?.skinny.mixer_up(self.gpu(), p) }
     }
     unsafe fn q4_mix_out(&self, p: &MixOutParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { images(self)?.ops.mix_out(self.gpu(), p) }
+        let i = images(self)?;
+        if i.fast.is_some() {
+            // SAFETY: the caller's.
+            unsafe { i.ops.mix_out_fast(self.gpu(), p) }
+        } else {
+            // SAFETY: the caller's.
+            unsafe { i.ops.mix_out(self.gpu(), p) }
+        }
     }
     unsafe fn q4_dn_norm(&self, p: &DnNormParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { images(self)?.ops.dn_norm(self.gpu(), p) }
+        let i = images(self)?;
+        if i.fast.is_some() {
+            // SAFETY: the caller's.
+            unsafe { i.ops.dn_norm_fast(self.gpu(), p) }
+        } else {
+            // SAFETY: the caller's.
+            unsafe { i.ops.dn_norm(self.gpu(), p) }
+        }
     }
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.ops.dn_widen(self.gpu(), p) }
     }
     unsafe fn q4_dn_in(&self, p: &DnInParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { images(self)?.dn.dn_in(self.gpu(), p) }
+        let i = images(self)?;
+        if i.fast.is_some() {
+            // SAFETY: the caller's.
+            unsafe { i.dn.dn_in_fast(self.gpu(), p) }
+        } else {
+            // SAFETY: the caller's.
+            unsafe { i.dn.dn_in(self.gpu(), p) }
+        }
     }
     unsafe fn q4_dn_out(&self, p: &DnOutParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { images(self)?.dn.dn_out(self.gpu(), p) }
+        let i = images(self)?;
+        if i.fast.is_some() {
+            // SAFETY: the caller's.
+            unsafe { i.dn.dn_out_fast(self.gpu(), p) }
+        } else {
+            // SAFETY: the caller's.
+            unsafe { i.dn.dn_out(self.gpu(), p) }
+        }
     }
     unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()> {
         // SAFETY: the caller's.
@@ -202,8 +245,14 @@ impl Qwen4Kernels for CudaDevice {
         unsafe { images(self)?.moe.quant_gather(self.gpu(), p) }
     }
     unsafe fn q4_swiglu_quant(&self, p: &SwigluQuantParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { images(self)?.moe.swiglu_quant(self.gpu(), p) }
+        let i = images(self)?;
+        if i.fast.is_some() {
+            // SAFETY: the caller's.
+            unsafe { i.moe.swiglu_quant_fast(self.gpu(), p) }
+        } else {
+            // SAFETY: the caller's.
+            unsafe { i.moe.swiglu_quant(self.gpu(), p) }
+        }
     }
     unsafe fn q4_lin8_expert(&self, p: &Lin8ExpertParams) -> Result<()> {
         // SAFETY: the caller's.

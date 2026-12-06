@@ -289,3 +289,29 @@ struct Qw4DnOutParams {
 QW_ABI_STRUCT(Qw4DnOutParams, 592);
 QW_ABI_FIELD(Qw4DnOutParams, norm, 520);
 QW_ABI_FIELD(Qw4DnOutParams, o_rows, 576);
+
+// ---- the logistic functions' device check (`qwen4_fn_probe.cu`) ----
+
+// One sweep of `qwen4_fn_probe`: `fn` (`QW4_FN_SIGMOID`, `QW4_FN_SILU` or
+// `QW4_FN_GATE`) over every input, the f32 path at `guard` ulp (0xffffffff:
+// the kernels' `kFnGuard`) against the f64 function. `out` is `[mismatches,
+// first mismatching input, f64 results]`, `[0, 0xffffffff, 0]` before the
+// sweep; an input is the BF16 bits of `x`, or of the gate's `n` above `z`'s.
+// `poison` names an input whose f32 result the sweep flips (0xffffffff none),
+// for the check's own test.
+struct Qw4FnProbeParams {
+  const float* sigma;  // [65536] `ds::sigmoid32` of each BF16, for `QW4_FN_GATE`
+  float* table;        // [65536] written by `eidola_qwen4_fn_probe_table`
+  uint32_t* out;       // [3]
+  uint32_t fn;
+  uint32_t guard;
+  uint32_t poison;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4FnProbeParams, 40);
+QW_ABI_FIELD(Qw4FnProbeParams, fn, 24);
+QW_ABI_FIELD(Qw4FnProbeParams, poison, 32);
+
+#define QW4_FN_SIGMOID 0u
+#define QW4_FN_SILU 1u
+#define QW4_FN_GATE 2u
