@@ -474,7 +474,7 @@ fn qwen38_step_streams_are_pinned() {
             "tight drafted",
             qwen38(48, 12),
             config(7, 64, true),
-            "9b0ac16af19651c010b5b19974826489",
+            "b43d76e307abde901c118eafe3082fa4",
         ),
         (
             "tiered drafted",
@@ -505,7 +505,7 @@ fn qwen35_step_streams_are_pinned() {
             "tight drafted",
             qwen35(48, 12),
             config(7, 64, true),
-            "414e8f66741d1017070fea001fe30b43",
+            "f4b9a8df39b1df620c425aea18e8dd50",
         ),
     ];
     check(&cases, 37);

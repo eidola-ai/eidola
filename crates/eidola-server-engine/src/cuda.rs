@@ -768,7 +768,8 @@ pub struct QwenPools {
 ///   seat its base and the one fresh buffer a step may store for it, which is the serving
 ///   core's minimum progress; and its `P` retention points' snapshots, as MiMo's sliding
 ///   pools hold `P` retained windows a seat. Snapshots of finished turns are cache and
-///   share the pool, reclaimed least recently used first;
+///   share the pool, reclaimed least recently used first (one a queued request awaits
+///   last);
 /// * every **KV group** gets what is left, `floor((kv_device_bytes − state bytes) / K)`
 ///   blocks, `K` the bytes of one block of every group together
 ///   (`recurrent_kv_block_bytes`: BF16 K and V of the target's attention layers and,
@@ -1027,7 +1028,7 @@ pub type Qwen4Pools = QwenPools;
 ///   (`eidola_common::engine_deployment::sparse_moe_state_buffers`): the zero state, a base
 ///   per seat, and a margin shared by every seat for the fresh buffers a step writes when a
 ///   cache entry holds a base and for the prefix cache's snapshots, reclaimed least recently
-///   used first;
+///   used first (one a queued request awaits last);
 /// * every **KV group** gets what is left, `floor((kv_device_bytes − state bytes) / K)`
 ///   blocks, `K` the bytes of one block of every group together (`sparse_moe_kv_block_bytes`:
 ///   BF16 K and V of the target's attention layers and their indexer keys and, drafting,
