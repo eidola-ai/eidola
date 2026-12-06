@@ -182,7 +182,11 @@ impl Qwen4Kernels for HostDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        self.run("qwen4_index_score", p, index_score_grid(p))
+        if index_score_takes_groups(p) {
+            self.run("qwen4_index_score_groups", p, index_score_groups_grid(p))
+        } else {
+            self.run("qwen4_index_score", p, index_score_grid(p))
+        }
     }
     unsafe fn q4_index_select(&self, p: &IndexSelectParams) -> Result<()> {
         if p.rows == 0 {

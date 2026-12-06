@@ -127,8 +127,10 @@ pub fn ngram_inject_grid(p: &NgramInjectParams) -> Result<[u32; 3]> {
 }
 
 /// Rows from which the residual combine and norm take their many-row form
-/// ([`Qwen4Ops::mix_in_rows`]): a half-warp a (row, stream) in place of a block.
-pub const MIX_IN_ROWS: u32 = 16;
+/// ([`Qwen4Ops::mix_in_rows`]): a half-warp a (row, stream) in place of a block. A
+/// half-warp walks its stream's row serially, so the form pays only where the block
+/// form's rows fill the device many times over.
+pub const MIX_IN_ROWS: u32 = 1024;
 /// (row, stream) items of a block of the many-row form (`kMixRowsItems`).
 const MIX_IN_ROWS_ITEMS: u32 = BLOCK_THREADS / 16;
 
@@ -427,8 +429,11 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
 }
 
 /// Rows from which the MoE finalize takes its many-row form
-/// ([`Qwen4Moe::moe_finalize_rows`]): a block of 128 a row, a half-warp a stream.
-pub const FINALIZE_ROWS: u32 = 16;
+/// ([`Qwen4Moe::moe_finalize_rows`]): a block of 128 a row, a half-warp a stream. A
+/// row's block takes about 46 us on a B200 however few rows there are (against 12 us
+/// at 64 rows and 24 us at 256 for a block a row), so the form pays only where the
+/// cluster form's rows fill the device many times over.
+pub const FINALIZE_ROWS: u32 = 1024;
 /// Threads of the many-row form's block (`kFinalizeRowsThreads`).
 const FINALIZE_ROWS_THREADS: u32 = BLOCK_THREADS;
 
@@ -512,6 +517,29 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
     rows_grid(score_ctas(p.score_stride, p.rows), p.rows)
 }
 
+/// Rows from which the indexer's scores take their many-row form
+/// ([`Qwen4Index::index_score_groups`], a thread a group) where its key reads are aligned
+/// ([`index_score_groups_grid`]). The 16-lane form stages the row's query in each of its
+/// many blocks: on a B200 at 2,048 groups it takes 3.8 us at one row (the many-row form
+/// 9.1) and 49 us at 64 (the many-row form 26).
+pub const SCORE_GROUPS_ROWS: u32 = 16;
+
+/// The many-row form's grid of the indexer's scores, refused unless each key is read
+/// eight elements at a time from a 16-byte boundary.
+pub fn index_score_groups_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
+    index_score_grid(p)?;
+    ensure(
+        p.dim.is_multiple_of(8) && p.x.is_multiple_of(16),
+        "index score groups: key alignment",
+    )?;
+    rows_grid(score_group_ctas(p.score_stride, p.rows), p.rows)
+}
+
+/// Whether the indexer's scores take their many-row form.
+pub fn index_score_takes_groups(p: &IndexScoreParams) -> bool {
+    p.rows >= SCORE_GROUPS_ROWS && index_score_groups_grid(p).is_ok()
+}
+
 /// Threads of the indexer's score block (`kScoreThreads`).
 const SCORE_THREADS: u32 = 256;
 
@@ -525,6 +553,14 @@ const SCORE_GROUPS: u32 = SCORE_THREADS / 16;
 fn score_ctas(score_stride: u32, rows: u32) -> u32 {
     score_stride
         .div_ceil(SCORE_GROUPS)
+        .min(1024u32.div_ceil(rows.max(1)).max(4))
+        .max(1)
+}
+
+/// Blocks a row's scores take in the many-row form: [`score_ctas`] at a group a thread.
+fn score_group_ctas(score_stride: u32, rows: u32) -> u32 {
+    score_stride
+        .div_ceil(SCORE_THREADS)
         .min(1024u32.div_ceil(rows.max(1)).max(4))
         .max(1)
 }
@@ -926,6 +962,7 @@ pub struct Qwen4Index {
     index_compress: Kernel,
     index_score: Kernel,
     index_score_mispaired: Kernel,
+    index_score_groups: Kernel,
     index_select: Kernel,
     list_pages: Kernel,
     attend_pages: Kernel,
@@ -960,6 +997,12 @@ impl Qwen4Index {
                 &m,
                 i,
                 "eidola_qwen4_index_score_mispaired",
+                SCORE_THREADS,
+            )?,
+            index_score_groups: bound::<IndexScoreParams>(
+                &m,
+                i,
+                "eidola_qwen4_index_score_groups",
                 SCORE_THREADS,
             )?,
             index_select: bound::<IndexSelectParams>(
@@ -1434,8 +1477,30 @@ impl Qwen4Index {
         /// The group keys the rows close, after [`Qwen4Index::index_raw`] over the same rows.
         index_compress, index_compress, IndexKeyParams, index_compress_grid, |p| p.rows);
     launcher!(
-        /// The rows' scores of their complete groups.
-        index_score, index_score, IndexScoreParams, index_score_grid, |p| p.rows);
+        /// The rows' scores of their complete groups, 16 lanes a group.
+        index_score_lanes, index_score, IndexScoreParams, index_score_grid, |p| p.rows);
+    launcher!(
+        /// [`Qwen4Index::index_score_lanes`]'s bits, a thread a group.
+        index_score_groups, index_score_groups, IndexScoreParams, index_score_groups_grid,
+        |p| p.rows);
+
+    /// The rows' scores of their complete groups in the form for their rows: 16 lanes a
+    /// group below [`SCORE_GROUPS_ROWS`], a thread a group from it
+    /// ([`index_score_takes_groups`]).
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Index::index_score_lanes`]'s.
+    pub unsafe fn index_score(&self, gpu: &Gpu, p: &IndexScoreParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe {
+            if index_score_takes_groups(p) {
+                self.index_score_groups(gpu, p)
+            } else {
+                self.index_score_lanes(gpu, p)
+            }
+        }
+    }
     launcher!(
         /// The scores with each group's lanes summed in another tree: not the indexer's
         /// arithmetic, for the device test that the pairing shows.
@@ -1826,6 +1891,32 @@ mod tests {
             })
             .is_err()
         );
+        // The many-row form, a group a thread: 4 blocks cover 1,000 groups at 7 rows,
+        // and its keys read from 16-byte boundaries.
+        let aligned = IndexScoreParams { x: 16, ..score };
+        assert_eq!(index_score_groups_grid(&aligned).unwrap(), [4, 7, 1]);
+        assert_eq!(
+            index_score_groups_grid(&IndexScoreParams {
+                score_stride: 9000,
+                ..aligned
+            })
+            .unwrap(),
+            [36, 7, 1]
+        );
+        for bad in [
+            IndexScoreParams {
+                dim: 124,
+                ..aligned
+            },
+            IndexScoreParams { x: 24, ..aligned },
+        ] {
+            assert!(index_score_groups_grid(&bad).is_err());
+            assert!(index_score_grid(&bad).is_ok());
+            assert!(!index_score_takes_groups(&IndexScoreParams {
+                rows: SCORE_GROUPS_ROWS,
+                ..bad
+            }));
+        }
         let select = IndexSelectParams {
             scores: 1,
             positions: 2,

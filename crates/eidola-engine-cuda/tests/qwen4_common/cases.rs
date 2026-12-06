@@ -1101,8 +1101,9 @@ pub fn ops(seed: u64) -> Vec<Job> {
     jobs.push(dn_widen(&mut g, 32));
     jobs.push(dn_widen(&mut g, 300));
     jobs.extend(dn_step(&mut g));
-    jobs.extend(mixer_combine_rows(&mut g, 4, 2048, 17));
-    jobs.extend(mixer_combine_rows(&mut g, 3, 203, 16));
+    let from = k::MIX_IN_ROWS as usize;
+    jobs.extend(mixer_combine_rows(&mut g, 4, 2048, from + 1));
+    jobs.extend(mixer_combine_rows(&mut g, 3, 203, from));
     jobs
 }
 
@@ -1726,7 +1727,10 @@ pub fn moe_cases(seed: u64) -> Vec<Job> {
     jobs.push(moe_sum_order(&mut g, 3, 4096, 16, 8));
     jobs.push(moe_sum_order(&mut g, 2, 2048, 8, 4));
     jobs.push(moe_bad_pairs());
-    jobs.extend(moe_finalize_rows_cases(&mut g, 17));
+    jobs.extend(moe_finalize_rows_cases(
+        &mut g,
+        k::FINALIZE_ROWS as usize + 1,
+    ));
     jobs
 }
 
@@ -2709,6 +2713,37 @@ pub fn index_cases(seed: u64) -> Vec<Job> {
     jobs.push(index_raw_unmapped(&mut g));
     jobs.extend(attend_cases(&mut g, &model));
     jobs
+}
+
+/// The indexer's chain at the model's heads, a prefill of 300 positions and then a step
+/// of `rows` rows for each of `rows_list`: the scores' forms side by side
+/// (`the_score_forms_are_one_on_the_device`).
+pub fn index_score_rows(seed: u64, rows_list: &[usize]) -> Vec<Job> {
+    let mut g = Lcg(seed);
+    let model = IndexGeometry {
+        hidden: 128,
+        heads: 4,
+        dim: 128,
+        group: 4,
+        budget: 3,
+        rotary: 64,
+        block_size: 8,
+        layer: 1,
+        layers: 3,
+    };
+    rows_list
+        .iter()
+        .map(|&rows| {
+            index_chain(
+                &mut g,
+                &format!("index, 300 positions then {rows} rows"),
+                &model,
+                &[300, rows],
+                false,
+                None,
+            )
+        })
+        .collect()
 }
 
 /// The attention over the indexer's selections: through `attention_mix` over prefill

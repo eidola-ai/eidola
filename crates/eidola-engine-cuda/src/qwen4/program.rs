@@ -55,8 +55,14 @@ use crate::qwen_sampler::{accept_work_bytes, sample_work_bytes};
 
 /// Rows up to which the fast profile's mixer runs its activations, up projection and
 /// block input as one launch: past them every block's own copy of the activations costs
-/// more than the two launches it saves.
-pub(super) const MIXER_FUSED_ROWS: usize = 2;
+/// more than the two launches it saves (on a B200 the one launch is the faster at one
+/// row only).
+pub(super) const MIXER_FUSED_ROWS: usize = 1;
+
+/// Rows up to which the fast profile runs the router's logits and the router as one
+/// launch: its last block routes the rows one after another on one warp, so each row
+/// past the first adds a serial router to the launch the fusion saves.
+pub(super) const ROUTE_FUSED_ROWS: usize = 1;
 
 /// A device buffer grown to what a pass needs. The buffer it replaces is zeroed (and the
 /// device drained) before it is freed: it may hold request data.
@@ -1284,8 +1290,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     /// The router's logits, `X`'s `rows` rows through `proj` into `route.logits`, and the
-    /// router over them: in the fast profile one launch where the skinny GEMM takes the
-    /// projection (up to its 8 rows), else the projection then the router.
+    /// router over them: in the fast profile at up to [`ROUTE_FUSED_ROWS`] rows one launch
+    /// where the skinny GEMM takes the projection, else the projection then the router.
     fn project_route(&self, proj: &Bf16W, rows: usize, route: &RouteParams) -> Result<()> {
         let p = LinearParams {
             x: self.s(B::X),
@@ -1298,7 +1304,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             out_stride: proj.n,
             out_f32: 0,
         };
-        if self.fast && rows > 0 {
+        if self.fast && rows > 0 && rows <= ROUTE_FUSED_ROWS {
             let kind = bf16_form_in(&self.cfg.bf16_splits, proj.n, proj.k, false);
             if kind == GemmKind::Bf16Out
                 && bf16_route(kind, proj.n, proj.k, p.rows) == Bf16Route::Skinny

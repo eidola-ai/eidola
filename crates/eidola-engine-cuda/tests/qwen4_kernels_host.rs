@@ -116,6 +116,31 @@ fn qwen4_index_bodies_equal_the_model_crate() {
     }
 }
 
+/// The indexer's chain with a step of 1, 16, 64 and 256 rows: the scores of the first
+/// 16 lanes a group and of the rest a thread a group, each the model crate's.
+#[test]
+fn score_forms_equal_the_model_crate() {
+    let jobs = cases::index_score_rows(0x5c0, &[1, 16, 64, 256]);
+    let groups = |rows: u32| {
+        jobs.iter()
+            .flat_map(|j| &j.calls)
+            .filter_map(|c| match c {
+                Call::IndexScore(p) if p.rows == rows => {
+                    Some(eidola_engine_cuda::qwen4::kernels::index_score_takes_groups(p))
+                }
+                _ => None,
+            })
+            .collect::<Vec<bool>>()
+    };
+    assert_eq!(groups(1), [false]);
+    for rows in [16, 64, 256] {
+        assert_eq!(groups(rows), [true], "{rows} rows");
+    }
+    if run_on_host(&jobs) {
+        println!("both score forms match the reference");
+    }
+}
+
 /// A row's scores do not depend on how many blocks share its groups: the index jobs
 /// again with every score launch on one block a row, which then takes each of its
 /// passes in turn (the wide prefill's rows more than one).
