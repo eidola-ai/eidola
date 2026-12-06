@@ -596,7 +596,8 @@ const Q4_ROWS: [u32; 3] = [1, 64, 256];
 /// - `q4_moe_finalize`: four streams of 2,048, top 8, with the next norm;
 /// - `q4_index_score`, `q4_index_select`, `q4_list_pages`: every row at entry 8,191 (2,048
 ///   groups of four, the budget's 512 picked), four heads of 128, each row's X region
-///   and KV blocks its own;
+///   and KV blocks its own; the scores again with every row reading one sequence's keys
+///   (`"shared":true`, a prefill's rows);
 /// - `q4_gemm_bf16`: each BF16 projection shape of a layer on its fast form, at 1 to 256
 ///   rows (and 64 and 1 again at the end, `"order"`), 80 launches a graph cycling
 ///   through 320 MB of weight copies, so that no launch finds its weight in cache.
@@ -889,7 +890,18 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             ok(unsafe { q4.q4_index_score(&score) })
         });
         println!(
-            "{{\"bench\":\"q4_index_score\",\"rows\":{rows},\"groups\":{groups},\"us\":{us:.2}}}"
+            "{{\"bench\":\"q4_index_score\",\"rows\":{rows},\"groups\":{groups},\"shared\":false,\"us\":{us:.2}}}"
+        );
+        let shared = IndexScoreParams {
+            row_table: a.zeroed(rows as usize * 4),
+            ..score
+        };
+        // SAFETY: as above, every row reading the first row's table and blocks.
+        let us = replayed(&q4, it, 20, &mut |_| {
+            ok(unsafe { q4.q4_index_score(&shared) })
+        });
+        println!(
+            "{{\"bench\":\"q4_index_score\",\"rows\":{rows},\"groups\":{groups},\"shared\":true,\"us\":{us:.2}}}"
         );
         let select = IndexSelectParams {
             scores: score.scores,
