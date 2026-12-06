@@ -16,8 +16,8 @@
 // - `eidola_qwen4_index_raw`: (⌈dim / 128⌉, rows), a thread an element.
 // - `eidola_qwen4_index_compress`: ⌈rows / 128⌉, a thread a row; launched
 //   after `eidola_qwen4_index_raw` over the same rows.
-// - `eidola_qwen4_index_score`: (blocks, rows), a block of 256 a few groups of
-//   a row at a time, the row's groups strided over its blocks.
+// - `eidola_qwen4_index_score`: (blocks, rows), a block of 256 a group a
+//   thread, the row's groups strided over its blocks.
 // - `eidola_qwen4_index_select`: rows, a block of 512 a row.
 // - `eidola_qwen4_list_pages`: rows, a block of 128 a row; after
 //   `eidola_qwen4_index_select`.
@@ -44,7 +44,8 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
 EIDOLA_KERNEL_META(eidola_qwen4_index_compress, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4IndexKeyParams));
 
-extern "C" __global__ void __launch_bounds__(q4k::kScoreThreads)
+// Two blocks a multiprocessor (128 registers a thread).
+extern "C" __global__ void __launch_bounds__(q4k::kScoreThreads, 2)
     eidola_qwen4_index_score(const __grid_constant__ Qw4IndexScoreParams p) {
   q4k::pdl_enter();
   __shared__ q4k::ScoreShared sh;
