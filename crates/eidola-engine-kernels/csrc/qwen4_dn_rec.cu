@@ -23,8 +23,25 @@ __device__ __forceinline__ float group_sum(float part, uint32_t l) {
   return part + 0.0f;
 }
 
+// `group_sum` of two partials, their shuffles side by side.
+__device__ __forceinline__ void group_sum2(float& a, float& b, uint32_t l) {
+  const float a2 = __shfl_xor_sync(0xffffffffu, a, 2);
+  const float b2 = __shfl_xor_sync(0xffffffffu, b, 2);
+  a = qwk::dn_tree_step(a, a2, l, 2);
+  b = qwk::dn_tree_step(b, b2, l, 2);
+  const float a1 = __shfl_xor_sync(0xffffffffu, a, 1);
+  const float b1 = __shfl_xor_sync(0xffffffffu, b, 1);
+  a = qwk::dn_tree_step(a, a1, l, 1);
+  b = qwk::dn_tree_step(b, b1, l, 1);
+  a = a + 0.0f;
+  b = b + 0.0f;
+}
+
 // The general form: the next chunk fetched into registers while the block runs
-// this one.
+// this one, and a position's output taken with the next position's `r`
+// (`dn_fma_out_decay`): its query stays staged until then, and the last
+// position's output is taken after the loop. Every value is the one the
+// position's own step would give.
 template <bool kReversed>
 __device__ __forceinline__ void rec_general(const QwDnRecParams& p) {
   __shared__ qwk::DnRecShared sh;
@@ -43,6 +60,9 @@ __device__ __forceinline__ void rec_general(const QwDnRecParams& p) {
   qwk::dn_rec_stores(p, s, 0, h, j, l, st);
   qwk::dn_rec_put(f, t, sh, 0);
   __syncthreads();
+  // The position whose output is due, and its staged query.
+  const float* due = nullptr;
+  uint32_t due_at = 0;
   uint32_t b = 0;
   for (uint32_t base = 0; base < s.count; base += qwk::kDnChunk, b ^= 1) {
     const bool more = base + qwk::kDnChunk < s.count;
@@ -50,25 +70,46 @@ __device__ __forceinline__ void rec_general(const QwDnRecParams& p) {
     const uint32_t n = s.count - base < qwk::kDnChunk ? s.count - base : qwk::kDnChunk;
     for (uint32_t u = 0; u < n; ++u) {
       const uint32_t i = base + u;
-      float x[qwk::kDnPer];
-      qwk::dn_row(sh.k[b][u][l], x);
-      const float r = group_sum(q4k::dn_fma_decay<kReversed>(st, x, sh.alpha[b][u]), l);
-      q4k::dn_fma_update(st, x, sh.v[b][u][c], sh.beta[b][u], r);
-      if (i >= s.out_from) {
-        qwk::dn_row(sh.q[b][u][l], x);
-        const float o = group_sum(q4k::dn_fma_partial<kReversed>(st, x), l);
-        if (l == 0 && j < p.v_dim) qwk::dn_rec_out(p, s.first + i, h, j, o);
+      float r;
+      if (due != nullptr) {
+        float o;
+        q4k::dn_fma_out_decay<kReversed>(st, due, sh.k[b][u][l], sh.alpha[b][u], o, r);
+        group_sum2(o, r, l);
+        if (l == 0 && j < p.v_dim) qwk::dn_rec_out(p, s.first + due_at, h, j, o);
+      } else {
+        float x[qwk::kDnPer];
+        qwk::dn_row(sh.k[b][u][l], x);
+        r = group_sum(q4k::dn_fma_decay<kReversed>(st, x, sh.alpha[b][u]), l);
       }
+      {
+        float x[qwk::kDnPer];
+        qwk::dn_row(sh.k[b][u][l], x);
+        q4k::dn_fma_update(st, x, sh.v[b][u][c], sh.beta[b][u], r);
+      }
+      due = i >= s.out_from ? sh.q[b][u][l] : nullptr;
+      due_at = i;
       qwk::dn_rec_stores(p, s, i + 1, h, j, l, st);
     }
-    if (more) qwk::dn_rec_put(f, t, sh, b ^ 1);
+    // The next chunk goes into the previous chunk's buffer, whose last query
+    // this chunk's first position read: every thread past that read first.
+    if (more) {
+      if (base > 0) __syncthreads();
+      qwk::dn_rec_put(f, t, sh, b ^ 1);
+    }
     __syncthreads();
+  }
+  if (due != nullptr) {
+    float x[qwk::kDnPer];
+    qwk::dn_row(due, x);
+    const float o = group_sum(q4k::dn_fma_partial<kReversed>(st, x), l);
+    if (l == 0 && j < p.v_dim) qwk::dn_rec_out(p, s.first + due_at, h, j, o);
   }
 }
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(qwk::kDnThreads)
+// Four blocks a multiprocessor (at most 128 registers a thread).
+extern "C" __global__ void __launch_bounds__(qwk::kDnThreads, 4)
     eidola_qwen4_dn_rec(const __grid_constant__ QwDnRecParams p) {
   q4k::pdl_enter();
   rec_general<false>(p);
@@ -120,7 +161,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_dn_rec_short, qwk::kDnThreads, 1, 1, 0, 1, 1, 1,
 
 // The general form with each lane's terms fused in descending order: not the
 // recurrence's arithmetic, for the device test alone.
-extern "C" __global__ void __launch_bounds__(qwk::kDnThreads)
+extern "C" __global__ void __launch_bounds__(qwk::kDnThreads, 4)
     eidola_qwen4_dn_rec_reversed(const __grid_constant__ QwDnRecParams p) {
   q4k::pdl_enter();
   rec_general<true>(p);
