@@ -7,6 +7,7 @@
 //! launch is a programmatic dependent launch ([`Kernel::launch_dependent`]).
 
 use super::abi::*;
+use crate::deltanet::{DnRecParams, dn_rec_grid};
 use crate::{CudaError, Gpu, Kernel, KernelDir, KernelModule, Result};
 
 fn refuse(what: &str) -> CudaError {
@@ -946,6 +947,56 @@ impl Qwen4Moe {
         /// [`Qwen4Moe::quant_gather`] and [`Qwen4Moe::moe_groups`] in one launch.
         quant_gather_groups, quant_gather_groups, GatherGroupsParams, quant_gather_groups_grid,
         |p| p.groups.experts);
+}
+
+/// Threads of a block of the DeltaNet recurrence (`qwk::kDnThreads`).
+const DN_REC_THREADS: u32 = 128;
+
+/// The fast profile's DeltaNet recurrence (`qwen4_dn_rec`): the recurrence Qwen4 shares
+/// with Qwen3.8 (`crate::deltanet`), in its grid and both its forms, with each product
+/// fused into the sum it joins; and its entry over each lane's terms in reverse, for the
+/// device test.
+pub struct Qwen4DnRec {
+    _module: KernelModule,
+    rec: Kernel,
+    rec_short: Kernel,
+    rec_reversed: Kernel,
+}
+
+impl Qwen4DnRec {
+    pub const IMAGE: &'static str = "qwen4_dn_rec";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4DnRec> {
+        Qwen4DnRec::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4DnRec> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        let entry = |symbol| bound::<DnRecParams>(&m, i, symbol, DN_REC_THREADS);
+        Ok(Qwen4DnRec {
+            rec: entry("eidola_qwen4_dn_rec")?,
+            rec_short: entry("eidola_qwen4_dn_rec_short")?,
+            rec_reversed: entry("eidola_qwen4_dn_rec_reversed")?,
+            _module: m,
+        })
+    }
+}
+
+impl Qwen4DnRec {
+    launcher!(
+        /// The fast recurrence over each of `p.seqs`' runs, prefetching its next positions
+        /// while it runs these.
+        rec, rec, DnRecParams, dn_rec_grid, |p| p.seq_count);
+    launcher!(
+        /// [`Qwen4DnRec::rec`]'s bits, each chunk staged before it runs, at twice the
+        /// blocks an SM: the form for runs of a few positions.
+        rec_short, rec_short, DnRecParams, dn_rec_grid, |p| p.seq_count);
+    launcher!(
+        /// [`Qwen4DnRec::rec`] with each lane's terms fused in descending order: not the
+        /// recurrence's arithmetic, for the device test alone.
+        rec_reversed, rec_reversed, DnRecParams, dn_rec_grid, |p| p.seq_count);
 }
 
 /// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), and
