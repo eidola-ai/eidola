@@ -85,18 +85,28 @@ DS_FN void index_compress_thread(const Qw4IndexKeyParams& p, uint32_t row) {
 
 // ---- the scores ----
 
+// A block of 256 threads scores 16 of a row's groups at a time: a group to each
+// 16 lanes (half a warp), lane `j` holding the terms `i ≡ j (mod 16)` of the
+// key's full 16-wide chunks (`tensor::dot`'s lanes). Lane `j` reads the key's
+// elements `j, j + 16, …`, so the 16 lanes of a group read 32 contiguous bytes
+// a load; the row's query is staged once and each lane holds its terms of up
+// to four heads in registers. Per (group, head) the lanes' sums go through
+// `pinned_reduce`'s tree (lane `j` adds lane `j + w`'s sum, `w` = 8, 4, 2, 1),
+// lane 0 adds the tail, clamps, and sums the heads in `pinned_sum`'s order
+// over the root. Block `bx` of `ctas` takes the row's groups
+// `16 · (bx + ctas · n) + slot`.
 constexpr uint32_t kScoreThreads = 256;
-// Heads a thread's accumulators hold at once.
-constexpr uint32_t kScoreHeads = 2;
-// A query head's row in `ScoreShared::q` (every thread of a warp reads the
-// same elements, so a read is a broadcast).
-constexpr uint32_t kScoreQStride = QW4_INDEX_DIM_MAX;
-// A key's 8-wide chunks at most.
-constexpr uint32_t kScoreChunks = QW4_INDEX_DIM_MAX / 8;
+// Groups a block holds at once (a group to each 16 lanes).
+constexpr uint32_t kScoreGroups = kScoreThreads / 16;
+// A lane's terms of a key's full chunks.
+constexpr uint32_t kScoreLane = QW4_INDEX_DIM_MAX / 16;
+// Heads a lane's query registers hold at once.
+constexpr uint32_t kScoreHeads = 4;
+static_assert(QW4_INDEX_HEADS_MAX <= 4 * kScoreHeads, "a group's heads in four batches");
 
 struct ScoreShared {
-  // The row's query widened, read eight elements at a time.
-  alignas(16) float q[QW4_INDEX_HEADS_MAX * kScoreQStride];
+  // The row's query widened, head `h` at `h · QW4_INDEX_DIM_MAX`.
+  float q[QW4_INDEX_HEADS_MAX * QW4_INDEX_DIM_MAX];
 };
 
 // Group `g`'s compressed key, in its table's block `b`.
@@ -109,31 +119,72 @@ DS_FN const uint16_t* score_key(const Qw4IndexScoreParams& p, int32_t b, uint32_
          static_cast<uint64_t>(at % p.block_size / p.group) * p.dim;
 }
 
-// Eight BF16 values from 16-byte aligned `p`, two a word, the first low.
-DS_FN void load_bf16x8(const uint16_t* p, uint32_t (&w)[4]) {
-#if defined(__CUDA_ARCH__)
-  const uint4 v = *reinterpret_cast<const uint4*>(p);
-  w[0] = v.x;
-  w[1] = v.y;
-  w[2] = v.z;
-  w[3] = v.w;
-#else
-  for (uint32_t i = 0; i < 4; ++i) {
-    w[i] = static_cast<uint32_t>(p[2 * i]) | (static_cast<uint32_t>(p[2 * i + 1]) << 16);
+// Lane `j`'s query terms of heads `h0 ..` (0 past the heads and the full chunks).
+DS_FN void score_query(const ScoreShared& sh, uint32_t heads, uint32_t full, uint32_t h0,
+                       uint32_t j, float (&q)[kScoreHeads][kScoreLane]) {
+  QW_UNROLL
+  for (uint32_t hh = 0; hh < kScoreHeads; ++hh) {
+    QW_UNROLL
+    for (uint32_t m = 0; m < kScoreLane; ++m) {
+      const uint32_t i = j + 16 * m;
+      q[hh][m] = h0 + hh < heads && i < full ? sh.q[(h0 + hh) * QW4_INDEX_DIM_MAX + i] : 0.0f;
+    }
   }
-#endif
-}
-DS_FN float bf16_word(const uint32_t (&w)[4], uint32_t e) {
-  return ds::f32_from_bits(e % 2 == 0 ? w[e / 2] << 16 : w[e / 2] & 0xffff0000u);
 }
 
-// Row `row`'s groups `bx · 256 + t`, strided by the grid's blocks: a thread a
-// group, every head. Head `h`'s product with the group's key is
-// `tensor::dot`'s, lane `l < 16` summing the terms `i ≡ l (mod 16)` of the
-// full 16-wide chunks in ascending `i` (the key read eight terms at a time, in
-// order), the tail the rest; the score is the heads' clamped products in
-// `pinned_sum`'s order over the root. A thread takes its heads two at a time.
-template <class P>
+// Lane `j`'s key terms.
+DS_FN void score_key_lane(const uint16_t* k, uint32_t full, uint32_t j, float (&kv)[kScoreLane]) {
+  QW_UNROLL
+  for (uint32_t m = 0; m < kScoreLane; ++m) {
+    const uint32_t i = j + 16 * m;
+    kv[m] = i < full ? ds::bf16_value(k[i]) : 0.0f;
+  }
+}
+
+// Lane `j`'s sums for heads `h0 ..`: its products in ascending `i`, from +0.
+DS_FN void score_lane(const float (&q)[kScoreHeads][kScoreLane], const float (&kv)[kScoreLane],
+                      uint32_t full, uint32_t j, float (&acc)[kScoreHeads]) {
+  QW_UNROLL
+  for (uint32_t hh = 0; hh < kScoreHeads; ++hh) {
+    acc[hh] = 0.0f;
+    QW_UNROLL
+    for (uint32_t m = 0; m < kScoreLane; ++m) {
+      if (j + 16 * m < full) acc[hh] = acc[hh] + q[hh][m] * kv[m];
+    }
+  }
+}
+
+// Head `h`'s clamped product from its lanes' tree (`tree`, lane 0's) and the
+// tail past the full chunks.
+DS_FN float score_term(const ScoreShared& sh, const uint16_t* k, uint32_t dim, uint32_t full,
+                       uint32_t h, float tree) {
+  float tail = 0.0f;
+  for (uint32_t i = full; i < dim; ++i) {
+    tail = tail + sh.q[h * QW4_INDEX_DIM_MAX + i] * qwk::bf16_in(k, i);
+  }
+  const float d = tree + tail;
+  return d > 0.0f ? d : 0.0f;
+}
+
+#if defined(__CUDA_ARCH__)
+// `pinned_reduce`'s tree over a group's 16 lanes: lane `j < w` adds lane
+// `j + w`'s sum, `w` = 8, 4, 2, 1; lane 0 holds the result. `kMispaired` takes
+// `w` = 1, 2, 4, 8 instead, the pairing no score uses: the device test's check
+// that the pairing shows.
+template <bool kMispaired>
+__device__ __forceinline__ void score_tree(float (&acc)[kScoreHeads]) {
+  QW_UNROLL
+  for (uint32_t s = 0; s < 4; ++s) {
+    const uint32_t w = kMispaired ? 1u << s : 8u >> s;
+    QW_UNROLL
+    for (uint32_t hh = 0; hh < kScoreHeads; ++hh) {
+      acc[hh] = acc[hh] + __shfl_down_sync(0xffffffffu, acc[hh], w, 16);
+    }
+  }
+}
+#endif
+
+template <bool kMispaired = false, class P>
 DS_DEV void index_score_block(const Qw4IndexScoreParams& p, uint32_t bx, uint32_t ctas,
                               uint32_t row, const P& par, ScoreShared& sh) {
   if (row >= p.rows) return;
@@ -152,71 +203,95 @@ DS_DEV void index_score_block(const Qw4IndexScoreParams& p, uint32_t bx, uint32_
   if (n <= p.budget) return;
   par.run([&](uint32_t t) {
     for (uint32_t i = t; i < heads * dim; i += kScoreThreads) {
-      sh.q[i / dim * kScoreQStride + i % dim] = qwk::bf16_in(q, i);
+      sh.q[i / dim * QW4_INDEX_DIM_MAX + i % dim] = qwk::bf16_in(q, i);
     }
   });
+  const int32_t* table = p.tables + static_cast<uint64_t>(p.row_table[row]) * p.table_stride;
+  float* scores = p.scores + static_cast<uint64_t>(row) * p.score_stride;
   par.run([&](uint32_t t) {
-    const int32_t* table = p.tables + static_cast<uint64_t>(p.row_table[row]) * p.table_stride;
-    for (uint32_t g = bx * kScoreThreads + t; g < limit; g += ctas * kScoreThreads) {
+    const uint32_t slot = t / 16;
+#if defined(__CUDA_ARCH__)
+    const uint32_t j = t % 16;
+    float q0[kScoreHeads][kScoreLane];
+    score_query(sh, heads, full, 0, j, q0);
+    // Warp-uniform passes: a warp's two groups stay in the loop together, so
+    // every lane takes part in each shuffle.
+    for (uint32_t first = kScoreGroups * bx; first + (slot & ~1u) < limit;
+         first += kScoreGroups * ctas) {
+      const uint32_t g = first + slot;
+      const bool live = g < limit;
+      const int32_t blk = live ? table[g * p.group / p.block_size] : -1;
+      const uint16_t* k = blk < 0 ? nullptr : score_key(p, blk, g);
+      float kv[kScoreLane];
+      if (k != nullptr) {
+        score_key_lane(k, full, j, kv);
+      } else {
+        QW_UNROLL
+        for (uint32_t m = 0; m < kScoreLane; ++m) kv[m] = 0.0f;
+      }
+      float terms[16];
+      QW_UNROLL
+      for (uint32_t h = 0; h < 16; ++h) terms[h] = 0.0f;
+      QW_UNROLL
+      for (uint32_t b = 0; b < 16 / kScoreHeads; ++b) {
+        if (b * kScoreHeads >= heads) break;
+        float acc[kScoreHeads];
+        if (b == 0) {
+          score_lane(q0, kv, full, j, acc);
+        } else {
+          float qb[kScoreHeads][kScoreLane];
+          score_query(sh, heads, full, b * kScoreHeads, j, qb);
+          score_lane(qb, kv, full, j, acc);
+        }
+        score_tree<kMispaired>(acc);
+        if (j == 0 && k != nullptr) {
+          QW_UNROLL
+          for (uint32_t hh = 0; hh < kScoreHeads; ++hh) {
+            const uint32_t h = b * kScoreHeads + hh;
+            if (h < heads) terms[h] = score_term(sh, k, dim, full, h, acc[hh]);
+          }
+        }
+      }
+      if (j == 0 && live) {
+        if (blk < 0) ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
+        scores[g] = blk < 0 ? 0.0f : pinned_sum_16(terms, heads) / p.root;
+      }
+    }
+#else
+    // The host: thread `slot · 16` computes its group's 16 lanes in turn, then
+    // `pinned_reduce`'s tree over them.
+    if (t % 16 != 0) return;
+    for (uint32_t g = kScoreGroups * bx + slot; g < limit; g += kScoreGroups * ctas) {
       const int32_t blk = table[g * p.group / p.block_size];
-      float* score = p.scores + static_cast<uint64_t>(row) * p.score_stride + g;
       if (blk < 0) {
         ds::status_or(p.status, QW4_STATUS_BAD_INDEX);
-        *score = 0.0f;
+        scores[g] = 0.0f;
         continue;
       }
       const uint16_t* k = score_key(p, blk, g);
       float terms[16] = {};
       for (uint32_t h0 = 0; h0 < heads; h0 += kScoreHeads) {
-        float acc[kScoreHeads][16];
-        float tail[kScoreHeads];
-        QW_UNROLL
-        for (uint32_t hh = 0; hh < kScoreHeads; ++hh) {
-          QW_UNROLL
-          for (uint32_t l = 0; l < 16; ++l) acc[hh][l] = 0.0f;
-          tail[hh] = 0.0f;
+        float lanes[kScoreHeads][16];
+        for (uint32_t j = 0; j < 16; ++j) {
+          float qh[kScoreHeads][kScoreLane];
+          float kv[kScoreLane];
+          float acc[kScoreHeads];
+          score_query(sh, heads, full, h0, j, qh);
+          score_key_lane(k, full, j, kv);
+          score_lane(qh, kv, full, j, acc);
+          for (uint32_t hh = 0; hh < kScoreHeads; ++hh) lanes[hh][j] = acc[hh];
         }
-        // Half the key's chunks read at once, then their products.
-        QW_UNROLL
-        for (uint32_t c0 = 0; c0 < kScoreChunks; c0 += kScoreChunks / 2) {
-          uint32_t w[kScoreChunks / 2][4];
-          QW_UNROLL
-          for (uint32_t cc = 0; cc < kScoreChunks / 2; ++cc) {
-            for (uint32_t i = 0; i < 4; ++i) w[cc][i] = 0;
-            if (8 * (c0 + cc) < dim) load_bf16x8(k + 8 * (c0 + cc), w[cc]);
+        for (uint32_t hh = 0; hh < kScoreHeads && h0 + hh < heads; ++hh) {
+          float* v = lanes[hh];
+          for (uint32_t w = 8; w > 0; w >>= 1) {
+            for (uint32_t i = 0; i < w; ++i) v[i] = v[i] + v[i + w];
           }
-          QW_UNROLL
-          for (uint32_t cc = 0; cc < kScoreChunks / 2; ++cc) {
-            const uint32_t c = c0 + cc;
-            if (8 * c >= dim) continue;
-            QW_UNROLL
-            for (uint32_t hh = 0; hh < kScoreHeads; ++hh) {
-              const float* qh = sh.q + ds::min_u32(h0 + hh, heads - 1) * kScoreQStride + 8 * c;
-              QW_UNROLL
-              for (uint32_t e = 0; e < 8; ++e) {
-                const float prod = qh[e] * bf16_word(w[cc], e);
-                if (8 * c < full) {
-                  acc[hh][8 * (c % 2) + e] = acc[hh][8 * (c % 2) + e] + prod;
-                } else {
-                  tail[hh] = tail[hh] + prod;
-                }
-              }
-            }
-          }
-        }
-        QW_UNROLL
-        for (uint32_t hh = 0; hh < kScoreHeads; ++hh) {
-          const float d = ds::pinned_reduce(acc[hh], tail[hh]);
-          // Heads past `heads` fill terms the sum skips.
-          const float term = d > 0.0f ? d : 0.0f;
-          QW_UNROLL
-          for (uint32_t j = 0; j < 16; ++j) {
-            if (j == h0 + hh) terms[j] = term;
-          }
+          terms[h0 + hh] = score_term(sh, k, dim, full, h0 + hh, v[0]);
         }
       }
-      *score = pinned_sum_16(terms, heads) / p.root;
+      scores[g] = pinned_sum_16(terms, heads) / p.root;
     }
+#endif
   });
 }
 

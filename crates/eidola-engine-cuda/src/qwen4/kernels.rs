@@ -485,24 +485,22 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
             && p.root > 0.0,
         "index score: geometry",
     )?;
-    // A thread reads its group's key eight elements at a time.
-    ensure(
-        p.dim.is_multiple_of(8) && p.x.is_multiple_of(16),
-        "index score: key alignment",
-    )?;
     rows_grid(score_ctas(p.score_stride, p.rows), p.rows)
 }
 
 /// Threads of the indexer's score block (`kScoreThreads`).
 const SCORE_THREADS: u32 = 256;
 
-/// Blocks a row's scores take: as many as cover its widest row of groups a thread each,
-/// but no more than about 1,024 over the launch (at least four a row), each block
-/// taking the row's groups strided over the row's blocks. A group's score does not
-/// depend on which block computes it.
+/// Groups a score block holds at once (`kScoreGroups`): 16 lanes a group.
+const SCORE_GROUPS: u32 = SCORE_THREADS / 16;
+
+/// Blocks a row's scores take: as many as cover its widest row of groups
+/// [`SCORE_GROUPS`] a block, but no more than about 1,024 over the launch (at least
+/// four a row), each block taking the row's groups strided over the row's blocks. A
+/// group's score does not depend on which block computes it.
 fn score_ctas(score_stride: u32, rows: u32) -> u32 {
     score_stride
-        .div_ceil(SCORE_THREADS)
+        .div_ceil(SCORE_GROUPS)
         .min(1024u32.div_ceil(rows.max(1)).max(4))
         .max(1)
 }
@@ -786,6 +784,7 @@ pub struct Qwen4Index {
     index_raw: Kernel,
     index_compress: Kernel,
     index_score: Kernel,
+    index_score_mispaired: Kernel,
     index_select: Kernel,
     list_pages: Kernel,
     attend_pages: Kernel,
@@ -814,6 +813,12 @@ impl Qwen4Index {
                 &m,
                 i,
                 "eidola_qwen4_index_score",
+                SCORE_THREADS,
+            )?,
+            index_score_mispaired: bound::<IndexScoreParams>(
+                &m,
+                i,
+                "eidola_qwen4_index_score_mispaired",
                 SCORE_THREADS,
             )?,
             index_select: bound::<IndexSelectParams>(
@@ -1071,6 +1076,11 @@ impl Qwen4Index {
         /// The rows' scores of their complete groups.
         index_score, index_score, IndexScoreParams, index_score_grid, |p| p.rows);
     launcher!(
+        /// The scores with each group's lanes summed in another tree: not the indexer's
+        /// arithmetic, for the device test that the pairing shows.
+        index_score_mispaired, index_score_mispaired, IndexScoreParams, index_score_grid,
+        |p| p.rows);
+    launcher!(
         /// The groups each row reads, after [`Qwen4Index::index_score`].
         index_select, index_select, IndexSelectParams, index_select_grid, |p| p.rows);
     launcher!(
@@ -1294,7 +1304,7 @@ mod tests {
         assert!(index_raw_grid(&IndexKeyParams { dim: 129, ..key }).is_err());
         let score = IndexScoreParams {
             q: 1,
-            x: 16,
+            x: 2,
             tables: 3,
             positions: 4,
             scores: 5,
@@ -1320,17 +1330,17 @@ mod tests {
             })
             .is_err()
         );
-        // A group a thread: 4 blocks cover 1,000 groups, under the launch's 1,024 at 7
-        // rows (147 a row); at 300 rows four a row, and at 1,000 rows four a row
-        // (each block takes its row's groups in turn).
-        assert_eq!(index_score_grid(&score).unwrap(), [4, 7, 1]);
+        // Sixteen groups a block: 63 blocks cover 1,000 groups, under the launch's 1,024
+        // at 7 rows (147 a row); at 1,000 rows four a row (each block takes its row's
+        // groups in turn).
+        assert_eq!(index_score_grid(&score).unwrap(), [63, 7, 1]);
         assert_eq!(
             index_score_grid(&IndexScoreParams {
                 score_stride: 40,
                 ..score
             })
             .unwrap(),
-            [1, 7, 1]
+            [3, 7, 1]
         );
         assert_eq!(
             index_score_grid(&IndexScoreParams {
@@ -1338,7 +1348,7 @@ mod tests {
                 ..score
             })
             .unwrap(),
-            [36, 7, 1]
+            [147, 7, 1]
         );
         assert_eq!(
             index_score_grid(&IndexScoreParams {
@@ -1358,15 +1368,8 @@ mod tests {
                 ..score
             })
             .unwrap(),
-            [4, 1, 1]
+            [63, 1, 1]
         );
-        // A key read eight elements at a time from a 16-byte boundary.
-        for bad in [
-            IndexScoreParams { dim: 124, ..score },
-            IndexScoreParams { x: 24, ..score },
-        ] {
-            assert!(index_score_grid(&bad).is_err());
-        }
         assert!(
             index_score_grid(&IndexScoreParams {
                 q_stride: 511,

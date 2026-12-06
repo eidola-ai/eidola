@@ -4,6 +4,7 @@
 
 mod qwen4_common;
 
+use eidola_engine_cuda::launch::dptr;
 use qwen4_common::*;
 
 #[test]
@@ -29,6 +30,47 @@ fn qwen4_moe_kernels_equal_the_model_crate_on_the_device() {
         let ops = Ops::load(&su.gpu, &su.dir, arch);
         run_on_device(&su.gpu, &ops, &jobs);
         println!("{arch:?}: {} qwen4_moe jobs match", jobs.len());
+    }
+}
+
+/// The scores' lane tree shows in their bits: the index jobs with every score launch
+/// through the mispaired tree (`eidola_qwen4_index_score_mispaired`) leave some job's
+/// buffer unequal to the model crate's.
+#[test]
+fn a_mispaired_score_tree_differs_on_the_device() {
+    let Some(su) = setup("a_mispaired_score_tree_differs_on_the_device") else {
+        return;
+    };
+    let jobs = cases::index_cases(0x1d7);
+    for &arch in &su.archs {
+        let ops = Ops::load(&su.gpu, &su.dir, arch);
+        let s = su.gpu.stream();
+        let mut differ = 0;
+        for job in &jobs {
+            let buffer = s.clone_htod(&job.arena).unwrap();
+            let base = dptr(&buffer, s);
+            for call in &job.calls {
+                let call = call.moved_to(base);
+                // SAFETY: every array of the call lies in `buffer`, which lives until the
+                // read-back below has synchronised.
+                unsafe {
+                    match &call {
+                        Call::IndexScore(p) => ops.index.index_score_mispaired(&su.gpu, p).unwrap(),
+                        _ => ops.launch(&su.gpu, &call),
+                    }
+                }
+            }
+            let got = s.clone_dtoh(&buffer).unwrap();
+            let label = format!("device, {arch:?}, mispaired");
+            if std::panic::catch_unwind(|| job.verify(&got, &label)).is_err() {
+                differ += 1;
+            }
+        }
+        assert!(differ > 0, "{arch:?}: the mispaired tree matched every job");
+        println!(
+            "{arch:?}: the mispaired tree differs in {differ} of {} jobs",
+            jobs.len()
+        );
     }
 }
 
