@@ -35,6 +35,11 @@ pub trait Qwen4Kernels {
     unsafe fn q4_mix_act(&self, p: &MixActParams) -> Result<()>;
     /// The mixer's block input.
     unsafe fn q4_mix_out(&self, p: &MixOutParams) -> Result<()>;
+    /// The fast profile's mixer up projection of up to [`super::kernels::MIXER_UP_ROWS`]
+    /// rows with the activations before it and the block input after it: what
+    /// [`Qwen4Kernels::q4_mix_act`], the up projection's [`Qwen4Kernels::q4_gemm_bf16`]
+    /// and [`Qwen4Kernels::q4_mix_out`] leave, but `a` and `u`.
+    unsafe fn q4_mixer_up(&self, p: &MixerUpParams) -> Result<()>;
     /// The DeltaNet's sigmoid-gated norm.
     unsafe fn q4_dn_norm(&self, p: &DnNormParams) -> Result<()>;
     /// The DeltaNet's gate parameters widened to f32.

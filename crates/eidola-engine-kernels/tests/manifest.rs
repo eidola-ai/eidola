@@ -751,8 +751,8 @@ fn the_narrow_expert_gemm_is_tcgen05() {
 }
 
 /// Qwen4's BF16 projections at a few rows (`qwen4_skinny`): `mma.sync` (`HMMA`), no
-/// tcgen05, each entry a programmatic dependent launch, and the reordered entry the
-/// device test holds unequal beside the production one.
+/// tcgen05, each entry a programmatic dependent launch, the reordered entry the device
+/// test holds unequal beside the production one, and the mixer's fused up projection.
 #[test]
 fn the_skinny_gemm_is_the_mma_sync_path() {
     let manifest = Manifest::embedded();
@@ -770,7 +770,11 @@ fn the_skinny_gemm_is_the_mma_sync_path() {
         symbols.sort_unstable();
         assert_eq!(
             symbols,
-            ["eidola_qwen4_skinny", "eidola_qwen4_skinny_reordered"],
+            [
+                "eidola_qwen4_skinny",
+                "eidola_qwen4_skinny_mixer",
+                "eidola_qwen4_skinny_reordered"
+            ],
             "{arch}"
         );
     }

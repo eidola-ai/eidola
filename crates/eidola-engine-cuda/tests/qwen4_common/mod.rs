@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 use eidola_engine_cuda::launch::dptr;
 use eidola_engine_cuda::qwen4::abi::*;
-use eidola_engine_cuda::qwen4::kernels::{self as k, Qwen4Index, Qwen4Moe, Qwen4Ops};
+use eidola_engine_cuda::qwen4::kernels::{self as k, Qwen4Index, Qwen4Moe, Qwen4Ops, Qwen4Skinny};
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 
 /// The address a job's parameters give its buffer's first byte.
@@ -36,6 +36,7 @@ pub enum Call {
     MixIn(MixInParams),
     MixAct(MixActParams),
     MixOut(MixOutParams),
+    MixerUp(MixerUpParams),
     DnNorm(DnNormParams),
     DnWiden(DnWidenParams),
     Route(RouteParams),
@@ -65,6 +66,7 @@ impl Call {
             Call::MixIn(p) => k::mix_in_grid(p),
             Call::MixAct(p) => k::mix_act_grid(p),
             Call::MixOut(p) => k::mix_out_grid(p),
+            Call::MixerUp(p) => k::mixer_up_grid(p),
             Call::DnNorm(p) => k::dn_norm_grid(p),
             Call::DnWiden(p) => k::dn_widen_grid(p),
             Call::Route(p) => k::route_grid(p),
@@ -94,6 +96,7 @@ impl Call {
             Call::MixIn(x) => ("qwen4_host_mix_in", p(x)),
             Call::MixAct(x) => ("qwen4_host_mix_act", p(x)),
             Call::MixOut(x) => ("qwen4_host_mix_out", p(x)),
+            Call::MixerUp(x) => ("qwen4_host_mixer_up", p(x)),
             Call::DnNorm(x) => ("qwen4_host_dn_norm", p(x)),
             Call::DnWiden(x) => ("qwen4_host_dn_widen", p(x)),
             Call::Route(x) => ("qwen4_host_route", p(x)),
@@ -166,6 +169,22 @@ impl Call {
                 hn: m(p.hn),
                 x: m(p.x),
                 ..p
+            }),
+            Call::MixerUp(p) => Call::MixerUp(MixerUpParams {
+                act: MixActParams {
+                    x: m(p.act.x),
+                    parts: m(p.act.parts),
+                    a: m(p.act.a),
+                    beta: m(p.act.beta),
+                    ..p.act
+                },
+                out: MixOutParams {
+                    u: m(p.out.u),
+                    hn: m(p.out.hn),
+                    x: m(p.out.x),
+                    ..p.out
+                },
+                w: m(p.w),
             }),
             Call::DnNorm(p) => Call::DnNorm(DnNormParams {
                 o: m(p.o),
@@ -347,6 +366,9 @@ pub struct Job {
     pub outputs: Vec<Output>,
     /// Byte ranges the launches may leave anything in (a kernel's scratch).
     pub scratch: Vec<(usize, usize)>,
+    /// Whether its outputs hold on the host alone: a launch with a tensor-core GEMM, which
+    /// the host computes as the exact linear (`tests/qwen4_cutlass.rs` holds the device's).
+    pub host_only: bool,
 }
 
 impl Job {
@@ -359,6 +381,7 @@ impl Job {
             arena: arena.bytes,
             outputs: Vec::new(),
             scratch: Vec::new(),
+            host_only: false,
         }
     }
 
@@ -555,6 +578,7 @@ pub struct Ops {
     pub ops: Qwen4Ops,
     pub moe: Qwen4Moe,
     pub index: Qwen4Index,
+    pub skinny: Qwen4Skinny,
 }
 
 impl Ops {
@@ -568,6 +592,7 @@ impl Ops {
             ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
             moe: Qwen4Moe::from_module(module(Qwen4Moe::IMAGE)).unwrap(),
             index: Qwen4Index::from_module(module(Qwen4Index::IMAGE)).unwrap(),
+            skinny: Qwen4Skinny::from_module(module(Qwen4Skinny::IMAGE)).unwrap(),
         }
     }
 
@@ -587,6 +612,7 @@ impl Ops {
                 Call::MixIn(p) => o.mix_in(gpu, p),
                 Call::MixAct(p) => o.mix_act(gpu, p),
                 Call::MixOut(p) => o.mix_out(gpu, p),
+                Call::MixerUp(p) => self.skinny.mixer_up(gpu, p),
                 Call::DnNorm(p) => o.dn_norm(gpu, p),
                 Call::DnWiden(p) => o.dn_widen(gpu, p),
                 Call::Route(p) => e.route(gpu, p),
@@ -609,7 +635,7 @@ impl Ops {
 /// Runs every job on the device with one image's kernels and verifies each.
 pub fn run_on_device(gpu: &Gpu, ops: &Ops, jobs: &[Job]) {
     let s = gpu.stream();
-    for job in jobs {
+    for job in jobs.iter().filter(|j| !j.host_only) {
         let buffer = s.clone_htod(&job.arena).unwrap();
         let base = dptr(&buffer, s);
         for call in &job.calls {

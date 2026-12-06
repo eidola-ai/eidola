@@ -21,13 +21,14 @@ use eidola_engine::spec::NULL_BLOCK;
 
 use super::super::abi::{
     GatherGroupsParams, IndexKeyParams, IndexScoreParams, IndexSelectParams, Lin8ExpertParams,
-    MIX_BF16, MIX_NONE, MIX_PARTS, MixActParams, MixInParams, MixOutParams, MoeFinalizeParams,
-    NgramGateParams, NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams,
-    SwigluQuantParams,
+    MIX_BF16, MIX_NONE, MIX_PARTS, MixActParams, MixInParams, MixOutParams, MixerUpParams,
+    MoeFinalizeParams, NgramGateParams, NgramGatherParams, NgramInjectParams, QuantGatherParams,
+    RouteParams, SwigluQuantParams,
 };
 use super::super::cutlass::{
     ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_form_in, bf16_kind_in,
 };
+use super::super::kernels::mixer_up_grid;
 use super::super::list::{
     Gather, ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_layer, partials_per_query,
 };
@@ -49,6 +50,11 @@ use crate::qwen::abi::{
 };
 use crate::qwen::kernels::{AcceptLaunch, SampleArgs};
 use crate::qwen_sampler::{accept_work_bytes, sample_work_bytes};
+
+/// Rows up to which the fast profile's mixer runs its activations, up projection and
+/// block input as one launch: past them every block's own copy of the activations costs
+/// more than the two launches it saves.
+pub(super) const MIXER_FUSED_ROWS: usize = 2;
 
 /// A device buffer grown to what a pass needs. The buffer it replaces is zeroed (and the
 /// device drained) before it is freed: it may hold request data.
@@ -1191,7 +1197,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     /// A mixer over the normed streams: its block input into `x`, its stream weights into
-    /// `beta` (none for a final mixer).
+    /// `beta` (none for a final mixer). In the fast profile at up to [`MIXER_FUSED_ROWS`]
+    /// rows the activations, the up projection and the block input are one launch
+    /// ([`super::super::device::Qwen4Kernels::q4_mixer_up`]) where its shapes allow.
     fn mixer(&self, m: &MixerW, rows: usize, x: u64, beta: Option<u64>) -> Result<()> {
         let d = &self.dims;
         let width = m.rank + m.inject;
@@ -1215,9 +1223,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 a.part_rows = rows;
             }
         }
-        // SAFETY: `rows` rows of each.
-        unsafe { self.dev.q4_mix_act(&a)? };
-        self.linear(self.s(B::Ma), rows, &m.up, self.s(B::Mu), false)?;
         let o = MixOutParams {
             u: self.s(B::Mu),
             hn: self.s(B::Hn),
@@ -1229,6 +1234,22 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             hn_stride: d.sw(),
             x_stride: d.hidden,
         };
+        let fused = MixerUpParams {
+            act: MixActParams { a: 0, ..a },
+            out: MixOutParams { u: 0, ..o },
+            w: m.up.w,
+        };
+        if self.fast
+            && rows <= MIXER_FUSED_ROWS
+            && (m.up.n, m.up.k) == (d.sw(), m.rank)
+            && mixer_up_grid(&fused).is_ok()
+        {
+            // SAFETY: `rows` rows of each; the up weight `[streams · hidden, rank]`.
+            return unsafe { self.dev.q4_mixer_up(&fused) };
+        }
+        // SAFETY: `rows` rows of each.
+        unsafe { self.dev.q4_mix_act(&a)? };
+        self.linear(self.s(B::Ma), rows, &m.up, self.s(B::Mu), false)?;
         // SAFETY: `rows` rows of each.
         unsafe { self.dev.q4_mix_out(&o) }
     }

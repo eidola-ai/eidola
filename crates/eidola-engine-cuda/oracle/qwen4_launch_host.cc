@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include "qwen4_index.cuh"
 #include "qwen4_moe.cuh"
@@ -73,6 +74,48 @@ void qwen4_host_mix_act(const Qw4MixActParams* p, uint32_t gx, uint32_t gy) {
 void qwen4_host_mix_out(const Qw4MixOutParams* p, uint32_t gx, uint32_t gy) {
   element_grid(gx, gy, q4k::kElementThreads,
                [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_out_thread(*p, x, y, t); });
+}
+
+// `eidola_qwen4_skinny_mixer`'s entry, its GEMM the exact BF16 linear's
+// (`linear_thread`: `u = bf16(pinned_dot)`), as `HostDevice` computes every
+// fast BF16 projection: per block the activations and β from every thread,
+// then each warp's tile of `u` and its outputs.
+void qwen4_host_mixer_up(const Qw4MixerUpParams* p, uint32_t gx, uint32_t) {
+  const uint32_t k = p->act.rank;
+  std::vector<uint16_t> a(q4k::kMixerRows * k);
+  uint16_t u[q4k::kMixerTile][q4k::kMixerRows];
+  for (uint32_t bx = gx; bx-- > 0;) {
+    std::memset(a.data(), kGarbage, a.size() * sizeof(uint16_t));
+    for (uint32_t t = q4k::kMixerThreads; t-- > 0;) {
+      for (uint32_t r = 0; r < p->act.rows; ++r) {
+        q4k::mixer_act_cols(p->act, r, t, [&](uint32_t col, uint16_t bits) {
+          if (col < k) a[r * k + col] = bits;
+        });
+      }
+      if (bx == 0) {
+        for (uint32_t r = 0; r < p->act.rows; ++r) q4k::mixer_beta(p->act, r, t);
+      }
+    }
+    for (uint32_t w = q4k::kMixerWarps; w-- > 0;) {
+      const uint32_t tile = bx * q4k::kMixerWarps + w;
+      garbage(&u);
+      for (uint32_t j = 0; j < q4k::kMixerTile; ++j) {
+        const uint16_t* wr = p->w + static_cast<uint64_t>(q4k::mixer_up_row(*p, tile, j)) * k;
+        for (uint32_t r = 0; r < p->act.rows; ++r) {
+          u[j][r] = ds::bf16_store(ds::bf16_round(qwk::pinned_dot_bf16(&a[r * k], wr, k)));
+        }
+      }
+      for (uint32_t lane = q4k::kWarp; lane-- > 0;) {
+        for (uint32_t o = lane; o < q4k::mixer_elements(*p) * q4k::kMixerRows; o += q4k::kWarp) {
+          uint32_t row, i;
+          if (!q4k::mixer_output(*p, tile, o, row, i)) continue;
+          float hn[QW4_STREAMS_MAX];
+          q4k::mixer_hn(*p, row, i, hn);
+          q4k::mixer_store(*p, o, row, i, u, hn);
+        }
+      }
+    }
+  }
 }
 
 // `eidola_qwen4_dn_norm`'s entry: a warp a (row, head), four a CTA, numbered

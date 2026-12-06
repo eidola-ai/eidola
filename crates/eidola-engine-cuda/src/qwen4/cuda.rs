@@ -151,6 +151,10 @@ impl Qwen4Kernels for CudaDevice {
         // SAFETY: the caller's.
         unsafe { images(self)?.ops.mix_act(self.gpu(), p) }
     }
+    unsafe fn q4_mixer_up(&self, p: &MixerUpParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { fast(self)?.skinny.mixer_up(self.gpu(), p) }
+    }
     unsafe fn q4_mix_out(&self, p: &MixOutParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.ops.mix_out(self.gpu(), p) }

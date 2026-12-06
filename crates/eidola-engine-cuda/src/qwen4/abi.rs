@@ -159,6 +159,19 @@ pub struct MixOutParams {
 }
 layout!(MixOutParams, 48, { rows: 24, x_stride: 44 });
 
+/// The mixer's up projection with its activations before it and its block input after
+/// it, on `mma.sync` (`Qw4MixerUpParams`, `qwen4_skinny`): `act`'s β into `act.beta`,
+/// `out`'s block input into `out.x`, from `act`'s inputs, the up weight `w` and `out.hn`.
+/// `a` and `u` stay in the kernel: `act.a` and `out.u` are null.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MixerUpParams {
+    pub act: MixActParams,
+    pub out: MixOutParams,
+    pub w: u64,
+}
+layout!(MixerUpParams, 128, { out: 72, w: 120 });
+
 /// A BF16 projection of up to 8 rows on `mma.sync` (`Qw4SkinnyParams`, `qwen4_skinny`):
 /// BF16 rows of the whole K's sum (`out_f32` 0), or one f32 array per range of K.
 #[repr(C)]

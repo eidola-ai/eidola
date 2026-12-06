@@ -724,6 +724,161 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
         jobs.push(job);
     }
 
+    // Steps 2 to 4 in one launch, the fast profile's fused up projection (its GEMM on
+    // the host the exact linear): from BF16 rows, from BF16 rows without injection,
+    // and from partial sums over more splits than one read takes.
+    if rank.is_multiple_of(16) && rank <= 256 && rows <= 8 {
+        let mut fused = |what: &str,
+                         x: Option<&[f32]>,
+                         parts: Option<(&[f32], usize, usize)>,
+                         inject: usize,
+                         hn: &Matrix,
+                         want_x: &Matrix,
+                         want_beta: &[u16]| {
+            let width_in = rank + inject;
+            let mut a = Arena::default();
+            let x_at = x.map_or(0, |x| a.put(&strided_bits(x, width_in, width_in + 4)));
+            let parts_at = parts.map_or(0, |(p, _, _)| a.put(p));
+            let beta_at = if inject > 0 {
+                a.put(&vec![0x3333u16; rows * (inject + 1)])
+            } else {
+                0
+            };
+            let w_at = a.put(&bits(&up));
+            let hn_at = a.put(&bits(&hn.data));
+            let xo = a.put(&vec![0x4444u16; rows * (hidden + 8)]);
+            let (splits, part_rows) = parts.map_or((0, 0), |(_, s, r)| (s, r));
+            let p = MixerUpParams {
+                act: MixActParams {
+                    x: x_at,
+                    parts: parts_at,
+                    beta: beta_at,
+                    rows: u32_of(rows),
+                    rank: u32_of(rank),
+                    inject: u32_of(inject),
+                    streams: u32_of(streams),
+                    x_stride: if x.is_some() { u32_of(width_in + 4) } else { 0 },
+                    beta_stride: if inject > 0 { u32_of(inject + 1) } else { 0 },
+                    splits: u32_of(splits),
+                    part_rows: u32_of(part_rows),
+                    ..MixActParams::default()
+                },
+                out: MixOutParams {
+                    hn: hn_at,
+                    x: xo,
+                    rows: u32_of(rows),
+                    streams: u32_of(streams),
+                    hidden: u32_of(hidden),
+                    hn_stride: u32_of(width),
+                    x_stride: u32_of(hidden + 8),
+                    ..MixOutParams::default()
+                },
+                w: w_at,
+            };
+            let mut job = Job::new(format!("{label}: {what}, fused"), a);
+            job.host_only = true;
+            job.calls.push(Call::MixerUp(p));
+            if inject > 0 {
+                let mut want = Vec::new();
+                for row in want_beta.chunks_exact(inject) {
+                    want.extend_from_slice(row);
+                    want.push(0x3333);
+                }
+                job.expect("beta", beta_at, &want);
+            }
+            let mut want = Vec::new();
+            for r in 0..rows {
+                want.extend(bits(want_x.row(r)));
+                want.resize(want.len() + 8, 0x4444);
+            }
+            job.expect("x", xo, &want);
+            jobs.push(job);
+        };
+        fused(
+            "the activations and the block input",
+            Some(&x_cat),
+            None,
+            streams,
+            &hn,
+            &mixed.x,
+            &beta_want,
+        );
+        let fw = MixerWeights {
+            norm: w.norm.clone(),
+            down: bf16_matrix(rank, width, &down),
+            up: bf16_matrix(width, rank, &up),
+            inject: None,
+        };
+        let fin = mix(&fw, &h, hidden, EPS);
+        fused("the final mixer", Some(&dn.data), None, 0, &hn, &fin.x, &[]);
+        let splits = 17;
+        let part_rows = rows + 2;
+        let parts = split_parts(g, splits, part_rows * cat, 3.0);
+        let mut av = Matrix::zeros(rows, rank);
+        let mut bw = Vec::new();
+        for r in 0..rows {
+            for col in 0..cat {
+                let i = r * cat + col;
+                let mut acc = parts[i];
+                for sp in 1..splits {
+                    acc += parts[sp * part_rows * cat + i];
+                }
+                let q = bf16_round(bf16_round(acc) / sf);
+                if col < rank {
+                    av.row_mut(r)[col] = bf16_round(silu32(q));
+                } else {
+                    bw.push(bf16_round(2.0 * bf16_round(sigmoid32(q))));
+                }
+            }
+        }
+        // The rest of `mix` from those activations, over streams whose terms cancel:
+        // stream 1's `Hn` scaled by 2^20 and the last stream's chosen so that its term
+        // is stream 1's negated, where a BF16 value gives it. The sum then differs in
+        // any other order than the pinned one.
+        let mut m = linear_bf16_rows(&av, &w.up);
+        for v in &mut m.data {
+            *v = bf16_round(sigmoid32(*v));
+        }
+        let mut hw = hn.clone();
+        if streams >= 3 {
+            let last = streams - 1;
+            for r in 0..rows {
+                for i in 0..hidden {
+                    let (big, neg) = (hidden + i, last * hidden + i);
+                    let row = hw.row_mut(r);
+                    row[big] *= 1_048_576.0;
+                    let t1 = bf16_round(m.row(r)[big] * row[big]);
+                    let m3 = m.row(r)[neg];
+                    let near = bf16_round(-t1 / m3).to_bits() >> 16;
+                    if let Some(v) = (near.saturating_sub(8)..=near + 8)
+                        .map(|b| f32::from_bits(b << 16))
+                        .find(|&v| bf16_round(m3 * v) == -t1)
+                    {
+                        row[neg] = v;
+                    }
+                }
+            }
+        }
+        let mut xp = Matrix::zeros(rows, hidden);
+        for r in 0..rows {
+            for i in 0..hidden {
+                let terms: Vec<f32> = (0..streams)
+                    .map(|s| bf16_round(m.row(r)[s * hidden + i] * hw.row(r)[s * hidden + i]))
+                    .collect();
+                xp.row_mut(r)[i] = bf16_round(pinned_sum(&terms) / sf);
+            }
+        }
+        fused(
+            "from 17 partial sums",
+            None,
+            Some((&parts, splits, part_rows)),
+            streams,
+            &hw,
+            &xp,
+            &bits(&bw),
+        );
+    }
+
     // The combine: from BF16 rows with the next norm, and from partial sums alone.
     let y = Matrix::from_vec(rows, hidden, g.bf16s(rows * hidden, 2.0));
     {
@@ -905,6 +1060,8 @@ pub fn ops(seed: u64) -> Vec<Job> {
     jobs.extend(mixer(&mut g, 3, 200, 20, 2));
     jobs.extend(mixer(&mut g, 2, 7, 5, 1));
     jobs.extend(mixer(&mut g, 2, 2500, 24, 2));
+    jobs.extend(mixer(&mut g, 3, 203, 128, 2));
+    jobs.extend(mixer(&mut g, 8, 40, 48, 1));
     jobs.push(mixer_norm_rows(&mut g, 4, 2048, 96));
     jobs.push(mixer_norm_rows(&mut g, 4, 1000, 400));
     jobs.push(dn_norm(&mut g, 3, 32, 128));

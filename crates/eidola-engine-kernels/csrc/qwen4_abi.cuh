@@ -176,8 +176,6 @@ QW_ABI_STRUCT(Qw4MixActParams, 72);
 QW_ABI_FIELD(Qw4MixActParams, rows, 32);
 QW_ABI_FIELD(Qw4MixActParams, part_rows, 64);
 
-// The block input: `m = bf16(σ(u))` and `x = bf16(Σ_s bf16(m_s ⊙ Hn_s) / S)`,
-// the sum over the streams in the pinned order.
 // A BF16 projection of few rows (`qwen4_skinny.cu`): `D = X · Wᵀ`, each output
 // element the f32 sum over its range of K, in K order; the whole K rounded once to
 // BF16 (`out_f32` 0), or f32 parts, one array per range (`out_f32` 1).
@@ -196,6 +194,8 @@ QW_ABI_STRUCT(Qw4SkinnyParams, 48);
 QW_ABI_FIELD(Qw4SkinnyParams, rows, 24);
 QW_ABI_FIELD(Qw4SkinnyParams, out_f32, 40);
 
+// The block input: `m = bf16(σ(u))` and `x = bf16(Σ_s bf16(m_s ⊙ Hn_s) / S)`,
+// the sum over the streams in the pinned order.
 struct Qw4MixOutParams {
   const uint16_t* u;   // [rows, u_stride]: bf16(W_up a), streams · hidden
   const uint16_t* hn;  // [rows, hn_stride]
@@ -210,6 +210,20 @@ struct Qw4MixOutParams {
 QW_ABI_STRUCT(Qw4MixOutParams, 48);
 QW_ABI_FIELD(Qw4MixOutParams, rows, 24);
 QW_ABI_FIELD(Qw4MixOutParams, x_stride, 44);
+
+// The mixer's up projection with the activations before it and the block input
+// after it (`qwen4_skinny.cu`, up to 8 rows): `act`'s `[a ‖ β]`, β into
+// `act.beta`; `u = bf16(W_up a)` on `mma.sync`, `W_up` [streams · hidden, rank]
+// dense; then `out`'s block input into `out.x`. `a` and `u` stay in the kernel:
+// `act.a` and `out.u` are null.
+struct Qw4MixerUpParams {
+  Qw4MixActParams act;
+  Qw4MixOutParams out;
+  const uint16_t* w;
+};
+QW_ABI_STRUCT(Qw4MixerUpParams, 128);
+QW_ABI_FIELD(Qw4MixerUpParams, out, 72);
+QW_ABI_FIELD(Qw4MixerUpParams, w, 120);
 
 // ---- the DeltaNet's small kernels (`deltanet::gated_norm_with`, `gates`) ----
 
