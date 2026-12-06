@@ -126,6 +126,13 @@ pub fn ngram_inject_grid(p: &NgramInjectParams) -> Result<[u32; 3]> {
     rows_grid(p.width.div_ceil(ELEMENT_THREADS), p.rows)
 }
 
+/// Rows from which the residual combine and norm take their many-row form
+/// ([`Qwen4Ops::mix_in_rows`]): a half-warp a (row, stream) in place of a block.
+pub const MIX_IN_ROWS: u32 = 16;
+/// (row, stream) items of a block of the many-row form (`kMixRowsItems`).
+const MIX_IN_ROWS_ITEMS: u32 = BLOCK_THREADS / 16;
+
+/// The block form's grid of the residual combine and norm: (streams, rows).
 pub fn mix_in_grid(p: &MixInParams) -> Result<[u32; 3]> {
     ensure(p.h != 0, "mix in: null")?;
     let w = width(p.streams, p.hidden, "mix in: widths")?;
@@ -157,6 +164,16 @@ pub fn mix_in_grid(p: &MixInParams) -> Result<[u32; 3]> {
         ensure(p.source != MIX_NONE, "mix in: nothing to do")?;
     }
     rows_grid(p.streams, p.rows)
+}
+
+/// The many-row form's grid of the residual combine and norm: ⌈rows · streams / 8⌉.
+pub fn mix_in_rows_grid(p: &MixInParams) -> Result<[u32; 3]> {
+    mix_in_grid(p)?;
+    items_grid(
+        u64::from(p.rows) * u64::from(p.streams),
+        MIX_IN_ROWS_ITEMS,
+        "mix in rows: blocks",
+    )
 }
 
 pub fn mix_act_grid(p: &MixActParams) -> Result<[u32; 3]> {
@@ -412,6 +429,18 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
         (FINALIZE_BLOCKS / p.rows.max(1)).clamp(1, p.streams),
         p.rows,
     )
+}
+
+/// Rows from which the MoE finalize takes its many-row form
+/// ([`Qwen4Moe::moe_finalize_rows`]): a block of 128 a row, a half-warp a stream.
+pub const FINALIZE_ROWS: u32 = 16;
+/// Threads of the many-row form's block (`kFinalizeRowsThreads`).
+const FINALIZE_ROWS_THREADS: u32 = BLOCK_THREADS;
+
+/// The many-row form's grid of the MoE finalize: a block a row.
+pub fn moe_finalize_rows_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
+    moe_finalize_grid(p)?;
+    items_grid(u64::from(p.rows), 1, "moe finalize rows: blocks")
 }
 
 /// Threads of the indexer's selection block (`kSelectThreads`).
@@ -708,16 +737,22 @@ fn empty(grid: [u32; 3], rows: u32) -> bool {
 }
 
 /// The `qwen4_ops` image on a device: the n-gram injection, the residual mixer and the
-/// DeltaNet's small kernels.
+/// DeltaNet's small kernels; the `_fast` entries are their namesakes with the logistic
+/// functions' f32 path ([`super::fn_probe`]), the fast profile's.
 pub struct Qwen4Ops {
     _module: KernelModule,
     ngram_gather: Kernel,
     ngram_gate: Kernel,
     ngram_inject: Kernel,
+    ngram_inject_fast: Kernel,
     mix_in: Kernel,
+    mix_in_rows: Kernel,
     mix_act: Kernel,
+    mix_act_fast: Kernel,
     mix_out: Kernel,
+    mix_out_fast: Kernel,
     dn_norm: Kernel,
+    dn_norm_fast: Kernel,
     dn_widen: Kernel,
 }
 
@@ -758,10 +793,30 @@ impl Qwen4Ops {
                 "eidola_qwen4_ngram_inject",
                 ELEMENT_THREADS,
             )?,
+            ngram_inject_fast: bound::<NgramInjectParams>(
+                &m,
+                i,
+                "eidola_qwen4_ngram_inject_fast",
+                ELEMENT_THREADS,
+            )?,
             mix_in: bound::<MixInParams>(&m, i, "eidola_qwen4_mix_in", UNIT_THREADS)?,
+            mix_in_rows: bound::<MixInParams>(&m, i, "eidola_qwen4_mix_in_rows", BLOCK_THREADS)?,
             mix_act: bound::<MixActParams>(&m, i, "eidola_qwen4_mix_act", ELEMENT_THREADS)?,
+            mix_act_fast: bound::<MixActParams>(
+                &m,
+                i,
+                "eidola_qwen4_mix_act_fast",
+                ELEMENT_THREADS,
+            )?,
             mix_out: bound::<MixOutParams>(&m, i, "eidola_qwen4_mix_out", ELEMENT_THREADS)?,
+            mix_out_fast: bound::<MixOutParams>(
+                &m,
+                i,
+                "eidola_qwen4_mix_out_fast",
+                ELEMENT_THREADS,
+            )?,
             dn_norm: bound::<DnNormParams>(&m, i, "eidola_qwen4_dn_norm", BLOCK_THREADS)?,
+            dn_norm_fast: bound::<DnNormParams>(&m, i, "eidola_qwen4_dn_norm_fast", BLOCK_THREADS)?,
             dn_widen: bound::<DnWidenParams>(&m, i, "eidola_qwen4_dn_widen", BLOCK_THREADS)?,
             _module: m,
         })
@@ -776,8 +831,10 @@ pub struct Qwen4Moe {
     route: Kernel,
     quant_gather: Kernel,
     swiglu_quant: Kernel,
+    swiglu_quant_fast: Kernel,
     lin8_expert: Kernel,
     moe_finalize: Kernel,
+    moe_finalize_rows: Kernel,
     moe_groups: Kernel,
     quant_gather_groups: Kernel,
 }
@@ -807,6 +864,12 @@ impl Qwen4Moe {
                 "eidola_qwen4_swiglu_quant",
                 BLOCK_THREADS,
             )?,
+            swiglu_quant_fast: bound::<SwigluQuantParams>(
+                &m,
+                i,
+                "eidola_qwen4_swiglu_quant_fast",
+                BLOCK_THREADS,
+            )?,
             lin8_expert: bound::<Lin8ExpertParams>(
                 &m,
                 i,
@@ -818,6 +881,12 @@ impl Qwen4Moe {
                 i,
                 "eidola_qwen4_moe_finalize",
                 FINALIZE_THREADS,
+            )?,
+            moe_finalize_rows: bound::<MoeFinalizeParams>(
+                &m,
+                i,
+                "eidola_qwen4_moe_finalize_rows",
+                FINALIZE_ROWS_THREADS,
             )?,
             moe_groups: bound::<MoeGroupsParams>(&m, i, "eidola_qwen4_moe_groups", BLOCK_THREADS)?,
             quant_gather_groups: bound::<GatherGroupsParams>(
@@ -978,17 +1047,49 @@ impl Qwen4Ops {
         /// The n-gram injection's convolution and add, after [`Qwen4Ops::ngram_gate`].
         ngram_inject, ngram_inject, NgramInjectParams, ngram_inject_grid, |p| p.rows);
     launcher!(
-        /// The residual combine and the streams' norm.
-        mix_in, mix_in, MixInParams, mix_in_grid, |p| p.rows);
+        /// [`Qwen4Ops::ngram_inject`] with the f32 path.
+        ngram_inject_fast, ngram_inject_fast, NgramInjectParams, ngram_inject_grid, |p| p.rows);
+    launcher!(
+        /// The residual combine and the streams' norm, a block a (row, stream).
+        mix_in_block, mix_in, MixInParams, mix_in_grid, |p| p.rows);
+    launcher!(
+        /// [`Qwen4Ops::mix_in_block`]'s bits, a half-warp a (row, stream).
+        mix_in_rows, mix_in_rows, MixInParams, mix_in_rows_grid, |p| p.rows);
+
+    /// The residual combine and the streams' norm in the form for its rows: the block
+    /// form below [`MIX_IN_ROWS`], the many-row form from it.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Ops::mix_in_block`]'s.
+    pub unsafe fn mix_in(&self, gpu: &Gpu, p: &MixInParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe {
+            if p.rows >= MIX_IN_ROWS {
+                self.mix_in_rows(gpu, p)
+            } else {
+                self.mix_in_block(gpu, p)
+            }
+        }
+    }
     launcher!(
         /// The mixer's bottleneck activations and stream weights.
         mix_act, mix_act, MixActParams, mix_act_grid, |p| p.rows);
     launcher!(
+        /// [`Qwen4Ops::mix_act`] with the f32 path.
+        mix_act_fast, mix_act_fast, MixActParams, mix_act_grid, |p| p.rows);
+    launcher!(
         /// The mixer's block input.
         mix_out, mix_out, MixOutParams, mix_out_grid, |p| p.rows);
     launcher!(
+        /// [`Qwen4Ops::mix_out`] with the f32 path.
+        mix_out_fast, mix_out_fast, MixOutParams, mix_out_grid, |p| p.rows);
+    launcher!(
         /// The DeltaNet's sigmoid-gated norm.
         dn_norm, dn_norm, DnNormParams, dn_norm_grid, |p| p.rows);
+    launcher!(
+        /// [`Qwen4Ops::dn_norm`] with the f32 path.
+        dn_norm_fast, dn_norm_fast, DnNormParams, dn_norm_grid, |p| p.rows);
     launcher!(
         /// The DeltaNet's gate parameters widened to f32.
         dn_widen, dn_widen, DnWidenParams, dn_widen_grid, |p| p.heads);
@@ -1005,11 +1106,35 @@ impl Qwen4Moe {
         /// The experts' SwiGLU, quantised.
         swiglu_quant, swiglu_quant, SwigluQuantParams, swiglu_quant_grid, |p| p.pairs);
     launcher!(
+        /// [`Qwen4Moe::swiglu_quant`] with the f32 path.
+        swiglu_quant_fast, swiglu_quant_fast, SwigluQuantParams, swiglu_quant_grid, |p| p.pairs);
+    launcher!(
         /// The exact profile's expert GEMM over the pairs.
         lin8_expert, lin8_expert, Lin8ExpertParams, lin8_expert_grid, |p| p.pairs);
     launcher!(
         /// The block output summed into the residual streams, and their next norm.
-        moe_finalize, moe_finalize, MoeFinalizeParams, moe_finalize_grid, |p| p.rows);
+        moe_finalize_block, moe_finalize, MoeFinalizeParams, moe_finalize_grid, |p| p.rows);
+    launcher!(
+        /// [`Qwen4Moe::moe_finalize_block`]'s bits, a block a row.
+        moe_finalize_rows, moe_finalize_rows, MoeFinalizeParams, moe_finalize_rows_grid,
+        |p| p.rows);
+
+    /// The MoE finalize in the form for its rows: the block form below
+    /// [`FINALIZE_ROWS`], the many-row form from it.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Moe::moe_finalize_block`]'s.
+    pub unsafe fn moe_finalize(&self, gpu: &Gpu, p: &MoeFinalizeParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe {
+            if p.rows >= FINALIZE_ROWS {
+                self.moe_finalize_rows(gpu, p)
+            } else {
+                self.moe_finalize_block(gpu, p)
+            }
+        }
+    }
     launcher!(
         /// The grouped expert GEMM's per-group arrays from the permutation's layout.
         moe_groups, moe_groups, MoeGroupsParams, moe_groups_grid, |p| p.experts);
@@ -1072,8 +1197,11 @@ impl Qwen4DnRec {
 /// A DeltaNet step's copy group: its arrays when it has items, its buffer indices in
 /// range, its rows `width` words wide.
 fn dn_rows_ok(c: &DnRows, width: u32, what: &str) -> Result<()> {
+    /// The copy groups' buffer count as the kernels' 32-bit word.
+    const BUFFERS: u32 = 8;
+    const _: () = assert!(BUFFERS as usize == crate::qwen::abi::COPY_BUFFERS);
+    let buffers = BUFFERS;
     let g = &c.g;
-    let buffers = crate::qwen::abi::COPY_BUFFERS as u32;
     ensure(
         g.items == 0
             || [g.src_buf, g.src_row, g.dst_buf, g.dst_row]
@@ -1167,7 +1295,9 @@ pub fn dn_out_grid(p: &DnOutParams) -> Result<[u32; 3]> {
 pub struct Qwen4Dn {
     _module: KernelModule,
     dn_in: Kernel,
+    dn_in_fast: Kernel,
     dn_out: Kernel,
+    dn_out_fast: Kernel,
 }
 
 impl Qwen4Dn {
@@ -1183,7 +1313,9 @@ impl Qwen4Dn {
         m.expect_waits()?;
         Ok(Qwen4Dn {
             dn_in: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in", BLOCK_THREADS)?,
+            dn_in_fast: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_fast", BLOCK_THREADS)?,
             dn_out: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out", BLOCK_THREADS)?,
+            dn_out_fast: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out_fast", BLOCK_THREADS)?,
             _module: m,
         })
     }
@@ -1194,8 +1326,14 @@ impl Qwen4Dn {
         /// The staged rows and per-position values before the recurrence.
         dn_in, dn_in, DnInParams, dn_in_grid, |_| 1);
     launcher!(
+        /// [`Qwen4Dn::dn_in`] with the f32 path.
+        dn_in_fast, dn_in_fast, DnInParams, dn_in_grid, |_| 1);
+    launcher!(
         /// The copies and gated norm after the recurrence.
         dn_out, dn_out, DnOutParams, dn_out_grid, |_| 1);
+    launcher!(
+        /// [`Qwen4Dn::dn_out`] with the f32 path.
+        dn_out_fast, dn_out_fast, DnOutParams, dn_out_grid, |_| 1);
 }
 
 /// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), and

@@ -223,7 +223,7 @@ DS_DEV void quant_gather_item(const Qw4QuantGatherParams& p, uint32_t row, uint3
 
 // Block `b` of pair `i`'s row: `h = bf16(bf16(silu(g)) · u)` (`moe::swiglu`),
 // quantised.
-template <class P>
+template <bool kFast, class P>
 DS_DEV void swiglu_quant_item(const Qw4SwigluQuantParams& p, uint32_t i, uint32_t b,
                               const P& par, QuantShared& sh) {
   const uint32_t row = static_cast<uint32_t>(p.row_of[i]);
@@ -240,7 +240,7 @@ DS_DEV void swiglu_quant_item(const Qw4SwigluQuantParams& p, uint32_t i, uint32_
       const uint32_t e = b * QW_BLOCK + l * qwk::kQuantLane + j;
       const float g = value(gu[e]);
       const float u = value(gu[p.inter + e]);
-      const uint32_t h = store(ds::bf16_round(ds::bf16_round(ds::silu32(g)) * u));
+      const uint32_t h = store(ds::bf16_round(silu_r<kFast>(g) * u));
       v.w[j / 2] |= h << (16 * (j % 2));
     }
     sh.v[l] = v;
@@ -319,18 +319,78 @@ static_assert(kFinalizeBatch * kFinalizeThreads >= QW4_HIDDEN_MAX, "a row in one
 // Elements whose experts' outputs a thread gathers at once (a word per rank each).
 constexpr uint32_t kFinalizeTerms = 2;
 
+// Thread `t`'s part of the row's pair table (`yoff`, `ok`, `w`), the shared
+// expert's gate `sigma` and the streams' weights `beta`, into `sh`.
+template <class Sh>
+DS_FN void finalize_table(const Qw4MoeFinalizeParams& p, uint32_t row, uint32_t t, Sh& sh) {
+  const uint32_t k = p.top_k;
+  const uint64_t pair0 = static_cast<uint64_t>(row) * k;
+  if (t < QW4_TOP_K_MAX) {
+    const bool live = t < k;
+    const uint32_t src = live ? static_cast<uint32_t>(p.row_of[pair0 + t]) : 0;
+    if (live && src >= p.m_pad) ds::status_or(p.status, QW4_STATUS_BAD_PAIR);
+    const bool ok = live && src < p.m_pad;
+    sh.ok[t] = ok ? 1u : 0u;
+    sh.yoff[t] = static_cast<uint64_t>(ok ? src : 0) * p.y_stride;
+    sh.w[t] = live ? p.weights[pair0 + t] : 0.0f;
+  } else if (t == QW4_TOP_K_MAX) {
+    sh.sigma = ds::bf16_round(
+        ds::sigmoid32(value(p.gate[static_cast<uint64_t>(row) * p.gate_stride])));
+  } else if (t < QW4_TOP_K_MAX + 1 + p.streams) {
+    const uint32_t s = t - QW4_TOP_K_MAX - 1;
+    sh.beta[s] = value(p.beta[static_cast<uint64_t>(row) * p.beta_stride + s]);
+  }
+}
+
+// Thread `t` of `T`'s elements of the row's block output into `sh.y`: element
+// `i`'s `bf16(Σ_j bf16(y_j · w_j))` (`pinned_sum`'s order from +0) and
+// `bf16(routed + bf16(σ · z))`, after `finalize_table`. The experts' outputs
+// are read four ranks at a time, a rank past `k` reading row 0, whose value the
+// sum skips.
+template <uint32_t T, class Sh>
+DS_DEV void finalize_gather(const Qw4MoeFinalizeParams& p, uint32_t row, uint32_t t, Sh& sh) {
+  const uint32_t n = p.hidden;
+  const uint32_t k = p.top_k;
+  const uint16_t* z = p.z + static_cast<uint64_t>(row) * p.z_stride;
+  for (uint32_t i0 = t; i0 < n; i0 += T * kFinalizeTerms) {
+    uint16_t yv[kFinalizeTerms][QW4_TOP_K_MAX];
+    uint16_t zv[kFinalizeTerms];
+    for (uint32_t b = 0; b < kFinalizeTerms; ++b) zv[b] = z[ds::min_u32(i0 + b * T, n - 1)];
+    for (uint32_t c = 0; c < QW4_TOP_K_MAX; c += 4) {
+      if (c != 0 && c >= k) {
+        for (uint32_t j = c; j < c + 4; ++j) {
+          for (uint32_t b = 0; b < kFinalizeTerms; ++b) yv[b][j] = 0;
+        }
+        continue;
+      }
+      for (uint32_t j = c; j < c + 4; ++j) {
+        const uint16_t* y = p.y + sh.yoff[j];
+        for (uint32_t b = 0; b < kFinalizeTerms; ++b) {
+          yv[b][j] = y[ds::min_u32(i0 + b * T, n - 1)];
+        }
+      }
+    }
+    for (uint32_t b = 0; b < kFinalizeTerms; ++b) {
+      const uint32_t i = i0 + b * T;
+      if (i >= n) continue;
+      float terms[QW4_TOP_K_MAX];
+      for (uint32_t j = 0; j < QW4_TOP_K_MAX; ++j) {
+        const float y = sh.ok[j] != 0 ? value(yv[b][j]) : 0.0f;
+        terms[j] = j < k ? ds::bf16_round(y * sh.w[j]) : 0.0f;
+      }
+      const float routed = ds::bf16_round(pinned_sum_16(terms, k));
+      sh.y[i] = store(ds::bf16_round(routed + ds::bf16_round(sh.sigma * value(zv[b]))));
+    }
+  }
+}
+
 // Streams `x, x + gx, …` of row `row`: `mix_in_block` of each with the block
-// output the experts', which is element `i`'s `bf16(Σ_j bf16(y_j · w_j))`
-// (`pinned_sum`'s order from +0) and `bf16(routed + bf16(σ · z))`. The
-// experts' outputs are read four ranks at a time, a rank past `k` reading row
-// 0, whose value the sum skips.
+// output the experts' (`finalize_gather`).
 template <class P>
 DS_DEV void moe_finalize_block(const Qw4MoeFinalizeParams& p, uint32_t x, uint32_t gx,
                                uint32_t row, const P& par, FinalizeShared& sh) {
   const uint32_t n = p.hidden;
-  const uint32_t k = p.top_k;
   constexpr uint32_t T = kFinalizeThreads;
-  const uint64_t pair0 = static_cast<uint64_t>(row) * k;
   uint16_t* hrow = p.h + static_cast<uint64_t>(row) * p.h_stride;
   // A stream's row of `h` and its norm's weights into `sh`.
   const auto stage = [&](uint32_t t, uint32_t s) {
@@ -352,56 +412,10 @@ DS_DEV void moe_finalize_block(const Qw4MoeFinalizeParams& p, uint32_t x, uint32
     }
   };
   par.run([&](uint32_t t) {
-    if (t < QW4_TOP_K_MAX) {
-      const bool live = t < k;
-      const uint32_t src = live ? static_cast<uint32_t>(p.row_of[pair0 + t]) : 0;
-      if (live && src >= p.m_pad) ds::status_or(p.status, QW4_STATUS_BAD_PAIR);
-      const bool ok = live && src < p.m_pad;
-      sh.ok[t] = ok ? 1u : 0u;
-      sh.yoff[t] = static_cast<uint64_t>(ok ? src : 0) * p.y_stride;
-      sh.w[t] = live ? p.weights[pair0 + t] : 0.0f;
-    } else if (t == QW4_TOP_K_MAX) {
-      sh.sigma = ds::bf16_round(
-          ds::sigmoid32(value(p.gate[static_cast<uint64_t>(row) * p.gate_stride])));
-    } else if (t < QW4_TOP_K_MAX + 1 + p.streams) {
-      const uint32_t s = t - QW4_TOP_K_MAX - 1;
-      sh.beta[s] = value(p.beta[static_cast<uint64_t>(row) * p.beta_stride + s]);
-    }
+    finalize_table(p, row, t, sh);
     if (x < p.streams) stage(t, x);
   });
-  par.run([&](uint32_t t) {
-    const uint16_t* z = p.z + static_cast<uint64_t>(row) * p.z_stride;
-    for (uint32_t i0 = t; i0 < n; i0 += T * kFinalizeTerms) {
-      uint16_t yv[kFinalizeTerms][QW4_TOP_K_MAX];
-      uint16_t zv[kFinalizeTerms];
-      for (uint32_t b = 0; b < kFinalizeTerms; ++b) zv[b] = z[ds::min_u32(i0 + b * T, n - 1)];
-      for (uint32_t c = 0; c < QW4_TOP_K_MAX; c += 4) {
-        if (c != 0 && c >= k) {
-          for (uint32_t j = c; j < c + 4; ++j) {
-            for (uint32_t b = 0; b < kFinalizeTerms; ++b) yv[b][j] = 0;
-          }
-          continue;
-        }
-        for (uint32_t j = c; j < c + 4; ++j) {
-          const uint16_t* y = p.y + sh.yoff[j];
-          for (uint32_t b = 0; b < kFinalizeTerms; ++b) {
-            yv[b][j] = y[ds::min_u32(i0 + b * T, n - 1)];
-          }
-        }
-      }
-      for (uint32_t b = 0; b < kFinalizeTerms; ++b) {
-        const uint32_t i = i0 + b * T;
-        if (i >= n) continue;
-        float terms[QW4_TOP_K_MAX];
-        for (uint32_t j = 0; j < QW4_TOP_K_MAX; ++j) {
-          const float y = sh.ok[j] != 0 ? value(yv[b][j]) : 0.0f;
-          terms[j] = j < k ? ds::bf16_round(y * sh.w[j]) : 0.0f;
-        }
-        const float routed = ds::bf16_round(pinned_sum_16(terms, k));
-        sh.y[i] = store(ds::bf16_round(routed + ds::bf16_round(sh.sigma * value(zv[b]))));
-      }
-    }
-  });
+  par.run([&](uint32_t t) { finalize_gather<T>(p, row, t, sh); });
   for (uint32_t s = x; s < p.streams; s += gx) {
     if (s != x) par.run([&](uint32_t t) { stage(t, s); });
     par.run([&](uint32_t t) {
@@ -434,6 +448,88 @@ DS_DEV void moe_finalize_block(const Qw4MoeFinalizeParams& p, uint32_t x, uint32
       }
     });
   }
+}
+
+// ---- the block output's sum and the next norm at many rows ----
+
+struct FinalizeRowsShared {
+  uint64_t yoff[QW4_TOP_K_MAX];
+  uint32_t ok[QW4_TOP_K_MAX];
+  float w[QW4_TOP_K_MAX];
+  float sigma;
+  float beta[QW4_STREAMS_MAX];
+  uint16_t y[QW4_HIDDEN_MAX];
+  float lanes[QW4_STREAMS_MAX][16];
+  float tail[QW4_STREAMS_MAX];
+  float r[QW4_STREAMS_MAX];
+};
+
+// Threads of a block of the many-row form, a row each.
+constexpr uint32_t kFinalizeRowsThreads = kBlockThreads;
+static_assert(QW4_STREAMS_MAX * 16 <= kFinalizeRowsThreads, "a half-warp a stream");
+
+// `moe_finalize_block`'s bits for every stream of row `row` in one block: the
+// row's block output gathered once into `sh.y`; then a half-warp a stream,
+// lane `l < 16` combining the stream's elements `i ≡ l (mod 16)` of the full
+// chunks in ascending order (lane 0 then the tail) and adding each square to
+// its pinned lane's sum (the tail's to the tail's) as it goes, as
+// `mix_in_rows`; the streams' factors; and every thread writing the norm of
+// all the streams' elements from the rows written before the barrier.
+template <class P>
+DS_DEV void moe_finalize_rows(const Qw4MoeFinalizeParams& p, uint32_t row, const P& par,
+                              FinalizeRowsShared& sh) {
+  const uint32_t n = p.hidden;
+  const uint32_t full = n & ~15u;
+  constexpr uint32_t T = kFinalizeRowsThreads;
+  uint16_t* hrow = p.h + static_cast<uint64_t>(row) * p.h_stride;
+  const bool norm = p.hn != nullptr;
+  par.run([&](uint32_t t) { finalize_table(p, row, t, sh); });
+  par.run([&](uint32_t t) { finalize_gather<T>(p, row, t, sh); });
+  par.run([&](uint32_t t) {
+    const uint32_t s = t / 16;
+    const uint32_t l = t % 16;
+    if (s >= p.streams) return;
+    uint16_t* h = hrow + static_cast<uint64_t>(s) * n;
+    const float beta = sh.beta[s];
+    const uint32_t mine = full / 16 + (l == 0 ? n - full : 0);
+    float acc = 0.0f;
+    float tail = 0.0f;
+    for (uint32_t k0 = 0; k0 < mine; k0 += kMixBatch) {
+      // Past its share a lane reads its last element again, and stores nothing.
+      uint32_t at[kMixBatch];
+      uint16_t x[kMixBatch];
+      for (uint32_t b = 0; b < kMixBatch; ++b) {
+        at[b] = mix_rows_element(ds::min_u32(k0 + b, mine - 1), l, full);
+        x[b] = h[at[b]];
+      }
+      for (uint32_t b = 0; b < kMixBatch; ++b) {
+        if (k0 + b >= mine) continue;
+        x[b] = store(ds::bf16_round(value(x[b]) + ds::bf16_round(value(sh.y[at[b]]) * beta)));
+        h[at[b]] = x[b];
+        const float v = value(x[b]);
+        if (k0 + b < full / 16) {
+          acc = acc + v * v;
+        } else {
+          tail = tail + v * v;
+        }
+      }
+    }
+    sh.lanes[s][l] = acc;
+    if (l == 0) sh.tail[s] = tail;
+  });
+  if (!norm) return;
+  par.run([&](uint32_t t) {
+    if (t < p.streams) sh.r[t] = ds::rms_factor(unit_reduce(sh.lanes[t], sh.tail[t]), n, p.eps);
+  });
+  par.run([&](uint32_t t) {
+    uint16_t* hn = p.hn + static_cast<uint64_t>(row) * p.hn_stride;
+    for (uint32_t s = 0; s < p.streams; ++s) {
+      const uint64_t w0 = static_cast<uint64_t>(s) * n;
+      for (uint32_t i = t; i < n; i += T) {
+        hn[w0 + i] = store(ds::rms_element(value(hrow[w0 + i]), sh.r[s], p.norm[w0 + i]));
+      }
+    }
+  });
 }
 
 // ---- the grouped expert GEMM's per-group arrays ----

@@ -14,9 +14,12 @@ fn qwen4_ops_kernels_equal_the_model_crate_on_the_device() {
     };
     let jobs = cases::ops(0x9e4);
     for &arch in &su.archs {
-        let ops = Ops::load(&su.gpu, &su.dir, arch);
-        run_on_device(&su.gpu, &ops, &jobs);
-        println!("{arch:?}: {} qwen4_ops jobs match", jobs.len());
+        for fast in [false, true] {
+            let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+            ops.fast = fast;
+            run_on_device(&su.gpu, &ops, &jobs);
+            println!("{arch:?} fast {fast}: {} qwen4_ops jobs match", jobs.len());
+        }
     }
 }
 
@@ -27,9 +30,12 @@ fn qwen4_moe_kernels_equal_the_model_crate_on_the_device() {
     };
     let jobs = cases::moe_cases(0x40e);
     for &arch in &su.archs {
-        let ops = Ops::load(&su.gpu, &su.dir, arch);
-        run_on_device(&su.gpu, &ops, &jobs);
-        println!("{arch:?}: {} qwen4_moe jobs match", jobs.len());
+        for fast in [false, true] {
+            let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+            ops.fast = fast;
+            run_on_device(&su.gpu, &ops, &jobs);
+            println!("{arch:?} fast {fast}: {} qwen4_moe jobs match", jobs.len());
+        }
     }
 }
 
@@ -87,6 +93,79 @@ fn qwen4_index_kernels_equal_the_model_crate_on_the_device() {
     }
 }
 
+/// The residual combine and norm's two forms on the device at the rows where the
+/// executor moves from one to the other (15 and 16) and at a prefill's 2,048, for every
+/// source: each form's bytes equal the host's run (the block form below 16 rows, the
+/// many-row form from 16).
+#[test]
+fn the_mix_in_forms_equal_the_host_at_their_boundary() {
+    let Some(su) = setup("the_mix_in_forms_equal_the_host_at_their_boundary") else {
+        return;
+    };
+    let Some(lib) = library() else {
+        return;
+    };
+    let mut ops: Vec<Ops> = su
+        .archs
+        .iter()
+        .map(|&arch| Ops::load(&su.gpu, &su.dir, arch))
+        .collect();
+    for (seed, rows) in [(0x31u64, 15usize), (0x32, 16), (0x33, 2048)] {
+        for job in &cases::mixer_combine_rows(&mut Lcg(seed), 4, 2048, rows) {
+            let want = host_bytes(&lib, job, &Call::grid);
+            for o in &mut ops {
+                for form in [false, true] {
+                    o.mix_in_rows = Some(form);
+                    let got = device_bytes(&su.gpu, o, job);
+                    if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+                        panic!(
+                            "{:?} {}, many-row form {form}: byte {i} differs from the host's",
+                            o.arch, job.label
+                        );
+                    }
+                }
+            }
+        }
+        println!("{rows} rows: both forms equal the host's");
+    }
+}
+
+/// The MoE finalize's two forms on the device at the rows where the executor moves from
+/// one to the other (15 and 16) and at a prefill's 2,048: each form's bytes equal the
+/// host's run (the block form below 16 rows, the many-row form from 16).
+#[test]
+fn the_finalize_forms_equal_the_host_at_their_boundary() {
+    let Some(su) = setup("the_finalize_forms_equal_the_host_at_their_boundary") else {
+        return;
+    };
+    let Some(lib) = library() else {
+        return;
+    };
+    let mut ops: Vec<Ops> = su
+        .archs
+        .iter()
+        .map(|&arch| Ops::load(&su.gpu, &su.dir, arch))
+        .collect();
+    for (seed, rows) in [(0x41u64, 15usize), (0x42, 16), (0x43, 2048)] {
+        for job in &cases::moe_finalize_rows_cases(&mut Lcg(seed), rows) {
+            let want = host_bytes(&lib, job, &Call::grid);
+            for o in &mut ops {
+                for form in [false, true] {
+                    o.finalize_rows = Some(form);
+                    let got = device_bytes(&su.gpu, o, job);
+                    if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+                        panic!(
+                            "{:?} {}, many-row form {form}: byte {i} differs from the host's",
+                            o.arch, job.label
+                        );
+                    }
+                }
+            }
+        }
+        println!("{rows} rows: both finalize forms equal the host's");
+    }
+}
+
 /// The DeltaNet's step around its recurrence on one stream (`cases::dn_chain`):
 /// `eidola_qwen4_dn_in`, the fast recurrence and `eidola_qwen4_dn_out`, each a
 /// programmatic dependent launch, over runs whose live and tail rows the step reads and
@@ -105,13 +184,18 @@ fn the_deltanet_step_keeps_its_order_on_the_device() {
     let want = host_bytes(&lib, &job, &Call::grid);
     assert_ne!(want, job.arena, "the step wrote nothing");
     for &arch in &su.archs {
-        let ops = Ops::load(&su.gpu, &su.dir, arch);
-        for round in 0..16 {
-            let got = device_bytes(&su.gpu, &ops, &job);
-            if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
-                panic!("{arch:?} round {round}: byte {i} differs from the host's run");
+        for fast in [false, true] {
+            let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+            ops.fast = fast;
+            for round in 0..16 {
+                let got = device_bytes(&su.gpu, &ops, &job);
+                if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+                    panic!(
+                        "{arch:?} fast {fast} round {round}: byte {i} differs from the host's run"
+                    );
+                }
             }
+            println!("{arch:?} fast {fast}: 16 runs of the step equal the host's");
         }
-        println!("{arch:?}: 16 runs of the step equal the host's");
     }
 }

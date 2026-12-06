@@ -881,16 +881,45 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
         );
     }
 
+    jobs.extend(combine_jobs(g, &label, &h, &mixed.beta, streams, hidden));
+    jobs
+}
+
+/// The combine and the next norm over random streams and stream weights at `rows` rows:
+/// the many-row form from `MIX_IN_ROWS` rows.
+pub fn mixer_combine_rows(g: &mut Lcg, streams: usize, hidden: usize, rows: usize) -> Vec<Job> {
+    let width = streams * hidden;
+    let label = format!("mixer combine, {rows} rows of {streams} x {hidden}");
+    let h = Matrix::from_vec(rows, width, g.bf16s(rows * width, 4.0));
+    let beta = Matrix::from_vec(rows, streams, g.bf16s(rows * streams, 2.0));
+    let mut jobs = combine_jobs(g, &label, &h, &beta, streams, hidden);
+    jobs.push(mixer_norm_rows(g, streams, hidden, rows));
+    jobs
+}
+
+/// The combine into `h` with weights `beta`: from BF16 rows with the next norm, and from
+/// partial sums with and without it.
+fn combine_jobs(
+    g: &mut Lcg,
+    label: &str,
+    h: &Matrix,
+    beta: &Matrix,
+    streams: usize,
+    hidden: usize,
+) -> Vec<Job> {
+    let rows = h.rows;
+    let width = streams * hidden;
+    let mut jobs = Vec::new();
     // The combine: from BF16 rows with the next norm, and from partial sums alone.
     let y = Matrix::from_vec(rows, hidden, g.bf16s(rows * hidden, 2.0));
     {
         let mut h2 = h.clone();
-        combine(&mut h2, &y, &mixed.beta);
+        combine(&mut h2, &y, beta);
         let norm2 = norm_weight(g, width);
         let mut a = Arena::default();
         let h_at = a.put(&strided_bits(&h.data, width, width + 8));
         let y_at = a.put(&strided_bits(&y.data, hidden, hidden + 8));
-        let beta_at = a.put(&strided_bits(&mixed.beta.data, streams, streams + 2));
+        let beta_at = a.put(&strided_bits(&beta.data, streams, streams + 2));
         let norm = a.put(&norm2);
         let hn_at = a.put(&vec![0x1111u16; rows * width]);
         let p = MixInParams {
@@ -938,12 +967,12 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
         }
         let y2 = Matrix::from_vec(rows, hidden, yv);
         let mut h2 = h.clone();
-        combine(&mut h2, &y2, &mixed.beta);
+        combine(&mut h2, &y2, beta);
         let norm2 = norm_weight(g, width);
         let mut a = Arena::default();
         let h_at = a.put(&bits(&h.data));
         let parts_at = a.put(&parts);
-        let beta_at = a.put(&bits(&mixed.beta.data));
+        let beta_at = a.put(&bits(&beta.data));
         let norm = a.put(&norm2);
         let hn_at = a.put(&vec![0x1111u16; rows * width]);
         let p = MixInParams {
@@ -1072,6 +1101,8 @@ pub fn ops(seed: u64) -> Vec<Job> {
     jobs.push(dn_widen(&mut g, 32));
     jobs.push(dn_widen(&mut g, 300));
     jobs.extend(dn_step(&mut g));
+    jobs.extend(mixer_combine_rows(&mut g, 4, 2048, 17));
+    jobs.extend(mixer_combine_rows(&mut g, 3, 203, 16));
     jobs
 }
 
@@ -1695,7 +1726,19 @@ pub fn moe_cases(seed: u64) -> Vec<Job> {
     jobs.push(moe_sum_order(&mut g, 3, 4096, 16, 8));
     jobs.push(moe_sum_order(&mut g, 2, 2048, 8, 4));
     jobs.push(moe_bad_pairs());
+    jobs.extend(moe_finalize_rows_cases(&mut g, 17));
     jobs
+}
+
+/// The MoE finalize's cases at `rows` rows, the many-row form from `FINALIZE_ROWS`: the
+/// sum's order over the model's shape and over every lane of the pinned order with
+/// eight streams of 4,096, and an odd width whose norm has a tail.
+pub fn moe_finalize_rows_cases(g: &mut Lcg, rows: usize) -> Vec<Job> {
+    vec![
+        moe_sum_order(g, rows, 2048, 8, 4),
+        moe_sum_order(g, rows, 4096, 16, 8),
+        moe_sum_order(g, rows, 203, 6, 3),
+    ]
 }
 
 // ---- the sparse-attention indexer ----
@@ -3016,6 +3059,9 @@ const DN_LIVE_ROWS: usize = 9;
 const DN_TAIL_ROWS: usize = 16;
 const DN_PAD_ROWS: usize = 64;
 
+/// A copy item: its source `(buffer, row)` and destination `(buffer, row)`.
+pub type CopyItem = ((u32, u32), (u32, u32));
+
 /// A step's buffers and lists in one arena, laid out as the plan lays them out.
 pub struct DnStep {
     pub shape: DnShape,
@@ -3024,8 +3070,8 @@ pub struct DnStep {
     conv_rows: Vec<Vec<Vec<f32>>>,
     ab_rows: Vec<Vec<Vec<f32>>>,
     /// The staging lists: (source, destination) items, and the window.
-    pub conv_items: Vec<((u32, u32), (u32, u32))>,
-    pub ab_items: Vec<((u32, u32), (u32, u32))>,
+    pub conv_items: Vec<CopyItem>,
+    pub ab_items: Vec<CopyItem>,
     pub window: Vec<u32>,
     /// Per run: its first staged position, its fold rows and new rows, and its first
     /// token row.
@@ -3169,7 +3215,7 @@ impl DnStep {
     /// Item `i`'s source row of `rows` (none: out of range or staged).
     fn source(
         rows: &[Vec<Vec<f32>>],
-        items: &[((u32, u32), (u32, u32))],
+        items: &[CopyItem],
         staged: u32,
         i: usize,
     ) -> Option<Vec<f32>> {
@@ -3182,13 +3228,12 @@ impl DnStep {
 
     fn group(
         &mut self,
-        items: &[((u32, u32), (u32, u32))],
+        items: &[CopyItem],
         at: &[u64; 8],
         rows: [u64; 8],
         width: usize,
     ) -> CopyGroup {
-        let col =
-            |f: fn(&((u32, u32), (u32, u32))) -> u32| items.iter().map(f).collect::<Vec<u32>>();
+        let col = |f: fn(&CopyItem) -> u32| items.iter().map(f).collect::<Vec<u32>>();
         let src_buf = self.arena.put(&col(|it| it.0.0));
         let src_row = self.arena.put(&col(|it| it.0.1));
         let dst_buf = self.arena.put(&col(|it| it.1.0));
@@ -3446,7 +3491,7 @@ pub fn dn_out(g: &mut Lcg, shape: DnShape, rows: usize, bad: bool) -> Job {
         dn_rows_of(DN_TAIL_ROWS, ab, g, 3.0),
         dn_rows_of(staged, ab, g, 3.0),
     ];
-    let conv_items: Vec<((u32, u32), (u32, u32))> = vec![
+    let conv_items: Vec<CopyItem> = vec![
         ((C_CONV, 4), (C_TAIL, 3)),
         ((C_CONV, 5), (C_TAIL, 4)),
         ((C_CONV, 0), (C_LIVE, 6)),
@@ -3455,8 +3500,7 @@ pub fn dn_out(g: &mut Lcg, shape: DnShape, rows: usize, bad: bool) -> Job {
         ((C_CONV, 7), (C_STATES, 9)),
         ((C_TAIL, 2), (C_TAIL, 2)),
     ];
-    let ab_items: Vec<((u32, u32), (u32, u32))> =
-        vec![((A_STAGED, 3), (A_TAIL, 3)), ((A_STAGED, 6), (A_TAIL, 4))];
+    let ab_items: Vec<CopyItem> = vec![((A_STAGED, 3), (A_TAIL, 3)), ((A_STAGED, 6), (A_TAIL, 4))];
     let o: Vec<f32> = g.bf16s(staged * width, 3.0);
     let o_rows: Vec<u32> = (0..rows).map(|r| u32_of((r * 3 + 2) % staged)).collect();
     let zs = shape.proj();
@@ -3480,21 +3524,19 @@ pub fn dn_out(g: &mut Lcg, shape: DnShape, rows: usize, bad: bool) -> Job {
     let w_at = a.put(&weight);
     let out_at = a.put(&vec![0x7777u16; rows * width]);
     let status = a.put(&[0u32]);
-    let mut put_group =
-        |items: &[((u32, u32), (u32, u32))], at: [u64; 8], counts: [u64; 8], w: usize| {
-            let col =
-                |f: fn(&((u32, u32), (u32, u32))) -> u32| items.iter().map(f).collect::<Vec<u32>>();
-            CopyGroup {
-                buf: at,
-                rows: counts,
-                src_buf: a.put(&col(|it| it.0.0)),
-                src_row: a.put(&col(|it| it.0.1)),
-                dst_buf: a.put(&col(|it| it.1.0)),
-                dst_row: a.put(&col(|it| it.1.1)),
-                width: u32_of(w),
-                items: u32_of(items.len()),
-            }
-        };
+    let mut put_group = |items: &[CopyItem], at: [u64; 8], counts: [u64; 8], w: usize| {
+        let col = |f: fn(&CopyItem) -> u32| items.iter().map(f).collect::<Vec<u32>>();
+        CopyGroup {
+            buf: at,
+            rows: counts,
+            src_buf: a.put(&col(|it| it.0.0)),
+            src_row: a.put(&col(|it| it.0.1)),
+            dst_buf: a.put(&col(|it| it.1.0)),
+            dst_row: a.put(&col(|it| it.1.1)),
+            width: u32_of(w),
+            items: u32_of(items.len()),
+        }
+    };
     let counts = |rows: &[Vec<Vec<f32>>]| {
         let mut c = [0u64; 8];
         for (b, r) in rows.iter().enumerate() {
@@ -3613,8 +3655,8 @@ pub fn dn_step(g: &mut Lcg) -> Vec<Job> {
 fn seq_words(s: &DnSeq) -> Vec<u32> {
     let mut w = Vec::new();
     let wide = |x: u64, w: &mut Vec<u32>| {
-        w.push(x as u32);
-        w.push((x >> 32) as u32);
+        w.push(u32::try_from(x & 0xffff_ffff).unwrap());
+        w.push(u32::try_from(x >> 32).unwrap());
     };
     wide(s.src, &mut w);
     wide(s.live, &mut w);

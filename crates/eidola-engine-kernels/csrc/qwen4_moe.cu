@@ -22,11 +22,17 @@
 //   eight pairs.
 // - `eidola_qwen4_moe_finalize`: (1 .. streams, rows), a block of 512 a row's
 //   streams `≡ x` modulo the grid's x.
+// - `eidola_qwen4_moe_finalize_rows`: rows, a block of 128 a row, all its
+//   streams: `eidola_qwen4_moe_finalize`'s bits, the form for many rows.
 // - `eidola_qwen4_moe_groups`: (⌈experts / 128⌉, gemms), a thread an expert
 //   of a GEMM.
 // - `eidola_qwen4_quant_gather_groups`: ⌈rows · k / 128 / 4⌉ + ⌈experts /
 //   128⌉ · gemms, `eidola_qwen4_quant_gather`'s blocks, then
 //   `eidola_qwen4_moe_groups`'s numbered GEMM by GEMM.
+//
+// `eidola_qwen4_swiglu_quant_fast` is `eidola_qwen4_swiglu_quant` with the
+// logistic functions' f32 path (`sigmoid_r` in `qwen4_ops.cuh`), for the fast
+// profile.
 
 #include "eidola_kernel.cuh"
 #include "qwen4_pdl.cuh"
@@ -83,19 +89,34 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
 EIDOLA_KERNEL_META(eidola_qwen4_quant_gather_groups, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4GatherGroupsParams));
 
-extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
-    eidola_qwen4_swiglu_quant(const __grid_constant__ Qw4SwigluQuantParams p) {
-  q4k::pdl_enter();
+namespace {
+template <bool kFast>
+__device__ __forceinline__ void swiglu_quant_entry(const Qw4SwigluQuantParams& p) {
   __shared__ q4k::QuantShared sh[kWarps];
   const uint32_t w = threadIdx.x / q4k::kWarp;
   const uint64_t item = static_cast<uint64_t>(blockIdx.x) * kWarps + w;
   const uint32_t kb = p.inter / QW_BLOCK;
   // Uniform across the warp: the item is the warp's.
   if (item >= static_cast<uint64_t>(p.pairs) * kb) return;
-  q4k::swiglu_quant_item(p, static_cast<uint32_t>(item / kb), static_cast<uint32_t>(item % kb),
-                         qwk::WarpPar{}, sh[w]);
+  q4k::swiglu_quant_item<kFast>(p, static_cast<uint32_t>(item / kb),
+                                static_cast<uint32_t>(item % kb), qwk::WarpPar{}, sh[w]);
+}
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_swiglu_quant(const __grid_constant__ Qw4SwigluQuantParams p) {
+  q4k::pdl_enter();
+  swiglu_quant_entry<false>(p);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_swiglu_quant, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4SwigluQuantParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_swiglu_quant_fast(const __grid_constant__ Qw4SwigluQuantParams p) {
+  q4k::pdl_enter();
+  swiglu_quant_entry<true>(p);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_swiglu_quant_fast, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4SwigluQuantParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
@@ -114,6 +135,15 @@ extern "C" __global__ void __launch_bounds__(q4k::kFinalizeThreads, 2)
   q4k::moe_finalize_block(p, blockIdx.x, gridDim.x, blockIdx.y, ds::Par{}, sh);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize, q4k::kFinalizeThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MoeFinalizeParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kFinalizeRowsThreads)
+    eidola_qwen4_moe_finalize_rows(const __grid_constant__ Qw4MoeFinalizeParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::FinalizeRowsShared sh;
+  q4k::moe_finalize_rows(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize_rows, q4k::kFinalizeRowsThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MoeFinalizeParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)

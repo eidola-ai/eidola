@@ -27,6 +27,140 @@ constexpr uint32_t kUnitThreads = 256;
 DS_FN uint16_t store(float x) { return ds::bf16_store(x); }
 DS_FN float value(uint16_t b) { return ds::bf16_value(b); }
 
+// ---- the logistic functions' BF16 results (`sigmoid_r`, `silu_r`, `mul_sigmoid_r`) ----
+//
+// `bf16(sigmoid32(x))`, `bf16(silu32(x))` and `bf16(n · sigmoid32(z))` of
+// BF16-valued `x`, `n` and `z`: the reference's f64 functions
+// (`ds_numeric.cuh`), whose every call costs about a hundred f64
+// instructions. With `kFast` (the fast profile's entries, on the device) each
+// first takes an f32 path through `ex2.approx.f32` and `rcp.approx.f32`, and
+// keeps its result unless that result lies near a BF16 rounding boundary, where
+// it takes the f64 function instead. The host, and every entry without
+// `kFast`, take the f64 function alone.
+//
+// The f32 path for `|x| ≤ 64` (`e = exp(−x)`, `L = log2 e = Lh + Ll`, `Lh`
+// with 15 significant bits), each step's error relative unless said:
+//
+// 1. `a = −x · Lh` is exact: 8 significant bits times 15, `|a| < 93`;
+// 2. `n = rint(a)` and `a − n` are exact, `|a − n| ≤ 1/2`;
+// 3. `r = (a − n) + (−x · Ll)` lies within 1.01 · 2⁻²⁵ (absolute) of
+//    `r* = −x · L − n`: the sum's half ulp, the product's, `Ll`'s own error;
+// 4. `p = ex2.approx(r)` is within 2 ulp of `2^r` correctly rounded (PTX ISA),
+//    2.5 ulp of `2^r`, at most 2.5 · 2⁻²³ for `p ∈ [2^-½, 2^½]`; with step 3,
+//    `p = 2^{r*} (1 + ε)`, `|ε| ≤ 2⁻²¹·⁵⁸`;
+// 5. `e = p · 2ⁿ` is exact (a normal result, `|n| ≤ 93`): `exp(−x) (1 + ε)`;
+// 6. `d = 1 + e`: within 2⁻²¹·³³ of `1 + exp(−x)` (the sum's rounding);
+// 7. `s = rcp.approx(d)` is within 1 ulp of `1 / d` (PTX ISA): `s` is within
+//    2⁻²⁰·⁹³ of `σ(x)`;
+// 8. `y = x · s` (`silu`) or `n · s` (the gate) rounds once more: 2⁻²⁰·⁷⁷.
+//
+// The f64 function's f32 result is within 2⁻²³ of the same value (2⁻⁴⁸ before
+// its rounding to f32, the gate's two f32 roundings after). The two f32 values
+// are then within 2⁻²⁰·⁴⁹ of each other, at most 11.4 ulp of `y` (5.7 ulp
+// where `y` is subnormal). BF16 rounding changes only across a midpoint, an
+// f32 value whose low 16 bits are 0x8000; a `y` whose low 16 bits lie more
+// than `kFnGuard` = 64 ulp from 0x8000 has no midpoint within 64 ulp, more
+// than five times the bound, so both round to the same BF16. Within the guard,
+// past `|x| > 64`, for a non-finite input and for `|y| ≥ 2¹²⁷` the f64
+// function decides. The kernels store the result through `store`, which
+// writes every NaN as one.
+//
+// `qwen4_fn_probe.cu` checks each function against the f64 one on the device
+// over every input: the 2¹⁶ BF16 values for `sigmoid_r` and `silu_r`, the 2³²
+// pairs for `mul_sigmoid_r`. The executor runs it before the fast profile
+// serves.
+constexpr uint32_t kFnGuard = 64;
+constexpr float kFnLimit = 64.0f;
+constexpr float kLog2eHi = 0x1.7154p+0f;
+constexpr float kLog2eLo = 0x1.d94aep-18f;
+
+// Whether `y` takes the f64 function: within `guard` ulp of a BF16 midpoint,
+// or not below 2¹²⁷ in magnitude (non-finite included).
+DS_FN bool fn_near_midpoint(float y, uint32_t guard) {
+  const uint32_t lo = ds::f32_bits(y) & 0xffffu;
+  const uint32_t d = lo > 0x8000u ? lo - 0x8000u : 0x8000u - lo;
+  return d <= guard || !(ds::abs32(y) < 0x1p127f);
+}
+
+#if defined(__CUDA_ARCH__)
+DS_DEV float fn_ex2(float r) {
+  float p;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(p) : "f"(r));
+  return p;
+}
+DS_DEV float fn_rcp(float d) {
+  float s;
+  asm("rcp.approx.f32 %0, %1;" : "=f"(s) : "f"(d));
+  return s;
+}
+// `σ(x)` on the f32 path (steps 1–7), or false past its range.
+DS_DEV bool fn_sigmoid(float x, float& s) {
+  if (!(ds::abs32(x) <= kFnLimit)) return false;
+  const float a = __fmul_rn(-x, kLog2eHi);
+  const int n = __float2int_rn(a);
+  const float r = __fadd_rn(__fsub_rn(a, static_cast<float>(n)), __fmul_rn(-x, kLog2eLo));
+  const float e = __int_as_float(__float_as_int(fn_ex2(r)) + (n << 23));
+  s = fn_rcp(__fadd_rn(1.0f, e));
+  return true;
+}
+// The f32 path's BF16 results with a guard of `guard` ulp (`kFnGuard` in the
+// kernels, the probe's own in `qwen4_fn_probe.cu`), or false where the f64
+// function decides.
+DS_DEV bool sigmoid_f32(float x, uint32_t guard, float& out) {
+  float s;
+  if (!fn_sigmoid(x, s) || fn_near_midpoint(s, guard)) return false;
+  out = ds::bf16_round(s);
+  return true;
+}
+DS_DEV bool silu_f32(float x, uint32_t guard, float& out) {
+  float s;
+  if (!fn_sigmoid(x, s)) return false;
+  const float y = __fmul_rn(x, s);
+  if (fn_near_midpoint(y, guard)) return false;
+  out = ds::bf16_round(y);
+  return true;
+}
+DS_DEV bool mul_sigmoid_f32(float n, float z, uint32_t guard, float& out) {
+  float s;
+  if (!fn_sigmoid(z, s)) return false;
+  const float y = __fmul_rn(n, s);
+  if (fn_near_midpoint(y, guard)) return false;
+  out = ds::bf16_round(y);
+  return true;
+}
+#endif
+
+template <bool kFast>
+DS_FN float sigmoid_r(float x) {
+#if defined(__CUDA_ARCH__)
+  float y;
+  if (kFast && sigmoid_f32(x, kFnGuard, y)) return y;
+#endif
+  return ds::bf16_round(ds::sigmoid32(x));
+}
+
+template <bool kFast>
+DS_FN float silu_r(float x) {
+#if defined(__CUDA_ARCH__)
+  float y;
+  if (kFast && silu_f32(x, kFnGuard, y)) return y;
+#endif
+  return ds::bf16_round(ds::silu32(x));
+}
+
+// The f64 function's gate from `σ(z)` = `ds::sigmoid32(z)`: the probe's sweep
+// takes it with `σ(z)` from a table of `ds::sigmoid32`.
+DS_FN float mul_sigmoid_exact(float n, float sigma) { return ds::bf16_round(n * sigma); }
+
+template <bool kFast>
+DS_FN float mul_sigmoid_r(float n, float z) {
+#if defined(__CUDA_ARCH__)
+  float y;
+  if (kFast && mul_sigmoid_f32(n, z, kFnGuard, y)) return y;
+#endif
+  return mul_sigmoid_exact(n, ds::sigmoid32(z));
+}
+
 // `ds::pinned_sum` of `k ≤ 16` terms held in registers: the 16 lanes only
 // when the terms fill them, else the tail alone, after +0.
 DS_FN float pinned_sum_16(const float (&x)[16], uint32_t k) {
@@ -199,6 +333,7 @@ DS_DEV void ngram_gate_block(const Qw4NgramGateParams& p, uint32_t row, uint32_t
 // ---- the injection's convolution and add (`ngram::inject` from `N`) ----
 
 // Channel `bx · 256 + t` of row `row`.
+template <bool kFast>
 DS_FN void ngram_inject_thread(const Qw4NgramInjectParams& p, uint32_t bx, uint32_t row,
                                uint32_t t) {
   const uint32_t c = bx * kElementThreads + t;
@@ -209,7 +344,7 @@ DS_FN void ngram_inject_thread(const Qw4NgramInjectParams& p, uint32_t bx, uint3
   for (uint32_t j = 1; j < p.taps; ++j) {
     acc = acc + w[j] * p.conv[(w0 + static_cast<uint64_t>(p.dilation) * j) * p.width + c];
   }
-  const float conv = ds::bf16_round(ds::silu32(ds::bf16_round(acc)));
+  const float conv = silu_r<kFast>(ds::bf16_round(acc));
   const float g = value(p.g[static_cast<uint64_t>(row) * p.g_stride + c]);
   uint16_t* h = p.h + static_cast<uint64_t>(row) * p.h_stride + c;
   *h = store(ds::bf16_round(value(*h) + ds::bf16_round(g + conv)));
@@ -306,15 +441,135 @@ DS_DEV void mix_in_block(const Qw4MixInParams& p, uint32_t row, uint32_t s, cons
   });
 }
 
+// ---- the combine and norm at many rows (`eidola_qwen4_mix_in_rows`) ----
+
+// A (row, stream) item's norm sums and factor.
+struct MixInRowsShared {
+  float lanes[16];
+  float tail;
+  float r;
+};
+
+// (row, stream) items of a block of `kBlockThreads`: a half-warp each.
+constexpr uint32_t kMixRowsItems = kBlockThreads / 16;
+
+// Element `k` of lane `l`'s share of a row of `n` with `full` = `n & ~15`:
+// its pinned lane's `16k + l` while they last, then (lane 0) the tail.
+DS_FN uint32_t mix_rows_element(uint32_t k, uint32_t l, uint32_t full) {
+  return k < full / 16 ? 16 * k + l : full + (k - full / 16);
+}
+
+// `mix_in_block`'s bits for items `item0` and `item0 + 1` (item `row ·
+// streams + s`), a half-warp each: lane `l < 16` of an item combines the
+// elements `i ≡ l (mod 16)` of the full chunks in ascending order (lane 0 then
+// the tail), adding each square to its pinned lane's sum (the tail's to the
+// tail's) as it goes, so each sum is the pinned order's with no staging; lane 0
+// reduces, and each lane writes its elements' norm, reading back the row it
+// wrote. The loads run `kMixBatch` elements ahead, as the block form's.
+template <class P>
+DS_DEV void mix_in_rows(const Qw4MixInParams& p, uint64_t item0, const P& par,
+                        MixInRowsShared (&sh)[2]) {
+  const uint64_t items = static_cast<uint64_t>(p.rows) * p.streams;
+  const uint32_t n = p.hidden;
+  const uint32_t full = n & ~15u;
+  const bool combine = p.source != QW4_MIX_NONE;
+  const bool norm = p.hn != nullptr;
+  par.run([&](uint32_t lane) {
+    const uint64_t item = item0 + lane / 16;
+    if (item >= items) return;
+    const uint32_t l = lane % 16;
+    const uint32_t row = static_cast<uint32_t>(item / p.streams);
+    const uint32_t s = static_cast<uint32_t>(item % p.streams);
+    const uint64_t w0 = static_cast<uint64_t>(s) * n;
+    uint16_t* h = p.h + static_cast<uint64_t>(row) * p.h_stride + w0;
+    const float beta = combine ? value(p.beta[static_cast<uint64_t>(row) * p.beta_stride + s]) : 0.0f;
+    const uint32_t mine = full / 16 + (l == 0 ? n - full : 0);
+    float acc = 0.0f;
+    float tail = 0.0f;
+    for (uint32_t k0 = 0; k0 < mine; k0 += kMixBatch) {
+      // Past its share a lane reads its last element again, and stores nothing.
+      uint32_t at[kMixBatch];
+      for (uint32_t b = 0; b < kMixBatch; ++b) {
+        at[b] = mix_rows_element(ds::min_u32(k0 + b, mine - 1), l, full);
+      }
+      uint16_t x[kMixBatch];
+      float y[kMixBatch];
+      for (uint32_t b = 0; b < kMixBatch; ++b) {
+        x[b] = h[at[b]];
+        y[b] = p.source == QW4_MIX_BF16 ? value(p.y[static_cast<uint64_t>(row) * p.y_stride + at[b]])
+                                        : 0.0f;
+      }
+      if (p.source == QW4_MIX_PARTS) {
+        const float* y0 = p.y_parts + static_cast<uint64_t>(row) * n;
+        const uint64_t step = static_cast<uint64_t>(p.part_rows) * n;
+        for (uint32_t s0 = 0; s0 < p.splits; s0 += kMixSplits) {
+          float v[kMixSplits][kMixBatch];
+          for (uint32_t j = 0; j < kMixSplits; ++j) {
+            const uint32_t sp = ds::min_u32(s0 + j, p.splits - 1);
+            for (uint32_t b = 0; b < kMixBatch; ++b) v[j][b] = y0[sp * step + at[b]];
+          }
+          for (uint32_t j = 0; j < kMixSplits; ++j) {
+            if (s0 + j >= p.splits) continue;
+            for (uint32_t b = 0; b < kMixBatch; ++b) y[b] = s0 + j == 0 ? v[j][b] : y[b] + v[j][b];
+          }
+        }
+        for (uint32_t b = 0; b < kMixBatch; ++b) y[b] = ds::bf16_round(y[b]);
+      }
+      for (uint32_t b = 0; b < kMixBatch; ++b) {
+        if (k0 + b >= mine) continue;
+        if (combine) {
+          x[b] = store(ds::bf16_round(value(x[b]) + ds::bf16_round(y[b] * beta)));
+          h[at[b]] = x[b];
+        }
+        const float v = value(x[b]);
+        if (k0 + b < full / 16) {
+          acc = acc + v * v;
+        } else {
+          tail = tail + v * v;
+        }
+      }
+    }
+    if (!norm) return;
+    sh[lane / 16].lanes[l] = acc;
+    if (l == 0) sh[lane / 16].tail = tail;
+  });
+  if (!norm) return;
+  par.run([&](uint32_t lane) {
+    if (item0 + lane / 16 >= items || lane % 16 != 0) return;
+    MixInRowsShared& m = sh[lane / 16];
+    m.r = ds::rms_factor(unit_reduce(m.lanes, m.tail), n, p.eps);
+  });
+  par.run([&](uint32_t lane) {
+    const uint64_t item = item0 + lane / 16;
+    if (item >= items) return;
+    const uint32_t l = lane % 16;
+    const uint32_t row = static_cast<uint32_t>(item / p.streams);
+    const uint64_t w0 = static_cast<uint64_t>(item % p.streams) * n;
+    const uint16_t* h = p.h + static_cast<uint64_t>(row) * p.h_stride + w0;
+    uint16_t* hn = p.hn + static_cast<uint64_t>(row) * p.hn_stride + w0;
+    const float r = sh[lane / 16].r;
+    const uint32_t mine = full / 16 + (l == 0 ? n - full : 0);
+    for (uint32_t k = 0; k < mine; ++k) {
+      const uint32_t i = mix_rows_element(k, l, full);
+      hn[i] = store(ds::rms_element(value(h[i]), r, p.norm[w0 + i]));
+    }
+  });
+}
+
 // ---- the mixer's bottleneck activations (`mix` steps 2 and 5) ----
 
 // The stored bits of a column of `[a ‖ β]` from its input scaled, `q = bf16(v / S)`.
-DS_FN uint16_t mix_act_a(float q) { return store(ds::bf16_round(ds::silu32(q))); }
+template <bool kFast>
+DS_FN uint16_t mix_act_a(float q) {
+  return store(silu_r<kFast>(q));
+}
+template <bool kFast>
 DS_FN uint16_t mix_act_beta(float q) {
-  return store(ds::bf16_round(2.0f * ds::bf16_round(ds::sigmoid32(q))));
+  return store(ds::bf16_round(2.0f * sigmoid_r<kFast>(q)));
 }
 
 // Column `bx · 256 + t` of `[a ‖ β]` for row `row`.
+template <bool kFast>
 DS_FN void mix_act_thread(const Qw4MixActParams& p, uint32_t bx, uint32_t row, uint32_t t) {
   const uint32_t col = bx * kElementThreads + t;
   const uint32_t width = p.rank + p.inject;
@@ -331,9 +586,9 @@ DS_FN void mix_act_thread(const Qw4MixActParams& p, uint32_t bx, uint32_t row, u
   }
   const float q = ds::bf16_round(v / static_cast<float>(p.streams));
   if (col < p.rank) {
-    p.a[static_cast<uint64_t>(row) * p.a_stride + col] = mix_act_a(q);
+    p.a[static_cast<uint64_t>(row) * p.a_stride + col] = mix_act_a<kFast>(q);
   } else {
-    p.beta[static_cast<uint64_t>(row) * p.beta_stride + (col - p.rank)] = mix_act_beta(q);
+    p.beta[static_cast<uint64_t>(row) * p.beta_stride + (col - p.rank)] = mix_act_beta<kFast>(q);
   }
 }
 
@@ -352,18 +607,20 @@ DS_FN float pinned_sum_streams(const float (&x)[QW4_STREAMS_MAX], uint32_t strea
 }
 
 // The stored bits of an element of the block input from its streams' `u` and `Hn`.
+template <bool kFast>
 DS_FN uint16_t mix_out_element(const float (&u)[QW4_STREAMS_MAX], const float (&hn)[QW4_STREAMS_MAX],
                                uint32_t streams) {
   float terms[QW4_STREAMS_MAX];
   QW_UNROLL
   for (uint32_t s = 0; s < QW4_STREAMS_MAX; ++s) {
-    const float m = ds::bf16_round(ds::sigmoid32(u[s]));
+    const float m = sigmoid_r<kFast>(u[s]);
     terms[s] = ds::bf16_round(m * hn[s]);
   }
   return store(ds::bf16_round(pinned_sum_streams(terms, streams) / static_cast<float>(streams)));
 }
 
 // Element `bx · 256 + t` of row `row`'s block input.
+template <bool kFast>
 DS_FN void mix_out_thread(const Qw4MixOutParams& p, uint32_t bx, uint32_t row, uint32_t t) {
   const uint32_t i = bx * kElementThreads + t;
   if (row >= p.rows || i >= p.hidden) return;
@@ -376,7 +633,7 @@ DS_FN void mix_out_thread(const Qw4MixOutParams& p, uint32_t bx, uint32_t row, u
     u[s] = live ? value(p.u[static_cast<uint64_t>(row) * p.u_stride + at]) : 0.0f;
     hn[s] = live ? value(p.hn[static_cast<uint64_t>(row) * p.hn_stride + at]) : 0.0f;
   }
-  p.x[static_cast<uint64_t>(row) * p.x_stride + i] = mix_out_element(u, hn, p.streams);
+  p.x[static_cast<uint64_t>(row) * p.x_stride + i] = mix_out_element<kFast>(u, hn, p.streams);
 }
 
 // ---- the mixer's up projection between its activations and its block input
@@ -449,7 +706,7 @@ DS_DEV void mixer_act_cols(const Qw4MixActParams& p, uint32_t row, uint32_t c0, 
   QW_UNROLL
   for (uint32_t m = 0; m < kMixerCols; ++m) {
     const float q = ds::bf16_round(v[m] / static_cast<float>(p.streams));
-    if (live[m]) emit(col[m], col[m] < p.rank ? mix_act_a(q) : mix_act_beta(q));
+    if (live[m]) emit(col[m], col[m] < p.rank ? mix_act_a<true>(q) : mix_act_beta<true>(q));
   }
 }
 
@@ -493,7 +750,8 @@ DS_FN void mixer_store(const Qw4MixerUpParams& p, uint32_t o, uint32_t row, uint
   for (uint32_t s = 0; s < QW4_STREAMS_MAX; ++s) {
     us[s] = s < p.out.streams ? value(u[s * e + o % e][row]) : 0.0f;
   }
-  p.out.x[static_cast<uint64_t>(row) * p.out.x_stride + i] = mix_out_element(us, hn, p.out.streams);
+  p.out.x[static_cast<uint64_t>(row) * p.out.x_stride + i] =
+      mix_out_element<true>(us, hn, p.out.streams);
 }
 
 // ---- the DeltaNet's gated norm with a sigmoid gate (`deltanet::gated_norm_with`) ----
@@ -501,12 +759,13 @@ DS_FN void mixer_store(const Qw4MixerUpParams& p, uint32_t o, uint32_t row, uint
 // `qwk::dn_norm_item` with `σ(z)` in place of `silu(z)`: a warp a (row, head),
 // the head's outputs staged in shared memory, the 16 serial lanes reading
 // them there.
+template <bool kFast>
 DS_FN uint16_t dn_norm_value(float o, float r, float w, uint16_t zb) {
   const float n = ds::bf16_round(w * ds::bf16_round(o * r));
-  return store(ds::bf16_round(n * ds::sigmoid32(value(zb))));
+  return store(mul_sigmoid_r<kFast>(n, value(zb)));
 }
 
-template <class P>
+template <bool kFast, class P>
 DS_DEV void dn_norm_item(const QwDnNormParams& p, uint32_t row, uint32_t h, const P& par,
                          qwk::DnNormShared& sh) {
   const uint32_t vd = p.v_dim;
@@ -552,7 +811,7 @@ DS_DEV void dn_norm_item(const QwDnNormParams& p, uint32_t row, uint32_t h, cons
     QW_UNROLL
     for (uint32_t c = 0; c < kPer; ++c) {
       const uint32_t i = l + c * kWarp;
-      if (i < vd) out[i] = dn_norm_value(sh.o[i], r, w[c], zb[c]);
+      if (i < vd) out[i] = dn_norm_value<kFast>(sh.o[i], r, w[c], zb[c]);
     }
   });
 }

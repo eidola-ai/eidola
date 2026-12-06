@@ -542,13 +542,18 @@ fn qwen4_kernels_fuse_nothing() {
             true,
             &[
                 "eidola_qwen4_dn_norm",
+                "eidola_qwen4_dn_norm_fast",
                 "eidola_qwen4_dn_widen",
                 "eidola_qwen4_mix_act",
+                "eidola_qwen4_mix_act_fast",
                 "eidola_qwen4_mix_in",
+                "eidola_qwen4_mix_in_rows",
                 "eidola_qwen4_mix_out",
+                "eidola_qwen4_mix_out_fast",
                 "eidola_qwen4_ngram_gate",
                 "eidola_qwen4_ngram_gather",
                 "eidola_qwen4_ngram_inject",
+                "eidola_qwen4_ngram_inject_fast",
             ],
         ),
         (
@@ -557,11 +562,13 @@ fn qwen4_kernels_fuse_nothing() {
             &[
                 "eidola_qwen4_lin8_expert",
                 "eidola_qwen4_moe_finalize",
+                "eidola_qwen4_moe_finalize_rows",
                 "eidola_qwen4_moe_groups",
                 "eidola_qwen4_quant_gather",
                 "eidola_qwen4_quant_gather_groups",
                 "eidola_qwen4_route",
                 "eidola_qwen4_swiglu_quant",
+                "eidola_qwen4_swiglu_quant_fast",
             ],
         ),
         (
@@ -622,7 +629,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 8 + 7 + 7 + 3 + 2);
+    assert_eq!(waiting, 13 + 9 + 7 + 3 + 4);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -817,7 +824,43 @@ fn the_deltanet_step_is_exact_and_waits() {
         symbols.sort_unstable();
         assert_eq!(
             symbols,
-            ["eidola_qwen4_dn_in", "eidola_qwen4_dn_out"],
+            [
+                "eidola_qwen4_dn_in",
+                "eidola_qwen4_dn_in_fast",
+                "eidola_qwen4_dn_out",
+                "eidola_qwen4_dn_out_fast"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// The logistic functions' device check (`qwen4_fn_probe`): built like the images it
+/// checks (the exact profile, no fused multiply-add in its PTX), no tensor cores, no part
+/// in a launch chain, exactly its three entries.
+#[test]
+fn the_logistic_probe_is_exact() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin("qwen4_fn_probe", arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        let ops = cubin.float_ops.as_ref().expect("float_ops");
+        assert_eq!(ops.ptx_fma, 0, "{arch}");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        assert_eq!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0),
+            0,
+            "{arch} waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_fn_probe_gate",
+                "eidola_qwen4_fn_probe_table",
+                "eidola_qwen4_fn_probe_unary"
+            ],
             "{arch}"
         );
     }

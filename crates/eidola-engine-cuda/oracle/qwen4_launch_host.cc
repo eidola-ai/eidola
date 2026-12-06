@@ -157,7 +157,7 @@ void qwen4_host_ngram_gate(const Qw4NgramGateParams* p, uint32_t gx, uint32_t gy
 
 void qwen4_host_ngram_inject(const Qw4NgramInjectParams* p, uint32_t gx, uint32_t gy) {
   element_grid(gx, gy, q4k::kElementThreads,
-               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::ngram_inject_thread(*p, x, y, t); });
+               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::ngram_inject_thread<false>(*p, x, y, t); });
 }
 
 void qwen4_host_mix_in(const Qw4MixInParams* p, uint32_t gx, uint32_t gy) {
@@ -169,14 +169,29 @@ void qwen4_host_mix_in(const Qw4MixInParams* p, uint32_t gx, uint32_t gy) {
     }
 }
 
+// `eidola_qwen4_mix_in_rows`'s entry: a half-warp a (row, stream), eight a
+// CTA, numbered row by row.
+void qwen4_host_mix_in_rows(const Qw4MixInParams* p, uint32_t gx, uint32_t) {
+  q4k::MixInRowsShared sh[kWarps][2];
+  const uint64_t items = static_cast<uint64_t>(p->rows) * p->streams;
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(&sh);
+    for (uint32_t w = kWarps; w-- > 0;) {
+      const uint64_t item0 = static_cast<uint64_t>(x) * q4k::kMixRowsItems + 2 * w;
+      if (item0 >= items) continue;
+      q4k::mix_in_rows(*p, item0, qwk::WarpPar{}, sh[w]);
+    }
+  }
+}
+
 void qwen4_host_mix_act(const Qw4MixActParams* p, uint32_t gx, uint32_t gy) {
   element_grid(gx, gy, q4k::kElementThreads,
-               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_act_thread(*p, x, y, t); });
+               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_act_thread<false>(*p, x, y, t); });
 }
 
 void qwen4_host_mix_out(const Qw4MixOutParams* p, uint32_t gx, uint32_t gy) {
   element_grid(gx, gy, q4k::kElementThreads,
-               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_out_thread(*p, x, y, t); });
+               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_out_thread<false>(*p, x, y, t); });
 }
 
 // `eidola_qwen4_skinny_mixer`'s entry, its GEMM the exact BF16 linear's
@@ -230,7 +245,7 @@ void qwen4_host_dn_norm(const QwDnNormParams* p, uint32_t gx, uint32_t) {
     for (uint32_t w = qwk::kDnNormItems; w-- > 0;) {
       const uint64_t item = static_cast<uint64_t>(x) * qwk::kDnNormItems + w;
       if (item >= static_cast<uint64_t>(p->rows) * p->v_heads) continue;
-      q4k::dn_norm_item(*p, static_cast<uint32_t>(item / p->v_heads),
+      q4k::dn_norm_item<false>(*p, static_cast<uint32_t>(item / p->v_heads),
                         static_cast<uint32_t>(item % p->v_heads), qwk::WarpPar{}, sh[w]);
     }
   }
@@ -250,7 +265,7 @@ void qwen4_host_dn_in(const Qw4DnInParams* p, uint32_t gx, uint32_t) {
   q4k::DnInShared sh;
   for (uint32_t x = prep < gx ? prep : gx; x-- > 0;) {
     garbage(&sh);
-    q4k::dn_in_block(*p, x / p->prep.k_heads, x % p->prep.k_heads, par, sh);
+    q4k::dn_in_block<false>(*p, x / p->prep.k_heads, x % p->prep.k_heads, par, sh);
   }
   for (uint32_t x = gx; x-- > prep;) q4k::dn_in_copy(*p, x - prep, par);
 }
@@ -269,7 +284,7 @@ void qwen4_host_dn_out(const Qw4DnOutParams* p, uint32_t gx, uint32_t) {
     garbage(&sh);
     for (uint32_t w = qwk::kDnNormItems; w-- > 0;) {
       const uint64_t item = static_cast<uint64_t>(x - copies) * qwk::kDnNormItems + w;
-      q4k::dn_out_norm(*p, item, qwk::WarpPar{}, sh[w]);
+      q4k::dn_out_norm<false>(*p, item, qwk::WarpPar{}, sh[w]);
     }
   }
 }
@@ -307,7 +322,7 @@ void qwen4_host_swiglu_quant(const Qw4SwigluQuantParams* p, uint32_t gx, uint32_
     for (uint32_t w = kWarps; w-- > 0;) {
       const uint64_t item = static_cast<uint64_t>(x) * kWarps + w;
       if (item >= static_cast<uint64_t>(p->pairs) * kb) continue;
-      q4k::swiglu_quant_item(*p, static_cast<uint32_t>(item / kb),
+      q4k::swiglu_quant_item<false>(*p, static_cast<uint32_t>(item / kb),
                              static_cast<uint32_t>(item % kb), qwk::WarpPar{}, sh[w]);
     }
   }
@@ -316,6 +331,15 @@ void qwen4_host_swiglu_quant(const Qw4SwigluQuantParams* p, uint32_t gx, uint32_
 void qwen4_host_lin8_expert(const Qw4Lin8ExpertParams* p, uint32_t gx, uint32_t gy) {
   element_grid(gx, gy, q4k::kBlockThreads,
                [&](uint32_t x, uint32_t y, uint32_t t) { q4k::lin8_expert_thread(*p, x, y, t); });
+}
+
+void qwen4_host_moe_finalize_rows(const Qw4MoeFinalizeParams* p, uint32_t gx, uint32_t) {
+  auto sh = std::make_unique<q4k::FinalizeRowsShared>();
+  const ds::Par par{q4k::kFinalizeRowsThreads, true};
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(sh.get());
+    q4k::moe_finalize_rows(*p, x, par, *sh);
+  }
 }
 
 void qwen4_host_moe_finalize(const Qw4MoeFinalizeParams* p, uint32_t gx, uint32_t gy) {
