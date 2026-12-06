@@ -1626,13 +1626,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             reserved: 0,
         };
         // SAFETY: the staged arrays hold the pass's positions; every state address in the
-        // sequences is a live image or a state buffer. Both forms compute the same bits.
+        // sequences is a live image or a state buffer. Both forms of each profile's
+        // recurrence compute the same bits.
         unsafe {
             self.dev.dn_prep(&prep)?;
-            if at.staged <= DN_SHORT_RUN * at.runs {
-                self.dev.dn_rec_short(&rec)?;
-            } else {
-                self.dev.dn_rec(&rec)?;
+            let short = at.staged <= DN_SHORT_RUN * at.runs;
+            match (self.fast, short) {
+                (false, true) => self.dev.dn_rec_short(&rec)?,
+                (false, false) => self.dev.dn_rec(&rec)?,
+                (true, true) => self.dev.q4_dn_rec_short(&rec)?,
+                (true, false) => self.dev.q4_dn_rec(&rec)?,
             }
         }
         let o = self.o_bufs();

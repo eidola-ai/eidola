@@ -7,6 +7,7 @@
 //! launch is a programmatic dependent launch ([`Kernel::launch_dependent`]).
 
 use super::abi::*;
+use crate::deltanet::{DnRecParams, dn_rec_grid};
 use crate::{CudaError, Gpu, Kernel, KernelDir, KernelModule, Result};
 
 fn refuse(what: &str) -> CudaError {
@@ -227,7 +228,7 @@ const EXPERT_PAIRS: u32 = 8;
 const BLOCK: u32 = 128;
 
 /// Threads of the router's block, a row's.
-const ROUTE_THREADS: u32 = 128;
+const ROUTE_THREADS: u32 = 256;
 
 pub fn route_grid(p: &RouteParams) -> Result<[u32; 3]> {
     ensure(
@@ -369,8 +370,12 @@ pub fn quant_gather_groups_grid(p: &GatherGroupsParams) -> Result<[u32; 3]> {
     Ok([x, 1, 1])
 }
 
-/// Threads of the MoE finalize's block, a row's (`kFinalizeThreads`).
+/// Threads of the MoE finalize's block (`kFinalizeThreads`).
 const FINALIZE_THREADS: u32 = 512;
+/// Blocks the MoE finalize's grid reaches by splitting each row's streams over
+/// its x: each block computes the row's block output, so a split buys latency
+/// with arithmetic, worth it only while the grid is short of the device.
+const FINALIZE_BLOCKS: u32 = 128;
 
 pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     ensure(
@@ -403,7 +408,10 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
             "moe finalize: norm",
         )?;
     }
-    rows_grid(1, p.rows)
+    rows_grid(
+        (FINALIZE_BLOCKS / p.rows.max(1)).clamp(1, p.streams),
+        p.rows,
+    )
 }
 
 /// Threads of the indexer's selection block (`kSelectThreads`).
@@ -596,13 +604,14 @@ const SKINNY_COLS: u32 = 16;
 pub const SKINNY_STAGE_K: u32 = 64;
 const SKINNY_THREADS: u32 = 32;
 
-/// Threads of a narrow expert GEMM block, the weight rows each takes, and the most
-/// rows of one expert it takes.
-const NARROW_THREADS: u32 = 128;
+/// Threads of a narrow expert GEMM block (four epilogue warps, a producer and an MMA
+/// warp), the weight rows of its tiles, and the most rows of one expert it takes.
+const NARROW_THREADS: u32 = 192;
 pub const NARROW_TILE_N: u32 = 128;
 pub const NARROW_ROWS: u32 = 16;
 
-/// The narrow expert GEMM's grid: the weight's 128-row tiles by the launch's slots.
+/// The narrow expert GEMM's grid: `ctas` blocks, which take the launch's slots' 128-row
+/// tiles of the weight in turn.
 pub fn narrow_grid(p: &MoeNarrowParams) -> Result<[u32; 3]> {
     ensure(
         p.w_scales != 0 && p.a_scales != 0 && p.out != 0 && p.ends != 0 && p.status != 0,
@@ -620,10 +629,11 @@ pub fn narrow_grid(p: &MoeNarrowParams) -> Result<[u32; 3]> {
         "narrow experts: shape",
     )?;
     ensure(
-        (1..=p.experts).contains(&p.slots) && p.slots <= MAX_GRID_Y,
+        (1..=p.experts).contains(&p.slots)
+            && (1..=p.slots * (p.n / NARROW_TILE_N)).contains(&p.ctas),
         "narrow experts: slots",
     )?;
-    Ok([p.n / NARROW_TILE_N, p.slots, 1])
+    Ok([p.ctas, 1, 1])
 }
 
 /// A block a 16 weight rows over one range of K: `(⌈n / 16⌉, splits)`. Refused unless
@@ -948,6 +958,56 @@ impl Qwen4Moe {
         |p| p.groups.experts);
 }
 
+/// Threads of a block of the DeltaNet recurrence (`qwk::kDnThreads`).
+const DN_REC_THREADS: u32 = 128;
+
+/// The fast profile's DeltaNet recurrence (`qwen4_dn_rec`): the recurrence Qwen4 shares
+/// with Qwen3.8 (`crate::deltanet`), in its grid and both its forms, with each product
+/// fused into the sum it joins; and its entry over each lane's terms in reverse, for the
+/// device test.
+pub struct Qwen4DnRec {
+    _module: KernelModule,
+    rec: Kernel,
+    rec_short: Kernel,
+    rec_reversed: Kernel,
+}
+
+impl Qwen4DnRec {
+    pub const IMAGE: &'static str = "qwen4_dn_rec";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4DnRec> {
+        Qwen4DnRec::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4DnRec> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        let entry = |symbol| bound::<DnRecParams>(&m, i, symbol, DN_REC_THREADS);
+        Ok(Qwen4DnRec {
+            rec: entry("eidola_qwen4_dn_rec")?,
+            rec_short: entry("eidola_qwen4_dn_rec_short")?,
+            rec_reversed: entry("eidola_qwen4_dn_rec_reversed")?,
+            _module: m,
+        })
+    }
+}
+
+impl Qwen4DnRec {
+    launcher!(
+        /// The fast recurrence over each of `p.seqs`' runs, prefetching its next positions
+        /// while it runs these.
+        rec, rec, DnRecParams, dn_rec_grid, |p| p.seq_count);
+    launcher!(
+        /// [`Qwen4DnRec::rec`]'s bits, each chunk staged before it runs, at twice the
+        /// blocks an SM: the form for runs of a few positions.
+        rec_short, rec_short, DnRecParams, dn_rec_grid, |p| p.seq_count);
+    launcher!(
+        /// [`Qwen4DnRec::rec`] with each lane's terms fused in descending order: not the
+        /// recurrence's arithmetic, for the device test alone.
+        rec_reversed, rec_reversed, DnRecParams, dn_rec_grid, |p| p.seq_count);
+}
+
 /// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), and
 /// its two entries of another arithmetic for the device test.
 pub struct Qwen4Narrow {
@@ -1028,6 +1088,35 @@ impl Qwen4Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_blocks_are_the_launchs_choice_up_to_its_tiles() {
+        let p = MoeNarrowParams {
+            w_map: [0; 128],
+            a_map: [0; 128],
+            w_scales: 1,
+            a_scales: 2,
+            out: 3,
+            ends: 4,
+            status: 5,
+            n: 1024,
+            k: 2048,
+            out_stride: 1024,
+            m_pad: 64,
+            experts: 256,
+            slots: 3,
+            ctas: 24,
+        };
+        assert_eq!(narrow_grid(&p).unwrap(), [24, 1, 1]);
+        assert_eq!(
+            narrow_grid(&MoeNarrowParams { ctas: 1, ..p }).unwrap(),
+            [1, 1, 1]
+        );
+        assert!(narrow_grid(&MoeNarrowParams { ctas: 0, ..p }).is_err());
+        assert!(narrow_grid(&MoeNarrowParams { ctas: 25, ..p }).is_err());
+        // Two accumulators of 16 K-blocks fill the tensor memory's columns.
+        assert!(narrow_grid(&MoeNarrowParams { k: 2176, ..p }).is_err());
+    }
 
     fn gate() -> NgramGateParams {
         NgramGateParams {
@@ -1118,6 +1207,37 @@ mod tests {
             })
             .is_err()
         );
+        let finalize = MoeFinalizeParams {
+            h: 1,
+            y: 2,
+            row_of: 3,
+            weights: 4,
+            z: 5,
+            gate: 6,
+            beta: 7,
+            norm: 8,
+            hn: 9,
+            status: 10,
+            rows: 1,
+            streams: 4,
+            hidden: 2048,
+            top_k: 8,
+            h_stride: 8192,
+            y_stride: 2048,
+            z_stride: 2048,
+            gate_stride: 1,
+            beta_stride: 4,
+            hn_stride: 8192,
+            m_pad: 128,
+            eps: 1e-6,
+        };
+        // A row's streams split over blocks while the grid is short of 128.
+        for (rows, x) in [(1, 4), (32, 4), (40, 3), (64, 2), (65, 1), (256, 1)] {
+            assert_eq!(
+                moe_finalize_grid(&MoeFinalizeParams { rows, ..finalize }).unwrap(),
+                [x, rows, 1]
+            );
+        }
         let expert = Lin8ExpertParams {
             a: 1,
             a_scales: 2,
