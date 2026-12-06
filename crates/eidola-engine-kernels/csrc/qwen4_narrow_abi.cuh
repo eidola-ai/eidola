@@ -8,8 +8,9 @@
 
 #include "qwen4_moe_abi.cuh"
 
-// Most 128-wide blocks of K the narrow GEMM's scales hold.
-constexpr uint32_t QW4_NARROW_K_BLOCKS_MAX = 32;
+// Most 128-wide blocks of K the narrow GEMM takes: two accumulators of a
+// 16-column product for each fill the tensor memory's 512 columns.
+constexpr uint32_t QW4_NARROW_K_BLOCKS_MAX = 16;
 
 // A TMA descriptor (`CUtensorMap`), encoded on the host.
 struct alignas(64) Qw4TmaMap {
@@ -23,8 +24,9 @@ struct alignas(64) Qw4TmaMap {
 // box of 128 bytes of K by 128 (weight) or 16 (activation) rows, 128-byte
 // swizzle, out-of-bounds rows zero. `n` and `k` are multiples of 128, `k` at
 // most 128 · QW4_NARROW_K_BLOCKS_MAX, `experts` at most QW4_EXPERTS_MAX; the
-// launch's `slots` (its grid y) are at least the experts with rows, else
-// QW4_STATUS_BAD_GROUPS.
+// launch's `slots` are at least the experts with rows, else
+// QW4_STATUS_BAD_GROUPS. Its `ctas` blocks (the grid) take the `slots · n / 128`
+// tiles in turn.
 struct alignas(64) Qw4MoeNarrowParams {
   Qw4TmaMap w_map;
   Qw4TmaMap a_map;
@@ -38,9 +40,11 @@ struct alignas(64) Qw4MoeNarrowParams {
   uint32_t out_stride;
   uint32_t m_pad;
   uint32_t experts;
-  uint32_t slots;          // the launch's grid y
+  uint32_t slots;
+  uint32_t ctas;           // the launch's grid, 1 .. slots · n / 128
 };
-static_assert(sizeof(Qw4MoeNarrowParams) == 320 && alignof(Qw4MoeNarrowParams) == 64,
+static_assert(sizeof(Qw4MoeNarrowParams) == 384 && alignof(Qw4MoeNarrowParams) == 64,
               "Qw4MoeNarrowParams layout is mirrored on the host");
 QW_ABI_FIELD(Qw4MoeNarrowParams, w_scales, 256);
 QW_ABI_FIELD(Qw4MoeNarrowParams, n, 296);
+QW_ABI_FIELD(Qw4MoeNarrowParams, ctas, 320);

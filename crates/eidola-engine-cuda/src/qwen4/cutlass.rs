@@ -290,10 +290,12 @@ impl ExpertGemmArgs {
         ExpertRoute::Grouped
     }
 
-    /// The narrow GEMM's parameters over `slots` experts, its TMA descriptors zero:
-    /// [`ExpertGemmArgs::narrow_maps`] gives what to encode into them.
-    pub fn narrow_params(&self, slots: u32) -> MoeNarrowParams {
+    /// The narrow GEMM's parameters over `slots` experts, a block a multiprocessor of
+    /// `sm_count` at most, its TMA descriptors zero: [`ExpertGemmArgs::narrow_maps`]
+    /// gives what to encode into them.
+    pub fn narrow_params(&self, slots: u32, sm_count: u32) -> MoeNarrowParams {
         let g = &self.gemm;
+        let tiles = slots * (g.n / NARROW_TILE_N);
         MoeNarrowParams {
             w_map: [0; 128],
             a_map: [0; 128],
@@ -308,6 +310,7 @@ impl ExpertGemmArgs {
             m_pad: g.m_pad,
             experts: self.num_experts,
             slots,
+            ctas: tiles.min(sm_count).max(1),
         }
     }
 
