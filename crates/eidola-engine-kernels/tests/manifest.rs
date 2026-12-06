@@ -607,6 +607,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         "qwen4_moe.cu",
         "qwen4_index.cu",
         "qwen4_dn_rec.cu",
+        "qwen4_dn.cu",
     ] {
         let src = crate_file(&format!("csrc/{name}"));
         let entries: Vec<&str> = src.split("extern \"C\" __global__").skip(1).collect();
@@ -620,7 +621,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 8 + 7 + 6 + 3);
+    assert_eq!(waiting, 8 + 7 + 6 + 3 + 2);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -793,6 +794,29 @@ fn the_fast_recurrence_fuses_what_it_writes() {
                 "eidola_qwen4_dn_rec_reversed",
                 "eidola_qwen4_dn_rec_short"
             ],
+            "{arch}"
+        );
+    }
+}
+
+/// Qwen4's DeltaNet step around its recurrence (`qwen4_dn`): the exact profile, no
+/// tensor cores, each entry a programmatic dependent launch.
+#[test]
+fn the_deltanet_step_is_exact_and_waits() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin("qwen4_dn", arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            ["eidola_qwen4_dn_in", "eidola_qwen4_dn_out"],
             "{arch}"
         );
     }

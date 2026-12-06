@@ -20,10 +20,10 @@ use eidola_engine::sampling::Stream;
 use eidola_engine::spec::NULL_BLOCK;
 
 use super::super::abi::{
-    GatherGroupsParams, IndexKeyParams, IndexScoreParams, IndexSelectParams, Lin8ExpertParams,
-    MIX_BF16, MIX_NONE, MIX_PARTS, MixActParams, MixInParams, MixOutParams, MixerUpParams,
-    MoeFinalizeParams, NgramGateParams, NgramGatherParams, NgramInjectParams, QuantGatherParams,
-    RouteParams, SwigluQuantParams,
+    DnInParams, DnNormParams, DnOutParams, DnRows, GatherGroupsParams, IndexKeyParams,
+    IndexScoreParams, IndexSelectParams, Lin8ExpertParams, MIX_BF16, MIX_NONE, MIX_PARTS,
+    MixActParams, MixInParams, MixOutParams, MixerUpParams, MoeFinalizeParams, NgramGateParams,
+    NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SwigluQuantParams,
 };
 use super::super::cutlass::{
     ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_form_in, bf16_kind_in,
@@ -46,7 +46,7 @@ use crate::mimo::gemm_grouped::GroupArrays;
 use crate::mimo::support::EXPERTS;
 use crate::qwen::abi::{
     COPY_BUFFERS, COPY_GROUPS, CopyGroup, CopyParams, EmbedParams, GATE_SIGMOID, GATE_SWIGLU,
-    GateParams, KvWriteParams, LinearParams, NormParams, RoundParams, WidenParams,
+    GateParams, KvWriteParams, LinearParams, NormParams, RoundParams,
 };
 use crate::qwen::kernels::{AcceptLaunch, SampleArgs};
 use crate::qwen_sampler::{accept_work_bytes, sample_work_bytes};
@@ -610,14 +610,15 @@ impl Words {
 /// Copy buffers by row width; a launch binds each index to its buffer.
 pub(super) mod buf {
     /// Rows of `conv_dim` f32 at a DeltaNet layer: state images, live images, the tail,
-    /// the staged rows, the widened new rows, zero rows.
+    /// the staged rows, the new rows (the projection's BF16 rows in the DeltaNet's step),
+    /// zero rows.
     pub const C_STATES: u32 = 0;
     pub const C_LIVE: u32 = 1;
     pub const C_TAIL: u32 = 2;
     pub const C_CONV: u32 = 3;
     pub const C_NEW: u32 = 4;
     pub const C_ZERO: u32 = 5;
-    /// Rows of `2 · v_heads` f32: the tail, the staged rows, the widened new rows.
+    /// Rows of `2 · v_heads` f32: the tail, the staged rows, the new rows (as `C_NEW`).
     pub const A_TAIL: u32 = 0;
     pub const A_STAGED: u32 = 1;
     pub const A_NEW: u32 = 2;
@@ -901,29 +902,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             ..CopyParams::default()
         };
         assert!(groups.len() <= COPY_GROUPS);
-        let a = |x: Arr| tb + 4 * x.at as u64;
         for &(at, width, bufs) in groups {
             if at.items == 0 {
                 continue;
             }
-            let g = &mut p.group[p.groups as usize];
-            *g = CopyGroup {
-                src_buf: a(at.src_buf),
-                src_row: a(at.src_row),
-                dst_buf: a(at.dst_buf),
-                dst_row: a(at.dst_row),
-                width: n32(width),
-                items: n32(at.items),
-                ..CopyGroup::default()
-            };
-            assert!(bufs.len() < COPY_BUFFERS);
-            for (i, &(addr, rows)) in bufs.iter().enumerate() {
-                g.buf[i] = addr;
-                g.rows[i] = rows;
-            }
-            let pad = buf::PAD as usize;
-            g.buf[pad] = self.s(B::Pad);
-            g.rows[pad] = Self::rows_of(self.buf_bytes(B::Pad), width * 4);
+            p.group[p.groups as usize] = self.copy_group(tb, at, width, bufs);
             p.groups += 1;
         }
         if p.groups == 0 {
@@ -931,6 +914,30 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         // SAFETY: every buffer holds `rows · width` words; the kernel bounds the items.
         unsafe { self.dev.copy_rows(&p) }
+    }
+
+    /// The copy group of `at`'s items over the buffers `bufs` (and the pad buffer) of
+    /// `width`-word rows.
+    fn copy_group(&self, tb: u64, at: &ItemsAt, width: usize, bufs: &[(u64, u64)]) -> CopyGroup {
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        let mut g = CopyGroup {
+            src_buf: a(at.src_buf),
+            src_row: a(at.src_row),
+            dst_buf: a(at.dst_buf),
+            dst_row: a(at.dst_row),
+            width: n32(width),
+            items: n32(at.items),
+            ..CopyGroup::default()
+        };
+        assert!(bufs.len() < COPY_BUFFERS);
+        for (i, &(addr, rows)) in bufs.iter().enumerate() {
+            g.buf[i] = addr;
+            g.rows[i] = rows;
+        }
+        let pad = buf::PAD as usize;
+        g.buf[pad] = self.s(B::Pad);
+        g.rows[pad] = Self::rows_of(self.buf_bytes(B::Pad), width * 4);
+        g
     }
 
     /// The drafts a pass's table names by lane, copied into it ([`super::plan::LANE`]).
@@ -978,17 +985,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             ),
             (self.s(B::AbS), Self::rows_of(self.buf_bytes(B::AbS), row)),
             (self.s(B::AbN), Self::rows_of(self.buf_bytes(B::AbN), row)),
-        ]
-    }
-
-    fn o_bufs(&self) -> [(u64, u64); 2] {
-        let row = self.dims.value_dim() as usize * 4;
-        [
-            (self.s(B::Do), Self::rows_of(self.buf_bytes(B::Do), row)),
-            (
-                self.s(B::ORows),
-                Self::rows_of(self.buf_bytes(B::ORows), row),
-            ),
         ]
     }
 
@@ -1587,48 +1583,50 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let proj = self.s(B::Proj);
         if new && t > 0 {
             self.linear(self.s(B::X), t, &w.proj, proj, false)?;
-            let widen = |x: u64, out: u64, width: u32| {
-                let p = WidenParams {
-                    x,
-                    out,
-                    rows: n32(t),
-                    width,
-                    x_stride: w.proj.n,
-                    out_stride: width,
-                };
-                // SAFETY: `t` rows of each.
-                unsafe { self.dev.widen(&p) }
-            };
-            widen(proj, self.s(B::NewF), d.conv_dim())?;
-            widen(
-                proj + ((cd + vdim) * 2) as u64,
-                self.s(B::AbN),
-                2 * d.v_heads,
-            )?;
         }
+        // The new rows are the projection's, read as BF16 where they lie (none without
+        // `new`: no run then has new rows).
+        let new_rows = if new { t as u64 } else { 0 };
+        let rows = |at: &ItemsAt, width: usize, bufs: &[(u64, u64)], half: u32, off: usize| {
+            let mut g = self.copy_group(tb, at, width, bufs);
+            g.buf[half as usize] = proj + (off * 2) as u64;
+            g.rows[half as usize] = new_rows;
+            (g, half)
+        };
         let (conv, ab) = (self.conv_bufs(dn), self.ab_bufs(dn));
-        self.copy_groups(
-            tb,
-            &[(&at.stage_conv, cd, &conv), (&at.stage_ab, 2 * vh, &ab)],
-        )?;
-        let prep = DnPrepParams {
-            conv_in: self.s(B::Conv),
-            window: a(at.window),
-            ab: self.s(B::AbS),
-            conv_w: w.conv,
-            exp_a_log: w.exp_a_log,
-            dt_bias: w.dt_bias,
-            q: self.s(B::Dq),
-            k: self.s(B::Dk),
-            v: self.s(B::Dv),
-            beta: self.s(B::Dbeta),
-            alpha: self.s(B::Dalpha),
-            positions: n32(at.staged),
-            k_heads: d.k_heads,
-            v_heads: d.v_heads,
-            k_dim: d.k_dim,
-            v_dim: d.v_dim,
+        let dn_rows = |(g, half): (CopyGroup, u32), staged: u32| DnRows {
+            g,
+            half,
+            stride: w.proj.n,
+            staged,
             reserved: 0,
+        };
+        let dn_in = DnInParams {
+            prep: DnPrepParams {
+                conv_in: 0,
+                window: a(at.window),
+                ab: 0,
+                conv_w: w.conv,
+                exp_a_log: w.exp_a_log,
+                dt_bias: w.dt_bias,
+                q: self.s(B::Dq),
+                k: self.s(B::Dk),
+                v: self.s(B::Dv),
+                beta: self.s(B::Dbeta),
+                alpha: self.s(B::Dalpha),
+                positions: n32(at.staged),
+                k_heads: d.k_heads,
+                v_heads: d.v_heads,
+                k_dim: d.k_dim,
+                v_dim: d.v_dim,
+                reserved: 0,
+            },
+            conv: dn_rows(rows(&at.stage_conv, cd, &conv, buf::C_NEW, 0), buf::C_CONV),
+            ab: dn_rows(
+                rows(&at.stage_ab, 2 * vh, &ab, buf::A_NEW, cd + vdim),
+                buf::A_STAGED,
+            ),
+            status: self.status_addr(),
         };
         let rec = DnRecParams {
             seqs: a(at.seqs),
@@ -1646,11 +1644,45 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             v_dim: d.v_dim,
             reserved: 0,
         };
+        let mut out = DnOutParams {
+            copy: CopyParams {
+                status: self.status_addr(),
+                ..CopyParams::default()
+            },
+            ..DnOutParams::default()
+        };
+        for (items, width, bufs) in [
+            (&at.post_conv, cd, &conv[..]),
+            (&at.post_ab, 2 * vh, &ab[..]),
+        ] {
+            if items.items > 0 {
+                out.copy.group[out.copy.groups as usize] = self.copy_group(tb, items, width, bufs);
+                out.copy.groups += 1;
+            }
+        }
+        if new && t > 0 {
+            out.norm = DnNormParams {
+                o: self.s(B::Do),
+                z: proj + (cd * 2) as u64,
+                weight: w.norm,
+                out: self.s(B::Nrm),
+                rows: n32(t),
+                v_heads: d.v_heads,
+                v_dim: d.v_dim,
+                z_stride: w.proj.n,
+                eps: d.eps,
+                reserved: 0,
+            };
+            out.o_rows = a(at.o_rows.src_row);
+            out.o_count = Self::rows_of(self.buf_bytes(B::Do), vdim * 4);
+        }
         // SAFETY: the staged arrays hold the pass's positions; every state address in the
-        // sequences is a live image or a state buffer. Both forms of each profile's
-        // recurrence compute the same bits.
+        // sequences is a live image or a state buffer; the items name rows of their
+        // buffers, which the kernels bound. Both forms of each profile's recurrence
+        // compute the same bits. Each launch waits on the grid before it, so the copies
+        // after the recurrence write the rows the step read only once it has run.
         unsafe {
-            self.dev.dn_prep(&prep)?;
+            self.dev.q4_dn_in(&dn_in)?;
             let short = at.staged <= DN_SHORT_RUN * at.runs;
             match (self.fast, short) {
                 (false, true) => self.dev.dn_rec_short(&rec)?,
@@ -1658,34 +1690,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 (true, true) => self.dev.q4_dn_rec_short(&rec)?,
                 (true, false) => self.dev.q4_dn_rec(&rec)?,
             }
+            self.dev.q4_dn_out(&out)?;
         }
-        let o = self.o_bufs();
-        let none = ItemsAt::default();
-        self.copy_groups(
-            tb,
-            &[
-                (&at.post_conv, cd, &conv),
-                (&at.post_ab, 2 * vh, &ab),
-                (if new { &at.o_rows } else { &none }, vdim, &o),
-            ],
-        )?;
         if !new || t == 0 {
             return Ok(());
         }
-        let p = super::super::abi::DnNormParams {
-            o: self.s(B::ORows),
-            z: proj + (cd * 2) as u64,
-            weight: w.norm,
-            out: self.s(B::Nrm),
-            rows: n32(t),
-            v_heads: d.v_heads,
-            v_dim: d.v_dim,
-            z_stride: w.proj.n,
-            eps: d.eps,
-            reserved: 0,
-        };
-        // SAFETY: `t` rows of each.
-        unsafe { self.dev.q4_dn_norm(&p)? };
         self.project(self.s(B::Nrm), t, &w.out, self.s(B::Y))
             .map(|_| ())
     }

@@ -44,3 +44,32 @@ fn qwen4_index_kernels_equal_the_model_crate_on_the_device() {
         println!("{arch:?}: {} qwen4_index jobs match", jobs.len());
     }
 }
+
+/// The DeltaNet's step around its recurrence on one stream (`cases::dn_chain`):
+/// `eidola_qwen4_dn_in`, the fast recurrence and `eidola_qwen4_dn_out`, each a
+/// programmatic dependent launch, over runs whose live and tail rows the step reads and
+/// `dn_out`'s copies rewrite, and whose norm reads the recurrence's output. Each run on
+/// the device leaves the bytes of the three run one after another on the host: no launch
+/// reads before the one before it has written, or writes before it has read.
+#[test]
+fn the_deltanet_step_keeps_its_order_on_the_device() {
+    let Some(su) = setup("the_deltanet_step_keeps_its_order_on_the_device") else {
+        return;
+    };
+    let Some(lib) = library() else {
+        return;
+    };
+    let job = cases::dn_chain(&mut Lcg(0xd5));
+    let want = host_bytes(&lib, &job, &Call::grid);
+    assert_ne!(want, job.arena, "the step wrote nothing");
+    for &arch in &su.archs {
+        let ops = Ops::load(&su.gpu, &su.dir, arch);
+        for round in 0..16 {
+            let got = device_bytes(&su.gpu, &ops, &job);
+            if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+                panic!("{arch:?} round {round}: byte {i} differs from the host's run");
+            }
+        }
+        println!("{arch:?}: 16 runs of the step equal the host's");
+    }
+}

@@ -45,6 +45,12 @@ pub trait Qwen4Kernels {
     unsafe fn q4_dn_norm(&self, p: &DnNormParams) -> Result<()>;
     /// The DeltaNet's gate parameters widened to f32.
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()>;
+    /// The DeltaNet's staging and per-position work before its recurrence (`qwen4_dn`):
+    /// `eidola_qwen_dn_prep`'s values from the sources of the staged rows, and the staged
+    /// rows.
+    unsafe fn q4_dn_in(&self, p: &DnInParams) -> Result<()>;
+    /// The DeltaNet's copies and gated norm after its recurrence (`qwen4_dn`).
+    unsafe fn q4_dn_out(&self, p: &DnOutParams) -> Result<()>;
     /// The fast profile's DeltaNet recurrence (`qwen4_dn_rec`): the shared recurrence with
     /// each product fused into the sum it joins.
     unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()>;

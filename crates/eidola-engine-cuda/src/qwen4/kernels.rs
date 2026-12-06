@@ -1064,6 +1064,135 @@ impl Qwen4DnRec {
         rec_reversed, rec_reversed, DnRecParams, dn_rec_grid, |p| p.seq_count);
 }
 
+/// A DeltaNet step's copy group: its arrays when it has items, its buffer indices in
+/// range, its rows `width` words wide.
+fn dn_rows_ok(c: &DnRows, width: u32, what: &str) -> Result<()> {
+    let g = &c.g;
+    let buffers = crate::qwen::abi::COPY_BUFFERS as u32;
+    ensure(
+        g.items == 0
+            || [g.src_buf, g.src_row, g.dst_buf, g.dst_row]
+                .iter()
+                .all(|&a| a != 0),
+        what,
+    )?;
+    ensure(g.width == width && c.staged < buffers, what)?;
+    ensure(
+        c.half == buffers || (c.half < buffers && c.half != c.staged && c.stride >= width),
+        what,
+    )?;
+    ensure(c.reserved == 0, what)
+}
+
+/// `eidola_qwen4_dn_in`'s grid: a block a (position, key head), then a block an item of
+/// `conv` and of `ab`.
+pub fn dn_in_grid(p: &DnInParams) -> Result<[u32; 3]> {
+    let q = &p.prep;
+    ensure(
+        [
+            q.window,
+            q.conv_w,
+            q.exp_a_log,
+            q.dt_bias,
+            q.q,
+            q.k,
+            q.v,
+            q.beta,
+            q.alpha,
+            p.status,
+        ]
+        .iter()
+        .all(|&a| a != 0)
+            && q.conv_in == 0
+            && q.ab == 0,
+        "dn in: arrays",
+    )?;
+    ensure(q.k_dim == crate::deltanet::KEY_DIM, "dn in: key dim 128")?;
+    ensure(
+        q.k_heads > 0 && q.v_heads.is_multiple_of(q.k_heads) && q.v_dim > 0,
+        "dn in: heads",
+    )?;
+    ensure(q.reserved == 0, "dn in: reserved")?;
+    let cd = 2 * q.k_heads * q.k_dim + q.v_heads * q.v_dim;
+    dn_rows_ok(&p.conv, cd, "dn in: convolution rows")?;
+    dn_rows_ok(&p.ab, 2 * q.v_heads, "dn in: gate rows")?;
+    let blocks = u64::from(q.positions) * u64::from(q.k_heads)
+        + u64::from(p.conv.g.items)
+        + u64::from(p.ab.g.items);
+    let x = u32::try_from(blocks)
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("dn in: blocks"))?;
+    Ok([x, 1, 1])
+}
+
+/// `eidola_qwen4_dn_out`'s grid: a block an item of `copy`'s groups, then the gated
+/// norm's blocks (none at no rows).
+pub fn dn_out_grid(p: &DnOutParams) -> Result<[u32; 3]> {
+    let c = &p.copy;
+    ensure(
+        c.groups as usize <= crate::qwen::abi::COPY_GROUPS && c.status != 0,
+        "dn out: copies",
+    )?;
+    let mut blocks = 0u64;
+    for g in &c.group[..c.groups as usize] {
+        ensure(
+            g.items == 0
+                || [g.src_buf, g.src_row, g.dst_buf, g.dst_row]
+                    .iter()
+                    .all(|&a| a != 0),
+            "dn out: copy arrays",
+        )?;
+        blocks += u64::from(g.items);
+    }
+    if p.norm.rows > 0 {
+        let [x, _, _] = dn_norm_grid(&p.norm)?;
+        ensure(p.o_rows != 0 && p.o_count > 0, "dn out: output rows")?;
+        blocks += u64::from(x);
+    }
+    let x = u32::try_from(blocks)
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("dn out: blocks"))?;
+    Ok([x, 1, 1])
+}
+
+/// The DeltaNet's step around its recurrence (`qwen4_dn`): the staging and per-position
+/// work before it, and the copies and gated norm after it.
+pub struct Qwen4Dn {
+    _module: KernelModule,
+    dn_in: Kernel,
+    dn_out: Kernel,
+}
+
+impl Qwen4Dn {
+    pub const IMAGE: &'static str = "qwen4_dn";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4Dn> {
+        Qwen4Dn::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4Dn> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        Ok(Qwen4Dn {
+            dn_in: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in", BLOCK_THREADS)?,
+            dn_out: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out", BLOCK_THREADS)?,
+            _module: m,
+        })
+    }
+}
+
+impl Qwen4Dn {
+    launcher!(
+        /// The staged rows and per-position values before the recurrence.
+        dn_in, dn_in, DnInParams, dn_in_grid, |_| 1);
+    launcher!(
+        /// The copies and gated norm after the recurrence.
+        dn_out, dn_out, DnOutParams, dn_out_grid, |_| 1);
+}
+
 /// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), and
 /// its two entries of another arithmetic for the device test.
 pub struct Qwen4Narrow {

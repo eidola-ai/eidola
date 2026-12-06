@@ -7,6 +7,9 @@
 //! Every struct's size, alignment and field offsets are asserted at compile time against
 //! the numbers the header asserts.
 
+use crate::deltanet::DnPrepParams;
+use crate::qwen::abi::{CopyGroup, CopyParams};
+
 macro_rules! layout {
     ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {
         const _: () = {
@@ -253,6 +256,47 @@ pub struct DnWidenParams {
     pub reserved: u32,
 }
 layout!(DnWidenParams, 40, { heads: 32 });
+
+/// A copy group of a DeltaNet step (`Qw4DnRows`): item `i` copies its source row to
+/// staged row `i` of buffer `staged`; buffer `half` holds BF16 rows `stride` values apart,
+/// copied as f32 ([`COPY_BUFFERS`](crate::qwen::abi::COPY_BUFFERS):
+/// none). A staged source raises the bad-index status.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DnRows {
+    pub g: CopyGroup,
+    pub half: u32,
+    pub stride: u32,
+    pub staged: u32,
+    pub reserved: u32,
+}
+layout!(DnRows, 184, { half: 168 });
+
+/// The DeltaNet's per-position work before its recurrence (`Qw4DnInParams`,
+/// `qwen4_dn`): `prep`'s outputs from the sources of `conv`'s and `ab`'s items, and their
+/// staged rows. `prep.conv_in` and `prep.ab` are unused.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DnInParams {
+    pub prep: DnPrepParams,
+    pub conv: DnRows,
+    pub ab: DnRows,
+    pub status: u64,
+}
+layout!(DnInParams, 488, { conv: 112, ab: 296, status: 480 });
+
+/// The DeltaNet's work after its recurrence (`Qw4DnOutParams`, `qwen4_dn`): `copy`'s
+/// copies, and the gated norm of output row `r` from row `o_rows[r]` of `norm.o`, which
+/// holds `o_count` rows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DnOutParams {
+    pub copy: CopyParams,
+    pub norm: DnNormParams,
+    pub o_rows: u64,
+    pub o_count: u64,
+}
+layout!(DnOutParams, 592, { norm: 520, o_rows: 576 });
 
 /// Status bit: a pair placed at or past `m_pad`.
 pub const STATUS_BAD_PAIR: u32 = 0x1000;

@@ -242,3 +242,50 @@ struct Qw4DnWidenParams {
 };
 QW_ABI_STRUCT(Qw4DnWidenParams, 40);
 QW_ABI_FIELD(Qw4DnWidenParams, heads, 32);
+
+// ---- the DeltaNet's step around its recurrence (`qwen4_dn.cu`) ----
+
+// A copy group (`QwCopyGroup`) of a DeltaNet step: item `i` copies a source
+// row to staged row `i` of buffer `staged`. Buffer `half` holds BF16 values,
+// a row `stride` values from the next, each copied as its f32 value;
+// `QW_COPY_BUFFERS` names none. A source in `staged`, or a buffer or row out
+// of range, raises `QW_STATUS_BAD_INDEX` and copies nothing.
+struct Qw4DnRows {
+  QwCopyGroup g;
+  uint32_t half;
+  uint32_t stride;
+  uint32_t staged;
+  uint32_t reserved;
+};
+QW_ABI_STRUCT(Qw4DnRows, 184);
+QW_ABI_FIELD(Qw4DnRows, half, 168);
+
+// The DeltaNet's per-position work before its recurrence (`deltanet::
+// conv_step`, `gates`, `l2_normalise`, `scale_query`): `eidola_qwen_dn_prep`'s
+// outputs and the staged rows of `conv` and `ab`. Position `pos`'s taps are
+// the sources of `conv`'s items `window[pos] .. window[pos] + 4`, its gates
+// the source of `ab`'s item `pos`. `prep.conv_in` and `prep.ab` are unused.
+struct Qw4DnInParams {
+  QwDnPrepParams prep;
+  Qw4DnRows conv;
+  Qw4DnRows ab;
+  uint32_t* status;  // QW_STATUS_BAD_INDEX
+};
+QW_ABI_STRUCT(Qw4DnInParams, 488);
+QW_ABI_FIELD(Qw4DnInParams, conv, 112);
+QW_ABI_FIELD(Qw4DnInParams, ab, 296);
+QW_ABI_FIELD(Qw4DnInParams, status, 480);
+
+// The DeltaNet's work after its recurrence: the copies of `copy`
+// (`eidola_qwen_copy_rows`'s) and the gated norm of `norm`'s rows, output
+// row `r` normed from row `o_rows[r]` of `norm.o` (which holds `o_count`
+// rows; one past them raises `QW_STATUS_BAD_INDEX` and writes nothing).
+struct Qw4DnOutParams {
+  QwCopyParams copy;
+  QwDnNormParams norm;
+  const uint32_t* o_rows;  // [norm.rows]
+  uint64_t o_count;
+};
+QW_ABI_STRUCT(Qw4DnOutParams, 592);
+QW_ABI_FIELD(Qw4DnOutParams, norm, 520);
+QW_ABI_FIELD(Qw4DnOutParams, o_rows, 576);

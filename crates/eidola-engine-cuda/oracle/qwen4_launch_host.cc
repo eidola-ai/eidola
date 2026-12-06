@@ -11,6 +11,7 @@
 #include <memory>
 #include <vector>
 
+#include "qwen4_dn.cuh"
 #include "qwen4_dn_rec.cuh"
 #include "qwen4_index.cuh"
 #include "qwen4_moe.cuh"
@@ -217,6 +218,39 @@ void qwen4_host_dn_norm(const QwDnNormParams* p, uint32_t gx, uint32_t) {
 void qwen4_host_dn_widen(const Qw4DnWidenParams* p, uint32_t gx, uint32_t) {
   for (uint32_t x = gx; x-- > 0;)
     for (uint32_t t = q4k::kBlockThreads; t-- > 0;) q4k::dn_widen_thread(*p, x, t);
+}
+
+// `eidola_qwen4_dn_in`'s entry: every (position, key head) block before any
+// copy block, so that a block reading a staged row would read what the buffer
+// held before the launch, not the copy's row.
+void qwen4_host_dn_in(const Qw4DnInParams* p, uint32_t gx, uint32_t) {
+  const ds::Par par{q4k::kBlockThreads, true};
+  const uint32_t prep = q4k::dn_in_prep_blocks(*p);
+  q4k::DnInShared sh;
+  for (uint32_t x = prep < gx ? prep : gx; x-- > 0;) {
+    garbage(&sh);
+    q4k::dn_in_block(*p, x / p->prep.k_heads, x % p->prep.k_heads, par, sh);
+  }
+  for (uint32_t x = gx; x-- > prep;) q4k::dn_in_copy(*p, x - prep, par);
+}
+
+// `eidola_qwen4_dn_out`'s entry: its copy blocks, then its norm blocks, a warp
+// a (row, head).
+void qwen4_host_dn_out(const Qw4DnOutParams* p, uint32_t gx, uint32_t) {
+  const ds::Par par{q4k::kBlockThreads, true};
+  const uint32_t copies = q4k::dn_out_copy_blocks(*p);
+  qwk::DnNormShared sh[qwk::kDnNormItems];
+  for (uint32_t x = gx; x-- > 0;) {
+    if (x < copies) {
+      q4k::dn_out_copy(*p, x, par);
+      continue;
+    }
+    garbage(&sh);
+    for (uint32_t w = qwk::kDnNormItems; w-- > 0;) {
+      const uint64_t item = static_cast<uint64_t>(x - copies) * qwk::kDnNormItems + w;
+      q4k::dn_out_norm(*p, item, qwk::WarpPar{}, sh[w]);
+    }
+  }
 }
 
 void qwen4_host_route(const Qw4RouteParams* p, uint32_t gx, uint32_t) {

@@ -7,7 +7,9 @@ use super::cutlass::{
     Bf16Route, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_route, gemm_args, skinny_params,
 };
 use super::device::Qwen4Kernels;
-use super::kernels::{Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny};
+use super::kernels::{
+    Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny,
+};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::deltanet::DnRecParams;
 use crate::fa2_d256::HEAD_DIM;
@@ -26,6 +28,7 @@ pub struct Images {
     ops: Qwen4Ops,
     moe: Qwen4Moe,
     index: Qwen4Index,
+    dn: Qwen4Dn,
     fast: Option<Fast>,
 }
 
@@ -63,7 +66,7 @@ pub const BF16_SWAP_IMAGE: &str = "qwen4_cutlass_bf16_swap";
 
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
-pub const DEPENDENT_IMAGES: [&str; 10] = [
+pub const DEPENDENT_IMAGES: [&str; 11] = [
     "qwen4_ops",
     "qwen4_moe",
     "qwen4_index",
@@ -74,6 +77,7 @@ pub const DEPENDENT_IMAGES: [&str; 10] = [
     Qwen4Skinny::IMAGE,
     Qwen4Narrow::IMAGE,
     Qwen4DnRec::IMAGE,
+    Qwen4Dn::IMAGE,
 ];
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
@@ -116,6 +120,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
         ops: Qwen4Ops::load(gpu, dir)?,
         moe: Qwen4Moe::load(gpu, dir)?,
         index: Qwen4Index::load(gpu, dir)?,
+        dn: Qwen4Dn::load(gpu, dir)?,
         fast,
     };
     dev.qwen4 = Some(Box::new(images));
@@ -171,6 +176,14 @@ impl Qwen4Kernels for CudaDevice {
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.ops.dn_widen(self.gpu(), p) }
+    }
+    unsafe fn q4_dn_in(&self, p: &DnInParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { images(self)?.dn.dn_in(self.gpu(), p) }
+    }
+    unsafe fn q4_dn_out(&self, p: &DnOutParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { images(self)?.dn.dn_out(self.gpu(), p) }
     }
     unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()> {
         // SAFETY: the caller's.
