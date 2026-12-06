@@ -381,7 +381,6 @@ fn the_engine_serves_the_same_tokens_with_graphs() {
             speculative: false,
             cache: CachePolicy::default(),
             sweep_interval_ms: 1000,
-            draft_context_limit: None,
         },
     )
     .unwrap();

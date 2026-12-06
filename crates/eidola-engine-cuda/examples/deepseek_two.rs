@@ -561,7 +561,6 @@ fn engine<'a>(
         speculative: width > 0,
         cache: CachePolicy::default(),
         sweep_interval_ms: 1000,
-        draft_context_limit: None,
     };
     Engine::new(Narrow { x, spec }, sched).map_err(|e| fail(format!("{e:?}")))
 }

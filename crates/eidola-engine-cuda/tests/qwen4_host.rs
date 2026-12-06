@@ -228,25 +228,6 @@ fn sequences_of_different_widths_share_a_step() {
     }
 }
 
-/// Drafting gated by the draft context limit, toggling mid-sequence, in both profiles,
-/// eagerly and on the decode rungs (the drafting rungs and those without drafts): every
-/// step equals the reference's, and the greedy outputs are the undrafted ones.
-#[test]
-fn context_gated_drafting_matches_the_reference() {
-    if let Some(lib) = qwen4_common::library() {
-        let exact = || pair::host_device(lib.clone());
-        let fast = || pair::host_device_fast(lib.clone());
-        scenarios::context_gated(&exact);
-        scenarios::context_gated(&fast);
-        for path in [DecodePath::Direct, DecodePath::Replay] {
-            let n = pair::on_path(path, || scenarios::context_gated(&exact));
-            assert!(n >= 20, "{path:?}: {n} rung steps");
-        }
-        let n = pair::on_path(DecodePath::Replay, || scenarios::context_gated(&fast));
-        assert!(n >= 20, "fast: {n} rung steps");
-    }
-}
-
 /// Wide page and KV tables (a long context in small blocks), in both profiles and on the
 /// decode rungs: every table within the configuration's bound.
 #[test]
