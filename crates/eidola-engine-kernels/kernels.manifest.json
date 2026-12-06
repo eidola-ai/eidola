@@ -274,11 +274,11 @@
     },
     {
       "path": "csrc/qwen4_index.cu",
-      "sha256": "28acbe74592c4b946af7dc00b16012e58c74a78f7652ddcd41690ce21f8ecf2a"
+      "sha256": "aa81d30eabed155b61510cd9e59218e28f68d37ba7ee16ba17c301447ea03bbd"
     },
     {
       "path": "csrc/qwen4_index.cuh",
-      "sha256": "fc5db809a973cd38ea2055be23f7cfad04037b43ab7ecbbe3bef76eb8931c7d2"
+      "sha256": "2a40ba260f30a0a925481e1bf3831dbc763d870d0ba253390f1c4deb5a025f07"
     },
     {
       "path": "csrc/qwen4_index_abi.cuh",
@@ -3883,8 +3883,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_100a.cubin",
-      "sha256": "26878bb9849be0c61ad0505b16d3fafaf445f5dc6cbf395f8d31eff1c99d5aa2",
-      "size": 347280,
+      "sha256": "b46c8a53991578629cc4d27b4c4c085fb65266f01b09f541ec6040370da8e48b",
+      "size": 400336,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_pages",
@@ -3907,6 +3907,11 @@
           "meta": "eidola_qwen4_index_score_meta"
         },
         {
+          "symbol": "eidola_qwen4_index_score_groups",
+          "demangled": "eidola_qwen4_index_score_groups",
+          "meta": "eidola_qwen4_index_score_groups_meta"
+        },
+        {
           "symbol": "eidola_qwen4_index_score_mispaired",
           "demangled": "eidola_qwen4_index_score_mispaired",
           "meta": "eidola_qwen4_index_score_mispaired_meta"
@@ -3926,6 +3931,7 @@
         "eidola_qwen4_attend_pages_meta",
         "eidola_qwen4_index_compress_meta",
         "eidola_qwen4_index_raw_meta",
+        "eidola_qwen4_index_score_groups_meta",
         "eidola_qwen4_index_score_meta",
         "eidola_qwen4_index_score_mispaired_meta",
         "eidola_qwen4_index_select_meta",
@@ -3933,14 +3939,14 @@
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 7,
-        "PREEXIT": 7
+        "ACQBULK": 8,
+        "PREEXIT": 8
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 3237,
-        "sass_fma": 87
+        "ptx_rounded": 4340,
+        "sass_fma": 109
       }
     },
     {
@@ -3949,8 +3955,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_100f.cubin",
-      "sha256": "7316034fbb907b43537dc8c11c18fd7ee925a147cdf122f0cf5ddde3aef63102",
-      "size": 347280,
+      "sha256": "ea65e77d8bea0d38e86bf6215f34a441b1260d32dc16bed3cdb42bc549fad279",
+      "size": 400336,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_pages",
@@ -3973,6 +3979,11 @@
           "meta": "eidola_qwen4_index_score_meta"
         },
         {
+          "symbol": "eidola_qwen4_index_score_groups",
+          "demangled": "eidola_qwen4_index_score_groups",
+          "meta": "eidola_qwen4_index_score_groups_meta"
+        },
+        {
           "symbol": "eidola_qwen4_index_score_mispaired",
           "demangled": "eidola_qwen4_index_score_mispaired",
           "meta": "eidola_qwen4_index_score_mispaired_meta"
@@ -3992,6 +4003,7 @@
         "eidola_qwen4_attend_pages_meta",
         "eidola_qwen4_index_compress_meta",
         "eidola_qwen4_index_raw_meta",
+        "eidola_qwen4_index_score_groups_meta",
         "eidola_qwen4_index_score_meta",
         "eidola_qwen4_index_score_mispaired_meta",
         "eidola_qwen4_index_select_meta",
@@ -3999,14 +4011,14 @@
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 7,
-        "PREEXIT": 7
+        "ACQBULK": 8,
+        "PREEXIT": 8
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 3237,
-        "sass_fma": 87
+        "ptx_rounded": 4340,
+        "sass_fma": 109
       }
     },
     {
@@ -4015,8 +4027,8 @@
       "source": "csrc/qwen4_index.cu",
       "profile": "exact",
       "file": "cubin/qwen4_index.sm_103a.cubin",
-      "sha256": "c65abbc8f02cba4365d31e032e60ae4cafddbdf098c64bf5eb87f571f8667a2a",
-      "size": 349888,
+      "sha256": "b19bf6473d1dbd397b3cfef843a6f8af855ce95b967f1898776a489176e467ed",
+      "size": 402944,
       "entries": [
         {
           "symbol": "eidola_qwen4_attend_pages",
@@ -4039,6 +4051,11 @@
           "meta": "eidola_qwen4_index_score_meta"
         },
         {
+          "symbol": "eidola_qwen4_index_score_groups",
+          "demangled": "eidola_qwen4_index_score_groups",
+          "meta": "eidola_qwen4_index_score_groups_meta"
+        },
+        {
           "symbol": "eidola_qwen4_index_score_mispaired",
           "demangled": "eidola_qwen4_index_score_mispaired",
           "meta": "eidola_qwen4_index_score_mispaired_meta"
@@ -4058,6 +4075,7 @@
         "eidola_qwen4_attend_pages_meta",
         "eidola_qwen4_index_compress_meta",
         "eidola_qwen4_index_raw_meta",
+        "eidola_qwen4_index_score_groups_meta",
         "eidola_qwen4_index_score_meta",
         "eidola_qwen4_index_score_mispaired_meta",
         "eidola_qwen4_index_select_meta",
@@ -4065,14 +4083,14 @@
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 7,
-        "PREEXIT": 7
+        "ACQBULK": 8,
+        "PREEXIT": 8
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 3237,
-        "sass_fma": 87
+        "ptx_rounded": 4340,
+        "sass_fma": 109
       }
     },
     {
@@ -6518,8 +6536,8 @@
     {
       "name": "qwen4_index",
       "file": "fatbin/qwen4_index.fatbin",
-      "sha256": "b98662dd3018e6a274ad2d2d779cc747edb02f69ccab497edcde1e483f087fc9",
-      "size": 697400,
+      "sha256": "e5cd8e79f6a868c538c76a8792168ae6d754ff5a4adeccacf2f91d1ccceb05da",
+      "size": 803512,
       "archs": [
         "sm_100a",
         "sm_103a"
