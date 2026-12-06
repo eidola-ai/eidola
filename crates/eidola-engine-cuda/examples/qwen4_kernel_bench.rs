@@ -43,7 +43,9 @@
 //!   replayed graph ([`qwen4_kernels`]);
 //! - `q4_dn_in`, `q4_dn_out`: one DeltaNet layer's work before and after its recurrence,
 //!   in each profile's form, at 1, 64 and 256 decode rows, 64 rows of four positions, and
-//!   a 2,048-token step's eight prefill runs of 256 ([`dn_steps`]).
+//!   a 2,048-token step's eight prefill runs of 256 ([`dn_steps`]);
+//! - `q4_mixer_up`: a mixer's activations, up projection and block input at 1, 2, 4 and
+//!   8 rows, as the one fused launch and as its three launches ([`mixer_up`]).
 //!
 //! Wall time of launches queued back to back, the stream drained before and after. The
 //! device is opened from the crate's root modules (`GpuMemory`, `DeltaNetKernels`,
@@ -74,7 +76,9 @@ use eidola_engine_cuda::qwen::abi::WidenParams;
 use eidola_engine_cuda::qwen::abi::{COPY_BUFFERS, CopyGroup, CopyParams};
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen::kernels::QwenKernels;
-use eidola_engine_cuda::qwen4::abi::{DnInParams, DnNormParams, DnOutParams, DnRows};
+use eidola_engine_cuda::qwen4::abi::{
+    DnInParams, DnNormParams, DnOutParams, DnRows, MixActParams, MixOutParams, MixerUpParams,
+};
 use eidola_engine_cuda::qwen4::abi::{
     DnWidenParams, GatherGroupsParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams,
     QuantGatherParams, RouteParams,
@@ -158,6 +162,7 @@ fn main() {
     launch_chain(&dir, if quick { 3 } else { 20 });
     qwen4_kernels(&dir, if quick { 3 } else { 20 });
     dn_steps(&dir, if quick { 3 } else { 20 });
+    mixer_up(&dir, if quick { 3 } else { 20 });
     gemm_chain(&dir, if quick { 3 } else { 20 });
     let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
     let ops = KernelModule::load(&gpu, &dir, OPS_IMAGE).unwrap_or_else(|e| fail(e));
@@ -1020,6 +1025,103 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             let instance = bf16_route(kind, n, k, rows);
             println!(
                 "{{\"bench\":\"q4_gemm_bf16\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"kind\":\"{kind:?}\",\"instance\":\"{instance:?}\",\"rows\":{rows},\"order\":{order},\"ctas\":{ctas},\"roofline_us\":{:.2},\"us\":{us:.2}}}",
+                w_bytes as f64 / 6.5e6
+            );
+        }
+    }
+}
+
+/// A mixer at the released shape (4 streams of 2,048, rank 256, 4 injection rows) after
+/// its down projection, whose 16 split parts of f32 rows it reads: its activations, the
+/// up projection (`[8,192, 256]` BF16, 4 MB) and the block input, at 1, 2, 4 and 8
+/// rows, as the fast profile's one fused launch (`"path":"fused"`,
+/// `eidola_qwen4_skinny_mixer`) and as its three launches (`"path":"three"`: the
+/// activations, the BF16 projection on its fast form, the block input), 20 of each a
+/// replayed graph, each its own copy of the up weight from an 80-copy pool, so that no
+/// launch finds it in cache. The executor fuses up to `MIXER_FUSED_ROWS` rows.
+fn mixer_up(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &q4,
+        keep: Vec::new(),
+    };
+    let ok = |r: eidola_engine_cuda::Result<()>| r.unwrap_or_else(|e| fail(e));
+    let (streams, hidden, rank, inject, splits) = (4u32, 2048u32, 256u32, 4u32, 16u32);
+    let sw = streams * hidden;
+    let width = rank + inject;
+    let w_bytes = (sw * rank * 2) as usize;
+    let copies = 80usize;
+    let pool = a.noise(w_bytes * copies, 61);
+    let kind = bf16_kind(sw, rank);
+    let max_rows = 8usize;
+    let parts = a.noise(splits as usize * max_rows * width as usize * 4, 62);
+    let beta = a.zeroed(max_rows * inject as usize * 4);
+    let act = a.zeroed(max_rows * rank as usize * 2);
+    let u = a.zeroed(max_rows * sw as usize * 2);
+    let hn = a.noise(max_rows * sw as usize * 2, 63);
+    let x = a.zeroed(max_rows * hidden as usize * 2);
+    for rows in [1u32, 2, 4, 8] {
+        let ap = MixActParams {
+            x: 0,
+            parts,
+            a: act,
+            beta,
+            rows,
+            rank,
+            inject,
+            streams,
+            x_stride: width,
+            a_stride: rank,
+            beta_stride: inject,
+            splits,
+            part_rows: rows,
+            reserved: 0,
+        };
+        let op = MixOutParams {
+            u,
+            hn,
+            x,
+            rows,
+            streams,
+            hidden,
+            u_stride: sw,
+            hn_stride: sw,
+            x_stride: hidden,
+        };
+        let weight = |i: usize| pool + ((i % copies) * w_bytes) as u64;
+        let fused = |i: usize| MixerUpParams {
+            act: MixActParams { a: 0, ..ap },
+            out: MixOutParams { u: 0, ..op },
+            w: weight(i),
+        };
+        // SAFETY: `rows` rows of the parts, β, the block input and the streams; the up
+        // weight a copy inside the pool.
+        let us_fused = replayed(&q4, it, 20, &mut |i| {
+            ok(unsafe { q4.q4_mixer_up(&fused(i)) })
+        });
+        let us_three = replayed(&q4, it, 20, &mut |i| {
+            let p = LinearParams {
+                x: act,
+                w: weight(i),
+                out: u,
+                rows,
+                n: sw,
+                k: rank,
+                x_stride: rank,
+                out_stride: sw,
+                out_f32: 0,
+            };
+            // SAFETY: as above, with the activations and the projection's rows between.
+            unsafe {
+                ok(q4.q4_mix_act(&ap));
+                ok(q4.q4_gemm_bf16(&p, kind));
+                ok(q4.q4_mix_out(&op));
+            }
+        });
+        for (path, us) in [("fused", us_fused), ("three", us_three)] {
+            println!(
+                "{{\"bench\":\"q4_mixer_up\",\"path\":\"{path}\",\"rows\":{rows},\"kind\":\"{kind:?}\",\"roofline_us\":{:.2},\"us\":{us:.2}}}",
                 w_bytes as f64 / 6.5e6
             );
         }
