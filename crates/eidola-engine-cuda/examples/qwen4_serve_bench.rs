@@ -61,7 +61,12 @@
 //! turn. Each run is one JSON line: output and input tokens per second, the time to the
 //! first token, the decode rate per stream, the drafted tokens per step, the drafts
 //! proposed and accepted at each depth and the share accepted, the steps each path ran,
-//! and the CUDA executor's graph captures and steps that fit a rung but ran eagerly.
+//! and the CUDA executor's graph captures and steps that fit a rung but ran eagerly. The
+//! CUDA executor's lines also carry the host's CPU model and cores (`host_cpu`), the
+//! engine's step wall summed (`step_wall_ms`), and the executor's host time in each stage
+//! of its steps during the run, by the steps' target rows (`host_times`: per bucket and
+//! stage the steps, the sum and the 50th, 90th and 99th percentiles and the most, in
+//! microseconds; `HostTimes`).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -82,6 +87,7 @@ use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
 use eidola_engine_cuda::qwen4::executor::{
     DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
 };
+use eidola_engine_cuda::qwen4::host_times::HostTimes;
 use eidola_engine_cuda::rungs::DecodeStats;
 use eidola_engine_model::WeightSet;
 use eidola_engine_model::qwen4::{Qwen4Model, Qwen4Weights, config_of};
@@ -502,7 +508,8 @@ fn serve<E: Executor>(
             "ttft_median": pct(&mut ttft, 0.5), "ttft_p90": pct(&mut ttft, 0.9),
             "decode_median": pct(&mut decode, 0.5), "decode_p10": pct(&mut decode, 0.1),
             "ms_per_token_c1": if c == 1 { 1000.0 / pct(&mut decode, 0.5).max(1e-9) } else { 0.0 },
-            "steps": steps, "median_step_ms": 1000.0 * pct(&mut step_s, 0.5),
+            "steps": steps, "step_wall_ms": 1000.0 * step_s.iter().sum::<f64>(),
+            "median_step_ms": 1000.0 * pct(&mut step_s, 0.5),
             "tokens_per_producing_step": output as f64 / produced_steps.max(1) as f64,
             "eager_steps": st.eager - stats0.eager,
             "direct_steps": st.direct - stats0.direct,
@@ -554,6 +561,38 @@ fn serve<E: Executor>(
         std::fs::write(&b.out, lines.join("\n") + "\n").unwrap_or_else(|e| fail(e));
     }
     eng.flush().unwrap_or_else(|e| fail(e.0));
+}
+
+/// The host's CPU model (Linux's `/proc/cpuinfo`, else unknown) and the threads this
+/// process may run on.
+fn host_cpu() -> serde_json::Value {
+    let model = std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("model name"))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, m)| m.trim().to_string())
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let cores = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
+    json!({ "model": model, "cores": cores })
+}
+
+/// A run's step timers as JSON: one entry per row bucket and stage.
+fn host_times_json(t: &HostTimes) -> serde_json::Value {
+    let round = |x: f64| (x * 100.0).round() / 100.0;
+    t.summary()
+        .iter()
+        .map(|s| {
+            json!({
+                "rows": [s.rows.0, s.rows.1], "stage": s.stage, "steps": s.steps,
+                "sum_us": round(s.sum_us), "p50_us": round(s.p50_us),
+                "p90_us": round(s.p90_us), "p99_us": round(s.p99_us),
+                "max_us": round(s.max_us),
+            })
+        })
+        .collect()
 }
 
 fn main() {
@@ -733,8 +772,16 @@ fn main() {
             bench.profile.name(),
             t.elapsed().as_secs_f64()
         );
+        let cpu = host_cpu();
+        // The timers at the end of the run before: runs follow one another with no step
+        // between them.
+        let last = std::cell::RefCell::new(HostTimes::default());
         serve(&bench, ex, Qwen4CudaExecutor::decode_stats, |e| {
+            let now = e.host_times().clone();
+            let run = now.since(&last.replace(now.clone()));
             json!({
+                "host_cpu": cpu,
+                "host_times": host_times_json(&run),
                 "graph_captures": e.graph_captures(),
                 "rung_misfits": e.rung_misfits(),
                 "kv_blocks": num_blocks,
