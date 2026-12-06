@@ -5,6 +5,7 @@
 mod qwen4_common;
 
 use eidola_engine_cuda::launch::dptr;
+use eidola_engine_cuda::qwen4::kernels as k;
 use qwen4_common::*;
 
 #[test]
@@ -80,6 +81,31 @@ fn a_mispaired_score_tree_differs_on_the_device() {
     }
 }
 
+/// The indexer's scores in either form, 16 lanes a group and a thread a group, leave the
+/// same bytes at 1, 16, 64 and 256 rows, and the model crate's: every score launch of a
+/// job through one form, then through the other.
+#[test]
+fn the_score_forms_are_one_on_the_device() {
+    let Some(su) = setup("the_score_forms_are_one_on_the_device") else {
+        return;
+    };
+    let jobs = cases::index_score_rows(0x5c0, &[1, 16, 64, 256]);
+    for &arch in &su.archs {
+        let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+        for job in &jobs {
+            ops.score_groups = Some(false);
+            let lanes = device_bytes(&su.gpu, &ops, job);
+            ops.score_groups = Some(true);
+            let groups = device_bytes(&su.gpu, &ops, job);
+            if let Some(i) = (0..lanes.len()).find(|&i| lanes[i] != groups[i]) {
+                panic!("{arch:?} {}: byte {i} differs between the forms", job.label);
+            }
+            job.verify(&groups, &format!("device, {arch:?}, a thread a group"));
+        }
+        println!("{arch:?}: both score forms equal at 1, 16, 64 and 256 rows");
+    }
+}
+
 #[test]
 fn qwen4_index_kernels_equal_the_model_crate_on_the_device() {
     let Some(su) = setup("qwen4_index_kernels_equal_the_model_crate_on_the_device") else {
@@ -94,9 +120,9 @@ fn qwen4_index_kernels_equal_the_model_crate_on_the_device() {
 }
 
 /// The residual combine and norm's two forms on the device at the rows where the
-/// executor moves from one to the other (15 and 16) and at a prefill's 2,048, for every
-/// source: each form's bytes equal the host's run (the block form below 16 rows, the
-/// many-row form from 16).
+/// executor moves from one to the other (`MIX_IN_ROWS` and the row before) and at a
+/// prefill's 2,048, for every source: each form's bytes equal the host's run (the block
+/// form below `MIX_IN_ROWS` rows, the many-row form from it).
 #[test]
 fn the_mix_in_forms_equal_the_host_at_their_boundary() {
     let Some(su) = setup("the_mix_in_forms_equal_the_host_at_their_boundary") else {
@@ -110,7 +136,8 @@ fn the_mix_in_forms_equal_the_host_at_their_boundary() {
         .iter()
         .map(|&arch| Ops::load(&su.gpu, &su.dir, arch))
         .collect();
-    for (seed, rows) in [(0x31u64, 15usize), (0x32, 16), (0x33, 2048)] {
+    let from = k::MIX_IN_ROWS as usize;
+    for (seed, rows) in [(0x31u64, from - 1), (0x32, from), (0x33, 2048)] {
         for job in &cases::mixer_combine_rows(&mut Lcg(seed), 4, 2048, rows) {
             let want = host_bytes(&lib, job, &Call::grid);
             for o in &mut ops {
@@ -131,8 +158,9 @@ fn the_mix_in_forms_equal_the_host_at_their_boundary() {
 }
 
 /// The MoE finalize's two forms on the device at the rows where the executor moves from
-/// one to the other (15 and 16) and at a prefill's 2,048: each form's bytes equal the
-/// host's run (the block form below 16 rows, the many-row form from 16).
+/// one to the other (`FINALIZE_ROWS` and the row before) and at a prefill's 2,048: each
+/// form's bytes equal the host's run (the cluster form below `FINALIZE_ROWS` rows, the
+/// many-row form from it).
 #[test]
 fn the_finalize_forms_equal_the_host_at_their_boundary() {
     let Some(su) = setup("the_finalize_forms_equal_the_host_at_their_boundary") else {
@@ -146,7 +174,8 @@ fn the_finalize_forms_equal_the_host_at_their_boundary() {
         .iter()
         .map(|&arch| Ops::load(&su.gpu, &su.dir, arch))
         .collect();
-    for (seed, rows) in [(0x41u64, 15usize), (0x42, 16), (0x43, 2048)] {
+    let from = k::FINALIZE_ROWS as usize;
+    for (seed, rows) in [(0x41u64, from - 1), (0x42, from), (0x43, 2048)] {
         for job in &cases::moe_finalize_rows_cases(&mut Lcg(seed), rows) {
             let want = host_bytes(&lib, job, &Call::grid);
             for o in &mut ops {

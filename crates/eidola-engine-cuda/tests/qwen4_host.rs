@@ -310,3 +310,195 @@ fn drafts_shed_under_pressure_match_the_reference() {
         });
     }
 }
+
+/// Each kernel with more than one form takes the form measured the faster at each row
+/// count: the MoE finalize's and the residual combine's block forms up to 1,023 rows and
+/// their many-row forms from 1,024; the indexer's scores 16 lanes a group up to 15 rows
+/// and a thread a group from 16 where its keys are aligned. The host device's
+/// dispatch, which is the CUDA wrappers' (`qwen4::kernels`), logged and launching
+/// nothing.
+#[test]
+fn forms_follow_their_measured_rows() {
+    use eidola_engine_cuda::qwen::host::HostDevice;
+    use eidola_engine_cuda::qwen4::abi::{
+        IndexScoreParams, MIX_BF16, MixInParams, MoeFinalizeParams,
+    };
+    use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
+
+    let dev = HostDevice::new(Box::new(|_, _, _, _| {}));
+    let entry = |run: &dyn Fn()| {
+        dev.start_log();
+        run();
+        let log = dev.take_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        log[0].split(' ').next().expect("a name").to_owned()
+    };
+    let (hidden, streams) = (2048u32, 4u32);
+    let finalize = |rows: u32| MoeFinalizeParams {
+        h: 0x1000,
+        y: 0x2000,
+        row_of: 0x3000,
+        weights: 0x4000,
+        z: 0x5000,
+        gate: 0x6000,
+        beta: 0x7000,
+        norm: 0x8000,
+        hn: 0x9000,
+        status: 0xa000,
+        rows,
+        streams,
+        hidden,
+        top_k: 8,
+        h_stride: streams * hidden,
+        y_stride: hidden,
+        z_stride: hidden,
+        gate_stride: 1,
+        beta_stride: streams,
+        hn_stride: streams * hidden,
+        m_pad: (rows * 8).next_multiple_of(128),
+        eps: 1e-6,
+    };
+    let mix_in = |rows: u32| MixInParams {
+        h: 0x1000,
+        y: 0x2000,
+        beta: 0x3000,
+        norm: 0x4000,
+        hn: 0x5000,
+        rows,
+        streams,
+        hidden,
+        source: MIX_BF16,
+        h_stride: streams * hidden,
+        y_stride: hidden,
+        beta_stride: streams,
+        hn_stride: streams * hidden,
+        eps: 1e-6,
+        ..MixInParams::default()
+    };
+    let score = |rows: u32, x: u64| IndexScoreParams {
+        q: 0x1000,
+        x,
+        tables: 0x3000,
+        positions: 0x4000,
+        scores: 0x5000,
+        status: 0x6000,
+        rows,
+        heads: 4,
+        dim: 128,
+        q_stride: 512,
+        table_stride: 2048,
+        layer: 0,
+        layers: 1,
+        block_size: 64,
+        group: 4,
+        score_stride: 2048,
+        root: 128f32.sqrt(),
+        budget: 512,
+        row_table: 0x7000,
+    };
+    for (rows, many) in [
+        (1u32, false),
+        (4, false),
+        (16, false),
+        (64, false),
+        (256, false),
+        (1023, false),
+        (1024, true),
+        (2048, true),
+    ] {
+        let p = finalize(rows);
+        // SAFETY: the host device launches nothing.
+        let name = entry(&|| unsafe { dev.q4_moe_finalize(&p) }.expect("finalize"));
+        let want = if many {
+            "qwen4_moe_finalize_rows"
+        } else {
+            "qwen4_moe_finalize"
+        };
+        assert_eq!(name, want, "finalize at {rows} rows");
+        let p = mix_in(rows);
+        // SAFETY: as above.
+        let name = entry(&|| unsafe { dev.q4_mix_in(&p) }.expect("mix in"));
+        let want = if many {
+            "qwen4_mix_in_rows"
+        } else {
+            "qwen4_mix_in"
+        };
+        assert_eq!(name, want, "mix in at {rows} rows");
+    }
+    for (rows, groups) in [
+        (1u32, false),
+        (4, false),
+        (8, false),
+        (15, false),
+        (16, true),
+        (64, true),
+        (256, true),
+    ] {
+        for (x, aligned) in [(0x2000u64, true), (0x2008, false)] {
+            let p = score(rows, x);
+            // SAFETY: as above.
+            let name = entry(&|| unsafe { dev.q4_index_score(&p) }.expect("score"));
+            let want = if groups && aligned {
+                "qwen4_index_score_groups"
+            } else {
+                "qwen4_index_score"
+            };
+            assert_eq!(name, want, "scores at {rows} rows, aligned {aligned}");
+        }
+    }
+}
+
+/// The fast profile fuses the mixer's three launches at one row only, and the router's
+/// two at none: a decode step of one request takes `qwen4_mixer_up` and the router's
+/// own launch, a step decoding two requests the separate launches of both.
+#[test]
+fn the_fused_launches_take_one_row() {
+    if let Some(lib) = qwen4_common::library() {
+        pair::on_path(DecodePath::Eager, || {
+            let mut h = pair::Harness::new(
+                pair::host_device_fast(lib.clone()),
+                &pair::Geometry::plain(3),
+                pair::sched(256, false),
+            );
+            let logged = |h: &mut pair::Harness<eidola_engine_cuda::qwen::host::HostDevice>| {
+                h.pair().cuda.device().start_log();
+                h.step();
+                h.now += 1;
+                h.pair().cuda.device().take_log()
+            };
+            let has =
+                |log: &[String], name: &str| log.iter().any(|l| l.split(' ').next() == Some(name));
+            let mut rng = pair::TestRng(7);
+            let request = |id: u64, rng: &mut pair::TestRng| {
+                pair::request(
+                    id,
+                    rng.tokens(9, pair::VOCAB),
+                    eidola_engine::sampling::SamplingParams::greedy(),
+                    6,
+                    eidola_engine::engine::CacheScope::Private,
+                )
+            };
+            h.submit(request(1, &mut rng));
+            logged(&mut h);
+            let one = logged(&mut h);
+            for name in ["qwen4_mixer_up", "qwen4_route"] {
+                assert!(has(&one, name), "one row without {name}: {one:?}");
+            }
+            assert!(
+                !has(&one, "q4_skinny_route"),
+                "one row with the fused router: {one:?}"
+            );
+            h.run();
+            h.submit(request(2, &mut rng));
+            h.submit(request(3, &mut rng));
+            logged(&mut h);
+            let two = logged(&mut h);
+            for name in ["qwen4_mixer_up", "q4_skinny_route"] {
+                assert!(!has(&two, name), "two rows with {name}: {two:?}");
+            }
+            for name in ["qwen4_mix_act", "qwen4_route"] {
+                assert!(has(&two, name), "two rows without {name}: {two:?}");
+            }
+        });
+    }
+}

@@ -20,6 +20,9 @@
 //   at a time, 16 lanes a group, the row's groups strided over its blocks;
 //   `eidola_qwen4_index_score_mispaired` the same with another lane tree, for
 //   the device test.
+// - `eidola_qwen4_index_score_groups`: (blocks, rows), a block of 256 a group
+//   a thread, the row's groups strided over its blocks; the form for many
+//   rows.
 // - `eidola_qwen4_index_select`: rows, a block of 512 a row.
 // - `eidola_qwen4_list_pages`: rows, a block of 128 a row; after
 //   `eidola_qwen4_index_select`.
@@ -65,6 +68,17 @@ extern "C" __global__ void __launch_bounds__(q4k::kScoreThreads, 3)
   q4k::index_score_block<true>(p, blockIdx.x, gridDim.x, blockIdx.y, ds::Par{}, sh);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_index_score_mispaired, q4k::kScoreThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4IndexScoreParams));
+
+// `eidola_qwen4_index_score`'s bits, a thread a group: its form for many rows.
+// Two blocks a multiprocessor (128 registers a thread).
+extern "C" __global__ void __launch_bounds__(q4k::kScoreThreads, 2)
+    eidola_qwen4_index_score_groups(const __grid_constant__ Qw4IndexScoreParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::ScoreGroupsShared sh;
+  q4k::index_score_groups_block(p, blockIdx.x, gridDim.x, blockIdx.y, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_index_score_groups, q4k::kScoreThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4IndexScoreParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kSelectThreads)

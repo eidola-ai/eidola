@@ -88,6 +88,7 @@ impl Call {
             Call::MoeFinalize(p) => k::moe_finalize_grid(p),
             Call::IndexRaw(p) => k::index_raw_grid(p),
             Call::IndexCompress(p) => k::index_compress_grid(p),
+            Call::IndexScore(p) if k::index_score_takes_groups(p) => k::index_score_groups_grid(p),
             Call::IndexScore(p) => k::index_score_grid(p),
             Call::IndexSelect(p) => k::index_select_grid(p),
             Call::ListPages(p) => k::list_pages_grid(p),
@@ -125,6 +126,9 @@ impl Call {
             Call::MoeFinalize(x) => ("qwen4_host_moe_finalize", p(x)),
             Call::IndexRaw(x) => ("qwen4_host_index_raw", p(x)),
             Call::IndexCompress(x) => ("qwen4_host_index_compress", p(x)),
+            Call::IndexScore(x) if k::index_score_takes_groups(x) => {
+                ("qwen4_host_index_score_groups", p(x))
+            }
             Call::IndexScore(x) => ("qwen4_host_index_score", p(x)),
             Call::IndexSelect(x) => ("qwen4_host_index_select", p(x)),
             Call::ListPages(x) => ("qwen4_host_list_pages", p(x)),
@@ -675,6 +679,9 @@ pub struct Ops {
     pub mix_in_rows: Option<bool>,
     /// The MoE finalize's form, as `mix_in_rows`.
     pub finalize_rows: Option<bool>,
+    /// The indexer's scores' form: 16 lanes a group (`Some(false)`), a thread a group
+    /// (`Some(true)`), or the executor's choice by rows.
+    pub score_groups: Option<bool>,
     pub ops: Qwen4Ops,
     pub moe: Qwen4Moe,
     pub index: Qwen4Index,
@@ -694,6 +701,7 @@ impl Ops {
             fast: false,
             mix_in_rows: None,
             finalize_rows: None,
+            score_groups: None,
             ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
             moe: Qwen4Moe::from_module(module(Qwen4Moe::IMAGE)).unwrap(),
             index: Qwen4Index::from_module(module(Qwen4Index::IMAGE)).unwrap(),
@@ -747,7 +755,11 @@ impl Ops {
                 },
                 Call::IndexRaw(p) => x.index_raw(gpu, p),
                 Call::IndexCompress(p) => x.index_compress(gpu, p),
-                Call::IndexScore(p) => x.index_score(gpu, p),
+                Call::IndexScore(p) => match self.score_groups {
+                    Some(true) => x.index_score_groups(gpu, p),
+                    Some(false) => x.index_score_lanes(gpu, p),
+                    None => x.index_score(gpu, p),
+                },
                 Call::IndexSelect(p) => x.index_select(gpu, p),
                 Call::ListPages(p) => x.list_pages(gpu, p),
                 Call::AttendPages(p) => x.attend_pages(gpu, p),

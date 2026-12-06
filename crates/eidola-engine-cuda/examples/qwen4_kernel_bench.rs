@@ -37,13 +37,17 @@
 //!   (`"between":"route"`, one CTA for some microseconds, as a step's small kernels
 //!   before its GEMMs), so that a launch's prologue, and its weight read, overlapping
 //!   the kernel before it shows ([`gemm_chain`]);
-//! - `q4_route`, `q4_moe_finalize`, `q4_index_score`, `q4_index_select`, `q4_list_pages`,
+//! - `q4_route`, `q4_index_score` (each form), `q4_index_select`, `q4_list_pages`,
 //!   `q4_expert_gemm` and `q4_gemm_bf16` (each BF16 projection shape of a layer): Qwen4's
-//!   own kernels at 1, 64 and 256 rows (the GEMMs also others), each launch inside a
-//!   replayed graph ([`qwen4_kernels`]);
+//!   own kernels at 1, 2, 4, 8, 16, 64 and 256 rows (the GEMMs also others), each launch
+//!   inside a replayed graph ([`qwen4_kernels`]);
+//! - `q4_moe_finalize`, `q4_mix_in` (each form) at 1 to 2,048 rows, and `q4_route_fused`
+//!   (the router's logits and the router as one launch and as two) at 1 to 8 rows: each
+//!   kernel with forms the executor picks between by rows ([`row_forms`]);
 //! - `q4_dn_in`, `q4_dn_out`: one DeltaNet layer's work before and after its recurrence,
-//!   in each profile's form, at 1, 64 and 256 decode rows, 64 rows of four positions, and
-//!   a 2,048-token step's eight prefill runs of 256 ([`dn_steps`]);
+//!   in each profile's form, at 1, 2, 4, 8, 16, 64 and 256 decode rows, one row of four
+//!   positions (a drafted step's verify), 64 rows of four positions, and a 2,048-token
+//!   step's eight prefill runs of 256 ([`dn_steps`]);
 //! - `q4_mixer_up`: a mixer's activations, up projection and block input at 1, 2, 4 and
 //!   8 rows, as the one fused launch and as its three launches ([`mixer_up`]).
 //!
@@ -80,15 +84,18 @@ use eidola_engine_cuda::qwen4::abi::{
     DnInParams, DnNormParams, DnOutParams, DnRows, MixActParams, MixOutParams, MixerUpParams,
 };
 use eidola_engine_cuda::qwen4::abi::{
-    DnWidenParams, GatherGroupsParams, IndexScoreParams, IndexSelectParams, MoeFinalizeParams,
-    QuantGatherParams, RouteParams,
+    DnWidenParams, GatherGroupsParams, IndexScoreParams, IndexSelectParams, MIX_PARTS, MixInParams,
+    MoeFinalizeParams, QuantGatherParams, RouteParams, SkinnyRouteParams,
 };
 use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::{
-    ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind, bf16_route, groups_params,
+    Bf16Route, ExpertGemm, ExpertGemmArgs, ExpertRoute, bf16_kind, bf16_route, groups_params,
+    skinny_params,
 };
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
-use eidola_engine_cuda::qwen4::kernels::{NARROW_ROWS, Qwen4Dn, Qwen4DnRec};
+use eidola_engine_cuda::qwen4::kernels::{
+    NARROW_ROWS, Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Ops,
+};
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
 
@@ -161,6 +168,7 @@ fn main() {
     let dir = KernelDir::new(dir);
     launch_chain(&dir, if quick { 3 } else { 20 });
     qwen4_kernels(&dir, if quick { 3 } else { 20 });
+    row_forms(&dir, if quick { 3 } else { 20 });
     dn_steps(&dir, if quick { 3 } else { 20 });
     mixer_up(&dir, if quick { 3 } else { 20 });
     gemm_chain(&dir, if quick { 3 } else { 20 });
@@ -590,11 +598,16 @@ impl Arena<'_> {
     }
 }
 
-/// Row counts of each Qwen4 kernel case: one decode row, a mid batch, the widest.
-const Q4_ROWS: [u32; 3] = [1, 64, 256];
+/// Row counts of each Qwen4 kernel case: one decode row, a drafted step's few, a mid
+/// batch, the widest.
+const Q4_ROWS: [u32; 7] = [1, 2, 4, 8, 16, 64, 256];
+
+/// Row counts of the kernels whose form the executor picks by rows: [`Q4_ROWS`] and a
+/// prefill step's.
+const FORM_ROWS: [u32; 9] = [1, 2, 4, 8, 16, 64, 256, 1024, 2048];
 
 /// Qwen4's own kernels at the released shapes, each launch inside a replayed graph (as a
-/// step runs them) at 1, 64 and 256 rows of one decode position:
+/// step runs them) at [`Q4_ROWS`] rows of one decode position:
 ///
 /// - `q4_route`: 256 experts, top 8, normalised;
 /// - `q4_gather_groups`: the experts' input quantiser (2,048 wide, top 8) and the grouped
@@ -604,11 +617,11 @@ const Q4_ROWS: [u32; 3] = [1, 64, 256];
 ///   at 1 to 64 rows, each launch of a graph its own random routing, on the kernel its
 ///   band gives (`"route"`, `EXPERT_ROW_BANDS`), and where that is the narrow GEMM on
 ///   the grouped instance too;
-/// - `q4_moe_finalize`: four streams of 2,048, top 8, with the next norm;
 /// - `q4_index_score`, `q4_index_select`, `q4_list_pages`: every row at entry 8,191 (2,048
 ///   groups of four, the budget's 512 picked), four heads of 128, each row's X region
 ///   and KV blocks its own; the scores again with every row reading one sequence's keys
-///   (`"shared":true`, a prefill's rows);
+///   (`"shared":true`, a prefill's rows); the scores in each form, 16 lanes a group
+///   (`"form":"lanes"`) and a thread a group (`"form":"groups"`);
 /// - `q4_gemm_bf16`: each BF16 projection shape of a layer on its fast form, at 1 to 256
 ///   rows (and 64 and 1 again at the end, `"order"`), 80 launches a graph cycling
 ///   through 320 MB of weight copies, so that no launch finds its weight in cache.
@@ -618,6 +631,8 @@ const Q4_ROWS: [u32; 3] = [1, 64, 256];
 fn qwen4_kernels(dir: &KernelDir, it: u32) {
     let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
         .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let index = Qwen4Index::load(gpu, dir).unwrap_or_else(|e| fail(e));
     let mut a = Arena {
         d: &q4,
         keep: Vec::new(),
@@ -820,44 +835,6 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
         }
     }
 
-    // The MoE's finalize: the block output once a row, every stream combined from it.
-    let (hidden, streams) = (2048u32, 4u32);
-    let width = hidden * streams;
-    for rows in Q4_ROWS {
-        let pairs = rows * top_k;
-        let m_pad = pairs.next_multiple_of(128);
-        let row_of: Vec<i32> = (0..pairs)
-            .map(|i| i32::try_from((i * 7) % pairs).unwrap_or(0))
-            .collect();
-        let p = MoeFinalizeParams {
-            h: a.noise((rows * width) as usize * 2, 12),
-            y: a.noise((m_pad * hidden) as usize * 2, 13),
-            row_of: a.put(&bytes_of(&row_of)),
-            weights: a.noise(pairs as usize * 4, 14),
-            z: a.noise((rows * hidden) as usize * 2, 15),
-            gate: a.noise(rows as usize * 2, 16),
-            beta: a.noise((rows * streams) as usize * 2, 17),
-            norm: a.noise(width as usize * 4, 18),
-            hn: a.zeroed((rows * width) as usize * 2),
-            status,
-            rows,
-            streams,
-            hidden,
-            top_k,
-            h_stride: width,
-            y_stride: hidden,
-            z_stride: hidden,
-            gate_stride: 1,
-            beta_stride: streams,
-            hn_stride: width,
-            m_pad,
-            eps: 1e-6,
-        };
-        // SAFETY: the rows, pairs and expert rows above.
-        let us = replayed(&q4, it, 20, &mut |_| ok(unsafe { q4.q4_moe_finalize(&p) }));
-        println!("{{\"bench\":\"q4_moe_finalize\",\"rows\":{rows},\"us\":{us:.2}}}");
-    }
-
     // The indexer: scores, the selection and its pages, every row at entry 8,191.
     let (heads, dim, group, budget) = (4u32, 128u32, 4u32, 512u32);
     let entry = 8191u32;
@@ -896,24 +873,26 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
             budget,
             row_table,
         };
-        // SAFETY: each row's table, blocks, query and scores.
-        let us = replayed(&q4, it, 20, &mut |_| {
-            ok(unsafe { q4.q4_index_score(&score) })
-        });
-        println!(
-            "{{\"bench\":\"q4_index_score\",\"rows\":{rows},\"groups\":{groups},\"shared\":false,\"us\":{us:.2}}}"
-        );
         let shared = IndexScoreParams {
             row_table: a.zeroed(rows as usize * 4),
             ..score
         };
-        // SAFETY: as above, every row reading the first row's table and blocks.
-        let us = replayed(&q4, it, 20, &mut |_| {
-            ok(unsafe { q4.q4_index_score(&shared) })
-        });
-        println!(
-            "{{\"bench\":\"q4_index_score\",\"rows\":{rows},\"groups\":{groups},\"shared\":true,\"us\":{us:.2}}}"
-        );
+        for (sharing, p) in [(false, &score), (true, &shared)] {
+            for form in ["lanes", "groups"] {
+                // SAFETY: each row's table, blocks, query and scores (with `shared`,
+                // every row reading the first row's table and blocks).
+                let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                    ok(if form == "groups" {
+                        index.index_score_groups(gpu, p)
+                    } else {
+                        index.index_score_lanes(gpu, p)
+                    });
+                });
+                println!(
+                    "{{\"bench\":\"q4_index_score\",\"form\":\"{form}\",\"rows\":{rows},\"groups\":{groups},\"shared\":{sharing},\"us\":{us:.2}}}"
+                );
+            }
+        }
         let select = IndexSelectParams {
             scores: score.scores,
             positions: score.positions,
@@ -1028,6 +1007,178 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
                 w_bytes as f64 / 6.5e6
             );
         }
+    }
+}
+
+/// Each kernel whose form the executor picks by rows, every form at [`FORM_ROWS`] rows
+/// (the router at the skinny GEMM's 1 to 8), 20 launches a replayed graph:
+///
+/// - `q4_moe_finalize`: four streams of 2,048, top 8, with the next norm, as the cluster
+///   form (`"form":"cluster"`, four blocks a row) and the many-row form (`"form":"rows"`,
+///   a block a row); the executor takes the many-row form from `FINALIZE_ROWS` rows;
+/// - `q4_mix_in`: the residual combine of four streams of 2,048 from a projection's four
+///   split partial sums, with the next norm, as the block form (`"form":"block"`) and the
+///   many-row form (`"form":"rows"`); the executor takes the many-row form from
+///   `MIX_IN_ROWS` rows;
+/// - `q4_route_fused`: the router's logits (`[1,288, 2,048]` BF16, each launch its own
+///   weight copy, out of cache) and the router (256 experts, top 8), as one launch
+///   (`"fused":true`) and as the skinny GEMM then the router (`"fused":false`), the time
+///   a router; the executor fuses up to `ROUTE_FUSED_ROWS` rows (none).
+fn row_forms(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let moe = Qwen4Moe::load(gpu, dir).unwrap_or_else(|e| fail(e));
+    let ops = Qwen4Ops::load(gpu, dir).unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &q4,
+        keep: Vec::new(),
+    };
+    let status = a.zeroed(4);
+    let ok = |r: eidola_engine_cuda::Result<()>| r.unwrap_or_else(|e| fail(e));
+    let (hidden, streams, top_k) = (2048u32, 4u32, 8u32);
+    let width = hidden * streams;
+    for rows in FORM_ROWS {
+        let pairs = rows * top_k;
+        let m_pad = pairs.next_multiple_of(128);
+        let row_of: Vec<i32> = (0..pairs)
+            .map(|i| i32::try_from((i * 7) % pairs).unwrap_or(0))
+            .collect();
+        let p = MoeFinalizeParams {
+            h: a.noise((rows * width) as usize * 2, 12),
+            y: a.noise((m_pad * hidden) as usize * 2, 13),
+            row_of: a.put(&bytes_of(&row_of)),
+            weights: a.noise(pairs as usize * 4, 14),
+            z: a.noise((rows * hidden) as usize * 2, 15),
+            gate: a.noise(rows as usize * 2, 16),
+            beta: a.noise((rows * streams) as usize * 2, 17),
+            norm: a.noise(width as usize * 4, 18),
+            hn: a.zeroed((rows * width) as usize * 2),
+            status,
+            rows,
+            streams,
+            hidden,
+            top_k,
+            h_stride: width,
+            y_stride: hidden,
+            z_stride: hidden,
+            gate_stride: 1,
+            beta_stride: streams,
+            hn_stride: width,
+            m_pad,
+            eps: 1e-6,
+        };
+        for form in ["cluster", "rows"] {
+            // SAFETY: the rows, pairs and expert rows above.
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                ok(if form == "rows" {
+                    moe.moe_finalize_rows(gpu, &p)
+                } else {
+                    moe.moe_finalize_block(gpu, &p)
+                });
+            });
+            println!(
+                "{{\"bench\":\"q4_moe_finalize\",\"form\":\"{form}\",\"rows\":{rows},\"us\":{us:.2}}}"
+            );
+        }
+        let splits = 4u32;
+        let m = MixInParams {
+            h: a.noise((rows * width) as usize * 2, 41),
+            y_parts: a.noise((splits * rows * hidden) as usize * 4, 42),
+            beta: a.noise((rows * streams) as usize * 2, 43),
+            norm: a.noise(width as usize * 4, 44),
+            hn: a.zeroed((rows * width) as usize * 2),
+            rows,
+            streams,
+            hidden,
+            source: MIX_PARTS,
+            h_stride: width,
+            beta_stride: streams,
+            hn_stride: width,
+            splits,
+            part_rows: rows,
+            eps: 1e-6,
+            ..MixInParams::default()
+        };
+        for form in ["block", "rows"] {
+            // SAFETY: the rows, partial sums, weights and norm above.
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                ok(if form == "rows" {
+                    ops.mix_in_rows(gpu, &m)
+                } else {
+                    ops.mix_in_block(gpu, &m)
+                });
+            });
+            println!(
+                "{{\"bench\":\"q4_mix_in\",\"form\":\"{form}\",\"rows\":{rows},\"splits\":{splits},\"us\":{us:.2}}}"
+            );
+        }
+    }
+
+    // The router's logits and the router.
+    let (experts, n, k) = (256u32, 1288u32, 2048u32);
+    let kind = bf16_kind(n, k);
+    let launches = 20usize;
+    let w_bytes = (n as usize * k as usize * 2).next_multiple_of(256);
+    let pool = a.noise(launches * w_bytes, 45);
+    let x = a.noise(8 * k as usize * 2, 46);
+    let done = a.zeroed(4);
+    for rows in 1u32..=8 {
+        if kind != GemmKind::Bf16Out || bf16_route(kind, n, k, rows) != Bf16Route::Skinny {
+            println!(
+                "{{\"bench\":\"q4_route_fused\",\"rows\":{rows},\"skipped\":\"{kind:?} not on the skinny GEMM\"}}"
+            );
+            continue;
+        }
+        let logits = a.zeroed((rows * n) as usize * 2);
+        let route = RouteParams {
+            logits,
+            experts: a.zeroed((rows * top_k) as usize * 4),
+            weights: a.zeroed((rows * top_k) as usize * 4),
+            rows,
+            num_experts: experts,
+            top_k,
+            logits_stride: n,
+            norm_topk: 1,
+            reserved: 0,
+        };
+        let linear = |i: usize| LinearParams {
+            x,
+            w: pool + (i * w_bytes) as u64,
+            out: logits,
+            rows,
+            n,
+            k,
+            x_stride: k,
+            out_stride: n,
+            out_f32: 0,
+        };
+        for fused in [false, true] {
+            // SAFETY: `rows` rows of x, a weight copy inside the pool, the logits and the
+            // router's outputs; `done` a word of its own, zero between launches.
+            let us = replayed(&q4, it, launches, &mut |i| unsafe {
+                if fused {
+                    ok(q4.q4_skinny_route(&SkinnyRouteParams {
+                        gemm: skinny_params(&linear(i), kind),
+                        route,
+                        done,
+                        reserved: 0,
+                    }));
+                } else {
+                    ok(q4.q4_gemm_bf16(&linear(i), kind));
+                    ok(q4.q4_route(&route));
+                }
+            });
+            println!(
+                "{{\"bench\":\"q4_route_fused\",\"fused\":{fused},\"rows\":{rows},\"us\":{us:.2}}}"
+            );
+        }
+    }
+    let mut st = [0u8; 4];
+    // SAFETY: the status word.
+    unsafe { q4.download(status, &mut st) }.unwrap_or_else(|e| fail(e));
+    if st != [0; 4] {
+        fail(format!("row forms: status {:#x}", u32::from_le_bytes(st)));
     }
 }
 
@@ -1147,7 +1298,18 @@ fn dn_steps(dir: &KernelDir, it: u32) {
     // The step's buffers' indices, as the executor's.
     let (c_states, c_conv, c_new, pad) = (0u32, 3u32, 4u32, 7usize);
     let (a_staged, a_new) = (1u32, 2u32);
-    for (runs, n) in [(1u32, 1u32), (64, 1), (256, 1), (64, 4), (8, 256)] {
+    for (runs, n) in [
+        (1u32, 1u32),
+        (2, 1),
+        (4, 1),
+        (8, 1),
+        (16, 1),
+        (1, 4),
+        (64, 1),
+        (256, 1),
+        (64, 4),
+        (8, 256),
+    ] {
         let mut a = Arena {
             d: &q4,
             keep: Vec::new(),
