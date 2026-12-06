@@ -766,8 +766,9 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
         job.expect("Hn", hn_at, &want_hn);
         jobs.push(job);
     }
-    {
-        let splits = 4;
+    // Four partial sums (one read of each), and six (a second, partial read) with
+    // the next norm.
+    for (splits, normed) in [(4usize, false), (6, true)] {
         let part_rows = rows + 1;
         let parts = split_parts(g, splits, part_rows * hidden, 2.0);
         let mut yv = vec![0.0f32; rows * hidden];
@@ -781,27 +782,44 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
         let y2 = Matrix::from_vec(rows, hidden, yv);
         let mut h2 = h.clone();
         combine(&mut h2, &y2, &mixed.beta);
+        let norm2 = norm_weight(g, width);
         let mut a = Arena::default();
         let h_at = a.put(&bits(&h.data));
         let parts_at = a.put(&parts);
         let beta_at = a.put(&bits(&mixed.beta.data));
+        let norm = a.put(&norm2);
+        let hn_at = a.put(&vec![0x1111u16; rows * width]);
         let p = MixInParams {
             h: h_at,
             y_parts: parts_at,
             beta: beta_at,
+            norm: if normed { norm } else { 0 },
+            hn: if normed { hn_at } else { 0 },
             rows: u32_of(rows),
             streams: u32_of(streams),
             hidden: u32_of(hidden),
             source: MIX_PARTS,
             h_stride: u32_of(width),
             beta_stride: u32_of(streams),
+            hn_stride: if normed { u32_of(width) } else { 0 },
             splits: u32_of(splits),
             part_rows: u32_of(part_rows),
+            eps: EPS,
             ..MixInParams::default()
         };
-        let mut job = Job::new(format!("{label}: the combine from partial sums"), a);
+        let mut job = Job::new(
+            format!("{label}: the combine from {splits} partial sums"),
+            a,
+        );
         job.calls.push(Call::MixIn(p));
         job.expect("H", h_at, &bits(&h2.data));
+        if normed {
+            let mut want_hn = Vec::new();
+            for r in 0..rows {
+                want_hn.extend(bits(&zrms_grouped(h2.row(r), &norm2, hidden, EPS)));
+            }
+            job.expect("Hn", hn_at, &want_hn);
+        }
         jobs.push(job);
     }
     jobs
@@ -886,6 +904,7 @@ pub fn ops(seed: u64) -> Vec<Job> {
     jobs.extend(mixer(&mut g, 4, 2048, 256, 3));
     jobs.extend(mixer(&mut g, 3, 200, 20, 2));
     jobs.extend(mixer(&mut g, 2, 7, 5, 1));
+    jobs.extend(mixer(&mut g, 2, 2500, 24, 2));
     jobs.push(mixer_norm_rows(&mut g, 4, 2048, 96));
     jobs.push(mixer_norm_rows(&mut g, 4, 1000, 400));
     jobs.push(dn_norm(&mut g, 3, 32, 128));

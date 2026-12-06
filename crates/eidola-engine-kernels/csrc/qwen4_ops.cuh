@@ -219,25 +219,25 @@ DS_FN void ngram_inject_thread(const Qw4NgramInjectParams& p, uint32_t bx, uint3
 
 struct MixInShared {
   uint16_t row[QW4_HIDDEN_MAX];
+  float norm[QW4_HIDDEN_MAX];
   float lanes[16];
   float tail;
   float r;
 };
 
-// Element `i` of the block output `y` of row `row`.
-DS_FN float mix_source(const Qw4MixInParams& p, uint32_t row, uint32_t i) {
-  if (p.source == QW4_MIX_BF16) return value(p.y[static_cast<uint64_t>(row) * p.y_stride + i]);
-  const uint64_t at = static_cast<uint64_t>(row) * p.hidden + i;
-  const uint64_t step = static_cast<uint64_t>(p.part_rows) * p.hidden;
-  float acc = p.y_parts[at];
-  for (uint32_t s = 1; s < p.splits; ++s) acc = acc + p.y_parts[at + s * step];
-  return ds::bf16_round(acc);
-}
-
-// Block (row, stream `s`).
-// Elements a thread loads before it stores any (`mix_in_block`).
+// Elements a thread reads before it stores any (`mix_in_block`): a row of
+// 2,048 in one batch.
 constexpr uint32_t kMixBatch = 8;
+// Partial sums of a split block output a thread reads at once, for each of its
+// elements.
+constexpr uint32_t kMixSplits = 4;
 
+// Block (row, stream `s`), three phases after the combine: the norm's lanes,
+// its factor, the normed row. The combine reads everything the block reads
+// from memory at once (the stream's row of `h`, the block output, the norm's
+// weights) a batch at a time: a split block output `kMixSplits` partial sums
+// at a time for all of a batch's elements, each element's sum
+// `y_0 + y_1 + …` in split order from the first and rounded once.
 template <class P>
 DS_DEV void mix_in_block(const Qw4MixInParams& p, uint32_t row, uint32_t s, const P& par,
                          MixInShared& sh) {
@@ -246,29 +246,47 @@ DS_DEV void mix_in_block(const Qw4MixInParams& p, uint32_t row, uint32_t s, cons
   uint16_t* h = p.h + static_cast<uint64_t>(row) * p.h_stride + w0;
   const bool combine = p.source != QW4_MIX_NONE;
   constexpr uint32_t T = kUnitThreads;
-  // A thread's elements `kMixBatch` at a time: every load of a batch ahead of its
-  // stores, which the compiler would otherwise order after the previous store to `h`.
   par.run([&](uint32_t t) {
     const float beta = combine ? value(p.beta[static_cast<uint64_t>(row) * p.beta_stride + s]) : 0.0f;
     for (uint32_t i0 = t; i0 < n; i0 += T * kMixBatch) {
-      uint16_t x[kMixBatch];
-      float y[kMixBatch];
-      for (uint32_t b = 0; b < kMixBatch; ++b) {
-        const uint32_t i = i0 + b * T;
-        if (i < n) {
-          x[b] = h[i];
-          y[b] = combine ? mix_source(p, row, i) : 0.0f;
+    // Past the row a lane reads the last element again, and stores nothing.
+    uint32_t at[kMixBatch];
+    for (uint32_t b = 0; b < kMixBatch; ++b) at[b] = ds::min_u32(i0 + b * T, n - 1);
+    uint16_t x[kMixBatch];
+    float y[kMixBatch];
+    float w[kMixBatch];
+    for (uint32_t b = 0; b < kMixBatch; ++b) {
+      x[b] = h[at[b]];
+      w[b] = p.hn != nullptr ? p.norm[w0 + at[b]] : 0.0f;
+      y[b] = p.source == QW4_MIX_BF16 ? value(p.y[static_cast<uint64_t>(row) * p.y_stride + at[b]])
+                                      : 0.0f;
+    }
+    if (p.source == QW4_MIX_PARTS) {
+      const float* y0 = p.y_parts + static_cast<uint64_t>(row) * n;
+      const uint64_t step = static_cast<uint64_t>(p.part_rows) * n;
+      for (uint32_t s0 = 0; s0 < p.splits; s0 += kMixSplits) {
+        float v[kMixSplits][kMixBatch];
+        for (uint32_t j = 0; j < kMixSplits; ++j) {
+          const uint32_t sp = ds::min_u32(s0 + j, p.splits - 1);
+          for (uint32_t b = 0; b < kMixBatch; ++b) v[j][b] = y0[sp * step + at[b]];
+        }
+        for (uint32_t j = 0; j < kMixSplits; ++j) {
+          if (s0 + j >= p.splits) continue;
+          for (uint32_t b = 0; b < kMixBatch; ++b) y[b] = s0 + j == 0 ? v[j][b] : y[b] + v[j][b];
         }
       }
-      for (uint32_t b = 0; b < kMixBatch; ++b) {
-        const uint32_t i = i0 + b * T;
-        if (i >= n) continue;
-        if (combine) {
-          x[b] = store(ds::bf16_round(value(x[b]) + ds::bf16_round(y[b] * beta)));
-          h[i] = x[b];
-        }
-        sh.row[i] = x[b];
+      for (uint32_t b = 0; b < kMixBatch; ++b) y[b] = ds::bf16_round(y[b]);
+    }
+    for (uint32_t b = 0; b < kMixBatch; ++b) {
+      const uint32_t i = i0 + b * T;
+      if (i >= n) continue;
+      if (combine) {
+        x[b] = store(ds::bf16_round(value(x[b]) + ds::bf16_round(y[b] * beta)));
+        h[i] = x[b];
       }
+      sh.row[i] = x[b];
+      sh.norm[i] = w[b];
+    }
     }
   });
   if (p.hn == nullptr) return;
@@ -284,16 +302,7 @@ DS_DEV void mix_in_block(const Qw4MixInParams& p, uint32_t row, uint32_t s, cons
   });
   par.run([&](uint32_t t) {
     uint16_t* hn = p.hn + static_cast<uint64_t>(row) * p.hn_stride + w0;
-    // The norm's weights `kMixBatch` at a time ahead of the batch's stores; past the
-    // row a lane reloads the last weight, and stores nothing.
-    for (uint32_t i0 = t; i0 < n; i0 += T * kMixBatch) {
-      float w[kMixBatch];
-      for (uint32_t b = 0; b < kMixBatch; ++b) w[b] = p.norm[w0 + ds::min_u32(i0 + b * T, n - 1)];
-      for (uint32_t b = 0; b < kMixBatch; ++b) {
-        const uint32_t i = i0 + b * T;
-        if (i < n) hn[i] = store(ds::rms_element(value(sh.row[i]), sh.r, w[b]));
-      }
-    }
+    for (uint32_t i = t; i < n; i += T) hn[i] = store(ds::rms_element(value(sh.row[i]), sh.r, sh.norm[i]));
   });
 }
 
