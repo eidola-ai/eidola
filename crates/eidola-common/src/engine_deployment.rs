@@ -2796,50 +2796,51 @@ mod tests {
         assert_eq!(kv / 10_000, 14, "{kv}");
     }
 
-    /// Qwen4-35B-A3B on one B200 at 64 seats and the whole 262,144-position
-    /// context, steps of 2,048 tokens, three drafts, blocks of 16. Beside the
-    /// KV budget is the fixed 4 GiB, 65 seats of about 84.7 MB (a 66.2 MB live
-    /// image, 18 positions of tail, four kept rows), the RoPE tables and the
-    /// step scratch of either profile (about 8.4 GB); a 104 GiB budget then
-    /// holds 190,975 blocks of 433,152 bytes (about 3,056,000 positions) and
-    /// 437 state buffers: a base a seat and a pooled margin of 372, one per
-    /// 8,192 positions. The seats' floor of 16 would leave a cache of about
-    /// 3,900,000 positions 16 snapshots to continue conversations from. The
-    /// 68.5 GiB of request slots and a 112 GiB host tier fit a 192 GiB VM.
+    /// Qwen4-35B-A3B on one B200 at 128 seats and the whole 1,048,576-position
+    /// context, steps of 2,048 tokens of prefill chunks of 512, three drafts,
+    /// blocks of 16. Beside the KV budget is the fixed 4 GiB, 129 seats of
+    /// about 84.7 MB (a 66.2 MB live image, 18 positions of tail, four kept
+    /// rows), the RoPE tables and the step scratch of either profile (about
+    /// 12.0 GB); a 96 GiB budget then holds 168,138 blocks of 433,152 bytes
+    /// (about 2,690,000 positions) and 457 state buffers: a base a seat and a
+    /// pooled margin of 328, one per 8,192 positions. The margin's floor of 32
+    /// alone would leave a cache of about 3,410,000 positions 32 snapshots to
+    /// continue conversations from. The 133.1 GiB of request slots and a
+    /// 112 GiB host tier fit a 256 GiB VM.
     #[test]
-    fn qwen4_fits_one_b200_at_64_seats() {
+    fn qwen4_fits_one_b200_at_128_seats() {
         use crate::architecture::Architecture;
         let shape = Architecture::Qwen4Moe35BA3B.shape();
         let dims = shape.sparse_moe.unwrap();
         let sizing = Sizing {
             kv_block_size: 16,
-            max_model_len: 262_144,
-            max_seqs: 64,
+            max_model_len: 1_048_576,
+            max_seqs: 128,
             max_batched_tokens: 2048,
-            max_prefill_chunk: 256,
+            max_prefill_chunk: 512,
             draft_tokens: 3,
-            max_requests: 64,
+            max_requests: 128,
         };
         let block = sparse_moe_kv_block_bytes(&dims, &sizing);
         assert_eq!(block, 433_152);
         assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 84_679_680);
         assert_eq!(sparse_moe_pad_blocks(&sizing), 1);
         let reserve = cuda_device_reserve_bytes(shape, &sizing);
-        assert_eq!(reserve / 100_000_000, 180, "{reserve}");
+        assert_eq!(reserve / 100_000_000, 277, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
-        assert_eq!(scratch / 100_000_000, 81, "{scratch}");
+        assert_eq!(scratch / 100_000_000, 120, "{scratch}");
         // Every file of the repository at its revision.
         let pack = 60_201_793_333;
-        let budget = 104u64 << 30;
+        let budget = 96u64 << 30;
         let (blocks, states) = sparse_moe_device_pools(&dims, &sizing, budget).unwrap();
-        assert_eq!((blocks, states), (190_975, 437));
-        assert_eq!(states, 1 + 64 + blocks * 16 / 8192);
+        assert_eq!((blocks, states), (168_138, 457));
+        assert_eq!(states, 1 + 128 + blocks * 16 / 8192);
         assert!(sparse_moe_pools_bytes(&dims, &sizing, blocks) <= budget);
         assert!(sparse_moe_pools_bytes(&dims, &sizing, blocks + 1) > budget);
-        // The seats' floor alone: 81 buffers beside about 3.9 M positions.
-        assert_eq!(sparse_moe_state_buffers(&sizing, 0), 81);
-        let floor = (budget - 81 * dims.state_image_bytes()) / block - 1;
-        assert_eq!(floor * 16 / 100_000, 39, "{floor}");
+        // The seats' floor alone: 161 buffers beside about 3.4 M positions.
+        assert_eq!(sparse_moe_state_buffers(&sizing, 0), 161);
+        let floor = (budget - 161 * dims.state_image_bytes()) / block - 1;
+        assert_eq!(floor * 16 / 100_000, 34, "{floor}");
         assert!(budget >= cuda_kv_min_bytes(shape, &sizing, &DS_CACHE));
         let check = |budget: u64, host: u64, memory: u64, gpu: &SupportedGpu| {
             check_resources(
@@ -2855,16 +2856,16 @@ mod tests {
             )
         };
         let tier = 112u64 << 30;
-        check(budget, tier, 196_608, &SupportedGpu::B200).unwrap();
-        // The tier does not fit a 128 GiB VM.
-        let err = check(budget, tier, 131_072, &SupportedGpu::B200).unwrap_err();
+        check(budget, tier, 262_144, &SupportedGpu::B200).unwrap();
+        // The slots and the tier do not fit a 192 GiB VM.
+        let err = check(budget, tier, 196_608, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("(memory)"), "{err}");
-        // What the B200 leaves is under 2.4 GB more.
+        // What the B200 leaves is under 1.3 GB more.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
-        assert!(room - budget < 2_400_000_000, "{room}");
-        let err = check(room + 1, 0, 196_608, &SupportedGpu::B200).unwrap_err();
+        assert!(room - budget < 1_300_000_000, "{room}");
+        let err = check(room + 1, 0, 262_144, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("NVIDIA B200"), "{err}");
-        check(room + 1, 0, 196_608, &SupportedGpu::B300).unwrap();
+        check(room + 1, 0, 262_144, &SupportedGpu::B300).unwrap();
     }
 
     /// The published text-only pack, bounded: the shards and files of the

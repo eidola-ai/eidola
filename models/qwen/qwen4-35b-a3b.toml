@@ -199,7 +199,7 @@ size = 7334
 sha256 = "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
 
 [capabilities]
-context_length = 262144
+context_length = 1048576
 tool_calling = true
 reasoning = true
 input_modalities = ["text"]
@@ -207,7 +207,6 @@ output_modalities = ["text"]
 max_output_tokens = 65536
 output_budget_class = "reasoning"
 
-# Provisional: a placeholder until the price is set.
 [price]
 input_per_m = 0.06
 output_per_m = 0.36
