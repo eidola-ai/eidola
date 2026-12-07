@@ -35,7 +35,9 @@
 //! parses and preparations exist at once, and every other admitted request holds only
 //! what a prepared request keeps (`eidola_common::engine_deployment::live_request_bytes`).
 //! A request waits for a preparation slot holding only its permit and its connection, so
-//! the waiters are bounded by the admission bound.
+//! the waiters are bounded by the admission bound; a body that has not arrived within
+//! [`BODY_READ_DEADLINE`] of its slot is refused, so a stalled upload holds a slot for
+//! that long at most.
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -103,6 +105,8 @@ pub struct AppState {
     /// The preparation slots: requests whose body is being read or parsed, or whose
     /// prompt is being rendered and tokenized (module docs).
     pub preparing: Arc<tokio::sync::Semaphore>,
+    /// How long a body may take to arrive once its preparation slot is held.
+    pub body_read_deadline: std::time::Duration,
     /// Requests refused `overloaded` (no admission permit free), since boot.
     pub overloaded: AtomicU64,
     /// Requests answered with `engine_unavailable` or an internal error before any
@@ -129,6 +133,12 @@ impl AppState {
 /// it cuts off a reader that has stopped (`worker::EVENT_BUFFER`). One event larger than
 /// this on its own is still taken, and cut across frames.
 pub const STREAM_BACKLOG_BYTES: usize = 1 << 20;
+
+/// How long a request's body may take to arrive once it holds a preparation slot. The
+/// gateway forwards a body it already holds whole, so a legitimate one arrives in well
+/// under this; an upload that stalls past it is refused as a broken upload (400) and
+/// gives its slot to the requests waiting for one.
+pub const BODY_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The node's router, every response shaped ([`shape_response`]).
 pub fn router(state: Arc<AppState>) -> Router {
@@ -292,15 +302,20 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
     // that failed to arrive whole (a broken upload: 400).
     let mut request = request;
     axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES).apply(&mut request);
-    let body = axum::body::Bytes::from_request(request, &())
-        .await
-        .map_err(|rejection| {
-            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                ApiError::PayloadTooLarge
-            } else {
-                ApiError::invalid("the request body could not be read")
-            }
-        })?;
+    // A body that has not arrived by the deadline is a broken upload too.
+    let body = tokio::time::timeout(
+        state.body_read_deadline,
+        axum::body::Bytes::from_request(request, &()),
+    )
+    .await
+    .map_err(|_| ApiError::invalid("the request body could not be read"))?
+    .map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::PayloadTooLarge
+        } else {
+            ApiError::invalid("the request body could not be read")
+        }
+    })?;
     // Parsing a dense body takes long enough to stall the runtime's workers (and with
     // them every stream's tick), so it runs on the blocking pool. The preparation slot
     // goes with the body and its parses and comes back with the result: a handler dropped

@@ -148,6 +148,7 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
         engine: handle.clone(),
         admission: admission.clone(),
         preparing: preparing.clone(),
+        body_read_deadline: eidola_server_engine::http::BODY_READ_DEADLINE,
         overloaded: Default::default(),
         failed: Default::default(),
         streams_failed: Default::default(),

@@ -1285,6 +1285,56 @@ async fn reading_bodies_is_bounded_by_the_preparation_slots() {
     drop(stalled);
 }
 
+/// An upload that stalls past the body-read deadline gives its preparation slot back:
+/// with every slot held by a stalled upload, a complete request waits, and is served once
+/// the deadline has refused them.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_uploads_are_refused_at_the_deadline() {
+    use eidola_common::engine_deployment::PREPARATION_SLOTS;
+    use std::io::{Read, Write};
+    let slots = PREPARATION_SLOTS as usize;
+    let mut map = common::env_map();
+    map.insert(env::MAX_REQUESTS, (slots + 1).to_string());
+    let mut config = common::config_from(&map).unwrap();
+    config.body_read_deadline = Duration::from_millis(500);
+    let node =
+        TestNode::serve(eidola_server_engine::start(config, common::loaded()).unwrap()).await;
+    let addr = node.base.strip_prefix("http://").unwrap();
+    let stalled: Vec<_> = (0..slots)
+        .map(|_| {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {TOKEN}\r\n\
+                 x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
+                 content-length: 1000000\r\n\r\n{{\"model\":",
+                weights_hash()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    while node.preparing.available_permits() != 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the uploads took every slot"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (status, _) =
+        tokio::time::timeout(Duration::from_secs(30), node.chat_json(&request("hi", 1)))
+            .await
+            .expect("the waiting request was served once the stalled uploads were refused");
+    assert_eq!(status, 200);
+    // Each stalled upload was answered: a broken upload.
+    for mut s in stalled {
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"HTTP/1.1 400");
+    }
+}
+
 /// Admitted requests past the preparation slots hold no slot once prepared: with one
 /// seat, every admitted request but one waits in the engine, and every slot is free.
 #[tokio::test(flavor = "multi_thread")]
