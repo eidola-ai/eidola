@@ -27,6 +27,7 @@ fn expanded_words_peak() {
         ("deepseek", common::deepseek_loaded),
         ("qwen", common::qwen_loaded),
         ("qwen35", common::qwen35_loaded),
+        ("qwen4", common::qwen4_loaded),
     ] {
         let model = load();
         for size in [
@@ -115,6 +116,7 @@ fn preparation_peaks(sizes: &[usize], fixed_token_bytes: u64) {
         ("deepseek", common::deepseek_loaded),
         ("qwen", common::qwen_loaded),
         ("qwen35", common::qwen35_loaded),
+        ("qwen4", common::qwen4_loaded),
     ] {
         let model = load();
         for &size in sizes {
@@ -184,6 +186,14 @@ fn preparation_peaks(sizes: &[usize], fixed_token_bytes: u64) {
                             Err(eidola_server_engine::error::ApiError::ContextLengthExceeded(
                                 _,
                             )) => "window".into(),
+                            // Qwen4's pre-tokenizer gives up on a long enough run of
+                            // whitespace, and the request is refused; what it held to
+                            // get there is measured all the same.
+                            Err(eidola_server_engine::error::ApiError::InvalidRequest(m))
+                                if name == "qwen4" && m.contains("did not cover the text") =>
+                            {
+                                "refused".into()
+                            }
                             Err(e) => panic!("{e:?}"),
                         };
                         let shape = if fitting {
@@ -213,6 +223,7 @@ fn rendered_data_peak() {
         ("deepseek", common::deepseek_loaded),
         ("qwen", common::qwen_loaded),
         ("qwen35", common::qwen35_loaded),
+        ("qwen4", common::qwen4_loaded),
     ] {
         let model = load();
         for size in [
@@ -304,11 +315,18 @@ fn rendered_data_peak() {
                 let budget = ordered_tree_bytes(size as u64, values as u64)
                     + size as u64 * PREPARED_PER_BODY_BYTE;
                 assert!(
-                    matches!(
-                        &result,
+                    match &result {
                         Ok(_)
-                            | Err(eidola_server_engine::error::ApiError::ContextLengthExceeded(_))
-                    ),
+                        | Err(eidola_server_engine::error::ApiError::ContextLengthExceeded(_)) => {
+                            true
+                        }
+                        // As in `preparation_peaks`: Qwen4's pre-tokenizer refuses a long
+                        // enough whitespace run.
+                        Err(eidola_server_engine::error::ApiError::InvalidRequest(m)) => {
+                            name == "qwen4" && m.contains("did not cover the text")
+                        }
+                        Err(_) => false,
+                    },
                     "{name}/{shape}: {:?}",
                     result.as_ref().err()
                 );
