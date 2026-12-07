@@ -632,7 +632,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 14 + 10 + 8 + 3 + 4);
+    assert_eq!(waiting, 14 + 10 + 8 + 3 + 8);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -831,8 +831,12 @@ fn the_deltanet_step_is_exact_and_waits() {
             [
                 "eidola_qwen4_dn_in",
                 "eidola_qwen4_dn_in_fast",
+                "eidola_qwen4_dn_in_vec",
+                "eidola_qwen4_dn_in_vec_fast",
                 "eidola_qwen4_dn_out",
-                "eidola_qwen4_dn_out_fast"
+                "eidola_qwen4_dn_out_fast",
+                "eidola_qwen4_dn_out_vec",
+                "eidola_qwen4_dn_out_vec_fast"
             ],
             "{arch}"
         );

@@ -62,7 +62,9 @@ pub enum Call {
 /// A form of the residual combine and norm (`eidola_qwen4_mix_in*`) and of the MoE
 /// finalize (`eidola_qwen4_moe_finalize*`): a block a (row, stream) or a cluster a row
 /// (`Block`), the many-row form (`Rows`), a block a row eight elements a thread (`Vec`,
-/// the executor's).
+/// the executor's). For the DeltaNet's step around its recurrence (`eidola_qwen4_dn_in*`,
+/// `eidola_qwen4_dn_out*`) `Vec` is the vector form and either other the form a block a
+/// (position, key head) and a warp a (row, head).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowForm {
     Block,
@@ -100,7 +102,9 @@ impl Call {
             Call::MixerUp(p) => k::mixer_up_grid(p),
             Call::DnNorm(p) => k::dn_norm_grid(p),
             Call::DnWiden(p) => k::dn_widen_grid(p),
+            Call::DnIn(p) if form == RowForm::Vec => k::dn_in_vec_grid(p),
             Call::DnIn(p) => k::dn_in_grid(p),
+            Call::DnOut(p) if form == RowForm::Vec => k::dn_out_vec_grid(p),
             Call::DnOut(p) => k::dn_out_grid(p),
             Call::DnRec(p) => dn_rec_grid(p),
             Call::Route(p) => k::route_grid(p),
@@ -143,7 +147,9 @@ impl Call {
             Call::MixerUp(x) => ("qwen4_host_mixer_up", p(x)),
             Call::DnNorm(x) => ("qwen4_host_dn_norm", p(x)),
             Call::DnWiden(x) => ("qwen4_host_dn_widen", p(x)),
+            Call::DnIn(x) if form == RowForm::Vec => ("qwen4_host_dn_in_vec", p(x)),
             Call::DnIn(x) => ("qwen4_host_dn_in", p(x)),
+            Call::DnOut(x) if form == RowForm::Vec => ("qwen4_host_dn_out_vec", p(x)),
             Call::DnOut(x) => ("qwen4_host_dn_out", p(x)),
             Call::DnRec(x) => ("qwen4_host_dn_rec", p(x)),
             Call::Route(x) => ("qwen4_host_route", p(x)),
@@ -730,6 +736,8 @@ pub struct Ops {
     pub mix_in_form: Option<RowForm>,
     /// The MoE finalize's form, or the executor's (`None`).
     pub finalize_form: Option<RowForm>,
+    /// The DeltaNet step's forms around its recurrence, or the executor's (`None`).
+    pub dn_form: Option<RowForm>,
     /// The indexer's scores' form: 16 lanes a group (`Some(false)`), a thread a group
     /// (`Some(true)`), or the executor's choice by rows.
     pub score_groups: Option<bool>,
@@ -752,6 +760,7 @@ impl Ops {
             fast: false,
             mix_in_form: None,
             finalize_form: None,
+            dn_form: None,
             score_groups: None,
             ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
             moe: Qwen4Moe::from_module(module(Qwen4Moe::IMAGE)).unwrap(),
@@ -790,10 +799,22 @@ impl Ops {
                 Call::DnNorm(p) if f => o.dn_norm_fast(gpu, p),
                 Call::DnNorm(p) => o.dn_norm(gpu, p),
                 Call::DnWiden(p) => o.dn_widen(gpu, p),
-                Call::DnIn(p) if f => self.dn.dn_in_fast(gpu, p),
-                Call::DnIn(p) => self.dn.dn_in(gpu, p),
-                Call::DnOut(p) if f => self.dn.dn_out_fast(gpu, p),
-                Call::DnOut(p) => self.dn.dn_out(gpu, p),
+                Call::DnIn(p) => match (self.dn_form, f) {
+                    (None, true) => self.dn.dn_in_fast(gpu, p),
+                    (None, false) => self.dn.dn_in(gpu, p),
+                    (Some(RowForm::Vec), true) => self.dn.dn_in_vec_fast(gpu, p),
+                    (Some(RowForm::Vec), false) => self.dn.dn_in_vec(gpu, p),
+                    (Some(_), true) => self.dn.dn_in_heads_fast(gpu, p),
+                    (Some(_), false) => self.dn.dn_in_heads(gpu, p),
+                },
+                Call::DnOut(p) => match (self.dn_form, f) {
+                    (None, true) => self.dn.dn_out_fast(gpu, p),
+                    (None, false) => self.dn.dn_out(gpu, p),
+                    (Some(RowForm::Vec), true) => self.dn.dn_out_vec_fast(gpu, p),
+                    (Some(RowForm::Vec), false) => self.dn.dn_out_vec(gpu, p),
+                    (Some(_), true) => self.dn.dn_out_warps_fast(gpu, p),
+                    (Some(_), false) => self.dn.dn_out_warps(gpu, p),
+                },
                 Call::DnRec(p) => self.dn_rec.rec(gpu, p),
                 Call::Route(p) => e.route(gpu, p),
                 Call::QuantGather(p) => e.quant_gather(gpu, p),

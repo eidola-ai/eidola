@@ -87,18 +87,18 @@ impl Qwen4Kernels for HostDevice {
         self.run("qwen4_dn_norm", p, dn_norm_grid(p))
     }
     unsafe fn q4_dn_in(&self, p: &DnInParams) -> Result<()> {
-        let grid = dn_in_grid(p);
+        let grid = dn_in_vec_grid(p);
         if matches!(grid, Ok([0, _, _])) {
             return Ok(());
         }
-        self.run("qwen4_dn_in", p, grid)
+        self.run("qwen4_dn_in_vec", p, grid)
     }
     unsafe fn q4_dn_out(&self, p: &DnOutParams) -> Result<()> {
-        let grid = dn_out_grid(p);
+        let grid = dn_out_vec_grid(p);
         if matches!(grid, Ok([0, _, _])) {
             return Ok(());
         }
-        self.run("qwen4_dn_out", p, grid)
+        self.run("qwen4_dn_out_vec", p, grid)
     }
     unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()> {
         if p.seq_count == 0 {

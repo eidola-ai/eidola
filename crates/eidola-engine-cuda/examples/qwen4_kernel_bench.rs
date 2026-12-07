@@ -46,7 +46,7 @@
 //!   and as two) at 1 to 8 rows: each kernel with more than one form, and the mixer's
 //!   element-wise kernels around them ([`row_forms`]);
 //! - `q4_dn_in`, `q4_dn_out`: one DeltaNet layer's work before and after its recurrence,
-//!   in each profile's form, at 1, 2, 4, 8, 16, 64 and 256 decode rows, one row of four
+//!   in each profile's form, a block a key head (`heads`) and the vector form, at 1, 2, 4, 8, 16, 64 and 256 decode rows, one row of four
 //!   positions (a drafted step's verify), 64 rows of four positions, and a 2,048-token
 //!   step's eight prefill runs of 256 ([`dn_steps`]);
 //! - `q4_mixer_up`: a mixer's activations, up projection and block input at 1, 2, 4 and
@@ -1333,8 +1333,9 @@ fn mixer_up(dir: &KernelDir, it: u32) {
 /// positions each, every row's three convolution history rows from a state image and
 /// its new rows from the projection's BF16 output (12,352 wide), staged and prepared by
 /// `q4_dn_in`; then `q4_dn_out`'s gated norm of every new position (no state is kept, so
-/// no copies). Each form launched from its module (`"form"`: `exact`, `fast`), 20
-/// launches a replayed graph, the status checked after.
+/// no copies). Each form launched from its module (`"kernel"`: `heads`, a block a
+/// (position, key head) and a warp a (row, head), or `vec`, the vector forms; `"form"`:
+/// `exact`, `fast`), 20 launches a replayed graph, the status checked after.
 fn dn_steps(dir: &KernelDir, it: u32) {
     let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
         .unwrap_or_else(|e| fail(e));
@@ -1483,23 +1484,30 @@ fn dn_steps(dir: &KernelDir, it: u32) {
             o_rows: a.put(&bytes_of(&identity)),
             o_count: t64,
         };
-        for form in ["exact", "fast"] {
-            let fast = form == "fast";
+        for (kernel, form) in [
+            ("heads", "exact"),
+            ("heads", "fast"),
+            ("vec", "exact"),
+            ("vec", "fast"),
+        ] {
+            let (fast, vec) = (form == "fast", kernel == "vec");
             // SAFETY: every array above at its step's counts; every item names a row of
             // its buffer.
             let us_in = replayed(&q4, it, 20, &mut |_| unsafe {
-                ok(if fast {
-                    dn.dn_in_fast(gpu, &p_in)
-                } else {
-                    dn.dn_in(gpu, &p_in)
+                ok(match (vec, fast) {
+                    (false, false) => dn.dn_in_heads(gpu, &p_in),
+                    (false, true) => dn.dn_in_heads_fast(gpu, &p_in),
+                    (true, false) => dn.dn_in_vec(gpu, &p_in),
+                    (true, true) => dn.dn_in_vec_fast(gpu, &p_in),
                 });
             });
             // SAFETY: as above; `o_rows` names rows of `o`.
             let us_out = replayed(&q4, it, 20, &mut |_| unsafe {
-                ok(if fast {
-                    dn.dn_out_fast(gpu, &p_out)
-                } else {
-                    dn.dn_out(gpu, &p_out)
+                ok(match (vec, fast) {
+                    (false, false) => dn.dn_out_warps(gpu, &p_out),
+                    (false, true) => dn.dn_out_warps_fast(gpu, &p_out),
+                    (true, false) => dn.dn_out_vec(gpu, &p_out),
+                    (true, true) => dn.dn_out_vec_fast(gpu, &p_out),
                 });
             });
             let mut st = [0u8; 4];
@@ -1510,7 +1518,7 @@ fn dn_steps(dir: &KernelDir, it: u32) {
             }
             for (bench, us) in [("q4_dn_in", us_in), ("q4_dn_out", us_out)] {
                 println!(
-                    "{{\"bench\":\"{bench}\",\"form\":\"{form}\",\"runs\":{runs},\"positions\":{n},\"rows\":{t},\"us\":{us:.2}}}"
+                    "{{\"bench\":\"{bench}\",\"kernel\":\"{kernel}\",\"form\":\"{form}\",\"runs\":{runs},\"positions\":{n},\"rows\":{t},\"us\":{us:.2}}}"
                 );
             }
         }

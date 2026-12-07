@@ -1330,6 +1330,44 @@ pub fn dn_in_grid(p: &DnInParams) -> Result<[u32; 3]> {
     Ok([x, 1, 1])
 }
 
+/// Key heads a block of the DeltaNet's vector form before its recurrence prepares
+/// (`kDnVecKeyHeads`), and value heads a norm block of its form after normalises
+/// (`kDnVecNormHeads`).
+pub const DN_VEC_KEY_HEADS: u32 = 4;
+pub const DN_VEC_NORM_HEADS: u32 = 8;
+
+/// `eidola_qwen4_dn_in_vec`'s grid: a block a (position, [`DN_VEC_KEY_HEADS`] key heads),
+/// then a block an item of `conv` and of `ab`, each of [`VEC_THREADS`].
+pub fn dn_in_vec_grid(p: &DnInParams) -> Result<[u32; 3]> {
+    dn_in_grid(p)?;
+    let q = &p.prep;
+    let blocks = u64::from(q.positions) * u64::from(q.k_heads.div_ceil(DN_VEC_KEY_HEADS))
+        + u64::from(p.conv.g.items)
+        + u64::from(p.ab.g.items);
+    let x = u32::try_from(blocks)
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("dn in: blocks"))?;
+    Ok([x, 1, 1])
+}
+
+/// `eidola_qwen4_dn_out_vec`'s grid: a block an item of `copy`'s groups, then a block an
+/// (output row, [`DN_VEC_NORM_HEADS`] value heads), each of [`VEC_THREADS`].
+pub fn dn_out_vec_grid(p: &DnOutParams) -> Result<[u32; 3]> {
+    dn_out_grid(p)?;
+    let c = &p.copy;
+    let mut blocks: u64 = c.group[..c.groups as usize]
+        .iter()
+        .map(|g| u64::from(g.items))
+        .sum();
+    blocks += u64::from(p.norm.rows) * u64::from(p.norm.v_heads.div_ceil(DN_VEC_NORM_HEADS));
+    let x = u32::try_from(blocks)
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("dn out: blocks"))?;
+    Ok([x, 1, 1])
+}
+
 /// `eidola_qwen4_dn_out`'s grid: a block an item of `copy`'s groups, then the gated
 /// norm's blocks (none at no rows).
 pub fn dn_out_grid(p: &DnOutParams) -> Result<[u32; 3]> {
@@ -1369,6 +1407,10 @@ pub struct Qwen4Dn {
     dn_in_fast: Kernel,
     dn_out: Kernel,
     dn_out_fast: Kernel,
+    dn_in_vec: Kernel,
+    dn_in_vec_fast: Kernel,
+    dn_out_vec: Kernel,
+    dn_out_vec_fast: Kernel,
 }
 
 impl Qwen4Dn {
@@ -1387,6 +1429,15 @@ impl Qwen4Dn {
             dn_in_fast: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_fast", BLOCK_THREADS)?,
             dn_out: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out", BLOCK_THREADS)?,
             dn_out_fast: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out_fast", BLOCK_THREADS)?,
+            dn_in_vec: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_vec", VEC_THREADS)?,
+            dn_in_vec_fast: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_vec_fast", VEC_THREADS)?,
+            dn_out_vec: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out_vec", VEC_THREADS)?,
+            dn_out_vec_fast: bound::<DnOutParams>(
+                &m,
+                i,
+                "eidola_qwen4_dn_out_vec_fast",
+                VEC_THREADS,
+            )?,
             _module: m,
         })
     }
@@ -1394,17 +1445,74 @@ impl Qwen4Dn {
 
 impl Qwen4Dn {
     launcher!(
-        /// The staged rows and per-position values before the recurrence.
-        dn_in, dn_in, DnInParams, dn_in_grid, |_| 1);
+        /// The staged rows and per-position values before the recurrence, a block a
+        /// (position, key head).
+        dn_in_heads, dn_in, DnInParams, dn_in_grid, |_| 1);
     launcher!(
-        /// [`Qwen4Dn::dn_in`] with the f32 path.
-        dn_in_fast, dn_in_fast, DnInParams, dn_in_grid, |_| 1);
+        /// [`Qwen4Dn::dn_in_heads`] with the f32 path.
+        dn_in_heads_fast, dn_in_fast, DnInParams, dn_in_grid, |_| 1);
     launcher!(
-        /// The copies and gated norm after the recurrence.
-        dn_out, dn_out, DnOutParams, dn_out_grid, |_| 1);
+        /// The copies and gated norm after the recurrence, a warp a (row, head).
+        dn_out_warps, dn_out, DnOutParams, dn_out_grid, |_| 1);
     launcher!(
-        /// [`Qwen4Dn::dn_out`] with the f32 path.
-        dn_out_fast, dn_out_fast, DnOutParams, dn_out_grid, |_| 1);
+        /// [`Qwen4Dn::dn_out_warps`] with the f32 path.
+        dn_out_warps_fast, dn_out_fast, DnOutParams, dn_out_grid, |_| 1);
+    launcher!(
+        /// [`Qwen4Dn::dn_in_heads`]'s bits, a block a (position, four key heads), eight
+        /// channels a thread.
+        dn_in_vec, dn_in_vec, DnInParams, dn_in_vec_grid, |_| 1);
+    launcher!(
+        /// [`Qwen4Dn::dn_in_vec`] with the f32 path.
+        dn_in_vec_fast, dn_in_vec_fast, DnInParams, dn_in_vec_grid, |_| 1);
+    launcher!(
+        /// [`Qwen4Dn::dn_out_warps`]' bits, a block an (output row, eight value heads),
+        /// four values a thread.
+        dn_out_vec, dn_out_vec, DnOutParams, dn_out_vec_grid, |_| 1);
+    launcher!(
+        /// [`Qwen4Dn::dn_out_vec`] with the f32 path.
+        dn_out_vec_fast, dn_out_vec_fast, DnOutParams, dn_out_vec_grid, |_| 1);
+
+    /// The staged rows and per-position values before the recurrence in the executor's
+    /// form: the vector form.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_in_heads`]'.
+    pub unsafe fn dn_in(&self, gpu: &Gpu, p: &DnInParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.dn_in_vec(gpu, p) }
+    }
+
+    /// [`Qwen4Dn::dn_in`] with the f32 path.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_in_heads`]'.
+    pub unsafe fn dn_in_fast(&self, gpu: &Gpu, p: &DnInParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.dn_in_vec_fast(gpu, p) }
+    }
+
+    /// The copies and gated norm after the recurrence in the executor's form: the vector
+    /// form.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_out_warps`]'.
+    pub unsafe fn dn_out(&self, gpu: &Gpu, p: &DnOutParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.dn_out_vec(gpu, p) }
+    }
+
+    /// [`Qwen4Dn::dn_out`] with the f32 path.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_out_warps`]'.
+    pub unsafe fn dn_out_fast(&self, gpu: &Gpu, p: &DnOutParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.dn_out_vec_fast(gpu, p) }
+    }
 }
 
 /// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), its

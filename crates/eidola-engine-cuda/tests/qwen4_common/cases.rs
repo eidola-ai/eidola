@@ -3031,12 +3031,15 @@ fn attend_refused(g: &mut Lcg) -> Job {
 
 // ---- the DeltaNet's step around its recurrence ----
 
-/// The DeltaNet step's widths: key heads of 128, value heads of `v_dim`.
+/// The DeltaNet step's widths: key heads of 128, value heads of `v_dim`; `proj_pad`
+/// values end a projection row after its gates (5 leaves the rows off 16-byte words, 0
+/// keeps them on them when the rest is a multiple of 8).
 #[derive(Clone, Copy, Debug)]
 pub struct DnShape {
     pub k_heads: usize,
     pub v_heads: usize,
     pub v_dim: usize,
+    pub proj_pad: usize,
 }
 
 impl DnShape {
@@ -3054,7 +3057,7 @@ impl DnShape {
     }
     /// The projection's row: the new rows (`cd`), `z` (`vdim`), the gates, and a few more.
     fn proj(&self) -> usize {
-        self.cd() + self.vdim() + self.ab() + 5
+        self.cd() + self.vdim() + self.ab() + self.proj_pad
     }
 }
 
@@ -3658,16 +3661,31 @@ pub fn dn_step(g: &mut Lcg) -> Vec<Job> {
         k_heads: 2,
         v_heads: 4,
         v_dim: 16,
+        proj_pad: 5,
     };
     let odd = DnShape {
         k_heads: 1,
         v_heads: 3,
         v_dim: 100,
+        proj_pad: 5,
     };
     let model = DnShape {
         k_heads: 16,
         v_heads: 32,
         v_dim: 128,
+        proj_pad: 5,
+    };
+    // The vector forms' 16-byte paths: rows on whole words.
+    let model_words = DnShape {
+        proj_pad: 0,
+        ..model
+    };
+    // Six key heads and twelve value heads: a short last block in each vector form.
+    let six = DnShape {
+        k_heads: 6,
+        v_heads: 12,
+        v_dim: 16,
+        proj_pad: 0,
     };
     let runs = dn_runs();
     vec![
@@ -3675,10 +3693,14 @@ pub fn dn_step(g: &mut Lcg) -> Vec<Job> {
         dn_in(g, small, &runs, 5, None),
         dn_in(g, odd, &runs, 2, None),
         dn_in(g, model, &runs[..2], 1, None),
+        dn_in(g, model_words, &runs[..2], 0, None),
+        dn_in(g, six, &runs, 0, None),
         dn_in(g, small, &runs, 0, Some(7)),
         dn_out(g, small, 5, false),
         dn_out(g, odd, 3, false),
         dn_out(g, model, 2, false),
+        dn_out(g, model_words, 3, false),
+        dn_out(g, six, 4, false),
         dn_out(g, small, 4, true),
     ]
 }
@@ -3711,6 +3733,7 @@ pub fn dn_chain(g: &mut Lcg) -> Job {
         k_heads: 2,
         v_heads: 4,
         v_dim: 128,
+        proj_pad: 0,
     };
     let runs = vec![
         DnRun {

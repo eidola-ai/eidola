@@ -201,6 +201,32 @@ fn the_finalize_forms_equal_the_host() {
     }
 }
 
+/// The DeltaNet step's forms around its recurrence on the device, the exact and the fast
+/// entries: a block a (position, key head) and a warp a (row, head), and the vector forms
+/// (the executor's), each over every case of the step against the reference.
+#[test]
+fn the_deltanet_forms_equal_the_reference() {
+    let Some(su) = setup("the_deltanet_forms_equal_the_reference") else {
+        return;
+    };
+    let jobs = cases::dn_step(&mut Lcg(0xd6));
+    for &arch in &su.archs {
+        let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+        for form in [RowForm::Block, RowForm::Vec] {
+            for fast in [false, true] {
+                ops.dn_form = Some(form);
+                ops.fast = fast;
+                run_on_device(&su.gpu, &ops, &jobs);
+                println!(
+                    "{arch:?} fast {fast}, {form:?} form: {} DeltaNet step jobs match",
+                    jobs.len()
+                );
+            }
+        }
+    }
+    println!("every DeltaNet step form equals the reference");
+}
+
 /// The DeltaNet's step around its recurrence on one stream (`cases::dn_chain`):
 /// `eidola_qwen4_dn_in`, the fast recurrence and `eidola_qwen4_dn_out`, each a
 /// programmatic dependent launch, over runs whose live and tail rows the step reads and

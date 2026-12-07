@@ -299,6 +299,34 @@ void qwen4_host_dn_out(const Qw4DnOutParams* p, uint32_t gx, uint32_t) {
   }
 }
 
+// `eidola_qwen4_dn_in_vec`'s entry: every prep block before any copy block, as
+// `qwen4_host_dn_in`.
+void qwen4_host_dn_in_vec(const Qw4DnInParams* p, uint32_t gx, uint32_t) {
+  const ds::Par par{q4k::kDnVecThreads, true};
+  const uint32_t prep = q4k::dn_in_vec_prep_blocks(*p);
+  auto sh = std::make_unique<q4k::DnInVecShared>();
+  for (uint32_t x = prep < gx ? prep : gx; x-- > 0;) {
+    garbage(sh.get());
+    q4k::dn_in_vec_block<false>(*p, x, par, *sh);
+  }
+  for (uint32_t x = gx; x-- > prep;) q4k::dn_in_vec_copy(*p, x - prep, par);
+}
+
+// `eidola_qwen4_dn_out_vec`'s entry: its copy blocks, then its norm blocks.
+void qwen4_host_dn_out_vec(const Qw4DnOutParams* p, uint32_t gx, uint32_t) {
+  const ds::Par par{q4k::kDnVecThreads, true};
+  const uint32_t copies = q4k::dn_out_copy_blocks(*p);
+  auto sh = std::make_unique<q4k::DnOutVecShared>();
+  for (uint32_t x = gx; x-- > 0;) {
+    if (x < copies) {
+      q4k::dn_out_vec_copy(*p, x, par);
+      continue;
+    }
+    garbage(sh.get());
+    q4k::dn_out_vec_norm<false>(*p, x - copies, par, *sh);
+  }
+}
+
 void qwen4_host_route(const Qw4RouteParams* p, uint32_t gx, uint32_t) {
   auto sh = std::make_unique<q4k::RouteShared>();
   const ds::Par par{q4k::kRouteThreads, true};

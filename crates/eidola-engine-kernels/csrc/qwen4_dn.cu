@@ -15,6 +15,12 @@
 // - `eidola_qwen4_dn_out`: a block an item of `copy`'s groups in order, then
 //   ⌈rows · v_heads / 4⌉ blocks of the gated norm, a warp a (row, head)
 //   numbered row by row.
+// - `eidola_qwen4_dn_in_vec`: blocks of `q4k::kDnVecThreads`, positions ·
+//   ⌈k_heads / 4⌉ of the per-position values, (position, four key heads)
+//   position by position, then a block an item of `conv`, then of `ab`.
+// - `eidola_qwen4_dn_out_vec`: blocks of `q4k::kDnVecThreads`, an item of
+//   `copy`'s groups in order, then rows · ⌈v_heads / 8⌉ of the gated norm,
+//   (row, eight value heads) row by row.
 //
 // The `_fast` entries are their namesakes with the logistic functions' f32
 // path (`sigmoid_r` in `qwen4_ops.cuh`), for the fast profile.
@@ -78,4 +84,58 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
   dn_out_entry<true>(p);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_dn_out_fast, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4DnOutParams));
+
+template <bool kFast>
+__device__ __forceinline__ void dn_in_vec_entry(const Qw4DnInParams& p) {
+  __shared__ q4k::DnInVecShared sh;
+  const uint32_t prep = q4k::dn_in_vec_prep_blocks(p);
+  if (blockIdx.x < prep) {
+    q4k::dn_in_vec_block<kFast>(p, blockIdx.x, ds::Par{}, sh);
+  } else {
+    q4k::dn_in_vec_copy(p, blockIdx.x - prep, ds::Par{});
+  }
+}
+
+template <bool kFast>
+__device__ __forceinline__ void dn_out_vec_entry(const Qw4DnOutParams& p) {
+  __shared__ q4k::DnOutVecShared sh;
+  const uint32_t copies = q4k::dn_out_copy_blocks(p);
+  if (blockIdx.x < copies) {
+    q4k::dn_out_vec_copy(p, blockIdx.x, ds::Par{});
+    return;
+  }
+  q4k::dn_out_vec_norm<kFast>(p, blockIdx.x - copies, ds::Par{}, sh);
+}
+
+extern "C" __global__ void __launch_bounds__(q4k::kDnVecThreads)
+    eidola_qwen4_dn_in_vec(const __grid_constant__ Qw4DnInParams p) {
+  q4k::pdl_enter();
+  dn_in_vec_entry<false>(p);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_dn_in_vec, q4k::kDnVecThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4DnInParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kDnVecThreads)
+    eidola_qwen4_dn_in_vec_fast(const __grid_constant__ Qw4DnInParams p) {
+  q4k::pdl_enter();
+  dn_in_vec_entry<true>(p);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_dn_in_vec_fast, q4k::kDnVecThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4DnInParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kDnVecThreads)
+    eidola_qwen4_dn_out_vec(const __grid_constant__ Qw4DnOutParams p) {
+  q4k::pdl_enter();
+  dn_out_vec_entry<false>(p);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_dn_out_vec, q4k::kDnVecThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4DnOutParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kDnVecThreads)
+    eidola_qwen4_dn_out_vec_fast(const __grid_constant__ Qw4DnOutParams p) {
+  q4k::pdl_enter();
+  dn_out_vec_entry<true>(p);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_dn_out_vec_fast, q4k::kDnVecThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4DnOutParams));
