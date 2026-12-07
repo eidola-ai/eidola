@@ -22,7 +22,8 @@ pub enum Stage {
     Rows,
     /// The rung, the scratch's reservation and the program's tables.
     Build,
-    /// Tables copied to the device, with any drain the table ring's wrap waits for.
+    /// Tables copied to the device, with any drain the table ring's wrap waits for, and
+    /// the seats' resident tables updated from them.
     Upload,
     /// The program's launches queued, or its graphs replayed (and captured, the first
     /// time).
@@ -60,6 +61,16 @@ impl Stage {
 }
 
 const STAGES: usize = Stage::ALL.len();
+
+/// The idle clock's kind for the time between steps ([`crate::memory::IdleTimes`]); a
+/// stage's kind is its index in [`Stage::ALL`].
+pub const IDLE_BETWEEN: usize = STAGES;
+const _: () = assert!(IDLE_BETWEEN < crate::memory::IDLE_KINDS);
+
+/// The name of idle kind `kind`: its stage's, or `between`.
+pub fn idle_kind_name(kind: usize) -> &'static str {
+    Stage::ALL.get(kind).map_or("between", |s| s.name())
+}
 /// The stages and the step's total.
 const SERIES: usize = STAGES + 1;
 

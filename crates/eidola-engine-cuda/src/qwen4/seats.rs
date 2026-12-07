@@ -201,6 +201,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         if self.seat_tables.dirty.is_empty() {
             return Ok(());
         }
+        let was = self.enter(crate::qwen4::host_times::Stage::Upload);
         let dirty: Vec<_> = std::mem::take(&mut self.seat_tables.dirty)
             .into_iter()
             .collect();
@@ -210,6 +211,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         for part in dirty.chunks(batch) {
             self.flush_part(part, per)?;
         }
+        self.enter(was);
         Ok(())
     }
 

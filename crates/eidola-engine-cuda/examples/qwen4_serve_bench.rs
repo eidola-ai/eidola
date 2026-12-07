@@ -7,7 +7,7 @@
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
 //!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
 //!         [--host-state-buffers N] [--layers N] [--output-spread S] [--overlap on|off]
-//!         [--seats N]
+//!         [--seats N] [--idle-clock on|off]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -53,6 +53,9 @@
 //! every seat's longest sequence (twice in conversations) unless `--kv-blocks`.
 //! `--overlap off` has the CUDA executor build every table of an eager step before its
 //! first launch, rather than launch each pass as its table is built (`on`, the default).
+//! `--idle-clock on` times the device's waits on the host (the executor's idle clock):
+//! each line's `device_idle` is the device's idle time by the host stage it waited on
+//! (and `between`, the engine's time between steps) and `device_idle_ms` their sum.
 //! `--seats N` (by default the highest concurrency, and at least 2) is the sequences a
 //! step may hold, as a node's `MAX_SEQS`: at a concurrency above it the requests past
 //! the seats wait in the engine's queue. Profile, graphs, path, overlap and seats are
@@ -93,13 +96,14 @@ use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
 use eidola_engine::spec::Bucket;
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use eidola_engine_cuda::KernelDir;
+use eidola_engine_cuda::memory::{IDLE_KINDS, IdleTimes};
 use eidola_engine_cuda::mimo::graph::CudaGraphs;
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
 use eidola_engine_cuda::qwen4::executor::{
     DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
 };
-use eidola_engine_cuda::qwen4::host_times::HostTimes;
+use eidola_engine_cuda::qwen4::host_times::{HostTimes, idle_kind_name};
 use eidola_engine_cuda::rungs::DecodeStats;
 use eidola_engine_model::WeightSet;
 use eidola_engine_model::qwen4::{Qwen4Model, Qwen4Weights, config_of};
@@ -624,7 +628,7 @@ fn main() {
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
              [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N] \
-             [--output-spread S] [--overlap on|off] [--seats N]",
+             [--output-spread S] [--overlap on|off] [--seats N] [--idle-clock on|off]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -662,6 +666,11 @@ fn main() {
         "on" => true,
         "off" => false,
         _ => fail("overlap: on or off"),
+    };
+    let idle_clock = match opt.get("idle-clock").map_or("off", String::as_str) {
+        "on" => true,
+        "off" => false,
+        _ => fail("idle-clock: on or off"),
     };
     let prefill_chunk: u32 = opt
         .get("prefill-chunk")
@@ -800,6 +809,7 @@ fn main() {
         let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg).unwrap_or_else(|e| fail(e));
         ex.set_decode_path(path).unwrap_or_else(|e| fail(e));
         ex.set_overlap(overlap);
+        ex.set_idle_clock(idle_clock).unwrap_or_else(|e| fail(e));
         eprintln!(
             "cuda executor ({}, {path:?}), draft {draft}, {num_blocks} KV blocks: loaded in {:.0} s",
             bench.profile.name(),
@@ -809,13 +819,30 @@ fn main() {
         // The timers at the end of the run before: runs follow one another with no step
         // between them.
         let last = std::cell::RefCell::new(HostTimes::default());
+        let last_idle = std::cell::RefCell::new(IdleTimes::default());
         serve(&bench, ex, Qwen4CudaExecutor::decode_stats, |e| {
             let now = e.host_times().clone();
             let run = now.since(&last.replace(now.clone()));
+            let idle = e.idle_times();
+            let was = last_idle.replace(idle);
+            let mut by_stage = serde_json::Map::new();
+            let mut idle_ms = 0.0;
+            for k in 0..IDLE_KINDS {
+                #[allow(clippy::cast_precision_loss)]
+                let ms = (idle.ns[k] - was.ns[k]) as f64 / 1e6;
+                idle_ms += ms;
+                by_stage.insert(
+                    idle_kind_name(k).into(),
+                    json!({ "ms": ms, "intervals": idle.intervals[k] - was.intervals[k] }),
+                );
+            }
             json!({
                 "host_cpu": cpu,
                 "host_times": host_times_json(&run),
                 "overlap": if overlap { "on" } else { "off" },
+                "idle_clock": if idle_clock { "on" } else { "off" },
+                "device_idle": by_stage,
+                "device_idle_ms": idle_ms,
                 "graph_captures": e.graph_captures(),
                 "rung_misfits": e.rung_misfits(),
                 "kv_blocks": num_blocks,

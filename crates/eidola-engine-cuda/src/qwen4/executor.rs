@@ -79,12 +79,12 @@ use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model};
 use super::abi::{HIDDEN_MAX, TAPS_MAX};
 use super::cutlass::{bf16_form_in, bf16_kind_in};
 use super::device::Qwen4Device;
-use super::host_times::{HostTimes, Stage};
+use super::host_times::{HostTimes, IDLE_BETWEEN, Stage};
 use super::weights::{Bf16W, BlockW, DevWeights, LayerW, MixerW};
 use crate::deltanet::KEY_DIM;
 pub use crate::live_state::StateStrategy;
 use crate::live_state::{SlotRec, Src, source};
-use crate::memory::Alloc;
+use crate::memory::{Alloc, IdleTimes};
 use crate::mimo::attention::{PassCaps, Reduction};
 use crate::mimo::gemm::{GemmArgs, GemmKind};
 use crate::mimo::graph::PAD_TOKEN;
@@ -292,6 +292,8 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     misfits: u64,
     captures: u64,
     times: HostTimes,
+    /// Whether the device's idle clock runs ([`Self::set_idle_clock`]).
+    idle_clock: bool,
 }
 
 /// A decode rung: its rows and draft width, what it reserves and needs of the scratch
@@ -864,6 +866,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             misfits: 0,
             captures: 0,
             times: HostTimes::default(),
+            idle_clock: false,
         })
         .and_then(|mut ex: Self| {
             ex.init_seat_tables()?;
@@ -1115,8 +1118,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.reserve(&self.need_of(&runs, 0, 0, 0))?;
         self.zero_status()?;
         let (at, words) = self.target_at(&runs, None)?;
+        let was = self.enter(Stage::Launch);
         let tb = self.upload_table(&words)?;
         self.fold_program(&at, tb)?;
+        self.enter(was);
         self.check_status("state save")?;
         self.set_tag(buffer, len)
     }
@@ -1369,10 +1374,55 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.overlap = on;
     }
 
-    fn step(&mut self, step: &StepInput) -> Result<StepOutput> {
+    /// Starts or stops the device's idle clock
+    /// ([`crate::memory::DeviceMemory::idle_from`]), dropping what it timed: while on,
+    /// each step's host stages that queue nothing (and the time between steps) open idle
+    /// intervals, so [`Self::idle_times`] is the device's time waiting on the host, by
+    /// stage ([`super::host_times::idle_kind_name`]). A few events a stage; no launch,
+    /// copy or output depends on it.
+    pub fn set_idle_clock(&mut self, on: bool) -> Result<()> {
+        self.dev.set_idle_clock(on)?;
+        self.idle_clock = on;
+        Ok(())
+    }
+
+    /// What the idle clock has timed.
+    pub fn idle_times(&self) -> IdleTimes {
+        self.dev.idle_times()
+    }
+
+    /// Enters stage `s` of the step, returning the stage it left; with the idle clock on,
+    /// a stage that queues nothing opens an idle interval of its kind, and one that
+    /// queues work closes it.
+    pub(super) fn enter(&mut self, s: Stage) -> Stage {
+        let was = self.times.enter(s);
+        if self.idle_clock {
+            match s {
+                Stage::Upload | Stage::Launch | Stage::Readback => self.dev.idle_to(),
+                _ => self.dev.idle_from(s as usize),
+            }
+        }
+        was
+    }
+
+    fn begin_step(&mut self) {
         self.times.start();
+        if self.idle_clock {
+            self.dev.idle_from(Stage::Maintain as usize);
+        }
+    }
+
+    fn end_step(&mut self, rows: usize) {
+        self.times.finish(rows);
+        if self.idle_clock {
+            self.dev.idle_from(IDLE_BETWEEN);
+        }
+    }
+
+    fn step(&mut self, step: &StepInput) -> Result<StepOutput> {
+        self.begin_step();
         self.maintain(step)?;
-        self.times.enter(Stage::Rows);
+        self.enter(Stage::Rows);
         for u in &step.table_updates {
             assert!(
                 (u.group as usize) < self.pools.kv.len(),
@@ -1426,11 +1476,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         let stride = self.spec.max_draft_tokens + 1;
         if rows.is_empty() {
-            self.times.enter(Stage::Post);
+            self.enter(Stage::Post);
             if std::mem::take(&mut self.had_rows) {
                 self.idle_scrub()?;
             }
-            self.times.finish(0);
+            self.end_step(0);
             return Ok(StepOutput {
                 tokens: Vec::new(),
                 stride,
@@ -1454,7 +1504,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             out.tokens[base..base + toks.len()].copy_from_slice(toks);
             out.num_tokens[i] = n32(toks.len());
             if let Some(l) = out.logits.as_mut() {
-                self.times.enter(Stage::Readback);
+                self.enter(Stage::Readback);
                 let mut v = Vec::new();
                 for &lr in logit_rows {
                     let at = self.s(B::Lt) + (lr as usize * vocab * 4) as u64;
@@ -1462,7 +1512,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     v.push(w.into_iter().map(f32::from_bits).collect());
                 }
                 l.push(v);
-                self.times.enter(Stage::Post);
+                self.enter(Stage::Post);
             }
         }
         for r in &rows {
@@ -1486,7 +1536,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 rec.hiddens = (r.p()..=r.p() + r.k).collect();
             }
         }
-        self.times.finish(target_rows);
+        self.end_step(target_rows);
         Ok(out)
     }
 
@@ -1619,7 +1669,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             return Err(CudaError::new("a rung's program past the rungs' table"));
         }
         let base = table.addr;
-        let was = self.times.enter(Stage::Upload);
+        let was = self.enter(Stage::Upload);
         // SAFETY: any `u32`'s bytes may be read; the table is the rungs', and the stream
         // has run every launch that read its previous contents before this copy runs.
         unsafe {
@@ -1627,7 +1677,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 std::slice::from_raw_parts(prog.words.as_ptr().cast::<u8>(), prog.words.len() * 4);
             self.dev.upload(base, src)?;
         }
-        self.times.enter(was);
+        self.enter(was);
         if self.path == DecodePath::Direct {
             self.stats.direct += 1;
             return self.run_ops(&prog.ops, base, chain_logits);
@@ -1687,7 +1737,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// their logits. A step that fits a rung runs padded to it, unless decode steps run
     /// eagerly.
     fn run_rows(&mut self, rows: &[Row]) -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
-        self.times.enter(Stage::Build);
+        self.enter(Stage::Build);
         let real = rows.len();
         let rung = if self.path == DecodePath::Eager {
             None
@@ -1734,7 +1784,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         rung: Option<usize>,
         caps: Option<&RungCaps>,
     ) -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
-        self.times.enter(Stage::Build);
+        self.enter(Stage::Build);
         // Padding rows' draws read the first row's logits.
         let al = |i: usize| if i >= real { 0 } else { i };
         let drafting = self.cfg.draft_tokens > 0;
@@ -1989,7 +2039,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         let (s, w) = self.sample_words(&plain, &targets, &accept);
         self.emit(&mut prog, issue, Op::Sample(s, nd), w, &mut chain_logits)?;
-        self.times.enter(Stage::Launch);
+        self.enter(Stage::Launch);
         match rung {
             Some(g) => self.run_rung(g, &prog, &mut chain_logits)?,
             None => {
@@ -1999,7 +2049,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 }
             }
         }
-        self.times.enter(Stage::Readback);
+        self.enter(Stage::Readback);
         let rb_len = 1 + plain.len() + accept.len() * (k1 as usize + 1);
         let rb = self.read_u32s(self.s(B::Rb), rb_len)?;
         self.status_read(rb[0], "step")?;
@@ -2008,7 +2058,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         } else {
             Vec::new()
         };
-        self.times.enter(Stage::Post);
+        self.enter(Stage::Post);
         if nd > 0 {
             for (d, &i) in draft_rows.iter().enumerate() {
                 drafts[i] = (0..rows[i].k)
@@ -2107,7 +2157,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             prog.push(op, w);
             return Ok(());
         }
-        let was = self.times.enter(Stage::Launch);
+        let was = self.enter(Stage::Launch);
         if let Op::Record(rows) = &op {
             for &(d, row) in rows {
                 chain_logits[d].push(self.drafter_logits(row)?);
@@ -2116,7 +2166,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             let tb = self.upload_table(&w)?;
             self.launch_op(&op, tb)?;
         }
-        self.times.enter(was);
+        self.enter(was);
         Ok(())
     }
 

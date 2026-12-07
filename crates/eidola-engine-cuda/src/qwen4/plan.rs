@@ -627,8 +627,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// The drafter over `rows`; unless `kv_only`, its logits at the rows' head rows.
     pub(super) fn drafter_rows(&mut self, rows: &[DraftRow], kv_only: bool) -> Result<()> {
         let (at, words) = self.drafter_at(rows, kv_only, None)?;
+        let was = self.enter(crate::qwen4::host_times::Stage::Launch);
         let tb = self.upload_table(&words)?;
-        self.drafter_forward(&at, tb)
+        self.drafter_forward(&at, tb)?;
+        self.enter(was);
+        Ok(())
     }
 
     /// The head's table: the target's final-mixer rows `rows` into logit rows.
@@ -663,9 +666,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             return Ok(());
         }
         let (it, w) = self.hidden_words(items, None)?;
+        let was = self.enter(crate::qwen4::host_times::Stage::Launch);
         let tb = self.upload_table(&w)?;
         let bufs = self.hid_bufs();
-        self.copy_groups(tb, &[(&it, self.dims.sw() as usize / 2, &bufs)])
+        self.copy_groups(tb, &[(&it, self.dims.sw() as usize / 2, &bufs)])?;
+        self.enter(was);
+        Ok(())
     }
 
     /// One depth's draw rows.

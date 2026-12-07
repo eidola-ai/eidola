@@ -387,6 +387,7 @@ thread_local! {
     static PATH: std::cell::Cell<DecodePath> = const { std::cell::Cell::new(DecodePath::Eager) };
     static RUNG_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OVERLAP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static IDLE_CLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with every device executor this thread's harnesses build taking uniform
@@ -413,11 +414,21 @@ pub fn with_overlap(on: bool, f: impl FnOnce()) {
     OVERLAP.set(true);
 }
 
-/// The executor on this thread's decode path ([`on_path`]) and overlap
-/// ([`with_overlap`]).
+/// Runs `f` with every executor it builds running the device's idle clock.
+pub fn with_idle_clock(f: impl FnOnce()) {
+    IDLE_CLOCK.set(true);
+    f();
+    IDLE_CLOCK.set(false);
+}
+
+/// The executor on this thread's decode path ([`on_path`]), overlap ([`with_overlap`])
+/// and idle clock ([`with_idle_clock`]).
 pub fn on_thread_path<D: Qwen4Device>(ex: &mut Qwen4CudaExecutor<D>) {
     ex.set_decode_path(PATH.get()).expect("the decode path");
     ex.set_overlap(OVERLAP.get());
+    if IDLE_CLOCK.get() {
+        ex.set_idle_clock(true).expect("the idle clock");
+    }
 }
 
 /// After a step of `ex`: no step that fit a rung ran eagerly, and the rung steps counted.

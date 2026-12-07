@@ -868,7 +868,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             w.len(),
             self.table_words_bound
         );
-        let was = self.times.enter(Stage::Upload);
+        let was = self.enter(Stage::Upload);
         let bytes = (w.len() * 4).next_multiple_of(TABLE_ALIGN).max(TABLE_ALIGN);
         let ring = &mut self.scratch.bufs[B::Tb as usize];
         let mut at = self.scratch.table_at;
@@ -885,7 +885,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             let src = std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4);
             self.dev.upload(addr, src)?;
         }
-        self.times.enter(was);
+        self.enter(was);
         Ok(addr)
     }
 

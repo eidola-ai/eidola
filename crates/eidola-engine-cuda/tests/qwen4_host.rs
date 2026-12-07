@@ -742,3 +742,45 @@ fn a_tail_error_is_reported_by_the_next_read() {
         }
     }
 }
+
+/// The device's idle clock opens an interval only where the executor queues nothing: over
+/// the scenarios, eager and replaying graphs, no launch lands inside an open interval;
+/// every host stage that queues nothing, and the time between steps, is timed; and the
+/// steps equal the reference executor's with the clock on.
+#[test]
+fn the_idle_clock_times_only_what_queues_nothing() {
+    use eidola_engine_cuda::qwen4::host_times::{IDLE_BETWEEN, Stage};
+    if let Some(lib) = qwen4_common::library() {
+        for path in [DecodePath::Eager, DecodePath::Replay] {
+            pair::on_path(path, || {
+                pair::with_idle_clock(|| {
+                    let counters = std::cell::RefCell::new(Vec::new());
+                    let make = || {
+                        let d = pair::host_device(lib.clone());
+                        counters.borrow_mut().push(d.counters());
+                        d
+                    };
+                    scenarios::hits_and_pressure(&make);
+                    scenarios::drafts_across_flushes(&make);
+                    let mut timed = [0u64; eidola_engine_cuda::memory::IDLE_KINDS];
+                    for c in counters.borrow().iter() {
+                        let t = c.idle_times();
+                        assert_eq!(t.faults, 0, "{path:?}: a launch inside an idle interval");
+                        for (k, n) in t.intervals.iter().enumerate() {
+                            timed[k] += n;
+                        }
+                    }
+                    for k in [
+                        Stage::Maintain as usize,
+                        Stage::Rows as usize,
+                        Stage::Build as usize,
+                        Stage::Post as usize,
+                        IDLE_BETWEEN,
+                    ] {
+                        assert!(timed[k] > 0, "{path:?}: no interval of kind {k}: {timed:?}");
+                    }
+                });
+            });
+        }
+    }
+}
