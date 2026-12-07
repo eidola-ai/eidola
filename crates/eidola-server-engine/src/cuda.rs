@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use eidola_common::architecture::{HybridDims, SparseMoeDims};
 use eidola_common::engine_deployment::{
-    recurrent_kv_block_bytes, recurrent_state_buffers, sparse_moe_kv_block_bytes,
-    sparse_moe_pad_blocks, sparse_moe_state_buffers,
+    recurrent_kv_block_bytes, recurrent_state_buffers, sparse_moe_device_pools,
+    sparse_moe_kv_block_bytes, sparse_moe_state_buffers,
 };
 use eidola_engine::spec::{AttentionKind, Bucket, KvGroupSpec, KvRole, ModelSpec};
 use eidola_engine_cuda::deepseek::weights::Half;
@@ -1024,18 +1024,19 @@ pub type Qwen4Pools = QwenPools;
 /// ([`derive_qwen_pools`]) with Qwen4's numbers. With `B` the block size, `k` =
 /// `DRAFT_TOKENS` and `S` = `MAX_SEQS`:
 ///
-/// * the **state pool** gets `1 + S + max(S / 4, 16)` buffers
+/// * every **KV group** gets `n` blocks, `K` the bytes of one block of every group together
+///   (`sparse_moe_kv_block_bytes`: BF16 K and V of the target's attention layers and their
+///   indexer keys and, drafting, the drafter's layer the same way with its boundary tap),
+///   and holds the pad blocks past its count where a decode rung's padding rows write
+///   (`sparse_moe_pad_blocks`, `(2k + 1) / B + 1`). The count must hold one
+///   `MAX_MODEL_LEN` sequence and the null block; it stops at the tables' `i32` range;
+/// * the **state pool** gets `1 + S + max(S / 4, 16, n · B / 8192)` buffers
 ///   (`eidola_common::engine_deployment::sparse_moe_state_buffers`): the zero state, a base
 ///   per seat, and a margin shared by every seat for the fresh buffers a step writes when a
 ///   cache entry holds a base and for the prefix cache's snapshots, reclaimed least recently
-///   used first (one a queued request awaits last);
-/// * every **KV group** gets what is left, `floor((kv_device_bytes − state bytes) / K)`
-///   blocks, `K` the bytes of one block of every group together (`sparse_moe_kv_block_bytes`:
-///   BF16 K and V of the target's attention layers and their indexer keys and, drafting,
-///   the drafter's layer the same way with its boundary tap), less the pad blocks every
-///   pool holds past its count, where a decode rung's padding rows write
-///   (`sparse_moe_pad_blocks`, `(2k + 1) / B + 1`). It must hold one `MAX_MODEL_LEN`
-///   sequence and the null block; it stops at the tables' `i32` range.
+///   used first (one a queued request awaits last), growing with the KV the cache holds;
+/// * `n` is the most blocks for which both fit the budget
+///   (`eidola_common::engine_deployment::sparse_moe_device_pools`).
 ///
 /// Measured values only, never the device. The least accepted budget is
 /// `eidola_common::engine_deployment::cuda_kv_min_bytes` of the shape, kept equal by a
@@ -1046,26 +1047,22 @@ pub fn derive_qwen4_pools(
     sizing: &Sizing,
 ) -> Result<Qwen4Pools, BootError> {
     let overflow = || BootError(format!("{} overflows the KV sizing", env::KV_DEVICE_BYTES));
-    let states = sparse_moe_state_buffers(sizing);
+    let (blocks, states) =
+        sparse_moe_device_pools(dims, sizing, kv_device_bytes).ok_or_else(|| {
+            let states = sparse_moe_state_buffers(sizing, 0);
+            BootError(format!(
+                "{} ({kv_device_bytes}) cannot hold the state pool ({states} buffers of {} \
+                 bytes for {} sequences)",
+                env::KV_DEVICE_BYTES,
+                dims.state_image_bytes(),
+                sizing.max_seqs
+            ))
+        })?;
     let state_buffers = u32::try_from(states)
         .ok()
         .filter(|&n| n <= i32::MAX as u32)
         .ok_or_else(overflow)?;
-    let state_bytes = states
-        .checked_mul(dims.state_image_bytes())
-        .ok_or_else(overflow)?;
-    let rest = kv_device_bytes.checked_sub(state_bytes).ok_or_else(|| {
-        BootError(format!(
-            "{} ({kv_device_bytes}) cannot hold the state pool ({states} buffers of {} bytes \
-             for {} sequences)",
-            env::KV_DEVICE_BYTES,
-            dims.state_image_bytes(),
-            sizing.max_seqs
-        ))
-    })?;
     let block = sparse_moe_kv_block_bytes(dims, sizing).max(1);
-    // What fits, less the pad blocks.
-    let blocks = (rest / block).saturating_sub(sparse_moe_pad_blocks(sizing));
     let needed = u64::from(sizing.max_model_len).div_ceil(u64::from(sizing.kv_block_size)) + 1;
     if blocks < needed {
         return Err(BootError(format!(
@@ -2459,51 +2456,64 @@ mod tests {
         }
     }
 
-    /// The pools follow the documented rule: `1 + S + max(S / 4, 16)` state buffers, a base
-    /// a seat and a shared margin, and every KV group what the budget leaves beside them in
-    /// blocks of every group together, less the pad blocks. At the committed deployment's
-    /// sizing: 321 buffers of 66,191,360 bytes and blocks of 433,152 (16 positions of 20,480
+    /// The pools follow the documented rule: `n` blocks of every group together and
+    /// `1 + S + max(S / 4, 16, n · B / 8192)` state buffers, a base a seat and a shared
+    /// margin that grows with the KV, `n` the most for which both and the pad blocks fit the
+    /// budget. At 64 seats and a 104 GiB budget: blocks of 433,152 (16 positions of 20,480
     /// bytes of K and V and 3,200 of indexer keys; the drafter's 2,048 and 320, and a
-    /// 16,384-byte tap), 156,694 of them drafting and 179,140 of 378,880 not; and its 64 GiB
-    /// host tier in the same mix, 120,825 blocks and 247 buffers drafting, 138,132 and 247
-    /// not.
+    /// 16,384-byte tap) and buffers of 66,191,360 bytes, 190,975 blocks and 437 buffers
+    /// drafting, 211,400 of 378,880 bytes and 477 not; and a 112 GiB host tier in the same
+    /// mix, 205,706 blocks and 470 buffers drafting, 227,662 and 513 not. At 256 seats and
+    /// 83 GiB the KV's margin of 250 is the larger too: 507 buffers and 128,271 blocks.
     #[test]
     fn qwen4_pools_follow_the_documented_rule() {
         let dims = qwen4_dims(&qwen4_released());
         let sizing = Sizing {
             kv_block_size: 16,
             max_model_len: 262_144,
-            max_seqs: 256,
+            max_seqs: 64,
             max_batched_tokens: 2048,
             max_prefill_chunk: 256,
             draft_tokens: 3,
-            max_requests: 256,
+            max_requests: 64,
         };
-        let budget = 83u64 << 30;
-        let pools = derive_qwen4_pools(&dims, budget, &sizing).unwrap();
-        assert_eq!(pools.state_buffers, 1 + 256 + 64);
+        let image = 66_191_360u64;
+        // The most blocks whose pools fit, and their buffers.
+        let check = |pools: Qwen4Pools, budget: u64, block: u64, seats: u64| {
+            let n = u64::from(pools.kv_blocks);
+            let states = |n: u64| 1 + seats + (seats / 4).max(16).max(n * 16 / 8192);
+            assert_eq!(u64::from(pools.state_buffers), states(n));
+            // Less the pad block.
+            assert!((n + 1) * block + states(n) * image <= budget);
+            assert!((n + 2) * block + states(n + 1) * image > budget);
+        };
+        let budget = 104u64 << 30;
         let block = 16 * (20_480 + 3_200) + 16 * (2_048 + 320) + 16_384;
         assert_eq!(block, 433_152);
-        let states = 321 * 66_191_360u64;
-        // Less the pad block.
-        assert_eq!(u64::from(pools.kv_blocks), (budget - states) / block - 1);
-        assert_eq!(pools.kv_blocks, 156_694);
-        let host_tier = 64u64 << 30;
+        let pools = derive_qwen4_pools(&dims, budget, &sizing).unwrap();
+        check(pools, budget, block, 64);
+        assert_eq!((pools.kv_blocks, pools.state_buffers), (190_975, 437));
+        let host_tier = 112u64 << 30;
         let host = derive_qwen4_host_pools(&dims, host_tier, &sizing, pools).unwrap();
-        assert_eq!((host.kv_blocks, host.state_buffers), (120_825, 247));
+        assert_eq!((host.kv_blocks, host.state_buffers), (205_706, 470));
         let undrafted = Sizing {
             draft_tokens: 0,
             ..sizing
         };
         let pools = derive_qwen4_pools(&dims, budget, &undrafted).unwrap();
-        assert_eq!(pools.state_buffers, 321);
-        assert_eq!(
-            u64::from(pools.kv_blocks),
-            (budget - 321 * 66_191_360) / (16 * (20_480 + 3_200)) - 1
-        );
-        assert_eq!(pools.kv_blocks, 179_140);
+        check(pools, budget, 16 * (20_480 + 3_200), 64);
+        assert_eq!((pools.kv_blocks, pools.state_buffers), (211_400, 477));
         let host = derive_qwen4_host_pools(&dims, host_tier, &undrafted, pools).unwrap();
-        assert_eq!((host.kv_blocks, host.state_buffers), (138_132, 247));
+        assert_eq!((host.kv_blocks, host.state_buffers), (227_662, 513));
+        let wide = Sizing {
+            max_seqs: 256,
+            max_requests: 256,
+            ..sizing
+        };
+        let budget = 83u64 << 30;
+        let pools = derive_qwen4_pools(&dims, budget, &wide).unwrap();
+        check(pools, budget, block, 256);
+        assert_eq!((pools.kv_blocks, pools.state_buffers), (128_271, 507));
     }
 
     /// The gateway's shared minimums are exactly the least budgets the node accepts, device
@@ -2752,7 +2762,9 @@ mod tests {
         );
         assert_eq!(c.strategy, StateStrategy::Live);
         assert_eq!((c.host_blocks, c.host_state_buffers), (0, 0));
-        assert_eq!(c.state_buffers, 1 + 8 + 16);
+        // A margin past the seats' 16: one buffer per 8,192 positions of the KV.
+        assert_eq!(c.state_buffers, 1 + 8 + c.num_blocks * 16 / 8192);
+        assert!(c.state_buffers > 1 + 8 + 16, "{}", c.state_buffers);
         assert_eq!(c.sampleable_vocab_size, 512);
         assert!(!c.record);
         assert_eq!(c.bf16_splits, BF16_SPLITS.to_vec());
