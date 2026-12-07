@@ -85,7 +85,7 @@ fn http_client() -> eidola_app_core::transport::Client {
     // reqwest's `rustls-no-provider` build refuses to construct a client
     // until a crypto provider is installed, even for plain-HTTP fixture
     // servers. Idempotent — mirrors what `AppCore::new` does.
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     reqwest::Client::builder()
         .build()
         .expect("plain http client")

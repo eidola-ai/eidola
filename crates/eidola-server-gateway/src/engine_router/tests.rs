@@ -105,7 +105,7 @@ fn fast_config() -> RouterConfig {
 fn cert_dir() -> std::path::PathBuf {
     static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = std::env::temp_dir().join(format!(
             "eidola-gateway-engine-router-{}",
             std::process::id()
@@ -1600,7 +1600,7 @@ fn catalog_model() -> Model {
 #[tokio::test]
 #[ignore]
 async fn placement_reads_the_schemas_table() {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let pool = crate::db::create_pool(&url, None, crate::db::test_ssl_cert().as_deref()).unwrap();
     let model = format!("placement-test-{}", uuid::Uuid::new_v4());

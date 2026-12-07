@@ -1631,7 +1631,7 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     use eidola_gui::loadable::Loadable;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -2205,7 +2205,7 @@ fn a_reset_disowns_a_pending_link_before_the_bus_catches_up(cx: &mut TestAppCont
     // detect, and passing. So no `run_until_parked` here between the reset and
     // the mint: the gap is the test.
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -2862,7 +2862,7 @@ fn record_refresh_supersedes_in_flight_fetch(cx: &mut TestAppContext) {
     // lets the drain barrier join those tasks without the non-determinism
     // detector flagging their cross-thread completion wakes.
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -4113,7 +4113,7 @@ fn space_post_only_appends_user_without_streaming(cx: &mut TestAppContext) {
 #[gpui::test]
 fn space_post_persistence_refusal_restores_only_the_sending_editor(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core =
         std::sync::Arc::new(AppCore::new(dir.path().into(), dir.path().join("data")).unwrap());
@@ -9040,7 +9040,7 @@ fn participants_scene(
     cx: &mut TestAppContext,
 ) -> (Stores, std::sync::Arc<AppCore>, Backing, String) {
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -15076,7 +15076,7 @@ fn retiring_leaves_the_control_socket_and_the_callers_on_it_answering(cx: &mut T
 
     cx.update(|cx| cx.set_quit_mode(gpui::QuitMode::Explicit));
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -18881,7 +18881,7 @@ fn backends_the_add_flow_keeps_its_fields_until_the_add_lands(cx: &mut TestAppCo
     use eidola_gui::stores::BackendOp;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -18978,7 +18978,7 @@ fn backends_a_submit_that_replaces_its_verb_hands_the_keyboard_back(cx: &mut Tes
     use eidola_gui::backends_settings::AddKind;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("models");
     std::fs::create_dir_all(&folder).unwrap();
@@ -19317,7 +19317,7 @@ fn backends_a_gateway_removed_with_an_account_is_restored_from_the_add_form(
     use eidola_gui::stores::BackendOp;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -19445,7 +19445,7 @@ fn three_counted_gateways() -> (
     tempfile::TempDir,
     [CountingGateway; 3],
 ) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -19787,7 +19787,7 @@ fn get_started_after_going_on_without_an_account_turns_the_gateway_on_for_it(
     use eidola_gui::onboarding::{OnboardingView, Slide};
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -20102,7 +20102,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
     use eidola_gui::probe;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -20284,7 +20284,7 @@ fn backends_a_second_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) 
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -20450,7 +20450,7 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -27456,7 +27456,7 @@ fn the_network_panes_registry_retries_read_the_registry(cx: &mut TestAppContext)
 
     let _probes = probes_on();
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -27580,7 +27580,7 @@ impl Drop for CountingListener {
 /// A real core over a temporary profile whose Eidola service points nowhere,
 /// so nothing a test does reaches a real gateway.
 fn engine_test_core() -> (std::sync::Arc<AppCore>, tempfile::TempDir) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core");
     core.runtime()

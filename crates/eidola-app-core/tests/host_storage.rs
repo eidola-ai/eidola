@@ -392,7 +392,7 @@ fn a_request_waits_until_every_earlier_commit_is_durable_on_the_host() {
         let profile = current_thread()
             .block_on(HostProfile::load(dir.path().to_path_buf(), host))
             .unwrap();
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let core = Arc::new(
             AppCore::on_host_with_test_http_client(profile, reqwest::Client::new()).unwrap(),
         );
@@ -488,7 +488,7 @@ fn a_request_waits_on_its_own_profile_and_no_other() {
                 MemHost::with_files(BTreeMap::new()),
             ))
             .unwrap();
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let core = AppCore::on_host_with_test_http_client(profile, reqwest::Client::new()).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -577,7 +577,7 @@ fn an_account_the_host_failed_to_keep_is_handed_back_as_unsaved() {
         let profile = current_thread()
             .block_on(HostProfile::load(dir.path().to_path_buf(), host))
             .unwrap();
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let core = AppCore::on_host_with_test_http_client(profile, reqwest::Client::new()).unwrap();
         let rt = core.runtime();
         let server = rt.block_on(async {

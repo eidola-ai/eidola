@@ -145,7 +145,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let _ = rustls_rustcrypto::provider().install_default();
+    let _ = eidola_tls::provider().install_default();
     // Only the worker logs and exports telemetry; a support command prints
     // its JSON and exports nothing.
     let worker = matches!(cli.command, Command::Work { .. });

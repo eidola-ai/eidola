@@ -314,7 +314,7 @@ async fn mock_attesting_client_e2e() {
         return;
     };
 
-    let _ = rustls_rustcrypto::provider().install_default();
+    let _ = eidola_tls::provider().install_default();
     let read_der = |name: &str| {
         let pem = std::fs::read_to_string(format!("{cert_dir}/{name}"))
             .unwrap_or_else(|e| panic!("read {name}: {e}"));
@@ -391,7 +391,7 @@ async fn live_self_contained_document() {
         eprintln!("skipping: set LIVE_ORIGIN to run");
         return;
     };
-    let _ = rustls_rustcrypto::provider().install_default();
+    let _ = eidola_tls::provider().install_default();
     let resolved = tinfoil_verifier::bundle::fetch_well_known(
         &webpki_client(),
         &format!("{origin}/.well-known/tinfoil-attestation"),
@@ -432,7 +432,7 @@ async fn live_attesting_client() {
         eprintln!("skipping: set LIVE_ORIGIN to run");
         return;
     };
-    let _ = rustls_rustcrypto::provider().install_default();
+    let _ = eidola_tls::provider().install_default();
     let resolved = tinfoil_verifier::bundle::fetch_well_known(
         &webpki_client(),
         &format!("{origin}/.well-known/tinfoil-attestation"),
@@ -461,7 +461,7 @@ async fn live_gateway_matches_its_release_pin() {
         eprintln!("skipping: set LIVE_GATEWAY_ORIGIN to run");
         return;
     };
-    let _ = rustls_rustcrypto::provider().install_default();
+    let _ = eidola_tls::provider().install_default();
     let record: serde_json::Value = serde_json::from_slice(
         &std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),

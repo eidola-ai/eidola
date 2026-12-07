@@ -168,7 +168,7 @@ async fn release(
 }
 
 fn fetcher() -> Fetcher {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     Fetcher::Network(reqwest::Client::builder().build().unwrap().into())
 }
 

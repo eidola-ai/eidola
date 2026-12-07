@@ -41,7 +41,7 @@ struct TestDb {
 
 impl TestDb {
     async fn new() -> Self {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let url = std::env::var("BILLING_TEST_DATABASE_URL")
             .expect("set BILLING_TEST_DATABASE_URL to a dedicated test database");
         let tls = eidola_billing::connection::tls_connector(

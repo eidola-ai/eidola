@@ -33,7 +33,7 @@ use eidola_app_core::{
 // ---------------------------------------------------------------------------
 
 fn make_core_in(dir: &std::path::Path) -> AppCore {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     AppCore::new(dir.to_path_buf(), dir.join("data")).expect("open core")
 }
 
