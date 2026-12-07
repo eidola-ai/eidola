@@ -20,11 +20,11 @@ use eidola_engine::sampling::Stream;
 use eidola_engine::spec::NULL_BLOCK;
 
 use super::super::abi::{
-    DnInParams, DnNormParams, DnOutParams, DnRows, GatherGroupsParams, IndexKeyParams,
-    IndexScoreParams, IndexSelectParams, Lin8ExpertParams, MIX_BF16, MIX_NONE, MIX_PARTS,
-    MixActParams, MixInParams, MixOutParams, MixerUpParams, MoeFinalizeParams, NgramGateParams,
-    NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SkinnyRouteParams,
-    SwigluQuantParams,
+    DnChunkParams, DnInParams, DnNormParams, DnOutParams, DnRows, GatherGroupsParams,
+    IndexKeyParams, IndexScoreParams, IndexSelectParams, Lin8ExpertParams, MIX_BF16, MIX_NONE,
+    MIX_PARTS, MixActParams, MixInParams, MixOutParams, MixerUpParams, MoeFinalizeParams,
+    NgramGateParams, NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams,
+    SkinnyRouteParams, SwigluQuantParams,
 };
 use super::super::cutlass::{
     Bf16Route, ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_form_in, bf16_kind_in,
@@ -151,8 +151,9 @@ pub(super) enum B {
     /// A layer's stacked projection.
     Proj,
     /// The DeltaNet's widened new rows, its staged conv rows and `a`/`b` rows, its
-    /// prepared queries, keys, values and gates, its recurrence's output by staged
-    /// position and by token row, and its gated norm.
+    /// prepared queries, keys, values and gates (and in the fast profile the gates' log
+    /// decays), its recurrence's output by staged position and by token row, and its
+    /// gated norm.
     NewF,
     AbN,
     Conv,
@@ -162,6 +163,7 @@ pub(super) enum B {
     Dv,
     Dbeta,
     Dalpha,
+    Dg,
     Do,
     ORows,
     Nrm,
@@ -428,6 +430,7 @@ pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize)
         (B::Dv, n.staged.max(1) * vdim * 4),
         (B::Dbeta, n.staged.max(1) * d.v_heads as usize * 4),
         (B::Dalpha, n.staged.max(1) * d.v_heads as usize * 4),
+        (B::Dg, fast * n.staged.max(1) * d.v_heads as usize * 4),
         (B::Do, n.staged.max(1) * vdim * 4),
         (B::ORows, r * vdim * 4),
         (B::Nrm, r * vdim * 2),
@@ -1680,6 +1683,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 buf::A_STAGED,
             ),
             status: self.status_addr(),
+            g: if self.chunked { self.s(B::Dg) } else { 0 },
         };
         let rec = DnRecParams {
             seqs: a(at.seqs),
@@ -1731,17 +1735,27 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         // SAFETY: the staged arrays hold the pass's positions; every state address in the
         // sequences is a live image or a state buffer; the items name rows of their
-        // buffers, which the kernels bound. Both forms of each profile's recurrence
-        // compute the same bits. Each launch waits on the grid before it, so the copies
-        // after the recurrence write the rows the step read only once it has run.
+        // buffers, which the kernels bound. Both forms of each serial recurrence compute
+        // the same bits; the chunked one's runs each start at a chunk boundary, and store
+        // states at chunk boundaries only (`Qwen4CudaExecutor::check_row`). Each launch
+        // waits on the grid before it, so the copies after the recurrence write the rows
+        // the step read only once it has run.
         unsafe {
             self.dev.q4_dn_in(&dn_in)?;
             let short = at.staged <= DN_SHORT_RUN * at.runs;
-            match (self.fast, short) {
-                (false, true) => self.dev.dn_rec_short(&rec)?,
-                (false, false) => self.dev.dn_rec(&rec)?,
-                (true, true) => self.dev.q4_dn_rec_short(&rec)?,
-                (true, false) => self.dev.q4_dn_rec(&rec)?,
+            if self.chunked {
+                self.dev.q4_dn_chunk(&DnChunkParams {
+                    rec,
+                    g: self.s(B::Dg),
+                    status: self.status_addr(),
+                })?;
+            } else {
+                match (self.fast, short) {
+                    (false, true) => self.dev.dn_rec_short(&rec)?,
+                    (false, false) => self.dev.dn_rec(&rec)?,
+                    (true, true) => self.dev.q4_dn_rec_short(&rec)?,
+                    (true, false) => self.dev.q4_dn_rec(&rec)?,
+                }
             }
             self.dev.q4_dn_out(&out)?;
         }

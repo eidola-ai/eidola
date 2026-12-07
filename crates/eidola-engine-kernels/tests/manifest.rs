@@ -140,7 +140,8 @@ fn mma(manifest: &Manifest, name: &str, arch: &str, family: &str) -> u64 {
 /// The GEMMs run on Blackwell's tcgen05 tensor cores (UTC* SASS: UTCQMMA is
 /// the f8f6f4 MMA, UTCHMMA the 16-bit one), on every target; FlashInfer's FA2
 /// attention is the mma.sync path (HMMA), with no tcgen05 at all; our own
-/// kernels use no tensor cores.
+/// kernels use no tensor cores, but for the chunked DeltaNet recurrence
+/// ([`the_chunked_recurrence_runs_on_the_tensor_cores`]).
 #[test]
 fn sass_uses_the_intended_tensor_core_path() {
     let manifest = Manifest::embedded();
@@ -184,9 +185,9 @@ fn sass_uses_the_intended_tensor_core_path() {
 /// A profile that turns contraction off is held to it: every cubin built under
 /// one records its floating-point operations, its PTX holds no fused
 /// multiply-add and no multiply, add or subtract left for ptxas to fuse, and
-/// no other cubin carries the record; the one image built so that writes its
-/// fused multiply-adds out (Qwen4's fast recurrence) holds those and still no
-/// operation left to fuse. The numerics probe without division is
+/// no other cubin carries the record; the images built so that write their
+/// fused multiply-adds out (Qwen4's fast recurrences, serial and chunked) hold
+/// those and still no operation left to fuse. The numerics probe without division is
 /// what shows ptxas fuses none itself: hundreds of rounded operations (the
 /// exponential's Horner steps, the pinned dots, the rotations) and not one
 /// fused multiply-add in its SASS; the full probe's are its divisions'.
@@ -207,7 +208,7 @@ fn exact_profiles_fuse_no_multiply_add() {
             continue;
         };
         assert!(unfused, "{} {}", cubin.name, cubin.arch);
-        if cubin.name == FUSED_RECURRENCE {
+        if [FUSED_RECURRENCE, CHUNKED_RECURRENCE].contains(&cubin.name.as_str()) {
             assert!(ops.ptx_fma > 0, "{}", cubin.arch);
         } else {
             assert_eq!(ops.ptx_fma, 0, "{} {}", cubin.name, cubin.arch);
@@ -617,6 +618,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         "qwen4_index.cu",
         "qwen4_dn_rec.cu",
         "qwen4_dn.cu",
+        "qwen4_dn_chunk.cu",
     ] {
         let src = crate_file(&format!("csrc/{name}"));
         let entries: Vec<&str> = src.split("extern \"C\" __global__").skip(1).collect();
@@ -630,7 +632,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 13 + 9 + 8 + 3 + 4);
+    assert_eq!(waiting, 13 + 9 + 8 + 3 + 4 + 3);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -775,6 +777,9 @@ fn the_narrow_expert_gemm_is_tcgen05() {
 /// Qwen4's fast DeltaNet recurrence.
 const FUSED_RECURRENCE: &str = "qwen4_dn_rec";
 
+/// Qwen4's fast DeltaNet recurrence in chunks, on the tensor cores.
+const CHUNKED_RECURRENCE: &str = "qwen4_dn_chunk";
+
 /// Qwen4's fast DeltaNet recurrence (`qwen4_dn_rec`): built without contraction, its
 /// fused multiply-adds the ones its source writes (`__fmaf_rn`, in its PTX and SASS),
 /// no multiply, add or subtract left to fuse, no tensor cores, each entry a programmatic
@@ -831,6 +836,42 @@ fn the_deltanet_step_is_exact_and_waits() {
                 "eidola_qwen4_dn_in_fast",
                 "eidola_qwen4_dn_out",
                 "eidola_qwen4_dn_out_fast"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// Qwen4's chunked DeltaNet recurrence (`qwen4_dn_chunk`): the exact profile (no
+/// contraction: its fused multiply-adds the ones its source writes), its chunks' products
+/// on the mma.sync tensor cores (HMMA, TF32) and no tcgen05, each entry a programmatic
+/// dependent launch, exactly its three entries.
+#[test]
+fn the_chunked_recurrence_runs_on_the_tensor_cores() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin(CHUNKED_RECURRENCE, arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        let ops = cubin.float_ops.as_ref().expect("float_ops");
+        assert!(ops.ptx_fma > 0, "{arch}");
+        assert_eq!(ops.ptx_unrounded, 0, "{arch}");
+        assert!(
+            mma(manifest, CHUNKED_RECURRENCE, arch, "HMMA") > 0,
+            "{arch}"
+        );
+        assert_eq!(mma(manifest, CHUNKED_RECURRENCE, arch, "UTC"), 0, "{arch}");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_dn_chunk",
+                "eidola_qwen4_dn_chunk_raw",
+                "eidola_qwen4_dn_chunk_tf32"
             ],
             "{arch}"
         );

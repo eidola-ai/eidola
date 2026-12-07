@@ -10,6 +10,13 @@
 //!   64 rows with a fold of 0 to 9 positions before 4 outputs, one row prefilling 256 and
 //!   2,048 positions, eight rows prefilling 256 (a 2,048-token prefill step's chunks),
 //!   and 64 rows each prefilling 1,760; every row reads and writes positions of its own;
+//! - `dn_chunk`: the fast profile's chunked recurrence (`chunked`, and `tf32`, one TF32
+//!   product in place of each three) beside its serial one (`serial`: `fused`, or
+//!   `fused_short` for runs of a few positions), per position: one row prefilling 256,
+//!   1,024, 2,048 and 8,192 positions, eight rows of 256 and 64 of 1,760, each storing
+//!   its state at its last chunk boundary; and the decode rows a lagging state makes (64
+//!   and 256 rows, each a fold of 8 or 15 positions from a block boundary before 1 or 4
+//!   outputs) beside the serial recurrence's rows from a live state (no fold);
 //! - `fa2`: one attention layer's FA2 decode launch (and its merge) at the released heads
 //!   (16 query, 2 KV, 256 wide): 1 to 256 rows of one query (`decode`) and of four
 //!   (`drafted`: a host token and three drafts), pages of 256 positions, each row at
@@ -81,7 +88,8 @@ use eidola_engine_cuda::qwen::abi::{COPY_BUFFERS, CopyGroup, CopyParams};
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen::kernels::QwenKernels;
 use eidola_engine_cuda::qwen4::abi::{
-    DnInParams, DnNormParams, DnOutParams, DnRows, MixActParams, MixOutParams, MixerUpParams,
+    DnChunkParams, DnInParams, DnNormParams, DnOutParams, DnRows, MixActParams, MixOutParams,
+    MixerUpParams,
 };
 use eidola_engine_cuda::qwen4::abi::{
     DnWidenParams, GatherGroupsParams, IndexScoreParams, IndexSelectParams, MIX_PARTS, MixInParams,
@@ -94,7 +102,7 @@ use eidola_engine_cuda::qwen4::cutlass::{
 };
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
 use eidola_engine_cuda::qwen4::kernels::{
-    NARROW_ROWS, Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Ops,
+    NARROW_ROWS, Qwen4Dn, Qwen4DnChunk, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Ops,
 };
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
@@ -197,6 +205,8 @@ fn main() {
     );
 
     dn_rec(&mem, &dn, &fused, it, &mut keep);
+    let chunk = Qwen4DnChunk::load(mem.gpu(), &dir).unwrap_or_else(|e| fail(e));
+    dn_chunk(&mem, &chunk, &fused, it, &mut keep);
     fa2_decode(&mem, &attn, it, &mut keep);
 
     let image =
@@ -315,6 +325,125 @@ fn dn_rec(
                 s * 1e6 / f64::from(fold + outs),
                 s * 1e6 / f64::from((fold + outs) * rows),
                 2.0 * f64::from(rows) * state as f64 / s / 1e12
+            );
+        }
+    }
+}
+
+/// One DeltaNet layer's recurrence in the fast profile's chunked form beside its serial
+/// one, per position.
+fn dn_chunk(
+    mem: &GpuMemory,
+    chunk: &Qwen4DnChunk,
+    fused: &Qwen4DnRec,
+    it: u32,
+    keep: &mut Vec<Box<dyn Any>>,
+) {
+    let (kh, vh) = DN_HEADS;
+    let (kd, vd) = (KEY_DIM, KEY_DIM);
+    let state = (vh * kd * vd) as usize * 4;
+    let max_pos = 64 * 1760usize;
+    let q = alloc(mem, max_pos * (kh * kd) as usize * 4, keep);
+    let kk = alloc(mem, max_pos * (kh * kd) as usize * 4, keep);
+    let v = alloc(mem, max_pos * (vh * vd) as usize * 4, keep);
+    let beta = alloc(mem, max_pos * vh as usize * 4, keep);
+    let alpha = alloc(mem, max_pos * vh as usize * 4, keep);
+    let g = alloc(mem, max_pos * vh as usize * 4, keep);
+    let o = alloc(mem, max_pos * (vh * vd) as usize * 4, keep);
+    let status = alloc(mem, 4, keep);
+    let fill = |at: u64, x: f32| {
+        let b: Vec<u8> = (0..max_pos * vh as usize)
+            .flat_map(|_| x.to_le_bytes())
+            .collect();
+        // SAFETY: a per-position, per-head array.
+        unsafe { mem.upload(at, &b) }.unwrap_or_else(|e| fail(e));
+    };
+    fill(alpha, 0.99);
+    fill(g, 0.99f32.ln());
+    let states = alloc(mem, 256 * state, keep);
+    let stored = alloc(mem, 256 * state, keep);
+    // (rows, fold, outputs): prefills from a state, and decode rows.
+    for (rows, fold, outs) in [
+        (1u32, 0u32, 256u32),
+        (1, 0, 1024),
+        (1, 0, 2048),
+        (1, 0, 8192),
+        (8, 0, 256),
+        (64, 0, 1760),
+        (64, 8, 1),
+        (64, 15, 1),
+        (64, 8, 4),
+        (256, 8, 1),
+        (256, 15, 1),
+    ] {
+        let count = fold + outs;
+        let seqs = |chunked: bool, live_fold: bool| -> Vec<DnSeq> {
+            (0..rows)
+                .map(|r| {
+                    let at = |x: u64| x + u64::from(r) * state as u64;
+                    // The serial recurrence's decode rows from a live state: no fold.
+                    let (first, count, out_from) = if live_fold {
+                        (r * count + fold, outs, 0)
+                    } else {
+                        (r * count, count, fold)
+                    };
+                    let mut s = DnSeq {
+                        src: at(states),
+                        live: if chunked { 0 } else { at(states) },
+                        first,
+                        count,
+                        out_from,
+                        live_after: if chunked { count + 1 } else { count },
+                        ..DnSeq::default()
+                    };
+                    let last = count / 16 * 16;
+                    if chunked && outs > 16 && last > 0 {
+                        s.writes = 1;
+                        s.write_dst[0] = at(stored);
+                        s.write_after[0] = last;
+                    }
+                    s
+                })
+                .collect()
+        };
+        let short = outs <= 16;
+        for form in ["chunked", "tf32", "serial"] {
+            let d = seqs(form != "serial", form == "serial" && short);
+            let sb = alloc(mem, d.len() * std::mem::size_of::<DnSeq>(), keep);
+            // SAFETY: the descriptor array.
+            unsafe { mem.upload(sb, &bytes_of(&d)) }.unwrap_or_else(|e| fail(e));
+            let rec = DnRecParams {
+                seqs: sb,
+                q,
+                k: kk,
+                v,
+                beta,
+                alpha,
+                out: o,
+                state_offset: 0,
+                seq_count: rows,
+                k_heads: kh,
+                v_heads: vh,
+                k_dim: kd,
+                v_dim: vd,
+                reserved: 0,
+            };
+            let p = DnChunkParams { rec, g, status };
+            // SAFETY: every position and state the descriptors name is allocated.
+            let s = time(mem, if count > 100 { 2.max(it / 4) } else { it }, || {
+                match form {
+                    "chunked" => unsafe { chunk.chunk(mem.gpu(), &p) },
+                    "tf32" => unsafe { chunk.chunk_tf32(mem.gpu(), &p) },
+                    _ if short => unsafe { fused.rec_short(mem.gpu(), &p.rec) },
+                    _ => unsafe { fused.rec(mem.gpu(), &p.rec) },
+                }
+                .unwrap_or_else(|e| fail(e))
+            });
+            println!(
+                "{{\"bench\":\"dn_chunk\",\"form\":\"{form}\",\"rows\":{rows},\"fold\":{},\"outputs\":{outs},\"us_per_layer\":{:.1},\"us_per_output\":{:.4}}}",
+                if form == "serial" && short { 0 } else { fold },
+                s * 1e6,
+                s * 1e6 / f64::from(outs * rows),
             );
         }
     }
@@ -1413,6 +1542,7 @@ fn dn_steps(dir: &KernelDir, it: u32) {
                 reserved: 0,
             },
             status,
+            g: 0,
         };
         let p_out = DnOutParams {
             copy: CopyParams {

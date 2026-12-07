@@ -1,7 +1,11 @@
 //! The Qwen4 CUDA executor in its fast profile on a GPU, over the fixture widened to the
-//! fast attention's head width: one greedy request's tokens the same whatever shares its
-//! batch, however chunked, with a cache hit or without, at every draft width and after an
-//! idle scrub, the memory scan after every step (`qwen4_common::fast`); eagerly, and with
+//! fast attention's head width: one greedy request's tokens, and every logits row, the
+//! same whatever shares its batch, however chunked, with a cache hit or without, at every
+//! draft width and after an idle scrub; a conversation's turns resumed at the chunked
+//! DeltaNet recurrence's boundaries, through the host tier and not, every logits row the
+//! same as its prefix's from the start; a state saved from a slot's tail, or stored by a
+//! prefill split across steps, the bits one row stores; the memory scan after every step
+//! (`qwen4_common::fast`); eagerly, and with
 //! uniform decode steps padded to their rungs both launched directly and replayed from
 //! graphs. Skipped, saying why, without a device or `EIDOLA_ENGINE_KERNELS_DIR`.
 
@@ -38,12 +42,17 @@ fn qwen4_fast_invariance_on_the_device() {
     eprintln!("ok      batch_chunk_and_width");
     fast::hits_and_scrubs(&make);
     eprintln!("ok      hits_and_scrubs");
+    fast::chunk_boundaries(&make);
+    eprintln!("ok      chunk_boundaries");
+    fast::saved_states(&make);
+    eprintln!("ok      saved_states");
     // Uniform decode steps padded to their rungs, launched directly and replayed from
     // each rung's captured graph.
     for path in [DecodePath::Direct, DecodePath::Replay] {
         let n = qwen4_common::pair::on_path(path, || {
             fast::batch_chunk_and_width(&make);
             fast::hits_and_scrubs(&make);
+            fast::chunk_boundaries(&make);
         });
         assert!(n > 0, "{path:?}: no step ran on a rung");
         eprintln!("ok      the same on rungs, {path:?} ({n} rung steps)");

@@ -139,6 +139,27 @@ pub fn deviation(got: &[&[f32]], want: &[&[f32]]) -> Value {
     })
 }
 
+/// The fast profile's bounds against the exact one: the mean and largest KL, and top-1
+/// agreement.
+pub const FAST_AGAINST_EXACT: (f64, f64, f64) = (1.75e-4, 0.5, 0.999);
+
+/// The chunked DeltaNet recurrence's bounds against the serial one, in the fast profile.
+pub const CHUNKED_AGAINST_SERIAL: (f64, f64, f64) = (1e-6, 1e-3, 0.9995);
+
+/// `what` failing unless `dev` (a [`deviation`]) is within `(kl_mean, kl_max, top1)`.
+fn within(dev: &Value, (mean, max, top1): (f64, f64, f64), what: &str) -> Option<String> {
+    let get = |k: &str| dev[k].as_f64().unwrap_or(f64::INFINITY);
+    let agree = dev["top1_agreement"].as_f64().unwrap_or(0.0);
+    (get("kl_mean") > mean || get("kl_max") > max || agree < top1).then(|| {
+        format!(
+            "{what}: KL mean {:.3e}, KL max {:.3e}, top-1 {agree:.5}, past ({mean:e}, {max:e}, \
+             {top1})",
+            get("kl_mean"),
+            get("kl_max")
+        )
+    })
+}
+
 /// An executor whose every produced token's logits are kept by position, and, while a
 /// passage is set, whose produced tokens are the passage's next ones.
 pub struct Tap<E> {
@@ -516,8 +537,18 @@ impl<D: Qwen4Device> Setup<'_, D> {
 
         let ends = self.ends(n);
         let mut exact: Vec<Vec<f32>> = Vec::new();
-        for profile in [QwenProfile::Exact, QwenProfile::Fast] {
-            let ex = self.executor(profile, 0, false)?;
+        let mut chunked: Vec<Vec<f32>> = Vec::new();
+        // The fast profile with its serial DeltaNet recurrence last: what the chunked
+        // recurrence moves.
+        for (profile, serial) in [
+            (QwenProfile::Exact, false),
+            (QwenProfile::Fast, false),
+            (QwenProfile::Fast, true),
+        ] {
+            let mut ex = self.executor(profile, 0, false)?;
+            if serial {
+                ex.set_serial_deltanet().map_err(|e| e.to_string())?;
+            }
             let mut eng = self.engine(Tap::new(ex), 0)?;
             let (walked, prefills) = self.walk(&mut eng, &passage, &ends)?;
             let s = eng.executor().inner.decode_stats();
@@ -548,23 +579,85 @@ impl<D: Qwen4Device> Setup<'_, D> {
                 }
                 exact = walked;
             } else {
-                let f: Vec<&[f32]> = walked.iter().map(Vec::as_slice).collect();
-                let e: Vec<&[f32]> = exact.iter().map(Vec::as_slice).collect();
-                r.insert("against_exact".into(), deviation(&f, &e));
-                let k = n.saturating_sub(TAIL);
-                r.insert("against_exact_tail".into(), deviation(&f[k..], &e[k..]));
-                let pf: Vec<&[f32]> = prefills.iter().map(|p| p.1.as_slice()).collect();
-                let pw: Vec<&[f32]> = prefills.iter().map(|p| f[p.0 as usize]).collect();
-                r.insert("prefill_ends_against_walked".into(), deviation(&pf, &pw));
+                Self::fast_deviations(
+                    &mut r,
+                    &mut fails,
+                    (&walked, &prefills),
+                    &exact,
+                    &chunked,
+                    serial,
+                );
+                if !serial {
+                    chunked = walked;
+                }
             }
-            report.insert(profile.name().into(), Value::Object(r));
+            let name = if serial {
+                "fast_serial_deltanet"
+            } else {
+                profile.name()
+            };
+            report.insert(name.into(), Value::Object(r));
         }
         drop(exact);
+        drop(chunked);
 
         let (r, f) = self.twin(&passage, health)?;
         report.insert("drafter".into(), r);
         fails.extend(f);
         Ok((Value::Object(report), fails))
+    }
+
+    /// The fast profile's deviations from the exact one (a failure past
+    /// [`FAST_AGAINST_EXACT`]); its prefills' ends against its walk (a failure unless
+    /// equal); with its serial DeltaNet recurrence, the chunked recurrence's walk against
+    /// that one's (a failure past [`CHUNKED_AGAINST_SERIAL`]).
+    fn fast_deviations(
+        r: &mut serde_json::Map<String, Value>,
+        fails: &mut Vec<String>,
+        (walked, prefills): (&[Vec<f32>], &[Kept]),
+        exact: &[Vec<f32>],
+        chunked: &[Vec<f32>],
+        serial: bool,
+    ) {
+        let n = walked.len();
+        let f: Vec<&[f32]> = walked.iter().map(Vec::as_slice).collect();
+        let e: Vec<&[f32]> = exact.iter().map(Vec::as_slice).collect();
+        let against = deviation(&f, &e);
+        if !serial {
+            fails.extend(within(
+                &against,
+                FAST_AGAINST_EXACT,
+                "the fast profile against exact",
+            ));
+        }
+        r.insert("against_exact".into(), against);
+        let k = n.saturating_sub(TAIL);
+        r.insert("against_exact_tail".into(), deviation(&f[k..], &e[k..]));
+        let pf: Vec<&[f32]> = prefills.iter().map(|p| p.1.as_slice()).collect();
+        let pw: Vec<&[f32]> = prefills.iter().map(|p| f[p.0 as usize]).collect();
+        let ends_walked = deviation(&pf, &pw);
+        if ends_walked["max_abs_diff"] != json!(0.0) {
+            fails.push(format!(
+                "the fast profile{}: a prefill's end differs from the walk's \
+                 position",
+                if serial { " (serial DeltaNet)" } else { "" }
+            ));
+        }
+        r.insert("prefill_ends_against_walked".into(), ends_walked);
+        if serial {
+            let c: Vec<&[f32]> = chunked.iter().map(Vec::as_slice).collect();
+            let chunked = deviation(&c, &f);
+            fails.extend(within(
+                &chunked,
+                CHUNKED_AGAINST_SERIAL,
+                "the chunked DeltaNet recurrence against the serial",
+            ));
+            r.insert("chunked_against_serial".into(), chunked);
+            r.insert(
+                "chunked_against_serial_tail".into(),
+                deviation(&c[k..], &f[k..]),
+            );
+        }
     }
 
     /// The exact profile drafting three beside the reference executor through the engine:

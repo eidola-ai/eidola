@@ -265,16 +265,20 @@ QW_ABI_FIELD(Qw4DnRows, half, 168);
 // outputs and the staged rows of `conv` and `ab`. Position `pos`'s taps are
 // the sources of `conv`'s items `window[pos] .. window[pos] + 4`, its gates
 // the source of `ab`'s item `pos`. `prep.conv_in` and `prep.ab` are unused.
+// With `g`, each position's log decays `g` (the exponent `prep.alpha` holds
+// the `exp32` of) as well.
 struct Qw4DnInParams {
   QwDnPrepParams prep;
   Qw4DnRows conv;
   Qw4DnRows ab;
   uint32_t* status;  // QW_STATUS_BAD_INDEX
+  float* g;          // [positions, v_heads], or null
 };
-QW_ABI_STRUCT(Qw4DnInParams, 488);
+QW_ABI_STRUCT(Qw4DnInParams, 496);
 QW_ABI_FIELD(Qw4DnInParams, conv, 112);
 QW_ABI_FIELD(Qw4DnInParams, ab, 296);
 QW_ABI_FIELD(Qw4DnInParams, status, 480);
+QW_ABI_FIELD(Qw4DnInParams, g, 488);
 
 // The DeltaNet's work after its recurrence: the copies of `copy`
 // (`eidola_qwen_copy_rows`'s) and the gated norm of `norm`'s rows, output
@@ -289,6 +293,23 @@ struct Qw4DnOutParams {
 QW_ABI_STRUCT(Qw4DnOutParams, 592);
 QW_ABI_FIELD(Qw4DnOutParams, norm, 520);
 QW_ABI_FIELD(Qw4DnOutParams, o_rows, 576);
+
+// The fast profile's DeltaNet recurrence in chunks (`qwen4_dn_chunk.cu`):
+// `rec`'s runs, each from its source state, every run starting at a chunk
+// boundary (a multiple of `QW4_DN_CHUNK` positions into its sequence), `g`
+// the positions' log decays (`Qw4DnInParams::g`); `rec.alpha` is unused. A
+// run's states exist at its chunk boundaries only: a state write after a
+// count of positions that is not a whole number of chunks, or past the run, or
+// a live store, raises `QW_STATUS_BAD_INDEX` and stores nothing.
+constexpr uint32_t QW4_DN_CHUNK = 16;
+struct Qw4DnChunkParams {
+  QwDnRecParams rec;
+  const float* g;    // [positions, v_heads]
+  uint32_t* status;  // QW_STATUS_BAD_INDEX
+};
+QW_ABI_STRUCT(Qw4DnChunkParams, 104);
+QW_ABI_FIELD(Qw4DnChunkParams, g, 88);
+QW_ABI_FIELD(Qw4DnChunkParams, status, 96);
 
 // ---- the logistic functions' device check (`qwen4_fn_probe.cu`) ----
 

@@ -200,7 +200,7 @@ fn the_whole_model_checks_pass_on_the_host() {
     let open = |profile: QwenProfile| -> qwen4_checks::Res<HostDevice> {
         Ok(match profile {
             QwenProfile::Exact => pair::host_device(lib.clone()),
-            QwenProfile::Fast => pair::host_device_fast(lib.clone()),
+            QwenProfile::Fast => pair::host_device_chunked(lib.clone()),
         })
     };
     for path in [DecodePath::Eager, DecodePath::Direct, DecodePath::Replay] {
@@ -208,7 +208,8 @@ fn the_whole_model_checks_pass_on_the_host() {
             model: model.clone(),
             open: &open,
             geometry: Geometry {
-                block_size: 4,
+                // The fast profile's blocks are whole chunks of its DeltaNet recurrence.
+                block_size: 16,
                 num_blocks: 512,
                 state_buffers: 64,
                 num_state_slots: 16,
@@ -231,6 +232,10 @@ fn the_whole_model_checks_pass_on_the_host() {
         assert!(r["drafter"]["drafts_compared"].as_u64() > Some(0), "{r}");
         assert_eq!(
             r["fast"]["against_exact"]["positions"],
+            json!(passage.len())
+        );
+        assert_eq!(
+            r["fast_serial_deltanet"]["chunked_against_serial"]["positions"],
             json!(passage.len())
         );
         if path != DecodePath::Eager {

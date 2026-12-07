@@ -112,7 +112,7 @@ pub(super) fn need_bound(d: &Dims, cfg: &Qwen4CudaExecutorConfig, fast: bool) ->
     let s = cfg.buckets.iter().map(|b| b.max_seqs).max().unwrap_or(0) as usize;
     let k = cfg.draft_tokens as usize;
     let h = d.ng_hist as usize;
-    let fold = match cfg.strategy {
+    let fold = match fold_strategy(cfg, fast) {
         StateStrategy::Live => k,
         StateStrategy::Lagging => (cfg.block_size - 1) as usize + k,
     };

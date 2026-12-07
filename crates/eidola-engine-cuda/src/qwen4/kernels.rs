@@ -1257,6 +1257,59 @@ impl Qwen4DnRec {
         rec_reversed, rec_reversed, DnRecParams, dn_rec_grid, |p| p.seq_count);
 }
 
+/// `eidola_qwen4_dn_chunk`'s grid: [`dn_rec_grid`]'s, a block a (run, value head, slice
+/// of 32 value columns), with the log decays and the status word named.
+pub fn dn_chunk_grid(p: &DnChunkParams) -> Result<[u32; 3]> {
+    ensure(p.g != 0 && p.status != 0, "dn chunk: null")?;
+    dn_rec_grid(&p.rec)
+}
+
+/// The fast profile's DeltaNet recurrence in chunks of [`DN_CHUNK`] positions
+/// (`qwen4_dn_chunk`), its products on the tensor cores as three TF32 products each; and
+/// its entry taking one TF32 product each, for the device test's measurement, and its
+/// entry storing each output unrounded, for the device test's bitwise comparisons.
+pub struct Qwen4DnChunk {
+    _module: KernelModule,
+    chunk: Kernel,
+    chunk_tf32: Kernel,
+    chunk_raw: Kernel,
+}
+
+impl Qwen4DnChunk {
+    pub const IMAGE: &'static str = "qwen4_dn_chunk";
+
+    pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Qwen4DnChunk> {
+        Qwen4DnChunk::from_module(KernelModule::load(gpu, dir, Self::IMAGE)?)
+    }
+
+    pub fn from_module(m: KernelModule) -> Result<Qwen4DnChunk> {
+        let i = Self::IMAGE;
+        // Every entry is a programmatic dependent launch.
+        m.expect_waits()?;
+        let entry = |symbol| bound::<DnChunkParams>(&m, i, symbol, DN_REC_THREADS);
+        Ok(Qwen4DnChunk {
+            chunk: entry("eidola_qwen4_dn_chunk")?,
+            chunk_tf32: entry("eidola_qwen4_dn_chunk_tf32")?,
+            chunk_raw: entry("eidola_qwen4_dn_chunk_raw")?,
+            _module: m,
+        })
+    }
+}
+
+impl Qwen4DnChunk {
+    launcher!(
+        /// The chunked recurrence over each of `p.rec.seqs`' runs.
+        chunk, chunk, DnChunkParams, dn_chunk_grid, |p| p.rec.seq_count);
+    launcher!(
+        /// [`Qwen4DnChunk::chunk`] with one TF32 product in place of each three: not the
+        /// recurrence's arithmetic, for the device test's measurement alone.
+        chunk_tf32, chunk_tf32, DnChunkParams, dn_chunk_grid, |p| p.rec.seq_count);
+    launcher!(
+        /// [`Qwen4DnChunk::chunk`] with each output stored as its f32 value, unrounded: for
+        /// the device test's bitwise comparisons alone.
+        chunk_raw, chunk_raw, DnChunkParams, dn_chunk_grid, |p| p.rec.seq_count);
+}
+
 /// A DeltaNet step's copy group: its arrays when it has items, its buffer indices in
 /// range, its rows `width` words wide.
 fn dn_rows_ok(c: &DnRows, width: u32, what: &str) -> Result<()> {

@@ -7,7 +7,7 @@
 //! Every struct's size, alignment and field offsets are asserted at compile time against
 //! the numbers the header asserts.
 
-use crate::deltanet::DnPrepParams;
+use crate::deltanet::{DnPrepParams, DnRecParams};
 use crate::qwen::abi::{CopyGroup, CopyParams};
 
 macro_rules! layout {
@@ -274,7 +274,8 @@ layout!(DnRows, 184, { half: 168 });
 
 /// The DeltaNet's per-position work before its recurrence (`Qw4DnInParams`,
 /// `qwen4_dn`): `prep`'s outputs from the sources of `conv`'s and `ab`'s items, and their
-/// staged rows. `prep.conv_in` and `prep.ab` are unused.
+/// staged rows. `prep.conv_in` and `prep.ab` are unused. With `g`, the positions' log
+/// decays (`[positions, v_heads]`, the exponents of `prep.alpha`) as well.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DnInParams {
@@ -282,8 +283,27 @@ pub struct DnInParams {
     pub conv: DnRows,
     pub ab: DnRows,
     pub status: u64,
+    pub g: u64,
 }
-layout!(DnInParams, 488, { conv: 112, ab: 296, status: 480 });
+layout!(DnInParams, 496, { conv: 112, ab: 296, status: 480, g: 488 });
+
+/// Positions of a chunk of the fast profile's chunked DeltaNet recurrence
+/// (`QW4_DN_CHUNK`): every run starts at a multiple of it, and its states exist at
+/// multiples of it only.
+pub const DN_CHUNK: u32 = 16;
+
+/// The fast profile's chunked DeltaNet recurrence (`Qw4DnChunkParams`, `qwen4_dn_chunk`):
+/// `rec`'s runs, each starting at a chunk boundary of its sequence, `g` the positions' log
+/// decays ([`DnInParams::g`]). A state write off a chunk boundary or a live store raises
+/// the bad-index status and stores nothing.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DnChunkParams {
+    pub rec: DnRecParams,
+    pub g: u64,
+    pub status: u64,
+}
+layout!(DnChunkParams, 104, { g: 88, status: 96 });
 
 /// The DeltaNet's work after its recurrence (`Qw4DnOutParams`, `qwen4_dn`): `copy`'s
 /// copies, and the gated norm of output row `r` from row `o_rows[r]` of `norm.o`, which

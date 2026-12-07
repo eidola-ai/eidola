@@ -7,7 +7,7 @@
 
 mod qwen4_common;
 
-use eidola_engine_cuda::qwen4::executor::DecodePath;
+use eidola_engine_cuda::qwen4::executor::{DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig};
 use qwen4_common::{pair, scenarios};
 
 #[test]
@@ -68,6 +68,45 @@ fn fast_profile_invariance_on_the_host() {
         qwen4_common::fast::batch_chunk_and_width(&|| pair::host_device_fast(lib.clone()));
         qwen4_common::fast::hits_and_scrubs(&|| pair::host_device_fast(lib.clone()));
         qwen4_common::fast::widened_matches_the_reference(&|| pair::host_device_fast(lib.clone()));
+        qwen4_common::fast::chunk_boundaries(&|| pair::host_device_fast(lib.clone()));
+    }
+}
+
+/// The fast profile refuses blocks that are no whole number of the DeltaNet's chunks
+/// (its states are stored at block boundaries, the chunked recurrence's at chunk
+/// boundaries); the exact profile takes them.
+#[test]
+fn the_fast_profile_takes_whole_chunks_a_block() {
+    if let Some(lib) = qwen4_common::library() {
+        let model = pair::fixture_d256();
+        let g = pair::Geometry::plain(0);
+        for (block_size, refused) in [(8, true), (24, true), (16, false), (32, false)] {
+            let cfg = Qwen4CudaExecutorConfig {
+                block_size,
+                ..pair::cuda_config_for(&g, &model)
+            };
+            let made = Qwen4CudaExecutor::new(pair::host_device_chunked(lib.clone()), &model, cfg);
+            assert_eq!(made.is_err(), refused, "blocks of {block_size}");
+        }
+        let cfg = Qwen4CudaExecutorConfig {
+            block_size: 8,
+            ..pair::cuda_config_for(&g, &model)
+        };
+        Qwen4CudaExecutor::new(pair::host_device(lib), &model, cfg).expect("the exact profile");
+    }
+}
+
+/// The fast profile's invariance scenarios (`qwen4_common::fast`) on the planning host
+/// device running the chunked DeltaNet recurrence's own body: its prefill and decode,
+/// states stored and resumed at chunk boundaries, every logits row a function of its
+/// prefix alone.
+#[test]
+fn chunked_recurrence_invariance_on_the_host() {
+    if let Some(lib) = qwen4_common::library() {
+        qwen4_common::fast::batch_chunk_and_width(&|| pair::host_device_chunked(lib.clone()));
+        qwen4_common::fast::hits_and_scrubs(&|| pair::host_device_chunked(lib.clone()));
+        qwen4_common::fast::chunk_boundaries(&|| pair::host_device_chunked(lib.clone()));
+        qwen4_common::fast::saved_states(&|| pair::host_device_chunked(lib.clone()));
     }
 }
 

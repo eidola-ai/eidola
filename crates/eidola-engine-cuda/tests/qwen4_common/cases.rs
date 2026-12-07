@@ -20,7 +20,7 @@ use eidola_engine_model::qwen4::ngram::{
     InjectWeights, NgramState, inject, layer_multipliers, row_ids, table_layout,
 };
 use eidola_engine_model::qwen4::norm::{zrms, zrms_grouped, zrms_into};
-use eidola_engine_model::rounding::{bf16_round, exp32, pinned_sum, sigmoid32, silu32};
+use eidola_engine_model::rounding::{bf16_round, exp32, pinned_sum, sigmoid32, silu32, softplus32};
 use eidola_engine_model::tensor::{Matrix, dot};
 
 use eidola_engine_cuda::deltanet::{DnRecParams, DnSeq};
@@ -3312,6 +3312,7 @@ impl DnStep {
         let v_at = self.arena.put(&vec![fill; positions * s.vdim()]);
         let beta_at = self.arena.put(&vec![fill; positions * vh]);
         let alpha_at = self.arena.put(&vec![fill; positions * vh]);
+        let g_at = self.arena.put(&vec![fill; positions * vh]);
         let conv_items = self.conv_items.clone();
         let ab_items = self.ab_items.clone();
         let mut conv_counts = Self::row_counts(&self.conv_rows, self.tokens as usize, C_NEW);
@@ -3355,10 +3356,11 @@ impl DnStep {
                 reserved: 0,
             },
             status,
+            g: g_at,
         };
         // The model crate's values at every position, padding included.
         let (mut q, mut k, mut v) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut beta, mut alpha) = (Vec::new(), Vec::new());
+        let (mut beta, mut alpha, mut g) = (Vec::new(), Vec::new(), Vec::new());
         let mut bad = false;
         let zero_cd = vec![0.0f32; cd];
         for pos in 0..positions {
@@ -3394,6 +3396,9 @@ impl DnStep {
                 let (b, a) = gates(gate[h], gate[vh + h], self.a_log[h], self.dt_bias[h]);
                 beta.push(b);
                 alpha.push(a);
+                // The log decay whose `exp32` is `α`.
+                g.push(-exp32(self.a_log[h]) * softplus32(gate[h] + self.dt_bias[h]));
+                assert_eq!(exp32(*g.last().unwrap()).to_bits(), a.to_bits());
             }
         }
         let le32 = |x: &[f32]| le_bytes(x);
@@ -3403,6 +3408,7 @@ impl DnStep {
             ("values".to_string(), v_at, le32(&v)),
             ("beta".to_string(), beta_at, le32(&beta)),
             ("alpha".to_string(), alpha_at, le32(&alpha)),
+            ("log decays".to_string(), g_at, le32(&g)),
             (
                 "status".to_string(),
                 status,
