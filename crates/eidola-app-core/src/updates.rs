@@ -567,7 +567,8 @@ pub struct AcceptedClaims {
 // Rule 2 requires signed predecessor versions and policy checkpoints.
 // Rule 3 refuses a release that names a pre-release version.
 // Rule 4 requires CI's signature to be a P-384 Fulcio leaf over SHA-384.
-pub const VERDICT_RULES: u32 = 4;
+// Rule 5 counts an attestant signature only as a P-384 + ML-DSA-87 pair.
+pub const VERDICT_RULES: u32 = 5;
 
 /// Where installing the offered update stands, in this process.
 ///
