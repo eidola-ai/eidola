@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use anonymous_credit_tokens::scalar_to_credit;
+use anonymous_credits::p384::scalar_to_credit;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request, State};
@@ -613,8 +613,8 @@ pub(crate) async fn check_presented_spends(
     for (i, act) in acts.iter().enumerate() {
         let repeated = acts[i + 1..].iter().any(|other| {
             other.issuer_key_hash == act.issuer_key_hash
-                && other.spend_proof.nullifier().as_bytes()
-                    == act.spend_proof.nullifier().as_bytes()
+                && other.spend_proof.nullifier().to_bytes()
+                    == act.spend_proof.nullifier().to_bytes()
         });
         if repeated {
             return Err(ServerError::BadRequest {
@@ -3139,7 +3139,7 @@ pub(crate) mod tests {
             let returns = partial_returns(&shares, charged).unwrap();
             assert_eq!(returns.iter().sum::<u128>(), hold - charged, "{case}");
             for (i, ((act, pre), refund)) in inputs.iter().zip(refunds).enumerate() {
-                let refund = anonymous_credit_tokens::Refund::from_cbor(
+                let refund = anonymous_credits::p384::Refund::from_cbor(
                     &URL_SAFE_NO_PAD
                         .decode(refund["refund"].as_str().unwrap())
                         .unwrap(),

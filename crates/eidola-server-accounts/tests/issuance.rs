@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use anonymous_credit_tokens::{Params, PreIssuance};
+use anonymous_credits::p384::{Params, PreIssuance};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use base64::Engine;

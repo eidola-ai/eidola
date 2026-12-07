@@ -77,7 +77,7 @@ const KEY_ID_LABEL: &[u8] = b"eidola/issuance-authorization-key-id/v1";
 const DIGEST_LABEL: &[u8] = b"eidola-issuance-request-v1";
 
 /// The longest CBOR issuance request either server reads, in bytes. A
-/// well-formed one is a point and three scalars, under 150 bytes; the bound
+/// well-formed one is a point and three scalars, 206 bytes over P-384; the bound
 /// keeps a request from making either server hash or parse more than that
 /// before anything else is checked.
 pub const MAX_ISSUANCE_REQUEST_LEN: usize = 256;
