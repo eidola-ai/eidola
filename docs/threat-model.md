@@ -72,7 +72,7 @@ Current generations of confidential-computing CPUs from AMD and Intel explicitly
 
 ### Hardware-vendor forgery
 
-If AMD, Intel, or NVIDIA issued fraudulent attestation certificates — vouching for an enclave that does not actually provide confidential execution — that layer of the verification chain would break. Open hardware roots of trust are the long-term industry direction, not something Eidola can build alone ([Trust in confidential-compute vendors](gaps.md#trust-in-confidential-compute-vendors)).
+If AMD, Intel, or NVIDIA issued fraudulent attestation certificates — vouching for an enclave that does not actually provide confidential execution — that layer of the verification chain would break. The same holds if an attacker could forge the vendors' classical attestation signatures directly ([Classical attestation signatures](gaps.md#classical-attestation-signatures)). Open hardware roots of trust are the long-term industry direction, not something Eidola can build alone ([Trust in confidential-compute vendors](gaps.md#trust-in-confidential-compute-vendors)).
 
 ### Microarchitectural side channels
 

@@ -20,6 +20,14 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 **Direction.** Open-source hardware roots of trust (such as OpenTitan) are the long-term way to reduce vendor opacity — an industry-wide shift we track rather than something Eidola can solve alone.
 
+### Classical attestation signatures
+
+**Why it matters.** Hardware attestation chains use classical public-key algorithms chosen by the silicon vendors, not by Eidola. An attacker able to break those algorithms — for instance, with a future quantum computer — could forge an attestation for a fake enclave with arbitrary measurements and TLS keys, without the vendor's involvement.
+
+**Where things stand today.** Intel TDX (currently used for GPU engines) relies on ECDSA P-256 across its certificate and attestation chain. AMD SEV-SNP (used for the gateway and CPU engines) uses RSA-4096 and ECDSA P-384. NVIDIA GPUs likewise attest with classical signatures inside the measured guest ([GPU attestation and host endorsements](#gpu-attestation-and-host-endorsements)).
+
+**Direction.** Post-quantum attestation has to come from the hardware vendors themselves, and none offers it yet. We will adopt post-quantum chains as platforms ship them.
+
 ### GPU attestation and host endorsements
 
 **Why it matters.** GPU-hosted models run on confidential VMs paired with confidential-computing GPUs. Ideally, the gateway would independently verify every GPU's cryptographic attestation chain on every connection, and host-machine policies would not depend on a single provider's endorsements.
@@ -68,9 +76,10 @@ No privacy system is finished on day one. This page catalogues every known gap o
 - **A small crowd.** Your anonymity is that of the Tor users of Eidola active at the same time, which may be few.
 - **Just-in-time conversion.** A token converted immediately before the request it pays for is paired with that request by timing, whatever the transport ([Just-in-time issuance timing](#just-in-time-issuance-timing)).
 - **Your own network** can see that you use Tor, and the app offers no bridges for networks that block it.
+- **Classical circuit cryptography.** Tor's circuit handshakes and relay identities use classical elliptic-curve cryptography. An observer who records Tor traffic and later breaks it could deanonymize which IP reached Eidola and when; request contents stay behind the app's own TLS connection to the gateway.
 - **Desktop only.** The mobile app's network belongs to its native shell, and it does not offer Tor.
 
-**Direction.** An onion service for the gateway would keep requests inside Tor end to end. A VPN provider's SOCKS proxies are supported as an alternative for people who already pay for one ([SOCKS proxies](#socks-proxies)).
+**Direction.** An onion service for the gateway would keep requests inside Tor end to end. A VPN provider's SOCKS proxies are supported as an alternative for people who already pay for one ([SOCKS proxies](#socks-proxies)). Post-quantum circuit handshakes depend on upstream Tor and Arti support.
 
 ### SOCKS proxies
 
@@ -186,6 +195,6 @@ Running `eidola serve` between CLI invocations gives the headless wallet the sam
 - **Fulcio Signed Certificate Timestamps (SCTs):** confirming that a CI signing certificate was logged in a public Certificate Transparency log (defense in depth on top of OIDC identity and chain verification).
 - **Rekor witnessed checkpoint signatures:** confirming that a verified Rekor inclusion proof roots to the globally witnessed public log head rather than a hypothetical private fork served only to Eidola.
 
-**Where things stand today.** Both CI signatures and human attestations are verified offline against pinned Rekor public keys and Signed Entry Timestamps, and human hardware-key signatures remain mandatory regardless of Fulcio.
+**Where things stand today.** Both CI signatures and human attestations are verified offline against pinned Rekor public keys and Signed Entry Timestamps, and human hardware-key signatures remain mandatory regardless of Fulcio. Rekor and Fulcio also sign with classical keys today, so an attacker able to break them could spoof log inclusion or CI provenance — though neither alone is enough to get an update accepted without the required human attestations.
 
-**Direction.** Fulcio SCT verification and witnessed Rekor checkpoint validation are both straightforward layers of defense in depth that we would like to add to the client verifier.
+**Direction.** Fulcio SCT verification and witnessed Rekor checkpoint validation are both straightforward layers of defense in depth that we would like to add to the client verifier. Post-quantum signatures for CI provenance and transparency-log proofs depend on upstream Sigstore support.
