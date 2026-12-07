@@ -7,6 +7,7 @@
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
 //!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
 //!         [--host-state-buffers N] [--layers N] [--output-spread S] [--overlap on|off]
+//!         [--seats N]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -47,7 +48,10 @@
 //! every seat's longest sequence (twice in conversations) unless `--kv-blocks`.
 //! `--overlap off` has the CUDA executor build every table of an eager step before its
 //! first launch, rather than launch each pass as its table is built (`on`, the default).
-//! Profile, graphs, path and overlap are recorded in each line.
+//! `--seats N` (by default the highest concurrency, and at least 2) is the sequences a
+//! step may hold, as a node's `MAX_SEQS`: at a concurrency above it the requests past
+//! the seats wait in the engine's queue. Profile, graphs, path, overlap and seats are
+//! recorded in each line.
 //!
 //! The scheduler takes steps of `--step-tokens` tokens (by default 2,048, the
 //! deployment's) and prefill chunks of `--prefill-chunk` positions (by default 256). The
@@ -315,6 +319,7 @@ struct Bench {
     out: PathBuf,
     layers: Option<usize>,
     output_spread: u32,
+    seats: u32,
 }
 
 fn ids_of(v: &serde_json::Value) -> Vec<u32> {
@@ -337,8 +342,7 @@ fn serve<E: Executor>(
     stats: impl Fn(&E) -> DecodeStats,
     extra: impl Fn(&E) -> serde_json::Value,
 ) {
-    let seats = u32::try_from(b.conc.iter().copied().max().unwrap_or(1).max(2))
-        .unwrap_or_else(|_| fail("concurrency"));
+    let seats = b.seats;
     let mut eng = Engine::new(
         ex,
         SchedulerConfig {
@@ -503,7 +507,7 @@ fn serve<E: Executor>(
             "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
             "step_tokens": b.step_tokens, "max_model_len": b.max_model_len, "layers": b.layers,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
-            "output_spread": b.output_spread,
+            "output_spread": b.output_spread, "seats": b.seats,
             "wall_seconds": wall, "output_tokens": output, "input_tokens": input,
             "output_tokens_per_second": output as f64 / wall,
             "input_tokens_per_second": input as f64 / wall,
@@ -606,7 +610,7 @@ fn main() {
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
              [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N] \
-             [--output-spread S]",
+             [--output-spread S] [--overlap on|off] [--seats N]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -697,7 +701,13 @@ fn main() {
         Qwen4Weights::load(store, cfg).unwrap_or_else(|e| fail(e)),
     ));
     let max_c = conc.iter().copied().max().unwrap_or(1);
-    let seats = u32::try_from(max_c.max(2)).unwrap_or_else(|_| fail("concurrency"));
+    let seats: u32 = match opt.get("seats") {
+        Some(n) => n.parse().unwrap_or_else(|_| fail("seats")),
+        None => u32::try_from(max_c.max(2)).unwrap_or_else(|_| fail("concurrency")),
+    };
+    if seats < 2 {
+        fail("seats: at least 2");
+    }
     let output_spread: u32 = opt
         .get("output-spread")
         .map_or(Ok(0), |s| s.parse())
@@ -746,6 +756,7 @@ fn main() {
         out,
         layers,
         output_spread,
+        seats,
     };
     if executor == "cuda" {
         let blocks = kv_gb * 1e9 / block_bytes(&model, block_size, draft > 0) as f64;
