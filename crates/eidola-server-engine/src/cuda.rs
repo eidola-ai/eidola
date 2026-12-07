@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use eidola_common::architecture::{HybridDims, SparseMoeDims};
 use eidola_common::engine_deployment::{
-    recurrent_kv_block_bytes, recurrent_state_buffers, sparse_moe_device_pools,
+    hybrid_host_pools, recurrent_kv_block_bytes, recurrent_state_buffers, sparse_moe_device_pools,
     sparse_moe_kv_block_bytes, sparse_moe_state_buffers,
 };
 use eidola_engine::spec::{AttentionKind, Bucket, KvGroupSpec, KvRole, ModelSpec};
@@ -824,48 +824,52 @@ pub fn derive_qwen_pools(
     })
 }
 
-/// The Qwen3.8 executor's host tier from `kv_host_bytes`: the device pools' mix scaled to
-/// the budget, as [`derive_host_blocks`] does for MiMo. With `D` the device pools' bytes
-/// (`n` KV blocks of `K` bytes, `s` state buffers of `I`), the KV groups get
-/// `floor(n × H / D)` host blocks and the state pool `floor(s × H / D)` host buffers, so
-/// the tier never exceeds `H`. 0 gives no tier; a budget giving either pool fewer than
-/// two (the null block or reserved buffer, and one to hold an entry) is refused. The
-/// least accepted budget is `eidola_common::engine_deployment::cuda_kv_host_min_bytes`,
-/// kept equal by a test here.
+/// The Qwen3.8 executor's host tier from `kv_host_bytes`, split by conversation
+/// (`eidola_common::engine_deployment::hybrid_host_pools`): the most KV blocks whose bytes
+/// and a state image for every 8,192 positions of them (and the reserved buffer) fit the
+/// budget, so the tier never exceeds it. The tier seats no sequence, so it holds none of
+/// the device pool's bases or fresh buffers. 0 gives no tier; a budget giving fewer than
+/// two blocks (the null block, and one to hold an entry) is refused. The least accepted
+/// budget is `eidola_common::engine_deployment::cuda_kv_host_min_bytes`, kept equal by a
+/// test here.
 pub fn derive_qwen_host_pools(
     dims: &HybridDims,
     kv_host_bytes: u64,
     sizing: &Sizing,
-    device: QwenPools,
 ) -> Result<QwenPools, BootError> {
-    if kv_host_bytes == 0 {
-        return Ok(QwenPools {
-            kv_blocks: 0,
-            state_buffers: 0,
-        });
-    }
-    let block = u128::from(recurrent_kv_block_bytes(dims, sizing));
-    let image = u128::from(dims.state_image_bytes());
-    let (n, s) = (
-        u128::from(device.kv_blocks),
-        u128::from(device.state_buffers),
-    );
-    let total = (n * block + s * image).max(1);
-    let h = u128::from(kv_host_bytes);
-    let (host_blocks, host_states) = (n * h / total, s * h / total);
-    for (count, what) in [(host_blocks, "KV block"), (host_states, "state buffer")] {
-        if count < 2 {
-            return Err(BootError(format!(
-                "{} ({kv_host_bytes}) gives the host tier fewer than two of each {what}",
-                env::KV_HOST_BYTES
-            )));
-        }
-    }
-    let cap = |x: u128| u32::try_from(x.min(i32::MAX as u128)).expect("capped");
+    let (kv_blocks, state_buffers) = host_tier(
+        recurrent_kv_block_bytes(dims, sizing),
+        dims.state_image_bytes(),
+        kv_host_bytes,
+        sizing,
+    )?;
     Ok(QwenPools {
-        kv_blocks: cap(host_blocks),
-        state_buffers: cap(host_states),
+        kv_blocks,
+        state_buffers,
     })
+}
+
+/// A hybrid model's host tier as `(kv_blocks, state_buffers)`, `(0, 0)` for none
+/// ([`derive_qwen_host_pools`]).
+fn host_tier(
+    block: u64,
+    image: u64,
+    kv_host_bytes: u64,
+    sizing: &Sizing,
+) -> Result<(u32, u32), BootError> {
+    if kv_host_bytes == 0 {
+        return Ok((0, 0));
+    }
+    let (blocks, states) =
+        hybrid_host_pools(sizing, block, image, kv_host_bytes).ok_or_else(|| {
+            BootError(format!(
+                "{} ({kv_host_bytes}) gives the host tier fewer than two KV blocks with their \
+             state buffers",
+                env::KV_HOST_BYTES
+            ))
+        })?;
+    let cap = |x: u64| u32::try_from(x.min(i32::MAX as u64)).expect("capped");
+    Ok((cap(blocks), cap(states)))
 }
 
 /// The Qwen3.8 CUDA executor's configuration from the node's measured one, with no device:
@@ -900,7 +904,7 @@ pub fn qwen_config(
     }
     let dims = qwen_dims(qwen);
     let pools = derive_qwen_pools(&dims, kv_device_bytes, sizing, cache)?;
-    let host = derive_qwen_host_pools(&dims, kv_host_bytes, sizing, pools)?;
+    let host = derive_qwen_host_pools(&dims, kv_host_bytes, sizing)?;
     Ok(QwenCudaExecutorConfig {
         block_size: sizing.kv_block_size,
         num_blocks: pools.kv_blocks,
@@ -1079,42 +1083,23 @@ pub fn derive_qwen4_pools(
 }
 
 /// The Qwen4 executor's host tier from `kv_host_bytes`, by Qwen3.8's rule
-/// ([`derive_qwen_host_pools`]): the device pools' mix scaled to the budget, every pool at
-/// least two. The least accepted budget is
+/// ([`derive_qwen_host_pools`]): split by conversation, a state image for every 8,192
+/// positions of its KV. The least accepted budget is
 /// `eidola_common::engine_deployment::cuda_kv_host_min_bytes`, kept equal by a test here.
 pub fn derive_qwen4_host_pools(
     dims: &SparseMoeDims,
     kv_host_bytes: u64,
     sizing: &Sizing,
-    device: Qwen4Pools,
 ) -> Result<Qwen4Pools, BootError> {
-    if kv_host_bytes == 0 {
-        return Ok(Qwen4Pools {
-            kv_blocks: 0,
-            state_buffers: 0,
-        });
-    }
-    let block = u128::from(sparse_moe_kv_block_bytes(dims, sizing));
-    let image = u128::from(dims.state_image_bytes());
-    let (n, s) = (
-        u128::from(device.kv_blocks),
-        u128::from(device.state_buffers),
-    );
-    let total = (n * block + s * image).max(1);
-    let h = u128::from(kv_host_bytes);
-    let (host_blocks, host_states) = (n * h / total, s * h / total);
-    for (count, what) in [(host_blocks, "KV block"), (host_states, "state buffer")] {
-        if count < 2 {
-            return Err(BootError(format!(
-                "{} ({kv_host_bytes}) gives the host tier fewer than two of each {what}",
-                env::KV_HOST_BYTES
-            )));
-        }
-    }
-    let cap = |x: u128| u32::try_from(x.min(i32::MAX as u128)).expect("capped");
+    let (kv_blocks, state_buffers) = host_tier(
+        sparse_moe_kv_block_bytes(dims, sizing),
+        dims.state_image_bytes(),
+        kv_host_bytes,
+        sizing,
+    )?;
     Ok(Qwen4Pools {
-        kv_blocks: cap(host_blocks),
-        state_buffers: cap(host_states),
+        kv_blocks,
+        state_buffers,
     })
 }
 
@@ -1151,7 +1136,7 @@ pub fn qwen4_config(
     }
     let dims = qwen4_dims(qwen4);
     let pools = derive_qwen4_pools(&dims, kv_device_bytes, sizing)?;
-    let host = derive_qwen4_host_pools(&dims, kv_host_bytes, sizing, pools)?;
+    let host = derive_qwen4_host_pools(&dims, kv_host_bytes, sizing)?;
     Ok(Qwen4CudaExecutorConfig {
         block_size: sizing.kv_block_size,
         num_blocks: pools.kv_blocks,
@@ -2309,14 +2294,11 @@ mod tests {
                                 "{at:?}"
                             );
                             for budget in [least, least * 3 + 12_345] {
-                                let pools =
-                                    derive_qwen_pools(&dims, budget, &sizing, &cache).unwrap();
                                 let host = cuda_kv_host_min_bytes(&shape, &sizing, &cache, budget);
-                                derive_qwen_host_pools(&dims, host, &sizing, pools)
+                                derive_qwen_host_pools(&dims, host, &sizing)
                                     .unwrap_or_else(|e| panic!("{at:?} {budget}: {e}"));
                                 assert!(
-                                    derive_qwen_host_pools(&dims, host - 1, &sizing, pools)
-                                        .is_err(),
+                                    derive_qwen_host_pools(&dims, host - 1, &sizing).is_err(),
                                     "{at:?} {budget}"
                                 );
                             }
@@ -2336,7 +2318,9 @@ mod tests {
         assert_eq!(pools.kv_blocks, i32::MAX as u32);
     }
 
-    /// The host tier scales the device pools' mix and stays within its budget; 0 is none.
+    /// The host tier is split by conversation: the most KV blocks whose bytes and a state
+    /// image for every 8,192 positions of them, with the reserved buffer, fit the budget,
+    /// whatever the device pools hold; 0 is none.
     #[test]
     fn qwen_host_pools_fit_their_budget() {
         let dims = qwen_dims(&qwen_released());
@@ -2344,18 +2328,19 @@ mod tests {
             draft_tokens: 3,
             ..sizing()
         };
-        let pools = derive_qwen_pools(&dims, 80_000_000_000, &sizing, &cache(true)).unwrap();
-        let none = derive_qwen_host_pools(&dims, 0, &sizing, pools).unwrap();
+        let block = recurrent_kv_block_bytes(&dims, &sizing);
+        let image = dims.state_image_bytes();
+        let none = derive_qwen_host_pools(&dims, 0, &sizing).unwrap();
         assert_eq!((none.kv_blocks, none.state_buffers), (0, 0));
-        for budget in [20_000_000_000u64, 68_719_476_736] {
-            let host = derive_qwen_host_pools(&dims, budget, &sizing, pools).unwrap();
-            let bytes = u64::from(host.kv_blocks)
-                * eidola_common::engine_deployment::recurrent_kv_block_bytes(&dims, &sizing)
-                + u64::from(host.state_buffers) * dims.state_image_bytes();
-            assert!(bytes <= budget, "{budget}");
-            assert!(host.kv_blocks >= 2 && host.state_buffers >= 2);
+        for budget in [20_000_000_000u64, 68_719_476_736, 120_259_084_288] {
+            let host = derive_qwen_host_pools(&dims, budget, &sizing).unwrap();
+            let (n, s) = (u64::from(host.kv_blocks), u64::from(host.state_buffers));
+            let states = |n: u64| 1 + (n * 16).div_ceil(8192).max(1);
+            assert_eq!(s, states(n), "{budget}");
+            assert!(n * block + s * image <= budget, "{budget}");
+            assert!((n + 1) * block + states(n + 1) * image > budget, "{budget}");
         }
-        let e = derive_qwen_host_pools(&dims, 1_000_000, &sizing, pools).unwrap_err();
+        let e = derive_qwen_host_pools(&dims, 1_000_000, &sizing).unwrap_err();
         assert!(e.0.contains("fewer than two"), "{e}");
     }
 
@@ -2462,9 +2447,10 @@ mod tests {
     /// budget. At 64 seats and a 104 GiB budget: blocks of 433,152 (16 positions of 20,480
     /// bytes of K and V and 3,200 of indexer keys; the drafter's 2,048 and 320, and a
     /// 16,384-byte tap) and buffers of 66,191,360 bytes, 190,975 blocks and 437 buffers
-    /// drafting, 211,400 of 378,880 bytes and 477 not; and a 112 GiB host tier in the same
-    /// mix, 205,706 blocks and 470 buffers drafting, 227,662 and 513 not. At 256 seats and
-    /// 83 GiB the KV's margin of 250 is the larger too: 507 buffers and 128,271 blocks.
+    /// drafting, 211,400 of 378,880 bytes and 477 not; and a 112 GiB host tier split by
+    /// conversation, 213,608 blocks and 419 buffers drafting, 236,519 and 463 not. At 256
+    /// seats and 83 GiB the KV's margin of 250 is the larger too: 507 buffers and 128,271
+    /// blocks.
     #[test]
     fn qwen4_pools_follow_the_documented_rule() {
         let dims = qwen4_dims(&qwen4_released());
@@ -2494,8 +2480,8 @@ mod tests {
         check(pools, budget, block, 64);
         assert_eq!((pools.kv_blocks, pools.state_buffers), (190_975, 437));
         let host_tier = 112u64 << 30;
-        let host = derive_qwen4_host_pools(&dims, host_tier, &sizing, pools).unwrap();
-        assert_eq!((host.kv_blocks, host.state_buffers), (205_706, 470));
+        let host = derive_qwen4_host_pools(&dims, host_tier, &sizing).unwrap();
+        assert_eq!((host.kv_blocks, host.state_buffers), (213_608, 419));
         let undrafted = Sizing {
             draft_tokens: 0,
             ..sizing
@@ -2503,8 +2489,8 @@ mod tests {
         let pools = derive_qwen4_pools(&dims, budget, &undrafted).unwrap();
         check(pools, budget, 16 * (20_480 + 3_200), 64);
         assert_eq!((pools.kv_blocks, pools.state_buffers), (211_400, 477));
-        let host = derive_qwen4_host_pools(&dims, host_tier, &undrafted, pools).unwrap();
-        assert_eq!((host.kv_blocks, host.state_buffers), (227_662, 513));
+        let host = derive_qwen4_host_pools(&dims, host_tier, &undrafted).unwrap();
+        assert_eq!((host.kv_blocks, host.state_buffers), (236_519, 463));
         let wide = Sizing {
             max_seqs: 256,
             max_requests: 256,
@@ -2555,13 +2541,11 @@ mod tests {
                                 "{at:?}"
                             );
                             for budget in [least, least * 3 + 12_345] {
-                                let pools = derive_qwen4_pools(&dims, budget, &sizing).unwrap();
                                 let host = cuda_kv_host_min_bytes(&shape, &sizing, &cache, budget);
-                                derive_qwen4_host_pools(&dims, host, &sizing, pools)
+                                derive_qwen4_host_pools(&dims, host, &sizing)
                                     .unwrap_or_else(|e| panic!("{at:?} {budget}: {e}"));
                                 assert!(
-                                    derive_qwen4_host_pools(&dims, host - 1, &sizing, pools)
-                                        .is_err(),
+                                    derive_qwen4_host_pools(&dims, host - 1, &sizing).is_err(),
                                     "{at:?} {budget}"
                                 );
                             }
@@ -2581,7 +2565,8 @@ mod tests {
         assert_eq!(pools.kv_blocks, i32::MAX as u32);
     }
 
-    /// The host tier scales the device pools' mix and stays within its budget; 0 is none.
+    /// The host tier is split by conversation, by Qwen3.8's rule, and stays within its
+    /// budget; 0 is none.
     #[test]
     fn qwen4_host_pools_fit_their_budget() {
         let dims = qwen4_dims(&qwen4_released());
@@ -2589,17 +2574,19 @@ mod tests {
             draft_tokens: 3,
             ..sizing()
         };
-        let pools = derive_qwen4_pools(&dims, 80_000_000_000, &sizing).unwrap();
-        let none = derive_qwen4_host_pools(&dims, 0, &sizing, pools).unwrap();
+        let block = sparse_moe_kv_block_bytes(&dims, &sizing);
+        let image = dims.state_image_bytes();
+        let none = derive_qwen4_host_pools(&dims, 0, &sizing).unwrap();
         assert_eq!((none.kv_blocks, none.state_buffers), (0, 0));
-        for budget in [20_000_000_000u64, 68_719_476_736] {
-            let host = derive_qwen4_host_pools(&dims, budget, &sizing, pools).unwrap();
-            let bytes = u64::from(host.kv_blocks) * sparse_moe_kv_block_bytes(&dims, &sizing)
-                + u64::from(host.state_buffers) * dims.state_image_bytes();
-            assert!(bytes <= budget, "{budget}");
-            assert!(host.kv_blocks >= 2 && host.state_buffers >= 2);
+        for budget in [20_000_000_000u64, 68_719_476_736, 120_259_084_288] {
+            let host = derive_qwen4_host_pools(&dims, budget, &sizing).unwrap();
+            let (n, s) = (u64::from(host.kv_blocks), u64::from(host.state_buffers));
+            let states = |n: u64| 1 + (n * 16).div_ceil(8192).max(1);
+            assert_eq!(s, states(n), "{budget}");
+            assert!(n * block + s * image <= budget, "{budget}");
+            assert!((n + 1) * block + states(n + 1) * image > budget, "{budget}");
         }
-        let e = derive_qwen4_host_pools(&dims, 1_000_000, &sizing, pools).unwrap_err();
+        let e = derive_qwen4_host_pools(&dims, 1_000_000, &sizing).unwrap_err();
         assert!(e.0.contains("fewer than two"), "{e}");
     }
 

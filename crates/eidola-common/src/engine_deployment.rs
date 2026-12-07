@@ -622,6 +622,59 @@ pub fn sparse_moe_state_buffers(sizing: &Sizing, kv_blocks: u64) -> u64 {
     seats.saturating_add(margin).saturating_add(1)
 }
 
+/// KV positions of a hybrid model's host tier (Qwen3.8's, Qwen4's) for each
+/// state image it holds: the device margin's rate
+/// ([`SPARSE_MOE_POSITIONS_PER_STATE`]), about one cached conversation's KV
+/// for its continuation point's snapshot.
+pub const HOST_TIER_POSITIONS_PER_STATE: u64 = SPARSE_MOE_POSITIONS_PER_STATE;
+
+/// State images a hybrid model's host tier of `kv_blocks` KV blocks holds:
+/// the reserved buffer and one per [`HOST_TIER_POSITIONS_PER_STATE`]
+/// positions of its KV, at least one. The tier seats no sequence, so it holds
+/// none of the device pool's bases or fresh buffers: only the snapshots the
+/// cache demotes, each with its conversation's KV. Saturates.
+pub fn hybrid_host_state_buffers(sizing: &Sizing, kv_blocks: u64) -> u64 {
+    let positions = kv_blocks.saturating_mul(u64::from(sizing.kv_block_size));
+    positions
+        .div_ceil(HOST_TIER_POSITIONS_PER_STATE)
+        .max(1)
+        .saturating_add(1)
+}
+
+/// A hybrid model's host tier from `kv_host_bytes` (Qwen3.8's node,
+/// `cuda::derive_qwen_host_pools`, and Qwen4's,
+/// `cuda::derive_qwen4_host_pools`): the most KV blocks of `block` bytes, at
+/// most `i32::MAX`, whose blocks and [`hybrid_host_state_buffers`] images of
+/// `image` bytes fit the budget, and that state count; `None` when fewer
+/// than two blocks fit (the null block, and one to hold an entry). The blocks
+/// and images are split by conversation, not in the device pools' mix, which
+/// holds a base and fresh buffers for every seat.
+pub fn hybrid_host_pools(
+    sizing: &Sizing,
+    block: u64,
+    image: u64,
+    kv_host_bytes: u64,
+) -> Option<(u64, u64)> {
+    let bytes = |n: u64| {
+        u128::from(n) * u128::from(block)
+            + u128::from(hybrid_host_state_buffers(sizing, n)) * u128::from(image)
+    };
+    let h = u128::from(kv_host_bytes);
+    // A block costs its bytes and its share of an image; the two images the
+    // rounding and the reserved buffer add bound the rest, so this many fit.
+    let per_block = u128::from(block) * u128::from(HOST_TIER_POSITIONS_PER_STATE)
+        + u128::from(sizing.kv_block_size) * u128::from(image);
+    let mut n = h.saturating_sub(2 * u128::from(image)) * u128::from(HOST_TIER_POSITIONS_PER_STATE)
+        / per_block.max(1);
+    let cap = i32::MAX as u128;
+    n = n.min(cap);
+    while n < cap && bytes(n as u64 + 1) <= h {
+        n += 1;
+    }
+    let n = n as u64;
+    (n >= 2 && bytes(n) <= h).then(|| (n, hybrid_host_state_buffers(sizing, n)))
+}
+
 /// Device bytes of a sparse-MoE model's pools of `kv_blocks` KV blocks: the
 /// blocks with the [`sparse_moe_pad_blocks`] past them, and the
 /// [`sparse_moe_state_buffers`] beside them. Saturates.
@@ -1113,7 +1166,7 @@ pub const ORDERED_PER_VALUE_BYTES: u64 = 160;
 /// string allocated at its escaped length in the body.
 pub const ORDERED_PER_TEXT_BYTE: u64 = 1;
 
-/// The most a read slot holds while `api::parse_request` runs, for a body of
+/// The most a request holds while `api::parse_request` runs, for a body of
 /// `body` bytes and `values` JSON values: the body, the parses' copies of its
 /// text ([`PARSE_PER_TEXT_BYTE`]) and both trees' nodes
 /// ([`PARSE_PER_VALUE_BYTES`] a value).
@@ -1150,6 +1203,28 @@ pub fn ordered_tree_bytes(body: u64, values: u64) -> u64 {
 /// The BPE model retains no word cache.
 pub const PREPARED_PER_BODY_BYTE: u64 = 22;
 
+/// Bytes a live request's ids keep per position of `MAX_MODEL_LEN`: the prompt
+/// ids preparation leaves (a window-sized vector), and the engine's record of
+/// the request, its prompt and its tokens grown one step at a time to the
+/// window, with the growth's allocate-before-free overlap.
+/// `eidola-server-engine`'s `tests/live_memory.rs` measures at most 43 a
+/// position over a 2^16-position window filled by its prompt, by its output
+/// or by half of each, the mock executor's own step records included.
+pub const LIVE_IDS_PER_POSITION: u64 = 48;
+
+/// Bytes a prepared request keeps per byte of its body beside its prompt ids
+/// until its last token, with [`LIVE_PER_VALUE_BYTES`] a JSON value: its tool
+/// schemas (which its output's reading checks calls against), its stop
+/// sequences and its sampling. A description is not kept; names, properties
+/// and enumerations are, each a node of the schema. `eidola-server-engine`'s
+/// `tests/live_memory.rs` measures it over bodies of tools and stop
+/// sequences up to the gateway's body cap.
+pub const LIVE_PER_BODY_BYTE: u64 = 2;
+
+/// Bytes a prepared request keeps per JSON value of its body beside
+/// [`LIVE_PER_BODY_BYTE`] a byte: a kept schema node's fixed size.
+pub const LIVE_PER_VALUE_BYTES: u64 = 32;
+
 /// KV groups an executor keeps block tables for, host mirror and device
 /// copy alike: MiMo's global and sliding target groups, and with
 /// `DRAFT_TOKENS` > 0 the drafter's. The node refuses to boot an executor
@@ -1163,36 +1238,84 @@ pub fn kv_groups(draft_tokens: u32) -> u64 {
 /// state, the model's host-side metadata): 4 GiB.
 pub const PROCESS_HEADROOM_BYTES: u64 = 4 << 30;
 
+/// The most requests a node prepares at once: reads and parses their bodies,
+/// and renders and tokenizes their prompts. Preparation is CPU work on the
+/// node's blocking pool, and the most memory a request takes; a request past
+/// these waits for a slot holding only its admission permit.
+pub const PREPARATION_SLOTS: u32 = 8;
+
+/// A node's preparation slots: [`PREPARATION_SLOTS`], at most `MAX_REQUESTS`.
+pub fn preparation_slots(sizing: &Sizing) -> u64 {
+    u64::from(sizing.max_requests.min(PREPARATION_SLOTS))
+}
+
+/// The most a preparation slot holds, for bodies of up to
+/// `MAX_REQUEST_BODY_BYTES` and `MAX_REQUEST_JSON_VALUES`: its body with its
+/// strict parse and its order-preserving parse while `api::parse_request`
+/// runs ([`read_slot_bytes`]; the second built once the first is dropped,
+/// their nodes counted as if live at once), and then that order-preserving
+/// tree while the prompt is rendered and tokenized ([`ordered_tree_bytes`]
+/// plus body × [`PREPARED_PER_BODY_BYTE`]), the two counted as if held at once.
+/// At the caps that is 1,082,130,432 bytes (1,032 MiB): 268.4 MB read, 813.7
+/// MB prepared.
+pub fn preparation_slot_bytes() -> u64 {
+    let body = crate::engine_protocol::MAX_REQUEST_BODY_BYTES as u64;
+    let values = crate::engine_protocol::MAX_REQUEST_JSON_VALUES as u64;
+    read_slot_bytes(body, values)
+        .saturating_add(ordered_tree_bytes(body, values))
+        .saturating_add(body * PREPARED_PER_BODY_BYTE)
+}
+
+/// What a live request holds beside its ids, prepared request and output
+/// reading, whatever its size: its stream's backlog of small events (taken
+/// while under 1 MiB, `http::STREAM_BACKLOG_BYTES`; an event that alone is
+/// larger is counted with the output's reading), its event buffer, and its
+/// response's and reading's fixed state: 2 MiB.
+pub const LIVE_FIXED_BYTES: u64 = 2 << 20;
+
+/// The most a prepared request keeps from its preparation to its last token,
+/// at worst, for a model of shape `shape`: per position of `MAX_MODEL_LEN`,
+/// its ids ([`LIVE_IDS_PER_POSITION`]); per token of the most it generates
+/// (`MAX_COMPLETION_TOKENS`, at most the window), its output's reading and
+/// the events that give it out ([`Shape::output_bytes_per_token`]); what it
+/// keeps from a body at `MAX_REQUEST_BODY_BYTES` and
+/// `MAX_REQUEST_JSON_VALUES` ([`LIVE_PER_BODY_BYTE`] a byte,
+/// [`LIVE_PER_VALUE_BYTES`] a value); and [`LIVE_FIXED_BYTES`].
+pub fn live_request_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
+    let body = crate::engine_protocol::MAX_REQUEST_BODY_BYTES as u64;
+    let values = crate::engine_protocol::MAX_REQUEST_JSON_VALUES as u64;
+    let window = u64::from(sizing.max_model_len);
+    let output = window.min(u64::from(crate::engine_protocol::MAX_COMPLETION_TOKENS));
+    window
+        .saturating_mul(LIVE_IDS_PER_POSITION)
+        .saturating_add(output.saturating_mul(shape.output_bytes_per_token))
+        .saturating_add(body.saturating_mul(LIVE_PER_BODY_BYTE))
+        .saturating_add(values.saturating_mul(LIVE_PER_VALUE_BYTES))
+        .saturating_add(LIVE_FIXED_BYTES)
+}
+
 /// The host memory a node's configuration commits it to, at worst, from its
-/// own code paths (`http::chat`, `api::parse_request`, `pipeline::prepare`),
-/// for bodies of up to `MAX_REQUEST_BODY_BYTES` and `MAX_REQUEST_JSON_VALUES`:
+/// own code paths (`http::chat`, `api::parse_request`, `pipeline::prepare`,
+/// the engine's record and the response's reading), for a model of shape
+/// `shape` and bodies of up to `MAX_REQUEST_BODY_BYTES` and
+/// `MAX_REQUEST_JSON_VALUES`:
 ///
-/// - the **read pool**: `MAX_REQUESTS` slots, each a body with its strict
-///   parse and its order-preserving parse (`parse_request` builds both from
-///   the body before the body is dropped, the second once the first is
-///   dropped; their nodes counted as if live at once): [`read_slot_bytes`];
-/// - the **admission pool**: `MAX_REQUESTS` admitted requests, each keeping
-///   its order-preserving tree while the prompt is rendered and tokenized:
-///   [`ordered_tree_bytes`] plus body × [`PREPARED_PER_BODY_BYTE`]. Both
-///   pools can be full at once (a slot of each per request in flight);
+/// - the **preparation slots** ([`preparation_slots`] of them), each a
+///   request whose body is read and parsed and whose prompt is prepared:
+///   [`preparation_slot_bytes`];
+/// - the **live requests**: `MAX_REQUESTS` admitted requests, each from its
+///   preparation to its last token: [`live_request_bytes`]. A request in a
+///   preparation slot is admitted too, so both can be full at once;
 /// - the block tables' host mirror: `MAX_SEQS` × ⌈`MAX_MODEL_LEN` /
 ///   `KV_BLOCK_SIZE`⌉ `i32` entries per KV group ([`kv_groups`]: two, three
 ///   with drafting);
 /// - [`PROCESS_HEADROOM_BYTES`].
-///
-/// At the caps a request slot is 1,082,130,432 bytes (1,032 MiB): 268.4 MB
-/// read, 813.7 MB admitted.
-pub fn host_memory_bytes(sizing: &Sizing) -> u64 {
-    let body = crate::engine_protocol::MAX_REQUEST_BODY_BYTES as u64;
-    let values = crate::engine_protocol::MAX_REQUEST_JSON_VALUES as u64;
-    let requests = u64::from(sizing.max_requests);
-    let read_pool = requests.saturating_mul(read_slot_bytes(body, values));
-    let admission_pool = requests.saturating_mul(
-        ordered_tree_bytes(body, values).saturating_add(body * PREPARED_PER_BODY_BYTE),
-    );
+pub fn host_memory_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
+    let preparing = preparation_slots(sizing).saturating_mul(preparation_slot_bytes());
+    let live = u64::from(sizing.max_requests).saturating_mul(live_request_bytes(shape, sizing));
     let blocks_per_seq = u64::from(sizing.max_model_len).div_ceil(u64::from(sizing.kv_block_size));
     let tables = u64::from(sizing.max_seqs) * blocks_per_seq * 4 * kv_groups(sizing.draft_tokens);
-    read_pool + admission_pool + tables + PROCESS_HEADROOM_BYTES
+    preparing + live + tables + PROCESS_HEADROOM_BYTES
 }
 
 /// The fewest bytes of device memory the CUDA executor's KV pools need on a
@@ -1385,13 +1508,11 @@ fn cuda_windowed_pools_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig
 /// the least tier is two blocks of [`uniform_kv_block_bytes`], whatever
 /// `kv_device_bytes`; [`check_device_resources`] sums the devices' shares.
 ///
-/// A shape with a [`Shape::recurrent`] state scales the same way over its two
-/// pools (`cuda::derive_qwen_host_pools`): the KV blocks `kv_device_bytes`
-/// leaves beside the state pool, less the pad block (at most `i32::MAX`), of
-/// [`recurrent_kv_block_bytes`], and the [`recurrent_state_buffers`] state
-/// images, each needing two on the host. A shape with a
-/// [`Shape::sparse_moe`] scales the same way (`cuda::derive_qwen4_host_pools`)
-/// over its [`sparse_moe_device_pools`].
+/// A shape with a [`Shape::recurrent`] state (Qwen3.8's) or a
+/// [`Shape::sparse_moe`] (Qwen4's) splits the tier by conversation instead
+/// ([`hybrid_host_pools`]), whatever `kv_device_bytes`: its least tier is two
+/// KV blocks ([`recurrent_kv_block_bytes`], [`sparse_moe_kv_block_bytes`]) and
+/// their [`hybrid_host_state_buffers`] state images.
 pub fn cuda_kv_host_min_bytes(
     shape: &Shape,
     sizing: &Sizing,
@@ -1401,25 +1522,22 @@ pub fn cuda_kv_host_min_bytes(
     if !shape.uniform_kv_groups.is_empty() {
         return uniform_kv_block_bytes(shape, sizing).saturating_mul(2);
     }
+    let hybrid = |block: u64, image: u64| {
+        block
+            .saturating_mul(2)
+            .saturating_add(hybrid_host_state_buffers(sizing, 2).saturating_mul(image))
+    };
     if let Some(dims) = &shape.recurrent {
-        let block = recurrent_kv_block_bytes(dims, sizing).max(1);
-        let states = recurrent_state_buffers(sizing, cache);
-        let state_bytes = states.saturating_mul(dims.state_image_bytes());
-        let blocks = (kv_device_bytes.saturating_sub(state_bytes) / block)
-            .saturating_sub(1)
-            .min(i32::MAX as u64);
-        let device = u128::from(blocks) * u128::from(block) + u128::from(state_bytes);
-        let smallest = u128::from(blocks.min(states).max(1));
-        return u64::try_from((2 * device).div_ceil(smallest)).unwrap_or(u64::MAX);
+        return hybrid(
+            recurrent_kv_block_bytes(dims, sizing),
+            dims.state_image_bytes(),
+        );
     }
     if let Some(dims) = &shape.sparse_moe {
-        let block = sparse_moe_kv_block_bytes(dims, sizing).max(1);
-        let (blocks, states) = sparse_moe_device_pools(dims, sizing, kv_device_bytes)
-            .unwrap_or((0, sparse_moe_state_buffers(sizing, 0)));
-        let state_bytes = states.saturating_mul(dims.state_image_bytes());
-        let device = u128::from(blocks) * u128::from(block) + u128::from(state_bytes);
-        let smallest = u128::from(blocks.min(states).max(1));
-        return u64::try_from((2 * device).div_ceil(smallest)).unwrap_or(u64::MAX);
+        return hybrid(
+            sparse_moe_kv_block_bytes(dims, sizing),
+            dims.state_image_bytes(),
+        );
     }
     let windowed = sliding_pool_blocks(shape, sizing, cache);
     let global_bytes = global_block_bytes(shape, sizing).max(1);
@@ -1476,7 +1594,7 @@ pub fn check_resources(
             })),
         ExecutorSettings::Cuda { .. } => 0,
     };
-    let host = host_memory_bytes(sizing)
+    let host = host_memory_bytes(shape, sizing)
         .saturating_add(host_kv)
         .saturating_add(kv_host_bytes);
     let host_limit = memory_mib.saturating_mul(1 << 20);
@@ -1584,7 +1702,12 @@ pub fn check_device_resources(
         }),
         ExecutorSettings::Cuda { .. } => 0,
     };
-    let host = host_memory_bytes(sizing)
+    // One node reads every response: its devices' shapes state the same output reading.
+    let reading = devices
+        .iter()
+        .max_by_key(|d| d.output_bytes_per_token)
+        .ok_or("a deployment names at least one device")?;
+    let host = host_memory_bytes(reading, sizing)
         .saturating_add(host_kv)
         .saturating_add(kv_host_bytes);
     let host_limit = memory_mib.saturating_mul(1 << 20);
@@ -2729,6 +2852,67 @@ mod tests {
         max_age_secs: 7200,
     };
 
+    /// Split by conversation, the deployments' 112 GiB host tiers hold more cached
+    /// conversations than the device pools' mix scaled to the tier would: a conversation
+    /// of 8,192 positions is its KV and one state image, and the mix spends images on the
+    /// seats' bases and fresh buffers, which the tier never uses. Qwen3.8's tier holds 163
+    /// such conversations, not 123 (its image is about 157 MB, and the mix gives it 312);
+    /// Qwen4's 417, not 383.
+    #[test]
+    fn hybrid_host_tiers_hold_more_conversations_split_by_conversation() {
+        use crate::architecture::Architecture;
+        let tier = 112u64 << 30;
+        // Conversations of 8,192 positions a tier of `n` blocks and `s` images holds.
+        let held = |n: u64, s: u64| (s - 1).min(n * 16 / 8192);
+        // The device pools' mix scaled to the tier.
+        let mixed = |n: u64, block: u64, s: u64, image: u64| {
+            let device = u128::from(n) * u128::from(block) + u128::from(s) * u128::from(image);
+            let scale = |x: u64| (u128::from(x) * u128::from(tier) / device) as u64;
+            (scale(n), scale(s))
+        };
+        // Qwen3.8-27B: 64 seats, the whole context, a 115 GiB KV budget.
+        let shape = Architecture::Qwen38Dense27B.shape();
+        let dims = shape.recurrent.unwrap();
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 262_144,
+            max_seqs: 64,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 256,
+            draft_tokens: 3,
+            max_requests: 64,
+        };
+        let (block, image) = (
+            recurrent_kv_block_bytes(&dims, &sizing),
+            dims.state_image_bytes(),
+        );
+        let states = recurrent_state_buffers(&sizing, &DS_CACHE);
+        let blocks = ((115u64 << 30) - states * image) / block - 1;
+        let (n, s) = mixed(blocks, block, states, image);
+        let (hn, hs) = hybrid_host_pools(&sizing, block, image, tier).unwrap();
+        assert_eq!((n, s, held(n, s)), (63_326, 312, 123));
+        assert_eq!((hn, hs, held(hn, hs)), (83_930, 165, 163));
+        // Qwen4-35B-A3B: 128 seats, the whole context, a 96 GiB KV budget.
+        let shape = Architecture::Qwen4Moe35BA3B.shape();
+        let dims = shape.sparse_moe.unwrap();
+        let sizing = Sizing {
+            max_model_len: 1_048_576,
+            max_seqs: 128,
+            max_prefill_chunk: 512,
+            max_requests: 128,
+            ..sizing
+        };
+        let (block, image) = (
+            sparse_moe_kv_block_bytes(&dims, &sizing),
+            dims.state_image_bytes(),
+        );
+        let (blocks, states) = sparse_moe_device_pools(&dims, &sizing, 96u64 << 30).unwrap();
+        let (n, s) = mixed(blocks, block, states, image);
+        let (hn, hs) = hybrid_host_pools(&sizing, block, image, tier).unwrap();
+        assert_eq!((n, s, held(n, s)), (196_161, 533, 383));
+        assert_eq!((hn, hs, held(hn, hs)), (213_608, 419, 417));
+    }
+
     /// Qwen3.8-27B on one B200 at its whole 262,144-position context: 64
     /// seats, steps of 2,048 tokens of prefill chunks of 256, three drafts,
     /// the cache on. The reserve
@@ -2807,8 +2991,9 @@ mod tests {
     /// (about 2,690,000 positions) and 457 state buffers: a base a seat and a
     /// pooled margin of 328, one per 8,192 positions. The margin's floor of 32
     /// alone would leave a cache of about 3,410,000 positions 32 snapshots to
-    /// continue conversations from. The 133.1 GiB of request slots and a
-    /// 112 GiB host tier fit a 256 GiB VM.
+    /// continue conversations from. Host memory is 35.2 GiB (128 live
+    /// requests of 184 MiB, eight preparation slots, the block tables and the
+    /// headroom); with a 112 GiB host tier that is 147.2 GiB.
     #[test]
     fn qwen4_fits_one_b200_at_128_seats() {
         use crate::architecture::Architecture;
@@ -2857,10 +3042,12 @@ mod tests {
                 gpu,
             )
         };
+        assert_eq!(live_request_bytes(shape, &sizing), 184 << 20);
+        assert_eq!(host_memory_bytes(shape, &sizing), 36_000 << 20);
         let tier = 112u64 << 30;
         check(budget, tier, 262_144, &SupportedGpu::B200).unwrap();
-        // The slots and the tier do not fit a 192 GiB VM.
-        let err = check(budget, tier, 196_608, &SupportedGpu::B200).unwrap_err();
+        check(budget, tier, 150_688, &SupportedGpu::B200).unwrap();
+        let err = check(budget, tier, 150_687, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("(memory)"), "{err}");
         // What the B200 leaves is under 3.3 GB more.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
@@ -3225,7 +3412,12 @@ mod tests {
                 &SupportedGpu::B300,
             )
         };
-        let needed = host_memory_bytes(&sizing) + 64 * per_block;
+        // One node reads both devices' output: DeepSeek-V4.1's reading.
+        assert_eq!(
+            devices[0].output_bytes_per_token,
+            devices[1].output_bytes_per_token
+        );
+        let needed = host_memory_bytes(&devices[0], &sizing) + 64 * per_block;
         assert_eq!(host(needed.div_ceil(1 << 20)), Ok(()));
         assert!(host(needed / (1 << 20) - 1).is_err());
     }
@@ -3361,18 +3553,24 @@ mod tests {
             )
             .is_ok()
         );
-        // A request slot is 1,082,130,432 bytes at the caps: a 32 MiB body read
-        // with both parses (the body and 3 × 32 MiB of text, 512 bytes for
-        // each of 2^18 values) and admitted with its tree (32 MiB of text, 160
-        // bytes a value) and preparation scratch (22 × 32 MiB).
+        // A preparation slot is 1,082,130,432 bytes at the caps: a 32 MiB body
+        // read with both parses (the body and 3 × 32 MiB of text, 512 bytes for
+        // each of 2^18 values) and prepared from its tree (32 MiB of text, 160
+        // bytes a value) with preparation scratch (22 × 32 MiB).
+        assert_eq!(preparation_slot_bytes(), 1_082_130_432);
+        // A live request keeps 148,897,792 bytes (142 MiB) to its last token:
+        // 131,072 positions of ids (48), 65,536 tokens of output (992), what it
+        // keeps of a 32 MiB body (2 a byte, 32 for each of 2^18 values) and 2 MiB.
+        assert_eq!(live_request_bytes(FLASH, &sizing), 148_897_792);
+        let live = live_request_bytes(FLASH, &sizing);
         let one = Sizing {
             max_requests: 1,
             ..sizing
         };
         let tables = 64 * 8192 * 8;
         assert_eq!(
-            host_memory_bytes(&one) - tables - PROCESS_HEADROOM_BYTES,
-            1_082_130_432
+            host_memory_bytes(FLASH, &one) - tables - PROCESS_HEADROOM_BYTES,
+            1_082_130_432 + live
         );
         // Drafting adds the drafter group's block tables to the host mirror
         // (and to the device's): a third 64 × 8,192 × 4 bytes.
@@ -3383,7 +3581,7 @@ mod tests {
             };
             assert_eq!(kv_groups(k), 3);
             assert_eq!(
-                host_memory_bytes(&drafting) - host_memory_bytes(&one),
+                host_memory_bytes(FLASH, &drafting) - host_memory_bytes(FLASH, &one),
                 64 * 8192 * 4
             );
         }
@@ -3392,7 +3590,15 @@ mod tests {
             max_requests: n,
             ..sizing
         };
-        // Three slots, the headroom and the tables fit 8 GiB; four do not.
+        // Requests past the eight preparation slots add only what a live
+        // request keeps.
+        assert_eq!(preparation_slots(&near(5)), 5);
+        assert_eq!(preparation_slots(&near(374)), u64::from(PREPARATION_SLOTS));
+        assert_eq!(
+            host_memory_bytes(FLASH, &near(374)) - host_memory_bytes(FLASH, &near(8)),
+            366 * live
+        );
+        // Three requests, the headroom and the tables fit 8 GiB; four do not.
         assert!(
             check_resources(
                 FLASH,
@@ -3421,11 +3627,12 @@ mod tests {
             )
             .is_err()
         );
-        // Near the limit: 59 slots fit 64 GiB; 60 do not.
+        // Near the limit: eight preparation slots and 374 live requests fit 64
+        // GiB; 375 do not.
         assert!(
             check_resources(
                 FLASH,
-                &near(59),
+                &near(374),
                 &cache,
                 &kv,
                 0,
@@ -3439,7 +3646,7 @@ mod tests {
         assert!(
             check_resources(
                 FLASH,
-                &near(60),
+                &near(375),
                 &cache,
                 &kv,
                 0,
@@ -4105,7 +4312,7 @@ mod tests {
 
         // The VM must hold the tier besides everything else: exactly.
         let m = parse_map(&base).unwrap();
-        let rest = host_memory_bytes(&m.sizing);
+        let rest = host_memory_bytes(FLASH, &m.sizing);
         let mib = |bytes: u64| bytes.div_ceil(1 << 20);
         let fits = |host: u64, memory: u64| {
             check_resources(
@@ -4374,10 +4581,12 @@ mod tests {
     }
 
     /// Every shape but the sparse-MoE one sizes its pools as it did before the sparse-MoE
-    /// state margin followed the KV: the shared minimums (device and host), reserves and host
-    /// memory of MiMo's, DeepSeek's devices', Qwen3.8's and Qwen3.5's shapes across block
-    /// sizes, context lengths, seats, draft widths and the cache switch, folded into one
-    /// digest the previous rule gave.
+    /// state margin followed the KV: the shared minimums (device, and host but for the
+    /// recurrent shapes, whose tier is split by conversation) and reserves of MiMo's,
+    /// DeepSeek's devices', Qwen3.8's and Qwen3.5's shapes across block sizes, context
+    /// lengths, seats, draft widths and the cache switch, folded into one digest the
+    /// previous rule gave. Host memory, which follows live requests' reading, is held by
+    /// `resources_fit_the_vm_and_gpus` and the deployments' fit tests.
     #[test]
     fn other_shapes_keep_their_pool_sizes() {
         use crate::architecture::Architecture;
@@ -4418,13 +4627,16 @@ mod tests {
                                     };
                                     let least = cuda_kv_min_bytes(shape, &sizing, &cache);
                                     fold(least);
-                                    for budget in [least, least * 3 + 12_345] {
-                                        fold(cuda_kv_host_min_bytes(
-                                            shape, &sizing, &cache, budget,
-                                        ));
+                                    // A recurrent shape's host tier is split by
+                                    // conversation (`hybrid_host_pools`).
+                                    if shape.recurrent.is_none() {
+                                        for budget in [least, least * 3 + 12_345] {
+                                            fold(cuda_kv_host_min_bytes(
+                                                shape, &sizing, &cache, budget,
+                                            ));
+                                        }
                                     }
                                     fold(cuda_device_reserve_bytes(shape, &sizing));
-                                    fold(host_memory_bytes(&sizing));
                                 }
                             }
                         }
@@ -4433,6 +4645,6 @@ mod tests {
             }
         }
         assert_eq!(shapes, 6);
-        assert_eq!(digest, 7_016_652_051_148_821_742);
+        assert_eq!(digest, 11_180_209_232_840_417_264);
     }
 }

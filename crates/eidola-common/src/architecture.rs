@@ -216,6 +216,18 @@ pub struct Shape {
     /// allocation (DeepSeek-V4.1's), that count; `None` for one whose reserve
     /// reads the per-token fields above (MiMo-V2.6's).
     pub step_scratch: Option<StepScratch>,
+    /// The most host bytes a live response's output keeps per token of output:
+    /// its reading (`eidola-server-engine`'s `pipeline::Decoder` over this
+    /// architecture's chat format and tokenizer: a tool call's text until the
+    /// call closes, and the texts a continuation is checked against) and the
+    /// events that give it out, every copy counted while it is made (a closed
+    /// call's text, its arguments and the chunk queued for its frames), with
+    /// buffers' growth. Measured by that crate's `tests/live_memory.rs` over
+    /// the costliest tokens of the tokenizer in plain text, reasoning, a call
+    /// closed and a call cut off, at a buffer's doubling: every architecture's
+    /// worst is a closed call of its 128-byte token, 896.9 bytes a token, and
+    /// 992 leaves over 10% margin.
+    pub output_bytes_per_token: u64,
     /// For a hybrid model whose linear-attention layers keep a recurrent state
     /// (Qwen3.8's), its dimensions, from which this crate counts the state
     /// pool, each seat's state and the executor's step scratch
@@ -521,6 +533,7 @@ pub const MIMO_V26_FLASH: Shape = Shape {
     weights_bytes: None,
     uniform_kv_groups: &[],
     drafter_weights_bytes: 0,
+    output_bytes_per_token: 992,
     step_scratch: None,
     recurrent: None,
     sparse_moe: None,
@@ -570,6 +583,7 @@ pub const QWEN38_DENSE_27B: Shape = Shape {
     weights_bytes: None,
     uniform_kv_groups: &[],
     drafter_weights_bytes: 0,
+    output_bytes_per_token: 992,
     step_scratch: None,
     recurrent: Some(QWEN38_DIMS),
     sparse_moe: None,
@@ -827,6 +841,7 @@ pub const QWEN4_MOE_35B_A3B: Shape = Shape {
     weights_bytes: None,
     uniform_kv_groups: &[],
     drafter_weights_bytes: 0,
+    output_bytes_per_token: 992,
     step_scratch: None,
     recurrent: None,
     sparse_moe: Some(QWEN4_35B_A3B_DIMS),
@@ -882,6 +897,7 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
         // 250.86 GB in the released checkpoint's headers, rounded up.
         weights_bytes: Some(250_870_000_000),
         drafter_weights_bytes: 0,
+        output_bytes_per_token: 992,
         step_scratch: Some(StepScratch {
             row_bytes: 602_248,
             draft_row_bytes: 0,
@@ -944,6 +960,7 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
         // The drafter with its own embedding copy: 9,257,832,840 bytes on
         // the device, rounded down.
         drafter_weights_bytes: 9_257_000_000,
+        output_bytes_per_token: 992,
         step_scratch: Some(StepScratch {
             row_bytes: 538_964,
             // The draft pass's taps and the main model's rows.

@@ -211,8 +211,8 @@ enum Command {
     Cancel(RequestId),
 }
 
-/// A counting bound with non-blocking acquisition: admission (requests being prepared,
-/// queued or running in the engine) and, in `http`, the read bound in front of it.
+/// A counting bound with non-blocking acquisition: admission (requests being read,
+/// prepared, queued or running in the engine).
 #[derive(Debug)]
 pub struct Admission {
     in_flight: AtomicU32,

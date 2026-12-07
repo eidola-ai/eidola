@@ -42,15 +42,66 @@ pub enum ApiError {
     DeclaredPrefix(DeclaredPrefixRefusal),
 }
 
+/// The longest message an error carries, in bytes. A message can quote the request
+/// (serde names an unknown field, a parser the text it refused), and a refusal is answered
+/// after the request's admission permit and preparation slot are given back: the
+/// message is cut here, so an answer never holds more than this of the request.
+pub const MAX_MESSAGE_BYTES: usize = 1024;
+
+/// `message`, cut to [`MAX_MESSAGE_BYTES`] at a character boundary, with `…` where it
+/// was cut.
+fn bounded(message: String) -> String {
+    if message.len() <= MAX_MESSAGE_BYTES {
+        return message;
+    }
+    bounded_display(&message)
+}
+
+/// `message`'s rendering, written no further than [`MAX_MESSAGE_BYTES`] (so a long one
+/// is never rendered whole), cut at a character boundary with `…` where it was cut.
+fn bounded_display(message: &dyn std::fmt::Display) -> String {
+    struct Capped(String, bool);
+    impl std::fmt::Write for Capped {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let room = MAX_MESSAGE_BYTES - '…'.len_utf8() - self.0.len();
+            if s.len() <= room {
+                self.0.push_str(s);
+                return Ok(());
+            }
+            let mut end = room;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.0.push_str(&s[..end]);
+            self.1 = true;
+            Err(std::fmt::Error)
+        }
+    }
+    let mut out = Capped(String::new(), false);
+    let _ = std::fmt::write(&mut out, format_args!("{message}"));
+    if out.1 {
+        out.0.push('…');
+    }
+    out.0
+}
+
 impl ApiError {
+    /// An invalid request, its message cut to [`MAX_MESSAGE_BYTES`].
     pub fn invalid(message: impl Into<String>) -> Self {
-        ApiError::InvalidRequest(message.into())
+        ApiError::InvalidRequest(bounded(message.into()))
     }
 
     /// A strict-deserialization failure. serde's message quotes offending values, which
-    /// is fine for the caller (it sent them) and is why `Display` never prints it.
+    /// is fine for the caller (it sent them) and is why `Display` never prints it; cut to
+    /// [`MAX_MESSAGE_BYTES`].
     pub fn from_serde(e: serde_json::Error) -> Self {
-        ApiError::InvalidRequest(format!("invalid request body: {e}"))
+        struct Message(serde_json::Error);
+        impl std::fmt::Display for Message {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "invalid request body: {}", self.0)
+            }
+        }
+        ApiError::InvalidRequest(bounded_display(&Message(e)))
     }
 
     pub fn status(&self) -> StatusCode {
@@ -152,10 +203,38 @@ mod tests {
 
     /// A gateway sends a refused request to another node only when
     /// `refused_before_admission` says so, so exactly the refusals raised
-    /// before anything is admitted may say so: the token and weights checks
-    /// (before the body is read), the model check (before admission), and
-    /// `Overloaded` (a read or admission slot not taken). `Unavailable` can
+    /// before anything is computed may say so: the token and weights checks
+    /// (before the body is read), the model check (before preparation), and
+    /// `Overloaded` (no admission permit taken). `Unavailable` can
     /// come after the engine ran the request, and must not.
+    /// A message that quotes the request is cut to `MAX_MESSAGE_BYTES`, at a character
+    /// boundary; a short one is kept whole.
+    #[test]
+    fn messages_are_bounded() {
+        assert_eq!(ApiError::invalid("short").message(), "short");
+        let exact = "x".repeat(MAX_MESSAGE_BYTES);
+        assert_eq!(ApiError::invalid(exact.clone()).message(), exact);
+        for long in ["y".repeat(40 << 20), "é".repeat(MAX_MESSAGE_BYTES)] {
+            let m = ApiError::invalid(long.clone()).message();
+            assert!(
+                m.len() <= MAX_MESSAGE_BYTES && m.ends_with('…'),
+                "{}",
+                m.len()
+            );
+            assert!(long.starts_with(m.trim_end_matches('…')));
+        }
+        let field = "z".repeat(1 << 20);
+        let e = serde_json::from_str::<crate::api::ChatCompletionRequest>(&format!(
+            r#"{{"{field}":1}}"#
+        ))
+        .unwrap_err();
+        let m = ApiError::from_serde(e).message();
+        assert!(
+            m.len() <= MAX_MESSAGE_BYTES && m.starts_with("invalid request body: unknown field"),
+            "{m}"
+        );
+    }
+
     #[test]
     fn only_pre_admission_refusals_say_so() {
         use eidola_common::engine_protocol::{PreAdmission, refused_before_admission};
