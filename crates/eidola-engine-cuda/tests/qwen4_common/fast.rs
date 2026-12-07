@@ -1,16 +1,19 @@
 //! The Qwen4 executor's fast profile alone through the real engine, over the fixture
 //! widened to the fast attention's head width ([`fixture_d256`]): one greedy request's
 //! tokens are the same whatever shares its batch, however its prompt is chunked, with a
-//! prefix-cache hit or without, at every draft width, and after an idle scrub; the memory
-//! scan holds after every step. Generic over the device: the planning host device
+//! prefix-cache hit or without, at every draft width, and after an idle scrub; every
+//! request's logits are the same bits whatever the step's token budget and prefill
+//! chunk; the memory scan holds after every step. Generic over the device: the planning host device
 //! (`tests/qwen4_host.rs`) and a GPU (`tests/qwen4_fast.rs`).
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use eidola_engine::engine::{CacheScope, Engine, SchedulerConfig};
+use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::sampling::SamplingParams;
+use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
 use eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutor;
 use eidola_engine_model::qwen4::Qwen4Model;
@@ -230,5 +233,150 @@ pub fn widened_matches_the_reference<D: Qwen4Device>(make: &dyn Fn() -> D) {
         h.run();
         h.flush();
         assert!(h.pair().compared_logits >= u64::from(PROBE_TOKENS));
+    }
+}
+
+/// Prompt tokens that name a request: no wider than the smallest chunk.
+const KEY_TOKENS: usize = 6;
+
+/// The fast executor under the engine, every target logits row it produces kept by its
+/// request (its first [`KEY_TOKENS`] prompt tokens, from its row at position 0) and
+/// position.
+struct Rows<D: Qwen4Device> {
+    inner: Qwen4CudaExecutor<D>,
+    /// Each slot's request, from its row at position 0.
+    owner: HashMap<u32, Vec<u32>>,
+    /// Per request and position, the logits row's bits.
+    rows: BTreeMap<(Vec<u32>, u32), Vec<u32>>,
+    /// The most query tokens one step carried.
+    widest: u32,
+}
+
+impl<D: Qwen4Device> Executor for Rows<D> {
+    fn spec(&self) -> &ModelSpec {
+        self.inner.spec()
+    }
+
+    fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
+        let mut s = step.clone();
+        s.return_logits = true;
+        let mut out = self.inner.execute(&s)?;
+        self.widest = self.widest.max(step.query_tokens());
+        for e in &step.seqs {
+            if e.context_len == 0 {
+                let start = e.token_start as usize;
+                let n = (e.num_tokens as usize).min(KEY_TOKENS);
+                self.owner
+                    .insert(e.slot, step.token_ids[start..start + n].to_vec());
+            }
+        }
+        let logits = out.logits.take().expect("logits were asked for");
+        for (e, rows) in step.seqs.iter().zip(logits) {
+            let owner = self.owner[&e.slot].clone();
+            let last = e.context_len + e.num_tokens - 1;
+            for (j, row) in (0u32..).zip(&rows) {
+                let bits: Vec<u32> = row.iter().map(|v| v.to_bits()).collect();
+                let at = (owner.clone(), last + j);
+                if let Some(seen) = self.rows.insert(at.clone(), bits.clone()) {
+                    assert_eq!(seen, bits, "position {} logits computed twice apart", at.1);
+                }
+            }
+        }
+        if !step.return_logits {
+            out.logits = None;
+        }
+        Ok(out)
+    }
+}
+
+/// Every request's logits, position by position, bit for bit the same whatever the step's
+/// token budget and prefill chunk: steps of a few rows in chunks of 7, and steps of up to
+/// 4,096 rows prefilling whole prompts side by side in pieces of 512; undrafted among
+/// requests of every sampling kind, and drafted among greedy ones.
+pub fn wide_steps<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let model = fixture_d256();
+    for k in [0u32, 3] {
+        let run = |budget: u32, chunk: u32| {
+            let g = Geometry {
+                blocks: 2048,
+                ..Geometry::plain(k)
+            };
+            let mut cfg = cuda_config_for(&g, &model);
+            cfg.record = false;
+            cfg.buckets.push(Bucket {
+                max_seqs: 32,
+                max_tokens: 4096,
+            });
+            let mut inner = Qwen4CudaExecutor::new(make(), &model, cfg).expect("the executor");
+            on_thread_path(&mut inner);
+            let ex = Rows {
+                inner,
+                owner: HashMap::new(),
+                rows: BTreeMap::new(),
+                widest: 0,
+            };
+            let sched = SchedulerConfig {
+                max_batched_tokens: budget,
+                max_prefill_chunk: chunk,
+                ..sched(chunk, k > 0)
+            };
+            let mut eng = Engine::new(ex, sched).expect("a valid configuration");
+            let mut rng = TestRng(611 + u64::from(k));
+            for id in 0..14u64 {
+                let len = 150 + usize::try_from(rng.below(320)).expect("small");
+                let out = 6 + u32::try_from(rng.below(10)).expect("small");
+                // Drafted, greedy only: a sampled token drawn through speculative acceptance
+                // follows its draft's distribution, so where a request's drafting starts
+                // (its last prompt token alone in a row drafts) picks among equally
+                // distributed tokens.
+                let sampling = if k == 0 {
+                    params(id)
+                } else {
+                    SamplingParams::greedy()
+                };
+                let r = request(
+                    id,
+                    rng.tokens(len, VOCAB),
+                    sampling,
+                    out,
+                    CacheScope::Private,
+                );
+                eng.submit(r).expect("submit");
+            }
+            let mut now = 0;
+            while eng.unfinished() > 0 {
+                eng.step(now).expect("step");
+                scan(eng.kv(), &eng.executor().inner);
+                now += 1;
+                assert!(now < 100_000, "no progress");
+            }
+            eng.flush().expect("flush");
+            assert_eq!(eng.stats().preemptions, 0, "a preemption re-keys a slot");
+            if k > 0 {
+                assert!(eng.stats().drafted > 0, "width {k}: nothing drafted");
+            }
+            let ex = eng.executor();
+            (ex.rows.clone(), ex.widest)
+        };
+        let (narrow, small) = run(256, 7);
+        let (wide, large) = run(4096, 512);
+        assert!(
+            small <= 256 && large > 2048,
+            "steps of {small} and {large} rows"
+        );
+        assert!(narrow.len() >= 14 * 6, "{} logits rows", narrow.len());
+        assert_eq!(
+            narrow.keys().collect::<Vec<_>>(),
+            wide.keys().collect::<Vec<_>>(),
+            "width {k}: the positions with logits"
+        );
+        for (at, bits) in &narrow {
+            assert!(
+                wide[at] == *bits,
+                "width {k}: position {} of a request differs between 256-token steps in \
+                 chunks of 7 and 4,096-token steps in pieces of 512",
+                at.1
+            );
+        }
     }
 }

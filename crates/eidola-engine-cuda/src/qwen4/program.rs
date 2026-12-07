@@ -211,8 +211,10 @@ pub(super) enum B {
     Xf,
     Dxf,
     Hin,
-    /// The target's and the drafter's logits.
+    /// The target's logits, a row per head row.
     Lt,
+    /// The drafter's logits, a row per drafting row: a drafting row is one host
+    /// position, so its lead pass and each chain depth give it one head row each.
     Ld,
     /// Distributions: plain rows', drafting rows' targets', the drafts'.
     Pplain,
@@ -485,7 +487,7 @@ pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize)
         (B::Dxf, r * hid * 2),
         (B::Hin, n.head.max(1) * hid * 2),
         (B::Lt, n.head.max(1) * vocab * 4),
-        (B::Ld, r * vocab * 4),
+        (B::Ld, n.drafting.max(1) * vocab * 4),
         (B::Pplain, n.samples.max(1) * ns * 8),
         (B::Ptgt, n.samples.max(1) * ns * 8),
         (B::Qd, depth.max(1) * n.drafting.max(1) * ns * 8),
@@ -2293,6 +2295,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.moe(&lw.moe, r, dh, Some(m.final_mixer.norm), a(at.ident))?;
         self.mixer(&m.final_mixer, r, self.s(B::Dxf), None)?;
         if at.head.items > 0 {
+            let held = self.scratch.bufs[B::Ld as usize].a.bytes;
+            if at.head.items * d.vocab as usize * 4 > held {
+                return Err(CudaError::new(format!(
+                    "the drafter's {} head rows past its logits' {held} bytes",
+                    at.head.items
+                )));
+            }
             self.copy_groups(tb, &[(&at.head, (d.hidden / 2) as usize, &self.x_bufs())])?;
             self.linear(
                 self.s(B::Hin),

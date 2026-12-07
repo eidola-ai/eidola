@@ -2617,7 +2617,18 @@ mod tests {
             let dims = qwen4_dims(&config);
             for block in [4u32, 16, 64] {
                 for len in [4096u32, 262_144, 1_048_576] {
-                    for (seats, step) in [(1, 64), (64, 1024), (64, 2048), (256, 2048)] {
+                    for (seats, step) in [
+                        (1, 64),
+                        (64, 1024),
+                        (64, 2048),
+                        (64, 16_384),
+                        (128, 2048),
+                        (128, 4096),
+                        (256, 2048),
+                        (256, 4096),
+                        (256, 8192),
+                        (256, 16_384),
+                    ] {
                         for draft in [0u32, 1, 3] {
                             let sizing = Sizing {
                                 kv_block_size: block,
@@ -2683,6 +2694,37 @@ mod tests {
             fast <= shared && shared - fast < 1_000_000_000,
             "{fast} {shared}"
         );
+    }
+
+    /// A step's tokens past 2,048 cost the Qwen4 executor's scratch under 1.25 MB each at 256
+    /// seats, in either profile, drafting or not: the drafter's logits take a row a drafting
+    /// row, not a row a token.
+    #[test]
+    fn qwen4_step_tokens_cost_little_scratch() {
+        let config = qwen4_released();
+        let ws = eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(148) as usize;
+        let bound = |step: u32, draft: u32, profile: QwenProfile| {
+            let sizing = Sizing {
+                kv_block_size: 16,
+                max_model_len: 262_144,
+                max_seqs: 256,
+                max_batched_tokens: step,
+                max_prefill_chunk: 512,
+                draft_tokens: draft,
+                max_requests: 256,
+            };
+            let cfg = qwen4_config(&config, &sizing, 80 << 30, 0, CudaGraphs::On, 248_320).unwrap();
+            scratch_bound(&config, &cfg, profile, ws).unwrap().total()
+        };
+        for draft in [0u32, 3] {
+            for profile in [QwenProfile::Exact, QwenProfile::Fast] {
+                let (small, large) = (bound(2048, draft, profile), bound(16_384, draft, profile));
+                assert!(
+                    large - small < 14_336 * 1_250_000,
+                    "{draft} drafts, {profile:?}: {small} at 2,048 tokens, {large} at 16,384"
+                );
+            }
+        }
     }
 
     /// A KV budget beside the step scratch's bound must leave some of the device: the

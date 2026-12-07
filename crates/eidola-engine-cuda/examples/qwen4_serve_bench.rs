@@ -70,7 +70,8 @@
 //! at counts that differ by one layer of that kind (the fourth is the first attention
 //! layer), its tokens meaningless. One executor and engine serve every concurrency in
 //! turn. Each run is one JSON line: output and input tokens per second, the time to the
-//! first token, the decode rate per stream, the drafted tokens per step, the drafts
+//! first token, the decode rate per stream, the time between a stream's deliveries of
+//! tokens (`itl_median_ms`, `itl_p99_ms`, `itl_max_ms`), the drafted tokens per step, the drafts
 //! proposed and accepted at each depth and the share accepted, the steps each path ran,
 //! and the CUDA executor's graph captures and steps that fit a rung but ran eagerly. The
 //! CUDA executor's lines also carry the host's CPU model and cores (`host_cpu`), the
@@ -423,6 +424,8 @@ fn serve<E: Executor>(
         let mut live: HashMap<u64, Live> = HashMap::new();
         let mut done: Vec<Live> = Vec::new();
         let (mut steps, mut step_s, mut produced_steps) = (0u64, Vec::new(), 0u64);
+        // Seconds between a stream's successive deliveries of tokens.
+        let mut gaps: Vec<f64> = Vec::new();
         while !queue.is_empty() || !live.is_empty() {
             while live.len() < c
                 && let Some(p) = queue.pop_front()
@@ -471,6 +474,9 @@ fn serve<E: Executor>(
                     .unwrap_or_else(|| fail("an unknown request"));
                 if !e.tokens.is_empty() {
                     any = true;
+                    if l.first.is_some() {
+                        gaps.push(at - l.last);
+                    }
                     l.first.get_or_insert(at);
                     l.last = at;
                     l.tokens.extend(&e.tokens);
@@ -519,6 +525,9 @@ fn serve<E: Executor>(
             "ttft_median": pct(&mut ttft, 0.5), "ttft_p90": pct(&mut ttft, 0.9),
             "decode_median": pct(&mut decode, 0.5), "decode_p10": pct(&mut decode, 0.1),
             "ms_per_token_c1": if c == 1 { 1000.0 / pct(&mut decode, 0.5).max(1e-9) } else { 0.0 },
+            "itl_median_ms": 1000.0 * pct(&mut gaps, 0.5),
+            "itl_p99_ms": 1000.0 * pct(&mut gaps, 0.99),
+            "itl_max_ms": 1000.0 * pct(&mut gaps, 1.0),
             "steps": steps, "step_wall_ms": 1000.0 * step_s.iter().sum::<f64>(),
             "median_step_ms": 1000.0 * pct(&mut step_s, 0.5),
             "tokens_per_producing_step": output as f64 / produced_steps.max(1) as f64,

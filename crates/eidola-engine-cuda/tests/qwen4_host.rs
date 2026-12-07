@@ -69,6 +69,7 @@ fn fast_profile_invariance_on_the_host() {
         qwen4_common::fast::hits_and_scrubs(&|| pair::host_device_fast(lib.clone()));
         qwen4_common::fast::widened_matches_the_reference(&|| pair::host_device_fast(lib.clone()));
         qwen4_common::fast::overlap_on_and_off(&|| pair::host_device_fast(lib.clone()));
+        qwen4_common::fast::wide_steps(&|| pair::host_device_fast(lib.clone()));
     }
 }
 

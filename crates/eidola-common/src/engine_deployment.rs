@@ -769,15 +769,16 @@ const SPARSE_MOE_DELTANET_KEY_DIM: u64 = 128;
 ///   rows (the routed pairs, by the larger of the profiles' paddings: the
 ///   fast one's a block more an expert of
 ///   [`SPARSE_MOE_PLACEMENT_EXPERTS`]), the
-///   fast profile's split products and attention partials, and the drafter's
-///   logits;
+///   fast profile's split products and attention partials;
 /// - the DeltaNet's staged positions, `N + Sk` (a live image runs at most
 ///   `k` positions behind, the node's state strategy), and three convolution
 ///   rows (or the injection's history) a seat more;
 /// - the exact profile's gather of [`SPARSE_ATTENTION_CHUNK`] rows of a
 ///   whole selection, its scores and its gather table;
-/// - the head's `S(k + 1)` rows of input and f32 logits, and the sampler's
-///   f64 distributions, drafts, work areas and read-back;
+/// - the head's `S(k + 1)` rows of input and f32 logits, the drafter's f32
+///   logits at its `S` drafting rows (a drafting row is one position, so a
+///   pass heads at most `S` rows), and the sampler's f64 distributions,
+///   drafts, work areas and read-back;
 /// - a decode rung's inert copies, at most the widest row a copy moves for
 ///   each of a rung's most copies;
 /// - the table ring, twice the largest step's program, allocated once at
@@ -879,10 +880,9 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         (1, (d.index_budget + 1) * 4),
         (1, 4),
         (1, lcap * 4),
-        // Exp, Ew, RowOf, Sh, Ld.
+        // Exp, Ew, RowOf, Sh.
         (3, d.top_k * 4),
         (1, d.shared_width * 2),
-        (1, v * 4),
         // The fast profile's split products and attention partials.
         (1, SPARSE_MOE_SPLIT_PARTS * hid * 4),
     ];
@@ -921,9 +921,11 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
     add(m_pad.saturating_mul(expert_in / 128 * 4));
     add(m_pad.saturating_mul(2 * d.expert_width * 2));
     add(m_pad.saturating_mul(hid * 2));
-    // The head and the sampler.
+    // The head and the sampler: the target's logits, the drafter's (a row a
+    // drafting row, one when not drafting).
     add(head.saturating_mul(hid * 2));
     add(head.saturating_mul(v * 4));
+    add(if k > 0 { drafting } else { 1 }.saturating_mul(v * 4));
     add(samples.saturating_mul(v * 8));
     add(samples.saturating_mul(v * 8));
     add(k.max(1).saturating_mul(drafting).saturating_mul(v * 8));
@@ -2800,11 +2802,11 @@ mod tests {
     /// context, steps of 2,048 tokens, three drafts, blocks of 16. Beside the
     /// KV budget is the fixed 4 GiB, 65 seats of about 84.7 MB (a 66.2 MB live
     /// image, 18 positions of tail, four kept rows), the RoPE tables and the
-    /// step scratch of either profile (about 8.4 GB); a 104 GiB budget then
-    /// holds 190,975 blocks of 433,152 bytes (about 3,056,000 positions) and
-    /// 437 state buffers: a base a seat and a pooled margin of 372, one per
+    /// step scratch of either profile (about 5.3 GB); a 107 GiB budget then
+    /// holds 196,628 blocks of 433,152 bytes (about 3,146,000 positions) and
+    /// 449 state buffers: a base a seat and a pooled margin of 384, one per
     /// 8,192 positions. The seats' floor of 16 would leave a cache of about
-    /// 3,900,000 positions 16 snapshots to continue conversations from. The
+    /// 4,000,000 positions 16 snapshots to continue conversations from. The
     /// 68.5 GiB of request slots and a 112 GiB host tier fit a 192 GiB VM.
     #[test]
     fn qwen4_fits_one_b200_at_64_seats() {
@@ -2825,21 +2827,21 @@ mod tests {
         assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 84_679_680);
         assert_eq!(sparse_moe_pad_blocks(&sizing), 1);
         let reserve = cuda_device_reserve_bytes(shape, &sizing);
-        assert_eq!(reserve / 100_000_000, 180, "{reserve}");
+        assert_eq!(reserve / 100_000_000, 151, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
-        assert_eq!(scratch / 100_000_000, 81, "{scratch}");
+        assert_eq!(scratch / 100_000_000, 52, "{scratch}");
         // Every file of the repository at its revision.
         let pack = 60_201_793_333;
-        let budget = 104u64 << 30;
+        let budget = 107u64 << 30;
         let (blocks, states) = sparse_moe_device_pools(&dims, &sizing, budget).unwrap();
-        assert_eq!((blocks, states), (190_975, 437));
+        assert_eq!((blocks, states), (196_628, 449));
         assert_eq!(states, 1 + 64 + blocks * 16 / 8192);
         assert!(sparse_moe_pools_bytes(&dims, &sizing, blocks) <= budget);
         assert!(sparse_moe_pools_bytes(&dims, &sizing, blocks + 1) > budget);
-        // The seats' floor alone: 81 buffers beside about 3.9 M positions.
+        // The seats' floor alone: 81 buffers beside about 4.0 M positions.
         assert_eq!(sparse_moe_state_buffers(&sizing, 0), 81);
         let floor = (budget - 81 * dims.state_image_bytes()) / block - 1;
-        assert_eq!(floor * 16 / 100_000, 39, "{floor}");
+        assert_eq!(floor * 16 / 100_000, 40, "{floor}");
         assert!(budget >= cuda_kv_min_bytes(shape, &sizing, &DS_CACHE));
         let check = |budget: u64, host: u64, memory: u64, gpu: &SupportedGpu| {
             check_resources(

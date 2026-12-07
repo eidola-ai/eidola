@@ -1,7 +1,8 @@
 //! The Qwen4 CUDA executor in its fast profile on a GPU, over the fixture widened to the
 //! fast attention's head width: one greedy request's tokens the same whatever shares its
 //! batch, however chunked, with a cache hit or without, at every draft width and after an
-//! idle scrub, the memory scan after every step, and with the overlap on and off
+//! idle scrub, the memory scan after every step, with the overlap on and off, and every
+//! request's logits the same bits in steps of any budget and chunk
 //! (`qwen4_common::fast`); eagerly, and with
 //! uniform decode steps padded to their rungs both launched directly and replayed from
 //! graphs. `EIDOLA_QWEN4_DEVICE_ONLY` narrows a run to the parts it names (`rungs` for the
@@ -48,6 +49,10 @@ fn qwen4_fast_invariance_on_the_device() {
     if part("overlap_on_and_off") {
         fast::overlap_on_and_off(&make);
         eprintln!("ok      overlap_on_and_off");
+    }
+    if part("wide_steps") {
+        fast::wide_steps(&make);
+        eprintln!("ok      wide_steps");
     }
     if !part("rungs") {
         return;
