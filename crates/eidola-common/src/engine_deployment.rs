@@ -2290,7 +2290,8 @@ mod tests {
     /// tables and the fast profile's step scratch; a 115 GiB budget then holds
     /// the state pool's 321 buffers and about 1,040,000 positions of KV. The
     /// state pool is what limits the seats: at 128 the KV would hold about
-    /// 150,000 positions.
+    /// 150,000 positions. The 68.5 GiB of request slots and a 112 GiB host
+    /// tier fit the 192 GiB VM.
     #[test]
     fn qwen_fits_one_b200_at_its_whole_context() {
         use crate::architecture::Architecture;
@@ -2332,7 +2333,10 @@ mod tests {
                 gpu,
             )
         };
-        check(budget, 64 << 30, &SupportedGpu::B200).unwrap();
+        check(budget, 112 << 30, &SupportedGpu::B200).unwrap();
+        // A 128 GiB tier does not fit beside the slots.
+        let err = check(budget, 128 << 30, &SupportedGpu::B200).unwrap_err();
+        assert!(err.contains("(memory)"), "{err}");
         // What the B200 leaves is under 4 GB more.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
         assert!(room - budget < 4_000_000_000, "{room}");
