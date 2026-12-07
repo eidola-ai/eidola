@@ -147,6 +147,30 @@ pub fn batch_chunk_and_width<D: Qwen4Device>(make: &dyn Fn() -> D) {
     }
 }
 
+/// Every request's tokens, greedy and sampled, the same with the overlap on and off
+/// (`with_overlap`): a drafted batch prefilled in chunks, the probe among requests of
+/// every sampling kind.
+pub fn overlap_on_and_off<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let model = fixture_d256();
+    let run = |on: bool| {
+        let mut outputs = None;
+        with_overlap(on, || {
+            let mut s = Solo::new(&model, make(), 3, sched(7, true));
+            s.submit(probe(PROBE, CacheScope::Private));
+            for r in others(&mut TestRng(77), 6) {
+                s.submit(r);
+            }
+            s.run();
+            assert!(s.eng.stats().drafted > 0, "nothing drafted");
+            outputs = Some(s.outputs.clone());
+        });
+        outputs.expect("the run")
+    };
+    let (on, off) = (run(true), run(false));
+    assert_eq!(on.len(), 7);
+    assert_eq!(on, off);
+}
+
 /// Greedy tokens independent of a prefix-cache hit, and the same again after the idle
 /// scrub cleared the scratch.
 pub fn hits_and_scrubs<D: Qwen4Device>(make: &dyn Fn() -> D) {

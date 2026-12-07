@@ -1,8 +1,10 @@
 //! The Qwen4 CUDA executor in its exact profile on a GPU, held to the CPU reference
 //! executor step for step through the real engine: the scenarios of `tests/qwen4_host.rs`
 //! (`qwen4_common::scenarios`), eagerly, and with uniform decode steps padded to their
-//! rungs both launched directly and replayed from graphs. Skipped, saying why, without a device or
-//! `EIDOLA_ENGINE_KERNELS_DIR`.
+//! rungs both launched directly and replayed from graphs; and the eager scenarios again with
+//! the overlap off (each eager pass launched after every table of its step is built), so
+//! that both orders of the host's work give the reference's bits. Skipped, saying why,
+//! without a device or `EIDOLA_ENGINE_KERNELS_DIR`.
 
 mod qwen4_common;
 
@@ -57,4 +59,33 @@ fn qwen4_tiny_scenarios_on_the_device() {
         assert!(n > 0, "{path:?}: no step ran on a rung");
         eprintln!("ok      the same on rungs, {path:?} ({n} rung steps)");
     }
+}
+
+#[test]
+fn qwen4_tiny_scenarios_without_the_overlap_on_the_device() {
+    if !eidola_engine_cuda::Gpu::available() {
+        eprintln!(
+            "SKIPPED qwen4_tiny_scenarios_without_the_overlap_on_the_device: no CUDA device on \
+             this machine (a GPU session runs it)"
+        );
+        return;
+    }
+    let Ok(dir) = std::env::var("EIDOLA_ENGINE_KERNELS_DIR") else {
+        eprintln!(
+            "SKIPPED qwen4_tiny_scenarios_without_the_overlap_on_the_device: \
+             EIDOLA_ENGINE_KERNELS_DIR is not set"
+        );
+        return;
+    };
+    let make = || device(&dir);
+    qwen4_common::pair::with_overlap(false, || {
+        scenarios::one_request(make());
+        scenarios::chunkings(&make);
+        scenarios::hits_and_pressure(&make);
+        scenarios::past_the_budget(&make);
+        scenarios::drafts_across_flushes(&make);
+        scenarios::mixed_widths(&make);
+        scenarios::drafts_shed_under_pressure(&make);
+    });
+    eprintln!("ok      the same without the overlap");
 }
