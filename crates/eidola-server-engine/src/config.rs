@@ -103,6 +103,9 @@ pub struct Config {
     /// Host memory for the prefix cache's host tier, in bytes (0: none); each executor
     /// derives its host block counts from it.
     pub kv_host_bytes: u64,
+    /// How long a request's body may take to arrive once its read slot is held
+    /// ([`crate::http::BODY_READ_DEADLINE`]; not read from the environment).
+    pub body_read_deadline: std::time::Duration,
 }
 
 /// A refused configuration. Names the variable and the problem, never its value (one of
@@ -181,6 +184,7 @@ impl Config {
             sizing: measured.sizing,
             cache: measured.cache,
             kv_host_bytes: measured.kv_host_bytes,
+            body_read_deadline: crate::http::BODY_READ_DEADLINE,
         })
     }
 }

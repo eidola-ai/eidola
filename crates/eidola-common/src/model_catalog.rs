@@ -25,7 +25,9 @@
 //!   separators), and none is listed twice;
 //! - the source is `<owner>/<name>` at a 40-hex-digit revision;
 //! - display and capabilities are complete (a context window, a ceiling
-//!   inside it, text in and text out, no repeated modality);
+//!   inside it and no higher than a node generates,
+//!   [`crate::engine_protocol::MAX_COMPLETION_TOKENS`], text in and text out,
+//!   no repeated modality);
 //! - the base price is finite and non-negative, per token or per request; a
 //!   per-token row may also state a cached-input price, no higher than its
 //!   input price, and **a token-priced row declares `max_output_tokens`**:
@@ -286,6 +288,15 @@ pub fn parse(path: &str, bytes: &[u8]) -> Result<Row, String> {
             "capabilities.max_output_tokens must be positive and less than context_length, so a \
              prompt still fits",
         ));
+    }
+    if let Some(ceiling) = caps.max_output_tokens
+        && ceiling > u64::from(crate::engine_protocol::MAX_COMPLETION_TOKENS)
+    {
+        return Err(at(&format!(
+            "capabilities.max_output_tokens must be at most {}, the most a node generates for \
+             one request",
+            crate::engine_protocol::MAX_COMPLETION_TOKENS
+        )));
     }
     for (field, list) in [
         ("input_modalities", &caps.input_modalities),
