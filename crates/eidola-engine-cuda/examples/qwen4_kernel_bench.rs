@@ -1,7 +1,7 @@
 //! Qwen4 kernel timings on a GPU (dev-only), one JSON line each, for the kernels Qwen4
 //! shares with Qwen3.8 at Qwen4's released shapes:
 //!
-//!     qwen4_kernel_bench <kernel dir> [--quick]
+//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving]
 //!
 //! - `copy`: device-to-device bandwidth (the streaming roofline every estimate assumes);
 //! - `dn_rec`: one DeltaNet layer's recurrence (16 key heads, 32 value heads of 128) in
@@ -49,6 +49,12 @@
 //!   in each profile's form, a block a key head (`heads`) and the vector form, at 1, 2, 4, 8, 16, 64 and 256 decode rows, one row of four
 //!   positions (a drafted step's verify), 64 rows of four positions, and a 2,048-token
 //!   step's eight prefill runs of 256 ([`dn_steps`]);
+//! - `q4_dn_serving`: 63 decode runs beside one 512-token prefill, including live
+//!   histories, seven snapshot writes and 57 tail writes. Times the input, recurrence,
+//!   output, output copies and norm separately, then the dependent three-kernel chain.
+//!   `--dn-serving` runs only this case. The chain's wall time is per layer; individual
+//!   kernel intervals in a profiler include the wait for their predecessor and must
+//!   not be added ([`dn_serving`]);
 //! - `q4_mixer_up`: a mixer's activations, up projection and block input at 1, 2, 4 and
 //!   8 rows, as the one fused launch and as its three launches ([`mixer_up`]).
 //!
@@ -95,7 +101,8 @@ use eidola_engine_cuda::qwen4::cutlass::{
 };
 use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
 use eidola_engine_cuda::qwen4::kernels::{
-    NARROW_ROWS, Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Ops,
+    NARROW_ROWS, Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Ops, dn_in_vec_grid,
+    dn_out_vec_grid,
 };
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
@@ -164,13 +171,18 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args
         .get(1)
-        .unwrap_or_else(|| fail("usage: qwen4_kernel_bench <kernel dir> [--quick]"));
+        .unwrap_or_else(|| fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving]"));
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
+    if args.iter().any(|a| a == "--dn-serving") {
+        dn_serving(&dir, if quick { 3 } else { 20 });
+        return;
+    }
     launch_chain(&dir, if quick { 3 } else { 20 });
     qwen4_kernels(&dir, if quick { 3 } else { 20 });
     row_forms(&dir, if quick { 3 } else { 20 });
     dn_steps(&dir, if quick { 3 } else { 20 });
+    dn_serving(&dir, if quick { 3 } else { 20 });
     mixer_up(&dir, if quick { 3 } else { 20 });
     gemm_chain(&dir, if quick { 3 } else { 20 });
     let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
@@ -1522,6 +1534,272 @@ fn dn_steps(dir: &KernelDir, it: u32) {
                 );
             }
         }
+    }
+}
+
+/// A mixed serving step: one 512-token prefill and 63 one-token decodes, no folds or
+/// drafts. The prefill and six decodes save a boundary snapshot; the other 57 decodes
+/// keep a tail row. Every run saves its live history and recurrence. All buffers and
+/// item tables are device allocations, as in `qwen4::program::deltanet`; state images
+/// use the released model's full stride, including its other layers and n-gram state.
+/// The fixed sources and disjoint destinations keep repeated measurements on the same
+/// inputs. The isolated output includes both post-copy groups; the chain exposes the
+/// recurrence wait inside an output kernel's profiler interval under dependent launch.
+fn dn_serving(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let dn = Qwen4Dn::load(gpu, dir).unwrap_or_else(|e| fail(e));
+    let rec = Qwen4DnRec::load(gpu, dir).unwrap_or_else(|e| fail(e));
+    let ok = |r: eidola_engine_cuda::Result<()>| r.unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &q4,
+        keep: Vec::new(),
+    };
+    let (runs, rows) = (64usize, 575usize);
+    let (kh, vh) = DN_HEADS;
+    let (cd, vd, ab) = (CONV_DIM, (vh * KEY_DIM) as usize, 2 * vh as usize);
+    let proj_n = cd + vd + ab;
+    let layer_bytes = (3 * cd + vd * KEY_DIM as usize) * 4;
+    let image_stride = (DN_LAYERS * layer_bytes + 9 * 8192 * 4 + 4).next_multiple_of(cd * 4);
+    let rpi = image_stride / (cd * 4);
+    let tail_ring = 15usize;
+    let conv_rows = rows + 3 * runs;
+    // Buffer numbers and row strides match the planner's copy groups. Separate source
+    // images preserve the same inputs over graph replays; destinations retain the
+    // production image stride and slot order.
+    let (c_states, c_live, c_tail, c_conv, c_new, c_zero) = (0, 1, 2, 3, 4, 5);
+    let (a_tail, a_staged, a_new) = (0, 1, 2);
+    let source = a.zeroed(runs * image_stride);
+    let live = a.zeroed(runs * image_stride);
+    let states = a.zeroed(8 * image_stride);
+    let zero = a.zeroed(3 * cd * 4);
+    let tails_conv = a.zeroed(runs * tail_ring * cd * 4);
+    let tails_ab = a.zeroed(runs * tail_ring * ab * 4);
+    let conv = a.zeroed(conv_rows * cd * 4);
+    let staged_ab = a.zeroed(rows * ab * 4);
+    let proj = a.noise(rows * proj_n * 2, 61);
+    let mut stage_conv = Vec::new();
+    let mut stage_ab = Vec::new();
+    let mut post_conv = Vec::new();
+    let mut post_ab = Vec::new();
+    let mut window = Vec::new();
+    let mut seqs = Vec::new();
+    let (mut cv, mut row) = (0usize, 0usize);
+    for r in 0..runs {
+        let n = if r == 0 { 512 } else { 1 };
+        let snapshot = r < 7;
+        // Prefill at zero; six decodes finish a 16-position block, the rest at 13.
+        let pos = if r == 0 {
+            0
+        } else if snapshot {
+            15
+        } else {
+            12
+        };
+        for j in 0..3 {
+            stage_conv.push((
+                if r == 0 { c_zero } else { c_live },
+                w32(if r == 0 { j } else { r * rpi + j }),
+                c_conv,
+                w32(cv + j),
+            ));
+        }
+        for j in 0..n {
+            stage_conv.push((c_new, w32(row + j), c_conv, w32(cv + 3 + j)));
+            stage_ab.push((a_new, w32(row + j), a_staged, w32(row + j)));
+            window.push(w32(cv + j));
+        }
+        if snapshot {
+            for j in 0..3 {
+                post_conv.push((c_conv, w32(cv + n + j), c_states, w32((r + 1) * rpi + j)));
+            }
+        }
+        for j in 0..3 {
+            post_conv.push((c_conv, w32(cv + n + j), c_live, w32(r * rpi + j)));
+        }
+        if !snapshot {
+            let ti = w32(r * tail_ring + pos % tail_ring);
+            post_conv.push((c_conv, w32(cv + 3), c_tail, ti));
+            post_ab.push((a_staged, w32(row), a_tail, ti));
+        }
+        let mut seq = DnSeq {
+            src: if r == 0 {
+                0
+            } else {
+                source + (r * image_stride) as u64
+            },
+            live: live + (r * image_stride) as u64,
+            first: w32(row),
+            count: w32(n),
+            out_from: 0,
+            live_after: w32(n),
+            writes: u32::from(snapshot),
+            ..DnSeq::default()
+        };
+        if snapshot {
+            seq.write_after[0] = w32(n);
+            seq.write_dst[0] = states + ((r + 1) * image_stride) as u64;
+        }
+        seqs.push(seq);
+        cv += 3 + n;
+        row += n;
+    }
+    assert_eq!(
+        (
+            stage_conv.len(),
+            stage_ab.len(),
+            post_conv.len(),
+            post_ab.len()
+        ),
+        (767, 575, 270, 57)
+    );
+    let conv_bufs = [
+        (states, (8 * rpi) as u64),
+        (source, (runs * rpi) as u64),
+        (tails_conv, (runs * tail_ring) as u64),
+        (conv, conv_rows as u64),
+        (proj, rows as u64),
+        (zero, 3),
+    ];
+    let ab_bufs = [
+        (tails_ab, (runs * tail_ring) as u64),
+        (staged_ab, rows as u64),
+        (proj + ((cd + vd) * 2) as u64, rows as u64),
+    ];
+    let mut group = |items: &[(u32, u32, u32, u32)], width, bufs: &[(u64, u64)]| {
+        let col = |f: fn(&(u32, u32, u32, u32)) -> u32| {
+            bytes_of(&items.iter().map(f).collect::<Vec<_>>())
+        };
+        let mut g = CopyGroup {
+            src_buf: a.put(&col(|x| x.0)),
+            src_row: a.put(&col(|x| x.1)),
+            dst_buf: a.put(&col(|x| x.2)),
+            dst_row: a.put(&col(|x| x.3)),
+            width: w32(width),
+            items: w32(items.len()),
+            ..CopyGroup::default()
+        };
+        for (i, &(addr, rows)) in bufs.iter().enumerate() {
+            g.buf[i] = addr;
+            g.rows[i] = rows;
+        }
+        g
+    };
+    let conv_g = group(&stage_conv, cd, &conv_bufs);
+    let ab_g = group(&stage_ab, ab, &ab_bufs);
+    let mut post_bufs = conv_bufs;
+    post_bufs[c_live as usize].0 = live;
+    let post_c = group(&post_conv, cd, &post_bufs);
+    let post_a = group(&post_ab, ab, &ab_bufs);
+    let status = a.zeroed(4);
+    let prep = DnPrepParams {
+        window: a.put(&bytes_of(&window)),
+        conv_w: a.noise(cd * 4 * 4, 62),
+        exp_a_log: a.put(&bytes_of(&vec![1.0f32; vh as usize])),
+        dt_bias: a.zeroed(vh as usize * 4),
+        q: a.zeroed(rows * (kh * KEY_DIM) as usize * 4),
+        k: a.zeroed(rows * (kh * KEY_DIM) as usize * 4),
+        v: a.zeroed(rows * vd * 4),
+        beta: a.zeroed(rows * vh as usize * 4),
+        alpha: a.zeroed(rows * vh as usize * 4),
+        positions: w32(rows),
+        k_heads: kh,
+        v_heads: vh,
+        k_dim: KEY_DIM,
+        v_dim: KEY_DIM,
+        ..DnPrepParams::default()
+    };
+    let p_in = DnInParams {
+        prep,
+        conv: DnRows {
+            g: conv_g,
+            half: c_new,
+            stride: w32(proj_n),
+            staged: c_conv,
+            reserved: 0,
+        },
+        ab: DnRows {
+            g: ab_g,
+            half: a_new,
+            stride: w32(proj_n),
+            staged: a_staged,
+            reserved: 0,
+        },
+        status,
+    };
+    let p_rec = DnRecParams {
+        seqs: a.put(&bytes_of(&seqs)),
+        q: prep.q,
+        k: prep.k,
+        v: prep.v,
+        beta: prep.beta,
+        alpha: prep.alpha,
+        out: a.zeroed(rows * vd * 4),
+        state_offset: (3 * cd * 4) as u64,
+        seq_count: w32(runs),
+        k_heads: kh,
+        v_heads: vh,
+        k_dim: KEY_DIM,
+        v_dim: KEY_DIM,
+        reserved: 0,
+    };
+    let mut copy = CopyParams {
+        groups: 2,
+        status,
+        ..CopyParams::default()
+    };
+    copy.group[0] = post_c;
+    copy.group[1] = post_a;
+    let p_out = DnOutParams {
+        copy,
+        norm: DnNormParams {
+            o: p_rec.out,
+            z: proj + (cd * 2) as u64,
+            weight: a.put(&bytes_of(&[1.0f32; KEY_DIM as usize])),
+            out: a.zeroed(rows * vd * 2),
+            rows: w32(rows),
+            v_heads: vh,
+            v_dim: KEY_DIM,
+            z_stride: w32(proj_n),
+            eps: 1e-6,
+            reserved: 0,
+        },
+        o_rows: a.put(&bytes_of(&(0..w32(rows)).collect::<Vec<_>>())),
+        o_count: rows as u64,
+    };
+    assert_eq!(dn_in_vec_grid(&p_in).unwrap(), [3642, 1, 1]);
+    assert_eq!(dn_out_vec_grid(&p_out).unwrap(), [2627, 1, 1]);
+    let mut copies = p_out;
+    copies.norm.rows = 0;
+    let mut norm = p_out;
+    norm.copy.groups = 0;
+    for part in ["in", "rec", "out", "out_copies", "out_norm", "chain"] {
+        // SAFETY: all item rows, sequence state images and outputs above are allocated
+        // for the released widths; each read follows its producer on the same stream.
+        let us = replayed(&q4, it, 20, &mut |_| unsafe {
+            match part {
+                "in" => ok(dn.dn_in_vec_fast(gpu, &p_in)),
+                "rec" => ok(rec.rec(gpu, &p_rec)),
+                "out" => ok(dn.dn_out_vec_fast(gpu, &p_out)),
+                "out_copies" => ok(dn.dn_out_vec_fast(gpu, &copies)),
+                "out_norm" => ok(dn.dn_out_vec_fast(gpu, &norm)),
+                _ => {
+                    ok(dn.dn_in_vec_fast(gpu, &p_in));
+                    ok(rec.rec(gpu, &p_rec));
+                    ok(dn.dn_out_vec_fast(gpu, &p_out));
+                }
+            }
+        });
+        let mut st = [0u8; 4];
+        // SAFETY: the allocated status word, read after the timed launches drain.
+        ok(unsafe { q4.download(status, &mut st) });
+        if st != [0; 4] {
+            fail(format!("dn serving: status {:#x}", u32::from_le_bytes(st)));
+        }
+        println!(
+            "{{\"bench\":\"q4_dn_serving\",\"part\":\"{part}\",\"form\":\"fast\",\"runs\":{runs},\"rows\":{rows},\"prefill\":512,\"stage_conv\":767,\"stage_ab\":575,\"post_conv\":270,\"post_ab\":57,\"us\":{us:.2}}}"
+        );
     }
 }
 
