@@ -2616,8 +2616,8 @@ mod tests {
         for config in [qwen4_released(), qwen4_tiny()] {
             let dims = qwen4_dims(&config);
             for block in [4u32, 16, 64] {
-                for len in [4096u32, 262_144] {
-                    for (seats, step) in [(1, 64), (64, 1024), (256, 2048)] {
+                for len in [4096u32, 262_144, 1_048_576] {
+                    for (seats, step) in [(1, 64), (64, 1024), (64, 2048), (256, 2048)] {
                         for draft in [0u32, 1, 3] {
                             let sizing = Sizing {
                                 kv_block_size: block,

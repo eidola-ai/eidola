@@ -748,10 +748,15 @@ pub const SPARSE_MOE_TABLE_PASS_WORDS: u64 = 4096 + 64 * 64;
 /// The table ring's least size (`qwen4::program::TABLE_RING_MIN`).
 const SPARSE_MOE_TABLE_RING_MIN: u64 = 1 << 20;
 
+/// The key width the DeltaNet's staged queries and keys take, whatever the
+/// model's (`eidola-engine-cuda`'s `deltanet::KEY_DIM`).
+const SPARSE_MOE_DELTANET_KEY_DIM: u64 = 128;
+
 /// A sparse-MoE model's step scratch, bounded from above in either profile:
 /// the buffers its step program grows to (`eidola-engine-cuda`'s
 /// `qwen4::program::buffer_bytes`, each allocated at the next power of two),
-/// its table ring and its decode rungs' tables, at the most any pass of the
+/// its table ring, its decode rungs' tables and every seat's resident tables,
+/// at the most any pass of the
 /// sizing needs (`qwen4::scratch::scratch_bound`, the executor's own bound,
 /// which the node's tests hold below this one). With `N` =
 /// `MAX_BATCHED_TOKENS`, `S` = `MAX_SEQS`, `k` = `DRAFT_TOKENS`, `B` =
@@ -766,9 +771,11 @@ const SPARSE_MOE_TABLE_RING_MIN: u64 = 1 << 20;
 ///   [`SPARSE_MOE_PLACEMENT_EXPERTS`]), the
 ///   fast profile's split products and attention partials, and the drafter's
 ///   logits;
-/// - the DeltaNet's staged positions, `N + Sk` (a live image runs at most
-///   `k` positions behind, the node's state strategy), and three convolution
-///   rows (or the injection's history) a seat more;
+/// - the DeltaNet's staged positions, `N + ST` (the fast profile's state
+///   lags to its block's base, at most `T` positions behind; the exact
+///   profile's live image at most `k`), and three convolution rows (or the
+///   injection's history) a seat more; and the fast profile's log decays of
+///   every staged position;
 /// - the exact profile's gather of [`SPARSE_ATTENTION_CHUNK`] rows of a
 ///   whole selection, its scores and its gather table;
 /// - the head's `S(k + 1)` rows of input and f32 logits, and the sampler's
@@ -776,15 +783,15 @@ const SPARSE_MOE_TABLE_RING_MIN: u64 = 1 << 20;
 /// - a decode rung's inert copies, at most the widest row a copy moves for
 ///   each of a rung's most copies;
 /// - the table ring, twice the largest step's program, allocated once at
-///   that size: per pass, each row's words and each sequence's tables (a
-///   sequence's rows share them), for the target's pass over `N` rows of `S`
-///   sequences (a page table of `G` entries and a KV table a sequence), the
-///   drafter's over `N` rows (a page table of `G + 1`, whose words from the
-///   second are its score table, and a KV table a sequence, and the closing
-///   groups' tables overlapping, `G` words and one a close) and each chain
-///   depth's over `S`; and the
-///   decode rungs' one table, the largest rung's program (the target over its
-///   rows and their drafts, a sequence a rung row);
+///   that size: per pass, each row's words, for the target's pass over `N`
+///   rows, the drafter's over `N` rows (and the closing groups' tables, `G`
+///   words and one a close) and each chain depth's over `S`; and the decode
+///   rungs' one table, the largest rung's program (the target over its rows
+///   and their drafts);
+/// - every seat's resident tables and the padding rows' seat's, for the
+///   target and, drafting, the drafter: a page table of `G + 1` words to a
+///   whole block's pages (the drafter's score table its words from the
+///   second) and a KV table of a word a block and one more;
 /// - `RECURRENT_SCRATCH_FIXED_BYTES` (64 KiB),
 ///   [`SPARSE_MOE_FAST_FIXED_BYTES`], and half the largest buffer but the
 ///   ring: a buffer's replacement is allocated before the one it replaces is
@@ -806,7 +813,9 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         d.vocab,
     );
     let r = n.max(s).max(1);
-    let staged = n.saturating_add(s.saturating_mul(k)).max(1);
+    // The fast profile's lagging state: at most `T` positions behind.
+    let tail = (b - 1).saturating_add(k);
+    let staged = n.saturating_add(s.saturating_mul(tail)).max(1);
     let conv_rows = staged.saturating_add(3 * s).max(4);
     let ng_rows = staged.saturating_add(d.ngram_history * s);
     let head = (s * (k + 1)).max(1);
@@ -833,14 +842,15 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         .max()
         .unwrap_or(1);
     // A rung's most copies a row: its staging and keeping of the folded
-    // positions (at most `k`, a state write a block), its taps and closes.
-    let writes = (k + 1) / b + 1;
+    // positions (at most `T`, the fast profile's lagging state; a state write
+    // a block) and of its drafts, its taps and closes.
+    let writes = (tail + 1) / b + 1;
     let hn = d.ngram_history;
     let pad_per_row = [
-        3 + k + 1,
-        3 * writes + 4,
-        hn + k,
-        hn * writes + hn + 1,
+        3 + tail + 1 + k,
+        3 * writes + 4 + k,
+        hn + tail,
+        hn * writes + hn + 1 + k,
         3 + k,
         hn,
         2,
@@ -895,12 +905,13 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
     }
     add(partials.saturating_mul(qw * 2));
     add(partials.saturating_mul(d.q_heads * 4));
-    // The DeltaNet's staging: Conv, AbS, Dq, Dk, Dv, Dbeta, Dalpha, Do.
+    // The DeltaNet's staging: Conv, AbS, Dq, Dk, Dv, Dbeta, Dalpha, Dg, Do.
     add(conv_rows.saturating_mul(cd * 4));
     add(staged.saturating_mul(2 * d.v_heads * 4));
-    add(staged.saturating_mul(d.k_heads * d.k_dim * 4));
-    add(staged.saturating_mul(d.k_heads * d.k_dim * 4));
+    add(staged.saturating_mul(d.k_heads * SPARSE_MOE_DELTANET_KEY_DIM * 4));
+    add(staged.saturating_mul(d.k_heads * SPARSE_MOE_DELTANET_KEY_DIM * 4));
     add(staged.saturating_mul(vd * 4));
+    add(staged.saturating_mul(d.v_heads * 4));
     add(staged.saturating_mul(d.v_heads * 4));
     add(staged.saturating_mul(d.v_heads * 4));
     add(staged.saturating_mul(vd * 4));
@@ -931,25 +942,22 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
     add((1 + samples + drafting * (k + 2)) * 4);
     add(late_words * 4);
     add(s.saturating_mul(pad_per_row).saturating_mul(copy_width * 4));
-    // The tables.
-    let kv_words = u64::from(sizing.max_model_len).div_ceil(b) + 1;
+    // The tables: the passes' rows name their seats' resident tables.
     let row_words = SPARSE_MOE_TABLE_ROW_WORDS;
-    let target = |rows: u64, seqs: u64| {
+    let target = |rows: u64| {
         rows.saturating_mul(row_words)
-            .saturating_add(seqs.saturating_mul(groups + kv_words))
             .saturating_add(SPARSE_MOE_TABLE_PASS_WORDS)
     };
-    let drafter = |rows: u64, seqs: u64, closes: u64| {
+    let drafter = |rows: u64, closes: u64| {
         rows.saturating_mul(row_words)
-            .saturating_add(seqs.saturating_mul(groups + 1 + kv_words))
             .saturating_add(groups + closes)
             .saturating_add(SPARSE_MOE_TABLE_PASS_WORDS)
     };
-    let mut step_words = target(r, s);
+    let mut step_words = target(r);
     if k > 0 {
         step_words = step_words
-            .saturating_add(drafter(r, s, r / d.index_group + s))
-            .saturating_add(k.saturating_mul(drafter(s, s, s)));
+            .saturating_add(drafter(r, r / d.index_group + s))
+            .saturating_add(k.saturating_mul(drafter(s, s)));
     }
     let ring =
         (2 * step_words.saturating_mul(4).next_multiple_of(256)).max(SPARSE_MOE_TABLE_RING_MIN);
@@ -968,14 +976,25 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
             rungs.push(cap);
         }
         for rows in rungs {
-            let mut words = target(rows * (1 + w), rows);
+            let mut words = target(rows * (1 + w));
             if k > 0 {
-                words = words.saturating_add(drafter(rows, rows, rows).saturating_mul(w.max(1)));
+                words = words.saturating_add(drafter(rows, rows).saturating_mul(w.max(1)));
             }
             rung_table = rung_table.max(words.saturating_mul(4));
         }
     }
-    bytes.saturating_add(rung_table).saturating_add(largest / 2)
+    let page_stride = (groups + 1).next_multiple_of((b / d.index_group).max(1));
+    let kv_stride = groups
+        .saturating_mul(d.index_group)
+        .saturating_add(1)
+        .div_ceil(b);
+    let seat_tables = (s + 1)
+        .saturating_mul(1 + u64::from(k > 0))
+        .saturating_mul(page_stride.saturating_add(kv_stride).saturating_mul(4));
+    bytes
+        .saturating_add(rung_table)
+        .saturating_add(seat_tables)
+        .saturating_add(largest / 2)
 }
 
 /// [`cuda_device_reserve_bytes`] for a sparse-MoE model:
@@ -2811,9 +2830,9 @@ mod tests {
         assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 84_679_680);
         assert_eq!(sparse_moe_pad_blocks(&sizing), 1);
         let reserve = cuda_device_reserve_bytes(shape, &sizing);
-        assert_eq!(reserve / 100_000_000, 183, "{reserve}");
+        assert_eq!(reserve / 100_000_000, 180, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
-        assert_eq!(scratch / 100_000_000, 83, "{scratch}");
+        assert_eq!(scratch / 100_000_000, 81, "{scratch}");
         // Every file of the repository at its revision.
         let pack = 60_201_793_333;
         let budget = 104u64 << 30;
@@ -2845,9 +2864,9 @@ mod tests {
         // The tier does not fit a 128 GiB VM.
         let err = check(budget, tier, 131_072, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("(memory)"), "{err}");
-        // What the B200 leaves is under 2.1 GB more.
+        // What the B200 leaves is under 2.4 GB more.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
-        assert!(room - budget < 2_100_000_000, "{room}");
+        assert!(room - budget < 2_400_000_000, "{room}");
         let err = check(room + 1, 0, 196_608, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("NVIDIA B200"), "{err}");
         check(room + 1, 0, 196_608, &SupportedGpu::B300).unwrap();
