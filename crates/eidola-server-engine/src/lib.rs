@@ -699,6 +699,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
         engine: engine.clone(),
         admission: admission.clone(),
         reading,
+        body_read_deadline: config.body_read_deadline,
         overloaded: Default::default(),
         failed: Default::default(),
         streams_failed: Default::default(),

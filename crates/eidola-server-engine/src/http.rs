@@ -30,7 +30,9 @@
 //! body byte is read until it holds an admission permit or is refused, so at most
 //! `MAX_REQUESTS` bodies (each at most [`MAX_BODY_BYTES`]) and their parses
 //! exist outside admission at once, and at most as many parsed requests inside it. With
-//! no read slot free a request is refused at once (`overloaded`), unread.
+//! no read slot free a request is refused at once (`overloaded`), unread. A body that has
+//! not arrived within [`BODY_READ_DEADLINE`] of its read slot is refused, releasing the
+//! slot for another request.
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -97,6 +99,8 @@ pub struct AppState {
     pub admission: Arc<Admission>,
     /// The read bound: requests whose body is being read or parsed (module docs).
     pub reading: Arc<Admission>,
+    /// How long a body may take to arrive once its read slot is held.
+    pub body_read_deadline: std::time::Duration,
     /// Requests refused `overloaded` (no read or admission slot free), since boot.
     pub overloaded: AtomicU64,
     /// Requests answered with `engine_unavailable` or an internal error before any
@@ -123,6 +127,11 @@ impl AppState {
 /// it cuts off a reader that has stopped (`worker::EVENT_BUFFER`). One event larger than
 /// this on its own is still taken, and cut across frames.
 pub const STREAM_BACKLOG_BYTES: usize = 1 << 20;
+
+/// How long a request's body may take to arrive once it holds a read slot. The gateway
+/// forwards a body it already holds whole; an upload that stalls past the deadline is
+/// refused as a broken upload (400) and releases its read slot.
+pub const BODY_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The node's router, every response shaped ([`shape_response`]).
 pub fn router(state: Arc<AppState>) -> Router {
@@ -279,15 +288,19 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
     // that failed to arrive whole (a broken upload: 400).
     let mut request = request;
     axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES).apply(&mut request);
-    let body = axum::body::Bytes::from_request(request, &())
-        .await
-        .map_err(|rejection| {
-            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                ApiError::PayloadTooLarge
-            } else {
-                ApiError::invalid("the request body could not be read")
-            }
-        })?;
+    let body = tokio::time::timeout(
+        state.body_read_deadline,
+        axum::body::Bytes::from_request(request, &()),
+    )
+    .await
+    .map_err(|_| ApiError::invalid("the request body could not be read"))?
+    .map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::PayloadTooLarge
+        } else {
+            ApiError::invalid("the request body could not be read")
+        }
+    })?;
     // Parsing a dense body takes long enough to stall the runtime's workers (and with
     // them every stream's tick), so it runs on the blocking pool. The read slot goes with
     // the body and its parses and comes back with the result: a handler dropped meanwhile
