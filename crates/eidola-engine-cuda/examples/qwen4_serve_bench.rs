@@ -6,7 +6,7 @@
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
 //!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
-//!         [--host-state-buffers N] [--layers N] [--output-spread S]
+//!         [--host-state-buffers N] [--layers N] [--output-spread S] [--overlap on|off]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -44,8 +44,10 @@
 //! promotes them back on a hit. `cpu` is the reference
 //! executor on this machine's CPU, which runs the bench's whole flow on a small
 //! checkpoint (the model crate's `tests/fixtures/qwen4_tiny/`) without a GPU, its KV pool
-//! every seat's longest sequence (twice in conversations) unless `--kv-blocks`. Profile,
-//! graphs and path are recorded in each line.
+//! every seat's longest sequence (twice in conversations) unless `--kv-blocks`.
+//! `--overlap off` has the CUDA executor build every table of an eager step before its
+//! first launch, rather than launch each pass as its table is built (`on`, the default).
+//! Profile, graphs, path and overlap are recorded in each line.
 //!
 //! The scheduler takes steps of `--step-tokens` tokens (by default 2,048, the
 //! deployment's) and prefill chunks of `--prefill-chunk` positions (by default 256). The
@@ -638,6 +640,11 @@ fn main() {
         .unwrap_or_else(|| fail("profile: fast or exact"));
     let graphs = CudaGraphs::parse(opt.get("graphs").map_or("on", String::as_str))
         .unwrap_or_else(|e| fail(e));
+    let overlap = match opt.get("overlap").map_or("on", String::as_str) {
+        "on" => true,
+        "off" => false,
+        _ => fail("overlap: on or off"),
+    };
     let prefill_chunk: u32 = opt
         .get("prefill-chunk")
         .map_or(Ok(256), |s| s.parse())
@@ -767,6 +774,7 @@ fn main() {
             .unwrap_or_else(|e| fail(e));
         let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg).unwrap_or_else(|e| fail(e));
         ex.set_decode_path(path).unwrap_or_else(|e| fail(e));
+        ex.set_overlap(overlap);
         eprintln!(
             "cuda executor ({}, {path:?}), draft {draft}, {num_blocks} KV blocks: loaded in {:.0} s",
             bench.profile.name(),
@@ -782,6 +790,7 @@ fn main() {
             json!({
                 "host_cpu": cpu,
                 "host_times": host_times_json(&run),
+                "overlap": if overlap { "on" } else { "off" },
                 "graph_captures": e.graph_captures(),
                 "rung_misfits": e.rung_misfits(),
                 "kv_blocks": num_blocks,

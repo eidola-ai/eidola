@@ -502,3 +502,237 @@ fn the_fused_launches_take_one_row() {
         });
     }
 }
+
+/// What a drafted run of the eager path asks of the device: every launch with its
+/// arguments, every request's tokens, the waits, and the uploads that rewrote a table
+/// the queue might still read.
+struct EagerRun {
+    /// Each engine step's launches.
+    launches: Vec<Vec<String>>,
+    outputs: std::collections::HashMap<u64, Vec<u32>>,
+    synchronizes: u64,
+    rewrites: u64,
+    eager: u64,
+}
+
+/// Prompts prefilled in chunks, a prefix hit and drafted decode, on the eager path, each
+/// step held to the reference executor's: launching each pass as its table is built
+/// (`overlap`) or after every table is built.
+fn eager_run(lib: &std::sync::Arc<libloading::Library>, overlap: bool) -> EagerRun {
+    use eidola_engine::engine::CacheScope;
+    let mut run = None;
+    pair::with_overlap(overlap, || {
+        let dev = pair::host_device(lib.clone());
+        let counters = dev.counters();
+        let mut h = pair::Harness::new(dev, &pair::Geometry::plain(3), pair::sched(7, true));
+        let mut launches = Vec::new();
+        let mut step = |h: &mut pair::Harness<eidola_engine_cuda::qwen::host::HostDevice>| {
+            h.pair().cuda.device().start_log();
+            h.step();
+            h.now += 1;
+            launches.push(h.pair().cuda.device().take_log());
+        };
+        let mut rng = pair::TestRng(91);
+        let shared = rng.tokens(17, pair::VOCAB);
+        for (id, extra) in [3usize, 8, 13, 18].into_iter().enumerate() {
+            let id = u64::try_from(id).expect("a small id");
+            let mut prompt = shared.clone();
+            prompt.extend(rng.tokens(extra, pair::VOCAB));
+            let scope = if id == 0 {
+                pair::keyed(1)
+            } else {
+                CacheScope::Private
+            };
+            h.submit(pair::request(id, prompt, pair::params(id), 9, scope));
+            step(&mut h);
+        }
+        while h.eng.unfinished() > 0 {
+            step(&mut h);
+        }
+        h.flush();
+        let mut turn = shared.clone();
+        turn.extend(h.outputs[&0].clone());
+        turn.extend(rng.tokens(4, pair::VOCAB));
+        h.submit(pair::request(
+            9,
+            turn,
+            eidola_engine::sampling::SamplingParams::greedy(),
+            7,
+            pair::keyed(1),
+        ));
+        while h.eng.unfinished() > 0 {
+            step(&mut h);
+        }
+        h.flush();
+        let ex = &h.pair().cuda;
+        run = Some(EagerRun {
+            launches,
+            outputs: h.outputs.clone(),
+            synchronizes: counters.synchronizes(),
+            rewrites: counters.rewrites_before_drain(),
+            eager: ex.decode_stats().eager,
+        });
+    });
+    run.expect("the run")
+}
+
+/// A step's `log` with every address (a number past 32 bits) named by its first
+/// appearance, so that two runs' steps compare equal when their launches read and write
+/// the same places of their own allocations (a step allocates before its first launch
+/// and frees nothing until it ends).
+fn named(log: &[String]) -> Vec<String> {
+    let mut names = std::collections::HashMap::new();
+    let mut name = |digits: &str| -> String {
+        match digits.parse::<u64>() {
+            Ok(v) if v > u64::from(u32::MAX) => {
+                let n = names.len();
+                format!("@{}", names.entry(v).or_insert(n))
+            }
+            _ => digits.to_string(),
+        }
+    };
+    log.iter()
+        .map(|line| {
+            let mut out = String::new();
+            let mut digits = String::new();
+            for c in line.chars() {
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                } else {
+                    if !digits.is_empty() {
+                        out.push_str(&name(&std::mem::take(&mut digits)));
+                    }
+                    out.push(c);
+                }
+            }
+            if !digits.is_empty() {
+                out.push_str(&name(&digits));
+            }
+            out
+        })
+        .collect()
+}
+
+/// Launching each eager pass as soon as its table is built asks the device for exactly
+/// the launches, with exactly the arguments (its tables at the same addresses), of
+/// building every table first, and drains it no more often; no upload rewrites a table
+/// before the queue drains; and both equal the reference executor step for step.
+#[test]
+fn overlapped_steps_launch_what_unoverlapped_steps_do() {
+    if let Some(lib) = qwen4_common::library() {
+        let on = eager_run(&lib, true);
+        let off = eager_run(&lib, false);
+        assert!(on.eager > 10, "{} eager steps", on.eager);
+        let total: usize = on.launches.iter().map(Vec::len).sum();
+        assert!(total > 1000, "{total} launches");
+        assert_eq!(on.launches.len(), off.launches.len(), "steps");
+        for (n, (a, b)) in on.launches.iter().zip(&off.launches).enumerate() {
+            assert_eq!(a.len(), b.len(), "step {n}: launch counts");
+            let (a, b) = (named(a), named(b));
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(x, y, "step {n}: launch {i}");
+            }
+        }
+        assert_eq!(on.outputs, off.outputs);
+        assert_eq!(on.synchronizes, off.synchronizes, "waits");
+        assert_eq!(on.rewrites, 0, "a table rewritten before the queue drained");
+        assert_eq!(off.rewrites, 0);
+    }
+}
+
+/// The scenarios rewrite no uploaded table before the queue drains, on the eager path
+/// and replaying graphs, a drafted step's tail left running.
+#[test]
+fn no_table_is_rewritten_before_the_queue_drains() {
+    if let Some(lib) = qwen4_common::library() {
+        for path in [DecodePath::Eager, DecodePath::Replay] {
+            pair::on_path(path, || {
+                let counters = std::cell::RefCell::new(Vec::new());
+                let make = || {
+                    let d = pair::host_device(lib.clone());
+                    counters.borrow_mut().push(d.counters());
+                    d
+                };
+                scenarios::hits_and_pressure(&make);
+                scenarios::drafts_across_flushes(&make);
+                scenarios::past_the_budget(&make);
+                for c in counters.borrow().iter() {
+                    assert_eq!(c.rewrites_before_drain(), 0, "{path:?}");
+                }
+            });
+        }
+    }
+}
+
+/// What reads the status word after a drafted step's tail: the next step's read-back,
+/// a step that grows the scratch (zeroing the old buffers) before its own, and the idle
+/// scrub.
+#[derive(Clone, Copy, Debug)]
+enum NextRead {
+    Step,
+    Growth,
+    Scrub,
+}
+
+/// A drafted step leaves its tail (the drafter's rewrite of the accepted drafts and the
+/// kept streams) running and returns; an error the tail raises is reported by the next
+/// read of the status word, and never zeroed before it.
+#[test]
+fn a_tail_error_is_reported_by_the_next_read() {
+    use eidola_engine::engine::CacheScope;
+    use eidola_engine::sampling::SamplingParams;
+    if let Some(lib) = qwen4_common::library() {
+        for next in [NextRead::Step, NextRead::Growth, NextRead::Scrub] {
+            let dev = pair::host_device(lib.clone());
+            let mut h = pair::Harness::new(dev, &pair::Geometry::plain(3), pair::sched(256, true));
+            let mut rng = pair::TestRng(13);
+            let max = if matches!(next, NextRead::Scrub) {
+                4
+            } else {
+                40
+            };
+            h.submit(pair::request(
+                1,
+                rng.tokens(9, pair::VOCAB),
+                SamplingParams::greedy(),
+                max,
+                CacheScope::Private,
+            ));
+            let mut steps = 0;
+            loop {
+                let done = matches!(next, NextRead::Scrub) && h.eng.unfinished() == 0;
+                if done || !matches!(next, NextRead::Scrub) && h.pair().cuda.status_unread() {
+                    break;
+                }
+                h.step();
+                h.now += 1;
+                steps += 1;
+                assert!(steps < 40, "{next:?}: no progress");
+            }
+            assert!(
+                h.pair().cuda.status_unread(),
+                "{next:?}: no drafted step left its tail running"
+            );
+            let word = h.pair().cuda.status_word();
+            // SAFETY: the host device's status word, a live allocation's first word; the
+            // host device has run every call it was asked.
+            unsafe { *(word as *mut u32) = 0x40 };
+            let err = match next {
+                NextRead::Step => h.eng.step(h.now).map(drop),
+                NextRead::Growth => {
+                    h.submit(pair::request(
+                        2,
+                        rng.tokens(200, pair::VOCAB),
+                        SamplingParams::greedy(),
+                        2,
+                        CacheScope::Private,
+                    ));
+                    h.eng.step(h.now).map(drop)
+                }
+                NextRead::Scrub => h.eng.flush().map(drop),
+            }
+            .expect_err("the tail's error unreported");
+            assert!(err.to_string().contains("tail"), "{next:?}: {err}");
+        }
+    }
+}

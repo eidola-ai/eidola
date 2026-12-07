@@ -820,6 +820,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             self.need_bound
         );
         let sizes = buffer_bytes(&self.dims, &self.scratch_params(), n);
+        // A buffer that grows zeroes its old allocation, the status word's among them.
+        if sizes
+            .iter()
+            .any(|&(b, bytes)| self.scratch.bufs[b as usize].a.bytes < bytes)
+        {
+            self.settle_status()?;
+        }
         for (b, bytes) in sizes {
             if self.scratch.bufs[b as usize].ensure(&self.dev, bytes)? {
                 self.scratch.generation += 1;

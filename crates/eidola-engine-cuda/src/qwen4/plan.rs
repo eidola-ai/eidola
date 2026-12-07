@@ -799,8 +799,8 @@ pub(super) enum Op {
     Record(Vec<(usize, usize)>),
 }
 
-/// A step's operations and their tables, laid end to end: every table is built before
-/// any launch, and uploaded once.
+/// A step's operations and their tables, laid end to end and uploaded once: a rung's
+/// step's (and an eager step's with the overlap off).
 #[derive(Default)]
 pub(super) struct Program {
     pub ops: Vec<(Op, usize)>,
