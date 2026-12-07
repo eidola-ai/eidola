@@ -622,6 +622,59 @@ pub fn sparse_moe_state_buffers(sizing: &Sizing, kv_blocks: u64) -> u64 {
     seats.saturating_add(margin).saturating_add(1)
 }
 
+/// KV positions of a hybrid model's host tier (Qwen3.8's, Qwen4's) for each
+/// state image it holds: the device margin's rate
+/// ([`SPARSE_MOE_POSITIONS_PER_STATE`]), about one cached conversation's KV
+/// for its continuation point's snapshot.
+pub const HOST_TIER_POSITIONS_PER_STATE: u64 = SPARSE_MOE_POSITIONS_PER_STATE;
+
+/// State images a hybrid model's host tier of `kv_blocks` KV blocks holds:
+/// the reserved buffer and one per [`HOST_TIER_POSITIONS_PER_STATE`]
+/// positions of its KV, at least one. The tier seats no sequence, so it holds
+/// none of the device pool's bases or fresh buffers: only the snapshots the
+/// cache demotes, each with its conversation's KV. Saturates.
+pub fn hybrid_host_state_buffers(sizing: &Sizing, kv_blocks: u64) -> u64 {
+    let positions = kv_blocks.saturating_mul(u64::from(sizing.kv_block_size));
+    positions
+        .div_ceil(HOST_TIER_POSITIONS_PER_STATE)
+        .max(1)
+        .saturating_add(1)
+}
+
+/// A hybrid model's host tier from `kv_host_bytes` (Qwen3.8's node,
+/// `cuda::derive_qwen_host_pools`, and Qwen4's,
+/// `cuda::derive_qwen4_host_pools`): the most KV blocks of `block` bytes, at
+/// most `i32::MAX`, whose blocks and [`hybrid_host_state_buffers`] images of
+/// `image` bytes fit the budget, and that state count; `None` when fewer
+/// than two blocks fit (the null block, and one to hold an entry). The blocks
+/// and images are split by conversation, not in the device pools' mix, which
+/// holds a base and fresh buffers for every seat.
+pub fn hybrid_host_pools(
+    sizing: &Sizing,
+    block: u64,
+    image: u64,
+    kv_host_bytes: u64,
+) -> Option<(u64, u64)> {
+    let bytes = |n: u64| {
+        u128::from(n) * u128::from(block)
+            + u128::from(hybrid_host_state_buffers(sizing, n)) * u128::from(image)
+    };
+    let h = u128::from(kv_host_bytes);
+    // A block costs its bytes and its share of an image; the two images the
+    // rounding and the reserved buffer add bound the rest, so this many fit.
+    let per_block = u128::from(block) * u128::from(HOST_TIER_POSITIONS_PER_STATE)
+        + u128::from(sizing.kv_block_size) * u128::from(image);
+    let mut n = h.saturating_sub(2 * u128::from(image)) * u128::from(HOST_TIER_POSITIONS_PER_STATE)
+        / per_block.max(1);
+    let cap = i32::MAX as u128;
+    n = n.min(cap);
+    while n < cap && bytes(n as u64 + 1) <= h {
+        n += 1;
+    }
+    let n = n as u64;
+    (n >= 2 && bytes(n) <= h).then(|| (n, hybrid_host_state_buffers(sizing, n)))
+}
+
 /// Device bytes of a sparse-MoE model's pools of `kv_blocks` KV blocks: the
 /// blocks with the [`sparse_moe_pad_blocks`] past them, and the
 /// [`sparse_moe_state_buffers`] beside them. Saturates.
@@ -1383,13 +1436,11 @@ fn cuda_windowed_pools_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig
 /// the least tier is two blocks of [`uniform_kv_block_bytes`], whatever
 /// `kv_device_bytes`; [`check_device_resources`] sums the devices' shares.
 ///
-/// A shape with a [`Shape::recurrent`] state scales the same way over its two
-/// pools (`cuda::derive_qwen_host_pools`): the KV blocks `kv_device_bytes`
-/// leaves beside the state pool, less the pad block (at most `i32::MAX`), of
-/// [`recurrent_kv_block_bytes`], and the [`recurrent_state_buffers`] state
-/// images, each needing two on the host. A shape with a
-/// [`Shape::sparse_moe`] scales the same way (`cuda::derive_qwen4_host_pools`)
-/// over its [`sparse_moe_device_pools`].
+/// A shape with a [`Shape::recurrent`] state (Qwen3.8's) or a
+/// [`Shape::sparse_moe`] (Qwen4's) splits the tier by conversation instead
+/// ([`hybrid_host_pools`]), whatever `kv_device_bytes`: its least tier is two
+/// KV blocks ([`recurrent_kv_block_bytes`], [`sparse_moe_kv_block_bytes`]) and
+/// their [`hybrid_host_state_buffers`] state images.
 pub fn cuda_kv_host_min_bytes(
     shape: &Shape,
     sizing: &Sizing,
@@ -1399,25 +1450,22 @@ pub fn cuda_kv_host_min_bytes(
     if !shape.uniform_kv_groups.is_empty() {
         return uniform_kv_block_bytes(shape, sizing).saturating_mul(2);
     }
+    let hybrid = |block: u64, image: u64| {
+        block
+            .saturating_mul(2)
+            .saturating_add(hybrid_host_state_buffers(sizing, 2).saturating_mul(image))
+    };
     if let Some(dims) = &shape.recurrent {
-        let block = recurrent_kv_block_bytes(dims, sizing).max(1);
-        let states = recurrent_state_buffers(sizing, cache);
-        let state_bytes = states.saturating_mul(dims.state_image_bytes());
-        let blocks = (kv_device_bytes.saturating_sub(state_bytes) / block)
-            .saturating_sub(1)
-            .min(i32::MAX as u64);
-        let device = u128::from(blocks) * u128::from(block) + u128::from(state_bytes);
-        let smallest = u128::from(blocks.min(states).max(1));
-        return u64::try_from((2 * device).div_ceil(smallest)).unwrap_or(u64::MAX);
+        return hybrid(
+            recurrent_kv_block_bytes(dims, sizing),
+            dims.state_image_bytes(),
+        );
     }
     if let Some(dims) = &shape.sparse_moe {
-        let block = sparse_moe_kv_block_bytes(dims, sizing).max(1);
-        let (blocks, states) = sparse_moe_device_pools(dims, sizing, kv_device_bytes)
-            .unwrap_or((0, sparse_moe_state_buffers(sizing, 0)));
-        let state_bytes = states.saturating_mul(dims.state_image_bytes());
-        let device = u128::from(blocks) * u128::from(block) + u128::from(state_bytes);
-        let smallest = u128::from(blocks.min(states).max(1));
-        return u64::try_from((2 * device).div_ceil(smallest)).unwrap_or(u64::MAX);
+        return hybrid(
+            sparse_moe_kv_block_bytes(dims, sizing),
+            dims.state_image_bytes(),
+        );
     }
     let windowed = sliding_pool_blocks(shape, sizing, cache);
     let global_bytes = global_block_bytes(shape, sizing).max(1);
@@ -2726,6 +2774,67 @@ mod tests {
         idle_ttl_secs: 900,
         max_age_secs: 7200,
     };
+
+    /// Split by conversation, the deployments' 112 GiB host tiers hold more cached
+    /// conversations than the device pools' mix scaled to the tier would: a conversation
+    /// of 8,192 positions is its KV and one state image, and the mix spends images on the
+    /// seats' bases and fresh buffers, which the tier never uses. Qwen3.8's tier holds 163
+    /// such conversations, not 123 (its image is about 157 MB, and the mix gives it 312);
+    /// Qwen4's 417, not 383.
+    #[test]
+    fn hybrid_host_tiers_hold_more_conversations_split_by_conversation() {
+        use crate::architecture::Architecture;
+        let tier = 112u64 << 30;
+        // Conversations of 8,192 positions a tier of `n` blocks and `s` images holds.
+        let held = |n: u64, s: u64| (s - 1).min(n * 16 / 8192);
+        // The device pools' mix scaled to the tier.
+        let mixed = |n: u64, block: u64, s: u64, image: u64| {
+            let device = u128::from(n) * u128::from(block) + u128::from(s) * u128::from(image);
+            let scale = |x: u64| (u128::from(x) * u128::from(tier) / device) as u64;
+            (scale(n), scale(s))
+        };
+        // Qwen3.8-27B: 64 seats, the whole context, a 115 GiB KV budget.
+        let shape = Architecture::Qwen38Dense27B.shape();
+        let dims = shape.recurrent.unwrap();
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 262_144,
+            max_seqs: 64,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 256,
+            draft_tokens: 3,
+            max_requests: 64,
+        };
+        let (block, image) = (
+            recurrent_kv_block_bytes(&dims, &sizing),
+            dims.state_image_bytes(),
+        );
+        let states = recurrent_state_buffers(&sizing, &DS_CACHE);
+        let blocks = ((115u64 << 30) - states * image) / block - 1;
+        let (n, s) = mixed(blocks, block, states, image);
+        let (hn, hs) = hybrid_host_pools(&sizing, block, image, tier).unwrap();
+        assert_eq!((n, s, held(n, s)), (63_326, 312, 123));
+        assert_eq!((hn, hs, held(hn, hs)), (83_930, 165, 163));
+        // Qwen4-35B-A3B: 128 seats, the whole context, a 96 GiB KV budget.
+        let shape = Architecture::Qwen4Moe35BA3B.shape();
+        let dims = shape.sparse_moe.unwrap();
+        let sizing = Sizing {
+            max_model_len: 1_048_576,
+            max_seqs: 128,
+            max_prefill_chunk: 512,
+            max_requests: 128,
+            ..sizing
+        };
+        let (block, image) = (
+            sparse_moe_kv_block_bytes(&dims, &sizing),
+            dims.state_image_bytes(),
+        );
+        let (blocks, states) = sparse_moe_device_pools(&dims, &sizing, 96u64 << 30).unwrap();
+        let (n, s) = mixed(blocks, block, states, image);
+        let (hn, hs) = hybrid_host_pools(&sizing, block, image, tier).unwrap();
+        assert_eq!((n, s, held(n, s)), (196_161, 533, 383));
+        assert_eq!((hn, hs, held(hn, hs)), (213_608, 419, 417));
+    }
 
     /// Qwen3.8-27B on one B200 at its whole 262,144-position context: 64
     /// seats, steps of 2,048 tokens of prefill chunks of 256, three drafts,
@@ -4372,10 +4481,11 @@ mod tests {
     }
 
     /// Every shape but the sparse-MoE one sizes its pools as it did before the sparse-MoE
-    /// state margin followed the KV: the shared minimums (device and host), reserves and host
-    /// memory of MiMo's, DeepSeek's devices', Qwen3.8's and Qwen3.5's shapes across block
-    /// sizes, context lengths, seats, draft widths and the cache switch, folded into one
-    /// digest the previous rule gave.
+    /// state margin followed the KV: the shared minimums (device, and host but for the
+    /// recurrent shapes, whose tier is split by conversation), reserves and host memory of
+    /// MiMo's, DeepSeek's devices', Qwen3.8's and Qwen3.5's shapes across block sizes,
+    /// context lengths, seats, draft widths and the cache switch, folded into one digest
+    /// the previous rule gave.
     #[test]
     fn other_shapes_keep_their_pool_sizes() {
         use crate::architecture::Architecture;
@@ -4416,10 +4526,14 @@ mod tests {
                                     };
                                     let least = cuda_kv_min_bytes(shape, &sizing, &cache);
                                     fold(least);
-                                    for budget in [least, least * 3 + 12_345] {
-                                        fold(cuda_kv_host_min_bytes(
-                                            shape, &sizing, &cache, budget,
-                                        ));
+                                    // A recurrent shape's host tier is split by
+                                    // conversation (`hybrid_host_pools`).
+                                    if shape.recurrent.is_none() {
+                                        for budget in [least, least * 3 + 12_345] {
+                                            fold(cuda_kv_host_min_bytes(
+                                                shape, &sizing, &cache, budget,
+                                            ));
+                                        }
                                     }
                                     fold(cuda_device_reserve_bytes(shape, &sizing));
                                     fold(host_memory_bytes(&sizing));
@@ -4431,6 +4545,6 @@ mod tests {
             }
         }
         assert_eq!(shapes, 6);
-        assert_eq!(digest, 7_016_652_051_148_821_742);
+        assert_eq!(digest, 9_694_362_132_953_667_692);
     }
 }
