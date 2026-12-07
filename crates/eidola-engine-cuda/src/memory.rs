@@ -334,6 +334,10 @@ pub struct HostCounters {
     dirty_frees: AtomicU64,
     synchronizes: AtomicU64,
     failed: AtomicBool,
+    /// Ranges uploaded since the queue last drained (a wait or a read-back), and the
+    /// uploads that wrote into one of them.
+    queued_uploads: Mutex<Vec<(u64, u64)>>,
+    rewrites: AtomicU64,
 }
 
 impl HostCounters {
@@ -346,6 +350,27 @@ impl HostCounters {
     /// Calls of [`DeviceMemory::synchronize`].
     pub fn synchronizes(&self) -> u64 {
         self.synchronizes.load(Ordering::Relaxed)
+    }
+
+    /// Uploads that wrote bytes an earlier upload wrote since the queue last drained (a
+    /// [`DeviceMemory::synchronize`] or a [`DeviceMemory::download`]). On a GPU, launches
+    /// queued between the two may still read the first upload's bytes, so a table must
+    /// never be rewritten before the queue drains.
+    pub fn rewrites_before_drain(&self) -> u64 {
+        self.rewrites.load(Ordering::Relaxed)
+    }
+
+    fn uploaded(&self, addr: u64, bytes: usize) {
+        let end = addr + bytes as u64;
+        let mut q = self.queued_uploads.lock().expect("the uploads");
+        if q.iter().any(|&(a, e)| addr < e && a < end) {
+            self.rewrites.fetch_add(1, Ordering::Relaxed);
+        }
+        q.push((addr, end));
+    }
+
+    fn drained(&self) {
+        self.queued_uploads.lock().expect("the uploads").clear();
     }
 
     /// While set, every device call (zeroes, uploads, downloads, copies, ciphers, launches
@@ -444,12 +469,14 @@ impl DeviceMemory for HostMemory {
 
     unsafe fn upload(&self, addr: u64, src: &[u8]) -> Result<()> {
         self.live()?;
+        self.counters.uploaded(addr, src.len());
         unsafe { host_slice::<u8>(addr, src.len()).copy_from_slice(src) };
         Ok(())
     }
 
     unsafe fn download(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
         self.live()?;
+        self.counters.drained();
         dst.copy_from_slice(unsafe { host_slice::<u8>(addr, dst.len()) });
         Ok(())
     }
@@ -494,6 +521,7 @@ impl DeviceMemory for HostMemory {
 
     fn synchronize(&self) -> Result<()> {
         self.counters.synchronizes.fetch_add(1, Ordering::Relaxed);
+        self.counters.drained();
         self.live()
     }
 

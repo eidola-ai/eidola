@@ -441,6 +441,7 @@ pub fn for_profile(
 thread_local! {
     static PATH: std::cell::Cell<DecodePath> = const { std::cell::Cell::new(DecodePath::Eager) };
     static RUNG_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static OVERLAP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Runs `f` with every device executor this thread's harnesses build taking uniform
@@ -459,9 +460,19 @@ pub fn thread_path() -> DecodePath {
     PATH.get()
 }
 
-/// The executor on this thread's decode path ([`on_path`]).
+/// Runs `f` with every executor it builds launching each eager pass as its table is
+/// built (`on`, the default) or after every table is built.
+pub fn with_overlap(on: bool, f: impl FnOnce()) {
+    OVERLAP.set(on);
+    f();
+    OVERLAP.set(true);
+}
+
+/// The executor on this thread's decode path ([`on_path`]) and overlap
+/// ([`with_overlap`]).
 pub fn on_thread_path<D: Qwen4Device>(ex: &mut Qwen4CudaExecutor<D>) {
     ex.set_decode_path(PATH.get()).expect("the decode path");
+    ex.set_overlap(OVERLAP.get());
 }
 
 /// After a step of `ex`: no step that fit a rung ran eagerly, and the rung steps counted.

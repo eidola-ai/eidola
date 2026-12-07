@@ -592,20 +592,74 @@ fn recurrent_device_reserve_bytes(dims: &HybridDims, sizing: &Sizing) -> u64 {
         .saturating_add(recurrent_step_scratch_bytes(dims, sizing))
 }
 
-/// State buffers of a sparse-MoE model's pool (Qwen4's): the reserved zero
-/// state, a base per seat (`MAX_SEQS`, `S`), and a shared margin of
-/// max(`S` / 4, 16): 1 + `S` + max(`S` / 4, 16), with or without the prefix
-/// cache. A Qwen4 state image is about 66 MB, so the pool holds no snapshot
-/// a seat: a row writes its last boundary into its base in place unless a
-/// cache entry holds that base, and the margin holds those fresh buffers and
-/// the cache's snapshots (conversations' continuation points, and branch and
-/// regeneration points), pooled across seats. The core reclaims snapshots
-/// least recently used first, demoting them to the host tier when there is
-/// one, unpins a sequence's branch and regeneration points under pressure,
-/// and preempts the newest sequence when no buffer is left. Saturates.
-pub fn sparse_moe_state_buffers(sizing: &Sizing) -> u64 {
+/// KV positions of a sparse-MoE model's device pool for each buffer of its
+/// state pool's margin ([`sparse_moe_state_buffers`]): about one cached
+/// conversation's KV for each snapshot it is continued from.
+pub const SPARSE_MOE_POSITIONS_PER_STATE: u64 = 8192;
+
+/// State buffers of a sparse-MoE model's pool (Qwen4's) beside `kv_blocks`
+/// KV blocks: the reserved zero state, a base per seat (`MAX_SEQS`, `S`),
+/// and a shared margin of max(`S` / 4, 16, `P` /
+/// [`SPARSE_MOE_POSITIONS_PER_STATE`]), `P` the pool's `kv_blocks` ×
+/// `KV_BLOCK_SIZE` positions, with or without the prefix cache. A Qwen4
+/// state image is about 66 MB, so the pool holds no snapshot a seat: a row
+/// writes its last boundary into its base in place unless a cache entry
+/// holds that base, and the margin holds those fresh buffers and the cache's
+/// snapshots (conversations' continuation points, and branch and
+/// regeneration points), pooled across seats. A cached conversation keeps
+/// its KV and its continuation point's snapshot, so the margin grows with
+/// the KV the cache can hold, and neither pool runs out long before the
+/// other. The core reclaims snapshots least recently used first, demoting
+/// them to the host tier when there is one, unpins a sequence's branch and
+/// regeneration points under pressure, and preempts the newest sequence when
+/// no buffer is left. Saturates.
+pub fn sparse_moe_state_buffers(sizing: &Sizing, kv_blocks: u64) -> u64 {
     let seats = u64::from(sizing.max_seqs);
-    seats.saturating_add((seats / 4).max(16)).saturating_add(1)
+    let positions = kv_blocks.saturating_mul(u64::from(sizing.kv_block_size));
+    let margin = (seats / 4)
+        .max(16)
+        .max(positions / SPARSE_MOE_POSITIONS_PER_STATE);
+    seats.saturating_add(margin).saturating_add(1)
+}
+
+/// Device bytes of a sparse-MoE model's pools of `kv_blocks` KV blocks: the
+/// blocks with the [`sparse_moe_pad_blocks`] past them, and the
+/// [`sparse_moe_state_buffers`] beside them. Saturates.
+pub fn sparse_moe_pools_bytes(dims: &SparseMoeDims, sizing: &Sizing, kv_blocks: u64) -> u64 {
+    kv_blocks
+        .saturating_add(sparse_moe_pad_blocks(sizing))
+        .saturating_mul(sparse_moe_kv_block_bytes(dims, sizing))
+        .saturating_add(
+            sparse_moe_state_buffers(sizing, kv_blocks).saturating_mul(dims.state_image_bytes()),
+        )
+}
+
+/// A sparse-MoE model's device pools from `kv_device_bytes` (Qwen4's node,
+/// `cuda::derive_qwen4_pools`): the most KV blocks, at most `i32::MAX`,
+/// whose [`sparse_moe_pools_bytes`] fit the budget, and their
+/// [`sparse_moe_state_buffers`]; `None` when not even the state pool of no
+/// blocks fits.
+pub fn sparse_moe_device_pools(
+    dims: &SparseMoeDims,
+    sizing: &Sizing,
+    kv_device_bytes: u64,
+) -> Option<(u64, u64)> {
+    let fits = |n: u64| sparse_moe_pools_bytes(dims, sizing, n) <= kv_device_bytes;
+    if !fits(0) {
+        return None;
+    }
+    // The bytes grow with the blocks: the most that fit, by bisection.
+    let block = sparse_moe_kv_block_bytes(dims, sizing).max(1);
+    let (mut lo, mut hi) = (0u64, (kv_device_bytes / block).min(i32::MAX as u64));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some((lo, sparse_moe_state_buffers(sizing, lo)))
 }
 
 /// Pad blocks the CUDA executor of a sparse-MoE model (Qwen4's) keeps past
@@ -1166,10 +1220,8 @@ pub fn host_memory_bytes(sizing: &Sizing) -> u64 {
 /// rung's padding rows write) beside the state pool.
 ///
 /// A shape with a [`Shape::sparse_moe`] (Qwen4's) follows its node's rule
-/// (`cuda::derive_qwen4_pools`) the same way: [`sparse_moe_state_buffers`]
-/// images of [`SparseMoeDims::state_image_bytes`], and ⌈`MAX_MODEL_LEN` /
-/// `B`⌉ + 1 blocks of [`sparse_moe_kv_block_bytes`] and its
-/// [`sparse_moe_pad_blocks`] beside them.
+/// (`cuda::derive_qwen4_pools`, [`sparse_moe_device_pools`]) the same way:
+/// the [`sparse_moe_pools_bytes`] of ⌈`MAX_MODEL_LEN` / `B`⌉ + 1 blocks.
 pub fn cuda_kv_min_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) -> u64 {
     let b = u64::from(sizing.kv_block_size.max(1));
     if let Some(dims) = &shape.recurrent {
@@ -1180,11 +1232,11 @@ pub fn cuda_kv_min_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) ->
             );
     }
     if let Some(dims) = &shape.sparse_moe {
-        return (u64::from(sizing.max_model_len).div_ceil(b) + 1 + sparse_moe_pad_blocks(sizing))
-            .saturating_mul(sparse_moe_kv_block_bytes(dims, sizing))
-            .saturating_add(
-                sparse_moe_state_buffers(sizing).saturating_mul(dims.state_image_bytes()),
-            );
+        return sparse_moe_pools_bytes(
+            dims,
+            sizing,
+            u64::from(sizing.max_model_len).div_ceil(b) + 1,
+        );
     }
     if !shape.uniform_kv_groups.is_empty() {
         return (u64::from(sizing.max_model_len).div_ceil(b) + 1)
@@ -1322,9 +1374,8 @@ fn cuda_windowed_pools_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig
 /// leaves beside the state pool, less the pad block (at most `i32::MAX`), of
 /// [`recurrent_kv_block_bytes`], and the [`recurrent_state_buffers`] state
 /// images, each needing two on the host. A shape with a
-/// [`Shape::sparse_moe`] scales the same way (`cuda::derive_qwen4_host_pools`),
-/// its blocks of [`sparse_moe_kv_block_bytes`] less its
-/// [`sparse_moe_pad_blocks`].
+/// [`Shape::sparse_moe`] scales the same way (`cuda::derive_qwen4_host_pools`)
+/// over its [`sparse_moe_device_pools`].
 pub fn cuda_kv_host_min_bytes(
     shape: &Shape,
     sizing: &Sizing,
@@ -1347,11 +1398,9 @@ pub fn cuda_kv_host_min_bytes(
     }
     if let Some(dims) = &shape.sparse_moe {
         let block = sparse_moe_kv_block_bytes(dims, sizing).max(1);
-        let states = sparse_moe_state_buffers(sizing);
+        let (blocks, states) = sparse_moe_device_pools(dims, sizing, kv_device_bytes)
+            .unwrap_or((0, sparse_moe_state_buffers(sizing, 0)));
         let state_bytes = states.saturating_mul(dims.state_image_bytes());
-        let blocks = (kv_device_bytes.saturating_sub(state_bytes) / block)
-            .saturating_sub(sparse_moe_pad_blocks(sizing))
-            .min(i32::MAX as u64);
         let device = u128::from(blocks) * u128::from(block) + u128::from(state_bytes);
         let smallest = u128::from(blocks.min(states).max(1));
         return u64::try_from((2 * device).div_ceil(smallest)).unwrap_or(u64::MAX);
@@ -1406,7 +1455,8 @@ pub fn check_resources(
                 recurrent_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes())
             }))
             .saturating_add(shape.sparse_moe.as_ref().map_or(0, |dims| {
-                sparse_moe_state_buffers(sizing).saturating_mul(dims.state_image_bytes())
+                sparse_moe_state_buffers(sizing, u64::from(*kv_blocks))
+                    .saturating_mul(dims.state_image_bytes())
             })),
         ExecutorSettings::Cuda { .. } => 0,
     };
@@ -2732,45 +2782,50 @@ mod tests {
         assert_eq!(kv / 10_000, 14, "{kv}");
     }
 
-    /// Qwen4-35B-A3B on one B200 at its committed deployment's sizing: 256
-    /// seats at the whole 262,144-position context, steps of 2,048 tokens,
-    /// three drafts, blocks of 16. Beside the KV budget is the fixed 4 GiB,
-    /// 257 seats of about 84.7 MB (a 66.2 MB live image, 18 positions of
-    /// tail, four kept rows), the RoPE tables and the step scratch of either
-    /// profile (about 15.3 GB: a table ring of about 0.9 GB, the decode
-    /// rungs' 0.3 GB table, and the buffers); an 83 GiB budget then holds the
-    /// state pool's 321 buffers (a base a seat and a pooled margin of 64) and
-    /// about 2,510,000 positions of KV at 433,152 bytes a block. Three
-    /// snapshots a seat would leave the KV short of one sequence.
+    /// Qwen4-35B-A3B on one B200 at 64 seats and the whole 262,144-position
+    /// context, steps of 2,048 tokens, three drafts, blocks of 16. Beside the
+    /// KV budget is the fixed 4 GiB, 65 seats of about 84.7 MB (a 66.2 MB live
+    /// image, 18 positions of tail, four kept rows), the RoPE tables and the
+    /// step scratch of either profile (about 8.4 GB); a 104 GiB budget then
+    /// holds 190,975 blocks of 433,152 bytes (about 3,056,000 positions) and
+    /// 437 state buffers: a base a seat and a pooled margin of 372, one per
+    /// 8,192 positions. The seats' floor of 16 would leave a cache of about
+    /// 3,900,000 positions 16 snapshots to continue conversations from. The
+    /// 68.5 GiB of request slots and a 112 GiB host tier fit a 192 GiB VM.
     #[test]
-    fn qwen4_fits_one_b200_at_256_seats() {
+    fn qwen4_fits_one_b200_at_64_seats() {
         use crate::architecture::Architecture;
         let shape = Architecture::Qwen4Moe35BA3B.shape();
         let dims = shape.sparse_moe.unwrap();
         let sizing = Sizing {
             kv_block_size: 16,
             max_model_len: 262_144,
-            max_seqs: 256,
+            max_seqs: 64,
             max_batched_tokens: 2048,
             max_prefill_chunk: 256,
             draft_tokens: 3,
-            max_requests: 256,
+            max_requests: 64,
         };
-        assert_eq!(sparse_moe_kv_block_bytes(&dims, &sizing), 433_152);
+        let block = sparse_moe_kv_block_bytes(&dims, &sizing);
+        assert_eq!(block, 433_152);
         assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 84_679_680);
         assert_eq!(sparse_moe_pad_blocks(&sizing), 1);
         let reserve = cuda_device_reserve_bytes(shape, &sizing);
-        assert_eq!(reserve / 100_000_000, 414, "{reserve}");
+        assert_eq!(reserve / 100_000_000, 183, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
-        assert_eq!(scratch / 100_000_000, 152, "{scratch}");
+        assert_eq!(scratch / 100_000_000, 83, "{scratch}");
         // Every file of the repository at its revision.
         let pack = 60_201_793_333;
-        let budget = 83u64 << 30;
-        assert_eq!(sparse_moe_state_buffers(&sizing), 321);
-        let blocks = (budget - 321 * dims.state_image_bytes())
-            / sparse_moe_kv_block_bytes(&dims, &sizing)
-            - sparse_moe_pad_blocks(&sizing);
-        assert_eq!(blocks * 16 / 10_000, 250, "{blocks}");
+        let budget = 104u64 << 30;
+        let (blocks, states) = sparse_moe_device_pools(&dims, &sizing, budget).unwrap();
+        assert_eq!((blocks, states), (190_975, 437));
+        assert_eq!(states, 1 + 64 + blocks * 16 / 8192);
+        assert!(sparse_moe_pools_bytes(&dims, &sizing, blocks) <= budget);
+        assert!(sparse_moe_pools_bytes(&dims, &sizing, blocks + 1) > budget);
+        // The seats' floor alone: 81 buffers beside about 3.9 M positions.
+        assert_eq!(sparse_moe_state_buffers(&sizing, 0), 81);
+        let floor = (budget - 81 * dims.state_image_bytes()) / block - 1;
+        assert_eq!(floor * 16 / 100_000, 39, "{floor}");
         assert!(budget >= cuda_kv_min_bytes(shape, &sizing, &DS_CACHE));
         let check = |budget: u64, host: u64, memory: u64, gpu: &SupportedGpu| {
             check_resources(
@@ -2785,20 +2840,17 @@ mod tests {
                 gpu,
             )
         };
-        check(budget, 64 << 30, 344_064, &SupportedGpu::B200).unwrap();
-        // 256 request slots of about 1 GiB do not fit Qwen3.8's VM.
-        let err = check(budget, 64 << 30, 196_608, &SupportedGpu::B200).unwrap_err();
+        let tier = 112u64 << 30;
+        check(budget, tier, 196_608, &SupportedGpu::B200).unwrap();
+        // The tier does not fit a 128 GiB VM.
+        let err = check(budget, tier, 131_072, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("(memory)"), "{err}");
-        // What the B200 leaves is under 2 GB more.
+        // What the B200 leaves is under 2.1 GB more.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
-        assert!(room - budget < 2_000_000_000, "{room}");
-        let err = check(room + 1, 0, 344_064, &SupportedGpu::B200).unwrap_err();
+        assert!(room - budget < 2_100_000_000, "{room}");
+        let err = check(room + 1, 0, 196_608, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("NVIDIA B200"), "{err}");
-        // Qwen3.8's three snapshots a seat leave the KV short of one sequence.
-        let three = 1 + 256 * (2 + RETENTION_POINTS);
-        let short = room.saturating_sub(three * dims.state_image_bytes())
-            / sparse_moe_kv_block_bytes(&dims, &sizing);
-        assert!(short * 16 < 262_144, "{short}");
+        check(room + 1, 0, 196_608, &SupportedGpu::B300).unwrap();
     }
 
     /// The published text-only pack, bounded: the shards and files of the
@@ -4302,5 +4354,68 @@ mod tests {
         let mut most = cuda.clone();
         most.insert(env::KV_DEVICE_BYTES, caps::KV_DEVICE_BYTES.to_string());
         assert!(parse_map(&most).is_ok());
+    }
+
+    /// Every shape but the sparse-MoE one sizes its pools as it did before the sparse-MoE
+    /// state margin followed the KV: the shared minimums (device and host), reserves and host
+    /// memory of MiMo's, DeepSeek's devices', Qwen3.8's and Qwen3.5's shapes across block
+    /// sizes, context lengths, seats, draft widths and the cache switch, folded into one
+    /// digest the previous rule gave.
+    #[test]
+    fn other_shapes_keep_their_pool_sizes() {
+        use crate::architecture::Architecture;
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        let mut fold = |v: u64| {
+            for b in v.to_le_bytes() {
+                digest = (digest ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let mut shapes = 0;
+        for arch in Architecture::ALL {
+            if matches!(
+                arch,
+                Architecture::MimoV26Pro | Architecture::Qwen4Moe35BA3B
+            ) {
+                continue;
+            }
+            for shape in arch.devices() {
+                assert!(shape.sparse_moe.is_none(), "{arch}");
+                shapes += 1;
+                for block in [16u32, 64, 256] {
+                    for len in [4096u32, 262_144] {
+                        for seats in [1u32, 64, 256] {
+                            for draft in [0u32, 3] {
+                                for enabled in [false, true] {
+                                    let sizing = Sizing {
+                                        kv_block_size: block,
+                                        max_model_len: len,
+                                        max_seqs: seats,
+                                        max_batched_tokens: 2048,
+                                        max_prefill_chunk: 256,
+                                        draft_tokens: draft,
+                                        max_requests: seats,
+                                    };
+                                    let cache = CacheConfig {
+                                        enabled,
+                                        ..DS_CACHE
+                                    };
+                                    let least = cuda_kv_min_bytes(shape, &sizing, &cache);
+                                    fold(least);
+                                    for budget in [least, least * 3 + 12_345] {
+                                        fold(cuda_kv_host_min_bytes(
+                                            shape, &sizing, &cache, budget,
+                                        ));
+                                    }
+                                    fold(cuda_device_reserve_bytes(shape, &sizing));
+                                    fold(host_memory_bytes(&sizing));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(shapes, 6);
+        assert_eq!(digest, 7_016_652_051_148_821_742);
     }
 }

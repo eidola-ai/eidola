@@ -4,10 +4,11 @@
 //! draft width and after an idle scrub; a conversation's turns resumed at the chunked
 //! DeltaNet recurrence's boundaries, through the host tier and not, every logits row the
 //! same as its prefix's from the start; a state saved from a slot's tail, or stored by a
-//! prefill split across steps, the bits one row stores; the memory scan after every step
-//! (`qwen4_common::fast`); eagerly, and with
-//! uniform decode steps padded to their rungs both launched directly and replayed from
-//! graphs. Skipped, saying why, without a device or `EIDOLA_ENGINE_KERNELS_DIR`.
+//! prefill split across steps, the bits one row stores; the memory scan after every step,
+//! and with the overlap on and off (`qwen4_common::fast`); eagerly, and with uniform
+//! decode steps padded to their rungs both launched directly and replayed from graphs.
+//! `EIDOLA_QWEN4_DEVICE_ONLY` narrows a run to the parts it names (`rungs` for the rung
+//! paths). Skipped, saying why, without a device or `EIDOLA_ENGINE_KERNELS_DIR`.
 
 mod qwen4_common;
 
@@ -38,21 +39,43 @@ fn qwen4_fast_invariance_on_the_device() {
         return;
     };
     let make = || device(&dir);
-    fast::batch_chunk_and_width(&make);
-    eprintln!("ok      batch_chunk_and_width");
-    fast::hits_and_scrubs(&make);
-    eprintln!("ok      hits_and_scrubs");
-    fast::chunk_boundaries(&make);
-    eprintln!("ok      chunk_boundaries");
-    fast::saved_states(&make);
-    eprintln!("ok      saved_states");
+    let part = qwen4_common::device_part;
+    if part("batch_chunk_and_width") {
+        fast::batch_chunk_and_width(&make);
+        eprintln!("ok      batch_chunk_and_width");
+    }
+    if part("hits_and_scrubs") {
+        fast::hits_and_scrubs(&make);
+        eprintln!("ok      hits_and_scrubs");
+    }
+    if part("overlap_on_and_off") {
+        fast::overlap_on_and_off(&make);
+        eprintln!("ok      overlap_on_and_off");
+    }
+    if part("chunk_boundaries") {
+        fast::chunk_boundaries(&make);
+        eprintln!("ok      chunk_boundaries");
+    }
+    if part("saved_states") {
+        fast::saved_states(&make);
+        eprintln!("ok      saved_states");
+    }
+    if !part("rungs") {
+        return;
+    }
     // Uniform decode steps padded to their rungs, launched directly and replayed from
     // each rung's captured graph.
     for path in [DecodePath::Direct, DecodePath::Replay] {
         let n = qwen4_common::pair::on_path(path, || {
-            fast::batch_chunk_and_width(&make);
-            fast::hits_and_scrubs(&make);
-            fast::chunk_boundaries(&make);
+            if part("batch_chunk_and_width") {
+                fast::batch_chunk_and_width(&make);
+            }
+            if part("hits_and_scrubs") {
+                fast::hits_and_scrubs(&make);
+            }
+            if part("chunk_boundaries") {
+                fast::chunk_boundaries(&make);
+            }
         });
         assert!(n > 0, "{path:?}: no step ran on a rung");
         eprintln!("ok      the same on rungs, {path:?} ({n} rung steps)");

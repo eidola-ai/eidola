@@ -419,8 +419,9 @@ pub fn qwen_cpu_config(
 
 /// The Qwen4 CPU executor's configuration: one captured shape, as for the others; both KV
 /// groups `kv_blocks` blocks; a state pool of
-/// `eidola_common::engine_deployment::sparse_moe_state_buffers` buffers (the CUDA
-/// executor's rule: a base per seat and a margin shared by every seat). Refuses what the executor would panic on: drafting without the model's MTP
+/// `eidola_common::engine_deployment::sparse_moe_state_buffers` buffers beside them (the
+/// CUDA executor's rule: a base per seat and a margin shared by every seat, growing with the
+/// KV). Refuses what the executor would panic on: drafting without the model's MTP
 /// layer, a block size that is not a whole number of the indexer's groups. A host tier is
 /// not offered for this executor, as for Qwen3.8's.
 pub fn qwen4_cpu_config(
@@ -451,7 +452,8 @@ pub fn qwen4_cpu_config(
             config::env::KV_HOST_BYTES
         )));
     }
-    let state_buffers = eidola_common::engine_deployment::sparse_moe_state_buffers(sizing);
+    let state_buffers =
+        eidola_common::engine_deployment::sparse_moe_state_buffers(sizing, u64::from(kv_blocks));
     let state_buffers = u32::try_from(state_buffers).map_err(|_| {
         BootError(format!(
             "{} overflows the state pool",
