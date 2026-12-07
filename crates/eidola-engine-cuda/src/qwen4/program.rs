@@ -40,7 +40,7 @@ use super::super::weights::{
 use super::*;
 use crate::deltanet::{DN_SHORT_RUN, DnPrepParams, DnRecParams};
 use crate::fa2_d256::Fa2Args;
-use crate::memory::{Alloc, DeviceMemory};
+use crate::memory::{Alloc, DeviceMemory, HostAlloc};
 use crate::mimo::attention::{Partials, PassCaps, PlanView};
 use crate::mimo::engine_ops::{PERMUTE_SCRATCH_WORDS, psum_rows};
 use crate::mimo::gemm::GemmKind;
@@ -879,11 +879,27 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         self.scratch.table_at = at + bytes;
         let addr = ring.addr() + at as u64;
-        // SAFETY: any `u32`'s bytes may be read; the part is the table's alone until the
-        // ring wraps.
+        let n = w.len() * 4;
+        if self.pinned_tables && self.ring_mirror.is_none() {
+            self.ring_mirror = Some(HostAlloc::new(&self.dev, self.ring_bytes)?);
+        }
+        let mirror = self
+            .ring_mirror
+            .as_ref()
+            .filter(|m| self.pinned_tables && at + n <= m.bytes);
+        // SAFETY: any `u32`'s bytes may be read; the part (of the ring, and of its mirror
+        // at the same offset) is the table's alone until the ring wraps, which drains the
+        // device, so no copy still reads the mirror's part when it is rewritten.
         unsafe {
-            let src = std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 4);
-            self.dev.upload(addr, src)?;
+            let src = std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), n);
+            match mirror {
+                Some(m) => {
+                    let part = m.ptr.add(at);
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), part, n);
+                    self.dev.copy_from_host(addr, part, n)?;
+                }
+                None => self.dev.upload(addr, src)?,
+            }
         }
         self.enter(was);
         Ok(addr)

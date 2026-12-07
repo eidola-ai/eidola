@@ -7,7 +7,7 @@
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
 //!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
 //!         [--host-state-buffers N] [--layers N] [--output-spread S] [--overlap on|off]
-//!         [--seats N] [--idle-clock on|off]
+//!         [--seats N] [--idle-clock on|off] [--pinned-tables on|off]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -53,6 +53,8 @@
 //! every seat's longest sequence (twice in conversations) unless `--kv-blocks`.
 //! `--overlap off` has the CUDA executor build every table of an eager step before its
 //! first launch, rather than launch each pass as its table is built (`on`, the default).
+//! `--pinned-tables off` copies each table to the device from pageable memory as it is
+//! built, rather than through the table ring's page-locked mirror (`on`, the default).
 //! `--idle-clock on` times the device's waits on the host (the executor's idle clock):
 //! each line's `device_idle` is the device's idle time by the host stage it waited on
 //! (and `between`, the engine's time between steps) and `device_idle_ms` their sum.
@@ -628,7 +630,8 @@ fn main() {
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
              [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N] \
-             [--output-spread S] [--overlap on|off] [--seats N] [--idle-clock on|off]",
+             [--output-spread S] [--overlap on|off] [--seats N] [--idle-clock on|off] \
+             [--pinned-tables on|off]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -666,6 +669,11 @@ fn main() {
         "on" => true,
         "off" => false,
         _ => fail("overlap: on or off"),
+    };
+    let pinned_tables = match opt.get("pinned-tables").map_or("on", String::as_str) {
+        "on" => true,
+        "off" => false,
+        _ => fail("pinned-tables: on or off"),
     };
     let idle_clock = match opt.get("idle-clock").map_or("off", String::as_str) {
         "on" => true,
@@ -809,6 +817,7 @@ fn main() {
         let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg).unwrap_or_else(|e| fail(e));
         ex.set_decode_path(path).unwrap_or_else(|e| fail(e));
         ex.set_overlap(overlap);
+        ex.set_pinned_tables(pinned_tables);
         ex.set_idle_clock(idle_clock).unwrap_or_else(|e| fail(e));
         eprintln!(
             "cuda executor ({}, {path:?}), draft {draft}, {num_blocks} KV blocks: loaded in {:.0} s",
@@ -840,6 +849,7 @@ fn main() {
                 "host_cpu": cpu,
                 "host_times": host_times_json(&run),
                 "overlap": if overlap { "on" } else { "off" },
+                "pinned_tables": if pinned_tables { "on" } else { "off" },
                 "idle_clock": if idle_clock { "on" } else { "off" },
                 "device_idle": by_stage,
                 "device_idle_ms": idle_ms,

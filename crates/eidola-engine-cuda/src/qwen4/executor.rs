@@ -84,7 +84,7 @@ use super::weights::{Bf16W, BlockW, DevWeights, LayerW, MixerW};
 use crate::deltanet::KEY_DIM;
 pub use crate::live_state::StateStrategy;
 use crate::live_state::{SlotRec, Src, source};
-use crate::memory::{Alloc, IdleTimes};
+use crate::memory::{Alloc, HostAlloc, IdleTimes};
 use crate::mimo::attention::{PassCaps, Reduction};
 use crate::mimo::gemm::{GemmArgs, GemmKind};
 use crate::mimo::graph::PAD_TOKEN;
@@ -294,6 +294,14 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     times: HostTimes,
     /// Whether the device's idle clock runs ([`Self::set_idle_clock`]).
     idle_clock: bool,
+    /// Whether tables reach the table ring through its pinned mirror
+    /// ([`Self::set_pinned_tables`]).
+    pinned_tables: bool,
+    /// The table ring's page-locked host mirror: a table is written at its part's offset
+    /// and copied from there, so its copy is queued in stream order without the host
+    /// waiting for the driver's staging buffers. A part is rewritten only after the ring
+    /// wraps, which drains the device, so no copy still reads it. Zeroed by every scrub.
+    ring_mirror: Option<HostAlloc>,
 }
 
 /// A decode rung: its rows and draft width, what it reserves and needs of the scratch
@@ -867,6 +875,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             captures: 0,
             times: HostTimes::default(),
             idle_clock: false,
+            pinned_tables: true,
+            ring_mirror: None,
         })
         .and_then(|mut ex: Self| {
             ex.init_seat_tables()?;
@@ -1389,6 +1399,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// What the idle clock has timed.
     pub fn idle_times(&self) -> IdleTimes {
         self.dev.idle_times()
+    }
+
+    /// Whether tables reach the table ring through its pinned host mirror (on by
+    /// default), or are copied from pageable memory as they are built.
+    pub fn set_pinned_tables(&mut self, on: bool) {
+        self.pinned_tables = on;
     }
 
     /// Enters stage `s` of the step, returning the stage it left; with the idle clock on,
@@ -2193,7 +2209,22 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         self.scratch.scrubbed();
         self.idle_scrubs += 1;
-        self.dev.synchronize()
+        self.dev.synchronize()?;
+        // SAFETY: the queue has drained, so no copy reads the mirror.
+        unsafe { self.zero_ring_mirror() };
+        Ok(())
+    }
+
+    /// Zeroes the table ring's pinned mirror.
+    ///
+    /// # Safety
+    ///
+    /// No queued copy reads it: the queue has drained, or the device has failed.
+    unsafe fn zero_ring_mirror(&mut self) {
+        if let Some(m) = &self.ring_mirror {
+            // SAFETY: the whole allocation; the caller's.
+            unsafe { std::ptr::write_bytes(m.ptr, 0, m.bytes) };
+        }
     }
 
     /// Zeroes every allocation that can hold request data, whole, and waits for it: the
@@ -2226,6 +2257,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         // SAFETY: the queue has drained, or the device failed and runs nothing, so no
         // copy reads or writes the host tier.
         unsafe { self.pools.scrub_host() };
+        // SAFETY: as the host tier.
+        unsafe { self.zero_ring_mirror() };
         device.and(drained)?;
         for slot in &mut self.tables {
             for g in slot {
@@ -2393,11 +2426,20 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.pools.host_is_encrypted(group, host)
     }
 
-    /// Whether every buffer the idle scrub covers reads back zero.
+    /// Whether every buffer the idle scrub covers reads back zero, the table ring's
+    /// pinned mirror with them.
     pub fn scratch_is_zero(&self) -> bool {
-        self.idle_ranges()
-            .into_iter()
-            .all(|(a, n)| self.read_words(a, n & !3).iter().all(|&x| x == 0))
+        // SAFETY: the mirror's whole allocation; between steps no copy reads it.
+        let mirror = self.ring_mirror.as_ref().is_none_or(|m| {
+            unsafe { std::slice::from_raw_parts(m.ptr, m.bytes) }
+                .iter()
+                .all(|&b| b == 0)
+        });
+        mirror
+            && self
+                .idle_ranges()
+                .into_iter()
+                .all(|(a, n)| self.read_words(a, n & !3).iter().all(|&x| x == 0))
     }
 
     /// Whether a slot holds no per-sequence state: no block mapped, no base, and its live
