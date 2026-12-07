@@ -15,16 +15,22 @@
 //! - network failure (unresolvable host, HTTP 500, unreadable index)
 //!
 //! The cryptographic stages run **for real** in every test. The release is
-//! the captured `v0.0.8`: its genuine CI-cosign-signed manifest and bundle,
-//! and a human attestation over that same manifest signed by a throwaway
-//! key and logged in the public Rekor (`tests/fixtures/v0.0.8/`). Both
-//! verify against the *embedded* Sigstore trust root. Release transitions
-//! additionally use deterministic local signing and log keys; the real
-//! signature, digest, SET, and inclusion checks run for those too. A test context moves two pins by default: the trusted
-//! attestant keys, to the throwaway key's fingerprint, and the CI identity,
-//! to the workflow that signed v0.0.8 (the embedded pin names the workflow
-//! that signs releases since). Rows that need a different pin (wrong
-//! identity, changed expected claims, a higher threshold) move that pin in
+//! the captured `v0.0.8`: its manifest, and a human attestation over that
+//! same manifest signed by a throwaway key and logged in the public Rekor
+//! (`tests/fixtures/v0.0.8/`), verified against the *embedded* Sigstore
+//! trust root. v0.0.8's own CI signature is a P-256 leaf, which this build
+//! refuses (`ci_sigstore_fixture.rs`), so the manifest's CI signature is
+//! made locally the way the signing workflow now makes it: an ECDSA P-384
+//! Fulcio leaf from a local CA, signing SHA-384, logged in a local log.
+//! Release transitions use deterministic local signing and log keys too
+//! (`support/release_chain.rs`). The real chain, signature, digest, SET,
+//! and inclusion checks run over all of it; what only a release run proves
+//! is that Fulcio and Rekor issue and log such a signature. A test context
+//! moves two pins by default: the trusted attestant keys, to the throwaway
+//! key's fingerprint, and the CI identity, to the workflow that signed
+//! v0.0.8 (the embedded pin names the workflow that signs releases since).
+//! Rows that need a different pin (wrong identity, changed expected
+//! claims, a higher threshold) move that pin in
 //! `CheckContext`, never the crypto.
 
 #[path = "support/release_chain.rs"]
@@ -39,7 +45,6 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const FIXTURE_MANIFEST: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
-const FIXTURE_BUNDLE: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json.sigstore");
 /// A schema-2 attestation of the v0.0.8 release, naming the sha256 of
 /// `FIXTURE_MANIFEST`, signed by a throwaway key (`attestation-throwaway.pub`)
 /// and logged in the public Rekor.
@@ -49,6 +54,13 @@ const FIXTURE_ATTESTATION_BUNDLE: &[u8] =
 /// `sha256(SPKI DER)` of the throwaway key.
 const THROWAWAY_FINGERPRINT: &str =
     "9f2103792a8007816eb963d1b284d139ac3cf69f3d6ab7cb93878bb654d70915";
+
+/// The CI signature over `FIXTURE_MANIFEST`: a P-384 leaf from the local
+/// Fulcio CA for the workflow identity below, signing SHA-384, logged in
+/// the local log (`support/release_chain.rs`).
+fn fixture_bundle() -> Vec<u8> {
+    release_chain::ci_sign(FIXTURE_MANIFEST, FIXTURE_TAG)
+}
 
 /// The workflow identity v0.0.8's manifest was signed under, as clients of
 /// that era pinned it.
@@ -94,7 +106,7 @@ impl Files {
     fn genuine() -> Self {
         Self {
             manifest: Some(FIXTURE_MANIFEST.to_vec()),
-            bundle: Some(FIXTURE_BUNDLE.to_vec()),
+            bundle: Some(fixture_bundle()),
             attestation: Some(FIXTURE_ATTESTATION.to_vec()),
             attestation_bundle: Some(FIXTURE_ATTESTATION_BUNDLE.to_vec()),
         }
@@ -257,7 +269,7 @@ async fn check(server: &MockServer) -> UpdateCheckResult {
 #[tokio::test(flavor = "multi_thread")]
 async fn verified_update_available() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let result = check(&server).await;
 
@@ -274,7 +286,8 @@ async fn verified_update_available() {
         release.ci_identity
     );
     assert!(release.ci_identity.ends_with("@refs/tags/v0.0.8"));
-    assert!(release.rekor_log_index > 0);
+    // The CI signature is the local log's one entry.
+    assert_eq!(release.rekor_log_index, 0);
     assert_eq!(release.manifest_sha256.len(), 64);
     assert_eq!(
         release.release_url.as_deref(),
@@ -301,7 +314,7 @@ async fn verified_update_available() {
 #[tokio::test(flavor = "multi_thread")]
 async fn up_to_date_when_latest_equals_installed() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let result = check_for_update(&http_client(), &ctx(&server, "0.0.8"), None).await;
     assert_eq!(
@@ -434,7 +447,7 @@ async fn a_server_error_on_any_file_is_check_failed() {
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-        mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+        mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
         let result = check(&server).await;
         assert!(
             matches!(result, UpdateCheckResult::CheckFailed { .. }),
@@ -539,11 +552,37 @@ async fn tampered_manifest_is_unverifiable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_ci_signature_that_is_not_p384_over_sha384_is_unverifiable() {
+    for (what, bundle, expected) in [
+        (
+            "a P-256 leaf",
+            release_chain::ci_sign_p256(FIXTURE_MANIFEST, FIXTURE_TAG),
+            "leaf cert key is ECDSA P-256",
+        ),
+        (
+            "a P-384 leaf signing SHA-256 under a SHA-384 label",
+            release_chain::ci_sign_p384_over_sha256(FIXTURE_MANIFEST, FIXTURE_TAG),
+            "P-384 (SHA-384) signature verification failed",
+        ),
+    ] {
+        let result = check_files(Files {
+            bundle: Some(bundle),
+            ..Files::genuine()
+        })
+        .await;
+        let UpdateCheckResult::Unverifiable { reason, .. } = &result else {
+            panic!("{what}: expected Unverifiable, got: {result:#?}");
+        };
+        assert!(reason.contains(expected), "{what}: {reason}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tampered_bundle_signature_is_unverifiable() {
     // Flip the ECDSA signature inside an otherwise-genuine bundle: the
     // digest still matches, the cert chain still verifies, but the
     // signature check over the manifest hash must fail.
-    let mut bundle: serde_json::Value = serde_json::from_slice(FIXTURE_BUNDLE).unwrap();
+    let mut bundle: serde_json::Value = serde_json::from_slice(&fixture_bundle()).unwrap();
     let sig = bundle["messageSignature"]["signature"]
         .as_str()
         .expect("fixture bundle has a messageSignature.signature")
@@ -573,7 +612,7 @@ async fn tampered_bundle_signature_is_unverifiable() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signature_from_the_retired_signing_workflow_is_unverifiable() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let mut ctx = ctx(&server, OLD_INSTALLED);
     ctx.pins.ci_identity_pattern =
@@ -592,7 +631,7 @@ async fn wrong_identity_is_unverifiable() {
     // than forge a cert: forging would require Fulcio's key. The pinned
     // pattern is the *only* thing that differs from production here.)
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let mut ctx = ctx(&server, OLD_INSTALLED);
     ctx.pins.ci_identity_pattern =
@@ -605,7 +644,7 @@ async fn wrong_identity_is_unverifiable() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_issuer_is_unverifiable() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let mut ctx = ctx(&server, OLD_INSTALLED);
     ctx.pins.ci_issuer = "https://issuer.evil.example".into();
@@ -620,7 +659,7 @@ async fn authentic_manifest_under_wrong_tag_is_unverifiable() {
     // v9.9.9 release. Signature verifies (it's authentic) but the Fulcio
     // identity is bound to `@refs/tags/v0.0.8`, not v9.9.9.
     let server = MockServer::start().await;
-    mount_release(&server, "v9.9.9", FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, "v9.9.9", FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let result = check(&server).await;
     let UpdateCheckResult::Unverifiable {
@@ -657,7 +696,7 @@ async fn a_release_ci_signed_and_nobody_attested_is_unverifiable() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_attestation_by_a_key_this_build_does_not_trust_is_unverifiable() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     // The embedded set, which does not hold the throwaway key.
     let mut ctx = ctx(&server, OLD_INSTALLED);
@@ -715,7 +754,7 @@ async fn one_attestation_listed_twice_counts_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fewer_attestations_than_the_threshold_is_unverifiable() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let mut ctx = ctx(&server, OLD_INSTALLED);
     ctx.pins.min_human_attestations = 2;
@@ -777,7 +816,7 @@ fn divergent_expected_claims() -> Vec<Claim> {
 #[tokio::test(flavor = "multi_thread")]
 async fn changed_claims_surface_side_by_side() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let mut ctx = ctx(&server, OLD_INSTALLED);
     ctx.expected_claims = divergent_expected_claims();
@@ -793,7 +832,8 @@ async fn changed_claims_surface_side_by_side() {
 
     // Cryptographically verified — the release facts are all present...
     assert_eq!(release.version, "0.0.8");
-    assert!(release.rekor_log_index > 0);
+    // The CI signature is the local log's one entry.
+    assert_eq!(release.rekor_log_index, 0);
     // ...but NOT framed as an accepted update.
     assert!(!release.claims_accepted);
 
@@ -824,7 +864,7 @@ async fn changed_claims_surface_side_by_side() {
 #[tokio::test(flavor = "multi_thread")]
 async fn accepted_claims_change_becomes_update_available() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     // First check: claims changed; capture the manifest hash.
     let mut ctx1 = ctx(&server, OLD_INSTALLED);
@@ -852,7 +892,7 @@ async fn acceptance_of_a_different_manifest_does_not_carry_over() {
     // The recorded choice is bound to one exact (version, manifest hash);
     // a different manifest under the same version must re-prompt.
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let mut ctx = ctx(&server, OLD_INSTALLED);
     ctx.expected_claims = divergent_expected_claims();
@@ -884,7 +924,7 @@ async fn an_acceptance_landing_during_a_check_is_not_undone_by_it() {
     // and one and the same completed check reads either way depending on what
     // is on record when it lands.
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
     let mut ctx = ctx(&server, OLD_INSTALLED);
     ctx.expected_claims = divergent_expected_claims();
 
@@ -972,7 +1012,7 @@ fn app_core_resolves_feed_override_and_persists_result() {
 
     let snapshot = core.runtime().block_on(async {
         let server = MockServer::start().await;
-        mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+        mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
         // The `update_feed` override is a releases location; AppCore reads
         // `<it>/latest/download/release.json`.
         std::fs::write(
@@ -1042,7 +1082,7 @@ fn a_standing_alert_survives_a_check_that_started_before_it() {
         // tag — a real `Unverifiable`, which is exactly the state that must
         // outlive a later failure.
         let alerting = MockServer::start().await;
-        mount_release(&alerting, "v9.9.9", FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+        mount_release(&alerting, "v9.9.9", FIXTURE_MANIFEST, &fixture_bundle()).await;
 
         feed(&slow.uri());
         let slow_check = core.update_check();
@@ -1118,7 +1158,7 @@ fn a_newer_alert_is_not_replaced_by_an_older_check_that_finished_after_it() {
             .await;
         // Started second, finishes first, and finds a genuine alert.
         let alerting = MockServer::start().await;
-        mount_release(&alerting, "v9.9.9", FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+        mount_release(&alerting, "v9.9.9", FIXTURE_MANIFEST, &fixture_bundle()).await;
 
         feed(&slow.uri());
         let slow_check = core.update_check();
@@ -1274,7 +1314,7 @@ async fn an_authentic_release_recording_the_macos_cli_reads_cleanly_on_its_cli_r
     // release that still records the row. Other rows differ (the fixture
     // predates the current enclave and schema); the CLI rows must not.
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let mut ctx = ctx(&server, OLD_INSTALLED);
     ctx.expected_claims = expected_claims();
@@ -1487,7 +1527,7 @@ fn later_index(version: &str, previous: (&str, &str)) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_release_continuing_from_the_installed_version_is_offered() {
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
     let result = check_for_update(&http_client(), &ctx(&server, OLD_INSTALLED), None).await;
     let UpdateCheckResult::UpdateAvailable { release } = result else {
@@ -1666,7 +1706,7 @@ async fn release_signatures_are_mandatory_independent_and_pinned() {
         assert_unverifiable(&check(&server).await, expected);
     }
     let server = MockServer::start().await;
-    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, FIXTURE_BUNDLE).await;
+    mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
     let mut context = ctx(&server, OLD_INSTALLED);
     context.pins.trusted_attestant_fingerprints = vec![THROWAWAY_FINGERPRINT.into()];
     let result = check_for_update(&http_client(), &context, None).await;

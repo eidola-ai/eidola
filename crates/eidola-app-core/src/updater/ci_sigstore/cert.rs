@@ -55,9 +55,6 @@ pub struct LeafCertInfo {
     /// SubjectPublicKeyInfo DER bytes — used to verify the signature over
     /// the manifest hash.
     pub spki_der: Vec<u8>,
-    /// Pubkey algorithm + curve, used to dispatch the right ECDSA
-    /// implementation when verifying the blob signature.
-    pub leaf_key_alg: LeafKeyAlg,
     /// SAN URI — matched (glob) against `EXPECTED_CI_IDENTITY_PATTERN`.
     pub san_uri: String,
     /// OIDC issuer — exact-matched against `EXPECTED_CI_ISSUER`.
@@ -66,12 +63,6 @@ pub struct LeafCertInfo {
     /// can be checked against it.
     pub not_before: u64,
     pub not_after: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeafKeyAlg {
-    EcdsaP256,
-    EcdsaP384,
 }
 
 /// Parse `leaf_der`, find a Fulcio CA whose validity covers the leaf,
@@ -133,13 +124,12 @@ pub fn verify_chain_and_extract(
         .map_err(|e| AppError::Update {
             message: format!("re-encoding leaf SPKI: {e}"),
         })?;
-    let leaf_key_alg = parse_leaf_key_alg(&leaf)?;
+    require_p384_leaf(&leaf)?;
     let san_uri = extract_san_uri(&leaf)?;
     let oidc_issuer = extract_oidc_issuer(&leaf)?;
 
     Ok(LeafCertInfo {
         spki_der,
-        leaf_key_alg,
         san_uri,
         oidc_issuer,
         not_before,
@@ -147,12 +137,16 @@ pub fn verify_chain_and_extract(
     })
 }
 
-fn parse_leaf_key_alg(cert: &Certificate) -> Result<LeafKeyAlg, AppError> {
+/// Release signatures come from an ECDSA P-384 Fulcio leaf (the signing
+/// workflow asks cosign for one). A P-256 leaf, the cosign default, is
+/// refused.
+fn require_p384_leaf(cert: &Certificate) -> Result<(), AppError> {
     let spki = &cert.tbs_certificate.subject_public_key_info;
     if spki.algorithm.oid != oid::EC_PUBLIC_KEY {
         return Err(AppError::Update {
             message: format!(
-                "leaf cert pubkey algorithm `{}` is not EC; Fulcio leaves are EC P-256",
+                "leaf cert pubkey algorithm `{}` is not EC; release signatures need an \
+                 ECDSA P-384 Fulcio leaf",
                 spki.algorithm.oid
             ),
         });
@@ -165,13 +159,20 @@ fn parse_leaf_key_alg(cert: &Certificate) -> Result<LeafKeyAlg, AppError> {
         .ok_or_else(|| AppError::Update {
             message: "leaf cert SPKI missing EC named-curve parameter".into(),
         })?;
-    if curve_oid == oid::NIST_P256 {
-        Ok(LeafKeyAlg::EcdsaP256)
-    } else if curve_oid == oid::NIST_P384 {
-        Ok(LeafKeyAlg::EcdsaP384)
+    if curve_oid == oid::NIST_P384 {
+        Ok(())
+    } else if curve_oid == oid::NIST_P256 {
+        Err(AppError::Update {
+            message: "leaf cert key is ECDSA P-256; release signatures need an ECDSA P-384 \
+                      Fulcio leaf, signing SHA-384"
+                .into(),
+        })
     } else {
         Err(AppError::Update {
-            message: format!("leaf cert uses unsupported EC curve `{curve_oid}`"),
+            message: format!(
+                "leaf cert uses EC curve `{curve_oid}`; release signatures need an ECDSA \
+                 P-384 Fulcio leaf"
+            ),
         })
     }
 }
@@ -342,52 +343,25 @@ fn time_to_unix(t: x509_cert::time::Time) -> u64 {
     t.to_unix_duration().as_secs()
 }
 
-/// Verify that `signature_der` is a valid ECDSA signature over
-/// `manifest_sha256` (the prehashed message) using the given leaf
-/// pubkey + algorithm.
+/// Verify that `signature_der` is the P-384 leaf's ECDSA signature over
+/// `manifest_sha384`, the SHA-384 of the manifest.
 pub fn verify_blob_signature(
     leaf_spki_der: &[u8],
-    leaf_key_alg: LeafKeyAlg,
-    manifest_sha256: &[u8; 32],
+    manifest_sha384: &[u8; 48],
     signature_der: &[u8],
 ) -> Result<(), AppError> {
-    match leaf_key_alg {
-        LeafKeyAlg::EcdsaP256 => {
-            let key =
-                p256::ecdsa::VerifyingKey::from_public_key_der(leaf_spki_der).map_err(|e| {
-                    AppError::Update {
-                        message: format!("parsing leaf P-256 pubkey for blob verify: {e}"),
-                    }
-                })?;
-            let sig =
-                p256::ecdsa::Signature::from_der(signature_der).map_err(|e| AppError::Update {
-                    message: format!("parsing blob signature DER (P-256): {e}"),
-                })?;
-            key.verify_prehash(manifest_sha256, &sig)
-                .map_err(|e| AppError::Update {
-                    message: format!("blob ECDSA P-256 signature verification failed: {e}"),
-                })
+    let key = p384::ecdsa::VerifyingKey::from_public_key_der(leaf_spki_der).map_err(|e| {
+        AppError::Update {
+            message: format!("parsing leaf P-384 pubkey for blob verify: {e}"),
         }
-        LeafKeyAlg::EcdsaP384 => {
-            // For P-384 keys cosign typically signs sha256(blob), so we
-            // use sha256 here too. (If we ever encounter a P-384 leaf that
-            // signs sha384, we add an explicit toggle.)
-            let key =
-                p384::ecdsa::VerifyingKey::from_public_key_der(leaf_spki_der).map_err(|e| {
-                    AppError::Update {
-                        message: format!("parsing leaf P-384 pubkey for blob verify: {e}"),
-                    }
-                })?;
-            let sig =
-                p384::ecdsa::Signature::from_der(signature_der).map_err(|e| AppError::Update {
-                    message: format!("parsing blob signature DER (P-384): {e}"),
-                })?;
-            key.verify_prehash(manifest_sha256, &sig)
-                .map_err(|e| AppError::Update {
-                    message: format!("blob ECDSA P-384 signature verification failed: {e}"),
-                })
-        }
-    }
+    })?;
+    let sig = p384::ecdsa::Signature::from_der(signature_der).map_err(|e| AppError::Update {
+        message: format!("parsing blob signature DER (P-384): {e}"),
+    })?;
+    key.verify_prehash(manifest_sha384, &sig)
+        .map_err(|e| AppError::Update {
+            message: format!("blob ECDSA P-384 (SHA-384) signature verification failed: {e}"),
+        })
 }
 
 /// Glob-match `pattern` (containing literal `*` wildcards) against `s`,

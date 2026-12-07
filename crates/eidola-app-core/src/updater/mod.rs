@@ -331,6 +331,11 @@ pub struct ReleasePins {
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub test_rekor_key: Option<Vec<u8>>,
+    /// Additional self-signed Fulcio root (DER), tried before the embedded
+    /// ones, for locally signed CI fixture evidence only.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub test_fulcio_root: Option<Vec<u8>>,
 }
 
 impl ReleasePins {
@@ -346,6 +351,8 @@ impl ReleasePins {
             update_policy_sha256: trust_root::UPDATE_POLICY_SHA256.to_string(),
             #[cfg(feature = "test-support")]
             test_rekor_key: None,
+            #[cfg(feature = "test-support")]
+            test_fulcio_root: None,
         }
     }
 }
@@ -982,6 +989,17 @@ async fn verify_release_traced(
             valid_from: 0,
             valid_until: None,
         });
+    }
+    #[cfg(feature = "test-support")]
+    if let Some(root_der) = &pins.test_fulcio_root {
+        trust.fulcio_cas.insert(
+            0,
+            trust::FulcioCa {
+                cert_chain_der: vec![root_der.clone()],
+                valid_from: 0,
+                valid_until: None,
+            },
+        );
     }
     tracer.log("trust", "embedded Sigstore trust root loaded");
 

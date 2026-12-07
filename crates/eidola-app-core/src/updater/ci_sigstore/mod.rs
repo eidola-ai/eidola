@@ -4,12 +4,13 @@
 //! signing job, the workflow `trust_root::EXPECTED_CI_IDENTITY_PATTERN`
 //! names. It carries:
 //!
-//! - A Fulcio leaf certificate (Fulcio keyless, OIDC-bound). The cert's
-//!   SAN extension records the GitHub Actions workflow URL + tag ref; the
+//! - A Fulcio leaf certificate (Fulcio keyless, OIDC-bound) for an ECDSA
+//!   P-384 key; a leaf on any other curve is refused. The cert's SAN
+//!   extension records the GitHub Actions workflow URL + tag ref; the
 //!   issuer extension records the OIDC issuer. The verifier pins both.
 //! - The Fulcio chain (intermediate, root) so the leaf can be walked back
 //!   to Sigstore's pinned Fulcio CAs.
-//! - The raw ECDSA signature (over `sha256(manifest_bytes)`).
+//! - The raw ECDSA signature (over `sha384(manifest_bytes)`).
 //! - The matching Rekor `hashedrekord` entry — `canonicalizedBody` plus
 //!   `inclusionProof` and `inclusionPromise.signedEntryTimestamp` (the
 //!   SET, a Rekor-key-signed assertion about the entry).
@@ -93,9 +94,13 @@ pub fn verify_ci_signature_with(
     expected_identity_pattern: &str,
     expected_issuer: &str,
 ) -> Result<VerifiedCiSignature, AppError> {
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha256, Sha384};
 
+    // The signature and its log entry are over SHA-384; the rest of the
+    // pipeline names the manifest by its SHA-256, computed here from the
+    // same bytes.
     let manifest_sha256: [u8; 32] = Sha256::digest(manifest_bytes).into();
+    let manifest_sha384: [u8; 48] = Sha384::digest(manifest_bytes).into();
 
     let bundle: CosignBundle =
         serde_json::from_slice(bundle_bytes).map_err(|e| AppError::Update {
@@ -123,26 +128,26 @@ pub fn verify_ci_signature_with(
                   this verifier expects cosign sign-blob output, not a DSSE attestation"
                 .into(),
         })?;
-    if msg_sig.message_digest.algorithm != "SHA2_256" {
+    if msg_sig.message_digest.algorithm != "SHA2_384" {
         return Err(AppError::Update {
             message: format!(
-                "CI Sigstore bundle messageDigest.algorithm is `{}`, expected `SHA2_256`",
+                "CI Sigstore bundle messageDigest.algorithm is `{}`, expected `SHA2_384`",
                 msg_sig.message_digest.algorithm
             ),
         });
     }
     let claimed_digest = base64_std_decode(&msg_sig.message_digest.digest, "messageDigest.digest")?;
-    if claimed_digest.len() != 32 {
+    if claimed_digest.len() != 48 {
         return Err(AppError::Update {
             message: format!(
-                "messageDigest.digest is {} bytes, expected 32 (sha256)",
+                "messageDigest.digest is {} bytes, expected 48 (sha384)",
                 claimed_digest.len()
             ),
         });
     }
-    if claimed_digest != manifest_sha256 {
+    if claimed_digest != manifest_sha384 {
         return Err(AppError::Update {
-            message: "manifest sha256 does not match the bundle's claimed messageDigest \
+            message: "manifest sha384 does not match the bundle's claimed messageDigest \
                       — the wrong manifest or bundle file was downloaded"
                 .into(),
         });
@@ -293,12 +298,7 @@ pub fn verify_ci_signature_with(
     }
 
     // 4 (signature over manifest hash).
-    cert::verify_blob_signature(
-        &leaf_info.spki_der,
-        leaf_info.leaf_key_alg,
-        &manifest_sha256,
-        &signature_bytes,
-    )?;
+    cert::verify_blob_signature(&leaf_info.spki_der, &manifest_sha384, &signature_bytes)?;
 
     // Sanity: Rekor's integratedTime must fall within the leaf cert's
     // validity window. Outside it, either the cert was expired when the
@@ -319,7 +319,7 @@ pub fn verify_ci_signature_with(
 
     // 5+6+7 (rekor body binding + SET + inclusion proof).
     let verified_rekor = rekor::verify_rekor_entry(
-        &manifest_sha256,
+        &manifest_sha384,
         &cert_der,
         &signature_bytes,
         &canonical_body,
@@ -381,7 +381,7 @@ mod tests {
                 }},
                 "messageSignature": {{
                     "messageDigest": {{
-                        "algorithm": "SHA2_256",
+                        "algorithm": "SHA2_384",
                         "digest": "{manifest_digest_b64}"
                     }},
                     "signature": "AAA="
@@ -409,10 +409,10 @@ mod tests {
         // a real CI-signed fixture and lives in integration tests once we
         // have a real `v*` tag.
         use base64::Engine;
-        use sha2::{Digest, Sha256};
+        use sha2::{Digest, Sha384};
 
         let manifest = b"hello world";
-        let digest = Sha256::digest(manifest);
+        let digest = Sha384::digest(manifest);
         let digest_b64 = base64::engine::general_purpose::STANDARD.encode(digest);
         let bundle = minimal_bundle(&digest_b64);
 
@@ -429,10 +429,26 @@ mod tests {
 
     #[test]
     fn rejects_digest_mismatch() {
-        let bundle = minimal_bundle("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        let bundle = minimal_bundle(&"A".repeat(64));
         let err =
             verify_ci_signature(b"different manifest bytes", &bundle, &fake_trust()).unwrap_err();
         assert!(format!("{err}").contains("does not match"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_a_sha256_message_digest() {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let manifest = b"hello world";
+        let digest = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(manifest));
+        let bundle = String::from_utf8(minimal_bundle(&digest))
+            .unwrap()
+            .replace("SHA2_384", "SHA2_256");
+        let err = verify_ci_signature(manifest, bundle.as_bytes(), &fake_trust()).unwrap_err();
+        assert!(
+            format!("{err}").contains("expected `SHA2_384`"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -467,7 +483,7 @@ mod tests {
                 "tlogEntries": []
             },
             "messageSignature": {
-                "messageDigest": {"algorithm": "SHA2_256", "digest": "uoBfsmA2ZAchAYDOtCQpYJ70eRtX1upI6F1XHKgM4mE="},
+                "messageDigest": {"algorithm": "SHA2_384", "digest": "uoBfsmA2ZAchAYDOtCQpYJ70eRtX1upI6F1XHKgM4mE="},
                 "signature": "AAA="
             }
         }"#
@@ -479,9 +495,9 @@ mod tests {
         let bundle_str = std::str::from_utf8(&bundle).unwrap();
         // Substitute in a digest that matches some chosen manifest to bypass earlier checks
         use base64::Engine;
-        use sha2::{Digest, Sha256};
+        use sha2::{Digest, Sha384};
         let mfst = b"x";
-        let digest = Sha256::digest(mfst);
+        let digest = Sha384::digest(mfst);
         let b64 = base64::engine::general_purpose::STANDARD.encode(digest);
         let updated = bundle_str.replace("uoBfsmA2ZAchAYDOtCQpYJ70eRtX1upI6F1XHKgM4mE=", &b64);
         let err = verify_ci_signature(mfst, updated.as_bytes(), &fake_trust()).unwrap_err();
