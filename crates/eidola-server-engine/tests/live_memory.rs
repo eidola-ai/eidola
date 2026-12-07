@@ -52,7 +52,8 @@ use eidola_server_engine::model::{LoadedModel, Served};
 use eidola_server_engine::pipeline::{self, Decoder};
 use eidola_server_engine::worker::{self, Admission, Output};
 
-// All measurements in this binary share one allocator's counters.
+// All measurements in this binary share one allocator's counters: every test holds this
+// lock, so none allocates while another measures.
 static MEASUREMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 type Load = fn() -> Arc<LoadedModel>;
@@ -270,6 +271,8 @@ fn plain_request() -> serde_json::Value {
 /// and whatever its window leaves: the most output a live request's reservation counts.
 #[test]
 fn generation_is_capped_at_the_node() {
+    // Loading the model allocates beside the other tests' measurements.
+    let _measurement = MEASUREMENT.lock().unwrap_or_else(|p| p.into_inner());
     let salts = SaltDeriver::new();
     let model = common::qwen4_loaded();
     let cap = MAX_COMPLETION_TOKENS;
