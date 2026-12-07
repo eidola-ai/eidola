@@ -525,6 +525,16 @@ impl Job {
 
 // ---- the host run ----
 
+/// Whether a device suite runs its part `name`: every part, unless
+/// `EIDOLA_QWEN4_DEVICE_ONLY` lists the parts to run (comma-separated; `rungs` for the
+/// rung paths), as a sanitizer's run over a few parts does.
+pub fn device_part(name: &str) -> bool {
+    match std::env::var("EIDOLA_QWEN4_DEVICE_ONLY") {
+        Ok(list) if !list.trim().is_empty() => list.split(',').any(|p| p.trim() == name),
+        _ => true,
+    }
+}
+
 /// The kernels' bodies compiled for the host, or `None` (after saying why) without a C++
 /// compiler. Built once per test process, always afresh.
 pub fn library() -> Option<Arc<libloading::Library>> {
