@@ -22,9 +22,7 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
-use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_cuda::qwen::host::{HostDevice, HostLaunch};
-use eidola_engine_cuda::qwen4::abi::DN_CHUNK;
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
 use eidola_engine_cuda::qwen4::executor::{
     CudaGraphs, DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, ScratchBound,
@@ -262,29 +260,19 @@ pub fn derive_fixture(head_dim: Option<usize>) -> PathBuf {
 /// Qwen4 families (`qwen4_<family>`) through `qwen4_host_<family>`, the rest through
 /// `qwen_host_<family>`.
 pub fn host_device(lib: Arc<libloading::Library>) -> HostDevice {
-    HostDevice::new(host_launch(lib, false))
+    HostDevice::new(host_launch(lib))
 }
 
 /// [`host_device`] planning as the fast profile does
-/// ([`HostDevice::planning_fast`]): every fast form computes the exact profile's values,
-/// the chunked DeltaNet recurrence the exact recurrence over its runs.
+/// ([`HostDevice::planning_fast`]): every fast form computes the exact profile's values.
 pub fn host_device_fast(lib: Arc<libloading::Library>) -> HostDevice {
-    HostDevice::planning_fast(host_launch(lib, false))
+    HostDevice::planning_fast(host_launch(lib))
 }
 
-/// [`host_device_fast`] with the chunked DeltaNet recurrence's own body
-/// (`qwen4_host_dn_chunk`): not the reference executor's values, for the fast profile's
-/// tests against itself.
-pub fn host_device_chunked(lib: Arc<libloading::Library>) -> HostDevice {
-    HostDevice::planning_fast(host_launch(lib, true))
-}
-
-fn host_launch(lib: Arc<libloading::Library>, chunk_body: bool) -> Box<HostLaunch> {
+fn host_launch(lib: Arc<libloading::Library>) -> Box<HostLaunch> {
     type HostFn = unsafe extern "C" fn(*const c_void, u32, u32);
     Box::new(move |family, params, gx, gy| {
         let name = match family.strip_prefix("qwen4_") {
-            // The chunked recurrence's parameters lead with the serial recurrence's.
-            Some("dn_chunk") if !chunk_body => "qwen_host_dn_rec\0".to_string(),
             Some(f) => format!("qwen4_host_{f}\0"),
             None => format!("qwen_host_{family}\0"),
         };
@@ -393,49 +381,6 @@ pub fn cuda_config_for(g: &Geometry, model: &Qwen4Model) -> Qwen4CudaExecutorCon
         graphs: CudaGraphs::Off,
         record: true,
     }
-}
-
-/// The fast profile's geometry for a test's: its block size a whole number of the
-/// DeltaNet's chunks ([`DN_CHUNK`]), the pools' blocks as many positions as near as whole
-/// blocks allow, and its state buffers as many boundaries' snapshots (at least 9, or as
-/// many as given). Other profiles' configurations as given.
-pub fn for_profile(
-    profile: QwenProfile,
-    cpu: Qwen4CpuExecutorConfig,
-    cuda: Qwen4CudaExecutorConfig,
-) -> (Qwen4CpuExecutorConfig, Qwen4CudaExecutorConfig) {
-    let bs = cuda.block_size;
-    if profile != QwenProfile::Fast || bs.is_multiple_of(DN_CHUNK) {
-        return (cpu, cuda);
-    }
-    assert!(
-        DN_CHUNK.is_multiple_of(bs),
-        "a test block size divides the chunk"
-    );
-    let f = DN_CHUNK / bs;
-    // Block 0 is the null block.
-    let blocks = |n: u32| if n == 0 { 0 } else { (n - 1).div_ceil(f) + 1 };
-    // A state buffer a snapshot at a block boundary: as many snapshots of the positions,
-    // but every slot's base.
-    let buffers = |n: u32| if n == 0 { 0 } else { blocks(n).max(n.min(9)) };
-    (
-        Qwen4CpuExecutorConfig {
-            block_size: DN_CHUNK,
-            num_blocks: blocks(cpu.num_blocks),
-            host_blocks: blocks(cpu.host_blocks),
-            state_buffers: buffers(cpu.state_buffers),
-            host_state_buffers: buffers(cpu.host_state_buffers),
-            ..cpu
-        },
-        Qwen4CudaExecutorConfig {
-            block_size: DN_CHUNK,
-            num_blocks: blocks(cuda.num_blocks),
-            host_blocks: blocks(cuda.host_blocks),
-            state_buffers: buffers(cuda.state_buffers),
-            host_state_buffers: buffers(cuda.host_state_buffers),
-            ..cuda
-        },
-    )
 }
 
 thread_local! {
@@ -719,7 +664,6 @@ impl<D: Qwen4Device> Harness<D> {
         cuda: Qwen4CudaExecutorConfig,
         sched: SchedulerConfig,
     ) -> Self {
-        let (cpu, cuda) = for_profile(dev.profile(), cpu, cuda);
         let cpu = Qwen4CpuExecutor::new(model.clone(), cpu);
         let scratch_bound = scratch_bound(
             model.config(),

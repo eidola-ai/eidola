@@ -110,7 +110,7 @@ DS_FN float dn_in_conv(const QwDnPrepParams& p, const DnInShared& sh, uint32_t c
 }
 
 // Block (position `pos`, key head `kh`): `qwk::dn_prep_block`'s values from
-// the position's sources, and with `in.g` each value head's log decay `g`.
+// the position's sources.
 template <bool kFast, class P>
 DS_DEV void dn_in_block(const Qw4DnInParams& in, uint32_t pos, uint32_t kh, const P& par,
                         DnInShared& sh) {
@@ -165,10 +165,8 @@ DS_DEV void dn_in_block(const Qw4DnInParams& in, uint32_t pos, uint32_t kh, cons
       const float a = dn_value(sh.ab, h);
       const float b = dn_value(sh.ab, p.v_heads + h);
       const float g = -p.exp_a_log[h] * ds::softplus32(a + p.dt_bias[h]);
-      const uint64_t at = static_cast<uint64_t>(pos) * p.v_heads + h;
-      p.beta[at] = ds::bf16_round(ds::sigmoid32(b));
-      p.alpha[at] = ds::exp32(g);
-      if (in.g != nullptr) in.g[at] = g;
+      p.beta[static_cast<uint64_t>(pos) * p.v_heads + h] = ds::bf16_round(ds::sigmoid32(b));
+      p.alpha[static_cast<uint64_t>(pos) * p.v_heads + h] = ds::exp32(g);
     }
   });
 }

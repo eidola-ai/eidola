@@ -7,7 +7,6 @@
 use eidola_engine::engine::CacheScope;
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine_cpu::qwen4::Qwen4CpuExecutorConfig;
-use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
 use eidola_engine_cuda::qwen4::executor::{
     DecodePath, Qwen4CudaExecutorConfig, StateStrategy, scratch_bound,
@@ -37,16 +36,6 @@ pub fn one_request<D: Qwen4Device>(dev: D) {
     assert!(h.pair().cuda.scratch_is_zero(), "the idle scrub left data");
 }
 
-/// Prompts' lengths in a profile's blocks: the fast profile's blocks are four times the
-/// exact profile's ([`for_profile`]).
-fn blocks_scale<D: Qwen4Device>(make: &dyn Fn() -> D) -> u64 {
-    if make().profile() == QwenProfile::Fast {
-        4
-    } else {
-        1
-    }
-}
-
 /// Mixed requests (private and keyed, every sampling kind) at chunk sizes 1, 3, 4 and
 /// whole, without drafts and with three, under both state strategies: every row's
 /// tokens, logits and stored states equal to the reference executor's.
@@ -67,7 +56,7 @@ pub fn chunkings<D: Qwen4Device>(make: &dyn Fn() -> D) {
         let mut h = Harness::new(make(), &g, sched(chunk, speculative));
         let mut rng = TestRng(u64::from(chunk) + 100 * u64::from(speculative));
         for id in 0..4u64 {
-            let n = 1 + small(rng.below(14 * blocks_scale(make)));
+            let n = 1 + small(rng.below(14));
             let prompt = rng.tokens(n, VOCAB);
             let max = 2 + u32::try_from(rng.below(8)).expect("small");
             let cache = if id % 2 == 0 {
@@ -105,14 +94,11 @@ pub fn hits_and_pressure<D: Qwen4Device>(make: &dyn Fn() -> D) {
         };
         let mut h = Harness::with_configs(make(), cpu_config(&g), cuda_config(&g), sched(5, true));
         let mut rng = TestRng(7);
-        let scale = blocks_scale(make);
-        let shared = rng.tokens(14 * small(scale), VOCAB);
-        let mut prompts = Vec::new();
+        let shared = rng.tokens(14, VOCAB);
         for id in 0..8u64 {
             let mut prompt = shared.clone();
-            let n = 1 + small(rng.below(9 * scale));
+            let n = 1 + small(rng.below(9));
             prompt.extend(rng.tokens(n, VOCAB));
-            prompts.push(prompt.clone());
             h.submit(request(
                 id,
                 prompt,
@@ -128,23 +114,8 @@ pub fn hits_and_pressure<D: Qwen4Device>(make: &dyn Fn() -> D) {
         h.run();
         h.flush();
         let first = h.outputs[&0].clone();
-        // The exact profile's turn continues the shared prefix; the fast profile's, whose
-        // blocks are longer, the first request's whole conversation.
-        let mut turn = if scale == 1 {
-            shared.clone()
-        } else {
-            prompts[0].clone()
-        };
+        let mut turn = shared.clone();
         turn.extend(first);
-        if scale > 1 {
-            // Requests of another scope, filling the device's state buffers, so the turn's
-            // snapshots are on the host tier when it arrives.
-            for id in 200..204u64 {
-                h.submit(request(id, rng.tokens(50, VOCAB), params(id), 2, keyed(9)));
-            }
-            h.run();
-            h.flush();
-        }
         turn.extend(rng.tokens(3, VOCAB));
         let mark = h.pair().cpu.transfer_log().len();
         h.run_one(request(100, turn, SamplingParams::greedy(), 4, keyed(0)));
@@ -328,7 +299,7 @@ pub fn long_context<D: Qwen4Device>(dev: D) {
             max_model_len: len,
             ..cuda_config(&g)
         };
-        for_profile(dev.profile(), cpu, cuda)
+        (cpu, cuda)
     };
     let bound = |len: u32| {
         let model = fixture();

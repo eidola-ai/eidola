@@ -245,7 +245,6 @@ impl Call {
                     ..p.ab
                 },
                 status: m(p.status),
-                g: m(p.g),
             }),
             Call::DnOut(p) => {
                 let mut copy = p.copy;

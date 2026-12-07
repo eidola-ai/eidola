@@ -771,11 +771,9 @@ const SPARSE_MOE_DELTANET_KEY_DIM: u64 = 128;
 ///   [`SPARSE_MOE_PLACEMENT_EXPERTS`]), the
 ///   fast profile's split products and attention partials, and the drafter's
 ///   logits;
-/// - the DeltaNet's staged positions, `N + ST` (the fast profile's state
-///   lags to its block's base, at most `T` positions behind; the exact
-///   profile's live image at most `k`), and three convolution rows (or the
-///   injection's history) a seat more; and the fast profile's log decays of
-///   every staged position;
+/// - the DeltaNet's staged positions, `N + Sk` (a live image runs at most
+///   `k` positions behind, the node's state strategy), and three convolution
+///   rows (or the injection's history) a seat more;
 /// - the exact profile's gather of [`SPARSE_ATTENTION_CHUNK`] rows of a
 ///   whole selection, its scores and its gather table;
 /// - the head's `S(k + 1)` rows of input and f32 logits, and the sampler's
@@ -813,9 +811,7 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         d.vocab,
     );
     let r = n.max(s).max(1);
-    // The fast profile's lagging state: at most `T` positions behind.
-    let tail = (b - 1).saturating_add(k);
-    let staged = n.saturating_add(s.saturating_mul(tail)).max(1);
+    let staged = n.saturating_add(s.saturating_mul(k)).max(1);
     let conv_rows = staged.saturating_add(3 * s).max(4);
     let ng_rows = staged.saturating_add(d.ngram_history * s);
     let head = (s * (k + 1)).max(1);
@@ -842,14 +838,14 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         .max()
         .unwrap_or(1);
     // A rung's most copies a row: its staging and keeping of the folded
-    // positions (at most `T`, the fast profile's lagging state; a state write
-    // a block) and of its drafts, its taps and closes.
-    let writes = (tail + 1) / b + 1;
+    // positions (at most `k`, a state write a block) and of its drafts, its
+    // taps and closes.
+    let writes = (k + 1) / b + 1;
     let hn = d.ngram_history;
     let pad_per_row = [
-        3 + tail + 1 + k,
+        3 + k + 1 + k,
         3 * writes + 4 + k,
-        hn + tail,
+        hn + k,
         hn * writes + hn + 1 + k,
         3 + k,
         hn,
@@ -905,13 +901,12 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
     }
     add(partials.saturating_mul(qw * 2));
     add(partials.saturating_mul(d.q_heads * 4));
-    // The DeltaNet's staging: Conv, AbS, Dq, Dk, Dv, Dbeta, Dalpha, Dg, Do.
+    // The DeltaNet's staging: Conv, AbS, Dq, Dk, Dv, Dbeta, Dalpha, Do.
     add(conv_rows.saturating_mul(cd * 4));
     add(staged.saturating_mul(2 * d.v_heads * 4));
     add(staged.saturating_mul(d.k_heads * SPARSE_MOE_DELTANET_KEY_DIM * 4));
     add(staged.saturating_mul(d.k_heads * SPARSE_MOE_DELTANET_KEY_DIM * 4));
     add(staged.saturating_mul(vd * 4));
-    add(staged.saturating_mul(d.v_heads * 4));
     add(staged.saturating_mul(d.v_heads * 4));
     add(staged.saturating_mul(d.v_heads * 4));
     add(staged.saturating_mul(vd * 4));

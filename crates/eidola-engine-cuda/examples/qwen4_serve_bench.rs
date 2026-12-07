@@ -7,7 +7,7 @@
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
 //!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
 //!         [--host-state-buffers N] [--layers N] [--output-spread S] [--overlap on|off]
-//!         [--seats N] [--dn chunked|serial]
+//!         [--seats N]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -47,9 +47,7 @@
 //! `--host-state-buffers` give it a host tier of that many KV blocks and state buffers
 //! (by default none), as the node derives them from its host budget: the core then
 //! demotes idle blocks and snapshots there under pressure rather than dropping them, and
-//! promotes them back on a hit. `--dn serial` runs the fast profile's DeltaNet recurrence
-//! serially (`qwen4_dn_rec`, a live state) in place of its chunks (`chunked`, the
-//! default), for measurement. `cpu` is the reference
+//! promotes them back on a hit. `cpu` is the reference
 //! executor on this machine's CPU, which runs the bench's whole flow on a small
 //! checkpoint (the model crate's `tests/fixtures/qwen4_tiny/`) without a GPU, its KV pool
 //! every seat's longest sequence (twice in conversations) unless `--kv-blocks`.
@@ -617,7 +615,7 @@ fn main() {
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
              [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N] \
-             [--output-spread S] [--overlap on|off] [--seats N] [--dn chunked|serial]",
+             [--output-spread S] [--overlap on|off] [--seats N]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -649,11 +647,6 @@ fn main() {
         .unwrap_or_else(|_| fail("draft"));
     let profile = QwenProfile::parse(opt.get("profile").map_or("fast", String::as_str))
         .unwrap_or_else(|| fail("profile: fast or exact"));
-    let serial_dn = match opt.get("dn").map_or("chunked", String::as_str) {
-        "chunked" => false,
-        "serial" => true,
-        _ => fail("dn: chunked or serial"),
-    };
     let graphs = CudaGraphs::parse(opt.get("graphs").map_or("on", String::as_str))
         .unwrap_or_else(|e| fail(e));
     let overlap = match opt.get("overlap").map_or("on", String::as_str) {
@@ -798,9 +791,6 @@ fn main() {
         let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg).unwrap_or_else(|e| fail(e));
         ex.set_decode_path(path).unwrap_or_else(|e| fail(e));
         ex.set_overlap(overlap);
-        if serial_dn {
-            ex.set_serial_deltanet().unwrap_or_else(|e| fail(e));
-        }
         eprintln!(
             "cuda executor ({}, {path:?}), draft {draft}, {num_blocks} KV blocks: loaded in {:.0} s",
             bench.profile.name(),
@@ -819,7 +809,6 @@ fn main() {
                 "overlap": if overlap { "on" } else { "off" },
                 "graph_captures": e.graph_captures(),
                 "rung_misfits": e.rung_misfits(),
-                "deltanet": if e.chunked_deltanet() { "chunked" } else { "serial" },
                 "kv_blocks": num_blocks,
                 "state_buffers": state_buffers,
                 "host_blocks": host_blocks,

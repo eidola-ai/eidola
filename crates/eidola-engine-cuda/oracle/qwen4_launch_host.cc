@@ -7,13 +7,11 @@
 // the system C++ compiler at `-ffp-contract=off`; never part of the engine.
 
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
 
 #include "qwen4_dn.cuh"
-#include "qwen4_dn_chunk.cuh"
 #include "qwen4_dn_rec.cuh"
 #include "qwen4_index.cuh"
 #include "qwen4_moe.cuh"
@@ -140,19 +138,6 @@ void host_dn_rec_fast(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
 }
 
 }  // namespace
-
-// `eidola_qwen4_dn_chunk`'s entry (its variant `kVariant`): every block's
-// phases over its threads, its shared memory garbage at its start.
-template <uint32_t kVariant>
-void host_dn_chunk(const Qw4DnChunkParams* p, uint32_t gx, uint32_t gy) {
-  auto sh = std::make_unique<q4k::ChunkShared>();
-  const ds::Par par{q4k::kChunkThreads, true};
-  for (uint32_t y = gy; y-- > 0;)
-    for (uint32_t x = gx; x-- > 0;) {
-      garbage(sh.get());
-      q4k::dn_chunk_block<kVariant>(*p, x, y, par, *sh);
-    }
-}
 
 extern "C" {
 
@@ -459,31 +444,6 @@ void qwen4_host_dn_rec(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
 // `eidola_qwen4_dn_rec_reversed`'s entry.
 void qwen4_host_dn_rec_reversed(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
   host_dn_rec_fast<true>(p, gx, gy);
-}
-
-// `eidola_qwen4_dn_chunk`'s body over its grid; `qwen4_host_dn_chunk_variant`
-// takes the body's variant (`q4k::kChunkForm` .. `q4k::kChunkToothWidth`, each
-// with or without `q4k::kChunkRaw`).
-void qwen4_host_dn_chunk_variant(const Qw4DnChunkParams* p, uint32_t gx, uint32_t gy,
-                                 uint32_t variant) {
-  using F = void (*)(const Qw4DnChunkParams*, uint32_t, uint32_t);
-  constexpr uint32_t kRaw = q4k::kChunkRaw;
-  static const F forms[][2] = {
-      {host_dn_chunk<q4k::kChunkForm>, host_dn_chunk<q4k::kChunkForm | kRaw>},
-      {host_dn_chunk<q4k::kChunkTf32>, host_dn_chunk<q4k::kChunkTf32 | kRaw>},
-      {host_dn_chunk<q4k::kChunkToothSubst>, host_dn_chunk<q4k::kChunkToothSubst | kRaw>},
-      {host_dn_chunk<q4k::kChunkToothDecay>, host_dn_chunk<q4k::kChunkToothDecay | kRaw>},
-      {host_dn_chunk<q4k::kChunkToothCarry>, host_dn_chunk<q4k::kChunkToothCarry | kRaw>},
-      {host_dn_chunk<q4k::kChunkToothMask>, host_dn_chunk<q4k::kChunkToothMask | kRaw>},
-      {host_dn_chunk<q4k::kChunkToothWidth>, host_dn_chunk<q4k::kChunkToothWidth | kRaw>},
-  };
-  const uint32_t form = q4k::chunk_form(variant);
-  if (form >= sizeof forms / sizeof forms[0] || (variant & ~(0xffu | kRaw)) != 0) std::abort();
-  forms[form][(variant & kRaw) != 0 ? 1 : 0](p, gx, gy);
-}
-
-void qwen4_host_dn_chunk(const Qw4DnChunkParams* p, uint32_t gx, uint32_t gy) {
-  host_dn_chunk<q4k::kChunkForm>(p, gx, gy);
 }
 
 }  // extern "C"

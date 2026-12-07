@@ -76,7 +76,7 @@ use eidola_engine_model::qwen4::config::LayerKind;
 use eidola_engine_model::qwen4::ngram::advance_context;
 use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model};
 
-use super::abi::{DN_CHUNK, HIDDEN_MAX, TAPS_MAX};
+use super::abi::{HIDDEN_MAX, TAPS_MAX};
 use super::cutlass::{bf16_form_in, bf16_kind_in};
 use super::device::Qwen4Device;
 use super::host_times::{HostTimes, Stage};
@@ -126,9 +126,6 @@ pub struct Qwen4CudaExecutorConfig {
     pub buckets: Vec<Bucket>,
     pub draft_tokens: u32,
     pub sampleable_vocab_size: u32,
-    /// Where a row's recurrence starts. The fast profile's chunked recurrence keeps states
-    /// at chunk boundaries only, so it runs [`StateStrategy::Lagging`] whatever this says
-    /// ([`Qwen4CudaExecutor::strategy`]).
     pub strategy: StateStrategy,
     /// The fast profile's split BF16 projections by weight shape `(n, k)`
     /// ([`super::cutlass::bf16_kind_in`]); the model's are
@@ -267,10 +264,6 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     scratch: Scratch,
     /// Whether the device computes the fast profile: its dense linears on CUTLASS.
     fast: bool,
-    /// Whether the DeltaNet recurrence runs in chunks (`qwen4_dn_chunk`): the fast
-    /// profile's form, unless [`Qwen4CudaExecutor::set_serial_deltanet`] chose its serial
-    /// recurrence.
-    chunked: bool,
     /// f32 values a row of the widest split product takes (the fast profile's).
     parts_width: usize,
     /// The most any pass of this configuration needs of the scratch, and the most words
@@ -529,17 +522,6 @@ fn parts_width_of(shapes: &[(u32, u32)], splits: &[((u32, u32), u32)]) -> usize 
         .unwrap_or(0)
 }
 
-/// The strategy the scratch is sized for: the fast profile's chunked recurrence's
-/// ([`StateStrategy::Lagging`], whose folds cover the live strategy's), else the
-/// configuration's.
-pub(super) fn fold_strategy(cfg: &Qwen4CudaExecutorConfig, fast: bool) -> StateStrategy {
-    if fast {
-        StateStrategy::Lagging
-    } else {
-        cfg.strategy
-    }
-}
-
 /// What a rung of `rows` rows at draft width `w` reserves: a row's most folded
 /// positions (the drafts a live image runs behind, or the whole tail), its most state
 /// writes, a tap and a kept stream, one closing group per drafter row, every list's
@@ -554,7 +536,7 @@ fn rung_caps_of(
     let (r, wu) = (rows as usize, w as usize);
     let bs = cfg.block_size as usize;
     let hn = d.ng_hist as usize;
-    let fold = match fold_strategy(cfg, fast) {
+    let fold = match cfg.strategy {
         StateStrategy::Live => cfg.draft_tokens as usize,
         StateStrategy::Lagging => (cfg.block_size - 1 + cfg.draft_tokens) as usize,
     };
@@ -675,12 +657,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             return Err(CudaError::new(
                 "the block size is a multiple of the indexer's group",
             ));
-        }
-        if dev.profile() == QwenProfile::Fast && !cfg.block_size.is_multiple_of(DN_CHUNK) {
-            return Err(CudaError::new(format!(
-                "the fast profile's block size is a multiple of the DeltaNet's chunk \
-                 ({DN_CHUNK}): its states are stored at chunk boundaries"
-            )));
         }
         let kinds: Vec<LayerKind> = c.layers.iter().map(|l| l.kind).collect();
         let dn_layers = kinds.iter().filter(|&&l| l == LayerKind::DeltaNet).count();
@@ -854,7 +830,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let ring_bytes = scratch::table_ring_bytes(table_words_bound);
         Ok(Self {
             fast,
-            chunked: fast,
             parts_width,
             need_bound,
             table_words_bound,
@@ -1055,7 +1030,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// The source a slot's recurrences start from for positions up to `upto`.
     fn source(&self, slot: Slot, upto: u32, writes_after: u32) -> (Src, u32) {
         source(
-            self.strategy(),
+            self.cfg.strategy,
             &self.pools,
             slot,
             &self.slots[slot as usize],
@@ -1259,7 +1234,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 src: Src::Zero,
                 src_pos: 0,
                 writes: writes.iter().map(|w| (w.len, w.buffer)).collect(),
-                live_store: !self.chunked,
+                live_store: true,
                 drafts: 0,
                 tail_from: 0,
                 kv: true,
@@ -1327,10 +1302,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         }
         let first_write = writes.first().map_or(u32::MAX, |w| w.0);
         let (src, src_pos) = self.source(slot, row.c, first_write);
-        assert!(
-            !self.chunked || src_pos.is_multiple_of(DN_CHUNK),
-            "slot {slot}: a chunked recurrence from {src_pos}, off a chunk boundary"
-        );
         row.run.src = src;
         row.run.src_pos = src_pos;
         row.run.tail_from = row.new_base.1;
@@ -1500,7 +1471,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             }
         }
         let drafting = self.cfg.draft_tokens > 0;
-        let live = self.strategy() == StateStrategy::Live;
         for r in &rows {
             let (nb, nl) = r.new_base;
             let rec = &mut self.slots[r.slot as usize];
@@ -1511,7 +1481,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 "slot {}: a tail past its capacity",
                 r.slot
             );
-            rec.live_pos = live.then_some(r.e());
+            rec.live_pos = (self.cfg.strategy == StateStrategy::Live).then_some(r.e());
             if drafting {
                 rec.hiddens = (r.p()..=r.p() + r.k).collect();
             }
@@ -2255,39 +2225,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// How uniform decode steps run. `Replay` needs a device that captures its launches.
     /// Off the eager path the scratch is grown at once to every rung's needs, so no rung's
     /// step moves a buffer another rung's graph holds.
-    /// Where a row's recurrence starts: [`StateStrategy::Lagging`] for the chunked
-    /// recurrence, else the configuration's.
-    pub fn strategy(&self) -> StateStrategy {
-        if self.chunked {
-            StateStrategy::Lagging
-        } else {
-            self.cfg.strategy
-        }
-    }
-
-    /// Whether the DeltaNet recurrence runs in chunks.
-    pub fn chunked_deltanet(&self) -> bool {
-        self.chunked
-    }
-
-    /// The fast profile with its serial DeltaNet recurrence (`qwen4_dn_rec`), and the
-    /// configuration's state strategy, in place of its chunked one: other bits, for
-    /// measurement. Before any row has run only.
-    pub fn set_serial_deltanet(&mut self) -> Result<()> {
-        if !self.fast {
-            return Err(CudaError::new(
-                "the exact profile's recurrence is serial already",
-            ));
-        }
-        if self.had_rows {
-            return Err(CudaError::new(
-                "the recurrence's form is chosen before any row has run",
-            ));
-        }
-        self.chunked = false;
-        Ok(())
-    }
-
     pub fn set_decode_path(&mut self, path: DecodePath) -> Result<()> {
         if path == DecodePath::Replay && !self.dev.q4_graphs() {
             return Err(CudaError::new(

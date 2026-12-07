@@ -14,19 +14,14 @@
 //! is MiMo's host form of it (`expert_placement`), and the grouped expert GEMM the exact
 //! expert GEMM over the placed rows, after the same reading of the placement's groups
 //! the GPU makes. The fast DeltaNet recurrence is the exact one (both forms the general
-//! form's body); its own body runs on the host in `tests/qwen4_kernels_host.rs`. The
-//! chunked recurrence is the host function the device was given for `qwen4_dn_chunk`,
-//! after the device has refused a run whose states are not all at chunk boundaries: the
-//! tests give the exact recurrence over its runs (its parameters lead with them) where the
-//! reference executor is the comparison, and its own body where the comparison is the
-//! fast profile with itself.
+//! form's body); its own body runs on the host in `tests/qwen4_kernels_host.rs`.
 
 use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::*;
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
-use crate::deltanet::{DnRecParams, DnSeq, dn_rec_grid};
+use crate::deltanet::{DnRecParams, dn_rec_grid};
 use crate::mimo::attention::AttnLayer;
 use crate::mimo::engine_ops::{expert_placement, permute_grid};
 use crate::mimo::gemm::GemmKind;
@@ -118,29 +113,6 @@ impl Qwen4Kernels for HostDevice {
     unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { self.q4_dn_rec(p) }
-    }
-    unsafe fn q4_dn_chunk(&self, p: &DnChunkParams) -> Result<()> {
-        if p.rec.seq_count == 0 {
-            return Ok(());
-        }
-        let grid = dn_chunk_grid(p)?;
-        // SAFETY: the caller's: `seqs` is a host array of `seq_count` runs.
-        let seqs = unsafe {
-            std::slice::from_raw_parts(p.rec.seqs as *const DnSeq, p.rec.seq_count as usize)
-        };
-        for s in seqs {
-            let ok = s.live == 0
-                && s.writes as usize <= s.write_after.len()
-                && s.write_after[..s.writes as usize]
-                    .iter()
-                    .all(|&a| a.is_multiple_of(DN_CHUNK) && a <= s.count);
-            if !ok {
-                return Err(CudaError::new(format!(
-                    "dn chunk: a state off the run's chunk boundaries: {s:?}"
-                )));
-            }
-        }
-        self.run("qwen4_dn_chunk", p, Ok(grid))
     }
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()> {
         if p.heads == 0 {

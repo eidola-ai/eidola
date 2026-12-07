@@ -56,9 +56,6 @@ pub trait Qwen4Kernels {
     unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()>;
     /// [`Qwen4Kernels::q4_dn_rec`]'s bits in the form for runs of a few positions.
     unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()>;
-    /// The fast profile's DeltaNet recurrence in chunks (`qwen4_dn_chunk`): every run from
-    /// a chunk boundary of its sequence, its states at chunk boundaries only.
-    unsafe fn q4_dn_chunk(&self, p: &DnChunkParams) -> Result<()>;
     /// The router.
     unsafe fn q4_route(&self, p: &RouteParams) -> Result<()>;
     /// The experts' input quantised into its pairs' rows.

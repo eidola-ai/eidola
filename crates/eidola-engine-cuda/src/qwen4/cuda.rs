@@ -9,7 +9,7 @@ use super::cutlass::{
 use super::device::Qwen4Kernels;
 use super::fn_probe::{CheckedFn, Qwen4FnProbe};
 use super::kernels::{
-    Qwen4Dn, Qwen4DnChunk, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny,
+    Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny,
 };
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::deltanet::DnRecParams;
@@ -36,7 +36,7 @@ pub struct Images {
 /// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
 /// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM, its
 /// narrow form for few rows, and MiMo's placement of routed pairs; and its DeltaNet
-/// recurrence, serial and in chunks.
+/// recurrence.
 struct Fast {
     bf16: Gemm,
     bf16_out: Gemm,
@@ -48,7 +48,6 @@ struct Fast {
     narrow: Qwen4Narrow,
     permute: EngineOps,
     dn_rec: Qwen4DnRec,
-    dn_chunk: Qwen4DnChunk,
     _modules: Vec<KernelModule>,
 }
 
@@ -68,7 +67,7 @@ pub const BF16_SWAP_IMAGE: &str = "qwen4_cutlass_bf16_swap";
 
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
-pub const DEPENDENT_IMAGES: [&str; 12] = [
+pub const DEPENDENT_IMAGES: [&str; 11] = [
     "qwen4_ops",
     "qwen4_moe",
     "qwen4_index",
@@ -80,7 +79,6 @@ pub const DEPENDENT_IMAGES: [&str; 12] = [
     Qwen4Narrow::IMAGE,
     Qwen4DnRec::IMAGE,
     Qwen4Dn::IMAGE,
-    Qwen4DnChunk::IMAGE,
 ];
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
@@ -126,7 +124,6 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 narrow: Qwen4Narrow::load(gpu, dir)?,
                 permute: EngineOps::load(gpu, dir)?,
                 dn_rec: Qwen4DnRec::load(gpu, dir)?,
-                dn_chunk: Qwen4DnChunk::load(gpu, dir)?,
                 _modules: vec![f32_out, bf16_out, swap, grouped],
             })
         }
@@ -243,10 +240,6 @@ impl Qwen4Kernels for CudaDevice {
     unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { fast(self)?.dn_rec.rec_short(self.gpu(), p) }
-    }
-    unsafe fn q4_dn_chunk(&self, p: &DnChunkParams) -> Result<()> {
-        // SAFETY: the caller's.
-        unsafe { fast(self)?.dn_chunk.chunk(self.gpu(), p) }
     }
     unsafe fn q4_route(&self, p: &RouteParams) -> Result<()> {
         // SAFETY: the caller's.
