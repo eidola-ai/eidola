@@ -1164,7 +1164,7 @@ pub const ORDERED_PER_VALUE_BYTES: u64 = 160;
 /// string allocated at its escaped length in the body.
 pub const ORDERED_PER_TEXT_BYTE: u64 = 1;
 
-/// The most a read slot holds while `api::parse_request` runs, for a body of
+/// The most a request holds while `api::parse_request` runs, for a body of
 /// `body` bytes and `values` JSON values: the body, the parses' copies of its
 /// text ([`PARSE_PER_TEXT_BYTE`]) and both trees' nodes
 /// ([`PARSE_PER_VALUE_BYTES`] a value).
@@ -1201,6 +1201,28 @@ pub fn ordered_tree_bytes(body: u64, values: u64) -> u64 {
 /// The BPE model retains no word cache.
 pub const PREPARED_PER_BODY_BYTE: u64 = 22;
 
+/// Bytes a live request's ids keep per position of `MAX_MODEL_LEN`: the prompt
+/// ids preparation leaves (a window-sized vector), and the engine's record of
+/// the request, its prompt and its tokens grown one step at a time to the
+/// window, with the growth's allocate-before-free overlap.
+/// `eidola-server-engine`'s `tests/live_memory.rs` measures at most 43 a
+/// position over a 2^16-position window filled by its prompt, by its output
+/// or by half of each, the mock executor's own step records included.
+pub const LIVE_IDS_PER_POSITION: u64 = 48;
+
+/// Bytes a prepared request keeps per byte of its body beside its prompt ids
+/// until its last token, with [`LIVE_PER_VALUE_BYTES`] a JSON value: its tool
+/// schemas (which its output's reading checks calls against), its stop
+/// sequences and its sampling. A description is not kept; names, properties
+/// and enumerations are, each a node of the schema. `eidola-server-engine`'s
+/// `tests/live_memory.rs` measures it over bodies of tools and stop
+/// sequences up to the gateway's body cap.
+pub const LIVE_PER_BODY_BYTE: u64 = 2;
+
+/// Bytes a prepared request keeps per JSON value of its body beside
+/// [`LIVE_PER_BODY_BYTE`] a byte: a kept schema node's fixed size.
+pub const LIVE_PER_VALUE_BYTES: u64 = 32;
+
 /// KV groups an executor keeps block tables for, host mirror and device
 /// copy alike: MiMo's global and sliding target groups, and with
 /// `DRAFT_TOKENS` > 0 the drafter's. The node refuses to boot an executor
@@ -1214,36 +1236,79 @@ pub fn kv_groups(draft_tokens: u32) -> u64 {
 /// state, the model's host-side metadata): 4 GiB.
 pub const PROCESS_HEADROOM_BYTES: u64 = 4 << 30;
 
+/// The most requests a node prepares at once: reads and parses their bodies,
+/// and renders and tokenizes their prompts. Preparation is CPU work on the
+/// node's blocking pool, and the most memory a request takes; a request past
+/// these waits for a slot holding only its admission permit.
+pub const PREPARATION_SLOTS: u32 = 8;
+
+/// A node's preparation slots: [`PREPARATION_SLOTS`], at most `MAX_REQUESTS`.
+pub fn preparation_slots(sizing: &Sizing) -> u64 {
+    u64::from(sizing.max_requests.min(PREPARATION_SLOTS))
+}
+
+/// The most a preparation slot holds, for bodies of up to
+/// `MAX_REQUEST_BODY_BYTES` and `MAX_REQUEST_JSON_VALUES`: its body with its
+/// strict parse and its order-preserving parse while `api::parse_request`
+/// runs ([`read_slot_bytes`]; the second built once the first is dropped,
+/// their nodes counted as if live at once), and then that order-preserving
+/// tree while the prompt is rendered and tokenized ([`ordered_tree_bytes`]
+/// plus body × [`PREPARED_PER_BODY_BYTE`]), the two counted as if held at once.
+/// At the caps that is 1,082,130,432 bytes (1,032 MiB): 268.4 MB read, 813.7
+/// MB prepared.
+pub fn preparation_slot_bytes() -> u64 {
+    let body = crate::engine_protocol::MAX_REQUEST_BODY_BYTES as u64;
+    let values = crate::engine_protocol::MAX_REQUEST_JSON_VALUES as u64;
+    read_slot_bytes(body, values)
+        .saturating_add(ordered_tree_bytes(body, values))
+        .saturating_add(body * PREPARED_PER_BODY_BYTE)
+}
+
+/// What a live request holds beside its ids, prepared request and output
+/// reading, whatever its size: its stream's backlog of frames (at most 1 MiB,
+/// `http::STREAM_BACKLOG_BYTES`), its event buffer, and its response's and
+/// reading's fixed state: 2 MiB.
+pub const LIVE_FIXED_BYTES: u64 = 2 << 20;
+
+/// The most a prepared request keeps from its preparation to its last token,
+/// at worst, for a model of shape `shape`: per position of `MAX_MODEL_LEN`,
+/// its ids ([`LIVE_IDS_PER_POSITION`]) and its output's reading
+/// ([`Shape::output_bytes_per_token`], every position an output token at
+/// worst); what it keeps from a body at `MAX_REQUEST_BODY_BYTES` and
+/// `MAX_REQUEST_JSON_VALUES` ([`LIVE_PER_BODY_BYTE`] a byte,
+/// [`LIVE_PER_VALUE_BYTES`] a value); and [`LIVE_FIXED_BYTES`].
+pub fn live_request_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
+    let body = crate::engine_protocol::MAX_REQUEST_BODY_BYTES as u64;
+    let values = crate::engine_protocol::MAX_REQUEST_JSON_VALUES as u64;
+    u64::from(sizing.max_model_len)
+        .saturating_mul(LIVE_IDS_PER_POSITION.saturating_add(shape.output_bytes_per_token))
+        .saturating_add(body.saturating_mul(LIVE_PER_BODY_BYTE))
+        .saturating_add(values.saturating_mul(LIVE_PER_VALUE_BYTES))
+        .saturating_add(LIVE_FIXED_BYTES)
+}
+
 /// The host memory a node's configuration commits it to, at worst, from its
-/// own code paths (`http::chat`, `api::parse_request`, `pipeline::prepare`),
-/// for bodies of up to `MAX_REQUEST_BODY_BYTES` and `MAX_REQUEST_JSON_VALUES`:
+/// own code paths (`http::chat`, `api::parse_request`, `pipeline::prepare`,
+/// the engine's record and the response's reading), for a model of shape
+/// `shape` and bodies of up to `MAX_REQUEST_BODY_BYTES` and
+/// `MAX_REQUEST_JSON_VALUES`:
 ///
-/// - the **read pool**: `MAX_REQUESTS` slots, each a body with its strict
-///   parse and its order-preserving parse (`parse_request` builds both from
-///   the body before the body is dropped, the second once the first is
-///   dropped; their nodes counted as if live at once): [`read_slot_bytes`];
-/// - the **admission pool**: `MAX_REQUESTS` admitted requests, each keeping
-///   its order-preserving tree while the prompt is rendered and tokenized:
-///   [`ordered_tree_bytes`] plus body × [`PREPARED_PER_BODY_BYTE`]. Both
-///   pools can be full at once (a slot of each per request in flight);
+/// - the **preparation slots** ([`preparation_slots`] of them), each a
+///   request whose body is read and parsed and whose prompt is prepared:
+///   [`preparation_slot_bytes`];
+/// - the **live requests**: `MAX_REQUESTS` admitted requests, each from its
+///   preparation to its last token: [`live_request_bytes`]. A request in a
+///   preparation slot is admitted too, so both can be full at once;
 /// - the block tables' host mirror: `MAX_SEQS` × ⌈`MAX_MODEL_LEN` /
 ///   `KV_BLOCK_SIZE`⌉ `i32` entries per KV group ([`kv_groups`]: two, three
 ///   with drafting);
 /// - [`PROCESS_HEADROOM_BYTES`].
-///
-/// At the caps a request slot is 1,082,130,432 bytes (1,032 MiB): 268.4 MB
-/// read, 813.7 MB admitted.
-pub fn host_memory_bytes(sizing: &Sizing) -> u64 {
-    let body = crate::engine_protocol::MAX_REQUEST_BODY_BYTES as u64;
-    let values = crate::engine_protocol::MAX_REQUEST_JSON_VALUES as u64;
-    let requests = u64::from(sizing.max_requests);
-    let read_pool = requests.saturating_mul(read_slot_bytes(body, values));
-    let admission_pool = requests.saturating_mul(
-        ordered_tree_bytes(body, values).saturating_add(body * PREPARED_PER_BODY_BYTE),
-    );
+pub fn host_memory_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
+    let preparing = preparation_slots(sizing).saturating_mul(preparation_slot_bytes());
+    let live = u64::from(sizing.max_requests).saturating_mul(live_request_bytes(shape, sizing));
     let blocks_per_seq = u64::from(sizing.max_model_len).div_ceil(u64::from(sizing.kv_block_size));
     let tables = u64::from(sizing.max_seqs) * blocks_per_seq * 4 * kv_groups(sizing.draft_tokens);
-    read_pool + admission_pool + tables + PROCESS_HEADROOM_BYTES
+    preparing + live + tables + PROCESS_HEADROOM_BYTES
 }
 
 /// The fewest bytes of device memory the CUDA executor's KV pools need on a
@@ -1522,7 +1587,7 @@ pub fn check_resources(
             })),
         ExecutorSettings::Cuda { .. } => 0,
     };
-    let host = host_memory_bytes(sizing)
+    let host = host_memory_bytes(shape, sizing)
         .saturating_add(host_kv)
         .saturating_add(kv_host_bytes);
     let host_limit = memory_mib.saturating_mul(1 << 20);
@@ -1630,7 +1695,12 @@ pub fn check_device_resources(
         }),
         ExecutorSettings::Cuda { .. } => 0,
     };
-    let host = host_memory_bytes(sizing)
+    // One node reads every response: its devices' shapes state the same output reading.
+    let reading = devices
+        .iter()
+        .max_by_key(|d| d.output_bytes_per_token)
+        .ok_or("a deployment names at least one device")?;
+    let host = host_memory_bytes(reading, sizing)
         .saturating_add(host_kv)
         .saturating_add(kv_host_bytes);
     let host_limit = memory_mib.saturating_mul(1 << 20);
@@ -2914,8 +2984,9 @@ mod tests {
     /// (about 2,690,000 positions) and 457 state buffers: a base a seat and a
     /// pooled margin of 328, one per 8,192 positions. The margin's floor of 32
     /// alone would leave a cache of about 3,410,000 positions 32 snapshots to
-    /// continue conversations from. The 133.1 GiB of request slots and a
-    /// 112 GiB host tier fit a 256 GiB VM.
+    /// continue conversations from. Host memory is 60.4 GiB (128 live
+    /// requests of 386 MiB, eight preparation slots, the block tables and the
+    /// headroom); with a 112 GiB host tier that is 172.4 GiB.
     #[test]
     fn qwen4_fits_one_b200_at_128_seats() {
         use crate::architecture::Architecture;
@@ -2964,10 +3035,12 @@ mod tests {
                 gpu,
             )
         };
+        assert_eq!(live_request_bytes(shape, &sizing), 386 << 20);
+        assert_eq!(host_memory_bytes(shape, &sizing), 61_856 << 20);
         let tier = 112u64 << 30;
         check(budget, tier, 262_144, &SupportedGpu::B200).unwrap();
-        // The slots and the tier do not fit a 192 GiB VM.
-        let err = check(budget, tier, 196_608, &SupportedGpu::B200).unwrap_err();
+        check(budget, tier, 176_544, &SupportedGpu::B200).unwrap();
+        let err = check(budget, tier, 176_543, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("(memory)"), "{err}");
         // What the B200 leaves is under 1.3 GB more.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
@@ -3332,7 +3405,12 @@ mod tests {
                 &SupportedGpu::B300,
             )
         };
-        let needed = host_memory_bytes(&sizing) + 64 * per_block;
+        // One node reads both devices' output: DeepSeek-V4.1's reading.
+        assert_eq!(
+            devices[0].output_bytes_per_token,
+            devices[1].output_bytes_per_token
+        );
+        let needed = host_memory_bytes(&devices[0], &sizing) + 64 * per_block;
         assert_eq!(host(needed.div_ceil(1 << 20)), Ok(()));
         assert!(host(needed / (1 << 20) - 1).is_err());
     }
@@ -3468,18 +3546,24 @@ mod tests {
             )
             .is_ok()
         );
-        // A request slot is 1,082,130,432 bytes at the caps: a 32 MiB body read
-        // with both parses (the body and 3 × 32 MiB of text, 512 bytes for
-        // each of 2^18 values) and admitted with its tree (32 MiB of text, 160
-        // bytes a value) and preparation scratch (22 × 32 MiB).
+        // A preparation slot is 1,082,130,432 bytes at the caps: a 32 MiB body
+        // read with both parses (the body and 3 × 32 MiB of text, 512 bytes for
+        // each of 2^18 values) and prepared from its tree (32 MiB of text, 160
+        // bytes a value) with preparation scratch (22 × 32 MiB).
+        assert_eq!(preparation_slot_bytes(), 1_082_130_432);
+        // A live request keeps 176,160,768 bytes (168 MiB) to its last token:
+        // 131,072 positions of ids (48) and MiMo's output reading (704), what it
+        // keeps of a 32 MiB body (2 a byte, 32 for each of 2^18 values) and 2 MiB.
+        assert_eq!(live_request_bytes(FLASH, &sizing), 176_160_768);
+        let live = live_request_bytes(FLASH, &sizing);
         let one = Sizing {
             max_requests: 1,
             ..sizing
         };
         let tables = 64 * 8192 * 8;
         assert_eq!(
-            host_memory_bytes(&one) - tables - PROCESS_HEADROOM_BYTES,
-            1_082_130_432
+            host_memory_bytes(FLASH, &one) - tables - PROCESS_HEADROOM_BYTES,
+            1_082_130_432 + live
         );
         // Drafting adds the drafter group's block tables to the host mirror
         // (and to the device's): a third 64 × 8,192 × 4 bytes.
@@ -3490,7 +3574,7 @@ mod tests {
             };
             assert_eq!(kv_groups(k), 3);
             assert_eq!(
-                host_memory_bytes(&drafting) - host_memory_bytes(&one),
+                host_memory_bytes(FLASH, &drafting) - host_memory_bytes(FLASH, &one),
                 64 * 8192 * 4
             );
         }
@@ -3499,7 +3583,15 @@ mod tests {
             max_requests: n,
             ..sizing
         };
-        // Three slots, the headroom and the tables fit 8 GiB; four do not.
+        // Requests past the eight preparation slots add only what a live
+        // request keeps.
+        assert_eq!(preparation_slots(&near(5)), 5);
+        assert_eq!(preparation_slots(&near(316)), u64::from(PREPARATION_SLOTS));
+        assert_eq!(
+            host_memory_bytes(FLASH, &near(316)) - host_memory_bytes(FLASH, &near(8)),
+            308 * live
+        );
+        // Three requests, the headroom and the tables fit 8 GiB; four do not.
         assert!(
             check_resources(
                 FLASH,
@@ -3528,11 +3620,12 @@ mod tests {
             )
             .is_err()
         );
-        // Near the limit: 59 slots fit 64 GiB; 60 do not.
+        // Near the limit: eight preparation slots and 316 live requests fit 64
+        // GiB; 317 do not.
         assert!(
             check_resources(
                 FLASH,
-                &near(59),
+                &near(316),
                 &cache,
                 &kv,
                 0,
@@ -3546,7 +3639,7 @@ mod tests {
         assert!(
             check_resources(
                 FLASH,
-                &near(60),
+                &near(317),
                 &cache,
                 &kv,
                 0,
@@ -4212,7 +4305,7 @@ mod tests {
 
         // The VM must hold the tier besides everything else: exactly.
         let m = parse_map(&base).unwrap();
-        let rest = host_memory_bytes(&m.sizing);
+        let rest = host_memory_bytes(FLASH, &m.sizing);
         let mib = |bytes: u64| bytes.div_ceil(1 << 20);
         let fits = |host: u64, memory: u64| {
             check_resources(
@@ -4482,10 +4575,11 @@ mod tests {
 
     /// Every shape but the sparse-MoE one sizes its pools as it did before the sparse-MoE
     /// state margin followed the KV: the shared minimums (device, and host but for the
-    /// recurrent shapes, whose tier is split by conversation), reserves and host memory of
-    /// MiMo's, DeepSeek's devices', Qwen3.8's and Qwen3.5's shapes across block sizes,
-    /// context lengths, seats, draft widths and the cache switch, folded into one digest
-    /// the previous rule gave.
+    /// recurrent shapes, whose tier is split by conversation) and reserves of MiMo's,
+    /// DeepSeek's devices', Qwen3.8's and Qwen3.5's shapes across block sizes, context
+    /// lengths, seats, draft widths and the cache switch, folded into one digest the
+    /// previous rule gave. Host memory, which follows live requests' reading, is held by
+    /// `resources_fit_the_vm_and_gpus` and the deployments' fit tests.
     #[test]
     fn other_shapes_keep_their_pool_sizes() {
         use crate::architecture::Architecture;
@@ -4536,7 +4630,6 @@ mod tests {
                                         }
                                     }
                                     fold(cuda_device_reserve_bytes(shape, &sizing));
-                                    fold(host_memory_bytes(&sizing));
                                 }
                             }
                         }
@@ -4545,6 +4638,6 @@ mod tests {
             }
         }
         assert_eq!(shapes, 6);
-        assert_eq!(digest, 9_694_362_132_953_667_692);
+        assert_eq!(digest, 11_180_209_232_840_417_264);
     }
 }

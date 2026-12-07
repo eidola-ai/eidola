@@ -572,7 +572,7 @@ pub enum PreAdmission {
     /// The node does not serve what the gateway asked for: the gateway's
     /// token, the pinned weights, or the model.
     Misconfigured,
-    /// Every read or admission slot is taken.
+    /// Every admission permit is taken.
     Overloaded,
 }
 

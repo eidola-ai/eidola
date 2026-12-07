@@ -1550,7 +1550,7 @@ fn allocations_are_capped_and_sizing_is_not_pinned() {
     let kv_min = engine_deployment::cuda_kv_min_bytes(FLASH, &measured.sizing, &measured.cache);
     let reserve = engine_deployment::cuda_device_reserve_bytes(FLASH, &measured.sizing);
     let room = engine_deployment::SUPPORTED_GPU_MEMORY_BYTES - FIXTURE_PACK_BYTES - reserve;
-    let rest = (65_536u64 << 20) - engine_deployment::host_memory_bytes(&measured.sizing);
+    let rest = (65_536u64 << 20) - engine_deployment::host_memory_bytes(FLASH, &measured.sizing);
     for (from, to) in [
         ("MAX_REQUESTS: \"8\"", "MAX_REQUESTS: \"4096\"".to_string()),
         (

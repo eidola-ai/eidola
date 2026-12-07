@@ -152,9 +152,9 @@ mod tests {
 
     /// A gateway sends a refused request to another node only when
     /// `refused_before_admission` says so, so exactly the refusals raised
-    /// before anything is admitted may say so: the token and weights checks
-    /// (before the body is read), the model check (before admission), and
-    /// `Overloaded` (a read or admission slot not taken). `Unavailable` can
+    /// before anything is computed may say so: the token and weights checks
+    /// (before the body is read), the model check (before preparation), and
+    /// `Overloaded` (no admission permit taken). `Unavailable` can
     /// come after the engine ran the request, and must not.
     #[test]
     fn only_pre_admission_refusals_say_so() {

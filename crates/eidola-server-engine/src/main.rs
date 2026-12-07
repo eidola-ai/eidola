@@ -68,6 +68,7 @@ fn run(otel: Option<&telemetry::OtelGuard>) -> Result<(), Box<dyn std::error::Er
         engine,
         engine_stopped,
         admission: _,
+        preparing: _,
         weights_hash: _,
         telemetry: _,
     } = node;
