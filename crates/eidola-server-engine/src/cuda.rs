@@ -2672,18 +2672,18 @@ mod tests {
         let config = qwen4_released();
         let sizing = Sizing {
             kv_block_size: 16,
-            max_model_len: 262_144,
-            max_seqs: 256,
+            max_model_len: 1_048_576,
+            max_seqs: 128,
             max_batched_tokens: 2048,
-            max_prefill_chunk: 256,
+            max_prefill_chunk: 512,
             draft_tokens: 3,
-            max_requests: 256,
+            max_requests: 128,
         };
         let cfg = qwen4_config(
             &config,
             &sizing,
-            80 << 30,
-            64 << 30,
+            96 << 30,
+            112 << 30,
             CudaGraphs::On,
             248_320,
         )
@@ -2734,16 +2734,16 @@ mod tests {
         let config = qwen4_released();
         let sizing = Sizing {
             kv_block_size: 16,
-            max_model_len: 262_144,
-            max_seqs: 256,
+            max_model_len: 1_048_576,
+            max_seqs: 128,
             max_batched_tokens: 2048,
-            max_prefill_chunk: 256,
+            max_prefill_chunk: 512,
             draft_tokens: 3,
-            max_requests: 256,
+            max_requests: 128,
         };
-        let budget = 83u64 << 30;
+        let budget = 96u64 << 30;
         let cfg =
-            qwen4_config(&config, &sizing, budget, 64 << 30, CudaGraphs::On, 248_320).unwrap();
+            qwen4_config(&config, &sizing, budget, 112 << 30, CudaGraphs::On, 248_320).unwrap();
         let scratch = qwen4_scratch_bound(&config, &cfg, 148).unwrap().total();
         let b200 = eidola_common::engine_deployment::SupportedGpu::B200.memory_bytes;
         check_qwen4_scratch(budget, scratch, b200).unwrap();

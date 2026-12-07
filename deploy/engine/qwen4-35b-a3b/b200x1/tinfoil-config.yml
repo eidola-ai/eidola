@@ -18,24 +18,25 @@
 # headers its telemetry goes to (empty, it exports none); none is measured,
 # so setting or rotating one changes no identity.
 #
-# The weights pack is the modelwrap schema 1 pack of the repo below, not yet
-# built: `mpk` is a placeholder, so the deployment is not pinned and the
-# gateway's build refuses the tree until the pack's reference replaces it
-# (`modelwrap --schema 1 <repo>@<revision>`, the packer image of modelwrap
-# v0.3.0). The image digest is the release's, stamped when it is pinned.
+# The weights pack is the modelwrap schema 1 pack of the repo below; its
+# reference is reproducible from the repo at that revision (`modelwrap
+# --schema 1 <repo>@<revision>`, the packer image of modelwrap v0.3.0).
 #
-# The sizing is the whole 262,144-position context at 256 seats, steps of
-# 2,048 tokens of prefill chunks of 256, three drafts, blocks of 16
-# positions, in the fast profile with decode graphs on: an 83 GiB KV budget
+# The sizing is the whole 1,048,576-position context at 128 seats, steps of
+# 2,048 tokens of prefill chunks of 512, three drafts, blocks of 16
+# positions, in the fast profile with decode graphs on: a 96 GiB KV budget
 # beside the weights and the CUDA executor's reserve (its step scratch at
-# most what the executor's own bound gives), 321 state buffers (a base a
-# seat and a margin of 64 the seats share for snapshots) and about
-# 2,510,000 positions of KV (eidola-common's
-# `qwen4_fits_one_b200_at_256_seats`). A request slot holds
-# 1 GiB of host memory, so 256 of them and the 64 GiB host tier need the VM's
-# 336 GiB. Every step drafts: a step kept from drafting still runs the drafter
-# and costs more than an undrafted one (the architecture notes, "Drafting and
-# context").
+# most what the executor's own bound gives), 457 state buffers (a base a
+# seat and a margin the seats share for snapshots, growing with the KV) and
+# about 2,690,000 positions of KV (eidola-common's
+# `qwen4_fits_one_b200_at_128_seats`). The seats are past the point where
+# drafted chat stops gaining, so a node near saturation queues on its seats
+# rather than refusing. A request slot holds 1 GiB of host memory, so 128 of
+# them and the 112 GiB host tier fit the VM's 256 GiB beside the guest's own
+# (its kernel, the bounce buffers the GPU's copies pass through, the
+# driver). Every step drafts: a step kept from drafting still runs the
+# drafter and costs more than an undrafted one (the architecture notes,
+# "Drafting and context").
 #
 # Platform release 0.15.6+gpu was rebuilt from source on 2026-12-04 and every
 # published file was byte-identical (docs/contributing/
@@ -43,13 +44,13 @@
 # the version below changes.
 cvm-version: 0.15.6+gpu@sha256:7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11
 cpus: 24
-memory: 344064
+memory: 262144
 gpus: 1
 
 models:
   - name: "weights"
     repo: "Qwen/Qwen4-35B-A3B-FP8@4d35041fcd017a5608bd83bb65388757919d029c"
-    mpk: "unbuilt"
+    mpk: "7e6af1d2a04f4586faa6e15ead6327c2bd32f6d3ae0c3cc38c9a8143a5df27a8_60201803776_1783304b-e6a7-5ff9-bdc9-10c17bd6c311"
     schema: 1
 
 networks:
@@ -77,20 +78,20 @@ containers:
       - ENGINE_EXECUTOR: "cuda"
       - ENGINE_BIND_ADDR: "0.0.0.0:8080"
       - ENGINE_KV_BLOCK_SIZE: "16"
-      - ENGINE_KV_DEVICE_BYTES: "89120571392"
+      - ENGINE_KV_DEVICE_BYTES: "103079215104"
       - ENGINE_KERNELS_DIR: "/opt/eidola/kernels"
       - ENGINE_CUDA_GRAPHS: "on"
       - ENGINE_GPU_CC: "required"
-      - ENGINE_MAX_MODEL_LEN: "262144"
-      - ENGINE_MAX_SEQS: "256"
+      - ENGINE_MAX_MODEL_LEN: "1048576"
+      - ENGINE_MAX_SEQS: "128"
       - ENGINE_MAX_BATCHED_TOKENS: "2048"
-      - ENGINE_MAX_PREFILL_CHUNK: "256"
+      - ENGINE_MAX_PREFILL_CHUNK: "512"
       - ENGINE_DRAFT_TOKENS: "3"
-      - ENGINE_MAX_REQUESTS: "256"
+      - ENGINE_MAX_REQUESTS: "128"
       - ENGINE_PREFIX_CACHE: "true"
       - ENGINE_CACHE_IDLE_TTL_SECS: "900"
       - ENGINE_CACHE_MAX_AGE_SECS: "7200"
-      - ENGINE_KV_HOST_BYTES: "68719476736"
+      - ENGINE_KV_HOST_BYTES: "120259084288"
 
 shim:
   upstream-port: 8080
