@@ -28,7 +28,7 @@ use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use crate::attest::ATTESTATION_DEADLINE;
-use crate::attest::{self, AttestationCheck};
+use crate::attest::AttestationCheck;
 use crate::{AttestingClientConfig, Error};
 
 #[cfg(not(target_family = "wasm"))]
@@ -179,7 +179,7 @@ impl AttestingPipe {
     pub fn new(mut config: AttestingClientConfig<'_>) -> Result<Self, Error> {
         let check = AttestationCheck::from_config(&mut config)?;
         Ok(Self {
-            tls: Arc::new(attest::tls_config(config.tls_roots)),
+            tls: Arc::new(crate::tls::attested_config(config.tls_roots)?),
             check: Arc::new(check),
         })
     }
@@ -237,7 +237,7 @@ impl TlsPipe {
     /// a pipe).
     pub fn new(roots: rustls::RootCertStore) -> Self {
         Self {
-            tls: Arc::new(attest::tls_config(roots)),
+            tls: Arc::new(crate::tls::plain_config(roots)),
         }
     }
 

@@ -57,23 +57,6 @@ use crate::{Error, bundle, device, sevsnp, sevsnp_crl, tdx};
 /// transport applies it with its own timer.
 pub const ATTESTATION_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The TLS client configuration every attested connection is made with: the
-/// caller's roots verbatim and ALPN pinned to HTTP/1.1, so the connection the
-/// check attests is the one the application request then uses.
-///
-/// The root store comes from the caller — no bundled or OS source is
-/// consulted here. The gateway (running inside an enclave with no system
-/// trust store) supplies `webpki-roots`; the CLI / macOS app supply
-/// `rustls-native-certs` so developers can install local dev CAs in their
-/// keychain. The AMD attestation ARK is deliberately never a TLS root.
-pub(crate) fn tls_config(tls_roots: rustls::RootCertStore) -> rustls::ClientConfig {
-    let mut tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(tls_roots)
-        .with_no_client_auth();
-    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    tls_config
-}
-
 /// Per-client attestation policy and target.
 pub(crate) struct AttestationCheck {
     /// Platform-tagged pins. Evidence is compared only with entries of its
