@@ -27,5 +27,37 @@
     "concurrency": [1, 64],
     "requests_per_concurrent": 6,
     "requests_at_least": 40
+  },
+  "X": {
+    "prompt_tokens": 1048000,
+    "output_tokens": 64,
+    "temperature": 0.0,
+    "concurrency": [1],
+    "requests_per_concurrent": 1,
+    "requests_at_least": 1
+  },
+  "XH": {
+    "prompt_tokens": 524288,
+    "output_tokens": 64,
+    "temperature": 0.0,
+    "concurrency": [1],
+    "requests_per_concurrent": 1,
+    "requests_at_least": 1
+  },
+  "XS": {
+    "prompt_tokens": [1048000, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048],
+    "output_tokens": 256,
+    "temperature": 0.0,
+    "concurrency": [64],
+    "requests_per_concurrent": 1,
+    "requests_at_least": 64
+  },
+  "XB": {
+    "prompt_tokens": 2048,
+    "output_tokens": 256,
+    "temperature": 0.0,
+    "concurrency": [64],
+    "requests_per_concurrent": 1,
+    "requests_at_least": 64
   }
 }

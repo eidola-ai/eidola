@@ -54,6 +54,8 @@ mod plan;
 mod program;
 #[path = "scratch.rs"]
 mod scratch;
+#[path = "seats.rs"]
+mod seats;
 
 pub use scratch::{ScratchBound, scratch_bound};
 
@@ -255,6 +257,8 @@ pub struct Qwen4CudaExecutor<D: Qwen4Device> {
     done: Alloc,
     /// `[slot][group][logical block]`.
     tables: Vec<Vec<Vec<u32>>>,
+    /// Every seat's page and KV tables on the device, kept equal to `tables`.
+    seat_tables: seats::SeatTables,
     slots: Vec<SlotRec>,
     steps: u64,
     scratch: Scratch,
@@ -847,6 +851,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             ring_bytes,
             rung_table: None,
             tables: vec![vec![vec![NULL_BLOCK; width]; groups]; slots_n],
+            seat_tables: seats::SeatTables::new(&dev, &dims, &cfg)?,
             slots: vec![SlotRec::default(); slots_n],
             dev,
             dims,
@@ -874,6 +879,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             times: HostTimes::default(),
         })
         .and_then(|mut ex: Self| {
+            ex.init_seat_tables()?;
             ex.rungs = ex.ladder()?;
             if ex.cfg.graphs == CudaGraphs::On {
                 ex.set_decode_path(DecodePath::Replay)?;
@@ -1066,6 +1072,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     fn reset_slot(&mut self, slot: Slot) -> Result<()> {
         let s = slot as usize;
+        self.reset_seat(slot)?;
         for g in &mut self.tables[s] {
             g.fill(NULL_BLOCK);
         }
@@ -1101,6 +1108,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             buffer == base || self.pools.state_is_free(buffer),
             "state buffer {buffer}: saved into while it holds a state"
         );
+        self.flush_seat_tables()?;
         let (src, src_pos) = self.source(slot, len, len + 1);
         let run = Run {
             slot,
@@ -1343,7 +1351,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 u.group
             );
             self.tables[u.slot as usize][u.group as usize][u.index as usize] = u.block;
+            self.seat_tables.mark(u.slot, u.group as usize, u.index);
         }
+        self.flush_seat_tables()?;
         assert_eq!(
             step.aux.state_rows.len(),
             step.seqs.len(),
@@ -2087,11 +2097,12 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.slots.fill(SlotRec::default());
         self.pools.forget_device();
         self.had_rows = false;
-        Ok(())
+        self.init_seat_tables()
     }
 
     /// The step scratch the executor holds now, in [`scratch_bound`]'s parts: every buffer
-    /// but the table ring, the ring, the decode rungs' tables (and the largest buffer).
+    /// but the table ring, the ring, the decode rungs' tables, the seats' resident tables
+    /// (and the largest buffer).
     /// Each part at most the bound's of the configuration.
     pub fn scratch_held(&self) -> ScratchBound {
         let ranges = self.scratch.ranges();
@@ -2107,6 +2118,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             buffers,
             table_ring: ranges[ring].1 as u64,
             rung_tables,
+            seat_tables: self.seat_tables.alloc.bytes as u64,
             largest: ranges
                 .iter()
                 .enumerate()

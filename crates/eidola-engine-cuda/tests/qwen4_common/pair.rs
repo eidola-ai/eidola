@@ -801,10 +801,15 @@ impl<D: Qwen4Device> Harness<D> {
     }
 }
 
-/// The memory scan of `ex` against the engine's KV manager: free blocks, slots and host
-/// blocks zero unless a zero is pending, held host blocks ciphertext.
+/// The memory scan of `ex` against the engine's KV manager: every seat's resident page
+/// and KV tables its block tables', free blocks, slots and host blocks zero unless a zero
+/// is pending, held host blocks ciphertext.
 pub fn scan<D: Qwen4Device>(kv: &KvManager, ex: &Qwen4CudaExecutor<D>) {
     kv.check_invariants();
+    assert!(
+        ex.seat_tables_are_the_block_tables(),
+        "a seat's resident tables differ from its block tables"
+    );
 
     let pending = kv.pending_zeros();
     for (g, b) in kv.free_block_set() {

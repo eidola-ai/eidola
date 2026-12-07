@@ -317,8 +317,9 @@ fn sequences_of_different_widths_share_a_step() {
     }
 }
 
-/// Wide page and KV tables (a long context in small blocks), in both profiles and on the
-/// decode rungs: every table within the configuration's bound.
+/// A context of 1,048,576 positions, in both profiles and on the decode rungs: every row
+/// reads its seat's resident tables, every step the reference's, the step tables within
+/// the configuration's bound, which does not grow with a page and a KV table a sequence.
 #[test]
 fn long_context_tables_stay_within_the_bound() {
     if let Some(lib) = qwen4_common::library() {

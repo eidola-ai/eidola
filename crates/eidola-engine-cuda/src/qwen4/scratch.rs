@@ -16,18 +16,22 @@ pub struct ScratchBound {
     pub table_ring: u64,
     /// The decode rungs' one table.
     pub rung_tables: u64,
+    /// Every seat's resident page and KV tables ([`super::seats`]).
+    pub seat_tables: u64,
     /// The largest single buffer but the ring: a buffer's replacement is allocated before
     /// the one it replaces is freed, which holds at most half of it.
     pub largest: u64,
 }
 
 impl ScratchBound {
-    /// The whole bound: every buffer, the ring and the rungs' table, and the transient of
+    /// The whole bound: every buffer, the ring, the rungs' table and the seats' tables,
+    /// and the transient of
     /// one buffer's replacement (the ring's, from its least size, at most the largest's).
     pub fn total(&self) -> u64 {
         self.buffers
             .saturating_add(self.table_ring)
             .saturating_add(self.rung_tables)
+            .saturating_add(self.seat_tables)
             .saturating_add(self.largest / 2)
     }
 
@@ -36,6 +40,7 @@ impl ScratchBound {
         self.buffers <= bound.buffers
             && self.table_ring <= bound.table_ring
             && self.rung_tables <= bound.rung_tables
+            && self.seat_tables <= bound.seat_tables
             && self.largest <= bound.largest
     }
 }
@@ -84,6 +89,7 @@ pub fn scratch_bound(
         buffers,
         table_ring,
         rung_tables: rung_table_bytes(&dims, cfg) as u64,
+        seat_tables: super::seats::seat_table_bytes(&dims, cfg) as u64,
         largest,
     })
 }
@@ -142,39 +148,21 @@ pub(super) fn need_bound(d: &Dims, cfg: &Qwen4CudaExecutorConfig, fast: bool) ->
 /// pages start, row copies and the rest.
 const ROW_WORDS: usize = 1024;
 
-/// Words of a sequence's KV table: a word a block of the longest sequence, and one more.
-fn kv_words(d: &Dims, cfg: &Qwen4CudaExecutorConfig) -> usize {
-    (d.table_width() * d.group + 1).div_ceil(cfg.block_size) as usize
-}
-
 /// Words a pass table holds besides its rows'.
 const PASS_WORDS: usize = 4096;
 
 /// Words of a pass's tables in a program, its alignment included, at most.
 const PASS_ALIGN_WORDS: usize = 64 * 64;
 
-/// A target pass over `rows` rows of `seqs` sequences: a page table and a KV table a
-/// sequence, and the rest.
-fn target_words(d: &Dims, cfg: &Qwen4CudaExecutorConfig, rows: usize, seqs: usize) -> usize {
-    rows * ROW_WORDS + seqs * (d.groups as usize + kv_words(d, cfg)) + PASS_WORDS + PASS_ALIGN_WORDS
+/// A target pass over `rows` rows: its page and KV tables the seats' resident ones.
+fn target_words(rows: usize) -> usize {
+    rows * ROW_WORDS + PASS_WORDS + PASS_ALIGN_WORDS
 }
 
-/// A drafter pass over `rows` rows of `seqs` sequences closing `closes` groups: a page
-/// table of one more word (its scores' table the same words) and a KV table a sequence,
-/// the closes' tables (a word a group and a close), and the rest.
-fn drafter_words(
-    d: &Dims,
-    cfg: &Qwen4CudaExecutorConfig,
-    rows: usize,
-    seqs: usize,
-    closes: usize,
-) -> usize {
-    rows * ROW_WORDS
-        + seqs * (d.groups as usize + 1 + kv_words(d, cfg))
-        + d.groups as usize
-        + closes
-        + PASS_WORDS
-        + PASS_ALIGN_WORDS
+/// A drafter pass over `rows` rows closing `closes` groups: the closes' tables (a word a
+/// group and a close), and the rest.
+fn drafter_words(d: &Dims, rows: usize, closes: usize) -> usize {
+    rows * ROW_WORDS + d.groups as usize + closes + PASS_WORDS + PASS_ALIGN_WORDS
 }
 
 /// The most words an eager step's program holds, `need` its passes' bound: the target
@@ -184,10 +172,10 @@ fn drafter_words(
 pub(super) fn step_table_words(d: &Dims, cfg: &Qwen4CudaExecutorConfig, need: &Need) -> usize {
     let s = cfg.buckets.iter().map(|b| b.max_seqs).max().unwrap_or(0) as usize;
     let k = cfg.draft_tokens as usize;
-    let mut words = target_words(d, cfg, need.rows, s);
+    let mut words = target_words(need.rows);
     if k > 0 {
-        words += drafter_words(d, cfg, need.rows, s, need.rows / d.group as usize + s);
-        words += k * drafter_words(d, cfg, s, s, s);
+        words += drafter_words(d, need.rows, need.rows / d.group as usize + s);
+        words += k * drafter_words(d, s, s);
     }
     words
 }
@@ -200,9 +188,9 @@ pub(super) fn rung_table_words(
     w: u32,
 ) -> usize {
     let (r, w) = (rows as usize, w as usize);
-    let mut words = target_words(d, cfg, r * (1 + w), r);
+    let mut words = target_words(r * (1 + w));
     if cfg.draft_tokens > 0 {
-        words += w.max(1) * drafter_words(d, cfg, r, r, r);
+        words += w.max(1) * drafter_words(d, r, r);
     }
     words
 }

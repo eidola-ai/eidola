@@ -1,7 +1,7 @@
 //! The released Qwen4 checkpoint served through the engine (dev-only): the throughput and
 //! latency workloads a reference serving stack is measured on.
 //!
-//!     qwen4_serve_bench <kernel dir> <checkpoint dir> <out.jsonl> <B|C|L>
+//!     qwen4_serve_bench <kernel dir> <checkpoint dir> <out.jsonl> <B|C|L|X|XH|XS|XB>
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
@@ -26,6 +26,11 @@
 //!   `(i div 4) mod 10`-th output length; `max(40, 6c)` requests at concurrency `c`,
 //!   sampled as C. Its prompts are seeded ids, so drafts are accepted at another rate than
 //!   over the set's text.
+//! - **X**: the longest context, alone: one prompt of 1,048,000 tokens, 64 output tokens,
+//!   greedy (the time to a fresh long prompt's first token). **XH**: X at 524,288.
+//! - **XS**: one prompt of 1,048,000 tokens among 63 of 2,048, 256 output tokens each,
+//!   greedy, at concurrency 64: the step cost of a batch that shares a long prompt.
+//! - **XB**: XS without its long prompt (64 prompts of 2,048): its steps' cost alone.
 //!
 //! Every request of a workload generates its whole output, so the requests of a run start
 //! and end together, turn by turn. `--output-spread S` gives each request instead an
@@ -602,7 +607,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
         fail(
-            "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C|L> \
+            "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C|L|X|XH|XS|XB> \
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \

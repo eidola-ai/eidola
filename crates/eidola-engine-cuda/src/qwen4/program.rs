@@ -681,14 +681,14 @@ pub(super) struct AttnAt {
     /// blocks its KV table does.
     pub width: u32,
     pub kv_width: u32,
-    /// Words from one sequence's page table to the next's: the target's `width`, the
-    /// drafter's one more.
+    /// Words from one seat's page table to the next's ([`super::seats`]).
     pub table_stride: u32,
-    /// Page tables `[sequences, table_stride]`: where the raw keys of a logical page lie,
-    /// and where the compressed key of each group does.
-    pub tx: Arr,
-    pub ts: Arr,
-    /// `[rows]`: each row's sequence, its row of `tx`, `ts` and `kv`.
+    /// The resident page tables `[seats, table_stride]`: where the raw keys of a logical
+    /// page lie, and (the drafter's from its second word) where the compressed key of each
+    /// group does.
+    pub tx: u64,
+    pub ts: u64,
+    /// `[rows]`: each row's slot, its row of `tx`, `ts` and `kv`.
     pub row_table: Arr,
     /// The drafter's compression: the closing rows' raw keys into the staging, its tables
     /// (overlapping, a word apart) and each close's of them, its positions, the keys out
@@ -701,8 +701,9 @@ pub(super) struct AttnAt {
     pub close: usize,
     /// A key at entry `x` is at position `x + key_off`.
     pub key_off: u32,
-    /// Each sequence's KV blocks `[sequences, kv_width]`, and the rows' lists as pages.
-    pub kv: Arr,
+    /// The resident KV tables `[seats, kv_stride]`, and the rows' lists as pages.
+    pub kv: u64,
+    pub kv_stride: u32,
     pub list: Option<ListAt>,
 }
 
@@ -1848,7 +1849,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let tw = at.width;
         let raw = key(
             xplane,
-            (a(at.tx), a(at.row_table)),
+            (at.tx, a(at.row_table)),
             a(at.xpos),
             rows,
             layer,
@@ -1917,7 +1918,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let score = IndexScoreParams {
             q: self.s(B::Iq),
             x: xplane,
-            tables: a(at.ts),
+            tables: at.ts,
             row_table: a(at.row_table),
             positions: a(at.epos),
             scores: self.s(B::Sc),
@@ -1991,13 +1992,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             groups: self.s(B::Gr),
             counts: self.s(B::Cnt),
             positions: a(at.epos),
-            tables: a(at.kv),
+            tables: at.kv,
             row_table: a(at.row_table),
             indptr: a(l.indptr),
             indices: self.s(B::Pg),
             rows: n32(rows),
             list_stride: d.list_stride(),
-            table_stride: at.kv_width,
+            table_stride: at.kv_stride,
             group: d.group,
             key_off: at.key_off,
             page_size: l.page_size,

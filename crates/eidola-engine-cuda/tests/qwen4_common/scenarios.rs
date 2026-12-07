@@ -9,7 +9,9 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine_cpu::qwen4::Qwen4CpuExecutorConfig;
 use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
-use eidola_engine_cuda::qwen4::executor::{DecodePath, Qwen4CudaExecutorConfig, StateStrategy};
+use eidola_engine_cuda::qwen4::executor::{
+    DecodePath, Qwen4CudaExecutorConfig, StateStrategy, scratch_bound,
+};
 
 use super::pair::*;
 
@@ -307,21 +309,44 @@ pub fn drafts_shed_under_pressure<D: Qwen4Device>(make: &dyn Fn() -> D) {
 }
 
 /// A full bucket of drafting requests (32 prompts of eight tokens in one step, every one
-/// drafting after it) at a context of 16,384 positions in blocks of four: every row's
-/// page and KV tables are wide, and each step's tables stay within the bound the
-/// executor's configuration gives (`qwen4::executor::scratch_bound`), which the executor
-/// holds every table it uploads to.
+/// drafting after it, and one of 600 beside them) at a context of 1,048,576 positions:
+/// each row's tables are its seat's resident ones at that width, which every pass reads
+/// in place of tables of its own, every step's equal to the reference's. The step tables
+/// a configuration bounds grow with its context only by the drafter's closes' tables (a
+/// word a group a pass), not by a page and a KV table a sequence; and each step's within
+/// the bound the executor's configuration gives (`qwen4::executor::scratch_bound`),
+/// which the executor holds every table it uploads to.
 pub fn long_context<D: Qwen4Device>(dev: D) {
     let g = Geometry::plain(2);
-    let long = 16_384;
-    let cpu = Qwen4CpuExecutorConfig {
-        max_model_len: long,
-        ..cpu_config(&g)
+    let long = 1 << 20;
+    let config = |len: u32| {
+        let cpu = Qwen4CpuExecutorConfig {
+            max_model_len: len,
+            ..cpu_config(&g)
+        };
+        let cuda = Qwen4CudaExecutorConfig {
+            max_model_len: len,
+            ..cuda_config(&g)
+        };
+        for_profile(dev.profile(), cpu, cuda)
     };
-    let cuda = Qwen4CudaExecutorConfig {
-        max_model_len: long,
-        ..cuda_config(&g)
+    let bound = |len: u32| {
+        let model = fixture();
+        scratch_bound(
+            model.config(),
+            &config(len).1,
+            dev.profile(),
+            dev.q4_grouped_workspace(),
+        )
+        .expect("the scratch bound")
     };
+    let (short, wide) = (bound(16_384), bound(long));
+    let passes = 1 + u64::from(g.k);
+    assert!(
+        wide.table_ring - short.table_ring <= 2 * 4 * passes * u64::from(long),
+        "the step tables grow with the context: {short:?} at 16,384, {wide:?} at {long}"
+    );
+    let (cpu, cuda) = config(long);
     let mut h = Harness::with_configs(dev, cpu, cuda, sched(256, true));
     let mut rng = TestRng(7);
     for id in 1..=32 {
@@ -334,9 +359,16 @@ pub fn long_context<D: Qwen4Device>(dev: D) {
             CacheScope::Private,
         ));
     }
+    h.submit(request(
+        33,
+        rng.tokens(600, VOCAB),
+        SamplingParams::greedy(),
+        4,
+        CacheScope::Private,
+    ));
     h.run();
     h.flush();
-    for id in 1..=32 {
+    for id in 1..=33 {
         assert_eq!(h.outputs[&id].len(), 4, "request {id}");
     }
 }
