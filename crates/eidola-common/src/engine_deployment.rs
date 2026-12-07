@@ -1265,23 +1265,28 @@ pub fn preparation_slot_bytes() -> u64 {
 }
 
 /// What a live request holds beside its ids, prepared request and output
-/// reading, whatever its size: its stream's backlog of frames (at most 1 MiB,
-/// `http::STREAM_BACKLOG_BYTES`), its event buffer, and its response's and
-/// reading's fixed state: 2 MiB.
+/// reading, whatever its size: its stream's backlog of small events (taken
+/// while under 1 MiB, `http::STREAM_BACKLOG_BYTES`; an event that alone is
+/// larger is counted with the output's reading), its event buffer, and its
+/// response's and reading's fixed state: 2 MiB.
 pub const LIVE_FIXED_BYTES: u64 = 2 << 20;
 
 /// The most a prepared request keeps from its preparation to its last token,
 /// at worst, for a model of shape `shape`: per position of `MAX_MODEL_LEN`,
-/// its ids ([`LIVE_IDS_PER_POSITION`]) and its output's reading
-/// ([`Shape::output_bytes_per_token`], every position an output token at
-/// worst); what it keeps from a body at `MAX_REQUEST_BODY_BYTES` and
+/// its ids ([`LIVE_IDS_PER_POSITION`]); per token of the most it generates
+/// (`MAX_COMPLETION_TOKENS`, at most the window), its output's reading and
+/// the events that give it out ([`Shape::output_bytes_per_token`]); what it
+/// keeps from a body at `MAX_REQUEST_BODY_BYTES` and
 /// `MAX_REQUEST_JSON_VALUES` ([`LIVE_PER_BODY_BYTE`] a byte,
 /// [`LIVE_PER_VALUE_BYTES`] a value); and [`LIVE_FIXED_BYTES`].
 pub fn live_request_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
     let body = crate::engine_protocol::MAX_REQUEST_BODY_BYTES as u64;
     let values = crate::engine_protocol::MAX_REQUEST_JSON_VALUES as u64;
-    u64::from(sizing.max_model_len)
-        .saturating_mul(LIVE_IDS_PER_POSITION.saturating_add(shape.output_bytes_per_token))
+    let window = u64::from(sizing.max_model_len);
+    let output = window.min(u64::from(crate::engine_protocol::MAX_COMPLETION_TOKENS));
+    window
+        .saturating_mul(LIVE_IDS_PER_POSITION)
+        .saturating_add(output.saturating_mul(shape.output_bytes_per_token))
         .saturating_add(body.saturating_mul(LIVE_PER_BODY_BYTE))
         .saturating_add(values.saturating_mul(LIVE_PER_VALUE_BYTES))
         .saturating_add(LIVE_FIXED_BYTES)
@@ -2984,9 +2989,9 @@ mod tests {
     /// (about 2,690,000 positions) and 457 state buffers: a base a seat and a
     /// pooled margin of 328, one per 8,192 positions. The margin's floor of 32
     /// alone would leave a cache of about 3,410,000 positions 32 snapshots to
-    /// continue conversations from. Host memory is 60.4 GiB (128 live
-    /// requests of 386 MiB, eight preparation slots, the block tables and the
-    /// headroom); with a 112 GiB host tier that is 172.4 GiB.
+    /// continue conversations from. Host memory is 35.2 GiB (128 live
+    /// requests of 184 MiB, eight preparation slots, the block tables and the
+    /// headroom); with a 112 GiB host tier that is 147.2 GiB.
     #[test]
     fn qwen4_fits_one_b200_at_128_seats() {
         use crate::architecture::Architecture;
@@ -3035,12 +3040,12 @@ mod tests {
                 gpu,
             )
         };
-        assert_eq!(live_request_bytes(shape, &sizing), 386 << 20);
-        assert_eq!(host_memory_bytes(shape, &sizing), 61_856 << 20);
+        assert_eq!(live_request_bytes(shape, &sizing), 184 << 20);
+        assert_eq!(host_memory_bytes(shape, &sizing), 36_000 << 20);
         let tier = 112u64 << 30;
         check(budget, tier, 262_144, &SupportedGpu::B200).unwrap();
-        check(budget, tier, 176_544, &SupportedGpu::B200).unwrap();
-        let err = check(budget, tier, 176_543, &SupportedGpu::B200).unwrap_err();
+        check(budget, tier, 150_688, &SupportedGpu::B200).unwrap();
+        let err = check(budget, tier, 150_687, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("(memory)"), "{err}");
         // What the B200 leaves is under 1.3 GB more.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
@@ -3551,10 +3556,10 @@ mod tests {
         // each of 2^18 values) and prepared from its tree (32 MiB of text, 160
         // bytes a value) with preparation scratch (22 × 32 MiB).
         assert_eq!(preparation_slot_bytes(), 1_082_130_432);
-        // A live request keeps 176,160,768 bytes (168 MiB) to its last token:
-        // 131,072 positions of ids (48) and MiMo's output reading (704), what it
+        // A live request keeps 148,897,792 bytes (142 MiB) to its last token:
+        // 131,072 positions of ids (48), 65,536 tokens of output (992), what it
         // keeps of a 32 MiB body (2 a byte, 32 for each of 2^18 values) and 2 MiB.
-        assert_eq!(live_request_bytes(FLASH, &sizing), 176_160_768);
+        assert_eq!(live_request_bytes(FLASH, &sizing), 148_897_792);
         let live = live_request_bytes(FLASH, &sizing);
         let one = Sizing {
             max_requests: 1,
@@ -3586,10 +3591,10 @@ mod tests {
         // Requests past the eight preparation slots add only what a live
         // request keeps.
         assert_eq!(preparation_slots(&near(5)), 5);
-        assert_eq!(preparation_slots(&near(316)), u64::from(PREPARATION_SLOTS));
+        assert_eq!(preparation_slots(&near(374)), u64::from(PREPARATION_SLOTS));
         assert_eq!(
-            host_memory_bytes(FLASH, &near(316)) - host_memory_bytes(FLASH, &near(8)),
-            308 * live
+            host_memory_bytes(FLASH, &near(374)) - host_memory_bytes(FLASH, &near(8)),
+            366 * live
         );
         // Three requests, the headroom and the tables fit 8 GiB; four do not.
         assert!(
@@ -3620,12 +3625,12 @@ mod tests {
             )
             .is_err()
         );
-        // Near the limit: eight preparation slots and 316 live requests fit 64
-        // GiB; 317 do not.
+        // Near the limit: eight preparation slots and 374 live requests fit 64
+        // GiB; 375 do not.
         assert!(
             check_resources(
                 FLASH,
-                &near(316),
+                &near(374),
                 &cache,
                 &kv,
                 0,
@@ -3639,7 +3644,7 @@ mod tests {
         assert!(
             check_resources(
                 FLASH,
-                &near(317),
+                &near(375),
                 &cache,
                 &kv,
                 0,

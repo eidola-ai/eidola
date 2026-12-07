@@ -199,6 +199,22 @@ fn display_capabilities_and_price_are_complete() {
     assert!(parse(&no_window).is_err());
     let ceiling = FIXTURE.replace("max_output_tokens = 32768", "max_output_tokens = 1048576");
     assert!(parse(&ceiling).unwrap_err().contains("max_output_tokens"));
+    // No higher than a node generates for one request, so a held request is served whole.
+    let most = eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
+    let at_most = FIXTURE.replace(
+        "max_output_tokens = 32768",
+        &format!("max_output_tokens = {most}"),
+    );
+    assert!(parse(&at_most).is_ok());
+    let past = FIXTURE.replace(
+        "max_output_tokens = 32768",
+        &format!("max_output_tokens = {}", most + 1),
+    );
+    assert!(
+        parse(&past)
+            .unwrap_err()
+            .contains("the most a node generates")
+    );
     // A token-priced row's completion is held at a ceiling no higher than
     // the one it declares, so it must declare one; a per-request row's price
     // does not depend on it.

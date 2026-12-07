@@ -131,7 +131,10 @@ impl AppState {
 /// frames, which bounds the latency it queues, and memory per stream rather than the
 /// whole answer. Past it the request's event buffer fills, and the engine cuts it off as
 /// it cuts off a reader that has stopped (`worker::EVENT_BUFFER`). One event larger than
-/// this on its own is still taken, and cut across frames.
+/// this on its own (a long call's arguments, given out when it closes) is still taken,
+/// and cut across frames; the host sizing counts it with the output it carries
+/// (`eidola_common::architecture::Shape::output_bytes_per_token`, measured with the
+/// chunks encoded and queued by `tests/live_memory.rs`).
 pub const STREAM_BACKLOG_BYTES: usize = 1 << 20;
 
 /// How long a request's body may take to arrive once it holds a preparation slot. The
@@ -441,11 +444,12 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-struct ResponseMeta {
-    id: String,
-    created: u64,
-    model: String,
-    prompt_tokens: u32,
+/// What every chunk of one response names.
+pub struct ResponseMeta {
+    pub id: String,
+    pub created: u64,
+    pub model: String,
+    pub prompt_tokens: u32,
 }
 
 /// One admitted request in flight.
@@ -518,6 +522,19 @@ fn finish_choice(mut choice: Value, continuable: Option<bool>) -> Value {
         choice["continuable"] = Value::Bool(c);
     }
     choice
+}
+
+/// The chunk that gives out `delta`, with the running `usage`.
+pub fn delta_event(
+    r: &ResponseMeta,
+    delta: &eidola_engine_chat::ChatDelta,
+    usage: Value,
+) -> StreamEvent {
+    chunk(
+        r,
+        json!([{"index": 0, "delta": delta.to_openai_delta(), "finish_reason": null}]),
+        Some(usage),
+    )
 }
 
 fn chunk(r: &ResponseMeta, choices: Value, usage: Option<Value>) -> StreamEvent {
@@ -613,11 +630,7 @@ impl Events {
             Polled::Step(step) => {
                 if !step.delta.is_empty() {
                     let running = self.running_usage();
-                    framer.push(&chunk(
-                        &self.run.response,
-                        json!([{"index": 0, "delta": step.delta.to_openai_delta(), "finish_reason": null}]),
-                        Some(running),
-                    ));
+                    framer.push(&delta_event(&self.run.response, &step.delta, running));
                 } else if step.finish.is_none() && self.decoder.completion_tokens() != self.reported
                 {
                     // The count moved and nothing was given out: the count alone.

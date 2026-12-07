@@ -6,12 +6,13 @@
 //! of that is held here to its measure with a counting allocator:
 //!
 //! - its output's reading ([`pipeline::Decoder`]), which keeps text that may still be
-//!   needed (a tool call's arguments until the call closes, MiMo's continuation texts)
-//!   and so grows with the output: at most [`Shape::output_bytes_per_token`] a token, over
-//!   every format's parse (plain text, reasoning and content, inside a call's parameter)
-//!   and the costliest token of each tokenizer (the longest, the longest once escaped as
-//!   JSON, the longest once decoded with replacement characters), at a count just past a
-//!   buffer's doubling;
+//!   needed (a tool call's text until the call closes, MiMo's continuation texts), and
+//!   the chunks that give it out, encoded and queued for their frames: at most
+//!   [`Shape::output_bytes_per_token`] a token, over every format's parse (plain text,
+//!   reasoning and content, a call closed and a call cut off by the response's end) and
+//!   the costliest token of each tokenizer (the longest, the longest once escaped as
+//!   JSON, the longest once decoded with replacement characters, the longest once a
+//!   call's arguments are escaped and framed), at a count just past a buffer's doubling;
 //! - what the prepared request keeps beside its prompt ids (its tool schemas, stop
 //!   sequences and sampling): [`LIVE_PER_BODY_BYTE`] a byte of its body and
 //!   [`LIVE_PER_VALUE_BYTES`] a JSON value, over bodies of tools up to the body cap;
@@ -36,12 +37,17 @@ use eidola_common::architecture::Architecture;
 use eidola_common::engine_deployment::{
     LIVE_IDS_PER_POSITION, LIVE_PER_BODY_BYTE, LIVE_PER_VALUE_BYTES, caps,
 };
-use eidola_common::engine_protocol::{GATEWAY_MAX_REQUEST_BODY_BYTES, check_request_json};
+use eidola_common::engine_protocol::{
+    GATEWAY_MAX_REQUEST_BODY_BYTES, MAX_COMPLETION_TOKENS, STREAM_CADENCE, check_request_json,
+};
+use eidola_common::stream_shape::Framer;
+use eidola_engine::engine::FinishReason as EngineFinish;
 use eidola_engine::engine::{CacheScope, Request, SchedulerConfig};
 use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
 use eidola_server_engine::api::parse_request;
+use eidola_server_engine::http::{ResponseMeta, delta_event};
 use eidola_server_engine::model::{LoadedModel, Served};
 use eidola_server_engine::pipeline::{self, Decoder};
 use eidola_server_engine::worker::{self, Admission, Output};
@@ -92,8 +98,9 @@ fn ordinary_tokens(model: &LoadedModel) -> Vec<(u32, Vec<u8>)> {
     }
 }
 
-/// The costliest tokens to keep: the longest, the longest escaped as JSON, and the longest
-/// decoded with replacement characters.
+/// The costliest tokens to keep: the longest, the longest escaped as JSON, the longest
+/// decoded with replacement characters, and the longest once a call's arguments are
+/// escaped and framed.
 fn costly_tokens(model: &LoadedModel) -> Vec<(u32, usize)> {
     let tokens = ordinary_tokens(model);
     let longest = |cost: &dyn Fn(&[u8]) -> usize| {
@@ -110,10 +117,24 @@ fn costly_tokens(model: &LoadedModel) -> Vec<(u32, usize)> {
             .len()
             - 2
     };
+    // A call's argument text once in its arguments (Python's `json.dumps`, which escapes
+    // control characters as `\u00XX`) and again in the chunk that gives it out.
+    let framed = |b: &[u8]| {
+        String::from_utf8_lossy(b)
+            .chars()
+            .map(|c| match c {
+                '"' | '\\' => 4,
+                '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 3,
+                c if (c as u32) < 0x20 => 7,
+                c => c.len_utf8(),
+            })
+            .sum()
+    };
     let mut ids = vec![
         longest(&|b: &[u8]| b.len()),
         longest(&escaped),
         longest(&lossy),
+        longest(&framed),
     ];
     ids.sort();
     ids.dedup_by_key(|(id, _)| *id);
@@ -132,6 +153,16 @@ fn call_opening(name: &str, model: &LoadedModel) -> Vec<u32> {
     encode(model, text)
 }
 
+/// The ids that close that call.
+fn call_closing(name: &str, model: &LoadedModel) -> Vec<u32> {
+    let text = match name {
+        "deepseek" => "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        "mimo" => "</parameter></function></tool_call>",
+        _ => "\n</parameter>\n</function>\n</tool_call>",
+    };
+    encode(model, text)
+}
+
 fn encode(model: &LoadedModel, text: &str) -> Vec<u32> {
     match model.served() {
         Served::Qwen4 { tokenizer, .. } => tokenizer.encode_with_specials(text).unwrap(),
@@ -144,6 +175,12 @@ fn encode(model: &LoadedModel, text: &str) -> Vec<u32> {
 fn output_peaks(n_text_bytes: usize) {
     let _measurement = MEASUREMENT.lock().unwrap_or_else(|p| p.into_inner());
     let salts = SaltDeriver::new();
+    let meta = ResponseMeta {
+        id: "chatcmpl-0".into(),
+        created: 0,
+        model: "m".into(),
+        prompt_tokens: 1,
+    };
     for (name, load, arch) in models() {
         let model = load();
         let budget = arch.devices()[0].output_bytes_per_token;
@@ -151,39 +188,112 @@ fn output_peaks(n_text_bytes: usize) {
             // Just past a doubling of the text a buffer holds, where it is twice what it
             // needs.
             let n = (n_text_bytes.next_power_of_two() / cost.max(1)) + 1;
-            for (shape, opening) in [
-                ("plain", Vec::new()),
-                ("content", encode(&model, "</think>")),
-                ("call", call_opening(name, &model)),
+            for (shape, opening, closing, finish) in [
+                ("plain", Vec::new(), Vec::new(), EngineFinish::Length),
+                (
+                    "content",
+                    encode(&model, "</think>"),
+                    Vec::new(),
+                    EngineFinish::Length,
+                ),
+                (
+                    "call",
+                    call_opening(name, &model),
+                    call_closing(name, &model),
+                    EngineFinish::Stop,
+                ),
+                (
+                    "cut",
+                    call_opening(name, &model),
+                    Vec::new(),
+                    EngineFinish::Length,
+                ),
             ] {
                 let req = parse_request(body(TOOLS).as_bytes(), "m").unwrap();
                 let prepared =
                     pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, req).unwrap();
-                let before = CURRENT.load(Ordering::SeqCst);
-                PEAK.store(before, Ordering::SeqCst);
-                let mut decoder =
-                    Decoder::new(model.clone(), prepared.output, prepared.stop, "c".into());
                 let ids: Vec<u32> = opening
                     .iter()
                     .copied()
                     .chain(std::iter::repeat_n(token, n))
+                    .chain(closing.iter().copied())
                     .collect();
-                let held_ids = ids.capacity() * 4;
-                for chunk in ids.chunks(4) {
-                    decoder.push(chunk, None).unwrap();
+                let before = CURRENT.load(Ordering::SeqCst);
+                PEAK.store(before, Ordering::SeqCst);
+                let mut decoder =
+                    Decoder::new(model.clone(), prepared.output, prepared.stop, "c".into());
+                let mut framer = Framer::new(STREAM_CADENCE);
+                let (mut calls, mut given) = (0, 0);
+                let chunks = ids.chunks(4).count();
+                for (i, chunk) in ids.chunks(4).enumerate() {
+                    let last = i + 1 == chunks;
+                    let step = decoder.push(chunk, last.then_some(finish)).unwrap();
+                    // As the response's stream queues it: the chunk is encoded while the
+                    // step is held, and waits in the framer for its frames.
+                    if !step.delta.is_empty() {
+                        let usage = serde_json::json!({"completion_tokens": i});
+                        framer.push(&delta_event(&meta, &step.delta, usage));
+                    }
+                    calls += step.delta.tool_calls.len();
+                    given += step.delta.content.len() + step.delta.reasoning_content.len();
+                    drop(step);
+                    while framer.backlog() > 0 {
+                        drop(framer.frame());
+                    }
                 }
-                let peak = (PEAK.load(Ordering::SeqCst) - before).saturating_sub(held_ids);
+                let peak = PEAK.load(Ordering::SeqCst) - before;
                 let per_token = peak as f64 / n as f64;
                 println!("OUTPUT {name} {shape} token={token} cost={cost} n={n} {per_token:.1}");
+                match shape {
+                    "call" => assert_eq!(calls, 1, "{name}/{token}: the call is parsed"),
+                    _ => assert!(given >= n, "{name}/{shape}/{token}: the text is given out"),
+                }
                 assert!(
                     peak as u64 <= budget * n as u64 + 64 * 1024,
                     "{name}/{shape}/{token}: {peak} > {budget} × {n}"
                 );
-                drop(decoder);
+                drop((decoder, framer, ids));
                 drop(prepared.request);
             }
         }
     }
+}
+
+fn plain_request() -> serde_json::Value {
+    serde_json::json!({
+        "model": "m", "stream": true, "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+}
+
+/// A node generates at most `MAX_COMPLETION_TOKENS` for a request, whatever it asks for
+/// and whatever its window leaves: the most output a live request's reservation counts.
+#[test]
+fn generation_is_capped_at_the_node() {
+    let salts = SaltDeriver::new();
+    let model = common::qwen4_loaded();
+    let cap = MAX_COMPLETION_TOKENS;
+    for (asked, given, window_bound) in [
+        (None, cap, false),
+        (Some(cap + 1), cap, false),
+        (Some(u32::MAX), cap, false),
+        (Some(cap), cap, false),
+        (Some(10), 10, false),
+    ] {
+        let mut request = plain_request();
+        if let Some(n) = asked {
+            request["max_completion_tokens"] = n.into();
+        }
+        let req = parse_request(request.to_string().as_bytes(), "m").unwrap();
+        let prepared = pipeline::prepare(&model, &salts, caps::MAX_MODEL_LEN, 1, req).unwrap();
+        assert_eq!(prepared.request.max_tokens, given, "{asked:?}");
+        assert_eq!(prepared.window_bound, window_bound, "{asked:?}");
+    }
+    // A window that leaves less is what bounds it, and the ending is the window's.
+    let req = parse_request(plain_request().to_string().as_bytes(), "m").unwrap();
+    let prepared = pipeline::prepare(&model, &salts, 4096, 1, req).unwrap();
+    assert_eq!(prepared.request.max_tokens, 4096 - prepared.prompt_tokens);
+    assert!(prepared.window_bound);
 }
 
 #[test]
