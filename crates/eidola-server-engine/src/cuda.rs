@@ -2765,6 +2765,9 @@ mod tests {
         // A margin past the seats' 16: one buffer per 8,192 positions of the KV.
         assert_eq!(c.state_buffers, 1 + 8 + c.num_blocks * 16 / 8192);
         assert!(c.state_buffers > 1 + 8 + 16, "{}", c.state_buffers);
+        // The CPU executor's pool over as many blocks is the same.
+        let cpu = crate::qwen4_cpu_config(&qwen4, &sizing, c.num_blocks, 0, 512).unwrap();
+        assert_eq!(cpu.state_buffers, c.state_buffers);
         assert_eq!(c.sampleable_vocab_size, 512);
         assert!(!c.record);
         assert_eq!(c.bf16_splits, BF16_SPLITS.to_vec());
