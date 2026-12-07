@@ -2829,8 +2829,8 @@ mod tests {
         assert_eq!(reserve / 100_000_000, 277, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
         assert_eq!(scratch / 100_000_000, 120, "{scratch}");
-        // Every file of the repository at its revision.
-        let pack = 60_201_793_333;
+        // The modelwrap schema 1 pack's data size (hashOffset).
+        let pack = 60_201_803_776;
         let budget = 96u64 << 30;
         let (blocks, states) = sparse_moe_device_pools(&dims, &sizing, budget).unwrap();
         assert_eq!((blocks, states), (168_138, 457));

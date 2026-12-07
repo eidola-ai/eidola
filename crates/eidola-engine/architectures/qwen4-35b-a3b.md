@@ -2,7 +2,7 @@
 
 `Qwen/Qwen4-35B-A3B-FP8`, text only, on one Blackwell GPU. The architecture is `eidola_common::architecture::Architecture::Qwen4Moe35BA3B`.
 
-**Status: the reference forward is exact against the pinned released modelling code on a synthetic fixture, and the CPU executor equals it bit for bit through the real scheduler; neither has run the released checkpoint.** The node serves it on the CPU executor (exact on a synthetic dev model, end to end) and on the CUDA executor's fast profile; it is in the catalog with a committed one-B200 deployment whose weights pack is not yet built, so it is not pinned.
+**Status: the reference forward is exact against the pinned released modelling code on a synthetic fixture, and the CPU executor equals it bit for bit through the real scheduler; neither has run the released checkpoint.** The node serves it on the CPU executor (exact on a synthetic dev model, end to end) and on the CUDA executor's fast profile; it is in the catalog with a pinned one-B200 deployment, not launched, whose weights pack is reproducible from the repository at the catalog's revision.
 
 ## The model
 
@@ -90,4 +90,4 @@ Verified (`golden/qwen4/README.md`): on a synthetic fixture in the checkpoint's 
 
 ## Outstanding work
 
-The reference forward's run on the released checkpoint (goldens, health, the GPU comparison), the node end to end on a B200 (`qwen4_perf_session.sh`'s `node_equal` and `node_serve`), the weights pack and the deployment's pin, and speed measured against a reference serving stack on the same GPU.
+The reference forward's run on the released checkpoint (goldens, health, the GPU comparison), the node end to end on a B200 (`qwen4_perf_session.sh`'s `node_equal` and `node_serve`), and speed measured against a reference serving stack on the same GPU.

@@ -18,11 +18,9 @@
 # headers its telemetry goes to (empty, it exports none); none is measured,
 # so setting or rotating one changes no identity.
 #
-# The weights pack is the modelwrap schema 1 pack of the repo below, not yet
-# built: `mpk` is a placeholder, so the deployment is not pinned and the
-# gateway's build refuses the tree until the pack's reference replaces it
-# (`modelwrap --schema 1 <repo>@<revision>`, the packer image of modelwrap
-# v0.3.0). The image digest is the release's, stamped when it is pinned.
+# The weights pack is the modelwrap schema 1 pack of the repo below; its
+# reference is reproducible from the repo at that revision (`modelwrap
+# --schema 1 <repo>@<revision>`, the packer image of modelwrap v0.3.0).
 #
 # The sizing is the whole 1,048,576-position context at 128 seats, steps of
 # 2,048 tokens of prefill chunks of 512, three drafts, blocks of 16
@@ -52,7 +50,7 @@ gpus: 1
 models:
   - name: "weights"
     repo: "Qwen/Qwen4-35B-A3B-FP8@4d35041fcd017a5608bd83bb65388757919d029c"
-    mpk: "unbuilt"
+    mpk: "7e6af1d2a04f4586faa6e15ead6327c2bd32f6d3ae0c3cc38c9a8143a5df27a8_60201803776_1783304b-e6a7-5ff9-bdc9-10c17bd6c311"
     schema: 1
 
 networks:

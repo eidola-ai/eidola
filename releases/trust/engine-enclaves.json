@@ -110,6 +110,49 @@
           "sha256": "b6e06fb21d798d6fd4c165e268c23bea65ad52776342c1b004c0caab062ead27"
         }
       }
+    ],
+    "f81646822922277694df56febefe56e174c7eb639cedbe0956eb92c04ba87346": [
+      {
+        "config": "deploy/engine/qwen4-35b-a3b/b200x1/tinfoil-config.yml",
+        "config_sha256": "0e487d7028aba0e3317e354daf4a7b093b9dc3cb69662e406698a2458725d965",
+        "cvm_version": "0.15.6+gpu@sha256:7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11",
+        "pin": {
+          "expected_gpus": 1,
+          "platform": {
+            "tdx": {
+              "mrconfigid": "0e487d7028aba0e3317e354daf4a7b093b9dc3cb69662e406698a2458725d96500000000000000000000000000000000",
+              "mrtd": "788d62bfa4e9c5e5091a1d9113523d008eb867c649f38497785b0289f3ea0235fb96ebe091c85d792d017a62acc80c17",
+              "policy": {
+                "cached_keys": "true",
+                "dynamic_platform": "true",
+                "minimum_tcb_evaluation_data_number": 19,
+                "minimum_tee_tcb_svn": "03010200000000000000000000000000",
+                "mr_seam": [
+                  "d0d80c085166ba78ccc69af268e5753cf0f3394523cb4ff7c50b08d9265c82489c099c377be6a400e4d2b57da924012c"
+                ],
+                "ppids": [
+                  "a3f1c21f6f3f85abe8a8150a33052141",
+                  "d14965d2472cab071e06b8e94ac3a6c8"
+                ],
+                "qe_vendor_id": "939a7233f79c4ca9940a0db3957f0607",
+                "smt_enabled": "false",
+                "td_attributes": "0000001000000000",
+                "xfam": "e702060000000000"
+              }
+            }
+          }
+        },
+        "prompt_cache": {
+          "enabled": true,
+          "idle_ttl_secs": 900,
+          "max_age_secs": 7200
+        },
+        "weights": {
+          "repo": "Qwen/Qwen4-35B-A3B-FP8",
+          "revision": "4d35041fcd017a5608bd83bb65388757919d029c",
+          "sha256": "f81646822922277694df56febefe56e174c7eb639cedbe0956eb92c04ba87346"
+        }
+      }
     ]
   },
   "schema_version": 1
