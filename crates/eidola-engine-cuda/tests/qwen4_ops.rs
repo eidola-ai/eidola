@@ -5,7 +5,6 @@
 mod qwen4_common;
 
 use eidola_engine_cuda::launch::dptr;
-use eidola_engine_cuda::qwen4::kernels as k;
 use qwen4_common::*;
 
 #[test]
@@ -119,13 +118,12 @@ fn qwen4_index_kernels_equal_the_model_crate_on_the_device() {
     }
 }
 
-/// The residual combine and norm's two forms on the device at the rows where the
-/// executor moves from one to the other (`MIX_IN_ROWS` and the row before) and at a
-/// prefill's 2,048, for every source: each form's bytes equal the host's run (the block
-/// form below `MIX_IN_ROWS` rows, the many-row form from it).
+/// The residual combine and norm's three forms on the device from one row to a prefill's
+/// 2,048, for every source: each form's bytes equal the host's run of the executor's
+/// vector form.
 #[test]
-fn the_mix_in_forms_equal_the_host_at_their_boundary() {
-    let Some(su) = setup("the_mix_in_forms_equal_the_host_at_their_boundary") else {
+fn the_mix_in_forms_equal_the_host() {
+    let Some(su) = setup("the_mix_in_forms_equal_the_host") else {
         return;
     };
     let Some(lib) = library() else {
@@ -136,34 +134,37 @@ fn the_mix_in_forms_equal_the_host_at_their_boundary() {
         .iter()
         .map(|&arch| Ops::load(&su.gpu, &su.dir, arch))
         .collect();
-    let from = k::MIX_IN_ROWS as usize;
-    for (seed, rows) in [(0x31u64, from - 1), (0x32, from), (0x33, 2048)] {
+    for (seed, rows) in [
+        (0x30u64, 1),
+        (0x34, 64),
+        (0x31, 1023),
+        (0x32, 1024),
+        (0x33, 2048),
+    ] {
         for job in &cases::mixer_combine_rows(&mut Lcg(seed), 4, 2048, rows) {
             let want = host_bytes(&lib, job, &Call::grid);
             for o in &mut ops {
-                for form in [false, true] {
-                    o.mix_in_rows = Some(form);
+                for form in RowForm::ALL {
+                    o.mix_in_form = Some(form);
                     let got = device_bytes(&su.gpu, o, job);
                     if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
                         panic!(
-                            "{:?} {}, many-row form {form}: byte {i} differs from the host's",
+                            "{:?} {}, {form:?} form: byte {i} differs from the host's",
                             o.arch, job.label
                         );
                     }
                 }
             }
         }
-        println!("{rows} rows: both forms equal the host's");
+        println!("{rows} rows: every form equals the host's");
     }
 }
 
-/// The MoE finalize's two forms on the device at the rows where the executor moves from
-/// one to the other (`FINALIZE_ROWS` and the row before) and at a prefill's 2,048: each
-/// form's bytes equal the host's run (the cluster form below `FINALIZE_ROWS` rows, the
-/// many-row form from it).
+/// The MoE finalize's three forms on the device from one row to a prefill's 2,048: each
+/// form's bytes equal the host's run of the executor's vector form.
 #[test]
-fn the_finalize_forms_equal_the_host_at_their_boundary() {
-    let Some(su) = setup("the_finalize_forms_equal_the_host_at_their_boundary") else {
+fn the_finalize_forms_equal_the_host() {
+    let Some(su) = setup("the_finalize_forms_equal_the_host") else {
         return;
     };
     let Some(lib) = library() else {
@@ -174,25 +175,56 @@ fn the_finalize_forms_equal_the_host_at_their_boundary() {
         .iter()
         .map(|&arch| Ops::load(&su.gpu, &su.dir, arch))
         .collect();
-    let from = k::FINALIZE_ROWS as usize;
-    for (seed, rows) in [(0x41u64, from - 1), (0x42, from), (0x43, 2048)] {
+    for (seed, rows) in [
+        (0x40u64, 1),
+        (0x44, 64),
+        (0x41, 1023),
+        (0x42, 1024),
+        (0x43, 2048),
+    ] {
         for job in &cases::moe_finalize_rows_cases(&mut Lcg(seed), rows) {
             let want = host_bytes(&lib, job, &Call::grid);
             for o in &mut ops {
-                for form in [false, true] {
-                    o.finalize_rows = Some(form);
+                for form in RowForm::ALL {
+                    o.finalize_form = Some(form);
                     let got = device_bytes(&su.gpu, o, job);
                     if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
                         panic!(
-                            "{:?} {}, many-row form {form}: byte {i} differs from the host's",
+                            "{:?} {}, {form:?} form: byte {i} differs from the host's",
                             o.arch, job.label
                         );
                     }
                 }
             }
         }
-        println!("{rows} rows: both finalize forms equal the host's");
+        println!("{rows} rows: every finalize form equals the host's");
     }
+}
+
+/// The DeltaNet step's forms around its recurrence on the device, the exact and the fast
+/// entries: a block a (position, key head) and a warp a (row, head), and the vector forms
+/// (the executor's), each over every case of the step against the reference.
+#[test]
+fn the_deltanet_forms_equal_the_reference() {
+    let Some(su) = setup("the_deltanet_forms_equal_the_reference") else {
+        return;
+    };
+    let jobs = cases::dn_step(&mut Lcg(0xd6));
+    for &arch in &su.archs {
+        let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+        for form in [RowForm::Block, RowForm::Vec] {
+            for fast in [false, true] {
+                ops.dn_form = Some(form);
+                ops.fast = fast;
+                run_on_device(&su.gpu, &ops, &jobs);
+                println!(
+                    "{arch:?} fast {fast}, {form:?} form: {} DeltaNet step jobs match",
+                    jobs.len()
+                );
+            }
+        }
+    }
+    println!("every DeltaNet step form equals the reference");
 }
 
 /// The DeltaNet's step around its recurrence on one stream (`cases::dn_chain`):

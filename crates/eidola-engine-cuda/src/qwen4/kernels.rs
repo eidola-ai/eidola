@@ -126,11 +126,6 @@ pub fn ngram_inject_grid(p: &NgramInjectParams) -> Result<[u32; 3]> {
     rows_grid(p.width.div_ceil(ELEMENT_THREADS), p.rows)
 }
 
-/// Rows from which the residual combine and norm take their many-row form
-/// ([`Qwen4Ops::mix_in_rows`]): a half-warp a (row, stream) in place of a block. A
-/// half-warp walks its stream's row serially, so the form pays only where the block
-/// form's rows fill the device many times over.
-pub const MIX_IN_ROWS: u32 = 1024;
 /// (row, stream) items of a block of the many-row form (`kMixRowsItems`).
 const MIX_IN_ROWS_ITEMS: u32 = BLOCK_THREADS / 16;
 
@@ -176,6 +171,16 @@ pub fn mix_in_rows_grid(p: &MixInParams) -> Result<[u32; 3]> {
         MIX_IN_ROWS_ITEMS,
         "mix in rows: blocks",
     )
+}
+
+/// Threads of a block of the vector forms of the residual combine and of the MoE
+/// finalize (`kVecThreads`): a block a row, eight elements a thread.
+pub const VEC_THREADS: u32 = 256;
+
+/// The vector form's grid of the residual combine and norm: a block a row.
+pub fn mix_in_vec_grid(p: &MixInParams) -> Result<[u32; 3]> {
+    mix_in_grid(p)?;
+    items_grid(u64::from(p.rows), 1, "mix in vec: blocks")
 }
 
 pub fn mix_act_grid(p: &MixActParams) -> Result<[u32; 3]> {
@@ -428,12 +433,6 @@ pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     rows_grid(FINALIZE_CLUSTER, p.rows)
 }
 
-/// Rows from which the MoE finalize takes its many-row form
-/// ([`Qwen4Moe::moe_finalize_rows`]): a block of 128 a row, a half-warp a stream. A
-/// row's block takes about 46 us on a B200 however few rows there are (against 12 us
-/// at 64 rows and 24 us at 256 for a block a row), so the form pays only where the
-/// cluster form's rows fill the device many times over.
-pub const FINALIZE_ROWS: u32 = 1024;
 /// Threads of the many-row form's block (`kFinalizeRowsThreads`).
 const FINALIZE_ROWS_THREADS: u32 = BLOCK_THREADS;
 
@@ -441,6 +440,12 @@ const FINALIZE_ROWS_THREADS: u32 = BLOCK_THREADS;
 pub fn moe_finalize_rows_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     moe_finalize_grid(p)?;
     items_grid(u64::from(p.rows), 1, "moe finalize rows: blocks")
+}
+
+/// The vector form's grid of the MoE finalize: a block a row.
+pub fn moe_finalize_vec_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
+    moe_finalize_grid(p)?;
+    items_grid(u64::from(p.rows), 1, "moe finalize vec: blocks")
 }
 
 /// Threads of the indexer's selection block (`kSelectThreads`).
@@ -794,6 +799,7 @@ pub struct Qwen4Ops {
     ngram_inject_fast: Kernel,
     mix_in: Kernel,
     mix_in_rows: Kernel,
+    mix_in_vec: Kernel,
     mix_act: Kernel,
     mix_act_fast: Kernel,
     mix_out: Kernel,
@@ -848,6 +854,7 @@ impl Qwen4Ops {
             )?,
             mix_in: bound::<MixInParams>(&m, i, "eidola_qwen4_mix_in", UNIT_THREADS)?,
             mix_in_rows: bound::<MixInParams>(&m, i, "eidola_qwen4_mix_in_rows", BLOCK_THREADS)?,
+            mix_in_vec: bound::<MixInParams>(&m, i, "eidola_qwen4_mix_in_vec", VEC_THREADS)?,
             mix_act: bound::<MixActParams>(&m, i, "eidola_qwen4_mix_act", ELEMENT_THREADS)?,
             mix_act_fast: bound::<MixActParams>(
                 &m,
@@ -882,6 +889,7 @@ pub struct Qwen4Moe {
     lin8_expert: Kernel,
     moe_finalize: Kernel,
     moe_finalize_rows: Kernel,
+    moe_finalize_vec: Kernel,
     moe_groups: Kernel,
     quant_gather_groups: Kernel,
 }
@@ -940,6 +948,12 @@ impl Qwen4Moe {
                 i,
                 "eidola_qwen4_moe_finalize_rows",
                 FINALIZE_ROWS_THREADS,
+            )?,
+            moe_finalize_vec: bound::<MoeFinalizeParams>(
+                &m,
+                i,
+                "eidola_qwen4_moe_finalize_vec",
+                VEC_THREADS,
             )?,
             moe_groups: bound::<MoeGroupsParams>(&m, i, "eidola_qwen4_moe_groups", BLOCK_THREADS)?,
             quant_gather_groups: bound::<GatherGroupsParams>(
@@ -1117,22 +1131,19 @@ impl Qwen4Ops {
     launcher!(
         /// [`Qwen4Ops::mix_in_block`]'s bits, a half-warp a (row, stream).
         mix_in_rows, mix_in_rows, MixInParams, mix_in_rows_grid, |p| p.rows);
+    launcher!(
+        /// [`Qwen4Ops::mix_in_block`]'s bits, a block a row.
+        mix_in_vec, mix_in_vec, MixInParams, mix_in_vec_grid, |p| p.rows);
 
-    /// The residual combine and the streams' norm in the form for its rows: the block
-    /// form below [`MIX_IN_ROWS`], the many-row form from it.
+    /// The residual combine and the streams' norm in the executor's form: the vector
+    /// form at every row count.
     ///
     /// # Safety
     ///
     /// [`Qwen4Ops::mix_in_block`]'s.
     pub unsafe fn mix_in(&self, gpu: &Gpu, p: &MixInParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe {
-            if p.rows >= MIX_IN_ROWS {
-                self.mix_in_rows(gpu, p)
-            } else {
-                self.mix_in_block(gpu, p)
-            }
-        }
+        unsafe { self.mix_in_vec(gpu, p) }
     }
     launcher!(
         /// The mixer's bottleneck activations and stream weights.
@@ -1177,25 +1188,22 @@ impl Qwen4Moe {
         /// The block output summed into the residual streams, and their next norm.
         moe_finalize_block, moe_finalize, MoeFinalizeParams, moe_finalize_grid, |p| p.rows);
     launcher!(
-        /// [`Qwen4Moe::moe_finalize_block`]'s bits, a block a row.
+        /// [`Qwen4Moe::moe_finalize_block`]'s bits, a block of 128 a row.
         moe_finalize_rows, moe_finalize_rows, MoeFinalizeParams, moe_finalize_rows_grid,
         |p| p.rows);
+    launcher!(
+        /// [`Qwen4Moe::moe_finalize_block`]'s bits, a block of 256 a row.
+        moe_finalize_vec, moe_finalize_vec, MoeFinalizeParams, moe_finalize_vec_grid,
+        |p| p.rows);
 
-    /// The MoE finalize in the form for its rows: the block form below
-    /// [`FINALIZE_ROWS`], the many-row form from it.
+    /// The MoE finalize in the executor's form: the vector form at every row count.
     ///
     /// # Safety
     ///
     /// [`Qwen4Moe::moe_finalize_block`]'s.
     pub unsafe fn moe_finalize(&self, gpu: &Gpu, p: &MoeFinalizeParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe {
-            if p.rows >= FINALIZE_ROWS {
-                self.moe_finalize_rows(gpu, p)
-            } else {
-                self.moe_finalize_block(gpu, p)
-            }
-        }
+        unsafe { self.moe_finalize_vec(gpu, p) }
     }
     launcher!(
         /// The grouped expert GEMM's per-group arrays from the permutation's layout.
@@ -1322,6 +1330,44 @@ pub fn dn_in_grid(p: &DnInParams) -> Result<[u32; 3]> {
     Ok([x, 1, 1])
 }
 
+/// Key heads a block of the DeltaNet's vector form before its recurrence prepares
+/// (`kDnVecKeyHeads`), and value heads a norm block of its form after normalises
+/// (`kDnVecNormHeads`).
+pub const DN_VEC_KEY_HEADS: u32 = 4;
+pub const DN_VEC_NORM_HEADS: u32 = 8;
+
+/// `eidola_qwen4_dn_in_vec`'s grid: a block a (position, [`DN_VEC_KEY_HEADS`] key heads),
+/// then a block an item of `conv` and of `ab`, each of [`VEC_THREADS`].
+pub fn dn_in_vec_grid(p: &DnInParams) -> Result<[u32; 3]> {
+    dn_in_grid(p)?;
+    let q = &p.prep;
+    let blocks = u64::from(q.positions) * u64::from(q.k_heads.div_ceil(DN_VEC_KEY_HEADS))
+        + u64::from(p.conv.g.items)
+        + u64::from(p.ab.g.items);
+    let x = u32::try_from(blocks)
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("dn in: blocks"))?;
+    Ok([x, 1, 1])
+}
+
+/// `eidola_qwen4_dn_out_vec`'s grid: a block an item of `copy`'s groups, then a block an
+/// (output row, [`DN_VEC_NORM_HEADS`] value heads), each of [`VEC_THREADS`].
+pub fn dn_out_vec_grid(p: &DnOutParams) -> Result<[u32; 3]> {
+    dn_out_grid(p)?;
+    let c = &p.copy;
+    let mut blocks: u64 = c.group[..c.groups as usize]
+        .iter()
+        .map(|g| u64::from(g.items))
+        .sum();
+    blocks += u64::from(p.norm.rows) * u64::from(p.norm.v_heads.div_ceil(DN_VEC_NORM_HEADS));
+    let x = u32::try_from(blocks)
+        .ok()
+        .filter(|&x| x <= MAX_GRID_X)
+        .ok_or_else(|| refuse("dn out: blocks"))?;
+    Ok([x, 1, 1])
+}
+
 /// `eidola_qwen4_dn_out`'s grid: a block an item of `copy`'s groups, then the gated
 /// norm's blocks (none at no rows).
 pub fn dn_out_grid(p: &DnOutParams) -> Result<[u32; 3]> {
@@ -1361,6 +1407,10 @@ pub struct Qwen4Dn {
     dn_in_fast: Kernel,
     dn_out: Kernel,
     dn_out_fast: Kernel,
+    dn_in_vec: Kernel,
+    dn_in_vec_fast: Kernel,
+    dn_out_vec: Kernel,
+    dn_out_vec_fast: Kernel,
 }
 
 impl Qwen4Dn {
@@ -1379,6 +1429,15 @@ impl Qwen4Dn {
             dn_in_fast: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_fast", BLOCK_THREADS)?,
             dn_out: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out", BLOCK_THREADS)?,
             dn_out_fast: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out_fast", BLOCK_THREADS)?,
+            dn_in_vec: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_vec", VEC_THREADS)?,
+            dn_in_vec_fast: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_vec_fast", VEC_THREADS)?,
+            dn_out_vec: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out_vec", VEC_THREADS)?,
+            dn_out_vec_fast: bound::<DnOutParams>(
+                &m,
+                i,
+                "eidola_qwen4_dn_out_vec_fast",
+                VEC_THREADS,
+            )?,
             _module: m,
         })
     }
@@ -1386,17 +1445,74 @@ impl Qwen4Dn {
 
 impl Qwen4Dn {
     launcher!(
-        /// The staged rows and per-position values before the recurrence.
-        dn_in, dn_in, DnInParams, dn_in_grid, |_| 1);
+        /// The staged rows and per-position values before the recurrence, a block a
+        /// (position, key head).
+        dn_in_heads, dn_in, DnInParams, dn_in_grid, |_| 1);
     launcher!(
-        /// [`Qwen4Dn::dn_in`] with the f32 path.
-        dn_in_fast, dn_in_fast, DnInParams, dn_in_grid, |_| 1);
+        /// [`Qwen4Dn::dn_in_heads`] with the f32 path.
+        dn_in_heads_fast, dn_in_fast, DnInParams, dn_in_grid, |_| 1);
     launcher!(
-        /// The copies and gated norm after the recurrence.
-        dn_out, dn_out, DnOutParams, dn_out_grid, |_| 1);
+        /// The copies and gated norm after the recurrence, a warp a (row, head).
+        dn_out_warps, dn_out, DnOutParams, dn_out_grid, |_| 1);
     launcher!(
-        /// [`Qwen4Dn::dn_out`] with the f32 path.
-        dn_out_fast, dn_out_fast, DnOutParams, dn_out_grid, |_| 1);
+        /// [`Qwen4Dn::dn_out_warps`] with the f32 path.
+        dn_out_warps_fast, dn_out_fast, DnOutParams, dn_out_grid, |_| 1);
+    launcher!(
+        /// [`Qwen4Dn::dn_in_heads`]'s bits, a block a (position, four key heads), eight
+        /// channels a thread.
+        dn_in_vec, dn_in_vec, DnInParams, dn_in_vec_grid, |_| 1);
+    launcher!(
+        /// [`Qwen4Dn::dn_in_vec`] with the f32 path.
+        dn_in_vec_fast, dn_in_vec_fast, DnInParams, dn_in_vec_grid, |_| 1);
+    launcher!(
+        /// [`Qwen4Dn::dn_out_warps`]' bits, a block an (output row, eight value heads),
+        /// four values a thread.
+        dn_out_vec, dn_out_vec, DnOutParams, dn_out_vec_grid, |_| 1);
+    launcher!(
+        /// [`Qwen4Dn::dn_out_vec`] with the f32 path.
+        dn_out_vec_fast, dn_out_vec_fast, DnOutParams, dn_out_vec_grid, |_| 1);
+
+    /// The staged rows and per-position values before the recurrence in the executor's
+    /// form: the vector form.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_in_heads`]'.
+    pub unsafe fn dn_in(&self, gpu: &Gpu, p: &DnInParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.dn_in_vec(gpu, p) }
+    }
+
+    /// [`Qwen4Dn::dn_in`] with the f32 path.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_in_heads`]'.
+    pub unsafe fn dn_in_fast(&self, gpu: &Gpu, p: &DnInParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.dn_in_vec_fast(gpu, p) }
+    }
+
+    /// The copies and gated norm after the recurrence in the executor's form: the vector
+    /// form.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_out_warps`]'.
+    pub unsafe fn dn_out(&self, gpu: &Gpu, p: &DnOutParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.dn_out_vec(gpu, p) }
+    }
+
+    /// [`Qwen4Dn::dn_out`] with the f32 path.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_out_warps`]'.
+    pub unsafe fn dn_out_fast(&self, gpu: &Gpu, p: &DnOutParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.dn_out_vec_fast(gpu, p) }
+    }
 }
 
 /// Qwen4's expert GEMM at up to [`NARROW_ROWS`] rows an expert (`qwen4_moe_narrow`), its
@@ -1686,6 +1802,7 @@ mod tests {
             ..MixInParams::default()
         };
         assert_eq!(mix_in_grid(&mix).unwrap(), [4, 7, 1]);
+        assert_eq!(mix_in_vec_grid(&mix).unwrap(), [7, 1, 1]);
         assert!(
             mix_in_grid(&MixInParams { hn: 0, ..mix }).is_err(),
             "neither a combine nor a norm"
@@ -1749,7 +1866,7 @@ mod tests {
             m_pad: 128,
             eps: 1e-6,
         };
-        // A cluster of four a row; a block a row from the many-row form's rows.
+        // A cluster of four a row; a block a row in the many-row and vector forms.
         for rows in [1, 15, 16, 256] {
             assert_eq!(
                 moe_finalize_grid(&MoeFinalizeParams { rows, ..finalize }).unwrap(),
@@ -1757,6 +1874,10 @@ mod tests {
             );
             assert_eq!(
                 moe_finalize_rows_grid(&MoeFinalizeParams { rows, ..finalize }).unwrap(),
+                [rows, 1, 1]
+            );
+            assert_eq!(
+                moe_finalize_vec_grid(&MoeFinalizeParams { rows, ..finalize }).unwrap(),
                 [rows, 1, 1]
             );
         }

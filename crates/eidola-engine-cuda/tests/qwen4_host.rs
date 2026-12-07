@@ -314,12 +314,11 @@ fn drafts_shed_under_pressure_match_the_reference() {
     }
 }
 
-/// Each kernel with more than one form takes the form measured the faster at each row
-/// count: the MoE finalize's and the residual combine's block forms up to 1,023 rows and
-/// their many-row forms from 1,024; the indexer's scores 16 lanes a group up to 15 rows
-/// and a thread a group from 16 where its keys are aligned. The host device's
-/// dispatch, which is the CUDA wrappers' (`qwen4::kernels`), logged and launching
-/// nothing.
+/// Each kernel with more than one form takes its form for each row count: the MoE
+/// finalize and the residual combine their vector forms at every row count; the
+/// indexer's scores 16 lanes a group up to 15 rows and a thread a group from 16 where its
+/// keys are aligned. The host device's dispatch, which is the CUDA wrappers'
+/// (`qwen4::kernels`), logged and launching nothing.
 #[test]
 fn forms_follow_their_measured_rows() {
     use eidola_engine_cuda::qwen::host::HostDevice;
@@ -399,34 +398,15 @@ fn forms_follow_their_measured_rows() {
         budget: 512,
         row_table: 0x7000,
     };
-    for (rows, many) in [
-        (1u32, false),
-        (4, false),
-        (16, false),
-        (64, false),
-        (256, false),
-        (1023, false),
-        (1024, true),
-        (2048, true),
-    ] {
+    for rows in [1u32, 4, 16, 64, 256, 1023, 1024, 2048] {
         let p = finalize(rows);
         // SAFETY: the host device launches nothing.
         let name = entry(&|| unsafe { dev.q4_moe_finalize(&p) }.expect("finalize"));
-        let want = if many {
-            "qwen4_moe_finalize_rows"
-        } else {
-            "qwen4_moe_finalize"
-        };
-        assert_eq!(name, want, "finalize at {rows} rows");
+        assert_eq!(name, "qwen4_moe_finalize_vec", "finalize at {rows} rows");
         let p = mix_in(rows);
         // SAFETY: as above.
         let name = entry(&|| unsafe { dev.q4_mix_in(&p) }.expect("mix in"));
-        let want = if many {
-            "qwen4_mix_in_rows"
-        } else {
-            "qwen4_mix_in"
-        };
-        assert_eq!(name, want, "mix in at {rows} rows");
+        assert_eq!(name, "qwen4_mix_in_vec", "mix in at {rows} rows");
     }
     for (rows, groups) in [
         (1u32, false),

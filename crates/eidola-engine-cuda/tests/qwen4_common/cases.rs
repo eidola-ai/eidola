@@ -885,8 +885,7 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
     jobs
 }
 
-/// The combine and the next norm over random streams and stream weights at `rows` rows:
-/// the many-row form from `MIX_IN_ROWS` rows.
+/// The combine and the next norm over random streams and stream weights at `rows` rows.
 pub fn mixer_combine_rows(g: &mut Lcg, streams: usize, hidden: usize, rows: usize) -> Vec<Job> {
     let width = streams * hidden;
     let label = format!("mixer combine, {rows} rows of {streams} x {hidden}");
@@ -1101,9 +1100,10 @@ pub fn ops(seed: u64) -> Vec<Job> {
     jobs.push(dn_widen(&mut g, 32));
     jobs.push(dn_widen(&mut g, 300));
     jobs.extend(dn_step(&mut g));
-    let from = k::MIX_IN_ROWS as usize;
-    jobs.extend(mixer_combine_rows(&mut g, 4, 2048, from + 1));
-    jobs.extend(mixer_combine_rows(&mut g, 3, 203, from));
+    jobs.extend(mixer_combine_rows(&mut g, 4, 2048, 1025));
+    jobs.extend(mixer_combine_rows(&mut g, 3, 203, 1024));
+    // The widest row: two pieces a thread in the vector form.
+    jobs.extend(mixer_combine_rows(&mut g, 2, 4096, 3));
     jobs
 }
 
@@ -1727,16 +1727,13 @@ pub fn moe_cases(seed: u64) -> Vec<Job> {
     jobs.push(moe_sum_order(&mut g, 3, 4096, 16, 8));
     jobs.push(moe_sum_order(&mut g, 2, 2048, 8, 4));
     jobs.push(moe_bad_pairs());
-    jobs.extend(moe_finalize_rows_cases(
-        &mut g,
-        k::FINALIZE_ROWS as usize + 1,
-    ));
+    jobs.extend(moe_finalize_rows_cases(&mut g, 1025));
     jobs
 }
 
-/// The MoE finalize's cases at `rows` rows, the many-row form from `FINALIZE_ROWS`: the
-/// sum's order over the model's shape and over every lane of the pinned order with
-/// eight streams of 4,096, and an odd width whose norm has a tail.
+/// The MoE finalize's cases at `rows` rows: the sum's order over the model's shape and
+/// over every lane of the pinned order with eight streams of 4,096, and an odd width
+/// whose norm has a tail.
 pub fn moe_finalize_rows_cases(g: &mut Lcg, rows: usize) -> Vec<Job> {
     vec![
         moe_sum_order(g, rows, 2048, 8, 4),
@@ -3034,12 +3031,15 @@ fn attend_refused(g: &mut Lcg) -> Job {
 
 // ---- the DeltaNet's step around its recurrence ----
 
-/// The DeltaNet step's widths: key heads of 128, value heads of `v_dim`.
+/// The DeltaNet step's widths: key heads of 128, value heads of `v_dim`; `proj_pad`
+/// values end a projection row after its gates (5 leaves the rows off 16-byte words, 0
+/// keeps them on them when the rest is a multiple of 8).
 #[derive(Clone, Copy, Debug)]
 pub struct DnShape {
     pub k_heads: usize,
     pub v_heads: usize,
     pub v_dim: usize,
+    pub proj_pad: usize,
 }
 
 impl DnShape {
@@ -3057,7 +3057,7 @@ impl DnShape {
     }
     /// The projection's row: the new rows (`cd`), `z` (`vdim`), the gates, and a few more.
     fn proj(&self) -> usize {
-        self.cd() + self.vdim() + self.ab() + 5
+        self.cd() + self.vdim() + self.ab() + self.proj_pad
     }
 }
 
@@ -3661,16 +3661,31 @@ pub fn dn_step(g: &mut Lcg) -> Vec<Job> {
         k_heads: 2,
         v_heads: 4,
         v_dim: 16,
+        proj_pad: 5,
     };
     let odd = DnShape {
         k_heads: 1,
         v_heads: 3,
         v_dim: 100,
+        proj_pad: 5,
     };
     let model = DnShape {
         k_heads: 16,
         v_heads: 32,
         v_dim: 128,
+        proj_pad: 5,
+    };
+    // The vector forms' 16-byte paths: rows on whole words.
+    let model_words = DnShape {
+        proj_pad: 0,
+        ..model
+    };
+    // Six key heads and twelve value heads: a short last block in each vector form.
+    let six = DnShape {
+        k_heads: 6,
+        v_heads: 12,
+        v_dim: 16,
+        proj_pad: 0,
     };
     let runs = dn_runs();
     vec![
@@ -3678,10 +3693,14 @@ pub fn dn_step(g: &mut Lcg) -> Vec<Job> {
         dn_in(g, small, &runs, 5, None),
         dn_in(g, odd, &runs, 2, None),
         dn_in(g, model, &runs[..2], 1, None),
+        dn_in(g, model_words, &runs[..2], 0, None),
+        dn_in(g, six, &runs, 0, None),
         dn_in(g, small, &runs, 0, Some(7)),
         dn_out(g, small, 5, false),
         dn_out(g, odd, 3, false),
         dn_out(g, model, 2, false),
+        dn_out(g, model_words, 3, false),
+        dn_out(g, six, 4, false),
         dn_out(g, small, 4, true),
     ]
 }
@@ -3714,6 +3733,7 @@ pub fn dn_chain(g: &mut Lcg) -> Job {
         k_heads: 2,
         v_heads: 4,
         v_dim: 128,
+        proj_pad: 0,
     };
     let runs = vec![
         DnRun {

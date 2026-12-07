@@ -579,6 +579,216 @@ DS_DEV void mix_in_rows(const Qw4MixInParams& p, uint64_t item0, const P& par,
   });
 }
 
+// ---- the combine and norm a block a row, eight elements a thread
+// (`eidola_qwen4_mix_in_vec`, and `eidola_qwen4_moe_finalize_vec` in `qwen4_moe.cuh`) ----
+//
+// Thread `t` of `kVecThreads` takes the 8-element pieces `t, t + kVecThreads, …` of a
+// row, each access to a row 16 bytes wide where the row's arrays allow it
+// (`VecRow::wide`), else element by element with the same values. The block output's
+// pieces are computed once a row and kept, as BF16 bits, in shared memory. The streams
+// go through in groups of `kVecGroup`: the combine into `h`, each new row staged; 16
+// lanes a stream summing the squares in the pinned order (`unit_lane`'s and
+// `unit_tail`'s order) with their loads a batch ahead; then each thread takes every
+// stream's factor from the lanes itself (`unit_reduce`, `ds::rms_factor`) and writes its
+// pieces' norm. No phase reads global memory a phase wrote.
+
+constexpr uint32_t kVecThreads = 256;
+constexpr uint32_t kVecPiece = 8;
+// Pieces a thread takes of the widest row.
+constexpr uint32_t kVecPieces = QW4_HIDDEN_MAX / (kVecThreads * kVecPiece);
+static_assert(kVecPieces * kVecThreads * kVecPiece == QW4_HIDDEN_MAX, "whole pieces");
+// Streams staged at once, and a staged row's length: 32 past the widest row, so
+// that a group's two streams in a warp read distinct banks.
+constexpr uint32_t kVecGroup = 4;
+constexpr uint32_t kVecStage = QW4_HIDDEN_MAX + 32;
+static_assert(kVecGroup * 16 + kVecGroup <= kVecThreads, "a thread a lane and a tail");
+// A lane's squares loaded ahead of its adds.
+constexpr uint32_t kVecLaneBatch = 16;
+
+struct VecShared {
+  alignas(16) uint16_t y[QW4_HIDDEN_MAX];
+  alignas(16) uint16_t x[kVecGroup][kVecStage];
+  float lanes[kVecGroup][16];
+  float tail[kVecGroup];
+};
+
+// A row's streams, stream `s` at `h + s · n` (and `hn + s · n`).
+struct VecRow {
+  uint16_t* h;
+  const float* norm;  // [streams · n], with `hn`
+  uint16_t* hn;       // or null
+  uint32_t streams;
+  uint32_t n;
+  float eps;
+  bool combine;  // whether the block output is added (else `h` is only read)
+  bool wide;     // whether every piece is whole and every access 16-byte aligned
+};
+
+DS_FN bool vec_aligned(const void* a) { return (reinterpret_cast<uintptr_t>(a) & 15u) == 0; }
+
+// The piece at `p` of `valid` elements (zeros past them).
+DS_FN qwk::Bf16x8 vec_load(const uint16_t* p, uint32_t valid, bool wide) {
+  if (wide) return qwk::load8(p);
+  qwk::Bf16x8 v{{0u, 0u, 0u, 0u}};
+  for (uint32_t e = 0; e < valid; ++e) qwk::set8(v, e, p[e]);
+  return v;
+}
+DS_FN void vec_store(uint16_t* p, const qwk::Bf16x8& v, uint32_t valid, bool wide) {
+  if (wide) {
+    qwk::store8(p, v);
+    return;
+  }
+  for (uint32_t e = 0; e < valid; ++e) p[e] = qwk::elem8(v, e);
+}
+DS_FN qwk::F32x8 vec_load_f(const float* p, uint32_t valid, bool wide) {
+  if (wide) return qwk::load8f(p);
+  qwk::F32x8 v;
+  for (uint32_t e = 0; e < kVecPiece; ++e) v.f[e] = e < valid ? p[e] : 0.0f;
+  return v;
+}
+
+// Lane `l`'s sum of squares of a staged row of `n`: `unit_lane`'s order.
+DS_FN float vec_lane(const uint16_t* row, uint32_t n, uint32_t l) {
+  float acc = 0.0f;
+  const uint32_t chunks = n / 16;
+  for (uint32_t c0 = 0; c0 < chunks; c0 += kVecLaneBatch) {
+    float v[kVecLaneBatch];
+    for (uint32_t b = 0; b < kVecLaneBatch; ++b) {
+      v[b] = value(row[16 * ds::min_u32(c0 + b, chunks - 1) + l]);
+    }
+    for (uint32_t b = 0; b < kVecLaneBatch; ++b) {
+      if (c0 + b < chunks) acc = acc + v[b] * v[b];
+    }
+  }
+  return acc;
+}
+
+// The combine and norm of row `r` with `beta(s)` the stream weights and
+// `piece(e0, valid)` the block output's piece at element `e0` (BF16 bits), called once
+// a piece, in the first group's combine, when `r.combine`.
+template <class P, class Beta, class Piece>
+DS_DEV void vec_combine_norm(const VecRow& r, const P& par, VecShared& sh, Beta beta, Piece piece) {
+  const uint32_t n = r.n;
+  constexpr uint32_t T = kVecThreads;
+  for (uint32_t g0 = 0; g0 < r.streams; g0 += kVecGroup) {
+    const uint32_t gs = ds::min_u32(kVecGroup, r.streams - g0);
+    par.run([&](uint32_t t) {
+      for (uint32_t q = 0; q < kVecPieces; ++q) {
+        const uint32_t e0 = (q * T + t) * kVecPiece;
+        if (e0 >= n) break;
+        const uint32_t valid = ds::min_u32(kVecPiece, n - e0);
+        // Every stream's piece read before any is written.
+        qwk::Bf16x8 hv[kVecGroup] = {};
+        for (uint32_t j = 0; j < kVecGroup; ++j) {
+          if (j < gs) hv[j] = vec_load(r.h + static_cast<uint64_t>(g0 + j) * n + e0, valid, r.wide);
+        }
+        if (r.combine) {
+          qwk::Bf16x8 yv;
+          if (g0 == 0) {
+            yv = piece(e0, valid);
+            qwk::store8(sh.y + e0, yv);
+          } else {
+            yv = qwk::load8(sh.y + e0);
+          }
+          for (uint32_t j = 0; j < kVecGroup; ++j) {
+            if (j >= gs) continue;
+            const float b = beta(g0 + j);
+            for (uint32_t e = 0; e < valid; ++e) {
+              const float x = value(qwk::elem8(hv[j], e));
+              const float y = value(qwk::elem8(yv, e));
+              qwk::set8(hv[j], e, store(round_bf16(x + round_bf16(y * b))));
+            }
+            vec_store(r.h + static_cast<uint64_t>(g0 + j) * n + e0, hv[j], valid, r.wide);
+          }
+        }
+        if (r.hn == nullptr) continue;
+        for (uint32_t j = 0; j < kVecGroup; ++j) {
+          if (j < gs) qwk::store8(sh.x[j] + e0, hv[j]);
+        }
+      }
+    });
+    if (r.hn == nullptr) continue;
+    par.run([&](uint32_t t) {
+      if (t < 16 * gs) {
+        sh.lanes[t / 16][t % 16] = vec_lane(sh.x[t / 16], n, t % 16);
+      } else if (t >= 16 * kVecGroup && t < 16 * kVecGroup + gs) {
+        const uint32_t j = t - 16 * kVecGroup;
+        sh.tail[j] = unit_tail(sh.x[j], n, true);
+      }
+    });
+    par.run([&](uint32_t t) {
+      float rs[kVecGroup];
+      for (uint32_t j = 0; j < kVecGroup; ++j) {
+        rs[j] = j < gs ? ds::rms_factor(unit_reduce(sh.lanes[j], sh.tail[j]), n, r.eps) : 0.0f;
+      }
+      for (uint32_t q = 0; q < kVecPieces; ++q) {
+        const uint32_t e0 = (q * T + t) * kVecPiece;
+        if (e0 >= n) break;
+        const uint32_t valid = ds::min_u32(kVecPiece, n - e0);
+        for (uint32_t j = 0; j < kVecGroup; ++j) {
+          if (j >= gs) continue;
+          const uint64_t w0 = static_cast<uint64_t>(g0 + j) * n + e0;
+          const qwk::Bf16x8 xv = qwk::load8(sh.x[j] + e0);
+          const qwk::F32x8 wv = vec_load_f(r.norm + w0, valid, r.wide);
+          qwk::Bf16x8 out{{0u, 0u, 0u, 0u}};
+          for (uint32_t e = 0; e < valid; ++e) {
+            qwk::set8(out, e, store(rms_element_bf16(value(qwk::elem8(xv, e)), rs[j], wv.f[e])));
+          }
+          vec_store(r.hn + w0, out, valid, r.wide);
+        }
+      }
+    });
+  }
+}
+
+// `mix_in_block`'s bits for every stream of row `row`, a block of `kVecThreads`: the
+// block output's piece from BF16 rows or from the split partial sums, `kMixSplits`
+// splits' pieces read at once and each element's sum in split order from the first,
+// rounded once.
+template <class P>
+DS_DEV void mix_in_vec(const Qw4MixInParams& p, uint32_t row, const P& par, VecShared& sh) {
+  const uint32_t n = p.hidden;
+  const bool normed = p.hn != nullptr;
+  VecRow r;
+  r.h = p.h + static_cast<uint64_t>(row) * p.h_stride;
+  r.norm = p.norm;
+  r.hn = normed ? p.hn + static_cast<uint64_t>(row) * p.hn_stride : nullptr;
+  r.streams = p.streams;
+  r.n = n;
+  r.eps = p.eps;
+  r.combine = p.source != QW4_MIX_NONE;
+  const uint16_t* yrow =
+      p.source == QW4_MIX_BF16 ? p.y + static_cast<uint64_t>(row) * p.y_stride : nullptr;
+  const float* prow =
+      p.source == QW4_MIX_PARTS ? p.y_parts + static_cast<uint64_t>(row) * n : nullptr;
+  const uint64_t step = static_cast<uint64_t>(p.part_rows) * n;
+  r.wide = n % kVecPiece == 0 && p.h_stride % kVecPiece == 0 && vec_aligned(p.h) &&
+           (!normed || (p.hn_stride % kVecPiece == 0 && vec_aligned(p.hn) && vec_aligned(p.norm))) &&
+           (p.source != QW4_MIX_BF16 || (p.y_stride % kVecPiece == 0 && vec_aligned(p.y))) &&
+           (p.source != QW4_MIX_PARTS || vec_aligned(p.y_parts));
+  const uint16_t* beta = r.combine ? p.beta + static_cast<uint64_t>(row) * p.beta_stride : nullptr;
+  vec_combine_norm(
+      r, par, sh, [&](uint32_t s) { return value(beta[s]); },
+      [&](uint32_t e0, uint32_t valid) {
+        if (yrow != nullptr) return vec_load(yrow + e0, valid, r.wide);
+        float acc[kVecPiece] = {};
+        for (uint32_t s0 = 0; s0 < p.splits; s0 += kMixSplits) {
+          qwk::F32x8 v[kMixSplits];
+          for (uint32_t j = 0; j < kMixSplits; ++j) {
+            const uint32_t sp = ds::min_u32(s0 + j, p.splits - 1);
+            v[j] = vec_load_f(prow + sp * step + e0, valid, r.wide);
+          }
+          for (uint32_t j = 0; j < kMixSplits; ++j) {
+            if (s0 + j >= p.splits) continue;
+            for (uint32_t e = 0; e < kVecPiece; ++e) acc[e] = s0 + j == 0 ? v[j].f[e] : acc[e] + v[j].f[e];
+          }
+        }
+        qwk::Bf16x8 out{{0u, 0u, 0u, 0u}};
+        for (uint32_t e = 0; e < valid; ++e) qwk::set8(out, e, store(round_bf16(acc[e])));
+        return out;
+      });
+}
+
 // ---- the mixer's bottleneck activations (`mix` steps 2 and 5) ----
 
 // The stored bits of a column of `[a ‖ β]` from its input scaled, `q = bf16(v / S)`.

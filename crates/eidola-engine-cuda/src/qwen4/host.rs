@@ -57,11 +57,7 @@ impl Qwen4Kernels for HostDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        if p.rows >= MIX_IN_ROWS {
-            self.run("qwen4_mix_in_rows", p, mix_in_rows_grid(p))
-        } else {
-            self.run("qwen4_mix_in", p, mix_in_grid(p))
-        }
+        self.run("qwen4_mix_in_vec", p, mix_in_vec_grid(p))
     }
     unsafe fn q4_mix_act(&self, p: &MixActParams) -> Result<()> {
         if p.rows == 0 {
@@ -91,18 +87,18 @@ impl Qwen4Kernels for HostDevice {
         self.run("qwen4_dn_norm", p, dn_norm_grid(p))
     }
     unsafe fn q4_dn_in(&self, p: &DnInParams) -> Result<()> {
-        let grid = dn_in_grid(p);
+        let grid = dn_in_vec_grid(p);
         if matches!(grid, Ok([0, _, _])) {
             return Ok(());
         }
-        self.run("qwen4_dn_in", p, grid)
+        self.run("qwen4_dn_in_vec", p, grid)
     }
     unsafe fn q4_dn_out(&self, p: &DnOutParams) -> Result<()> {
-        let grid = dn_out_grid(p);
+        let grid = dn_out_vec_grid(p);
         if matches!(grid, Ok([0, _, _])) {
             return Ok(());
         }
-        self.run("qwen4_dn_out", p, grid)
+        self.run("qwen4_dn_out_vec", p, grid)
     }
     unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()> {
         if p.seq_count == 0 {
@@ -148,11 +144,7 @@ impl Qwen4Kernels for HostDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        if p.rows >= FINALIZE_ROWS {
-            self.run("qwen4_moe_finalize_rows", p, moe_finalize_rows_grid(p))
-        } else {
-            self.run("qwen4_moe_finalize", p, moe_finalize_grid(p))
-        }
+        self.run("qwen4_moe_finalize_vec", p, moe_finalize_vec_grid(p))
     }
     unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()> {
         if p.experts == 0 {

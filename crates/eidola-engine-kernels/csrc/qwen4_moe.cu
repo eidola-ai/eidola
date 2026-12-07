@@ -24,6 +24,8 @@
 //   row, block `x` its streams `≡ x (mod 4)`.
 // - `eidola_qwen4_moe_finalize_rows`: rows, a block of 128 a row, all its
 //   streams: `eidola_qwen4_moe_finalize`'s bits, the form for many rows.
+// - `eidola_qwen4_moe_finalize_vec`: rows, a block of 256 a row, all its
+//   streams, eight elements a thread: `eidola_qwen4_moe_finalize`'s bits.
 // - `eidola_qwen4_moe_groups`: (⌈experts / 128⌉, gemms), a thread an expert
 //   of a GEMM.
 // - `eidola_qwen4_quant_gather_groups`: ⌈rows · k / 128 / 4⌉ + ⌈experts /
@@ -159,6 +161,15 @@ extern "C" __global__ void __launch_bounds__(q4k::kFinalizeRowsThreads)
   q4k::moe_finalize_rows(p, blockIdx.x, ds::Par{}, sh);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize_rows, q4k::kFinalizeRowsThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MoeFinalizeParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kVecThreads)
+    eidola_qwen4_moe_finalize_vec(const __grid_constant__ Qw4MoeFinalizeParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::FinalizeVecShared sh;
+  q4k::moe_finalize_vec(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize_vec, q4k::kVecThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MoeFinalizeParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
