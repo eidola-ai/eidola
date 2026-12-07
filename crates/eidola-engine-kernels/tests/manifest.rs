@@ -207,12 +207,26 @@ fn exact_profiles_fuse_no_multiply_add() {
             continue;
         };
         assert!(unfused, "{} {}", cubin.name, cubin.arch);
-        if cubin.name == FUSED_RECURRENCE {
+        if cubin.name == FUSED_RECURRENCE || cubin.name == "qwen4_gdn_prefill" {
             assert!(ops.ptx_fma > 0, "{}", cubin.arch);
         } else {
             assert_eq!(ops.ptx_fma, 0, "{} {}", cubin.name, cubin.arch);
         }
         assert_eq!(ops.ptx_unrounded, 0, "{} {}", cubin.name, cubin.arch);
+        if cubin.name == "qwen4_gdn_prefill" {
+            assert!(cubin.mma_sass.get("HMMA").copied().unwrap_or(0) > 0);
+            let mut entries: Vec<_> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+            entries.sort_unstable();
+            assert_eq!(
+                entries,
+                [
+                    "eidola_qwen4_gdn_factors",
+                    "eidola_qwen4_gdn_output",
+                    "eidola_qwen4_gdn_scan",
+                    "eidola_qwen4_gdn_wu"
+                ]
+            );
+        }
         exact += 1;
     }
     assert!(exact > 0);

@@ -13,6 +13,7 @@
 
 #include "qwen4_dn.cuh"
 #include "qwen4_dn_rec.cuh"
+#include "qwen4_gdn_prefill.cuh"
 #include "qwen4_index.cuh"
 #include "qwen4_moe.cuh"
 #include "qwen4_ops.cuh"

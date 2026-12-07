@@ -1,7 +1,12 @@
 //! Qwen4 kernel timings on a GPU (dev-only), one JSON line each, for the kernels Qwen4
 //! shares with Qwen3.8 at Qwen4's released shapes:
 //!
-//!     qwen4_kernel_bench <kernel dir> [--quick]
+//!     qwen4_kernel_bench <kernel dir> [--quick] [--gdn-chunk]
+//!
+//! `--gdn-chunk` runs only the standalone 64-token chunk forward experiment:
+//! 1×512, 1×2048, 8×2048 and 1×16384, device-event graph timings per stage and
+//! total, and output/state checks against the fused serial recurrence. It needs
+//! a rebuilt, manifest-pinned `qwen4_gdn_prefill` image.
 //!
 //! - `copy`: device-to-device bandwidth (the streaming roofline every estimate assumes);
 //! - `dn_rec`: one DeltaNet layer's recurrence (16 key heads, 32 value heads of 128) in
@@ -100,6 +105,8 @@ use eidola_engine_cuda::qwen4::kernels::{
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
 
+mod qwen4_gdn_bench;
+
 /// Key heads, value heads and their width in a DeltaNet layer.
 const DN_HEADS: (u32, u32) = (16, 32);
 /// DeltaNet layers in the target.
@@ -167,6 +174,10 @@ fn main() {
         .unwrap_or_else(|| fail("usage: qwen4_kernel_bench <kernel dir> [--quick]"));
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
+    if args.iter().any(|a| a == "--gdn-chunk") {
+        qwen4_gdn_bench::run(&dir, if quick { 3 } else { 20 });
+        return;
+    }
     launch_chain(&dir, if quick { 3 } else { 20 });
     qwen4_kernels(&dir, if quick { 3 } else { 20 });
     row_forms(&dir, if quick { 3 } else { 20 });

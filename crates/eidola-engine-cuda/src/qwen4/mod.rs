@@ -10,6 +10,7 @@ pub mod cutlass;
 pub mod device;
 pub mod executor;
 pub mod fn_probe;
+pub mod gdn_prefill;
 pub mod host;
 pub mod host_times;
 pub mod kernels;
