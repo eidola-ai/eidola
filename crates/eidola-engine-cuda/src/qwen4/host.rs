@@ -57,11 +57,7 @@ impl Qwen4Kernels for HostDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        if p.rows >= MIX_IN_ROWS {
-            self.run("qwen4_mix_in_rows", p, mix_in_rows_grid(p))
-        } else {
-            self.run("qwen4_mix_in", p, mix_in_grid(p))
-        }
+        self.run("qwen4_mix_in_vec", p, mix_in_vec_grid(p))
     }
     unsafe fn q4_mix_act(&self, p: &MixActParams) -> Result<()> {
         if p.rows == 0 {
@@ -148,11 +144,7 @@ impl Qwen4Kernels for HostDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        if p.rows >= FINALIZE_ROWS {
-            self.run("qwen4_moe_finalize_rows", p, moe_finalize_rows_grid(p))
-        } else {
-            self.run("qwen4_moe_finalize", p, moe_finalize_grid(p))
-        }
+        self.run("qwen4_moe_finalize_vec", p, moe_finalize_vec_grid(p))
     }
     unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()> {
         if p.experts == 0 {

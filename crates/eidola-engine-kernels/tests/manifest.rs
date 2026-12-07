@@ -548,6 +548,7 @@ fn qwen4_kernels_fuse_nothing() {
                 "eidola_qwen4_mix_act_fast",
                 "eidola_qwen4_mix_in",
                 "eidola_qwen4_mix_in_rows",
+                "eidola_qwen4_mix_in_vec",
                 "eidola_qwen4_mix_out",
                 "eidola_qwen4_mix_out_fast",
                 "eidola_qwen4_ngram_gate",
@@ -563,6 +564,7 @@ fn qwen4_kernels_fuse_nothing() {
                 "eidola_qwen4_lin8_expert",
                 "eidola_qwen4_moe_finalize",
                 "eidola_qwen4_moe_finalize_rows",
+                "eidola_qwen4_moe_finalize_vec",
                 "eidola_qwen4_moe_groups",
                 "eidola_qwen4_quant_gather",
                 "eidola_qwen4_quant_gather_groups",
@@ -630,7 +632,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 13 + 9 + 8 + 3 + 4);
+    assert_eq!(waiting, 14 + 10 + 8 + 3 + 4);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();

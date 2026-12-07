@@ -59,6 +59,21 @@ pub enum Call {
     AttendPages(AttendPagesParams),
 }
 
+/// A form of the residual combine and norm (`eidola_qwen4_mix_in*`) and of the MoE
+/// finalize (`eidola_qwen4_moe_finalize*`): a block a (row, stream) or a cluster a row
+/// (`Block`), the many-row form (`Rows`), a block a row eight elements a thread (`Vec`,
+/// the executor's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowForm {
+    Block,
+    Rows,
+    Vec,
+}
+
+impl RowForm {
+    pub const ALL: [RowForm; 3] = [RowForm::Block, RowForm::Rows, RowForm::Vec];
+}
+
 fn at(a: u64, from: u64, to: u64) -> u64 {
     if a == 0 { 0 } else { a - from + to }
 }
@@ -66,12 +81,20 @@ fn at(a: u64, from: u64, to: u64) -> u64 {
 impl Call {
     /// The grid the wrapper launches it over.
     pub fn grid(&self) -> [u32; 3] {
+        self.grid_in(RowForm::Vec)
+    }
+
+    /// [`Call::grid`] with the combine and the finalize in `form`.
+    pub fn grid_in(&self, form: RowForm) -> [u32; 3] {
         match self {
             Call::NgramGather(p) => k::ngram_gather_grid(p),
             Call::NgramGate(p) => k::ngram_gate_grid(p),
             Call::NgramInject(p) => k::ngram_inject_grid(p),
-            Call::MixIn(p) if p.rows >= k::MIX_IN_ROWS => k::mix_in_rows_grid(p),
-            Call::MixIn(p) => k::mix_in_grid(p),
+            Call::MixIn(p) => match form {
+                RowForm::Block => k::mix_in_grid(p),
+                RowForm::Rows => k::mix_in_rows_grid(p),
+                RowForm::Vec => k::mix_in_vec_grid(p),
+            },
             Call::MixAct(p) => k::mix_act_grid(p),
             Call::MixOut(p) => k::mix_out_grid(p),
             Call::MixerUp(p) => k::mixer_up_grid(p),
@@ -84,8 +107,11 @@ impl Call {
             Call::QuantGather(p) => k::quant_gather_grid(p),
             Call::SwigluQuant(p) => k::swiglu_quant_grid(p),
             Call::Lin8Expert(p) => k::lin8_expert_grid(p),
-            Call::MoeFinalize(p) if p.rows >= k::FINALIZE_ROWS => k::moe_finalize_rows_grid(p),
-            Call::MoeFinalize(p) => k::moe_finalize_grid(p),
+            Call::MoeFinalize(p) => match form {
+                RowForm::Block => k::moe_finalize_grid(p),
+                RowForm::Rows => k::moe_finalize_rows_grid(p),
+                RowForm::Vec => k::moe_finalize_vec_grid(p),
+            },
             Call::IndexRaw(p) => k::index_raw_grid(p),
             Call::IndexCompress(p) => k::index_compress_grid(p),
             Call::IndexScore(p) if k::index_score_takes_groups(p) => k::index_score_groups_grid(p),
@@ -97,8 +123,9 @@ impl Call {
         .unwrap_or_else(|e| panic!("{self:?}: {e}"))
     }
 
-    /// The host library's function for it, and its parameters' address.
-    fn host(&self) -> (&'static str, *const c_void) {
+    /// The host library's function for it, and its parameters' address, the combine and
+    /// the finalize in `form`.
+    fn host(&self, form: RowForm) -> (&'static str, *const c_void) {
         fn p<T>(x: &T) -> *const c_void {
             (x as *const T).cast()
         }
@@ -106,8 +133,11 @@ impl Call {
             Call::NgramGather(x) => ("qwen4_host_ngram_gather", p(x)),
             Call::NgramGate(x) => ("qwen4_host_ngram_gate", p(x)),
             Call::NgramInject(x) => ("qwen4_host_ngram_inject", p(x)),
-            Call::MixIn(x) if x.rows >= k::MIX_IN_ROWS => ("qwen4_host_mix_in_rows", p(x)),
-            Call::MixIn(x) => ("qwen4_host_mix_in", p(x)),
+            Call::MixIn(x) => match form {
+                RowForm::Block => ("qwen4_host_mix_in", p(x)),
+                RowForm::Rows => ("qwen4_host_mix_in_rows", p(x)),
+                RowForm::Vec => ("qwen4_host_mix_in_vec", p(x)),
+            },
             Call::MixAct(x) => ("qwen4_host_mix_act", p(x)),
             Call::MixOut(x) => ("qwen4_host_mix_out", p(x)),
             Call::MixerUp(x) => ("qwen4_host_mixer_up", p(x)),
@@ -120,10 +150,11 @@ impl Call {
             Call::QuantGather(x) => ("qwen4_host_quant_gather", p(x)),
             Call::SwigluQuant(x) => ("qwen4_host_swiglu_quant", p(x)),
             Call::Lin8Expert(x) => ("qwen4_host_lin8_expert", p(x)),
-            Call::MoeFinalize(x) if x.rows >= k::FINALIZE_ROWS => {
-                ("qwen4_host_moe_finalize_rows", p(x))
-            }
-            Call::MoeFinalize(x) => ("qwen4_host_moe_finalize", p(x)),
+            Call::MoeFinalize(x) => match form {
+                RowForm::Block => ("qwen4_host_moe_finalize", p(x)),
+                RowForm::Rows => ("qwen4_host_moe_finalize_rows", p(x)),
+                RowForm::Vec => ("qwen4_host_moe_finalize_vec", p(x)),
+            },
             Call::IndexRaw(x) => ("qwen4_host_index_raw", p(x)),
             Call::IndexCompress(x) => ("qwen4_host_index_compress", p(x)),
             Call::IndexScore(x) if k::index_score_takes_groups(x) => {
@@ -625,6 +656,17 @@ pub fn host_bytes(
     job: &Job,
     grid: &impl Fn(&Call) -> [u32; 3],
 ) -> Vec<u8> {
+    host_bytes_in(lib, job, grid, RowForm::Vec)
+}
+
+/// [`host_bytes`] with the combine and the finalize in `form` (over `grid`'s grids, which
+/// must be that form's).
+pub fn host_bytes_in(
+    lib: &libloading::Library,
+    job: &Job,
+    grid: &impl Fn(&Call) -> [u32; 3],
+    form: RowForm,
+) -> Vec<u8> {
     // 16-aligned host memory holding the job's buffer.
     let mut words = vec![0u128; job.arena.len().div_ceil(16)];
     // SAFETY: `words` is at least `arena.len()` bytes.
@@ -635,7 +677,7 @@ pub fn host_bytes(
     for call in &job.calls {
         let grid = grid(call);
         let moved = call.moved_to(base);
-        let (symbol, params) = moved.host();
+        let (symbol, params) = moved.host(form);
         let name = format!("{symbol}\0");
         // SAFETY: every array of the call lies in `bytes`, which outlives it.
         unsafe {
@@ -684,11 +726,10 @@ pub struct Ops {
     /// Whether the launches take the `_fast` entries (the fast profile's logistic
     /// functions) where an entry has one.
     pub fast: bool,
-    /// The residual combine and norm's form: the block form (`Some(false)`), the
-    /// many-row form (`Some(true)`), or the executor's choice by rows.
-    pub mix_in_rows: Option<bool>,
-    /// The MoE finalize's form, as `mix_in_rows`.
-    pub finalize_rows: Option<bool>,
+    /// The residual combine and norm's form, or the executor's (`None`).
+    pub mix_in_form: Option<RowForm>,
+    /// The MoE finalize's form, or the executor's (`None`).
+    pub finalize_form: Option<RowForm>,
     /// The indexer's scores' form: 16 lanes a group (`Some(false)`), a thread a group
     /// (`Some(true)`), or the executor's choice by rows.
     pub score_groups: Option<bool>,
@@ -709,8 +750,8 @@ impl Ops {
         Ops {
             arch,
             fast: false,
-            mix_in_rows: None,
-            finalize_rows: None,
+            mix_in_form: None,
+            finalize_form: None,
             score_groups: None,
             ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
             moe: Qwen4Moe::from_module(module(Qwen4Moe::IMAGE)).unwrap(),
@@ -735,9 +776,10 @@ impl Ops {
                 Call::NgramGate(p) => o.ngram_gate(gpu, p),
                 Call::NgramInject(p) if f => o.ngram_inject_fast(gpu, p),
                 Call::NgramInject(p) => o.ngram_inject(gpu, p),
-                Call::MixIn(p) => match self.mix_in_rows {
-                    Some(true) => o.mix_in_rows(gpu, p),
-                    Some(false) => o.mix_in_block(gpu, p),
+                Call::MixIn(p) => match self.mix_in_form {
+                    Some(RowForm::Block) => o.mix_in_block(gpu, p),
+                    Some(RowForm::Rows) => o.mix_in_rows(gpu, p),
+                    Some(RowForm::Vec) => o.mix_in_vec(gpu, p),
                     None => o.mix_in(gpu, p),
                 },
                 Call::MixAct(p) if f => o.mix_act_fast(gpu, p),
@@ -758,9 +800,10 @@ impl Ops {
                 Call::SwigluQuant(p) if f => e.swiglu_quant_fast(gpu, p),
                 Call::SwigluQuant(p) => e.swiglu_quant(gpu, p),
                 Call::Lin8Expert(p) => e.lin8_expert(gpu, p),
-                Call::MoeFinalize(p) => match self.finalize_rows {
-                    Some(true) => e.moe_finalize_rows(gpu, p),
-                    Some(false) => e.moe_finalize_block(gpu, p),
+                Call::MoeFinalize(p) => match self.finalize_form {
+                    Some(RowForm::Block) => e.moe_finalize_block(gpu, p),
+                    Some(RowForm::Rows) => e.moe_finalize_rows(gpu, p),
+                    Some(RowForm::Vec) => e.moe_finalize_vec(gpu, p),
                     None => e.moe_finalize(gpu, p),
                 },
                 Call::IndexRaw(p) => x.index_raw(gpu, p),

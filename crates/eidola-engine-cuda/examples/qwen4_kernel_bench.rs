@@ -41,9 +41,10 @@
 //!   `q4_expert_gemm` and `q4_gemm_bf16` (each BF16 projection shape of a layer): Qwen4's
 //!   own kernels at 1, 2, 4, 8, 16, 64 and 256 rows (the GEMMs also others), each launch
 //!   inside a replayed graph ([`qwen4_kernels`]);
-//! - `q4_moe_finalize`, `q4_mix_in` (each form) at 1 to 2,048 rows, and `q4_route_fused`
-//!   (the router's logits and the router as one launch and as two) at 1 to 8 rows: each
-//!   kernel with forms the executor picks between by rows ([`row_forms`]);
+//! - `q4_moe_finalize`, `q4_mix_in` (each form), `q4_mix_act` and `q4_mix_out` at 1 to
+//!   2,048 rows, and `q4_route_fused` (the router's logits and the router as one launch
+//!   and as two) at 1 to 8 rows: each kernel with more than one form, and the mixer's
+//!   element-wise kernels around them ([`row_forms`]);
 //! - `q4_dn_in`, `q4_dn_out`: one DeltaNet layer's work before and after its recurrence,
 //!   in each profile's form, at 1, 2, 4, 8, 16, 64 and 256 decode rows, one row of four
 //!   positions (a drafted step's verify), 64 rows of four positions, and a 2,048-token
@@ -1014,12 +1015,17 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
 /// (the router at the skinny GEMM's 1 to 8), 20 launches a replayed graph:
 ///
 /// - `q4_moe_finalize`: four streams of 2,048, top 8, with the next norm, as the cluster
-///   form (`"form":"cluster"`, four blocks a row) and the many-row form (`"form":"rows"`,
-///   a block a row); the executor takes the many-row form from `FINALIZE_ROWS` rows;
+///   form (`"form":"cluster"`, four blocks a row), the many-row form (`"form":"rows"`, a
+///   block of 128 a row) and the vector form (`"form":"vec"`, a block of 256 a row, the
+///   executor's);
 /// - `q4_mix_in`: the residual combine of four streams of 2,048 from a projection's four
-///   split partial sums, with the next norm, as the block form (`"form":"block"`) and the
-///   many-row form (`"form":"rows"`); the executor takes the many-row form from
-///   `MIX_IN_ROWS` rows;
+///   split partial sums, with the next norm, as the block form (`"form":"block"`), the
+///   many-row form (`"form":"rows"`) and the vector form (`"form":"vec"`, the
+///   executor's);
+/// - `q4_mix_act`: a mixer's activations (rank 256, 4 injection columns) from its down
+///   projection's 16 split partial sums, the fast profile's entry;
+/// - `q4_mix_out`: a mixer's block input from four streams of 2,048, the fast profile's
+///   entry;
 /// - `q4_route_fused`: the router's logits (`[1,288, 2,048]` BF16, each launch its own
 ///   weight copy, out of cache) and the router (256 experts, top 8), as one launch
 ///   (`"fused":true`) and as the skinny GEMM then the router (`"fused":false`), the time
@@ -1068,13 +1074,13 @@ fn row_forms(dir: &KernelDir, it: u32) {
             m_pad,
             eps: 1e-6,
         };
-        for form in ["cluster", "rows"] {
+        for form in ["cluster", "rows", "vec"] {
             // SAFETY: the rows, pairs and expert rows above.
             let us = replayed(&q4, it, 20, &mut |_| unsafe {
-                ok(if form == "rows" {
-                    moe.moe_finalize_rows(gpu, &p)
-                } else {
-                    moe.moe_finalize_block(gpu, &p)
+                ok(match form {
+                    "rows" => moe.moe_finalize_rows(gpu, &p),
+                    "vec" => moe.moe_finalize_vec(gpu, &p),
+                    _ => moe.moe_finalize_block(gpu, &p),
                 });
             });
             println!(
@@ -1100,19 +1106,62 @@ fn row_forms(dir: &KernelDir, it: u32) {
             eps: 1e-6,
             ..MixInParams::default()
         };
-        for form in ["block", "rows"] {
+        for form in ["block", "rows", "vec"] {
             // SAFETY: the rows, partial sums, weights and norm above.
             let us = replayed(&q4, it, 20, &mut |_| unsafe {
-                ok(if form == "rows" {
-                    ops.mix_in_rows(gpu, &m)
-                } else {
-                    ops.mix_in_block(gpu, &m)
+                ok(match form {
+                    "rows" => ops.mix_in_rows(gpu, &m),
+                    "vec" => ops.mix_in_vec(gpu, &m),
+                    _ => ops.mix_in_block(gpu, &m),
                 });
             });
             println!(
                 "{{\"bench\":\"q4_mix_in\",\"form\":\"{form}\",\"rows\":{rows},\"splits\":{splits},\"us\":{us:.2}}}"
             );
         }
+        let (rank, inject, act_splits) = (256u32, streams, 16u32);
+        let cols = rank + inject;
+        let act = MixActParams {
+            parts: a.noise((act_splits * rows * cols) as usize * 4, 47),
+            a: a.zeroed((rows * rank) as usize * 2),
+            beta: a.zeroed((rows * inject) as usize * 2),
+            rows,
+            rank,
+            inject,
+            streams,
+            splits: act_splits,
+            part_rows: rows,
+            a_stride: rank,
+            beta_stride: inject,
+            ..MixActParams::default()
+        };
+        // SAFETY: the rows of partial sums and outputs above.
+        let us = replayed(&q4, it, 20, &mut |_| unsafe {
+            ok(ops.mix_act_fast(gpu, &act))
+        });
+        println!(
+            "{{\"bench\":\"q4_mix_act\",\"rows\":{rows},\"splits\":{act_splits},\"bytes\":{},\"us\":{us:.2}}}",
+            u64::from(rows) * u64::from(act_splits * cols * 4 + rank * 2 + inject * 2)
+        );
+        let out = MixOutParams {
+            u: a.noise((rows * width) as usize * 2, 48),
+            hn: a.noise((rows * width) as usize * 2, 49),
+            x: a.zeroed((rows * hidden) as usize * 2),
+            rows,
+            streams,
+            hidden,
+            u_stride: width,
+            hn_stride: width,
+            x_stride: hidden,
+        };
+        // SAFETY: the rows of `u`, `Hn` and `x` above.
+        let us = replayed(&q4, it, 20, &mut |_| unsafe {
+            ok(ops.mix_out_fast(gpu, &out))
+        });
+        println!(
+            "{{\"bench\":\"q4_mix_out\",\"rows\":{rows},\"bytes\":{},\"us\":{us:.2}}}",
+            u64::from(rows) * u64::from(width * 4 + hidden * 2)
+        );
     }
 
     // The router's logits and the router.

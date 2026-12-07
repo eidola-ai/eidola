@@ -184,6 +184,16 @@ void qwen4_host_mix_in_rows(const Qw4MixInParams* p, uint32_t gx, uint32_t) {
   }
 }
 
+// `eidola_qwen4_mix_in_vec`'s entry: a block a row.
+void qwen4_host_mix_in_vec(const Qw4MixInParams* p, uint32_t gx, uint32_t) {
+  auto sh = std::make_unique<q4k::VecShared>();
+  const ds::Par par{q4k::kVecThreads, true};
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(sh.get());
+    q4k::mix_in_vec(*p, x, par, *sh);
+  }
+}
+
 void qwen4_host_mix_act(const Qw4MixActParams* p, uint32_t gx, uint32_t gy) {
   element_grid(gx, gy, q4k::kElementThreads,
                [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_act_thread<false>(*p, x, y, t); });
@@ -339,6 +349,16 @@ void qwen4_host_moe_finalize_rows(const Qw4MoeFinalizeParams* p, uint32_t gx, ui
   for (uint32_t x = gx; x-- > 0;) {
     garbage(sh.get());
     q4k::moe_finalize_rows(*p, x, par, *sh);
+  }
+}
+
+// `eidola_qwen4_moe_finalize_vec`'s entry: a block a row.
+void qwen4_host_moe_finalize_vec(const Qw4MoeFinalizeParams* p, uint32_t gx, uint32_t) {
+  auto sh = std::make_unique<q4k::FinalizeVecShared>();
+  const ds::Par par{q4k::kVecThreads, true};
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(sh.get());
+    q4k::moe_finalize_vec(*p, x, par, *sh);
   }
 }
 

@@ -885,8 +885,7 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
     jobs
 }
 
-/// The combine and the next norm over random streams and stream weights at `rows` rows:
-/// the many-row form from `MIX_IN_ROWS` rows.
+/// The combine and the next norm over random streams and stream weights at `rows` rows.
 pub fn mixer_combine_rows(g: &mut Lcg, streams: usize, hidden: usize, rows: usize) -> Vec<Job> {
     let width = streams * hidden;
     let label = format!("mixer combine, {rows} rows of {streams} x {hidden}");
@@ -1101,9 +1100,10 @@ pub fn ops(seed: u64) -> Vec<Job> {
     jobs.push(dn_widen(&mut g, 32));
     jobs.push(dn_widen(&mut g, 300));
     jobs.extend(dn_step(&mut g));
-    let from = k::MIX_IN_ROWS as usize;
-    jobs.extend(mixer_combine_rows(&mut g, 4, 2048, from + 1));
-    jobs.extend(mixer_combine_rows(&mut g, 3, 203, from));
+    jobs.extend(mixer_combine_rows(&mut g, 4, 2048, 1025));
+    jobs.extend(mixer_combine_rows(&mut g, 3, 203, 1024));
+    // The widest row: two pieces a thread in the vector form.
+    jobs.extend(mixer_combine_rows(&mut g, 2, 4096, 3));
     jobs
 }
 
@@ -1727,16 +1727,13 @@ pub fn moe_cases(seed: u64) -> Vec<Job> {
     jobs.push(moe_sum_order(&mut g, 3, 4096, 16, 8));
     jobs.push(moe_sum_order(&mut g, 2, 2048, 8, 4));
     jobs.push(moe_bad_pairs());
-    jobs.extend(moe_finalize_rows_cases(
-        &mut g,
-        k::FINALIZE_ROWS as usize + 1,
-    ));
+    jobs.extend(moe_finalize_rows_cases(&mut g, 1025));
     jobs
 }
 
-/// The MoE finalize's cases at `rows` rows, the many-row form from `FINALIZE_ROWS`: the
-/// sum's order over the model's shape and over every lane of the pinned order with
-/// eight streams of 4,096, and an odd width whose norm has a tail.
+/// The MoE finalize's cases at `rows` rows: the sum's order over the model's shape and
+/// over every lane of the pinned order with eight streams of 4,096, and an odd width
+/// whose norm has a tail.
 pub fn moe_finalize_rows_cases(g: &mut Lcg, rows: usize) -> Vec<Job> {
     vec![
         moe_sum_order(g, rows, 2048, 8, 4),

@@ -580,6 +580,64 @@ DS_DEV void moe_finalize_rows(const Qw4MoeFinalizeParams& p, uint32_t row, const
   });
 }
 
+// ---- the block output's sum and the next norm, a block a row, eight elements a thread ----
+
+struct FinalizeVecShared {
+  uint64_t yoff[QW4_TOP_K_MAX];
+  uint32_t ok[QW4_TOP_K_MAX];
+  float w[QW4_TOP_K_MAX];
+  float sigma;
+  float beta[QW4_STREAMS_MAX];
+  VecShared v;
+};
+static_assert(QW4_TOP_K_MAX + 1 + QW4_STREAMS_MAX <= kVecThreads, "a table entry a thread");
+
+// `moe_finalize_block`'s bits for every stream of row `row`, a block of `kVecThreads`
+// (`vec_combine_norm`): the pair table, then a piece of the block output a thread, its
+// ranks' pieces of the experts' outputs read at once, each element
+// `bf16(bf16(Σ_j bf16(y_j · w_j)) + bf16(σ · z))` as `finalize_gather`'s.
+template <class P>
+DS_DEV void moe_finalize_vec(const Qw4MoeFinalizeParams& p, uint32_t row, const P& par,
+                             FinalizeVecShared& sh) {
+  const uint32_t n = p.hidden;
+  const uint32_t k = p.top_k;
+  const bool normed = p.hn != nullptr;
+  par.run([&](uint32_t t) { finalize_table(p, row, t, sh); });
+  VecRow r;
+  r.h = p.h + static_cast<uint64_t>(row) * p.h_stride;
+  r.norm = p.norm;
+  r.hn = normed ? p.hn + static_cast<uint64_t>(row) * p.hn_stride : nullptr;
+  r.streams = p.streams;
+  r.n = n;
+  r.eps = p.eps;
+  r.combine = true;
+  r.wide = n % kVecPiece == 0 && p.h_stride % kVecPiece == 0 && p.y_stride % kVecPiece == 0 &&
+           p.z_stride % kVecPiece == 0 && vec_aligned(p.h) && vec_aligned(p.y) &&
+           vec_aligned(p.z) &&
+           (!normed || (p.hn_stride % kVecPiece == 0 && vec_aligned(p.hn) && vec_aligned(p.norm)));
+  const uint16_t* z = p.z + static_cast<uint64_t>(row) * p.z_stride;
+  vec_combine_norm(
+      r, par, sh.v, [&](uint32_t s) { return sh.beta[s]; },
+      [&](uint32_t e0, uint32_t valid) {
+        const qwk::Bf16x8 zv = vec_load(z + e0, valid, r.wide);
+        qwk::Bf16x8 yv[QW4_TOP_K_MAX] = {};
+        for (uint32_t j = 0; j < QW4_TOP_K_MAX; ++j) {
+          if (j < k && sh.ok[j] != 0) yv[j] = vec_load(p.y + sh.yoff[j] + e0, valid, r.wide);
+        }
+        qwk::Bf16x8 out{{0u, 0u, 0u, 0u}};
+        for (uint32_t e = 0; e < valid; ++e) {
+          float terms[QW4_TOP_K_MAX];
+          for (uint32_t j = 0; j < QW4_TOP_K_MAX; ++j) {
+            const float y = sh.ok[j] != 0 ? value(qwk::elem8(yv[j], e)) : 0.0f;
+            terms[j] = j < k ? round_bf16(y * sh.w[j]) : 0.0f;
+          }
+          const float routed = round_bf16(pinned_sum_16(terms, k));
+          qwk::set8(out, e, store(round_bf16(routed + round_bf16(sh.sigma * value(qwk::elem8(zv, e))))));
+        }
+        return out;
+      });
+}
+
 // ---- the grouped expert GEMM's per-group arrays ----
 
 // Expert `e`'s entries in GEMM `gi`'s arrays, a thread's alone.

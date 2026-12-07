@@ -18,6 +18,8 @@
 // - `eidola_qwen4_mix_in_rows`: ⌈rows · streams / 8⌉, a half-warp a (row,
 //   stream) numbered row by row: `eidola_qwen4_mix_in`'s bits, the form for
 //   many rows.
+// - `eidola_qwen4_mix_in_vec`: rows, a block of 256 a row, all its streams,
+//   eight elements a thread: `eidola_qwen4_mix_in`'s bits.
 // - `eidola_qwen4_dn_norm`: ⌈rows · v_heads / 4⌉, a warp a (row, head)
 //   numbered row by row.
 // - `eidola_qwen4_dn_widen`: ⌈heads / 128⌉, a thread a head.
@@ -82,6 +84,15 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
   q4k::mix_in_rows(p, item0, qwk::WarpPar{}, sh[w]);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_mix_in_rows, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixInParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kVecThreads)
+    eidola_qwen4_mix_in_vec(const __grid_constant__ Qw4MixInParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::VecShared sh;
+  q4k::mix_in_vec(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_in_vec, q4k::kVecThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MixInParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)

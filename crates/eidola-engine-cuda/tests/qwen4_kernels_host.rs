@@ -108,6 +108,34 @@ fn qwen4_moe_bodies_equal_the_model_crate() {
     }
 }
 
+/// The residual combine's and the MoE finalize's earlier forms (a block a (row, stream)
+/// or a cluster a row, and the many-row forms) against the reference over every case
+/// holding either; the executor's vector form runs in the tests above.
+#[test]
+fn every_combine_and_finalize_form_equals_the_model_crate() {
+    let Some(lib) = library() else {
+        return;
+    };
+    let mut jobs = cases::ops(0x9e4);
+    jobs.extend(cases::moe_cases(0x40e));
+    jobs.retain(|j| {
+        j.calls
+            .iter()
+            .any(|c| matches!(c, Call::MixIn(_) | Call::MoeFinalize(_)))
+    });
+    assert!(jobs.len() >= 20, "{}", jobs.len());
+    for form in [RowForm::Block, RowForm::Rows] {
+        for job in &jobs {
+            let got = host_bytes_in(&lib, job, &|c: &Call| c.grid_in(form), form);
+            job.verify(&got, &format!("host, {form:?}"));
+        }
+    }
+    println!(
+        "{} combine and finalize jobs match the reference in each form",
+        jobs.len()
+    );
+}
+
 #[test]
 fn qwen4_index_bodies_equal_the_model_crate() {
     let jobs = cases::index_cases(0x1d7);
