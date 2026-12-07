@@ -189,7 +189,7 @@ fn secp384r1_mlkem1024() -> NamedGroup {
 #[test]
 fn attested_offer_against_each_server() {
     let attested = eidola_tls::attested_kx_groups;
-    let cases: [(Vec<&'static dyn SupportedKxGroup>, NamedGroup, bool); 4] = [
+    let cases: [(Vec<&'static dyn SupportedKxGroup>, NamedGroup, bool); 3] = [
         (attested(), secp384r1_mlkem1024(), false),
         (
             vec![&eidola_tls::SecP384r1MlKem1024],
@@ -200,12 +200,6 @@ fn attested_offer_against_each_server() {
             vec![&eidola_tls::X25519MlKem768],
             NamedGroup::X25519MLKEM768,
             true,
-        ),
-        // The P-384 half of the first share is also offered on its own.
-        (
-            vec![group(NamedGroup::secp384r1)],
-            NamedGroup::secp384r1,
-            false,
         ),
     ];
     for (server_groups, want, hrr) in cases {
@@ -219,8 +213,12 @@ fn attested_offer_against_each_server() {
 }
 
 #[test]
-fn attested_offer_refuses_256_bit_curves() {
-    for server_group in [NamedGroup::X25519, NamedGroup::secp256r1] {
+fn attested_offer_refuses_classical_groups() {
+    for server_group in [
+        NamedGroup::secp384r1,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+    ] {
         let mut c = client(with_groups(eidola_tls::attested_kx_groups()));
         let mut s = server(with_groups(vec![group(server_group)]));
         let err = handshake(&mut c, &mut s).unwrap_err();
@@ -261,5 +259,5 @@ fn the_process_default_prefers_the_hybrids() {
         .iter()
         .map(|g| u16::from(g.name()))
         .collect();
-    assert_eq!(attested, [0x11ed, 0x11ec, 0x0018]);
+    assert_eq!(attested, [0x11ed, 0x11ec]);
 }

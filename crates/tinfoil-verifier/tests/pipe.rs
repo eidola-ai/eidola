@@ -343,8 +343,8 @@ async fn the_direct_dialer_reports_a_refused_connection_as_refused() {
     );
 }
 
-/// A pinned enclave whose TLS server cannot complete a TLS 1.3, secp384r1,
-/// `ecdsa_secp384r1_sha384` handshake is refused by both transports before
+/// A pinned enclave whose TLS server cannot complete a TLS 1.3, hybrid key
+/// exchange, `ecdsa_secp384r1_sha384` handshake is refused by both transports before
 /// any attestation request is sent.
 async fn assert_tls_refused(server_tls: ServerTls) {
     let shim = shim_with_tls(None, server_tls.clone()).await;
@@ -387,7 +387,6 @@ async fn an_enclave_is_reached_over_the_strongest_group_it_offers() {
             Some(vec![rustls::NamedGroup::X25519MLKEM768]),
             eidola_tls::X25519_MLKEM768,
         ),
-        (Some(vec![rustls::NamedGroup::secp384r1]), 0x0018),
     ] {
         let shim = shim_with_tls(
             None,
@@ -402,6 +401,15 @@ async fn an_enclave_is_reached_over_the_strongest_group_it_offers() {
         let native = over_reqwest(&shim, &pins, Arc::default()).await;
         assert_eq!(native.as_deref(), Ok(UPSTREAM_BODY), "{server_groups:?}");
     }
+}
+
+#[tokio::test]
+async fn an_enclave_offering_only_p384_is_refused() {
+    assert_tls_refused(ServerTls {
+        kx_groups: Some(vec![rustls::NamedGroup::secp384r1]),
+        ..ServerTls::default()
+    })
+    .await;
 }
 
 #[tokio::test]

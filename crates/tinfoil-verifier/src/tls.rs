@@ -1,11 +1,11 @@
 //! The TLS client configurations this crate connects with.
 //!
 //! An attested connection uses its own provider, independent of the process
-//! default: TLS 1.3 only; the key exchanges `SecP384r1MLKEM1024`, then
-//! `X25519MLKEM768`, then plain `secp384r1` (never a 256-bit curve alone);
-//! and the server's CertificateVerify accepted only as
-//! `ecdsa_secp384r1_sha384`. An enclave that cannot complete such a handshake
-//! is refused; nothing falls back to a weaker group, version or signature. The certificate chain is still
+//! default: TLS 1.3 only; the hybrid key exchanges `SecP384r1MLKEM1024`,
+//! then `X25519MLKEM768` (never a classical exchange alone); and the server's
+//! CertificateVerify accepted only as `ecdsa_secp384r1_sha384`. An enclave
+//! that cannot complete such a handshake is refused; nothing falls back to a
+//! classical group, an older version or another signature. The certificate chain is still
 //! verified with every WebPKI algorithm the provider has, because public CAs
 //! sign enclave leaves with RSA.
 //!
@@ -96,7 +96,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attested_provider_offers_the_hybrids_then_secp384r1() {
+    fn attested_provider_offers_only_the_hybrids() {
         let groups: Vec<u16> = attested_provider()
             .kx_groups
             .iter()
@@ -104,11 +104,7 @@ mod tests {
             .collect();
         assert_eq!(
             groups,
-            [
-                eidola_tls::SECP384R1_MLKEM1024,
-                eidola_tls::X25519_MLKEM768,
-                u16::from(rustls::NamedGroup::secp384r1)
-            ]
+            [eidola_tls::SECP384R1_MLKEM1024, eidola_tls::X25519_MLKEM768]
         );
     }
 

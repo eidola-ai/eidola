@@ -26,10 +26,11 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
 pub use hybrid::{SECP384R1_MLKEM1024, SecP384r1MlKem1024, X25519_MLKEM768, X25519MlKem768};
 
-/// The groups an attested connection offers, in order: the hybrids, then
-/// `secp384r1`. Never a 256-bit curve on its own.
+/// The groups an attested connection offers, in order: `SecP384r1MLKEM1024`,
+/// then `X25519MLKEM768`. Only hybrids: an attested connection's key exchange
+/// is never classical alone.
 pub fn attested_kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
-    vec![&SecP384r1MlKem1024, &X25519MlKem768, &ecdh::SECP384R1]
+    vec![&SecP384r1MlKem1024, &X25519MlKem768]
 }
 
 /// The process-default provider: `rustls-rustcrypto` with the hybrid groups
@@ -37,7 +38,8 @@ pub fn attested_kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
 pub fn provider() -> CryptoProvider {
     let mut kx_groups = attested_kx_groups();
     kx_groups.extend([
-        &ecdh::X25519_PLAIN as &dyn SupportedKxGroup,
+        &ecdh::SECP384R1 as &dyn SupportedKxGroup,
+        &ecdh::X25519_PLAIN,
         &ecdh::SECP256R1,
     ]);
     CryptoProvider {
