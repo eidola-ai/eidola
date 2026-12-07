@@ -1285,6 +1285,27 @@ async fn reading_bodies_is_bounded_by_the_preparation_slots() {
     drop(stalled);
 }
 
+/// A refusal that quotes the request is small however large what it quotes: an unknown
+/// field named by 31 MiB of text is refused with a message cut to `MAX_MESSAGE_BYTES`.
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_do_not_echo_large_input() {
+    let node = TestNode::start(&[]).await;
+    let mut body = request("hi", 1);
+    body[&"f".repeat(31 << 20)] = 1.into();
+    let response = node.chat(&body).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    let bytes = response.bytes().await.unwrap();
+    assert!(bytes.len() < 64 << 10, "{} bytes", bytes.len());
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid request body: unknown field"),
+        "{v}"
+    );
+}
+
 /// An upload that stalls past the body-read deadline gives its preparation slot back:
 /// with every slot held by a stalled upload, a complete request waits, and is served once
 /// the deadline has refused them.
