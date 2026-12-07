@@ -307,6 +307,44 @@ pub struct TierStats {
 
 type EntryId = u64;
 
+/// Hashes the keys of the cache's own maps: entry ids (a counter) and block hashes
+/// (digests under a salt no client knows), so no request can aim keys at one bucket and
+/// a flood-resistant hash buys nothing. A multiply-rotate over the key's words.
+#[derive(Clone, Copy, Default)]
+struct OwnKeys;
+
+impl std::hash::BuildHasher for OwnKeys {
+    type Hasher = OwnHasher;
+
+    fn build_hasher(&self) -> OwnHasher {
+        OwnHasher(0)
+    }
+}
+
+struct OwnHasher(u64);
+
+impl std::hash::Hasher for OwnHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// [`Pool::holder`] of a block no entry holds (entry ids start at 1).
 const NO_ENTRY: EntryId = 0;
 
@@ -450,8 +488,8 @@ pub struct KvManager {
     next_attachment: u64,
     policy: CachePolicy,
     pools: Vec<Pool>,
-    entries: HashMap<EntryId, Entry>,
-    map: HashMap<BlockHash, EntryId>,
+    entries: HashMap<EntryId, Entry, OwnKeys>,
+    map: HashMap<BlockHash, EntryId, OwnKeys>,
     lru: BTreeSet<(Millis, EntryId)>,
     next_entry: EntryId,
     seqs: HashMap<SeqId, SeqKv>,
@@ -513,8 +551,8 @@ impl KvManager {
                 .chain(spec.state.as_ref().map(|s| s.num_buffers))
                 .map(Pool::new)
                 .collect(),
-            entries: HashMap::new(),
-            map: HashMap::new(),
+            entries: HashMap::default(),
+            map: HashMap::default(),
             lru: BTreeSet::new(),
             next_entry: 1,
             seqs: HashMap::new(),
@@ -2179,13 +2217,14 @@ impl KvManager {
                 self.pools[p].refs[b as usize] = 1;
                 return Some(b);
             }
-            let victims = self.state_victims(p, false);
-            let &(_, _, first, _) = victims.first()?;
+            let victims = self.state_victim_keys(p, false);
+            let &(_, _, _, first, _) = victims.iter().min()?;
             let demoted = self.has_host_tier()
                 && victims
                     .iter()
-                    .find(|v| self.settled_state(p, v.3))
-                    .is_some_and(|v| self.demote_state(p, v.2));
+                    .filter(|v| self.settled_state(p, v.4))
+                    .min()
+                    .is_some_and(|v| self.demote_state(p, v.3));
             if !demoted {
                 self.detach_block(first, p);
                 self.stripped_states += 1;
@@ -2200,13 +2239,24 @@ impl KvManager {
     /// through the pool's holders, so the cost is the state pool's size and not the
     /// cache's: few entries hold a snapshot.
     fn state_victims(&self, p: usize, host: bool) -> Vec<(Millis, u8, EntryId, u32)> {
+        let mut keys = self.state_victim_keys(p, host);
+        keys.sort_unstable();
+        keys.into_iter()
+            .map(|(_, used, rank, eid, b)| (used, rank, eid, b))
+            .collect()
+    }
+
+    /// [`Self::state_victims`] unordered, each with its reclaim order's key first (whether
+    /// it is awaited): the first reclaimed is the least, so a caller after one victim
+    /// takes the minimum rather than sorting them all.
+    fn state_victim_keys(&self, p: usize, host: bool) -> Vec<(bool, Millis, u8, EntryId, u32)> {
         let pool = &self.pools[p];
         let holders = if host {
             &self.host[p].holder
         } else {
             &pool.holder
         };
-        let mut out: Vec<_> = holders
+        holders
             .iter()
             .enumerate()
             .skip(1)
@@ -2215,11 +2265,15 @@ impl KvManager {
             })
             .filter_map(|(b, &eid)| {
                 let e = &self.entries[&eid];
-                (e.shield == 0).then_some((e.state_used, e.state_rank, eid, b as u32))
+                (e.shield == 0).then_some((
+                    e.awaited > 0,
+                    e.state_used,
+                    e.state_rank,
+                    eid,
+                    b as u32,
+                ))
             })
-            .collect();
-        out.sort_unstable_by_key(|&v| (self.entries[&v.2].awaited > 0, v));
-        out
+            .collect()
     }
 
     /// Whether an idle snapshot is ciphertext on the device as the next step begins.
@@ -2258,7 +2312,7 @@ impl KvManager {
                 self.pending_host_zero.remove(&(p as u32, h));
                 return Some(h);
             }
-            let &(_, _, eid, _) = self.state_victims(p, true).first()?;
+            let &(_, _, _, eid, _) = self.state_victim_keys(p, true).iter().min()?;
             self.detach_block(eid, p);
             self.tier.host_drops += 1;
         }
@@ -3239,6 +3293,38 @@ mod tests {
         kv.check_invariants();
         assert_eq!(kv.entries[&regen].state_used, 50);
         assert_eq!(kv.entries[&regen].state_rank, RANK_REGENERATION);
+    }
+
+    /// The snapshot demoted to make room is the first settled one in reclaim order. Two
+    /// conversations each leave a settled snapshot, the first released earlier; a third
+    /// lineage's first boundary then needs a buffer, and the earlier snapshot moves to
+    /// the host tier while the later one stays on the device.
+    #[test]
+    fn the_least_recently_used_snapshot_is_demoted() {
+        let spec = crate::mock::with_host_tier(crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0), 8);
+        let p = spec.state_pool().unwrap() as usize;
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let a: Vec<u32> = (0..13).collect();
+        let b: Vec<u32> = (100..113).collect();
+        let mut held = Vec::new();
+        for (id, l, tokens, at) in [(1, lineage(1), &a, 10), (2, lineage(2), &b, 20)] {
+            kv.admit(id, l, true, &tokens[..12], 13, at);
+            assert!(kv.allocate(id, 12));
+            assert!(kv.reserve_state(id, 12));
+            kv.commit(id, 12, tokens, at);
+            held.push(*kv.seqs[&id].entries.last().expect("a snapshot's entry"));
+            kv.release(id, Release::Finish, at);
+            kv.take_pending();
+        }
+        let c: Vec<u32> = (200..206).collect();
+        kv.admit(3, lineage(3), true, &c, 6, 30);
+        assert!(kv.allocate(3, 5));
+        assert!(kv.reserve_state(3, 5));
+        kv.check_invariants();
+        assert_eq!(kv.tier_stats().demoted_blocks, 1);
+        let (older, newer) = (&kv.entries[&held[0]], &kv.entries[&held[1]]);
+        assert!(older.blocks[p] == NULL_STATE && older.host[p] != NULL_STATE);
+        assert!(newer.blocks[p] != NULL_STATE && newer.host[p] == NULL_STATE);
     }
 
     /// A waiting request's snapshot is reclaimed after every snapshot no request awaits.
