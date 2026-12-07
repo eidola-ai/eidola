@@ -665,8 +665,8 @@ fn no_table_is_rewritten_before_the_queue_drains() {
 }
 
 /// What reads the status word after a drafted step's tail: the next step's read-back,
-/// a step that grows the scratch (zeroing the old buffers) before its own, and the idle
-/// scrub.
+/// a step that grows the scratch (zeroing the old buffers, the status word's among them)
+/// before its own, and the idle scrub.
 #[derive(Clone, Copy, Debug)]
 enum NextRead {
     Step,
@@ -720,13 +720,16 @@ fn a_tail_error_is_reported_by_the_next_read() {
             let err = match next {
                 NextRead::Step => h.eng.step(h.now).map(drop),
                 NextRead::Growth => {
-                    h.submit(pair::request(
-                        2,
-                        rng.tokens(200, pair::VOCAB),
-                        SamplingParams::greedy(),
-                        2,
-                        CacheScope::Private,
-                    ));
+                    // Twenty more sampled rows: the read-back itself grows.
+                    for id in 2..22 {
+                        h.submit(pair::request(
+                            id,
+                            rng.tokens(11, pair::VOCAB),
+                            SamplingParams::greedy(),
+                            2,
+                            CacheScope::Private,
+                        ));
+                    }
                     h.eng.step(h.now).map(drop)
                 }
                 NextRead::Scrub => h.eng.flush().map(drop),
