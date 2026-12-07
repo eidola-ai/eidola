@@ -121,7 +121,7 @@ The printed `uri` contains no secret and is safe to persist as `EIDOLA_ATTESTANT
 
 Put the `spki` from Step 4 in `ecdsa_p384_spki` of your entry in `trusted_attestants` in `releases/trust/trust-constants.json`, beside the `ml_dsa_87_spki` from Step 7. `crates/eidola-app-core/build.rs` embeds that file at compile time, and clients reject any attestation not signed by both keys of one pinned entry.
 
-- **Adding a new attestant (or rotating an active key):** Append the new entry while **keeping** any currently active entries during the overlap window, then follow the two-release procedure in [`releases/README.md`](../../releases/README.md#rotating-an-attestant-key). Never delete an active entry in the same release that introduces its replacement.
+- **Rotating a key:** replace your entry's pair in the same release, as [`releases/README.md`](../../releases/README.md#rotating-an-attestant-key) describes. A new attestant appends an entry.
 
 If you kept `attestant-pub.pem` from Step 2, you can double-check the value offline without touching the device: its base64 body is the `spki`.
 
@@ -146,7 +146,7 @@ cargo run -p release-tool -- ml-dsa keygen --out ~/eidola-attestant.ml-dsa-87.js
 
 It asks for a passphrase twice (at least 16 characters), writes a new file readable only by you, and prints the `ml_dsa_87_spki` to pin beside the P-384 key. The file holds the public key in the clear and the key's 32-byte seed sealed with XChaCha20-Poly1305 under an Argon2id key (1 GiB, three passes) derived from the passphrase; the seal also covers the public key and the KDF parameters, so editing either makes the file unopenable rather than weaker. `cargo run -p release-tool -- ml-dsa public-key <file>` prints the public key again without the passphrase.
 
-Keep the file, and any backup of it, on hardware under your exclusive physical control: the attestation's `signing_freely` claim affirms that the signing keys are. The passphrase protects a copy that leaves that control; it is not a reason to let one.
+Keep the file, and any backup of it, only on devices under your exclusive physical control: the attestation's `signing_freely` claim affirms that both signing keys are. The passphrase protects a copy that leaves that control; it is not a reason to let one.
 
 ## Signing releases with the key
 

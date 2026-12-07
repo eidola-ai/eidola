@@ -95,12 +95,13 @@ The build fails on a malformed or unreachable policy. An empty `trusted_attestan
 
 ### Rotating an attestant key
 
-1. Generate the new pair. The P-384 key in a hardware-backed store: for a YubiKey, see [`docs/contributing/release-attestant-yubikey.md`](../docs/contributing/release-attestant-yubikey.md). The ML-DSA-87 key with `cargo run -p release-tool -- ml-dsa keygen --out <file>`.
-2. Read the two public keys. For a YubiKey, `cargo run -p release-tool -- pkcs11 list` prints the P-384 key's `spki` (no PIN); for other stores, `cosign public-key --key <key-ref>` and the base64 body of that PEM. `cargo run -p release-tool -- ml-dsa public-key <file>` prints `ml_dsa_87_spki` without the passphrase.
-3. Open a release PR that adds the pair to `trusted_attestants` in `releases/trust/trust-constants.json`. **Keep the old pair** during the overlap window so prior releases remain verifiable.
-4. Cut a release signed by the **current** attestant keys. The new client binary embeds both pairs.
-5. After the overlap window has passed, open another release PR removing the old pair. Sign with the new keys.
-6. *(Optional, informational.)* Keep [`trust/attestant-provenance/`](trust/attestant-provenance/README.md) in lockstep with the pinned set: commit the new P-384 key's hardware-provenance bundle (`release-tool provenance capture` for a YubiKey) in the **same PR that pins it** (step 3), and remove the old key's bundle in the **same PR that unpins it** (step 5). The retired key's evidence stays in git history; `release-tool provenance check` fails on a bundle left behind for an unpinned key.
+A rotation replaces an attestant's whole pair in one release. The old and new pairs are never pinned together: a client verifies each release only under the keys its installed version pins, so a retired pair left pinned could only go on signing.
+
+1. Generate the new pair: the P-384 key in hardware (for a YubiKey, see [`docs/contributing/release-attestant-yubikey.md`](../docs/contributing/release-attestant-yubikey.md)) and the ML-DSA-87 key with `cargo run -p release-tool -- ml-dsa keygen --out <file>`.
+2. Read the public keys. `cargo run -p release-tool -- pkcs11 list` prints a YubiKey's `spki`; for other stores, use the base64 body of `cosign public-key --key <key-ref>`. `cargo run -p release-tool -- ml-dsa public-key <file>` prints `ml_dsa_87_spki`.
+3. In a release PR, replace the old pair in `trusted_attestants` with the new one, and the old key's [provenance bundle](trust/attestant-provenance/README.md) with the new key's.
+4. Attest that release with the old pair. Clients install it as a checkpoint; every later release must carry the new pair's signatures.
+5. Once it is published, destroy the old keys.
 
 ### Rotating the CI signing workflow
 

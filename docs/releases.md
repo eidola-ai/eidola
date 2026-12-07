@@ -39,7 +39,7 @@ Each human attestation is a structured document containing specific, positive cl
 
 - **Build and code integrity.** The attestant personally reproduced `artifact-manifest.json` from the release commit on hardware under their exclusive physical control, confirmed that platform-signed installables (like the notarized macOS app) reconstruct cleanly from the reproducible unsigned build plus detached signatures, and personally inspected the full source diff since the previous release.
 - **Privacy commitments.** Based on that diff review, the release delivers the commitments in [Privacy guarantees](privacy-guarantees.md), does not weaken, narrow, or remove any guarantee that was in effect in the previous release, and contains no known backdoor, covert surveillance mechanism, or undisclosed data path.
-- **Freedom from compulsion.** The attestant is signing freely and of their own volition with a hardware key under their exclusive physical control — not under coercion, a gag order, or legal compulsion to weaken the release or misrepresent its properties.
+- **Freedom from compulsion.** The attestant is signing freely and of their own volition with signing keys held only on devices under their exclusive physical control — not under coercion, a gag order, or legal compulsion to weaken the release or misrepresent its properties.
 
 If a release ever needed to weaken a guarantee, an honest attestant could not sign truthfully; verification would break loudly and surface the discrepancy rather than slipping through silently.
 

@@ -28,7 +28,7 @@
       "statement": "I have not been threatened or coerced by any party to alter the content of this release, to falsify any claim in this attestation, or to conceal any material fact about the privacy or security properties of this release."
     },
     "signing_freely": {
-      "statement": "I am signing this attestation of my own volition, using a signing key whose private component exists only on hardware under my exclusive physical control."
+      "statement": "I am signing this attestation of my own volition, using signing keys whose private components exist only on devices under my exclusive physical control."
     },
     "manifest_reproduced": {
       "statement": "I have personally reproduced artifact-manifest.json (sha256 446faede06a77c8912259222020cfa5636438d50a616621ea344480b7eec257a) from git commit bb7773fafbaa90d40e7c7634ff7f690b54dd9be9 on hardware under my exclusive physical control, and confirmed bit-for-bit equality with the CI-produced manifest.",
