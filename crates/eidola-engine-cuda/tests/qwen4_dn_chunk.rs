@@ -15,7 +15,9 @@
 //!   chunk's row count) fails the check that shows it.
 //! - `chunked_recurrence_on_the_device`: the same on a device for the device's own image
 //!   and the family image, and the error of one TF32 product in place of three, beside
-//!   the serial recurrence's (`qwen4_dn_rec`). Skipped, saying so, without a device or
+//!   the serial recurrence's (`qwen4_dn_rec`). `EIDOLA_QWEN4_DEVICE_ONLY` narrows a run
+//!   to the parts it names (`bounds`, `rows`, `splits`, `batch`, `refusals`, `tf32`), as a
+//!   sanitizer's run does. Skipped, saying so, without a device or
 //!   `EIDOLA_ENGINE_KERNELS_DIR`.
 
 mod qwen4_common;
@@ -897,20 +899,40 @@ fn chunked_recurrence_on_the_device() {
         };
         assert_eq!(d.variants(), [FORM, TF32, FORM | RAW]);
         let label = format!("{arch:?}");
-        check_bounds(&mut d, FORM, &label).unwrap_or_else(|e| panic!("{label}: {e}"));
-        d.bufs.clear();
-        check_rows(&mut d, FORM).unwrap_or_else(|e| panic!("{label}: {e}"));
-        d.bufs.clear();
-        check_splits(&mut d, FORM, true).unwrap_or_else(|e| panic!("{label}: {e}"));
-        d.bufs.clear();
-        check_batch(&mut d, FORM).unwrap_or_else(|e| panic!("{label}: {e}"));
-        check_refusals(&mut d).unwrap_or_else(|e| panic!("{label}: {e}"));
-        d.bufs.clear();
-        // The measurement the three-product default rests on.
-        if let Err(e) = check_bounds(&mut d, TF32, &label) {
-            println!("{label}: one TF32 product: {e}");
+        let part = qwen4_common::device_part;
+        if part("bounds") {
+            check_bounds(&mut d, FORM, &label).unwrap_or_else(|e| panic!("{label}: {e}"));
+            d.bufs.clear();
         }
-        d.bufs.clear();
-        println!("{label}: the chunked recurrence holds its bounds and its invariances");
+        if part("rows") {
+            check_rows(&mut d, FORM).unwrap_or_else(|e| panic!("{label}: {e}"));
+            d.bufs.clear();
+        }
+        if part("splits") {
+            check_splits(&mut d, FORM, true).unwrap_or_else(|e| panic!("{label}: {e}"));
+            d.bufs.clear();
+        }
+        if part("batch") {
+            check_batch(&mut d, FORM).unwrap_or_else(|e| panic!("{label}: {e}"));
+            d.bufs.clear();
+        }
+        if part("refusals") {
+            check_refusals(&mut d).unwrap_or_else(|e| panic!("{label}: {e}"));
+            d.bufs.clear();
+        }
+        // The measurement the three-product default rests on.
+        if part("tf32") {
+            if let Err(e) = check_bounds(&mut d, TF32, &label) {
+                println!("{label}: one TF32 product: {e}");
+            }
+            d.bufs.clear();
+        }
+        let parts = ["bounds", "rows", "splits", "batch", "refusals", "tf32"];
+        if parts.iter().all(|p| part(p)) {
+            println!("{label}: the chunked recurrence holds its bounds and its invariances");
+        } else {
+            let ran: Vec<_> = parts.iter().filter(|p| part(p)).collect();
+            println!("{label}: the chunked recurrence holds its parts {ran:?}");
+        }
     }
 }
