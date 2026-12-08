@@ -1,0 +1,68 @@
+# Build-input mirror
+
+A release is built from a clean slate: tag builds use no layer cache and no binary cache, so every artifact a release attests comes from a fresh compile. That makes a release build fetch every one of its inputs from wherever it lives upstream — a tarball on a project's own web server, a base image on Docker Hub — and a release can fail for no better reason than one of those hosts being slow that hour. The build-input mirror removes that dependency: the inputs a release build reads are copied, ahead of time, into a store Eidola controls, and the release build reads them from there.
+
+## Trust model
+
+The mirror is an availability store, not a trusted one. Every input a release image is built from is already pinned in the source tree by its hash: a Containerfile `ADD` carries `--checksum=sha256:…`, and every base image is named `FROM …@sha256:…`. BuildKit verifies those hashes itself, whatever server the bytes came from. A mirror that served the wrong bytes could make a build fail, but it could not change what a successful build produces.
+
+The proxy in front of the mirror (`crates/eidola-input-mirror`) adds two checks of its own. It never serves or uploads digest-addressed content (an image manifest or layer) whose bytes do not hash to the digest it was asked for, and it never serves mirrored content that does not match the key it is stored under. Everything it uploads it has fetched itself, from the upstream named in the request.
+
+## Layout
+
+The mirror is a Cloudflare R2 bucket, read anonymously at `https://mirror.eidola.ai` and written through R2's S3 API:
+
+- `cache/sha256/<hex>` — content, keyed by its SHA-256.
+- `cache/url/<hex>` — for a URL, keyed by the SHA-256 of the URL as written, a pointer whose body is the SHA-256 of the content last fetched from it.
+- `release/…` — the same layout, reserved for the inputs of published releases.
+
+Reads try `release/` first, then `cache/`. The proxy only ever writes `cache/`.
+
+## The proxy
+
+`eidola-input-mirror serve` listens on `127.0.0.1` and offers BuildKit two interfaces:
+
+- `/http/<URL>` fetches a URL. Containerfiles write every `ADD` of a URL as `ADD --checksum=sha256:… ${FETCH}https://…`, with `ARG FETCH=""` in the same stage. With `FETCH` unset the build fetches each URL from its host exactly as written; CI sets it to the proxy's `http://127.0.0.1:5055/http/`. Images built either way are identical: the proxy serves the same bytes, without the `Last-Modified` and `ETag` headers that vary between servers, and none of the stages holding these `ADD`s is a final image stage. `scripts/check-containerfile-fetch.py` (run by `just check` and in CI) fails on any URL `ADD` that is not pinned or does not take the prefix.
+- `/v2/…` is the OCI pull API, configured in BuildKit as a mirror of `docker.io`. Manifests and blobs requested by digest are served from the mirror, or fetched from Docker Hub's registry (with its anonymous token flow), verified, served and stored. A manifest requested by tag is passed through from Docker Hub and never stored: tags move, and nothing a release builds is named by tag alone.
+
+It runs in one of three modes:
+
+- **read-write** — a miss is fetched upstream, verified, served and uploaded to `cache/`.
+- **read-through** — a miss is fetched upstream and served; nothing is ever written. Read-write without write credentials falls back to this, with a warning.
+- **mirror-only** — upstream is never contacted; a miss is an error.
+
+Content named by digest is looked up in the mirror first. A URL is fetched upstream first and the mirror is only its fallback, so the URL's pointer always follows its current content: a URL whose content changed, and whose `ADD` checksum was updated to match, never gets the old bytes back from the mirror.
+
+Every request's outcome is appended to a JSON-lines record: what was served and from where, every miss, every upload. The record matters most in mirror-only mode, because BuildKit treats a registry mirror as optional: when the proxy cannot serve an image, BuildKit quietly fetches it from Docker Hub itself and the build succeeds. `eidola-input-mirror check` reads the record and fails a mirror-only run that missed anything.
+
+## In CI
+
+Every job of `artifacts.yml` that builds images, and the mobile bundle's reproducibility workflows, builds the proxy, starts it before BuildKit, routes `docker.io` pulls and Containerfile `ADD`s through it, and afterwards checks and uploads its record. The proxy is a build tool, not a release input: it is compiled in the job from its crates on crates.io, as `Cargo.lock` pins them, and nothing it does can change an artifact's bytes.
+
+- **Tags (`v*`) run mirror-only.** A release build fetches no image input from upstream, and the job fails if it tried.
+- **Pushes to `main` run read-write**, holding the write credentials of the `mirror-write` environment, which only `main` may use. They also build without any layer cache, exactly as a tag does. A push to `main` is therefore a full rehearsal of the release that may follow it: it fetches every input the tag will need, and so fills the mirror before the tag replays it.
+- **Everything else** (pull requests, forks, the scheduled checks) runs read-through: the mirror is a fallback, never written.
+
+## What is mirrored
+
+The mirror covers the image builds' own inputs: every Containerfile `ADD` of a URL (source tarballs, patches, the `wasm-bindgen` crate) and every base image BuildKit pulls from Docker Hub.
+
+These inputs of a release are not yet mirrored:
+
+- crates from crates.io (`cargo fetch` inside the image builds, and the proxy's own build);
+- Nix inputs: sources and `cache.nixos.org`, the Nix installer, and the CUDA toolkit the GPU kernel image builds from;
+- the Android SDK and build tools;
+- the Tinfoil confidential-VM images and manifests the enclave measurements are computed from;
+- images the runner's Docker daemon pulls outside BuildKit, such as the BuildKit image itself and the QEMU emulator.
+
+Two parts of the design are not yet in place: copying a release's inputs into `release/` (the record's `served` events name every input's digest and URL, which is what that step needs), and the lifecycle rule that expires unused objects from `cache/`.
+
+## Running it locally
+
+```sh
+cargo build --release -p eidola-input-mirror
+target/release/eidola-input-mirror serve --mode read-through --record /tmp/mirror.jsonl
+FETCH=http://127.0.0.1:5055/http/ docker buildx bake …
+```
+
+`--store-dir DIR` keeps the mirror in a local directory instead of R2 (writable in read-write mode). A `docker-container` builder reaches a proxy on the host at `host.docker.internal` on Docker Desktop, or at `127.0.0.1` when created with `--driver-opt network=host`; to send its `docker.io` pulls through the proxy, create it with a BuildKit configuration naming the proxy as a `docker.io` mirror, as `artifacts.yml` does.
