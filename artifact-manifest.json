@@ -1,59 +1,59 @@
 {
   "artifacts": {
     "eidola-billing-worker": {
-      "digest": "sha256:6a04577bcc4f100b929b3717256492928519e0ff14ec8eb61261f79d7db59c1d",
+      "digest": "sha256:d8907404eb0c5bdbe8c82b6bba4acab51d023ea5877e2ae070791770b165529e",
       "platform": "linux/amd64",
       "type": "oci"
     },
     "eidola-cli": {
-      "digest": "sha256:008d492b038f4b3dfb7e7f29f09788c400a58dde2acd5d1003c16d72f5af739e",
+      "digest": "sha256:18892bdfe334a7051dbb741c059ad1207ab3b752a7a77b12e7d8484d6e60b379",
       "platform": "linux/amd64",
       "type": "oci"
     },
     "eidola-cli-linux-static-amd64": {
       "platform": "linux/amd64",
-      "sha256": "sha256:170e3b2e00cc6eea91c187428e0e10a5d23a33570fb12ee50273b7363afb77c9",
+      "sha256": "sha256:83fbb7d2d6e752a89a647c7313fbfd146089147bbac10918d651d21af6ed3ace",
       "type": "file"
     },
     "eidola-cli-linux-static-arm64": {
       "platform": "linux/arm64",
-      "sha256": "sha256:3436c77e1dd3c8fc66d125dc401ccc479b5c5d23963d656b5c7a762a0a472f94",
+      "sha256": "sha256:7bde7e65a840627c60c571622dd1867d590bc3fea3a569b36276c3c0b05e18ba",
       "type": "file"
     },
     "eidola-gui-linux-deb-amd64": {
       "platform": "linux/amd64",
-      "sha256": "sha256:b9ed77237aa6e33238b60628c74b2f04ccd6a92876a8eb74d05b8602dab57274",
+      "sha256": "sha256:109d77362f6ca1cd1d8e9c33ab712e87b6506f8c18daa0816fbd5bf76fc147b2",
       "type": "file"
     },
     "eidola-gui-linux-deb-arm64": {
       "platform": "linux/arm64",
-      "sha256": "sha256:2eaca353f1a9a33cec63953b21f38b8c1a26d49d260a0425826190ebb67c75bf",
+      "sha256": "sha256:aa7f5b369fd338a7fcaf93032b15acc04d76499b1d0c94d7ee8cccbe137081b3",
       "type": "file"
     },
     "eidola-gui-linux-nix-amd64": {
-      "archiveSha256": "sha256:03c960df01ae01b1026be718c56915f5dd30c93de691db801ba4c0a6f71f752c",
-      "narHash": "sha256-n6HLho/yxEnikW633Y/hn0lbC7M82Vyhgl9Gh/3k4WI=",
+      "archiveSha256": "sha256:db4e352ee5919411663019912fac9ff0eef46e640e6a47b8307a79323a502897",
+      "narHash": "sha256-1B6TDwtyhBSCxpyIJ72mEhm2fslqn/1L5S2qmoVpOlw=",
       "platform": "linux/amd64",
       "type": "nix"
     },
     "eidola-gui-macos-universal": {
-      "archiveSha256": "sha256:77b13bba26583223816c90de2f556e73e4c118baa560e7aa74566fce581e3c4a",
-      "narHash": "sha256-iE4RGva0mm0IneQi4HSxOdAsi/2PliXwQkI51ztoCUI=",
+      "archiveSha256": "sha256:2b45ba7c260980c0804671e45a2ff4d890ad88c198579cdcdd27f51f2b0d140e",
+      "narHash": "sha256-UIhEEif2bI5TK2fpl7RvJ6MAbwde3cGb7wrUhNVAx74=",
       "platform": "darwin/universal",
       "type": "nix"
     },
     "eidola-gui-macos-universal-zip": {
       "platform": "darwin/universal",
-      "sha256": "sha256:fa5c5214c9213573f67bc170b72554d4ef3436db6b11265bfd1ea7a0cfceca6a",
+      "sha256": "sha256:8996949c0840bf9c05a4d86c525fa4da7d3e37b56348c0c6ba2abcac24051a66",
       "type": "file"
     },
     "eidola-mobile-android-apk": {
       "platform": "android/universal",
-      "sha256": "sha256:4bcdc784dd00306d79c383cf38e115f90a78f6c2b5a39648ea204b6a6641dc4f",
+      "sha256": "sha256:fa65a49ac6cf6668cb736702fabce1067713f3d65be42598b0f84e93b310015d",
       "type": "file"
     },
     "eidola-mobile-bundle": {
-      "digest": "sha256:0cb7303bc116e8d8b083ce85ae7eb3ec437e54255392ea3639bb202eed9cd741",
+      "digest": "sha256:ac6beb96f278004d53413f7f818b922faf85a462f62860966fd5597a83b53981",
       "files": [
         {
           "path": "app.css",
@@ -67,13 +67,13 @@
         },
         {
           "path": "eidola_mobile.js",
-          "sha256": "sha256:b9f154131d9a7d85b10375fc8d115167e2b704e2f0972c1d82bec6b6559ebd92",
+          "sha256": "sha256:7a5e0fe369f19c5143531a56ff8dac8103be2aa403721c7931c0e000d469712d",
           "size": 170346
         },
         {
           "path": "eidola_mobile_bg.wasm",
-          "sha256": "sha256:755cf4099a837b8d00a9480e12de26973af7d0de07dd9a16e4841cb7f4931ad3",
-          "size": 41588753
+          "sha256": "sha256:171be6b6b789682dda71fffb44af61563451ea320da57c396e8667523f569a70",
+          "size": 41942765
         },
         {
           "path": "index.html",
@@ -82,8 +82,8 @@
         },
         {
           "path": "licences.json",
-          "sha256": "sha256:945475c87a0bdf52c0232f13c4d8a1e478cf2b74b69912f727249c92122dca78",
-          "size": 972849
+          "sha256": "sha256:7a7799ae26a24879fec8c9c482abdba4a2619daedc24644c230f78ea508736dd",
+          "size": 990012
         },
         {
           "path": "snippets/eidola-mobile-bb50b38d3eef0824/js/bridge.js",
@@ -102,7 +102,7 @@
         }
       ],
       "platform": "webview/wasm32",
-      "sha256": "sha256:5ce1490e4d355167bcf30a158d05e1712318948c6aaf5f5c3adf3835da7f86d7",
+      "sha256": "sha256:9bd17888c316cb9c63d50e07e81e4b5de33cf4329dbd18e1d9a66957c95362f5",
       "type": "bundle"
     },
     "eidola-postgres": {
@@ -111,17 +111,17 @@
       "type": "oci"
     },
     "eidola-server": {
-      "digest": "sha256:028f7c4eae10692c4237988e9fa2f9fbffc76ee1807da7f6bc8d9c6f502adc14",
+      "digest": "sha256:f58c48f773c9e1d231cd42039e8f0f502b265d71b46bbc362c7f6ef36bb36138",
       "platform": "linux/amd64",
       "type": "oci"
     },
     "eidola-server-accounts": {
-      "digest": "sha256:949837a3f845b75722840eaa0c21ae6302503ae00392d90bcbc358126a6b2da5",
+      "digest": "sha256:34b3b4be7214219f20f4d4ad29f9bc2ee3ffc882f7a50862cdeebd5717ae2c14",
       "platform": "linux/amd64",
       "type": "oci"
     },
     "eidola-server-engine": {
-      "digest": "sha256:ce4c9cafffbaf0d06ac30977980231e845c975cd83c565b3a6acff83028b8a8f",
+      "digest": "sha256:7730c038691675538e5654979690b815322bd89c01e88663e3234e596d894876",
       "platform": "linux/amd64",
       "type": "oci"
     }
@@ -131,12 +131,12 @@
     "igvm_sha256": "42fff5214bf3efb3916d79eb7d4aaa6dc0fb29d66c756329b3f8244d553d78d6",
     "sev_snp": {
       "guest_policy": "0x30133",
-      "host_data": "3c5beb8fd42eb75cb2827ddc00bb62297b864dc056303bbdc1677452a4cd7ed4",
+      "host_data": "d0020574f5167a0950e87be851a1f583211ff8a3cda9cf5997b7666fc2dcfe2a",
       "measurement": "34980d382ad1235b0d5a6a2da6c99d384c787445e9436f46dc348ce4f62a001e551c073acd691c6926da0b70c20202a7"
     }
   },
   "previous_release": null,
-  "privacy_guarantees_sha256": "2436d537408d8f569f5e93b42803e06748c8b2e63faba4c2f3303df746b3ea70",
+  "privacy_guarantees_sha256": "22073006b5387505a0dc805231065f313b938d13ec9e9693f5a4d861301fbd4e",
   "schema_version": 7,
-  "update_policy_sha256": "102b624d40963bb4da102a5d59d18a8c825b3420bc57a9168fc5e7784e2a0cc8"
+  "update_policy_sha256": "1ae11976dd1df13044e2326238de5a15b1085d385174ebcbb01af601ff27be36"
 }
