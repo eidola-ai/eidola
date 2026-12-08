@@ -232,6 +232,12 @@ impl<S: Store> Running<S> {
             .unwrap()
     }
 
+    /// Records the clean shutdown a serving proxy would, and checks the record.
+    fn check(&self) -> anyhow::Result<Summary> {
+        self.proxy.stopped();
+        eidola_input_mirror::record::check(&self.record)
+    }
+
     fn events(&self) -> Vec<Event> {
         std::fs::read_to_string(&self.record)
             .unwrap()
@@ -330,7 +336,7 @@ async fn http_read_write_fills_the_mirror_and_mirror_only_replays_it() {
         &mo.events()[1],
         Event::Served { source: Source::Mirror, key, .. } if *key == format!("cache/sha256/{hex}")
     ));
-    eidola_input_mirror::record::check(&mo.record).unwrap();
+    mo.check().unwrap();
 }
 
 #[tokio::test]
@@ -415,7 +421,7 @@ async fn http_read_through_falls_back_to_the_mirror_and_never_writes() {
     rt.proxy.drain().await;
 
     assert_eq!(keys(mirror.path()), before);
-    let summary = eidola_input_mirror::record::check(&rt.record).unwrap();
+    let summary = rt.check().unwrap();
     assert_eq!(
         (
             summary.from_upstream,
@@ -442,7 +448,7 @@ async fn http_mirror_only_miss_fails_the_check() {
     assert_eq!(response.status(), 404);
     assert_eq!(files.hits.load(Ordering::SeqCst), 0);
     assert!(matches!(&mo.events()[1], Event::Miss { .. }));
-    let error = eidola_input_mirror::record::check(&mo.record).unwrap_err();
+    let error = mo.check().unwrap_err();
     assert!(error.to_string().contains("not in the mirror"), "{error}");
 }
 
@@ -647,7 +653,7 @@ async fn oci_read_write_fills_the_mirror_and_mirror_only_replays_it() {
         ))
         .await;
     assert_eq!(layer.bytes().await.unwrap(), img.layer);
-    let summary = eidola_input_mirror::record::check(&mo.record).unwrap();
+    let summary = mo.check().unwrap();
     assert_eq!((summary.from_mirror, summary.misses.len()), (3, 0));
 }
 
@@ -699,7 +705,7 @@ async fn oci_corrupt_mirror_content_falls_back_upstream_or_misses() {
     )
     .await;
     assert_eq!(mo.get(&path).await.status(), 404);
-    assert!(eidola_input_mirror::record::check(&mo.record).is_err());
+    assert!(mo.check().is_err());
 }
 
 #[tokio::test]
@@ -731,7 +737,7 @@ async fn oci_tags_pass_through_unstored_except_in_mirror_only() {
     )
     .await;
     assert_eq!(mo.get("/v2/library/rust/manifests/v1").await.status(), 404);
-    assert!(eidola_input_mirror::record::check(&mo.record).is_err());
+    assert!(mo.check().is_err());
 }
 
 #[tokio::test]

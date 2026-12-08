@@ -6,7 +6,8 @@
 #                           127.0.0.1:$INPUT_MIRROR_PORT and wait until it
 #                           answers
 #   input-mirror.sh stop    stop it (pending uploads finish first) and check
-#                           its record: a mirror-only run fails on any miss
+#                           its record: any run fails if the proxy did not
+#                           stop cleanly, a mirror-only run also on any miss
 #
 # The binary is built beforehand, in a step that holds no mirror credential
 # (`cargo build --locked --release -p eidola-input-mirror`).
@@ -69,12 +70,16 @@ start() {
 }
 
 stop() {
-  local pid
+  local pid failed
   if [[ ! -f "$dir/pid" ]]; then
     echo "::error::the input mirror proxy was not started"
     exit 1
   fi
   pid="$(cat "$dir/pid")"
+  # A proxy that is gone before it is asked to stop died during the build,
+  # and BuildKit pulled from docker.io unrecorded from then on: fatal. The
+  # check below fails too, on a record without its clean-shutdown event.
+  failed=0
   if kill -TERM "$pid" 2>/dev/null; then
     # Uploads finish before it exits; a layer can take a while.
     for _ in $(seq 1 900); do
@@ -82,19 +87,22 @@ stop() {
       sleep 1
     done
     if kill -0 "$pid" 2>/dev/null; then
-      echo "::warning::the input mirror proxy did not stop within 15 minutes"
+      echo "::error::the input mirror proxy did not stop within 15 minutes"
       kill -KILL "$pid" 2>/dev/null || true
+      failed=1
     fi
   else
-    echo "::warning::the input mirror proxy had already exited"
+    echo "::error::the input mirror proxy exited before the build finished"
+    failed=1
   fi
   echo "::group::input mirror log"
   cat "$dir/proxy.log"
   echo "::endgroup::"
   if ! "$dir/eidola-input-mirror" check --record "$dir/record.jsonl"; then
-    echo "::error::a mirror-only build fetched inputs the mirror does not hold (see the misses above and the input-mirror record artifact)"
+    echo "::error::the input mirror record fails its check: the proxy did not run to a clean stop, or a mirror-only build fetched inputs the mirror does not hold (see above and the input-mirror record artifact)"
     exit 1
   fi
+  exit "$failed"
 }
 
 case "${1:-}" in

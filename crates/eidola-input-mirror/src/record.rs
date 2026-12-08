@@ -50,6 +50,10 @@ pub enum Event {
     Uploaded { key: String },
     /// An object the mirror refused or could not be reached for.
     UploadFailed { key: String, error: String },
+    /// The proxy shut down cleanly, every upload finished. A record without
+    /// it is incomplete: the proxy died while the build may have gone on
+    /// without it.
+    Stopped,
 }
 
 /// Appends events to the record file.
@@ -88,6 +92,7 @@ pub struct Summary {
     pub uploaded: usize,
     pub misses: Vec<(String, String)>,
     pub upload_failures: Vec<(String, String)>,
+    pub stopped: bool,
 }
 
 impl Summary {
@@ -115,6 +120,7 @@ impl Summary {
                 Event::Miss { request, reason } => summary.misses.push((request, reason)),
                 Event::Uploaded { .. } => summary.uploaded += 1,
                 Event::UploadFailed { key, error } => summary.upload_failures.push((key, error)),
+                Event::Stopped => summary.stopped = true,
             }
         }
         Ok(summary)
@@ -122,8 +128,9 @@ impl Summary {
 }
 
 /// Reads the record at `path`, prints a summary to stderr, and fails if the
-/// proxy ran mirror-only and missed anything (or the record does not say how
-/// it ran).
+/// proxy ran mirror-only and missed anything, or if the record does not show
+/// the proxy starting and shutting down cleanly: a proxy that died partway
+/// leaves BuildKit pulling from docker.io unrecorded.
 pub fn check(path: &Path) -> anyhow::Result<Summary> {
     let summary = Summary::read(path)?;
     let Some(mode) = summary.mode else {
@@ -150,6 +157,12 @@ pub fn check(path: &Path) -> anyhow::Result<Summary> {
     for (request, reason) in &summary.misses {
         eprintln!("miss: {request}: {reason}");
     }
+    if !summary.stopped {
+        anyhow::bail!(
+            "{} records no clean shutdown: the proxy stopped early, and what the build fetched after that is unknown",
+            path.display()
+        );
+    }
     if mode == Mode::MirrorOnly && !summary.misses.is_empty() {
         anyhow::bail!(
             "{} inputs were not in the mirror; a mirror-only build may fetch nothing upstream",
@@ -157,4 +170,69 @@ pub fn check(path: &Path) -> anyhow::Result<Summary> {
         );
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(events: &[Event]) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let recorder = Recorder::create(file.path()).unwrap();
+        for event in events {
+            recorder.record(event);
+        }
+        file
+    }
+
+    fn started(mode: Mode) -> Event {
+        Event::Started {
+            mode,
+            requested: mode,
+        }
+    }
+
+    fn miss() -> Event {
+        Event::Miss {
+            request: "/v2/stagex/core-make/blobs/sha256:00".into(),
+            reason: "not in the mirror".into(),
+        }
+    }
+
+    #[test]
+    fn a_clean_record_passes_in_every_mode() {
+        for mode in [Mode::ReadWrite, Mode::ReadThrough, Mode::MirrorOnly] {
+            let file = record(&[started(mode), Event::Stopped]);
+            assert!(check(file.path()).is_ok(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn misses_fail_only_mirror_only() {
+        for mode in [Mode::ReadWrite, Mode::ReadThrough] {
+            let file = record(&[started(mode), miss(), Event::Stopped]);
+            assert!(check(file.path()).is_ok(), "{mode}");
+        }
+        let file = record(&[started(Mode::MirrorOnly), miss(), Event::Stopped]);
+        let error = check(file.path()).unwrap_err().to_string();
+        assert!(error.contains("not in the mirror"), "{error}");
+    }
+
+    #[test]
+    fn a_record_without_a_clean_shutdown_fails() {
+        for mode in [Mode::ReadWrite, Mode::ReadThrough, Mode::MirrorOnly] {
+            let file = record(&[started(mode)]);
+            let error = check(file.path()).unwrap_err().to_string();
+            assert!(error.contains("no clean shutdown"), "{mode}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_record_without_a_start_or_at_all_fails() {
+        let file = record(&[Event::Stopped]);
+        assert!(check(file.path()).is_err());
+        let file = record(&[]);
+        assert!(check(file.path()).is_err());
+        assert!(check(Path::new("/nonexistent/record.jsonl")).is_err());
+    }
 }

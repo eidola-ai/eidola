@@ -116,6 +116,12 @@ impl<S: Store> Proxy<S> {
         self.uploads.wait().await;
     }
 
+    /// Records a clean shutdown; call once serving has stopped and
+    /// [`Proxy::drain`] has returned.
+    pub fn stopped(&self) {
+        self.record(Event::Stopped);
+    }
+
     fn record(&self, event: Event) {
         self.recorder.record(&event);
     }

@@ -33,7 +33,7 @@ It runs in one of three modes:
 
 Content named by digest is looked up in the mirror first. A URL is fetched upstream first and the mirror is only its fallback, so the URL's pointer always follows its current content: a URL whose content changed, and whose `ADD` checksum was updated to match, never gets the old bytes back from the mirror.
 
-Every request's outcome is appended to a JSON-lines record: what was served and from where, every miss, every upload. The record matters most in mirror-only mode, because BuildKit treats a registry mirror as optional: when the proxy cannot serve an image, BuildKit quietly fetches it from Docker Hub itself and the build succeeds. `eidola-input-mirror check` reads the record and fails a mirror-only run that missed anything.
+Every request's outcome is appended to a JSON-lines record: what was served and from where, every miss, every upload. The record matters most in mirror-only mode, because BuildKit treats a registry mirror as optional: when the proxy cannot serve an image, BuildKit quietly fetches it from Docker Hub itself and the build succeeds. `eidola-input-mirror check` reads the record and fails a mirror-only run that missed anything, and any run whose proxy did not stop cleanly: a proxy that died partway leaves BuildKit pulling from Docker Hub unrecorded.
 
 ## In CI
 
