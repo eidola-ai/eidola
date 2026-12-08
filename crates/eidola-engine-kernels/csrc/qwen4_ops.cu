@@ -10,9 +10,11 @@
 //
 // Grids (x, y):
 //
-// - `eidola_qwen4_ngram_gather`, `eidola_qwen4_ngram_inject`,
-//   `eidola_qwen4_mix_act`, `eidola_qwen4_mix_out`: (⌈width / 256⌉, rows), a
-//   thread an element.
+// - `eidola_qwen4_ngram_gather`, `eidola_qwen4_ngram_inject`:
+//   (⌈width / 256⌉, rows), a thread an element.
+// - `eidola_qwen4_mix_act`: ⌈rows · (rank + inject) / 256⌉, flattened
+//   elements; the retained entry uses (⌈width / 256⌉, rows).
+// - `eidola_qwen4_mix_out`: (⌈hidden / 1024⌉, rows), four elements a thread.
 // - `eidola_qwen4_ngram_gate`, `eidola_qwen4_mix_in`: (streams, rows), a block
 //   a stream of a row.
 // - `eidola_qwen4_mix_in_rows`: ⌈rows · streams / 8⌉, a half-warp a (row,
@@ -90,7 +92,7 @@ extern "C" __global__ void __launch_bounds__(q4k::kVecThreads)
     eidola_qwen4_mix_in_vec(const __grid_constant__ Qw4MixInParams p) {
   q4k::pdl_enter();
   __shared__ q4k::VecShared sh;
-  q4k::mix_in_vec(p, blockIdx.x, ds::Par{}, sh);
+  q4k::mix_in_vec<true>(p, blockIdx.x, ds::Par{}, sh);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_mix_in_vec, q4k::kVecThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MixInParams));
@@ -98,7 +100,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_mix_in_vec, q4k::kVecThreads, 1, 1, 0, 1, 1, 1,
 extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
     eidola_qwen4_mix_act(const __grid_constant__ Qw4MixActParams p) {
   q4k::pdl_enter();
-  q4k::mix_act_thread<false>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+  q4k::mix_act_flat_thread<false>(p, blockIdx.x, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_mix_act, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MixActParams));
@@ -106,7 +108,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_mix_act, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
 extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
     eidola_qwen4_mix_act_fast(const __grid_constant__ Qw4MixActParams p) {
   q4k::pdl_enter();
-  q4k::mix_act_thread<true>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+  q4k::mix_act_flat_thread<true>(p, blockIdx.x, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_mix_act_fast, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MixActParams));
@@ -114,7 +116,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_mix_act_fast, q4k::kElementThreads, 1, 1, 0, 1, 
 extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
     eidola_qwen4_mix_out(const __grid_constant__ Qw4MixOutParams p) {
   q4k::pdl_enter();
-  q4k::mix_out_thread<false>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+  q4k::mix_out_vec_thread<false, 4, 4>(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_mix_out, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MixOutParams));
@@ -122,7 +124,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_mix_out, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
 extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
     eidola_qwen4_mix_out_fast(const __grid_constant__ Qw4MixOutParams p) {
   q4k::pdl_enter();
-  q4k::mix_out_thread<true>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+  q4k::mix_out_vec_thread<true, 4, 4>(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_mix_out_fast, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MixOutParams));
@@ -162,3 +164,69 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
 }
 EIDOLA_KERNEL_META(eidola_qwen4_dn_widen, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4DnWidenParams));
+
+// The per-thread factor form is retained for bytewise device comparisons.
+extern "C" __global__ void __launch_bounds__(q4k::kVecThreads)
+    eidola_qwen4_mix_in_vec_reference(const __grid_constant__ Qw4MixInParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::VecShared sh;
+  q4k::mix_in_vec(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_in_vec_reference, q4k::kVecThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixInParams));
+
+// One element per thread, retained for bytewise device comparisons.
+extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
+    eidola_qwen4_mix_out_reference(const __grid_constant__ Qw4MixOutParams p) {
+  q4k::pdl_enter();
+  q4k::mix_out_thread<false>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_out_reference, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixOutParams));
+
+// One element per thread, retained for bytewise device comparisons.
+extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
+    eidola_qwen4_mix_out_fast_reference(const __grid_constant__ Qw4MixOutParams p) {
+  q4k::pdl_enter();
+  q4k::mix_out_thread<true>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_out_fast_reference, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixOutParams));
+
+// The released row geometry uses half-sized blocks and shared rows.
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_mix_in_model(const __grid_constant__ Qw4MixInParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::VecSharedShape<2048> sh;
+  q4k::mix_in_vec<true, 2048, 4, 256>(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_in_model, 256, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixInParams));
+
+// Smaller blocks increase the resident row count for large batches.
+extern "C" __global__ void __launch_bounds__(128)
+    eidola_qwen4_mix_in_model_large(const __grid_constant__ Qw4MixInParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::VecSharedShape<2048> sh;
+  q4k::mix_in_vec<true, 2048, 4, 128>(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_in_model_large, 128, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixInParams));
+
+// The per-row activation grid, retained for device bit comparisons.
+extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
+    eidola_qwen4_mix_act_reference(const __grid_constant__ Qw4MixActParams p) {
+  q4k::pdl_enter();
+  q4k::mix_act_thread<false>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_act_reference, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixActParams));
+
+// The per-row activation grid, retained for device bit comparisons.
+extern "C" __global__ void __launch_bounds__(q4k::kElementThreads)
+    eidola_qwen4_mix_act_fast_reference(const __grid_constant__ Qw4MixActParams p) {
+  q4k::pdl_enter();
+  q4k::mix_act_thread<true>(p, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_mix_act_fast_reference, q4k::kElementThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MixActParams));

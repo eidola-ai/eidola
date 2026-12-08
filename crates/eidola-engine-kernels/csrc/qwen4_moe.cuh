@@ -582,32 +582,34 @@ DS_DEV void moe_finalize_rows(const Qw4MoeFinalizeParams& p, uint32_t row, const
 
 // ---- the block output's sum and the next norm, a block a row, eight elements a thread ----
 
-struct FinalizeVecShared {
+template <uint32_t kHidden = QW4_HIDDEN_MAX>
+struct FinalizeVecSharedShape {
   uint64_t yoff[QW4_TOP_K_MAX];
   uint32_t ok[QW4_TOP_K_MAX];
   float w[QW4_TOP_K_MAX];
   float sigma;
   float beta[QW4_STREAMS_MAX];
-  VecShared v;
+  VecSharedShape<kHidden> v;
 };
+using FinalizeVecShared = FinalizeVecSharedShape<>;
 static_assert(QW4_TOP_K_MAX + 1 + QW4_STREAMS_MAX <= kVecThreads, "a table entry a thread");
 
 // `moe_finalize_block`'s bits for every stream of row `row`, a block of `kVecThreads`
 // (`vec_combine_norm`): the pair table, then a piece of the block output a thread, its
 // ranks' pieces of the experts' outputs read at once, each element
 // `bf16(bf16(Σ_j bf16(y_j · w_j)) + bf16(σ · z))` as `finalize_gather`'s.
-template <class P>
-DS_DEV void moe_finalize_vec(const Qw4MoeFinalizeParams& p, uint32_t row, const P& par,
-                             FinalizeVecShared& sh) {
-  const uint32_t n = p.hidden;
-  const uint32_t k = p.top_k;
+template <bool kSharedFactor = false, uint32_t kTop = QW4_TOP_K_MAX, uint32_t kHidden = 0,
+          uint32_t kStreams = 0, uint32_t kThreads = kVecThreads, class P, class Sh>
+DS_DEV void moe_finalize_vec(const Qw4MoeFinalizeParams& p, uint32_t row, const P& par, Sh& sh) {
+  const uint32_t n = kHidden == 0 ? p.hidden : kHidden;
+  const uint32_t k = kTop == QW4_TOP_K_MAX ? p.top_k : kTop;
   const bool normed = p.hn != nullptr;
   par.run([&](uint32_t t) { finalize_table(p, row, t, sh); });
   VecRow r;
   r.h = p.h + static_cast<uint64_t>(row) * p.h_stride;
   r.norm = p.norm;
   r.hn = normed ? p.hn + static_cast<uint64_t>(row) * p.hn_stride : nullptr;
-  r.streams = p.streams;
+  r.streams = kStreams == 0 ? p.streams : kStreams;
   r.n = n;
   r.eps = p.eps;
   r.combine = true;
@@ -616,18 +618,18 @@ DS_DEV void moe_finalize_vec(const Qw4MoeFinalizeParams& p, uint32_t row, const 
            vec_aligned(p.z) &&
            (!normed || (p.hn_stride % kVecPiece == 0 && vec_aligned(p.hn) && vec_aligned(p.norm)));
   const uint16_t* z = p.z + static_cast<uint64_t>(row) * p.z_stride;
-  vec_combine_norm(
+  vec_combine_norm<kSharedFactor, kThreads>(
       r, par, sh.v, [&](uint32_t s) { return sh.beta[s]; },
       [&](uint32_t e0, uint32_t valid) {
         const qwk::Bf16x8 zv = vec_load(z + e0, valid, r.wide);
-        qwk::Bf16x8 yv[QW4_TOP_K_MAX] = {};
-        for (uint32_t j = 0; j < QW4_TOP_K_MAX; ++j) {
+        qwk::Bf16x8 yv[kTop] = {};
+        for (uint32_t j = 0; j < kTop; ++j) {
           if (j < k && sh.ok[j] != 0) yv[j] = vec_load(p.y + sh.yoff[j] + e0, valid, r.wide);
         }
         qwk::Bf16x8 out{{0u, 0u, 0u, 0u}};
         for (uint32_t e = 0; e < valid; ++e) {
-          float terms[QW4_TOP_K_MAX];
-          for (uint32_t j = 0; j < QW4_TOP_K_MAX; ++j) {
+          float terms[QW4_TOP_K_MAX] = {};
+          for (uint32_t j = 0; j < kTop; ++j) {
             const float y = sh.ok[j] != 0 ? value(qwk::elem8(yv[j], e)) : 0.0f;
             terms[j] = j < k ? round_bf16(y * sh.w[j]) : 0.0f;
           }

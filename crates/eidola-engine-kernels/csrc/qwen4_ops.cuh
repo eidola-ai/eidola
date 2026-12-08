@@ -589,28 +589,28 @@ DS_DEV void mix_in_rows(const Qw4MixInParams& p, uint64_t item0, const P& par,
 // go through in groups of `kVecGroup`: the combine into `h`, each new row staged; 16
 // lanes a stream summing the squares in the pinned order (`unit_lane`'s and
 // `unit_tail`'s order) with their loads a batch ahead; then each thread takes every
-// stream's factor from the lanes itself (`unit_reduce`, `ds::rms_factor`) and writes its
-// pieces' norm. No phase reads global memory a phase wrote.
+// stream's factor (`unit_reduce`, `ds::rms_factor`) and writes its pieces' norm.
+// The production forms share each factor; the retained form recomputes it in
+// each thread. No phase reads global memory a phase wrote.
 
 constexpr uint32_t kVecThreads = 256;
 constexpr uint32_t kVecPiece = 8;
-// Pieces a thread takes of the widest row.
-constexpr uint32_t kVecPieces = QW4_HIDDEN_MAX / (kVecThreads * kVecPiece);
-static_assert(kVecPieces * kVecThreads * kVecPiece == QW4_HIDDEN_MAX, "whole pieces");
 // Streams staged at once, and a staged row's length: 32 past the widest row, so
 // that a group's two streams in a warp read distinct banks.
 constexpr uint32_t kVecGroup = 4;
-constexpr uint32_t kVecStage = QW4_HIDDEN_MAX + 32;
 static_assert(kVecGroup * 16 + kVecGroup <= kVecThreads, "a thread a lane and a tail");
 // A lane's squares loaded ahead of its adds.
 constexpr uint32_t kVecLaneBatch = 16;
 
-struct VecShared {
-  alignas(16) uint16_t y[QW4_HIDDEN_MAX];
-  alignas(16) uint16_t x[kVecGroup][kVecStage];
+template <uint32_t kHidden = QW4_HIDDEN_MAX>
+struct VecSharedShape {
+  alignas(16) uint16_t y[kHidden];
+  alignas(16) uint16_t x[kVecGroup][kHidden + 32];
   float lanes[kVecGroup][16];
   float tail[kVecGroup];
+  float factor[kVecGroup];
 };
+using VecShared = VecSharedShape<>;
 
 // A row's streams, stream `s` at `h + s · n` (and `hn + s · n`).
 struct VecRow {
@@ -666,14 +666,16 @@ DS_FN float vec_lane(const uint16_t* row, uint32_t n, uint32_t l) {
 // The combine and norm of row `r` with `beta(s)` the stream weights and
 // `piece(e0, valid)` the block output's piece at element `e0` (BF16 bits), called once
 // a piece, in the first group's combine, when `r.combine`.
-template <class P, class Beta, class Piece>
-DS_DEV void vec_combine_norm(const VecRow& r, const P& par, VecShared& sh, Beta beta, Piece piece) {
+template <bool kSharedFactor = false, uint32_t kThreads = kVecThreads, class P, class Sh,
+          class Beta, class Piece>
+DS_DEV void vec_combine_norm(const VecRow& r, const P& par, Sh& sh, Beta beta, Piece piece) {
   const uint32_t n = r.n;
-  constexpr uint32_t T = kVecThreads;
+  constexpr uint32_t T = kThreads;
+  constexpr uint32_t pieces = QW4_HIDDEN_MAX / (T * kVecPiece);
   for (uint32_t g0 = 0; g0 < r.streams; g0 += kVecGroup) {
     const uint32_t gs = ds::min_u32(kVecGroup, r.streams - g0);
     par.run([&](uint32_t t) {
-      for (uint32_t q = 0; q < kVecPieces; ++q) {
+      for (uint32_t q = 0; q < pieces; ++q) {
         const uint32_t e0 = (q * T + t) * kVecPiece;
         if (e0 >= n) break;
         const uint32_t valid = ds::min_u32(kVecPiece, n - e0);
@@ -716,12 +718,20 @@ DS_DEV void vec_combine_norm(const VecRow& r, const P& par, VecShared& sh, Beta 
         sh.tail[j] = unit_tail(sh.x[j], n, true);
       }
     });
+    if (kSharedFactor) {
+      // A stream's reduction and factor are identical for all its elements.
+      // Compute them once, with the same tree and rounding, before the stores.
+      par.run([&](uint32_t t) {
+        if (t < gs) sh.factor[t] = ds::rms_factor(unit_reduce(sh.lanes[t], sh.tail[t]), n, r.eps);
+      });
+    }
     par.run([&](uint32_t t) {
       float rs[kVecGroup];
       for (uint32_t j = 0; j < kVecGroup; ++j) {
-        rs[j] = j < gs ? ds::rms_factor(unit_reduce(sh.lanes[j], sh.tail[j]), n, r.eps) : 0.0f;
+        rs[j] = j < gs ? (kSharedFactor ? sh.factor[j]
+                          : ds::rms_factor(unit_reduce(sh.lanes[j], sh.tail[j]), n, r.eps)) : 0.0f;
       }
-      for (uint32_t q = 0; q < kVecPieces; ++q) {
+      for (uint32_t q = 0; q < pieces; ++q) {
         const uint32_t e0 = (q * T + t) * kVecPiece;
         if (e0 >= n) break;
         const uint32_t valid = ds::min_u32(kVecPiece, n - e0);
@@ -745,15 +755,16 @@ DS_DEV void vec_combine_norm(const VecRow& r, const P& par, VecShared& sh, Beta 
 // block output's piece from BF16 rows or from the split partial sums, `kMixSplits`
 // splits' pieces read at once and each element's sum in split order from the first,
 // rounded once.
-template <class P>
-DS_DEV void mix_in_vec(const Qw4MixInParams& p, uint32_t row, const P& par, VecShared& sh) {
-  const uint32_t n = p.hidden;
+template <bool kSharedFactor = false, uint32_t kHidden = 0, uint32_t kStreams = 0,
+          uint32_t kThreads = kVecThreads, class P, class Sh>
+DS_DEV void mix_in_vec(const Qw4MixInParams& p, uint32_t row, const P& par, Sh& sh) {
+  const uint32_t n = kHidden == 0 ? p.hidden : kHidden;
   const bool normed = p.hn != nullptr;
   VecRow r;
   r.h = p.h + static_cast<uint64_t>(row) * p.h_stride;
   r.norm = p.norm;
   r.hn = normed ? p.hn + static_cast<uint64_t>(row) * p.hn_stride : nullptr;
-  r.streams = p.streams;
+  r.streams = kStreams == 0 ? p.streams : kStreams;
   r.n = n;
   r.eps = p.eps;
   r.combine = p.source != QW4_MIX_NONE;
@@ -767,7 +778,7 @@ DS_DEV void mix_in_vec(const Qw4MixInParams& p, uint32_t row, const P& par, VecS
            (p.source != QW4_MIX_BF16 || (p.y_stride % kVecPiece == 0 && vec_aligned(p.y))) &&
            (p.source != QW4_MIX_PARTS || vec_aligned(p.y_parts));
   const uint16_t* beta = r.combine ? p.beta + static_cast<uint64_t>(row) * p.beta_stride : nullptr;
-  vec_combine_norm(
+  vec_combine_norm<kSharedFactor, kThreads>(
       r, par, sh, [&](uint32_t s) { return value(beta[s]); },
       [&](uint32_t e0, uint32_t valid) {
         if (yrow != nullptr) return vec_load(yrow + e0, valid, r.wide);
@@ -825,6 +836,17 @@ DS_FN void mix_act_thread(const Qw4MixActParams& p, uint32_t bx, uint32_t row, u
   }
 }
 
+// Flatten all activation rows so a short beta tail shares blocks with the next
+// row's bottleneck columns. Each element still uses the same scalar expression.
+template <bool kFast>
+DS_FN void mix_act_flat_thread(const Qw4MixActParams& p, uint32_t bx, uint32_t t) {
+  const uint64_t item = static_cast<uint64_t>(bx) * kElementThreads + t;
+  const uint32_t width = p.rank + p.inject;
+  if (item >= static_cast<uint64_t>(p.rows) * width) return;
+  const uint32_t row = static_cast<uint32_t>(item / width), col = item % width;
+  mix_act_thread<kFast>(p, col / kElementThreads, row, col % kElementThreads);
+}
+
 // ---- the mixer's block input (`mix` steps 3 and 4) ----
 
 // `ds::pinned_sum` of the streams' terms held in registers: the tail alone,
@@ -867,6 +889,86 @@ DS_FN void mix_out_thread(const Qw4MixOutParams& p, uint32_t bx, uint32_t row, u
     hn[s] = live ? value(p.hn[static_cast<uint64_t>(row) * p.hn_stride + at]) : 0.0f;
   }
   p.x[static_cast<uint64_t>(row) * p.x_stride + i] = mix_out_element<kFast>(u, hn, p.streams);
+}
+
+// Four-element pieces use an aligned eight-byte access; shorter tails retain
+// scalar accesses. The element bits and their arithmetic do not change.
+template <uint32_t kPiece>
+DS_FN qwk::Bf16x8 mix_out_load(const uint16_t* p, uint32_t valid, bool wide) {
+  if constexpr (kPiece == 4) {
+    if (wide) {
+      qwk::Bf16x8 v{{0u, 0u, 0u, 0u}};
+#if defined(__CUDACC__)
+      const uint2 words = *reinterpret_cast<const uint2*>(p);
+      v.w[0] = words.x;
+      v.w[1] = words.y;
+#else
+      std::memcpy(v.w, p, 8);
+#endif
+      return v;
+    }
+    return vec_load(p, valid, false);
+  } else {
+    return vec_load(p, valid, kPiece == kVecPiece && wide);
+  }
+}
+
+template <uint32_t kPiece>
+DS_FN void mix_out_store(uint16_t* p, const qwk::Bf16x8& v, uint32_t valid, bool wide) {
+  if constexpr (kPiece == 4) {
+    if (wide) {
+#if defined(__CUDACC__)
+      *reinterpret_cast<uint2*>(p) = make_uint2(v.w[0], v.w[1]);
+#else
+      std::memcpy(p, v.w, 8);
+#endif
+      return;
+    }
+    vec_store(p, v, valid, false);
+  } else {
+    vec_store(p, v, valid, kPiece == kVecPiece && wide);
+  }
+}
+
+// Adjacent output elements per thread, with whole BF16 vectors loaded
+// once per stream. The four-stream instantiation bounds register storage for
+// the released model. Partial vectors use scalar accesses with the same bits.
+template <bool kFast, uint32_t kStreams, uint32_t kPiece = kVecPiece>
+DS_FN void mix_out_vec_thread(const Qw4MixOutParams& p, uint32_t bx, uint32_t row, uint32_t t) {
+  constexpr uint32_t S = kStreams == 0 ? QW4_STREAMS_MAX : kStreams;
+  const uint32_t i = (bx * kElementThreads + t) * kPiece;
+  if (row >= p.rows || i >= p.hidden) return;
+  const uint32_t valid = ds::min_u32(kPiece, p.hidden - i);
+  const uint16_t* u = p.u + static_cast<uint64_t>(row) * p.u_stride + i;
+  const uint16_t* hn = p.hn + static_cast<uint64_t>(row) * p.hn_stride + i;
+  uint16_t* x = p.x + static_cast<uint64_t>(row) * p.x_stride + i;
+  const uintptr_t alignment = (reinterpret_cast<uintptr_t>(u) |
+                               reinterpret_cast<uintptr_t>(hn) |
+                               reinterpret_cast<uintptr_t>(x));
+  const bool wide = valid == kPiece && p.hidden % kPiece == 0 &&
+                    (alignment & (2 * kPiece - 1)) == 0;
+  qwk::Bf16x8 uv[S] = {}, hv[S] = {};
+  QW_UNROLL
+  for (uint32_t s = 0; s < S; ++s) {
+    if (kStreams != 0 || s < p.streams) {
+      uv[s] = mix_out_load<kPiece>(u + s * p.hidden, valid, wide);
+      hv[s] = mix_out_load<kPiece>(hn + s * p.hidden, valid, wide);
+    }
+  }
+  qwk::Bf16x8 out{{0u, 0u, 0u, 0u}};
+  QW_UNROLL
+  for (uint32_t e = 0; e < kPiece; ++e) {
+    if (e >= valid) continue;
+    float terms[QW4_STREAMS_MAX] = {};
+    QW_UNROLL
+    for (uint32_t s = 0; s < S; ++s) {
+      const float m = sigmoid_r<kFast>(value(qwk::elem8(uv[s], e)));
+      terms[s] = ds::bf16_round(m * value(qwk::elem8(hv[s], e)));
+    }
+    qwk::set8(out, e, store(ds::bf16_round(pinned_sum_streams(terms, p.streams) /
+                                         static_cast<float>(p.streams))));
+  }
+  mix_out_store<kPiece>(x, out, valid, wide);
 }
 
 // ---- the mixer's up projection between its activations and its block input

@@ -1,7 +1,7 @@
 //! Qwen4 kernel timings on a GPU (dev-only), one JSON line each, for the kernels Qwen4
 //! shares with Qwen3.8 at Qwen4's released shapes:
 //!
-//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving]
+//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--memory]
 //!
 //! - `copy`: device-to-device bandwidth (the streaming roofline every estimate assumes);
 //! - `dn_rec`: one DeltaNet layer's recurrence (16 key heads, 32 value heads of 128) in
@@ -169,12 +169,18 @@ fn bytes_of<T: Copy>(v: &[T]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let dir = args
-        .get(1)
-        .unwrap_or_else(|| fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving]"));
+    let dir = args.get(1).unwrap_or_else(|| {
+        fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--memory]")
+    });
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
     if args.iter().any(|a| a == "--dn-serving") {
+        dn_serving(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--memory") {
+        row_forms(&dir, if quick { 3 } else { 20 });
+        dn_steps(&dir, if quick { 3 } else { 20 });
         dn_serving(&dir, if quick { 3 } else { 20 });
         return;
     }
@@ -617,7 +623,7 @@ const Q4_ROWS: [u32; 7] = [1, 2, 4, 8, 16, 64, 256];
 
 /// Row counts of the kernels whose form the executor picks by rows: [`Q4_ROWS`] and a
 /// prefill step's.
-const FORM_ROWS: [u32; 9] = [1, 2, 4, 8, 16, 64, 256, 1024, 2048];
+const FORM_ROWS: [u32; 12] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048];
 
 /// Qwen4's own kernels at the released shapes, each launch inside a replayed graph (as a
 /// step runs them) at [`Q4_ROWS`] rows of one decode position:
@@ -1353,6 +1359,7 @@ fn dn_steps(dir: &KernelDir, it: u32) {
         .unwrap_or_else(|e| fail(e));
     let gpu = q4.gpu();
     let dn = Qwen4Dn::load(gpu, dir).unwrap_or_else(|e| fail(e));
+    let module = KernelModule::load(gpu, dir, "qwen4_dn").unwrap_or_else(|e| fail(e));
     let ok = |r: eidola_engine_cuda::Result<()>| r.unwrap_or_else(|e| fail(e));
     let (kh, vh) = DN_HEADS;
     let (cd, vdim, ab) = (CONV_DIM, (vh * KEY_DIM) as usize, 2 * vh as usize);
@@ -1368,8 +1375,14 @@ fn dn_steps(dir: &KernelDir, it: u32) {
         (16, 1),
         (1, 4),
         (64, 1),
+        (128, 1),
         (256, 1),
         (64, 4),
+        (128, 4),
+        (1, 575),
+        (128, 6),
+        (128, 8),
+        (128, 12),
         (8, 256),
     ] {
         let mut a = Arena {
@@ -1531,6 +1544,73 @@ fn dn_steps(dir: &KernelDir, it: u32) {
             for (bench, us) in [("q4_dn_in", us_in), ("q4_dn_out", us_out)] {
                 println!(
                     "{{\"bench\":\"{bench}\",\"kernel\":\"{kernel}\",\"form\":\"{form}\",\"runs\":{runs},\"positions\":{n},\"rows\":{t},\"us\":{us:.2}}}"
+                );
+            }
+        }
+        // Measure both coalesced launch shapes independently of the production
+        // threshold, so their crossover remains visible at every serving rung.
+        for (kernel, heads, entry) in [
+            ("channels", 4, "eidola_qwen4_dn_in_vec"),
+            ("wide", 8, "eidola_qwen4_dn_in_vec_wide"),
+        ] {
+            for (form, suffix) in [("exact", ""), ("fast", "_fast")] {
+                let entry = module
+                    .kernel(&format!("{entry}{suffix}"))
+                    .unwrap_or_else(|e| fail(e));
+                let grid = [
+                    p_in.prep.positions * (kh / heads)
+                        + p_in.conv.g.items
+                        + p_in.prep.positions.max(p_in.ab.g.items).div_ceil(8),
+                    1,
+                    1,
+                ];
+                let us = replayed(&q4, it, 20, &mut |_| {
+                    let param = &p_in as *const DnInParams as *mut std::ffi::c_void;
+                    // SAFETY: the fixed released geometry, aligned weights and
+                    // per-form grid match the entry; all arrays stay live.
+                    ok(unsafe { entry.launch_dependent(gpu.stream(), grid, &mut [param]) });
+                });
+                let mut st = [0u8; 4];
+                // SAFETY: the status word remains live in the arena.
+                ok(unsafe { q4.download(status, &mut st) });
+                if st != [0; 4] {
+                    fail(format!(
+                        "dn input {kernel}: status {:#x}",
+                        u32::from_le_bytes(st)
+                    ));
+                }
+                println!(
+                    "{{\"bench\":\"q4_dn_in\",\"kernel\":\"{kernel}\",\"form\":\"{form}\",\"runs\":{runs},\"positions\":{n},\"rows\":{t},\"us\":{us:.2}}}"
+                );
+            }
+        }
+        for (kernel, heads, entry) in [
+            ("model", 8, "eidola_qwen4_dn_out_model"),
+            ("wide", 16, "eidola_qwen4_dn_out_wide"),
+        ] {
+            for (form, suffix) in [("exact", ""), ("fast", "_fast")] {
+                let entry = module
+                    .kernel(&format!("{entry}{suffix}"))
+                    .unwrap_or_else(|e| fail(e));
+                let mut grid = dn_out_vec_grid(&p_out).unwrap();
+                grid[0] -= p_out.norm.rows * (vh / 8 - vh / heads);
+                let us = replayed(&q4, it, 20, &mut |_| {
+                    let param = &p_out as *const DnOutParams as *mut std::ffi::c_void;
+                    // SAFETY: the released geometry and per-form grid match the
+                    // entry; all arrays remain live through the replay.
+                    ok(unsafe { entry.launch_dependent(gpu.stream(), grid, &mut [param]) });
+                });
+                let mut st = [0u8; 4];
+                // SAFETY: the status word remains live in the arena.
+                ok(unsafe { q4.download(status, &mut st) });
+                if st != [0; 4] {
+                    fail(format!(
+                        "dn output {kernel}: status {:#x}",
+                        u32::from_le_bytes(st)
+                    ));
+                }
+                println!(
+                    "{{\"bench\":\"q4_dn_out\",\"kernel\":\"{kernel}\",\"form\":\"{form}\",\"runs\":{runs},\"positions\":{n},\"rows\":{t},\"us\":{us:.2}}}"
                 );
             }
         }

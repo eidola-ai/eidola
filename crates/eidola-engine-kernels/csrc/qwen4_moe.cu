@@ -167,7 +167,7 @@ extern "C" __global__ void __launch_bounds__(q4k::kVecThreads)
     eidola_qwen4_moe_finalize_vec(const __grid_constant__ Qw4MoeFinalizeParams p) {
   q4k::pdl_enter();
   __shared__ q4k::FinalizeVecShared sh;
-  q4k::moe_finalize_vec(p, blockIdx.x, ds::Par{}, sh);
+  q4k::moe_finalize_vec<true>(p, blockIdx.x, ds::Par{}, sh);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize_vec, q4k::kVecThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MoeFinalizeParams));
@@ -179,3 +179,33 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
 }
 EIDOLA_KERNEL_META(eidola_qwen4_moe_groups, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MoeGroupsParams));
+
+// The per-thread factor form is retained for bytewise device comparisons.
+extern "C" __global__ void __launch_bounds__(q4k::kVecThreads)
+    eidola_qwen4_moe_finalize_vec_reference(const __grid_constant__ Qw4MoeFinalizeParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::FinalizeVecShared sh;
+  q4k::moe_finalize_vec(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize_vec_reference, q4k::kVecThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MoeFinalizeParams));
+
+// The released row geometry uses half-sized blocks and shared rows.
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_moe_finalize_model(const __grid_constant__ Qw4MoeFinalizeParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::FinalizeVecSharedShape<2048> sh;
+  q4k::moe_finalize_vec<true, 8, 2048, 4, 256>(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize_model, 256, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MoeFinalizeParams));
+
+// Smaller blocks increase the resident row count for large batches.
+extern "C" __global__ void __launch_bounds__(128)
+    eidola_qwen4_moe_finalize_model_large(const __grid_constant__ Qw4MoeFinalizeParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::FinalizeVecSharedShape<2048> sh;
+  q4k::moe_finalize_vec<true, 8, 2048, 4, 128>(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize_model_large, 128, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MoeFinalizeParams));

@@ -196,12 +196,17 @@ void qwen4_host_mix_in_vec(const Qw4MixInParams* p, uint32_t gx, uint32_t) {
 
 void qwen4_host_mix_act(const Qw4MixActParams* p, uint32_t gx, uint32_t gy) {
   element_grid(gx, gy, q4k::kElementThreads,
-               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_act_thread<false>(*p, x, y, t); });
+               [&](uint32_t x, uint32_t y, uint32_t t) {
+                 if (p->rows <= 128) q4k::mix_act_thread<false>(*p, x, y, t);
+                 else q4k::mix_act_flat_thread<false>(*p, x, t);
+               });
 }
 
 void qwen4_host_mix_out(const Qw4MixOutParams* p, uint32_t gx, uint32_t gy) {
-  element_grid(gx, gy, q4k::kElementThreads,
-               [&](uint32_t x, uint32_t y, uint32_t t) { q4k::mix_out_thread<false>(*p, x, y, t); });
+  element_grid(gx, gy, q4k::kElementThreads, [&](uint32_t x, uint32_t y, uint32_t t) {
+    if (p->rows > 128 && p->streams == 4) q4k::mix_out_vec_thread<false, 4, 4>(*p, x, y, t);
+    else q4k::mix_out_thread<false>(*p, x, y, t);
+  });
 }
 
 // `eidola_qwen4_skinny_mixer`'s entry, its GEMM the exact BF16 linear's

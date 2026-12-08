@@ -206,7 +206,15 @@ pub fn mix_act_grid(p: &MixActParams) -> Result<[u32; 3]> {
         p.a_stride >= p.rank && p.beta_stride >= p.inject && p.reserved == 0,
         "mix act: strides",
     )?;
-    rows_grid(width.div_ceil(ELEMENT_THREADS), p.rows)
+    if p.rows <= 128 {
+        rows_grid(width.div_ceil(ELEMENT_THREADS), p.rows)
+    } else {
+        items_grid(
+            u64::from(width) * u64::from(p.rows),
+            ELEMENT_THREADS,
+            "mix act: blocks",
+        )
+    }
 }
 
 pub fn mix_out_grid(p: &MixOutParams) -> Result<[u32; 3]> {
@@ -216,7 +224,8 @@ pub fn mix_out_grid(p: &MixOutParams) -> Result<[u32; 3]> {
         p.u_stride >= w && p.hn_stride >= w && p.x_stride >= p.hidden,
         "mix out: strides",
     )?;
-    rows_grid(p.hidden.div_ceil(ELEMENT_THREADS), p.rows)
+    let piece = if p.rows > 128 && p.streams == 4 { 4 } else { 1 };
+    rows_grid(p.hidden.div_ceil(ELEMENT_THREADS * piece), p.rows)
 }
 
 pub fn dn_norm_grid(p: &DnNormParams) -> Result<[u32; 3]> {
@@ -800,10 +809,16 @@ pub struct Qwen4Ops {
     mix_in: Kernel,
     mix_in_rows: Kernel,
     mix_in_vec: Kernel,
+    mix_in_model: Kernel,
+    mix_in_model_large: Kernel,
     mix_act: Kernel,
     mix_act_fast: Kernel,
+    mix_act_reference: Kernel,
+    mix_act_fast_reference: Kernel,
     mix_out: Kernel,
     mix_out_fast: Kernel,
+    mix_out_reference: Kernel,
+    mix_out_fast_reference: Kernel,
     dn_norm: Kernel,
     dn_norm_fast: Kernel,
     dn_widen: Kernel,
@@ -854,6 +869,13 @@ impl Qwen4Ops {
             )?,
             mix_in: bound::<MixInParams>(&m, i, "eidola_qwen4_mix_in", UNIT_THREADS)?,
             mix_in_rows: bound::<MixInParams>(&m, i, "eidola_qwen4_mix_in_rows", BLOCK_THREADS)?,
+            mix_in_model_large: bound::<MixInParams>(
+                &m,
+                i,
+                "eidola_qwen4_mix_in_model_large",
+                BLOCK_THREADS,
+            )?,
+            mix_in_model: bound::<MixInParams>(&m, i, "eidola_qwen4_mix_in_model", VEC_THREADS)?,
             mix_in_vec: bound::<MixInParams>(&m, i, "eidola_qwen4_mix_in_vec", VEC_THREADS)?,
             mix_act: bound::<MixActParams>(&m, i, "eidola_qwen4_mix_act", ELEMENT_THREADS)?,
             mix_act_fast: bound::<MixActParams>(
@@ -862,11 +884,35 @@ impl Qwen4Ops {
                 "eidola_qwen4_mix_act_fast",
                 ELEMENT_THREADS,
             )?,
+            mix_act_reference: bound::<MixActParams>(
+                &m,
+                i,
+                "eidola_qwen4_mix_act_reference",
+                ELEMENT_THREADS,
+            )?,
+            mix_act_fast_reference: bound::<MixActParams>(
+                &m,
+                i,
+                "eidola_qwen4_mix_act_fast_reference",
+                ELEMENT_THREADS,
+            )?,
             mix_out: bound::<MixOutParams>(&m, i, "eidola_qwen4_mix_out", ELEMENT_THREADS)?,
             mix_out_fast: bound::<MixOutParams>(
                 &m,
                 i,
                 "eidola_qwen4_mix_out_fast",
+                ELEMENT_THREADS,
+            )?,
+            mix_out_reference: bound::<MixOutParams>(
+                &m,
+                i,
+                "eidola_qwen4_mix_out_reference",
+                ELEMENT_THREADS,
+            )?,
+            mix_out_fast_reference: bound::<MixOutParams>(
+                &m,
+                i,
+                "eidola_qwen4_mix_out_fast_reference",
                 ELEMENT_THREADS,
             )?,
             dn_norm: bound::<DnNormParams>(&m, i, "eidola_qwen4_dn_norm", BLOCK_THREADS)?,
@@ -890,6 +936,8 @@ pub struct Qwen4Moe {
     moe_finalize: Kernel,
     moe_finalize_rows: Kernel,
     moe_finalize_vec: Kernel,
+    moe_finalize_model: Kernel,
+    moe_finalize_model_large: Kernel,
     moe_groups: Kernel,
     quant_gather_groups: Kernel,
 }
@@ -948,6 +996,18 @@ impl Qwen4Moe {
                 i,
                 "eidola_qwen4_moe_finalize_rows",
                 FINALIZE_ROWS_THREADS,
+            )?,
+            moe_finalize_model_large: bound::<MoeFinalizeParams>(
+                &m,
+                i,
+                "eidola_qwen4_moe_finalize_model_large",
+                BLOCK_THREADS,
+            )?,
+            moe_finalize_model: bound::<MoeFinalizeParams>(
+                &m,
+                i,
+                "eidola_qwen4_moe_finalize_model",
+                VEC_THREADS,
             )?,
             moe_finalize_vec: bound::<MoeFinalizeParams>(
                 &m,
@@ -1131,9 +1191,30 @@ impl Qwen4Ops {
     launcher!(
         /// [`Qwen4Ops::mix_in_block`]'s bits, a half-warp a (row, stream).
         mix_in_rows, mix_in_rows, MixInParams, mix_in_rows_grid, |p| p.rows);
-    launcher!(
-        /// [`Qwen4Ops::mix_in_block`]'s bits, a block a row.
-        mix_in_vec, mix_in_vec, MixInParams, mix_in_vec_grid, |p| p.rows);
+    /// [`Qwen4Ops::mix_in_block`]'s bits, with shared norm factors and rows sized
+    /// for four streams of 2048. Batches above 1024 use 128 threads per block;
+    /// other geometries use the general vector form.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Ops::mix_in_block`]'s allocation contract.
+    pub unsafe fn mix_in_vec(&self, gpu: &Gpu, p: &MixInParams) -> Result<()> {
+        let grid = mix_in_vec_grid(p)?;
+        if p.rows == 0 {
+            return Ok(());
+        }
+        let kernel = if p.hidden == 2048 && p.streams == 4 {
+            if p.rows > 1024 {
+                &self.mix_in_model_large
+            } else {
+                &self.mix_in_model
+            }
+        } else {
+            &self.mix_in_vec
+        };
+        // SAFETY: the grid validates the arrays; the model entry's widths match.
+        unsafe { launch_q4(gpu, kernel, grid, p) }
+    }
 
     /// The residual combine and the streams' norm in the executor's form: the vector
     /// form at every row count.
@@ -1145,18 +1226,73 @@ impl Qwen4Ops {
         // SAFETY: the caller's.
         unsafe { self.mix_in_vec(gpu, p) }
     }
-    launcher!(
-        /// The mixer's bottleneck activations and stream weights.
-        mix_act, mix_act, MixActParams, mix_act_grid, |p| p.rows);
-    launcher!(
-        /// [`Qwen4Ops::mix_act`] with the f32 path.
-        mix_act_fast, mix_act_fast, MixActParams, mix_act_grid, |p| p.rows);
-    launcher!(
-        /// The mixer's block input.
-        mix_out, mix_out, MixOutParams, mix_out_grid, |p| p.rows);
-    launcher!(
-        /// [`Qwen4Ops::mix_out`] with the f32 path.
-        mix_out_fast, mix_out_fast, MixOutParams, mix_out_grid, |p| p.rows);
+    /// The mixer's bottleneck activations and stream weights. Larger batches
+    /// share blocks across row boundaries to fill the short stream-weight tail.
+    ///
+    /// # Safety
+    /// The parameter arrays and strides satisfy [`mix_act_grid`] and stay live
+    /// until the launch completes.
+    pub unsafe fn mix_act(&self, gpu: &Gpu, p: &MixActParams) -> Result<()> {
+        // SAFETY: the caller's allocation contract.
+        unsafe { self.mix_act_selected(gpu, p, false) }
+    }
+
+    /// [`Self::mix_act`] with the f32 logistic path.
+    ///
+    /// # Safety
+    /// The same allocation contract as [`Self::mix_act`].
+    pub unsafe fn mix_act_fast(&self, gpu: &Gpu, p: &MixActParams) -> Result<()> {
+        // SAFETY: the caller's allocation contract.
+        unsafe { self.mix_act_selected(gpu, p, true) }
+    }
+
+    unsafe fn mix_act_selected(&self, gpu: &Gpu, p: &MixActParams, fast: bool) -> Result<()> {
+        let grid = mix_act_grid(p)?;
+        if p.rows == 0 {
+            return Ok(());
+        }
+        let kernel = match (p.rows <= 128, fast) {
+            (true, false) => &self.mix_act_reference,
+            (true, true) => &self.mix_act_fast_reference,
+            (false, false) => &self.mix_act,
+            (false, true) => &self.mix_act_fast,
+        };
+        // SAFETY: the selected entry and grid have the same element ownership.
+        unsafe { launch_q4(gpu, kernel, grid, p) }
+    }
+    /// The mixer's block input; four values a thread for batches above 128 rows.
+    ///
+    /// # Safety
+    /// The parameter arrays and strides satisfy [`mix_out_grid`] and stay live
+    /// until the launch completes.
+    pub unsafe fn mix_out(&self, gpu: &Gpu, p: &MixOutParams) -> Result<()> {
+        // SAFETY: the caller's allocation contract.
+        unsafe { self.mix_out_selected(gpu, p, false) }
+    }
+
+    /// [`Self::mix_out`] with the f32 logistic path.
+    ///
+    /// # Safety
+    /// The same allocation contract as [`Self::mix_out`].
+    pub unsafe fn mix_out_fast(&self, gpu: &Gpu, p: &MixOutParams) -> Result<()> {
+        // SAFETY: the caller's allocation contract.
+        unsafe { self.mix_out_selected(gpu, p, true) }
+    }
+
+    unsafe fn mix_out_selected(&self, gpu: &Gpu, p: &MixOutParams, fast: bool) -> Result<()> {
+        let grid = mix_out_grid(p)?;
+        if p.rows == 0 {
+            return Ok(());
+        }
+        let kernel = match (p.rows <= 128 || p.streams != 4, fast) {
+            (true, false) => &self.mix_out_reference,
+            (true, true) => &self.mix_out_fast_reference,
+            (false, false) => &self.mix_out,
+            (false, true) => &self.mix_out_fast,
+        };
+        // SAFETY: the selected entry and grid have the same element ownership.
+        unsafe { launch_q4(gpu, kernel, grid, p) }
+    }
     launcher!(
         /// The DeltaNet's sigmoid-gated norm.
         dn_norm, dn_norm, DnNormParams, dn_norm_grid, |p| p.rows);
@@ -1191,10 +1327,30 @@ impl Qwen4Moe {
         /// [`Qwen4Moe::moe_finalize_block`]'s bits, a block of 128 a row.
         moe_finalize_rows, moe_finalize_rows, MoeFinalizeParams, moe_finalize_rows_grid,
         |p| p.rows);
-    launcher!(
-        /// [`Qwen4Moe::moe_finalize_block`]'s bits, a block of 256 a row.
-        moe_finalize_vec, moe_finalize_vec, MoeFinalizeParams, moe_finalize_vec_grid,
-        |p| p.rows);
+    /// [`Qwen4Moe::moe_finalize_block`]'s bits, with shared norm factors and rows
+    /// sized for the released top-eight, four-stream geometry. Batches above
+    /// 1024 use 128 threads per block.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Moe::moe_finalize_block`]'s allocation and index contract.
+    pub unsafe fn moe_finalize_vec(&self, gpu: &Gpu, p: &MoeFinalizeParams) -> Result<()> {
+        let grid = moe_finalize_vec_grid(p)?;
+        if p.rows == 0 {
+            return Ok(());
+        }
+        let kernel = if p.hidden == 2048 && p.streams == 4 && p.top_k == 8 {
+            if p.rows > 1024 {
+                &self.moe_finalize_model_large
+            } else {
+                &self.moe_finalize_model
+            }
+        } else {
+            &self.moe_finalize_vec
+        };
+        // SAFETY: the grid validates the arrays; the model entry's widths match.
+        unsafe { launch_q4(gpu, kernel, grid, p) }
+    }
 
     /// The MoE finalize in the executor's form: the vector form at every row count.
     ///
@@ -1336,8 +1492,9 @@ pub fn dn_in_grid(p: &DnInParams) -> Result<[u32; 3]> {
 pub const DN_VEC_KEY_HEADS: u32 = 4;
 pub const DN_VEC_NORM_HEADS: u32 = 8;
 
-/// `eidola_qwen4_dn_in_vec`'s grid: a block a (position, [`DN_VEC_KEY_HEADS`] key heads),
+/// The general and retained input grid: a block a (position, [`DN_VEC_KEY_HEADS`] key heads),
 /// then a block an item of `conv` and of `ab`, each of [`VEC_THREADS`].
+/// The production wrapper selects a coalesced grid for the released geometry.
 pub fn dn_in_vec_grid(p: &DnInParams) -> Result<[u32; 3]> {
     dn_in_grid(p)?;
     let q = &p.prep;
@@ -1409,8 +1566,16 @@ pub struct Qwen4Dn {
     dn_out_fast: Kernel,
     dn_in_vec: Kernel,
     dn_in_vec_fast: Kernel,
+    dn_in_vec_wide: Kernel,
+    dn_in_vec_wide_fast: Kernel,
+    dn_in_vec_reference: Kernel,
+    dn_in_vec_fast_reference: Kernel,
     dn_out_vec: Kernel,
     dn_out_vec_fast: Kernel,
+    dn_out_model: Kernel,
+    dn_out_model_fast: Kernel,
+    dn_out_wide: Kernel,
+    dn_out_wide_fast: Kernel,
 }
 
 impl Qwen4Dn {
@@ -1431,11 +1596,44 @@ impl Qwen4Dn {
             dn_out_fast: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out_fast", BLOCK_THREADS)?,
             dn_in_vec: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_vec", VEC_THREADS)?,
             dn_in_vec_fast: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_vec_fast", VEC_THREADS)?,
+            dn_in_vec_wide: bound::<DnInParams>(&m, i, "eidola_qwen4_dn_in_vec_wide", VEC_THREADS)?,
+            dn_in_vec_wide_fast: bound::<DnInParams>(
+                &m,
+                i,
+                "eidola_qwen4_dn_in_vec_wide_fast",
+                VEC_THREADS,
+            )?,
+            dn_in_vec_reference: bound::<DnInParams>(
+                &m,
+                i,
+                "eidola_qwen4_dn_in_vec_reference",
+                VEC_THREADS,
+            )?,
+            dn_in_vec_fast_reference: bound::<DnInParams>(
+                &m,
+                i,
+                "eidola_qwen4_dn_in_vec_fast_reference",
+                VEC_THREADS,
+            )?,
             dn_out_vec: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out_vec", VEC_THREADS)?,
             dn_out_vec_fast: bound::<DnOutParams>(
                 &m,
                 i,
                 "eidola_qwen4_dn_out_vec_fast",
+                VEC_THREADS,
+            )?,
+            dn_out_model: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out_model", VEC_THREADS)?,
+            dn_out_model_fast: bound::<DnOutParams>(
+                &m,
+                i,
+                "eidola_qwen4_dn_out_model_fast",
+                VEC_THREADS,
+            )?,
+            dn_out_wide: bound::<DnOutParams>(&m, i, "eidola_qwen4_dn_out_wide", VEC_THREADS)?,
+            dn_out_wide_fast: bound::<DnOutParams>(
+                &m,
+                i,
+                "eidola_qwen4_dn_out_wide_fast",
                 VEC_THREADS,
             )?,
             _module: m,
@@ -1457,20 +1655,99 @@ impl Qwen4Dn {
     launcher!(
         /// [`Qwen4Dn::dn_out_warps`] with the f32 path.
         dn_out_warps_fast, dn_out_fast, DnOutParams, dn_out_grid, |_| 1);
-    launcher!(
-        /// [`Qwen4Dn::dn_in_heads`]'s bits, a block a (position, four key heads), eight
-        /// channels a thread.
-        dn_in_vec, dn_in_vec, DnInParams, dn_in_vec_grid, |_| 1);
-    launcher!(
-        /// [`Qwen4Dn::dn_in_vec`] with the f32 path.
-        dn_in_vec_fast, dn_in_vec_fast, DnInParams, dn_in_vec_grid, |_| 1);
-    launcher!(
-        /// [`Qwen4Dn::dn_out_warps`]' bits, a block an (output row, eight value heads),
-        /// four values a thread.
-        dn_out_vec, dn_out_vec, DnOutParams, dn_out_vec_grid, |_| 1);
-    launcher!(
-        /// [`Qwen4Dn::dn_out_vec`] with the f32 path.
-        dn_out_vec_fast, dn_out_vec_fast, DnOutParams, dn_out_vec_grid, |_| 1);
+    /// The staged input's bits with coalesced channels for 128-wide grouped heads,
+    /// and the general vector form for other geometries.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_in_heads`]'s allocation and index contract.
+    pub unsafe fn dn_in_vec(&self, gpu: &Gpu, p: &DnInParams) -> Result<()> {
+        // SAFETY: the caller's allocation and index contract.
+        unsafe { self.dn_in_selected(gpu, p, false) }
+    }
+
+    /// [`Qwen4Dn::dn_in_vec`] with the f32 logistic path.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_in_heads`]'s allocation and index contract.
+    pub unsafe fn dn_in_vec_fast(&self, gpu: &Gpu, p: &DnInParams) -> Result<()> {
+        // SAFETY: the caller's allocation and index contract.
+        unsafe { self.dn_in_selected(gpu, p, true) }
+    }
+
+    unsafe fn dn_in_selected(&self, gpu: &Gpu, p: &DnInParams, fast: bool) -> Result<()> {
+        let mut grid = dn_in_vec_grid(p)?;
+        let q = &p.prep;
+        let coalesced = q.k_dim == 128
+            && q.v_dim == 128
+            && q.v_heads == 32
+            && q.k_heads == 16
+            && q.conv_w.is_multiple_of(16);
+        let wide = q.positions >= 128;
+        if coalesced {
+            grid[0] = q.positions * (if wide { 2 } else { 4 })
+                + p.conv.g.items
+                + q.positions.max(p.ab.g.items).div_ceil(8);
+        }
+        if empty(grid, 1) {
+            return Ok(());
+        }
+        let kernel = match (coalesced, fast) {
+            (true, false) if wide => &self.dn_in_vec_wide,
+            (true, true) if wide => &self.dn_in_vec_wide_fast,
+            (true, false) => &self.dn_in_vec,
+            (true, true) => &self.dn_in_vec_fast,
+            (false, false) => &self.dn_in_vec_reference,
+            (false, true) => &self.dn_in_vec_fast_reference,
+        };
+        // SAFETY: the common grid validates the arrays; the selected geometry
+        // satisfies the coalesced entry's constant head widths and alignment.
+        unsafe { launch_q4(gpu, kernel, grid, p) }
+    }
+
+    /// The gated norm's bits, with padded shared rows for the released geometry.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_out_warps`]'s allocation and index contract.
+    pub unsafe fn dn_out_vec(&self, gpu: &Gpu, p: &DnOutParams) -> Result<()> {
+        // SAFETY: the caller's allocation and index contract.
+        unsafe { self.dn_out_selected(gpu, p, false) }
+    }
+
+    /// [`Qwen4Dn::dn_out_vec`] with the f32 logistic path.
+    ///
+    /// # Safety
+    ///
+    /// [`Qwen4Dn::dn_out_warps`]'s allocation and index contract.
+    pub unsafe fn dn_out_vec_fast(&self, gpu: &Gpu, p: &DnOutParams) -> Result<()> {
+        // SAFETY: the caller's allocation and index contract.
+        unsafe { self.dn_out_selected(gpu, p, true) }
+    }
+
+    unsafe fn dn_out_selected(&self, gpu: &Gpu, p: &DnOutParams, fast: bool) -> Result<()> {
+        let mut grid = dn_out_vec_grid(p)?;
+        let model = p.norm.v_heads == 32 && p.norm.v_dim == 128;
+        let wide = p.norm.rows > 512;
+        if model && wide {
+            grid[0] -= p.norm.rows * 2;
+        }
+        if empty(grid, 1) {
+            return Ok(());
+        }
+        let kernel = match (model, fast) {
+            (true, false) if wide => &self.dn_out_wide,
+            (true, true) if wide => &self.dn_out_wide_fast,
+            (true, false) => &self.dn_out_model,
+            (true, true) => &self.dn_out_model_fast,
+            (false, false) => &self.dn_out_vec,
+            (false, true) => &self.dn_out_vec_fast,
+        };
+        // SAFETY: the common grid validates the arrays; the selected geometry
+        // satisfies the fixed-width entry's head count and width.
+        unsafe { launch_q4(gpu, kernel, grid, p) }
+    }
 
     /// The staged rows and per-position values before the recurrence in the executor's
     /// form: the vector form.

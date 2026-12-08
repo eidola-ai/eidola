@@ -546,11 +546,18 @@ fn qwen4_kernels_fuse_nothing() {
                 "eidola_qwen4_dn_widen",
                 "eidola_qwen4_mix_act",
                 "eidola_qwen4_mix_act_fast",
+                "eidola_qwen4_mix_act_fast_reference",
+                "eidola_qwen4_mix_act_reference",
                 "eidola_qwen4_mix_in",
+                "eidola_qwen4_mix_in_model",
+                "eidola_qwen4_mix_in_model_large",
                 "eidola_qwen4_mix_in_rows",
                 "eidola_qwen4_mix_in_vec",
+                "eidola_qwen4_mix_in_vec_reference",
                 "eidola_qwen4_mix_out",
                 "eidola_qwen4_mix_out_fast",
+                "eidola_qwen4_mix_out_fast_reference",
+                "eidola_qwen4_mix_out_reference",
                 "eidola_qwen4_ngram_gate",
                 "eidola_qwen4_ngram_gather",
                 "eidola_qwen4_ngram_inject",
@@ -563,8 +570,11 @@ fn qwen4_kernels_fuse_nothing() {
             &[
                 "eidola_qwen4_lin8_expert",
                 "eidola_qwen4_moe_finalize",
+                "eidola_qwen4_moe_finalize_model",
+                "eidola_qwen4_moe_finalize_model_large",
                 "eidola_qwen4_moe_finalize_rows",
                 "eidola_qwen4_moe_finalize_vec",
+                "eidola_qwen4_moe_finalize_vec_reference",
                 "eidola_qwen4_moe_groups",
                 "eidola_qwen4_quant_gather",
                 "eidola_qwen4_quant_gather_groups",
@@ -632,7 +642,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 14 + 10 + 8 + 3 + 8);
+    assert_eq!(waiting, 21 + 13 + 8 + 3 + 16);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -833,10 +843,18 @@ fn the_deltanet_step_is_exact_and_waits() {
                 "eidola_qwen4_dn_in_fast",
                 "eidola_qwen4_dn_in_vec",
                 "eidola_qwen4_dn_in_vec_fast",
+                "eidola_qwen4_dn_in_vec_fast_reference",
+                "eidola_qwen4_dn_in_vec_reference",
+                "eidola_qwen4_dn_in_vec_wide",
+                "eidola_qwen4_dn_in_vec_wide_fast",
                 "eidola_qwen4_dn_out",
                 "eidola_qwen4_dn_out_fast",
+                "eidola_qwen4_dn_out_model",
+                "eidola_qwen4_dn_out_model_fast",
                 "eidola_qwen4_dn_out_vec",
-                "eidola_qwen4_dn_out_vec_fast"
+                "eidola_qwen4_dn_out_vec_fast",
+                "eidola_qwen4_dn_out_wide",
+                "eidola_qwen4_dn_out_wide_fast"
             ],
             "{arch}"
         );

@@ -418,15 +418,19 @@ DS_FN bool dn_source_aligned(const DnSource& s) {
   return s.h != nullptr ? dn_aligned(s.h) : (s.f == nullptr || dn_aligned(s.f));
 }
 
-struct DnInVecShared {
+template <uint32_t kHeads = kDnVecKeyHeads, uint32_t kHeadStride = qwk::kKeyDim,
+          uint32_t kLaneStride = 16>
+struct DnInVecSharedShape {
   DnSource tap[4];
   DnSource ab;
-  float q[kDnVecKeyHeads * qwk::kKeyDim];
-  float k[kDnVecKeyHeads * qwk::kKeyDim];
-  float lanes[2 * kDnVecKeyHeads][16];
-  float tail[2 * kDnVecKeyHeads];
-  float r[2 * kDnVecKeyHeads];
+  alignas(16) float q[kHeads * kHeadStride];
+  alignas(16) float k[kHeads * kHeadStride];
+  float lanes[2 * kHeads][kLaneStride];
+  float tail[2 * kHeads];
+  float r[2 * kHeads];
 };
+
+using DnInVecShared = DnInVecSharedShape<>;
 
 // dn_in's vector form's prep blocks: `ceil(k_heads / kDnVecKeyHeads)` a
 // position, position by position.
@@ -572,6 +576,151 @@ DS_DEV void dn_in_vec_block(const Qw4DnInParams& in, uint32_t b, const P& par,
   });
 }
 
+// The released head geometry with adjacent channel pieces across a warp. Each
+// channel's four weights are loaded together and its taps are prefetched before
+// the multiply/add chain. Shared queries, keys and the pinned reduction retain
+// the vector form's values and arithmetic; ownership and storage strides change.
+template <bool kFast, uint32_t kHeads, uint32_t kPiece = 1, class P, class Sh>
+DS_DEV void dn_in_coalesced_block(const Qw4DnInParams& in, uint32_t b, const P& par,
+                                  Sh& sh) {
+  const QwDnPrepParams& p = in.prep;
+  constexpr uint32_t kd = 128, nh = kHeads, group = 2;
+  // Adjacent half-warps read different banks; factor threads also read
+  // distinct banks from the separately padded lane rows.
+  constexpr uint32_t stride = 144;
+  constexpr uint32_t lq = nh * kd, lv = nh * group * kd;
+  constexpr uint32_t per = 16 / nh;
+  const uint32_t pos = b / per, kh0 = (b % per) * nh;
+  constexpr uint32_t key_dim = 16 * kd;
+  par.run([&](uint32_t t) {
+    bool ok = true;
+    if (t < 4) ok = dn_source(in.conv, p.window[pos] + t, sh.tap[t]);
+    if (!ok) ds::status_or(in.status, QW_STATUS_BAD_INDEX);
+  });
+  par.run([&](uint32_t t) {
+    QW_UNROLL
+    for (uint32_t c = t * kPiece; c < 2 * lq + lv; c += kDnVecThreads * kPiece) {
+      const uint32_t seg = c < lq ? 0u : (c < 2 * lq ? 1u : 2u);
+      const uint32_t off = c - (seg == 0 ? 0u : (seg == 1 ? lq : 2 * lq));
+      const uint32_t ch = seg == 0 ? kh0 * kd + off
+                          : seg == 1 ? key_dim + kh0 * kd + off
+                                     : 2 * key_dim + kh0 * group * kd + off;
+      const uint32_t shared_at = (off / kd) * stride + off % kd;
+      if constexpr (kPiece == 1) {
+        float w[4];
+        dn_load4f(p.conv_w + static_cast<uint64_t>(ch) * 4, w);
+        float acc = w[0] * dn_value(sh.tap[0], ch);
+        QW_UNROLL
+        for (uint32_t j = 1; j < 4; ++j) acc = acc + w[j] * dn_value(sh.tap[j], ch);
+        const float y = silu_r<kFast>(ds::bf16_round(acc));
+        if (seg == 0) sh.q[shared_at] = y;
+        else if (seg == 1) sh.k[shared_at] = y;
+        else p.v[static_cast<uint64_t>(pos) * p.v_heads * kd + kh0 * group * kd + off] = y;
+      } else {
+        float w[kPiece][4], x[4][kPiece];
+        QW_UNROLL
+        for (uint32_t e = 0; e < kPiece; ++e)
+          dn_load4f(p.conv_w + static_cast<uint64_t>(ch + e) * 4, w[e]);
+        QW_UNROLL
+        for (uint32_t j = 0; j < 4; ++j) {
+          QW_UNROLL
+          for (uint32_t e = 0; e < kPiece; ++e) x[j][e] = dn_value(sh.tap[j], ch + e);
+        }
+        float y[kPiece];
+        QW_UNROLL
+        for (uint32_t e = 0; e < kPiece; ++e) {
+          float acc = w[e][0] * x[0][e];
+          QW_UNROLL
+          for (uint32_t j = 1; j < 4; ++j) acc = acc + w[e][j] * x[j][e];
+          y[e] = silu_r<kFast>(ds::bf16_round(acc));
+        }
+        if constexpr (kPiece == 4) {
+          if (seg == 0) dn_store4f(sh.q + shared_at, y);
+          else if (seg == 1) dn_store4f(sh.k + shared_at, y);
+          else {
+            float* dst = p.v + static_cast<uint64_t>(pos) * p.v_heads * kd + kh0 * group * kd + off;
+            if (dn_aligned(dst)) dn_store4f(dst, y);
+            else {
+              QW_UNROLL
+              for (uint32_t e = 0; e < kPiece; ++e) dst[e] = y[e];
+            }
+          }
+        } else {
+          QW_UNROLL
+          for (uint32_t e = 0; e < kPiece; ++e) {
+            if (seg == 0) sh.q[shared_at + e] = y[e];
+            else if (seg == 1) sh.k[shared_at + e] = y[e];
+            else p.v[static_cast<uint64_t>(pos) * p.v_heads * kd + kh0 * group * kd + off + e] = y[e];
+          }
+        }
+      }
+    }
+  });
+  par.run([&](uint32_t t) {
+    if (t < 16 * 2 * nh) {
+      const uint32_t u = t / 16, l = t % 16;
+      const float* x = u < nh ? sh.q + u * stride : sh.k + (u - nh) * stride;
+      float acc = 0.0f;
+      QW_UNROLL
+      for (uint32_t i = l; i < kd; i += 16) acc = acc + x[i] * x[i];
+      sh.lanes[u][l] = acc;
+    }
+  });
+  par.run([&](uint32_t t) {
+    if (t < 2 * nh) sh.r[t] = ds::rsqrt32(unit_reduce(sh.lanes[t], 0.0f) + qwk::kL2Eps);
+  });
+  par.run([&](uint32_t t) {
+    const float d = static_cast<float>(sqrt(static_cast<double>(kd)));
+    const uint64_t at0 = static_cast<uint64_t>(pos) * key_dim + kh0 * kd;
+    for (uint32_t i = t; i < lq; i += kDnVecThreads) {
+      const uint32_t si = (i / kd) * stride + i % kd;
+      p.q[at0 + i] = (sh.q[si] * sh.r[i / kd]) / d;
+      p.k[at0 + i] = sh.k[si] * sh.r[nh + i / kd];
+    }
+  });
+}
+
+// Gate rows use full warps and share their source loads with the staging copy.
+// The source is never a staged row, so these blocks are independent of prep.
+template <class P>
+DS_DEV void dn_in_gate_copy(const Qw4DnInParams& in, uint32_t b, const P& par) {
+  const QwDnPrepParams& p = in.prep;
+  const Qw4DnRows& rows = in.ab;
+  const QwCopyGroup& c = rows.g;
+  par.run([&](uint32_t t) {
+    const uint64_t item = static_cast<uint64_t>(b) * kDnVecThreads + t;
+    const uint32_t pos = static_cast<uint32_t>(item / 32), h = item % 32;
+    if (pos >= p.positions && pos >= c.items) return;
+    DnSource source;
+    const bool ok = dn_source(rows, pos, source);
+    if (!ok) ds::status_or(in.status, QW_STATUS_BAD_INDEX);
+    uint32_t a_bits = 0, b_bits = 0;
+    if (source.h != nullptr) {
+      a_bits = static_cast<uint32_t>(source.h[h]) << 16;
+      b_bits = static_cast<uint32_t>(source.h[32 + h]) << 16;
+    } else if (source.f != nullptr) {
+      a_bits = reinterpret_cast<const uint32_t*>(source.f)[h];
+      b_bits = reinterpret_cast<const uint32_t*>(source.f)[32 + h];
+    }
+    if (pos < c.items) {
+      const uint32_t db = c.dst_buf[pos], dr = c.dst_row[pos];
+      if (!ok || db >= QW_COPY_BUFFERS || dr >= c.rows[db]) {
+        ds::status_or(in.status, QW_STATUS_BAD_INDEX);
+      } else if (c.src_buf[pos] != db || c.src_row[pos] != dr) {
+        uint32_t* dst = c.buf[db] + static_cast<uint64_t>(dr) * 64;
+        dst[h] = a_bits;
+        dst[32 + h] = b_bits;
+      }
+    }
+    if (pos < p.positions) {
+      const float a = ds::f32_from_bits(a_bits), bb = ds::f32_from_bits(b_bits);
+      const float g = -p.exp_a_log[h] * ds::softplus32(a + p.dt_bias[h]);
+      p.beta[static_cast<uint64_t>(pos) * 32 + h] = ds::bf16_round(ds::sigmoid32(bb));
+      p.alpha[static_cast<uint64_t>(pos) * 32 + h] = ds::exp32(g);
+    }
+  });
+}
+
 // Block `b` of dn_in's vector form's copies (`b` counted from the first copy
 // block): an item each of `conv`, then of `ab`.
 template <class P>
@@ -678,6 +827,80 @@ DS_DEV void dn_out_vec_norm(const Qw4DnOutParams& p, uint32_t b, const P& par,
           const uint32_t v = v0 + e;
           out[v] = dn_norm_value<kFast>(sh.o[v], sh.r[v / vd], n.weight[v % vd], z[v]);
         }
+      }
+    }
+  });
+}
+
+template <uint32_t kHeads>
+struct QW_ALIGN16 DnOutModelShared {
+  float o[kHeads * 144];
+  float lanes[kHeads][17];
+  float r[kHeads];
+};
+
+// The released 128-wide gated norm. Padding separates both the half-warps'
+// input rows and the factor threads' lane rows across shared-memory banks.
+// Each lane's squares and the final tree keep the general vector form's order.
+template <bool kFast, uint32_t kHeads, class P>
+DS_DEV void dn_out_model_norm(const Qw4DnOutParams& p, uint32_t b, const P& par,
+                              DnOutModelShared<kHeads>& sh) {
+  const QwDnNormParams& n = p.norm;
+  constexpr uint32_t vd = 128, stride = 144, width = 32 * vd;
+  constexpr uint32_t per = 32 / kHeads, span = kHeads * vd;
+  const uint32_t row = b / per, h0 = (b % per) * kHeads;
+  if (row >= n.rows) return;
+  const uint32_t from = p.o_rows[row];
+  if (from >= p.o_count) {
+    par.run([&](uint32_t t) {
+      if (t == 0) ds::status_or(p.copy.status, QW_STATUS_BAD_INDEX);
+    });
+    return;
+  }
+  const float* o = n.o + static_cast<uint64_t>(from) * width + h0 * vd;
+  const uint16_t* z = n.z + static_cast<uint64_t>(row) * n.z_stride + h0 * vd;
+  uint16_t* out = n.out + static_cast<uint64_t>(row) * width + h0 * vd;
+  const bool wide = qwk::dn_norm_vectors(n);
+  par.run([&](uint32_t t) {
+    for (uint32_t v0 = 4 * t; v0 < span; v0 += 4 * kDnVecThreads) {
+      const uint32_t at = (v0 / vd) * stride + v0 % vd;
+      if (wide) {
+        float v[4];
+        dn_load4f(o + v0, v);
+        dn_store4f(sh.o + at, v);
+      } else {
+        for (uint32_t e = 0; e < 4; ++e) sh.o[at + e] = o[v0 + e];
+      }
+    }
+  });
+  par.run([&](uint32_t t) {
+    if (t < 16 * kHeads) {
+      const uint32_t u = t / 16, l = t % 16;
+      const float* x = sh.o + u * stride;
+      float acc = 0.0f;
+      QW_UNROLL
+      for (uint32_t i = l; i < vd; i += 16) acc = acc + x[i] * x[i];
+      sh.lanes[u][l] = acc;
+    }
+  });
+  par.run([&](uint32_t t) {
+    if (t < kHeads) sh.r[t] = ds::rms_factor(unit_reduce(sh.lanes[t], 0.0f), vd, n.eps);
+  });
+  par.run([&](uint32_t t) {
+    for (uint32_t v0 = 4 * t; v0 < span; v0 += 4 * kDnVecThreads) {
+      const uint32_t u = v0 / vd, i = v0 % vd, at = u * stride + i;
+      if (wide) {
+        float w[4];
+        uint16_t zb[4], y[4];
+        dn_load4f(n.weight + i, w);
+        dn_load4h(z + v0, zb);
+        QW_UNROLL
+        for (uint32_t e = 0; e < 4; ++e)
+          y[e] = dn_norm_value<kFast>(sh.o[at + e], sh.r[u], w[e], zb[e]);
+        dn_store4h(out + v0, y);
+      } else {
+        for (uint32_t e = 0; e < 4; ++e)
+          out[v0 + e] = dn_norm_value<kFast>(sh.o[at + e], sh.r[u], n.weight[i + e], z[v0 + e]);
       }
     }
   });

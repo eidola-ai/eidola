@@ -1,7 +1,7 @@
 //! The released Qwen4 checkpoint on one GPU (dev-only): the whole-model checks of the
 //! CUDA executor.
 //!
-//!     qwen4_whole <compare|health|generate> <kernel dir> <checkpoint dir> <out dir>
+//!     qwen4_whole <compare|health|generate|fingerprint> <kernel dir> <checkpoint dir> <out dir>
 //!         [--hashes upstream-sha256.json] [--path eager|direct|replay]
 //!
 //! The checkpoint directory holds the checkpoint's files and, under `golden/`, the
@@ -25,7 +25,11 @@
 //!   the long passage (overall and from position 2,052 on), and "Paris" in the greedy
 //!   reply to the capital question;
 //! - `generate`: both profiles greedily at draft widths 0 to 3, the same tokens at every
-//!   width (required).
+//!   width (required);
+//! - `fingerprint`: both profiles at draft widths 0 and 3, short and long prefixes
+//!   and a 128-request batch. Save every returned target logit's raw bits and all
+//!   output tokens for comparison across kernel builds, using 512-token chunks
+//!   and a 2048-token step limit.
 
 #[path = "qwen4_checks/mod.rs"]
 mod qwen4_checks;
@@ -92,7 +96,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
         fail(
-            "usage: qwen4_whole <compare|health|generate> <kernel dir> <checkpoint dir> \
+            "usage: qwen4_whole <compare|health|generate|fingerprint> <kernel dir> <checkpoint dir> \
              <out dir> [--hashes F] [--path eager|direct|replay]",
         );
     }
@@ -147,15 +151,28 @@ fn main() {
     let setup = Setup {
         model,
         open: &open,
-        geometry: Geometry {
-            block_size: 16,
-            num_blocks: 4096,
-            state_buffers: 64,
-            num_state_slots: 16,
-            max_model_len: 4096,
-            max_seqs: 16,
-            max_tokens: 2048,
-            prefill_chunk: 256,
+        geometry: if phase == "fingerprint" {
+            Geometry {
+                block_size: 256,
+                num_blocks: 4096,
+                state_buffers: 457,
+                num_state_slots: 128,
+                max_model_len: 1_048_576,
+                max_seqs: 128,
+                max_tokens: 2048,
+                prefill_chunk: 512,
+            }
+        } else {
+            Geometry {
+                block_size: 16,
+                num_blocks: 4096,
+                state_buffers: 64,
+                num_state_slots: 16,
+                max_model_len: 4096,
+                max_seqs: 16,
+                max_tokens: 2048,
+                prefill_chunk: 256,
+            }
         },
         path,
         bf16_splits: BF16_SPLITS.to_vec(),
@@ -168,7 +185,10 @@ fn main() {
         "compare" => setup.compare(&health, golden.as_ref()),
         "health" => setup.health(&health),
         "generate" => setup.generate(&health),
-        p => fail(format!("phase {p}: compare, health or generate")),
+        "fingerprint" => setup.fingerprint(&health, &out),
+        p => fail(format!(
+            "phase {p}: compare, health, generate or fingerprint"
+        )),
     };
     let (mut report, fails) = outcome.unwrap_or_else(|e| fail(e));
     report["seconds"] = serde_json::json!(t.elapsed().as_secs_f64());

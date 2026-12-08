@@ -254,11 +254,11 @@
     },
     {
       "path": "csrc/qwen4_dn.cu",
-      "sha256": "caf92fd4681eed83b77377c0b7e8e9c98d6bfb64a22e8bdaa4481384b02e2dc5"
+      "sha256": "1516afe6b59792042eb4d633626868d27f3fdcb75664bd6f74228b653667cbf2"
     },
     {
       "path": "csrc/qwen4_dn.cuh",
-      "sha256": "282d6efbcb01579a65a5de04089b2a89ee6f590ca6f9cd961888bb5518306427"
+      "sha256": "52ebecaad35c9fd9c4b208e0a6a191baacc171ba452443b4f8e85b81de1d9274"
     },
     {
       "path": "csrc/qwen4_dn_rec.cu",
@@ -290,11 +290,11 @@
     },
     {
       "path": "csrc/qwen4_moe.cu",
-      "sha256": "7caf253cc8fe169c5bb9f6f4f96f9731959fe87bd71f5064fdcbcd52178c5203"
+      "sha256": "69be3060e03ad95910aaa334281c28817233ed3f585337e372d4188d3c6c7cbe"
     },
     {
       "path": "csrc/qwen4_moe.cuh",
-      "sha256": "c143aae9c09cf7f605117628e71f569f8e15f571da8cbb21273a32c1d3b2e79b"
+      "sha256": "9936893e38284734bd1b8dbb1254d31475fb3a690e1110550d137c9f243b5093"
     },
     {
       "path": "csrc/qwen4_moe_abi.cuh",
@@ -310,11 +310,11 @@
     },
     {
       "path": "csrc/qwen4_ops.cu",
-      "sha256": "ab89d13023e4824e95b24e3abbe4a159471b8375c2ab77cc509715c94a692ecb"
+      "sha256": "577f560cc486ae6841295cda8f81e27a8f10b77380fbcd6ded72b21d6501ff18"
     },
     {
       "path": "csrc/qwen4_ops.cuh",
-      "sha256": "6fc9b4f73f12364b232795946067a8ba95529b6616cdc5cf8fa38f7054d77ff7"
+      "sha256": "0fc8836d6234e8acac9548e91aaa6152a26175be22b57bed67196ce43a2bfc63"
     },
     {
       "path": "csrc/qwen4_pdl.cuh",
@@ -3478,8 +3478,8 @@
       "source": "csrc/qwen4_dn.cu",
       "profile": "exact",
       "file": "cubin/qwen4_dn.sm_100a.cubin",
-      "sha256": "d9a38194cc0b27738d9e30ab00cc5a3eb99d7c46605f9185af9d29ab25082ef7",
-      "size": 568872,
+      "sha256": "176850da11b280b984c72912d8e22076deb435adb78d4f401ee8ee4f50da9a62",
+      "size": 1080168,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_in",
@@ -3502,6 +3502,26 @@
           "meta": "eidola_qwen4_dn_in_vec_fast_meta"
         },
         {
+          "symbol": "eidola_qwen4_dn_in_vec_fast_reference",
+          "demangled": "eidola_qwen4_dn_in_vec_fast_reference",
+          "meta": "eidola_qwen4_dn_in_vec_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_in_vec_reference",
+          "demangled": "eidola_qwen4_dn_in_vec_reference",
+          "meta": "eidola_qwen4_dn_in_vec_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_in_vec_wide",
+          "demangled": "eidola_qwen4_dn_in_vec_wide",
+          "meta": "eidola_qwen4_dn_in_vec_wide_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_in_vec_wide_fast",
+          "demangled": "eidola_qwen4_dn_in_vec_wide_fast",
+          "meta": "eidola_qwen4_dn_in_vec_wide_fast_meta"
+        },
+        {
           "symbol": "eidola_qwen4_dn_out",
           "demangled": "eidola_qwen4_dn_out",
           "meta": "eidola_qwen4_dn_out_meta"
@@ -3512,6 +3532,16 @@
           "meta": "eidola_qwen4_dn_out_fast_meta"
         },
         {
+          "symbol": "eidola_qwen4_dn_out_model",
+          "demangled": "eidola_qwen4_dn_out_model",
+          "meta": "eidola_qwen4_dn_out_model_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_out_model_fast",
+          "demangled": "eidola_qwen4_dn_out_model_fast",
+          "meta": "eidola_qwen4_dn_out_model_fast_meta"
+        },
+        {
           "symbol": "eidola_qwen4_dn_out_vec",
           "demangled": "eidola_qwen4_dn_out_vec",
           "meta": "eidola_qwen4_dn_out_vec_meta"
@@ -3520,28 +3550,46 @@
           "symbol": "eidola_qwen4_dn_out_vec_fast",
           "demangled": "eidola_qwen4_dn_out_vec_fast",
           "meta": "eidola_qwen4_dn_out_vec_fast_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_out_wide",
+          "demangled": "eidola_qwen4_dn_out_wide",
+          "meta": "eidola_qwen4_dn_out_wide_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_out_wide_fast",
+          "demangled": "eidola_qwen4_dn_out_wide_fast",
+          "meta": "eidola_qwen4_dn_out_wide_fast_meta"
         }
       ],
       "meta": [
         "eidola_qwen4_dn_in_fast_meta",
         "eidola_qwen4_dn_in_meta",
         "eidola_qwen4_dn_in_vec_fast_meta",
+        "eidola_qwen4_dn_in_vec_fast_reference_meta",
         "eidola_qwen4_dn_in_vec_meta",
+        "eidola_qwen4_dn_in_vec_reference_meta",
+        "eidola_qwen4_dn_in_vec_wide_fast_meta",
+        "eidola_qwen4_dn_in_vec_wide_meta",
         "eidola_qwen4_dn_out_fast_meta",
         "eidola_qwen4_dn_out_meta",
+        "eidola_qwen4_dn_out_model_fast_meta",
+        "eidola_qwen4_dn_out_model_meta",
         "eidola_qwen4_dn_out_vec_fast_meta",
-        "eidola_qwen4_dn_out_vec_meta"
+        "eidola_qwen4_dn_out_vec_meta",
+        "eidola_qwen4_dn_out_wide_fast_meta",
+        "eidola_qwen4_dn_out_wide_meta"
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 8,
-        "PREEXIT": 8
+        "ACQBULK": 16,
+        "PREEXIT": 16
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 5578,
-        "sass_fma": 1172
+        "ptx_rounded": 9982,
+        "sass_fma": 2088
       }
     },
     {
@@ -3550,8 +3598,8 @@
       "source": "csrc/qwen4_dn.cu",
       "profile": "exact",
       "file": "cubin/qwen4_dn.sm_100f.cubin",
-      "sha256": "b8c6efd1c37941103c0baa8109b2760561b2b6865c5d86f49dfafe696325abba",
-      "size": 568872,
+      "sha256": "d3b45f893170114b1833ffc000348c68f9ac3f8704c812f55df306c7397c6d39",
+      "size": 1080168,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_in",
@@ -3574,6 +3622,26 @@
           "meta": "eidola_qwen4_dn_in_vec_fast_meta"
         },
         {
+          "symbol": "eidola_qwen4_dn_in_vec_fast_reference",
+          "demangled": "eidola_qwen4_dn_in_vec_fast_reference",
+          "meta": "eidola_qwen4_dn_in_vec_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_in_vec_reference",
+          "demangled": "eidola_qwen4_dn_in_vec_reference",
+          "meta": "eidola_qwen4_dn_in_vec_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_in_vec_wide",
+          "demangled": "eidola_qwen4_dn_in_vec_wide",
+          "meta": "eidola_qwen4_dn_in_vec_wide_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_in_vec_wide_fast",
+          "demangled": "eidola_qwen4_dn_in_vec_wide_fast",
+          "meta": "eidola_qwen4_dn_in_vec_wide_fast_meta"
+        },
+        {
           "symbol": "eidola_qwen4_dn_out",
           "demangled": "eidola_qwen4_dn_out",
           "meta": "eidola_qwen4_dn_out_meta"
@@ -3584,6 +3652,16 @@
           "meta": "eidola_qwen4_dn_out_fast_meta"
         },
         {
+          "symbol": "eidola_qwen4_dn_out_model",
+          "demangled": "eidola_qwen4_dn_out_model",
+          "meta": "eidola_qwen4_dn_out_model_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_out_model_fast",
+          "demangled": "eidola_qwen4_dn_out_model_fast",
+          "meta": "eidola_qwen4_dn_out_model_fast_meta"
+        },
+        {
           "symbol": "eidola_qwen4_dn_out_vec",
           "demangled": "eidola_qwen4_dn_out_vec",
           "meta": "eidola_qwen4_dn_out_vec_meta"
@@ -3592,28 +3670,46 @@
           "symbol": "eidola_qwen4_dn_out_vec_fast",
           "demangled": "eidola_qwen4_dn_out_vec_fast",
           "meta": "eidola_qwen4_dn_out_vec_fast_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_out_wide",
+          "demangled": "eidola_qwen4_dn_out_wide",
+          "meta": "eidola_qwen4_dn_out_wide_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_out_wide_fast",
+          "demangled": "eidola_qwen4_dn_out_wide_fast",
+          "meta": "eidola_qwen4_dn_out_wide_fast_meta"
         }
       ],
       "meta": [
         "eidola_qwen4_dn_in_fast_meta",
         "eidola_qwen4_dn_in_meta",
         "eidola_qwen4_dn_in_vec_fast_meta",
+        "eidola_qwen4_dn_in_vec_fast_reference_meta",
         "eidola_qwen4_dn_in_vec_meta",
+        "eidola_qwen4_dn_in_vec_reference_meta",
+        "eidola_qwen4_dn_in_vec_wide_fast_meta",
+        "eidola_qwen4_dn_in_vec_wide_meta",
         "eidola_qwen4_dn_out_fast_meta",
         "eidola_qwen4_dn_out_meta",
+        "eidola_qwen4_dn_out_model_fast_meta",
+        "eidola_qwen4_dn_out_model_meta",
         "eidola_qwen4_dn_out_vec_fast_meta",
-        "eidola_qwen4_dn_out_vec_meta"
+        "eidola_qwen4_dn_out_vec_meta",
+        "eidola_qwen4_dn_out_wide_fast_meta",
+        "eidola_qwen4_dn_out_wide_meta"
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 8,
-        "PREEXIT": 8
+        "ACQBULK": 16,
+        "PREEXIT": 16
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 5578,
-        "sass_fma": 1172
+        "ptx_rounded": 9982,
+        "sass_fma": 2088
       }
     },
     {
@@ -3622,8 +3718,8 @@
       "source": "csrc/qwen4_dn.cu",
       "profile": "exact",
       "file": "cubin/qwen4_dn.sm_103a.cubin",
-      "sha256": "06ec1c92d6b60db932d8359eaa564354793daa33640d02e50b86f52814cf6161",
-      "size": 845912,
+      "sha256": "fabcd7bd81fe7ec0ab630638eb11042459aa26f7397b92cc36e5dbf3c9cf0a25",
+      "size": 1666040,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_in",
@@ -3646,6 +3742,26 @@
           "meta": "eidola_qwen4_dn_in_vec_fast_meta"
         },
         {
+          "symbol": "eidola_qwen4_dn_in_vec_fast_reference",
+          "demangled": "eidola_qwen4_dn_in_vec_fast_reference",
+          "meta": "eidola_qwen4_dn_in_vec_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_in_vec_reference",
+          "demangled": "eidola_qwen4_dn_in_vec_reference",
+          "meta": "eidola_qwen4_dn_in_vec_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_in_vec_wide",
+          "demangled": "eidola_qwen4_dn_in_vec_wide",
+          "meta": "eidola_qwen4_dn_in_vec_wide_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_in_vec_wide_fast",
+          "demangled": "eidola_qwen4_dn_in_vec_wide_fast",
+          "meta": "eidola_qwen4_dn_in_vec_wide_fast_meta"
+        },
+        {
           "symbol": "eidola_qwen4_dn_out",
           "demangled": "eidola_qwen4_dn_out",
           "meta": "eidola_qwen4_dn_out_meta"
@@ -3656,6 +3772,16 @@
           "meta": "eidola_qwen4_dn_out_fast_meta"
         },
         {
+          "symbol": "eidola_qwen4_dn_out_model",
+          "demangled": "eidola_qwen4_dn_out_model",
+          "meta": "eidola_qwen4_dn_out_model_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_out_model_fast",
+          "demangled": "eidola_qwen4_dn_out_model_fast",
+          "meta": "eidola_qwen4_dn_out_model_fast_meta"
+        },
+        {
           "symbol": "eidola_qwen4_dn_out_vec",
           "demangled": "eidola_qwen4_dn_out_vec",
           "meta": "eidola_qwen4_dn_out_vec_meta"
@@ -3664,28 +3790,46 @@
           "symbol": "eidola_qwen4_dn_out_vec_fast",
           "demangled": "eidola_qwen4_dn_out_vec_fast",
           "meta": "eidola_qwen4_dn_out_vec_fast_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_out_wide",
+          "demangled": "eidola_qwen4_dn_out_wide",
+          "meta": "eidola_qwen4_dn_out_wide_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_out_wide_fast",
+          "demangled": "eidola_qwen4_dn_out_wide_fast",
+          "meta": "eidola_qwen4_dn_out_wide_fast_meta"
         }
       ],
       "meta": [
         "eidola_qwen4_dn_in_fast_meta",
         "eidola_qwen4_dn_in_meta",
         "eidola_qwen4_dn_in_vec_fast_meta",
+        "eidola_qwen4_dn_in_vec_fast_reference_meta",
         "eidola_qwen4_dn_in_vec_meta",
+        "eidola_qwen4_dn_in_vec_reference_meta",
+        "eidola_qwen4_dn_in_vec_wide_fast_meta",
+        "eidola_qwen4_dn_in_vec_wide_meta",
         "eidola_qwen4_dn_out_fast_meta",
         "eidola_qwen4_dn_out_meta",
+        "eidola_qwen4_dn_out_model_fast_meta",
+        "eidola_qwen4_dn_out_model_meta",
         "eidola_qwen4_dn_out_vec_fast_meta",
-        "eidola_qwen4_dn_out_vec_meta"
+        "eidola_qwen4_dn_out_vec_meta",
+        "eidola_qwen4_dn_out_wide_fast_meta",
+        "eidola_qwen4_dn_out_wide_meta"
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 8,
-        "PREEXIT": 8
+        "ACQBULK": 16,
+        "PREEXIT": 16
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 5578,
-        "sass_fma": 1172
+        "ptx_rounded": 9982,
+        "sass_fma": 2088
       }
     },
     {
@@ -4504,8 +4648,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100a.cubin",
-      "sha256": "d44b068be5e1da96931bb7527d0f45ddd0d9f96f20faab759814e1fccf9525e8",
-      "size": 406896,
+      "sha256": "8a5441208263f49b26c54a1dac0d4ee340e2682b83c116da47b86e3b8c7f8a2f",
+      "size": 625176,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -4518,6 +4662,16 @@
           "meta": "eidola_qwen4_moe_finalize_meta"
         },
         {
+          "symbol": "eidola_qwen4_moe_finalize_model",
+          "demangled": "eidola_qwen4_moe_finalize_model",
+          "meta": "eidola_qwen4_moe_finalize_model_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_finalize_model_large",
+          "demangled": "eidola_qwen4_moe_finalize_model_large",
+          "meta": "eidola_qwen4_moe_finalize_model_large_meta"
+        },
+        {
           "symbol": "eidola_qwen4_moe_finalize_rows",
           "demangled": "eidola_qwen4_moe_finalize_rows",
           "meta": "eidola_qwen4_moe_finalize_rows_meta"
@@ -4526,6 +4680,11 @@
           "symbol": "eidola_qwen4_moe_finalize_vec",
           "demangled": "eidola_qwen4_moe_finalize_vec",
           "meta": "eidola_qwen4_moe_finalize_vec_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_finalize_vec_reference",
+          "demangled": "eidola_qwen4_moe_finalize_vec_reference",
+          "meta": "eidola_qwen4_moe_finalize_vec_reference_meta"
         },
         {
           "symbol": "eidola_qwen4_moe_groups",
@@ -4561,8 +4720,11 @@
       "meta": [
         "eidola_qwen4_lin8_expert_meta",
         "eidola_qwen4_moe_finalize_meta",
+        "eidola_qwen4_moe_finalize_model_large_meta",
+        "eidola_qwen4_moe_finalize_model_meta",
         "eidola_qwen4_moe_finalize_rows_meta",
         "eidola_qwen4_moe_finalize_vec_meta",
+        "eidola_qwen4_moe_finalize_vec_reference_meta",
         "eidola_qwen4_moe_groups_meta",
         "eidola_qwen4_quant_gather_groups_meta",
         "eidola_qwen4_quant_gather_meta",
@@ -4572,14 +4734,14 @@
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 10,
-        "PREEXIT": 10
+        "ACQBULK": 13,
+        "PREEXIT": 13
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 2001,
-        "sass_fma": 464
+        "ptx_rounded": 3680,
+        "sass_fma": 577
       }
     },
     {
@@ -4588,8 +4750,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100f.cubin",
-      "sha256": "1c53263cc061a91078253a171a11ca9fbe4c09ad6d266812205472a2fd2698b4",
-      "size": 406896,
+      "sha256": "d728a1ce8b2b42a64eaa0191142e6d78bb94269052d2eadf3d7e55517901098e",
+      "size": 625176,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -4602,6 +4764,16 @@
           "meta": "eidola_qwen4_moe_finalize_meta"
         },
         {
+          "symbol": "eidola_qwen4_moe_finalize_model",
+          "demangled": "eidola_qwen4_moe_finalize_model",
+          "meta": "eidola_qwen4_moe_finalize_model_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_finalize_model_large",
+          "demangled": "eidola_qwen4_moe_finalize_model_large",
+          "meta": "eidola_qwen4_moe_finalize_model_large_meta"
+        },
+        {
           "symbol": "eidola_qwen4_moe_finalize_rows",
           "demangled": "eidola_qwen4_moe_finalize_rows",
           "meta": "eidola_qwen4_moe_finalize_rows_meta"
@@ -4610,6 +4782,11 @@
           "symbol": "eidola_qwen4_moe_finalize_vec",
           "demangled": "eidola_qwen4_moe_finalize_vec",
           "meta": "eidola_qwen4_moe_finalize_vec_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_finalize_vec_reference",
+          "demangled": "eidola_qwen4_moe_finalize_vec_reference",
+          "meta": "eidola_qwen4_moe_finalize_vec_reference_meta"
         },
         {
           "symbol": "eidola_qwen4_moe_groups",
@@ -4645,8 +4822,11 @@
       "meta": [
         "eidola_qwen4_lin8_expert_meta",
         "eidola_qwen4_moe_finalize_meta",
+        "eidola_qwen4_moe_finalize_model_large_meta",
+        "eidola_qwen4_moe_finalize_model_meta",
         "eidola_qwen4_moe_finalize_rows_meta",
         "eidola_qwen4_moe_finalize_vec_meta",
+        "eidola_qwen4_moe_finalize_vec_reference_meta",
         "eidola_qwen4_moe_groups_meta",
         "eidola_qwen4_quant_gather_groups_meta",
         "eidola_qwen4_quant_gather_meta",
@@ -4656,14 +4836,14 @@
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 10,
-        "PREEXIT": 10
+        "ACQBULK": 13,
+        "PREEXIT": 13
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 2001,
-        "sass_fma": 464
+        "ptx_rounded": 3680,
+        "sass_fma": 577
       }
     },
     {
@@ -4672,8 +4852,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_103a.cubin",
-      "sha256": "9f23ade048f6f5a023a05780adae820776e92482ca34754e6abcbfc9af954de6",
-      "size": 448992,
+      "sha256": "a990eac9ba8ead38eab5fbab2cccf77fe8cffbbe48da2a4f4395b41e56354787",
+      "size": 679448,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -4686,6 +4866,16 @@
           "meta": "eidola_qwen4_moe_finalize_meta"
         },
         {
+          "symbol": "eidola_qwen4_moe_finalize_model",
+          "demangled": "eidola_qwen4_moe_finalize_model",
+          "meta": "eidola_qwen4_moe_finalize_model_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_finalize_model_large",
+          "demangled": "eidola_qwen4_moe_finalize_model_large",
+          "meta": "eidola_qwen4_moe_finalize_model_large_meta"
+        },
+        {
           "symbol": "eidola_qwen4_moe_finalize_rows",
           "demangled": "eidola_qwen4_moe_finalize_rows",
           "meta": "eidola_qwen4_moe_finalize_rows_meta"
@@ -4694,6 +4884,11 @@
           "symbol": "eidola_qwen4_moe_finalize_vec",
           "demangled": "eidola_qwen4_moe_finalize_vec",
           "meta": "eidola_qwen4_moe_finalize_vec_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_moe_finalize_vec_reference",
+          "demangled": "eidola_qwen4_moe_finalize_vec_reference",
+          "meta": "eidola_qwen4_moe_finalize_vec_reference_meta"
         },
         {
           "symbol": "eidola_qwen4_moe_groups",
@@ -4729,8 +4924,11 @@
       "meta": [
         "eidola_qwen4_lin8_expert_meta",
         "eidola_qwen4_moe_finalize_meta",
+        "eidola_qwen4_moe_finalize_model_large_meta",
+        "eidola_qwen4_moe_finalize_model_meta",
         "eidola_qwen4_moe_finalize_rows_meta",
         "eidola_qwen4_moe_finalize_vec_meta",
+        "eidola_qwen4_moe_finalize_vec_reference_meta",
         "eidola_qwen4_moe_groups_meta",
         "eidola_qwen4_quant_gather_groups_meta",
         "eidola_qwen4_quant_gather_meta",
@@ -4740,14 +4938,14 @@
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 10,
-        "PREEXIT": 10
+        "ACQBULK": 13,
+        "PREEXIT": 13
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 2001,
-        "sass_fma": 464
+        "ptx_rounded": 3680,
+        "sass_fma": 577
       }
     },
     {
@@ -4894,8 +5092,8 @@
       "source": "csrc/qwen4_ops.cu",
       "profile": "exact",
       "file": "cubin/qwen4_ops.sm_100a.cubin",
-      "sha256": "11e7b4bd335b7a04d8ab74fefc8a56b7610baa68fb2d6a29cf32e6a40856e0e3",
-      "size": 397032,
+      "sha256": "8a7eab51c1cb02235a6126ad79c81c66552388b15f275913b4a3e348423b96d5",
+      "size": 694520,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_norm",
@@ -4923,9 +5121,29 @@
           "meta": "eidola_qwen4_mix_act_fast_meta"
         },
         {
+          "symbol": "eidola_qwen4_mix_act_fast_reference",
+          "demangled": "eidola_qwen4_mix_act_fast_reference",
+          "meta": "eidola_qwen4_mix_act_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_act_reference",
+          "demangled": "eidola_qwen4_mix_act_reference",
+          "meta": "eidola_qwen4_mix_act_reference_meta"
+        },
+        {
           "symbol": "eidola_qwen4_mix_in",
           "demangled": "eidola_qwen4_mix_in",
           "meta": "eidola_qwen4_mix_in_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_in_model",
+          "demangled": "eidola_qwen4_mix_in_model",
+          "meta": "eidola_qwen4_mix_in_model_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_in_model_large",
+          "demangled": "eidola_qwen4_mix_in_model_large",
+          "meta": "eidola_qwen4_mix_in_model_large_meta"
         },
         {
           "symbol": "eidola_qwen4_mix_in_rows",
@@ -4938,6 +5156,11 @@
           "meta": "eidola_qwen4_mix_in_vec_meta"
         },
         {
+          "symbol": "eidola_qwen4_mix_in_vec_reference",
+          "demangled": "eidola_qwen4_mix_in_vec_reference",
+          "meta": "eidola_qwen4_mix_in_vec_reference_meta"
+        },
+        {
           "symbol": "eidola_qwen4_mix_out",
           "demangled": "eidola_qwen4_mix_out",
           "meta": "eidola_qwen4_mix_out_meta"
@@ -4946,6 +5169,16 @@
           "symbol": "eidola_qwen4_mix_out_fast",
           "demangled": "eidola_qwen4_mix_out_fast",
           "meta": "eidola_qwen4_mix_out_fast_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_out_fast_reference",
+          "demangled": "eidola_qwen4_mix_out_fast_reference",
+          "meta": "eidola_qwen4_mix_out_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_out_reference",
+          "demangled": "eidola_qwen4_mix_out_reference",
+          "meta": "eidola_qwen4_mix_out_reference_meta"
         },
         {
           "symbol": "eidola_qwen4_ngram_gate",
@@ -4973,12 +5206,19 @@
         "eidola_qwen4_dn_norm_meta",
         "eidola_qwen4_dn_widen_meta",
         "eidola_qwen4_mix_act_fast_meta",
+        "eidola_qwen4_mix_act_fast_reference_meta",
         "eidola_qwen4_mix_act_meta",
+        "eidola_qwen4_mix_act_reference_meta",
         "eidola_qwen4_mix_in_meta",
+        "eidola_qwen4_mix_in_model_large_meta",
+        "eidola_qwen4_mix_in_model_meta",
         "eidola_qwen4_mix_in_rows_meta",
         "eidola_qwen4_mix_in_vec_meta",
+        "eidola_qwen4_mix_in_vec_reference_meta",
         "eidola_qwen4_mix_out_fast_meta",
+        "eidola_qwen4_mix_out_fast_reference_meta",
         "eidola_qwen4_mix_out_meta",
+        "eidola_qwen4_mix_out_reference_meta",
         "eidola_qwen4_ngram_gate_meta",
         "eidola_qwen4_ngram_gather_meta",
         "eidola_qwen4_ngram_inject_fast_meta",
@@ -4986,14 +5226,14 @@
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 14,
-        "PREEXIT": 14
+        "ACQBULK": 21,
+        "PREEXIT": 21
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 2528,
-        "sass_fma": 607
+        "ptx_rounded": 4930,
+        "sass_fma": 1022
       }
     },
     {
@@ -5002,8 +5242,8 @@
       "source": "csrc/qwen4_ops.cu",
       "profile": "exact",
       "file": "cubin/qwen4_ops.sm_100f.cubin",
-      "sha256": "3e0801cc5f702d86a5de71b6f7a98b5e63e5bc4213c3aefb3bc72c3400ab4b79",
-      "size": 397032,
+      "sha256": "e1d8c452e9a562872b3272d2740c4ed13c417b8f391ff0c089cf7f54ddd13f33",
+      "size": 694520,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_norm",
@@ -5031,9 +5271,29 @@
           "meta": "eidola_qwen4_mix_act_fast_meta"
         },
         {
+          "symbol": "eidola_qwen4_mix_act_fast_reference",
+          "demangled": "eidola_qwen4_mix_act_fast_reference",
+          "meta": "eidola_qwen4_mix_act_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_act_reference",
+          "demangled": "eidola_qwen4_mix_act_reference",
+          "meta": "eidola_qwen4_mix_act_reference_meta"
+        },
+        {
           "symbol": "eidola_qwen4_mix_in",
           "demangled": "eidola_qwen4_mix_in",
           "meta": "eidola_qwen4_mix_in_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_in_model",
+          "demangled": "eidola_qwen4_mix_in_model",
+          "meta": "eidola_qwen4_mix_in_model_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_in_model_large",
+          "demangled": "eidola_qwen4_mix_in_model_large",
+          "meta": "eidola_qwen4_mix_in_model_large_meta"
         },
         {
           "symbol": "eidola_qwen4_mix_in_rows",
@@ -5046,6 +5306,11 @@
           "meta": "eidola_qwen4_mix_in_vec_meta"
         },
         {
+          "symbol": "eidola_qwen4_mix_in_vec_reference",
+          "demangled": "eidola_qwen4_mix_in_vec_reference",
+          "meta": "eidola_qwen4_mix_in_vec_reference_meta"
+        },
+        {
           "symbol": "eidola_qwen4_mix_out",
           "demangled": "eidola_qwen4_mix_out",
           "meta": "eidola_qwen4_mix_out_meta"
@@ -5054,6 +5319,16 @@
           "symbol": "eidola_qwen4_mix_out_fast",
           "demangled": "eidola_qwen4_mix_out_fast",
           "meta": "eidola_qwen4_mix_out_fast_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_out_fast_reference",
+          "demangled": "eidola_qwen4_mix_out_fast_reference",
+          "meta": "eidola_qwen4_mix_out_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_out_reference",
+          "demangled": "eidola_qwen4_mix_out_reference",
+          "meta": "eidola_qwen4_mix_out_reference_meta"
         },
         {
           "symbol": "eidola_qwen4_ngram_gate",
@@ -5081,12 +5356,19 @@
         "eidola_qwen4_dn_norm_meta",
         "eidola_qwen4_dn_widen_meta",
         "eidola_qwen4_mix_act_fast_meta",
+        "eidola_qwen4_mix_act_fast_reference_meta",
         "eidola_qwen4_mix_act_meta",
+        "eidola_qwen4_mix_act_reference_meta",
         "eidola_qwen4_mix_in_meta",
+        "eidola_qwen4_mix_in_model_large_meta",
+        "eidola_qwen4_mix_in_model_meta",
         "eidola_qwen4_mix_in_rows_meta",
         "eidola_qwen4_mix_in_vec_meta",
+        "eidola_qwen4_mix_in_vec_reference_meta",
         "eidola_qwen4_mix_out_fast_meta",
+        "eidola_qwen4_mix_out_fast_reference_meta",
         "eidola_qwen4_mix_out_meta",
+        "eidola_qwen4_mix_out_reference_meta",
         "eidola_qwen4_ngram_gate_meta",
         "eidola_qwen4_ngram_gather_meta",
         "eidola_qwen4_ngram_inject_fast_meta",
@@ -5094,14 +5376,14 @@
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 14,
-        "PREEXIT": 14
+        "ACQBULK": 21,
+        "PREEXIT": 21
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 2528,
-        "sass_fma": 607
+        "ptx_rounded": 4930,
+        "sass_fma": 1022
       }
     },
     {
@@ -5110,8 +5392,8 @@
       "source": "csrc/qwen4_ops.cu",
       "profile": "exact",
       "file": "cubin/qwen4_ops.sm_103a.cubin",
-      "sha256": "8f7e2ff2d5a9b02bf5cebd9fca70f1ad63df297720e8c559c916ddb8414bb882",
-      "size": 505176,
+      "sha256": "421de8cedf1ad240834ed0837016557b26b09f0c1561dab342a6769194fd70b3",
+      "size": 917536,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_norm",
@@ -5139,9 +5421,29 @@
           "meta": "eidola_qwen4_mix_act_fast_meta"
         },
         {
+          "symbol": "eidola_qwen4_mix_act_fast_reference",
+          "demangled": "eidola_qwen4_mix_act_fast_reference",
+          "meta": "eidola_qwen4_mix_act_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_act_reference",
+          "demangled": "eidola_qwen4_mix_act_reference",
+          "meta": "eidola_qwen4_mix_act_reference_meta"
+        },
+        {
           "symbol": "eidola_qwen4_mix_in",
           "demangled": "eidola_qwen4_mix_in",
           "meta": "eidola_qwen4_mix_in_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_in_model",
+          "demangled": "eidola_qwen4_mix_in_model",
+          "meta": "eidola_qwen4_mix_in_model_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_in_model_large",
+          "demangled": "eidola_qwen4_mix_in_model_large",
+          "meta": "eidola_qwen4_mix_in_model_large_meta"
         },
         {
           "symbol": "eidola_qwen4_mix_in_rows",
@@ -5154,6 +5456,11 @@
           "meta": "eidola_qwen4_mix_in_vec_meta"
         },
         {
+          "symbol": "eidola_qwen4_mix_in_vec_reference",
+          "demangled": "eidola_qwen4_mix_in_vec_reference",
+          "meta": "eidola_qwen4_mix_in_vec_reference_meta"
+        },
+        {
           "symbol": "eidola_qwen4_mix_out",
           "demangled": "eidola_qwen4_mix_out",
           "meta": "eidola_qwen4_mix_out_meta"
@@ -5162,6 +5469,16 @@
           "symbol": "eidola_qwen4_mix_out_fast",
           "demangled": "eidola_qwen4_mix_out_fast",
           "meta": "eidola_qwen4_mix_out_fast_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_out_fast_reference",
+          "demangled": "eidola_qwen4_mix_out_fast_reference",
+          "meta": "eidola_qwen4_mix_out_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_mix_out_reference",
+          "demangled": "eidola_qwen4_mix_out_reference",
+          "meta": "eidola_qwen4_mix_out_reference_meta"
         },
         {
           "symbol": "eidola_qwen4_ngram_gate",
@@ -5189,12 +5506,19 @@
         "eidola_qwen4_dn_norm_meta",
         "eidola_qwen4_dn_widen_meta",
         "eidola_qwen4_mix_act_fast_meta",
+        "eidola_qwen4_mix_act_fast_reference_meta",
         "eidola_qwen4_mix_act_meta",
+        "eidola_qwen4_mix_act_reference_meta",
         "eidola_qwen4_mix_in_meta",
+        "eidola_qwen4_mix_in_model_large_meta",
+        "eidola_qwen4_mix_in_model_meta",
         "eidola_qwen4_mix_in_rows_meta",
         "eidola_qwen4_mix_in_vec_meta",
+        "eidola_qwen4_mix_in_vec_reference_meta",
         "eidola_qwen4_mix_out_fast_meta",
+        "eidola_qwen4_mix_out_fast_reference_meta",
         "eidola_qwen4_mix_out_meta",
+        "eidola_qwen4_mix_out_reference_meta",
         "eidola_qwen4_ngram_gate_meta",
         "eidola_qwen4_ngram_gather_meta",
         "eidola_qwen4_ngram_inject_fast_meta",
@@ -5202,14 +5526,14 @@
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 14,
-        "PREEXIT": 14
+        "ACQBULK": 21,
+        "PREEXIT": 21
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 2528,
-        "sass_fma": 607
+        "ptx_rounded": 4930,
+        "sass_fma": 1022
       }
     },
     {
@@ -6614,8 +6938,8 @@
     {
       "name": "qwen4_dn",
       "file": "fatbin/qwen4_dn.fatbin",
-      "sha256": "d0c041bd1e60a2a3c02dc5fc313374169967b234bb4e0c70eafaa337bfe67b75",
-      "size": 1415016,
+      "sha256": "4ba61f034f236afcbcddabbd3f1cc1ec458104181f46de1f32d11d9b9521ae8e",
+      "size": 2746440,
       "archs": [
         "sm_100a",
         "sm_103a"
@@ -6664,8 +6988,8 @@
     {
       "name": "qwen4_moe",
       "file": "fatbin/qwen4_moe.fatbin",
-      "sha256": "5a8a373d47ed9f2a66d1d1875ba335d3f8db492b182c63b5d8b542821ce4eaac",
-      "size": 856120,
+      "sha256": "385a40486e5afb42fa12206841323507fd00881097847c783fb23cbb7fec2fab",
+      "size": 1304856,
       "archs": [
         "sm_100a",
         "sm_103a"
@@ -6684,8 +7008,8 @@
     {
       "name": "qwen4_ops",
       "file": "fatbin/qwen4_ops.fatbin",
-      "sha256": "a9fdc7ca4ec7cee8b029fb4936bbfc1b5da875206b261f0637e748b2b0dd77cd",
-      "size": 902440,
+      "sha256": "e4a2167cab49dfa6c3fe5e97fe4216f5aa859453b207aac4f6ca739fbc9f7e79",
+      "size": 1612288,
       "archs": [
         "sm_100a",
         "sm_103a"
